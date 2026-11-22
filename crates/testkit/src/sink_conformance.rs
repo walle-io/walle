@@ -1,0 +1,44 @@
+//! Behaviour every `Sink` must have. Call `run_all` from a sink crate's tests.
+
+use walle_core::sink::Sink;
+use walle_core::{Change, Op, Position, Row, Value};
+
+use crate::change;
+
+/// Representative changes: insert, update with `before`, delete, and an insert with
+/// awkward values (NaN, raw bytes).
+pub fn sample_changes() -> Vec<Change> {
+    let insert = change("src", 1, 1);
+    let mut update = change("src", 2, 1);
+    update.op = Op::Update;
+    update.before = Some(Row(vec![Value::Int(1)]));
+    let mut delete = change("src", 3, 1);
+    delete.op = Op::Delete;
+    delete.before = Some(Row(vec![Value::Int(1)]));
+    delete.after = None;
+    let mut awkward = change("src", 4, 2);
+    awkward.position = Position::postgres(4, 1);
+    awkward.after = Some(Row(vec![
+        Value::Int(2),
+        Value::Float(f64::NAN),
+        Value::Bytes(bytes_of(b"\x00\xff")),
+    ]));
+    vec![insert, update, delete, awkward]
+}
+
+fn bytes_of(b: &'static [u8]) -> bytes::Bytes {
+    bytes::Bytes::from_static(b)
+}
+
+/// Outcome length must equal batch length for empty, single and full batches; `flush` succeeds.
+pub async fn run_all(sink: &dyn Sink, sample: Vec<Change>) {
+    assert!(
+        sink.deliver(&[]).await.is_empty(),
+        "empty batch must yield empty outcome"
+    );
+    let one = sink.deliver(&sample[..1]).await;
+    assert_eq!(one.len(), 1, "outcome length for single batch");
+    let all = sink.deliver(&sample).await;
+    assert_eq!(all.len(), sample.len(), "outcome length for full batch");
+    sink.flush().await.expect("flush after deliveries");
+}

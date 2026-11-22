@@ -1,0 +1,28 @@
+//! Shared test fixtures and conformance suites. Every `LogStore` and `Sink` backend runs these.
+
+pub mod log_conformance;
+mod memory_log;
+pub mod sink_conformance;
+
+pub use memory_log::MemoryLog;
+
+use walle_core::{Change, Op, Origin, Position, Row, SourceId, Value};
+
+/// A minimal insert change for `source` at Postgres position `(lsn, 0)` with integer key `key`.
+pub fn change(source: &str, lsn: u64, key: i64) -> Change {
+    Change {
+        source_id: SourceId::from(source),
+        namespace: "public".into(),
+        table: "t".into(),
+        op: Op::Insert,
+        key: Row(vec![Value::Int(key)]),
+        before: None,
+        after: Some(Row(vec![Value::Int(key)])),
+        changed_cols: None,
+        schema_version: 1,
+        position: Position::postgres(lsn, 0),
+        txn: None,
+        origin: Origin::Stream,
+        message: None,
+    }
+}

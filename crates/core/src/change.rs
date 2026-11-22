@@ -1,0 +1,240 @@
+//! The canonical change envelope.
+
+use std::fmt;
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+
+use crate::{Position, Value};
+
+/// Stable identifier of a configured source.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SourceId(pub String);
+
+impl fmt::Display for SourceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for SourceId {
+    fn from(s: &str) -> Self {
+        Self(s.to_owned())
+    }
+}
+
+/// Column values in schema column order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Row(pub Vec<Value>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Op {
+    Insert,
+    Update,
+    Delete,
+    Truncate,
+    Message,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Txn {
+    pub id: u64,
+    /// Commit time, microseconds since the Unix epoch.
+    pub commit_ts: i64,
+    /// Ordinal of this change within the transaction.
+    pub seq: u32,
+    /// True for the last change of the transaction.
+    pub last: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum Origin {
+    Stream,
+    Backfill { backfill_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogicalMessage {
+    pub prefix: String,
+    #[serde(with = "crate::b64")]
+    pub content: Bytes,
+}
+
+/// One change from any source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    pub source_id: SourceId,
+    pub namespace: String,
+    pub table: String,
+    pub op: Op,
+    pub key: Row,
+    pub before: Option<Row>,
+    pub after: Option<Row>,
+    /// Indexes of changed columns, when the source knows them.
+    pub changed_cols: Option<Vec<u16>>,
+    pub schema_version: u32,
+    pub position: Position,
+    pub txn: Option<Txn>,
+    pub origin: Origin,
+    pub message: Option<LogicalMessage>,
+}
+
+impl Change {
+    /// `blake3(source_id ++ 0x00 ++ position)[..16]`: identical for redeliveries of one change.
+    pub fn idempotency_key(&self) -> [u8; 16] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(self.source_id.0.as_bytes());
+        hasher.update(&[0x00]);
+        hasher.update(self.position.as_bytes());
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+        out
+    }
+
+    /// Ordering/partitioning key: source, namespace, table and primary key in a canonical,
+    /// versioned binary encoding (see `group_key` module). Changes with equal group keys are
+    /// delivered in order.
+    pub fn group_key(&self) -> Bytes {
+        crate::group_key::encode(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Position, Value};
+    use bytes::Bytes;
+
+    fn change(source: &str, position: Position) -> Change {
+        Change {
+            source_id: SourceId::from(source),
+            namespace: "public".into(),
+            table: "users".into(),
+            op: Op::Update,
+            key: Row(vec![Value::Int(1)]),
+            before: Some(Row(vec![Value::Int(1), Value::Text("old".into())])),
+            after: Some(Row(vec![Value::Int(1), Value::Text("new".into())])),
+            changed_cols: Some(vec![1]),
+            schema_version: 3,
+            position,
+            txn: Some(Txn {
+                id: 99,
+                commit_ts: 1_700_000_000_000_000,
+                seq: 0,
+                last: true,
+            }),
+            origin: Origin::Backfill {
+                backfill_id: "bf-1".into(),
+            },
+            message: Some(LogicalMessage {
+                prefix: "p".into(),
+                content: Bytes::from_static(b"\x01"),
+            }),
+        }
+    }
+
+    #[test]
+    fn idempotency_key_golden() {
+        // blake3(b"src1" ++ 0x00 ++ be(1) ++ be(0))[..16], computed independently.
+        let key = change("src1", Position::postgres(1, 0)).idempotency_key();
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "76deacad4059119bdddbb921e7bc852b");
+    }
+
+    #[test]
+    fn idempotency_key_differs_by_source() {
+        let p = Position::postgres(5, 5);
+        assert_ne!(
+            change("a", p.clone()).idempotency_key(),
+            change("b", p).idempotency_key()
+        );
+    }
+
+    #[test]
+    fn change_json_roundtrip() {
+        let c = change("src1", Position::postgres(10, 2));
+        let json = serde_json::to_string(&c).unwrap();
+        let back: Change = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, c);
+    }
+
+    fn keyed(source: &str, table: &str, key: Vec<Value>) -> Change {
+        let mut c = change(source, Position::postgres(1, 1));
+        c.table = table.into();
+        c.key = Row(key);
+        c
+    }
+
+    #[test]
+    fn group_key_golden_bytes() {
+        // v1 encoding computed independently: 0x01, len-prefixed source/namespace/table,
+        // u32 key count, then tagged values (Int = 0x02 + i64 BE, Text = 0x05 + len + utf8).
+        let c = keyed(
+            "src1",
+            "users",
+            vec![Value::Int(1), Value::Text("a".into())],
+        );
+        let hex: String = c.group_key().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "010400000073726331060000007075626c696305000000757365727302000000020000000000000001050100000061"
+        );
+        assert_eq!(crate::partition_for(&c.group_key(), 16), 14);
+    }
+
+    #[test]
+    fn group_key_distinguishes_tables() {
+        assert_ne!(
+            keyed("s", "users", vec![Value::Int(1)]).group_key(),
+            keyed("s", "orders", vec![Value::Int(1)]).group_key()
+        );
+    }
+
+    #[test]
+    fn group_key_distinguishes_sources() {
+        assert_ne!(
+            keyed("a", "t", vec![Value::Int(1)]).group_key(),
+            keyed("b", "t", vec![Value::Int(1)]).group_key()
+        );
+    }
+
+    #[test]
+    fn group_key_is_unambiguous_across_field_boundaries() {
+        // "ab" + "c" must not collide with "a" + "bc".
+        let mut x = keyed("ab", "c", vec![]);
+        let mut y = keyed("a", "bc", vec![]);
+        x.namespace = String::new();
+        y.namespace = String::new();
+        assert_ne!(x.group_key(), y.group_key());
+    }
+
+    #[test]
+    fn group_key_distinguishes_value_types() {
+        assert_ne!(
+            keyed("s", "t", vec![Value::Int(1)]).group_key(),
+            keyed("s", "t", vec![Value::Text("1".into())]).group_key()
+        );
+    }
+
+    #[test]
+    fn group_key_canonicalizes_nan_and_negative_zero() {
+        let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);
+        assert_eq!(
+            keyed("s", "t", vec![Value::Float(nan_a)]).group_key(),
+            keyed("s", "t", vec![Value::Float(f64::NAN)]).group_key()
+        );
+        assert_eq!(
+            keyed("s", "t", vec![Value::Float(-0.0)]).group_key(),
+            keyed("s", "t", vec![Value::Float(0.0)]).group_key()
+        );
+    }
+
+    #[test]
+    fn source_id_display() {
+        assert_eq!(SourceId::from("pg-main").to_string(), "pg-main");
+    }
+}

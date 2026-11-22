@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/testkit", "crates/sinks/stdout", "crates/bin/walle"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/omer9564/walle"
+
+[workspace.dependencies]
+walle-core = { path = "crates/core" }
+walle-testkit = { path = "crates/testkit" }
+walle-sink-stdout = { path = "crates/sinks/stdout" }
+async-trait = "0.1.92"
+base64 = "0.23.1"
+blake3 = "1.8.7"
+bytes = "1.12.2"
+clap = { version = "4.6.9", features = ["derive", "env"] }
+futures = "0.3.34"
+proptest = "1.12.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "signal"] }
+tokio-util = "0.7.20"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
