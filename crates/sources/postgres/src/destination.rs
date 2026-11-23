@@ -1,9 +1,12 @@
 //! The etl destination that appends replication events to walle's log.
 
 use std::{
-    collections::{BTreeSet, HashMap},
-    sync::{Arc, Mutex, PoisonError},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    collections::{BTreeSet, HashMap, VecDeque},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use etl::{
@@ -17,7 +20,13 @@ use etl::{
     event::Event,
     schema::{ReplicatedTableSchema, SnapshotId, TableId},
 };
+use futures::{
+    FutureExt as _, StreamExt as _,
+    future::{BoxFuture, Shared},
+    stream::FuturesUnordered,
+};
 use opentelemetry::{KeyValue, metrics::MeterProvider as _};
+use tokio::task::JoinSet;
 use walle_core::{
     Change, SourceId, Txn,
     emit::Emitter,
@@ -85,9 +94,11 @@ impl Recorder {
         );
     }
 
-    /// A batch reached `write_events`: each change's age since the source commit. Recorded at
-    /// receipt, so an etl retry of a failed batch records it again.
+    /// A batch reached `write_events`: each change's age since the source commit, and the batch's
+    /// fill span. Recorded at receipt, so an etl retry of a failed batch records it again.
     fn received<'a>(&self, changes: impl IntoIterator<Item = &'a Change>) {
+        let mut oldest = i64::MAX;
+        let mut newest = i64::MIN;
         let now_micros = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
@@ -97,10 +108,15 @@ impl Recorder {
             self.metrics
                 .receive_latency
                 .record(micros as f64 / 1_000_000.0, &self.source);
+            oldest = oldest.min(txn.commit_ts);
+            newest = newest.max(txn.commit_ts);
+        }
+        if let Some(span) = fill_span(oldest, newest) {
+            self.metrics.batch_fill.record(span, &self.source);
         }
     }
 
-    /// A batch of `changes` was emitted durably.
+    /// A batch of `changes` became durable.
     fn emitted(&self, changes: usize) {
         self.metrics.changes.add(changes as u64, &self.source);
         self.metrics
@@ -108,7 +124,8 @@ impl Recorder {
             .record(changes as f64, &self.source);
     }
 
-    /// Convert, register and emit time of one batch, successful or not.
+    /// Time from receipt until one batch was durable (or failed): convert, register schemas and
+    /// the emit, including any wait behind earlier in-flight emits.
     fn finished(&self, started: Instant) {
         self.metrics
             .batch_duration
@@ -116,8 +133,129 @@ impl Recorder {
     }
 }
 
-/// Converts each streamed batch into changes, emits them, and reports the batch `Durable` only
-/// after the emit returned `Ok`, so etl never advances its slot past changes the log lacks.
+/// The batch fill time in seconds: newest minus oldest commit timestamp (microseconds). `None`
+/// when no change carried a timestamp (`oldest > newest`).
+fn fill_span(oldest: i64, newest: i64) -> Option<f64> {
+    (oldest <= newest).then(|| newest.saturating_sub(oldest) as f64 / 1_000_000.0)
+}
+
+/// One dispatched write's emit, shared by every result that waits for it. Resolves once the
+/// batch is durable or failed.
+type Emitted = Shared<BoxFuture<'static, Result<(), Arc<LogError>>>>;
+
+/// Reports a streaming write's result to etl.
+pub(crate) type Reply = Box<dyn FnOnce(EtlResult<DestinationWriteStatus>) + Send>;
+
+/// The emits dispatched but not yet known durable, and the result policy's state. Shared by
+/// every clone of a destination and across the pipelines of one source run, so a new pipeline
+/// first settles what the last one left in flight.
+#[derive(Default)]
+pub(crate) struct InFlight {
+    /// Dispatched emits by write sequence number, oldest first. An entry leaves once it resolved
+    /// `Ok` and is at the front; a failed one stays until the drain before the next write.
+    writes: Mutex<VecDeque<(u64, Emitted)>>,
+    next_seq: AtomicU64,
+    /// A result reported an error: the next write first waits for every emit, then resets the
+    /// emitter.
+    failed: AtomicBool,
+    /// Consecutive results reported `Accepted`.
+    accepted_in_a_row: AtomicU32,
+    /// The tasks that report results.
+    results: Mutex<JoinSet<()>>,
+}
+
+impl InFlight {
+    /// Make the next write drain and reset first, as after a reported error.
+    pub(crate) fn require_reset(&self) {
+        self.failed.store(true, Ordering::SeqCst);
+    }
+
+    fn writes(&self) -> std::sync::MutexGuard<'_, VecDeque<(u64, Emitted)>> {
+        self.writes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn up_to(&self, seq: u64) -> Vec<Emitted> {
+        self.writes()
+            .iter()
+            .filter(|(s, _)| *s <= seq)
+            .map(|(_, w)| w.clone())
+            .collect()
+    }
+
+    fn all(&self) -> Vec<Emitted> {
+        self.writes().iter().map(|(_, w)| w.clone()).collect()
+    }
+
+    /// Drop the leading writes that resolved `Ok`.
+    fn prune(&self) {
+        let mut writes = self.writes();
+        while let Some((_, front)) = writes.front() {
+            if !matches!(front.clone().now_or_never(), Some(Ok(()))) {
+                break;
+            }
+            writes.pop_front();
+        }
+    }
+
+    fn spawn_result(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let mut results = self.results.lock().unwrap_or_else(PoisonError::into_inner);
+        while results.try_join_next().is_some() {}
+        results.spawn(task);
+    }
+
+    /// Decide write `seq`'s result (see [`WalleDestination::submit`]).
+    async fn settle(
+        &self,
+        seq: u64,
+        durability: WriteEventsDurability,
+        max_in_flight: u32,
+    ) -> EtlResult<DestinationWriteStatus> {
+        let defer = durability == WriteEventsDurability::MayDefer
+            && self.accepted_in_a_row.load(Ordering::SeqCst) + 1 < max_in_flight;
+        let unresolved = if defer { max_in_flight as usize - 1 } else { 0 };
+        let status = match wait_until_unresolved(self.up_to(seq), unresolved).await {
+            Err(e) => {
+                self.failed.store(true, Ordering::SeqCst);
+                self.accepted_in_a_row.store(0, Ordering::SeqCst);
+                Err(emit_error(&e))
+            }
+            Ok(()) if defer => {
+                self.accepted_in_a_row.fetch_add(1, Ordering::SeqCst);
+                Ok(DestinationWriteStatus::Accepted)
+            }
+            Ok(()) => {
+                self.accepted_in_a_row.store(0, Ordering::SeqCst);
+                Ok(DestinationWriteStatus::Durable)
+            }
+        };
+        self.prune();
+        status
+    }
+}
+
+/// Wait until at most `unresolved` of `writes` are still in flight; `Err` as soon as one failed.
+async fn wait_until_unresolved(
+    writes: Vec<Emitted>,
+    unresolved: usize,
+) -> Result<(), Arc<LogError>> {
+    let mut pending: FuturesUnordered<Emitted> = writes.into_iter().collect();
+    while pending.len() > unresolved {
+        if let Some(Err(e)) = pending.next().await {
+            return Err(e);
+        }
+    }
+    for write in pending.iter() {
+        if let Some(Err(e)) = write.clone().now_or_never() {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Converts each streamed batch into changes and dispatches its emit, reporting the result to
+/// etl once the result policy allows (see [`WalleDestination::submit`]). `Durable` is only ever
+/// reported once this write and every earlier one are in the log, so etl never advances its slot
+/// past changes the log lacks.
 #[derive(Clone)]
 pub(crate) struct WalleDestination {
     source_id: SourceId,
@@ -136,6 +274,11 @@ pub(crate) struct WalleDestination {
     /// are registered with the fact `"fallback": true` (see [`crate::union`]).
     text_fallback: Arc<HashMap<TableId, BTreeSet<String>>>,
     recorder: Recorder,
+    in_flight: Arc<InFlight>,
+    /// Most writes whose emits may be unresolved, and most results in a row not yet durable.
+    max_in_flight: u32,
+    /// How long [`Destination::shutdown`] waits for in-flight emits.
+    drain_timeout: Duration,
 }
 
 impl WalleDestination {
@@ -153,7 +296,30 @@ impl WalleDestination {
             current: Arc::new(Mutex::new(HashMap::new())),
             open_txn: Arc::new(Mutex::new(None)),
             text_fallback: Arc::default(),
+            in_flight: Arc::default(),
+            max_in_flight: 1,
+            drain_timeout: Duration::from_millis(
+                etl::config::PipelineConfig::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
+            ),
         }
+    }
+
+    /// At most `max_in_flight` (at least 1) writes in flight; 1 reports every write `Durable`
+    /// after its own emit.
+    pub(crate) fn with_max_in_flight(mut self, max_in_flight: u32) -> Self {
+        self.max_in_flight = max_in_flight.max(1);
+        self
+    }
+
+    /// Share `in_flight` with earlier destinations of the same emitter.
+    pub(crate) fn with_in_flight(mut self, in_flight: Arc<InFlight>) -> Self {
+        self.in_flight = in_flight;
+        self
+    }
+
+    pub(crate) fn with_drain_timeout(mut self, drain_timeout: Duration) -> Self {
+        self.drain_timeout = drain_timeout;
+        self
     }
 
     pub(crate) fn with_recorder(mut self, recorder: Recorder) -> Self {
@@ -260,28 +426,86 @@ impl WalleDestination {
         Ok(())
     }
 
-    /// Convert, register schemas, emit; `Durable` only once the emit returned `Ok`. A batch with
-    /// changes runs in span `walle.source.batch`; when that span is sampled, each change carries
+    /// Dispatch one streaming write and report its result through `reply`.
+    ///
+    /// Inline, in order: after a reported error, wait for every in-flight emit and reset the
+    /// emitter (any later write is etl's replay from its last durable checkpoint, and each
+    /// partition holds a prefix of the dispatched batches, so replay dedupe skips exactly what
+    /// landed); convert; register schemas; dispatch the emit. Then a task reports write `k`:
+    ///
+    /// - `RequireDurable` (including an empty barrier): once every write up to `k` is durable,
+    ///   `Durable`.
+    /// - `MayDefer`, while fewer than `max_in_flight - 1` results in a row were `Accepted`: once at
+    ///   most `max_in_flight - 1` writes up to `k` are unresolved, `Accepted`. Otherwise as
+    ///   `RequireDurable`. This bounds both in-flight batches and ack staleness to `max_in_flight`.
+    /// - `Err` as soon as any write up to `k` failed.
+    pub(crate) async fn submit(
+        &self,
+        events: Vec<Event>,
+        durability: WriteEventsDurability,
+        reply: Reply,
+    ) {
+        self.recover().await;
+        let seq = self.in_flight.next_seq.fetch_add(1, Ordering::SeqCst);
+        if let Err(e) = self.dispatch(&events, seq).await {
+            self.in_flight.require_reset();
+            self.in_flight.accepted_in_a_row.store(0, Ordering::SeqCst);
+            reply(Err(e));
+            return;
+        }
+        let in_flight = Arc::clone(&self.in_flight);
+        let max_in_flight = self.max_in_flight;
+        self.in_flight.spawn_result(async move {
+            let status = in_flight.settle(seq, durability, max_in_flight).await;
+            reply(status);
+        });
+    }
+
+    /// After a reported error, wait for every in-flight emit, then reset the emitter.
+    async fn recover(&self) {
+        if !self.in_flight.failed.load(Ordering::SeqCst) {
+            return;
+        }
+        // Results of an earlier pipeline that went away are never reported.
+        drop(std::mem::take(
+            &mut *self
+                .in_flight
+                .results
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        ));
+        futures::future::join_all(self.in_flight.all()).await;
+        self.emitter.reset();
+        self.in_flight.writes().clear();
+        self.in_flight.accepted_in_a_row.store(0, Ordering::SeqCst);
+        self.in_flight.failed.store(false, Ordering::SeqCst);
+    }
+
+    /// Convert, register schemas and dispatch the emit as write `seq`. A batch with changes runs
+    /// in span `walle.source.batch` (its emit too); when that span is sampled, each change carries
     /// its `traceparent`.
-    async fn write(&self, events: &[Event]) -> EtlResult<DestinationWriteStatus> {
+    async fn dispatch(&self, events: &[Event], seq: u64) -> EtlResult<()> {
         let started = Instant::now();
         let changes = self.convert(events);
         if changes.is_empty() {
-            return Ok(DestinationWriteStatus::Durable);
+            return Ok(());
         }
         let span = tracing::info_span!(
             "walle.source.batch",
             source = %self.source_id,
             events = changes.len()
         );
-        self.write_changes(changes, started).instrument(span).await
+        self.dispatch_changes(changes, started, seq)
+            .instrument(span)
+            .await
     }
 
-    async fn write_changes(
+    async fn dispatch_changes(
         &self,
         mut changes: Vec<(Change, &ReplicatedTableSchema)>,
         started: Instant,
-    ) -> EtlResult<DestinationWriteStatus> {
+        seq: u64,
+    ) -> EtlResult<()> {
         // One check per batch; an unsampled batch allocates nothing per change.
         if let Some(traceparent) = current_traceparent() {
             for (change, _) in &mut changes {
@@ -290,18 +514,74 @@ impl WalleDestination {
         }
         self.recorder.received(changes.iter().map(|(c, _)| c));
         let count = changes.len();
-        let result = match self.stamp_versions(&mut changes).await {
-            Ok(()) => {
-                let changes = changes.into_iter().map(|(c, _)| c).collect();
-                self.emitter.emit(changes).await.map_err(emit_error)
-            }
-            Err(e) => Err(schema_error(e)),
-        };
-        if result.is_ok() {
-            self.recorder.emitted(count);
+        if let Err(e) = self.stamp_versions(&mut changes).await {
+            self.recorder.finished(started);
+            return Err(schema_error(e));
         }
-        self.recorder.finished(started);
-        result.map(|()| DestinationWriteStatus::Durable)
+        let emit = self
+            .emitter
+            .dispatch(changes.into_iter().map(|(c, _)| c).collect());
+        let recorder = self.recorder.clone();
+        let task = tokio::spawn(
+            async move {
+                let result = emit.await;
+                if result.is_ok() {
+                    recorder.emitted(count);
+                }
+                recorder.finished(started);
+                result.map_err(Arc::new)
+            }
+            .in_current_span(),
+        );
+        let emitted = async move {
+            task.await
+                .unwrap_or_else(|e| Err(Arc::new(LogError::Backend(Box::new(e)))))
+        }
+        .boxed()
+        .shared();
+        self.in_flight.writes().push_back((seq, emitted));
+        Ok(())
+    }
+
+    /// Wait up to `bound` for every in-flight emit and the results waiting on them; then stop
+    /// reporting, so a write unresolved at the bound is never reported.
+    pub(crate) async fn shutdown_within(&self, bound: Duration) -> EtlResult<()> {
+        let writes = self.in_flight.all();
+        let mut results = std::mem::take(
+            &mut *self
+                .in_flight
+                .results
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let drained = tokio::time::timeout(bound, async {
+            futures::future::join_all(writes).await;
+            while results.join_next().await.is_some() {}
+        })
+        .await;
+        if drained.is_err() {
+            tracing::warn!(
+                source = %self.source_id,
+                "log emits still in flight at shutdown; they are not acknowledged and replay on restart"
+            );
+        }
+        results.abort_all();
+        Ok(())
+    }
+
+    /// Submit `events` as a required-durable write and wait for its result.
+    #[cfg(test)]
+    async fn write<const N: usize>(&self, events: [Event; N]) -> EtlResult<DestinationWriteStatus> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.submit(
+            events.into(),
+            WriteEventsDurability::RequireDurable,
+            Box::new(move |result| {
+                let _ = tx.send(result);
+            }),
+        )
+        .await;
+        rx.await.expect("result reported")
     }
 }
 
@@ -314,10 +594,11 @@ fn schema_error(err: SchemaError) -> EtlError {
     )
 }
 
-fn emit_error(err: LogError) -> EtlError {
-    // A backend failure is transient (etl retries); fencing and the rest need intervention.
+fn emit_error(err: &LogError) -> EtlError {
+    // A backend failure, and an append skipped behind one, are transient (etl retries); fencing
+    // and the rest need intervention.
     let kind = match err {
-        LogError::Backend(_) => ErrorKind::DestinationConnectionFailed,
+        LogError::Backend(_) | LogError::Poisoned { .. } => ErrorKind::DestinationConnectionFailed,
         _ => ErrorKind::DestinationError,
     };
     etl_error!(kind, "Appending changes to the walle log failed", err)
@@ -360,20 +641,27 @@ impl Destination for WalleDestination {
     async fn write_events(
         &self,
         events: Vec<Event>,
-        _durability: WriteEventsDurability,
+        durability: WriteEventsDurability,
         async_result: WriteEventsResult,
     ) -> EtlResult<()> {
-        // Every write is made durable before it is reported, so an empty `RequireDurable`
-        // barrier has no outstanding work and completes immediately.
-        let result = self.write(&events).await;
-        async_result.send(result);
+        self.submit(
+            events,
+            durability,
+            Box::new(move |result| async_result.send(result)),
+        )
+        .await;
         Ok(())
+    }
+
+    async fn shutdown(&self) -> EtlResult<()> {
+        self.shutdown_within(self.drain_timeout).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use etl::{
@@ -443,12 +731,13 @@ mod tests {
     #[derive(Default)]
     struct Capture(Mutex<Vec<Change>>);
 
-    #[async_trait]
     impl Emitter for Capture {
-        async fn emit(&self, batch: Vec<Change>) -> Result<(), LogError> {
+        fn dispatch(&self, batch: Vec<Change>) -> walle_core::emit::EmitFuture {
             self.0.lock().unwrap().extend(batch);
-            Ok(())
+            Box::pin(async { Ok(()) })
         }
+
+        fn reset(&self) {}
     }
 
     fn table(id: u32, name: &str, columns: &[&str]) -> ReplicatedTableSchema {
@@ -489,14 +778,14 @@ mod tests {
         let users = table(1, "users", &["id", "name"]);
         let orders = table(2, "orders", &["id"]);
 
-        dest.write(&[insert(&users, 10), insert(&users, 11), insert(&orders, 12)])
+        dest.write([insert(&users, 10), insert(&users, 11), insert(&orders, 12)])
             .await
             .unwrap();
-        dest.write(&[insert(&users, 20), insert(&orders, 21)])
+        dest.write([insert(&users, 20), insert(&orders, 21)])
             .await
             .unwrap();
         // A truncate of a known table reuses its version too.
-        dest.write(&[Event::Truncate(TruncateEvent {
+        dest.write([Event::Truncate(TruncateEvent {
             commit_lsn: PgLsn::from(30),
             tx_ordinal: 0,
             options: 0,
@@ -532,7 +821,7 @@ mod tests {
         )]));
         let users = table(1, "users", &["id", "name"]);
         let orders = table(2, "orders", &["id", "name"]);
-        dest.write(&[insert(&users, 10), insert(&orders, 11)])
+        dest.write([insert(&users, 10), insert(&orders, 11)])
             .await
             .unwrap();
 
@@ -567,7 +856,7 @@ mod tests {
         inner.snapshot_id = SnapshotId::new(PgLsn::from(50), PgLsn::from(49));
         after = ReplicatedTableSchema::all(Arc::new(inner));
 
-        dest.write(&[insert(&before, 10), insert(&after, 60)])
+        dest.write([insert(&before, 10), insert(&after, 60)])
             .await
             .unwrap();
 
@@ -594,10 +883,10 @@ mod tests {
         inner.snapshot_id = SnapshotId::new(PgLsn::from(15), PgLsn::from(14));
         b = ReplicatedTableSchema::all(Arc::new(inner));
 
-        dest.write(&[insert(&a, 10), insert(&a, 11), insert(&b, 20)])
+        dest.write([insert(&a, 10), insert(&a, 11), insert(&b, 20)])
             .await
             .unwrap();
-        dest.write(&[insert(&b, 21), insert(&a, 30), insert(&a, 31)])
+        dest.write([insert(&b, 21), insert(&a, 30), insert(&a, 31)])
             .await
             .unwrap();
 
@@ -626,6 +915,13 @@ mod tests {
                 (2, Position::postgres(20, 0), Position::postgres(20, 0)),
             ]
         );
+    }
+
+    #[test]
+    fn fill_span_is_newest_minus_oldest_commit() {
+        assert_eq!(fill_span(1_000_000, 1_030_000), Some(0.03));
+        assert_eq!(fill_span(5, 5), Some(0.0));
+        assert_eq!(fill_span(i64::MAX, i64::MIN), None);
     }
 
     #[tokio::test]
@@ -663,9 +959,9 @@ mod tests {
                 timestamp,
             }),
         ];
-        dest.write(&events).await.unwrap();
+        dest.write(events).await.unwrap();
         // Nothing to convert: not a batch.
-        dest.write(&[]).await.unwrap();
+        dest.write([]).await.unwrap();
 
         let snap = metrics.collect().await;
         let src = [("source", "src")];
@@ -722,11 +1018,12 @@ mod tests {
     #[tokio::test]
     async fn repeat_registration_and_failed_emit_are_not_counted() {
         struct Failing;
-        #[async_trait]
         impl Emitter for Failing {
-            async fn emit(&self, _: Vec<Change>) -> Result<(), LogError> {
-                Err(LogError::Backend("down".into()))
+            fn dispatch(&self, _: Vec<Change>) -> walle_core::emit::EmitFuture {
+                Box::pin(async { Err(LogError::Backend("down".into())) })
             }
+
+            fn reset(&self) {}
         }
         let metrics = walle_telemetry::testing::MetricsCapture::new();
         let registry = Registry::new(false);
@@ -735,10 +1032,10 @@ mod tests {
             || Recorder::new(SourceMetrics::new(&metrics.meter()), &SourceId::from("src"));
         // First start registers; a second destination (re-seed) finds it registered.
         let first = destination(&registry, &Arc::new(Capture::default())).with_recorder(recorder());
-        first.write(&[insert(&users, 10)]).await.unwrap();
+        first.write([insert(&users, 10)]).await.unwrap();
         let again = WalleDestination::new(SourceId::from("src"), Arc::new(Failing), registry)
             .with_recorder(recorder());
-        again.write(&[insert(&users, 11)]).await.unwrap_err();
+        again.write([insert(&users, 11)]).await.unwrap_err();
 
         let snap = metrics.collect().await;
         let src = [("source", "src")];
@@ -758,15 +1055,19 @@ mod tests {
     /// emitted changes and the finished spans.
     async fn traced_write(ratio: f64) -> (Vec<Change>, Vec<walle_telemetry::testing::SpanData>) {
         let traces = walle_telemetry::testing::TraceCapture::new(ratio);
+        // With a single registered dispatcher, tracing computes a callsite's interest from the
+        // global default only, so a test on another thread hitting the batch span first would
+        // cache it as disabled. A second live dispatcher makes it consult every one.
+        let _second = tracing::Dispatch::new(traces.subscriber());
         let _guard = tracing::subscriber::set_default(traces.subscriber());
         let registry = Registry::new(false);
         let capture = Arc::new(Capture::default());
         let dest = destination(&registry, &capture);
         let users = table(1, "users", &["id"]);
-        dest.write(&[insert(&users, 10), insert(&users, 11)])
+        dest.write([insert(&users, 10), insert(&users, 11)])
             .await
             .unwrap();
-        dest.write(&[insert(&users, 20), insert(&users, 21)])
+        dest.write([insert(&users, 20), insert(&users, 21)])
             .await
             .unwrap();
         let changes = capture.0.lock().unwrap().clone();
@@ -818,11 +1119,223 @@ mod tests {
         let dest = destination(&registry, &capture);
 
         let err = dest
-            .write(&[insert(&table(1, "users", &["id"]), 10)])
+            .write([insert(&table(1, "users", &["id"]), 10)])
             .await
             .unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::DestinationConnectionFailed);
         assert!(capture.0.lock().unwrap().is_empty());
+    }
+
+    type Release = tokio::sync::oneshot::Sender<Result<(), LogError>>;
+
+    /// Holds every dispatched emit until the test releases it with a result.
+    #[derive(Default)]
+    struct Held {
+        pending: Mutex<Vec<Option<Release>>>,
+        resets: AtomicUsize,
+    }
+
+    impl Held {
+        fn dispatched(&self) -> usize {
+            self.pending.lock().unwrap().len()
+        }
+
+        fn release(&self, index: usize, result: Result<(), LogError>) {
+            let tx = self.pending.lock().unwrap()[index]
+                .take()
+                .expect("released once");
+            tx.send(result).expect("emit still awaited");
+        }
+    }
+
+    impl Emitter for Held {
+        fn dispatch(&self, _batch: Vec<Change>) -> walle_core::emit::EmitFuture {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.pending.lock().unwrap().push(Some(tx));
+            Box::pin(async move { rx.await.expect("released") })
+        }
+
+        fn reset(&self) {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    type Reply = tokio::sync::oneshot::Receiver<EtlResult<DestinationWriteStatus>>;
+
+    fn held(max_in_flight: u32) -> (WalleDestination, Arc<Held>) {
+        let emitter = Arc::new(Held::default());
+        let dest =
+            WalleDestination::new(SourceId::from("src"), emitter.clone(), Registry::new(false))
+                .with_max_in_flight(max_in_flight);
+        (dest, emitter)
+    }
+
+    async fn submit(
+        dest: &WalleDestination,
+        events: Vec<Event>,
+        durability: WriteEventsDurability,
+    ) -> Reply {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        dest.submit(
+            events,
+            durability,
+            Box::new(move |result| {
+                let _ = tx.send(result);
+            }),
+        )
+        .await;
+        rx
+    }
+
+    /// `reply` is still unsent after a short wait.
+    async fn assert_pending(reply: &mut Reply) {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            matches!(
+                reply.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "result sent early"
+        );
+    }
+
+    async fn status(reply: Reply) -> DestinationWriteStatus {
+        tokio::time::timeout(Duration::from_secs(5), reply)
+            .await
+            .expect("result within 5s")
+            .expect("result sent")
+            .expect("write succeeded")
+    }
+
+    fn users_insert(lsn: u64) -> Vec<Event> {
+        vec![insert(&table(1, "users", &["id"]), lsn)]
+    }
+
+    #[tokio::test]
+    async fn max_in_flight_one_reports_durable_after_each_emit() {
+        let (dest, emitter) = held(1);
+        for (i, lsn) in [10, 20].into_iter().enumerate() {
+            let mut reply = submit(&dest, users_insert(lsn), WriteEventsDurability::MayDefer).await;
+            assert_eq!(emitter.dispatched(), i + 1, "dispatched before the result");
+            assert_pending(&mut reply).await;
+            emitter.release(i, Ok(()));
+            assert_eq!(status(reply).await, DestinationWriteStatus::Durable);
+        }
+    }
+
+    #[tokio::test]
+    async fn max_in_flight_two_accepts_then_requires_durable() {
+        let (dest, emitter) = held(2);
+        let mut statuses = Vec::new();
+        for round in 0..2 {
+            let first = round * 2;
+            // Accepted while its emit is still in flight.
+            let reply = submit(&dest, users_insert(10), WriteEventsDurability::MayDefer).await;
+            statuses.push(status(reply).await);
+            // The next is Durable, and only once both emits resolved.
+            let mut reply = submit(&dest, users_insert(20), WriteEventsDurability::MayDefer).await;
+            assert_pending(&mut reply).await;
+            emitter.release(first + 1, Ok(()));
+            assert_pending(&mut reply).await;
+            emitter.release(first, Ok(()));
+            statuses.push(status(reply).await);
+        }
+        use DestinationWriteStatus::{Accepted, Durable};
+        assert_eq!(statuses, [Accepted, Durable, Accepted, Durable]);
+    }
+
+    #[tokio::test]
+    async fn require_durable_waits_for_all_in_flight() {
+        let (dest, emitter) = held(4);
+        for lsn in [10, 20] {
+            let reply = submit(&dest, users_insert(lsn), WriteEventsDurability::MayDefer).await;
+            assert_eq!(status(reply).await, DestinationWriteStatus::Accepted);
+        }
+        // An empty barrier covers both accepted writes.
+        let mut reply = submit(&dest, vec![], WriteEventsDurability::RequireDurable).await;
+        assert_pending(&mut reply).await;
+        emitter.release(0, Ok(()));
+        assert_pending(&mut reply).await;
+        emitter.release(1, Ok(()));
+        assert_eq!(status(reply).await, DestinationWriteStatus::Durable);
+    }
+
+    #[tokio::test]
+    async fn write_after_reported_error_drains_and_resets() {
+        let (dest, emitter) = held(2);
+        let reply = submit(&dest, users_insert(10), WriteEventsDurability::MayDefer).await;
+        assert_eq!(status(reply).await, DestinationWriteStatus::Accepted);
+        let reply = submit(&dest, users_insert(20), WriteEventsDurability::MayDefer).await;
+        emitter.release(
+            1,
+            Err(LogError::Poisoned {
+                writer: "reader:src".into(),
+            }),
+        );
+        let err = tokio::time::timeout(Duration::from_secs(5), reply)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DestinationConnectionFailed);
+
+        // etl's replay: nothing is dispatched until the first emit resolved and the emitter reset.
+        let (tx, reply) = tokio::sync::oneshot::channel();
+        let replay = tokio::spawn({
+            let dest = dest.clone();
+            async move {
+                dest.submit(
+                    users_insert(10),
+                    WriteEventsDurability::RequireDurable,
+                    Box::new(move |result| {
+                        let _ = tx.send(result);
+                    }),
+                )
+                .await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(emitter.dispatched(), 2);
+        assert_eq!(emitter.resets.load(Ordering::SeqCst), 0);
+        emitter.release(0, Err(LogError::Backend("down".into())));
+        tokio::time::timeout(Duration::from_secs(5), replay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(emitter.resets.load(Ordering::SeqCst), 1);
+        assert_eq!(emitter.dispatched(), 3);
+        emitter.release(2, Ok(()));
+        assert_eq!(status(reply).await, DestinationWriteStatus::Durable);
+    }
+
+    #[tokio::test]
+    async fn shutdown_never_reports_unresolved_writes() {
+        // An emit that resolves within the drain bound is reported.
+        let (dest, emitter) = held(1);
+        let reply = submit(&dest, users_insert(10), WriteEventsDurability::MayDefer).await;
+        let shutdown = tokio::spawn({
+            let dest = dest.clone();
+            async move { dest.shutdown_within(Duration::from_secs(5)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        emitter.release(0, Ok(()));
+        assert_eq!(status(reply).await, DestinationWriteStatus::Durable);
+        shutdown.await.unwrap().unwrap();
+
+        // One still in flight at the bound is never reported.
+        let (dest, emitter) = held(1);
+        let reply = submit(&dest, users_insert(10), WriteEventsDurability::MayDefer).await;
+        dest.shutdown_within(Duration::from_millis(50))
+            .await
+            .unwrap();
+        let _ = emitter.pending.lock().unwrap()[0].take();
+        let received = tokio::time::timeout(Duration::from_secs(5), reply)
+            .await
+            .expect("result channel closed");
+        assert!(
+            !matches!(received, Ok(Ok(DestinationWriteStatus::Durable))),
+            "{received:?}"
+        );
     }
 }

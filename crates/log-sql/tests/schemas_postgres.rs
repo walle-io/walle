@@ -155,7 +155,7 @@ async fn shares_migrations_with_pg_log() {
 
     let url = fresh_db(&pg).await;
     let log = PgLog::connect(&url, 2).await.expect("log first");
-    let registry = PgSchemaRegistry::from_pool(log.pool().clone())
+    let registry = PgSchemaRegistry::from_pool(log.read_pool().clone())
         .await
         .expect("registry from the log's pool");
     assert_eq!(
@@ -168,7 +168,7 @@ async fn shares_migrations_with_pg_log() {
     );
     // The pool's connections keep their default search_path.
     let path: String = sqlx::query_scalar("SHOW search_path")
-        .fetch_one(log.pool())
+        .fetch_one(log.read_pool())
         .await
         .unwrap();
     assert!(!path.split(',').any(|p| p.trim() == "walle"), "{path}");

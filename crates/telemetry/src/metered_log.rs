@@ -1,6 +1,7 @@
 //! A [`LogStore`] wrapper that times appends and commits.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -13,20 +14,69 @@ use walle_core::log::{
 
 use crate::LogMetrics;
 
+/// Appended ranges awaiting their first read, per partition, at most this many; the oldest are
+/// dropped beyond it (a log nobody reads in this process must not grow without bound).
+const PENDING_VISIBLE: usize = 4096;
+
+/// Appended ranges of one partition awaiting their first read, as `(end offset, return time)`
+/// kept sorted by end offset, so the front is the minimum. Concurrent appends to a partition
+/// commit in offset order but can return, and reach [`Pending::push`], in another order.
+#[derive(Default)]
+struct Pending(VecDeque<(u64, Instant)>);
+
+impl Pending {
+    fn push(&mut self, end: u64, at: Instant) {
+        if self.0.len() >= PENDING_VISIBLE {
+            self.0.pop_front();
+        }
+        // Almost always the newest: scan from the back.
+        let index = self
+            .0
+            .iter()
+            .rposition(|(e, _)| *e <= end)
+            .map_or(0, |i| i + 1);
+        self.0.insert(index, (end, at));
+    }
+
+    /// Removes every entry with end offset at most `visible`, returning their return times.
+    fn pop_visible(&mut self, visible: u64) -> Vec<Instant> {
+        let mut popped = Vec::new();
+        while let Some(&(end, at)) = self.0.front() {
+            if end > visible {
+                break;
+            }
+            self.0.pop_front();
+            popped.push(at);
+        }
+        popped
+    }
+}
+
 /// Wraps a [`LogStore`]: `append` and `commit` are timed (`outcome` `ok`/`error`) and appended
-/// changes counted; every other method delegates untouched.
+/// changes counted; `read` records `walle.log.visible.latency` for appends made through this
+/// wrapper; every other method delegates untouched.
+///
+/// The visible latency is stamped when the inner append returns, so it can be a little short
+/// (the commit happened earlier). The other way round, a read can return the range before the
+/// stamp: `PgLog` wakes waiters in this process directly at commit, just before its append
+/// returns, and a woken worker's read may win that race. Such a range is not yet pending, so its
+/// sample is recorded at the next read past it instead (or, if none, never), which overstates it.
 pub struct MeteredLog {
     inner: Arc<dyn LogStore>,
     metrics: LogMetrics,
+    /// Per partition: the end offset (exclusive) and return time of appends not yet read.
+    pending: Vec<Mutex<Pending>>,
     ok: [KeyValue; 1],
     error: [KeyValue; 1],
 }
 
 impl MeteredLog {
     pub fn new(inner: Arc<dyn LogStore>, metrics: LogMetrics) -> Self {
+        let pending = (0..inner.partitions()).map(|_| Mutex::default()).collect();
         Self {
             inner,
             metrics,
+            pending,
             ok: [KeyValue::new("outcome", "ok")],
             error: [KeyValue::new("outcome", "error")],
         }
@@ -60,6 +110,8 @@ impl LogStore for MeteredLog {
             .append(lease, partition, batch)
             .instrument(span)
             .await;
+        // Stamped first, before any recording, to keep the visible latency honest.
+        let returned = Instant::now();
         self.metrics
             .append_duration
             .record(started.elapsed().as_secs_f64(), self.attributes(&result));
@@ -68,6 +120,10 @@ impl LogStore for MeteredLog {
             let appended = range.end.0.saturating_sub(range.start.0);
             if appended > 0 {
                 self.metrics.append_changes.add(appended, &[]);
+                if let Some(pending) = self.pending.get(partition as usize) {
+                    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    pending.push(range.end.0, returned);
+                }
             }
         }
         result
@@ -79,7 +135,22 @@ impl LogStore for MeteredLog {
         from: Offset,
         max: usize,
     ) -> Result<Vec<LogEntry>, LogError> {
-        self.inner.read(partition, from, max).await
+        let entries = self.inner.read(partition, from, max).await?;
+        if let (Some(last), Some(pending)) = (entries.last(), self.pending.get(partition as usize))
+        {
+            let seen = Instant::now();
+            let visible = last.offset.0 + 1;
+            let popped = pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_visible(visible);
+            for appended in popped {
+                self.metrics
+                    .visible_latency
+                    .record(seen.saturating_duration_since(appended).as_secs_f64(), &[]);
+            }
+        }
+        Ok(entries)
     }
 
     async fn end(&self, partition: u32) -> Result<Offset, LogError> {
@@ -116,5 +187,43 @@ impl LogStore for MeteredLog {
         partition: u32,
     ) -> Result<Option<Offset>, LogError> {
         self.inner.committed(group, partition).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn out_of_order_pushes_pop_by_end_offset() {
+        let now = Instant::now();
+        let mut pending = Pending::default();
+        pending.push(20, now);
+        pending.push(10, now);
+        assert_eq!(pending.pop_visible(10).len(), 1);
+        assert_eq!(pending.pop_visible(10).len(), 0);
+        assert_eq!(pending.pop_visible(20).len(), 1);
+    }
+
+    #[test]
+    fn one_read_pops_every_visible_append() {
+        let now = Instant::now();
+        let mut pending = Pending::default();
+        for end in [3, 6, 9, 12] {
+            pending.push(end, now);
+        }
+        assert_eq!(pending.pop_visible(9).len(), 3);
+        assert_eq!(pending.pop_visible(100).len(), 1);
+    }
+
+    #[test]
+    fn cap_evicts_the_oldest() {
+        let now = Instant::now();
+        let mut pending = Pending::default();
+        for end in 1..=(PENDING_VISIBLE as u64 + 5) {
+            pending.push(end, now);
+        }
+        assert_eq!(pending.0.len(), PENDING_VISIBLE);
+        assert_eq!(pending.0.front().unwrap().0, 6);
     }
 }

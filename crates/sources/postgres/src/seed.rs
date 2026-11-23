@@ -772,10 +772,9 @@ mod etl_parity {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use async_trait::async_trait;
     use etl::{config::PipelineConfig, pipeline::Pipeline, store::PostgresStore};
     use sqlx::{Connection, PgConnection};
-    use walle_core::{Change, SourceId, emit::Emitter, log::LogError};
+    use walle_core::{Change, SourceId, emit::Emitter};
     use walle_testkit::pg::PgContainer;
 
     use super::*;
@@ -783,11 +782,12 @@ mod etl_parity {
 
     struct Discard;
 
-    #[async_trait]
     impl Emitter for Discard {
-        async fn emit(&self, _batch: Vec<Change>) -> Result<(), LogError> {
-            Ok(())
+        fn dispatch(&self, _batch: Vec<Change>) -> walle_core::emit::EmitFuture {
+            Box::pin(async { Ok(()) })
         }
+
+        fn reset(&self) {}
     }
 
     const TABLE: &str = "create table parity(
@@ -857,6 +857,7 @@ mod etl_parity {
                 system_db_url: sys.into(),
                 pipeline_id: "parity".into(),
                 batch_max_fill_ms: 50,
+                max_in_flight: crate::PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,
                 memory_backpressure: None,
             },
             Arc::new(walle_testkit::MemorySchemaRegistry::new()),
@@ -949,22 +950,22 @@ mod internal_tables {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use async_trait::async_trait;
     use etl::store::PostgresStore;
     use sqlx::{Connection, PgConnection};
     use tokio_util::sync::CancellationToken;
-    use walle_core::{Change, SourceId, emit::Emitter, log::LogError, source::Source};
+    use walle_core::{Change, SourceId, emit::Emitter, source::Source};
     use walle_testkit::pg::PgContainer;
 
     use super::*;
 
     struct Discard;
 
-    #[async_trait]
     impl Emitter for Discard {
-        async fn emit(&self, _batch: Vec<Change>) -> Result<(), LogError> {
-            Ok(())
+        fn dispatch(&self, _batch: Vec<Change>) -> walle_core::emit::EmitFuture {
+            Box::pin(async { Ok(()) })
         }
+
+        fn reset(&self) {}
     }
 
     #[tokio::test]
@@ -992,6 +993,7 @@ mod internal_tables {
                 system_db_url: src.clone(),
                 pipeline_id: "loop".into(),
                 batch_max_fill_ms: 50,
+                max_in_flight: crate::PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,
                 memory_backpressure: None,
             },
             Arc::new(walle_testkit::MemorySchemaRegistry::new()),

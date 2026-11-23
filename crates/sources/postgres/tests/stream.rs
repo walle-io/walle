@@ -1,14 +1,20 @@
 //! End to end: a publication in a real Postgres streams through etl into a `PgLog`.
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures::FutureExt as _;
+use futures::future::{BoxFuture, Shared};
 use sqlx::{Connection, PgConnection};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use walle_core::emit::{Emitter, LogEmitter};
-use walle_core::log::{LogError, LogStore, Offset, WriterLease};
+use walle_core::emit::{EmitFuture, Emitter, LogEmitter};
+use walle_core::log::{
+    ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore, Offset, OffsetRange, WriterLease,
+};
 use walle_core::schema::SchemaRegistry;
 use walle_core::source::Source;
 use walle_core::{Change, Op, Row, SourceId, Value};
@@ -93,7 +99,7 @@ async fn streams_insert_update_delete() {
         },
     ));
     let schemas = Arc::new(
-        PgSchemaRegistry::from_pool(log.pool().clone())
+        PgSchemaRegistry::from_pool(log.read_pool().clone())
             .await
             .expect("schema registry"),
     );
@@ -105,6 +111,7 @@ async fn streams_insert_update_delete() {
             system_db_url: sys.clone(),
             pipeline_id: "src".into(),
             batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
+            max_in_flight: PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,
             memory_backpressure: None,
         },
         schemas,
@@ -231,7 +238,7 @@ async fn changes_carry_registered_schema_version() {
 
     let log = Arc::new(PgLog::connect(&sys, PARTITIONS).await.expect("connect log"));
     let schemas = Arc::new(
-        PgSchemaRegistry::from_pool(log.pool().clone())
+        PgSchemaRegistry::from_pool(log.read_pool().clone())
             .await
             .expect("schema registry"),
     );
@@ -250,6 +257,7 @@ async fn changes_carry_registered_schema_version() {
             system_db_url: sys.clone(),
             pipeline_id: "src".into(),
             batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
+            max_in_flight: PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,
             memory_backpressure: None,
         },
         schemas.clone(),
@@ -309,17 +317,39 @@ async fn changes_carry_registered_schema_version() {
         .expect("source run");
 }
 
-/// Holds every emit until a permit is added, so etl cannot confirm what it has read.
+/// Holds every emit until a permit is added, so etl cannot confirm what it has read. Emits pass
+/// the gate one at a time, in dispatch order.
 struct GatedEmitter {
     gate: Arc<Semaphore>,
-    inner: LogEmitter,
+    inner: Arc<LogEmitter>,
+    /// Resolves once the last dispatched emit passed the gate.
+    last: Mutex<Option<Shared<BoxFuture<'static, ()>>>>,
 }
 
-#[async_trait]
 impl Emitter for GatedEmitter {
-    async fn emit(&self, batch: Vec<Change>) -> Result<(), LogError> {
-        self.gate.acquire().await.expect("gate open").forget();
-        self.inner.emit(batch).await
+    fn dispatch(&self, batch: Vec<Change>) -> EmitFuture {
+        let (passed, rx) = tokio::sync::oneshot::channel::<()>();
+        let previous = self
+            .last
+            .lock()
+            .unwrap()
+            .replace(rx.map(drop).boxed().shared());
+        let gate = self.gate.clone();
+        let inner = self.inner.clone();
+        async move {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            gate.acquire().await.expect("gate open").forget();
+            let emit = inner.dispatch(batch);
+            let _ = passed.send(());
+            emit.await
+        }
+        .boxed()
+    }
+
+    fn reset(&self) {
+        self.inner.reset();
     }
 }
 
@@ -342,16 +372,17 @@ async fn slot_stats_reports_lag_and_status() {
     let gate = Arc::new(Semaphore::new(0));
     let emitter = Arc::new(GatedEmitter {
         gate: gate.clone(),
-        inner: LogEmitter::new(
+        inner: Arc::new(LogEmitter::new(
             log.clone(),
             WriterLease {
                 writer: "reader:src".into(),
                 epoch: 1,
             },
-        ),
+        )),
+        last: Mutex::default(),
     });
     let schemas = Arc::new(
-        PgSchemaRegistry::from_pool(log.pool().clone())
+        PgSchemaRegistry::from_pool(log.read_pool().clone())
             .await
             .expect("schema registry"),
     );
@@ -363,6 +394,7 @@ async fn slot_stats_reports_lag_and_status() {
             system_db_url: sys.clone(),
             pipeline_id: "src".into(),
             batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
+            max_in_flight: PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,
             memory_backpressure: None,
         },
         schemas,
@@ -417,4 +449,344 @@ async fn slot_stats_absent_slot_is_none() {
         .await
         .expect("slot stats");
     assert_eq!(stats, None);
+}
+
+/// A log that fails its `fail_at`-th append (counting from 0) once, with a backend error. The
+/// failing append is held until another batch is dispatched (or 5s pass), and records how many
+/// batches were in flight when it failed.
+struct FlakyLog {
+    inner: Arc<PgLog>,
+    calls: AtomicUsize,
+    fail_at: usize,
+    failed: AtomicBool,
+    /// Batches dispatched and not yet resolved, kept by [`Depth`].
+    in_flight: Arc<AtomicUsize>,
+    depth_at_failure: AtomicUsize,
+}
+
+/// Counts the batches dispatched through it that have not resolved yet.
+struct Depth {
+    inner: LogEmitter,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Emitter for Depth {
+    fn dispatch(&self, batch: Vec<Change>) -> EmitFuture {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let emit = self.inner.dispatch(batch);
+        let in_flight = self.in_flight.clone();
+        async move {
+            let result = emit.await;
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            result
+        }
+        .boxed()
+    }
+
+    fn reset(&self) {
+        self.inner.reset();
+    }
+}
+
+#[async_trait]
+impl LogStore for FlakyLog {
+    fn partitions(&self) -> u32 {
+        self.inner.partitions()
+    }
+
+    async fn append(
+        &self,
+        lease: &WriterLease,
+        partition: u32,
+        batch: Vec<Change>,
+    ) -> Result<OffsetRange, LogError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == self.fail_at {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.in_flight.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            self.depth_at_failure
+                .store(self.in_flight.load(Ordering::SeqCst), Ordering::SeqCst);
+            self.failed.store(true, Ordering::SeqCst);
+            return Err(LogError::Backend("injected append failure".into()));
+        }
+        self.inner.append(lease, partition, batch).await
+    }
+
+    async fn read(
+        &self,
+        partition: u32,
+        from: Offset,
+        max: usize,
+    ) -> Result<Vec<LogEntry>, LogError> {
+        self.inner.read(partition, from, max).await
+    }
+
+    async fn end(&self, partition: u32) -> Result<Offset, LogError> {
+        self.inner.end(partition).await
+    }
+
+    async fn wait_for(
+        &self,
+        partition: u32,
+        after: Offset,
+        timeout: Duration,
+    ) -> Result<bool, LogError> {
+        self.inner.wait_for(partition, after, timeout).await
+    }
+
+    async fn commit(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+    ) -> Result<(), LogError> {
+        self.inner.commit(group, lease, partition, next).await
+    }
+
+    async fn committed(
+        &self,
+        group: &ConsumerGroup,
+        partition: u32,
+    ) -> Result<Option<Offset>, LogError> {
+        self.inner.committed(group, partition).await
+    }
+}
+
+/// Every log entry, per partition in offset order.
+async fn read_all(log: &PgLog) -> Vec<Vec<Change>> {
+    let mut partitions = Vec::new();
+    for partition in 0..PARTITIONS {
+        let mut changes = Vec::new();
+        loop {
+            let entries = log
+                .read(partition, Offset(changes.len() as u64), 1_000)
+                .await
+                .expect("read log");
+            if entries.is_empty() {
+                break;
+            }
+            changes.extend(entries.into_iter().map(|e| e.change));
+        }
+        partitions.push(changes);
+    }
+    partitions
+}
+
+fn parse_lsn(lsn: &str) -> u64 {
+    let (hi, lo) = lsn.split_once('/').expect("lsn");
+    (u64::from_str_radix(hi, 16).unwrap() << 32) | u64::from_str_radix(lo, 16).unwrap()
+}
+
+fn key_of(change: &Change) -> i64 {
+    match change.key.0.as_slice() {
+        [Value::Int(id)] => *id,
+        other => panic!("unexpected key {other:?}"),
+    }
+}
+
+/// One source transaction: an upper bound of its commit end LSN and the `(key, op)`s it wrote.
+type Committed = (u64, Vec<(i64, Op)>);
+
+/// The first committed transaction (in commit order) whose end the slot's confirmed `lsn` covers
+/// but whose changes the log lacks.
+fn undelivered(committed: &[Committed], lsn: u64, log: &[Vec<Change>]) -> Option<usize> {
+    let present: HashSet<(i64, Op)> = log.iter().flatten().map(|c| (key_of(c), c.op)).collect();
+    committed
+        .iter()
+        .take_while(|(end, _)| *end <= lsn)
+        .position(|(_, changes)| !changes.iter().all(|c| present.contains(c)))
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn pipelined_emit_survives_injected_append_failure() {
+    const ROWS: i64 = 5_000;
+    let pg = PgContainer::start().await;
+    pg.create_db("src").await;
+    pg.create_db("sys").await;
+    let src = pg.url("src");
+    let sys = pg.url("sys");
+    exec(
+        &src,
+        "create table users(id int primary key, v int); \
+         create publication pub for table users;",
+    )
+    .await;
+
+    let log = Arc::new(PgLog::connect(&sys, PARTITIONS).await.expect("connect log"));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let flaky = Arc::new(FlakyLog {
+        inner: log.clone(),
+        calls: AtomicUsize::new(0),
+        fail_at: 12,
+        failed: AtomicBool::new(false),
+        in_flight: in_flight.clone(),
+        depth_at_failure: AtomicUsize::new(0),
+    });
+    let emitter = Arc::new(Depth {
+        inner: LogEmitter::new(
+            flaky.clone(),
+            WriterLease {
+                writer: "reader:src".into(),
+                epoch: 1,
+            },
+        ),
+        in_flight,
+    });
+    let schemas = Arc::new(
+        PgSchemaRegistry::from_pool(log.read_pool().clone())
+            .await
+            .expect("schema registry"),
+    );
+    let source = PostgresSource::new(
+        PostgresSourceConfig {
+            source_id: SourceId::from("src"),
+            connection_url: src.clone(),
+            publication: "pub".into(),
+            system_db_url: sys.clone(),
+            pipeline_id: "src".into(),
+            batch_max_fill_ms: 5,
+            max_in_flight: 4,
+            memory_backpressure: None,
+        },
+        schemas,
+    );
+    let slot = source.slot_name();
+    let shutdown = CancellationToken::new();
+    let run = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move { source.run(emitter, shutdown).await }
+    });
+    wait_for_slot(&src, &run).await;
+
+    // Sample the slot's confirmed LSN while the rows stream: every transaction it covers must
+    // already be in the log.
+    let committed: Arc<Mutex<Vec<Committed>>> = Arc::default();
+    let done = CancellationToken::new();
+    let monitor = tokio::spawn({
+        let (src, slot, log) = (src.clone(), slot.clone(), log.clone());
+        let (committed, done) = (committed.clone(), done.clone());
+        async move {
+            let mut conn = PgConnection::connect(&src).await.expect("connect");
+            let mut samples = 0;
+            while !done.is_cancelled() {
+                let confirmed: Option<String> = sqlx::query_scalar(
+                    "select confirmed_flush_lsn::text from pg_replication_slots where slot_name = $1",
+                )
+                .bind(&slot)
+                .fetch_one(&mut conn)
+                .await
+                .expect("confirmed lsn");
+                let lsn = confirmed.as_deref().map_or(0, parse_lsn);
+                let entries = read_all(&log).await;
+                let committed = committed.lock().unwrap().clone();
+                if let Some(t) = undelivered(&committed, lsn, &entries) {
+                    panic!("slot confirmed {lsn:X} past undelivered transaction {t}");
+                }
+                samples += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            samples
+        }
+    });
+
+    // 50 insert transactions, then 10 updating every row, so each key has an insert then an
+    // update.
+    let mut conn = PgConnection::connect(&src).await.expect("connect");
+    let mut commit = async |sql: &'static str, from: i64, to: i64, op: Op| {
+        sqlx::query(sql)
+            .bind(from as i32)
+            .bind(to as i32)
+            .execute(&mut conn)
+            .await
+            .expect(sql);
+        let end: String = sqlx::query_scalar("select pg_current_wal_lsn()::text")
+            .fetch_one(&mut conn)
+            .await
+            .expect("wal lsn");
+        let changes = (from..=to).map(|k| (k, op)).collect();
+        committed.lock().unwrap().push((parse_lsn(&end), changes));
+    };
+    for t in 0..50 {
+        commit(
+            "insert into users select g, 0 from generate_series($1::int, $2::int) g",
+            t * 100 + 1,
+            t * 100 + 100,
+            Op::Insert,
+        )
+        .await;
+    }
+    for t in 0..10 {
+        commit(
+            "update users set v = 1 where id between $1 and $2",
+            t * 500 + 1,
+            t * 500 + 500,
+            Op::Update,
+        )
+        .await;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let entries = loop {
+        let entries = read_all(&log).await;
+        if entries.iter().map(Vec::len).sum::<usize>() >= 2 * ROWS as usize {
+            break entries;
+        }
+        assert!(!run.is_finished(), "source exited early");
+        assert!(
+            Instant::now() < deadline,
+            "only {} changes after 120s",
+            entries.iter().map(Vec::len).sum::<usize>()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    // Let the slot catch up, then stop sampling.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    done.cancel();
+    let samples = monitor.await.expect("monitor");
+    assert!(samples > 0);
+    assert!(
+        flaky.failed.load(Ordering::SeqCst),
+        "the failure was not injected"
+    );
+    let depth = flaky.depth_at_failure.load(Ordering::SeqCst);
+    assert!(
+        depth > 1,
+        "the append failed with {depth} batch(es) in flight"
+    );
+
+    // Exactly once, and per key the insert precedes the update in its partition.
+    let mut seen: HashMap<(i64, Op), usize> = HashMap::new();
+    for partition in &entries {
+        let mut inserted = HashSet::new();
+        for change in partition {
+            let key = key_of(change);
+            *seen.entry((key, change.op)).or_default() += 1;
+            match change.op {
+                Op::Insert => {
+                    inserted.insert(key);
+                }
+                Op::Update => assert!(inserted.contains(&key), "update before insert of {key}"),
+                op => panic!("unexpected {op:?}"),
+            }
+        }
+    }
+    assert_eq!(seen.len(), 2 * ROWS as usize);
+    assert!(
+        seen.values().all(|&n| n == 1),
+        "duplicates: {:?}",
+        seen.iter()
+            .filter(|(_, n)| **n > 1)
+            .take(5)
+            .collect::<Vec<_>>()
+    );
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(40), run)
+        .await
+        .expect("source stops after shutdown")
+        .expect("source task")
+        .expect("source run");
 }

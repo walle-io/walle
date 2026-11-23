@@ -154,6 +154,14 @@ impl ParkingStore for MemoryParking {
         Ok(())
     }
 
+    async fn any_parked(&self, pipeline: &str, partition: u32) -> Result<bool, ParkError> {
+        let state = self.state.lock().await;
+        Ok(state
+            .entries
+            .values()
+            .any(|e| e.pipeline == pipeline && e.partition == partition))
+    }
+
     async fn blocked_keys(
         &self,
         pipeline: &str,

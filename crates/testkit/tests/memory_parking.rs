@@ -106,6 +106,11 @@ async fn retry_now_on_non_head_does_not_make_it_due() {
 }
 
 #[tokio::test]
+async fn any_parked_reflects_entries() {
+    c::any_parked_reflects_entries(async || MemoryParking::new()).await;
+}
+
+#[tokio::test]
 async fn run_all() {
     c::run_all(async || MemoryParking::new()).await;
 }

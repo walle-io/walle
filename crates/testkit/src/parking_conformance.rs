@@ -1030,6 +1030,32 @@ pub async fn retry_now_on_non_head_does_not_make_it_due<S: ParkingStore>(
     );
 }
 
+/// `any_parked` is true exactly while the partition has an entry of any status, and is scoped to
+/// its pipeline and partition.
+pub async fn any_parked_reflects_entries<S: ParkingStore>(make: impl AsyncFn() -> S) {
+    let store = make().await;
+    assert!(!store.any_parked(P, 0).await.unwrap(), "empty store");
+    store
+        .park(P, vec![retrying(0, 1, "k"), dead(0, 2, "d")], 0)
+        .await
+        .unwrap();
+    assert!(store.any_parked(P, 0).await.unwrap(), "parked entries");
+    assert!(!store.any_parked(P, 1).await.unwrap(), "other partition");
+    assert!(!store.any_parked(Q, 0).await.unwrap(), "other pipeline");
+
+    // A dead entry alone counts (it may still block its key or be retried by an operator).
+    let retrying_id = find(&store, P, 0, 1).await.id;
+    store.remove(P, &[retrying_id], "skipped", 0).await.unwrap();
+    assert!(store.any_parked(P, 0).await.unwrap(), "only a dead entry");
+
+    let dead_id = find(&store, P, 0, 2).await.id;
+    assert_eq!(
+        store.remove(P, &[dead_id], "discarded", 0).await.unwrap(),
+        1
+    );
+    assert!(!store.any_parked(P, 0).await.unwrap(), "all discarded");
+}
+
 pub async fn run_all<S: ParkingStore>(make: impl AsyncFn() -> S) {
     park_is_idempotent_on_offset(&make).await;
     blocked_keys_reflects_retrying_entries(&make).await;
@@ -1053,4 +1079,5 @@ pub async fn run_all<S: ParkingStore>(make: impl AsyncFn() -> S) {
     due_respects_total_budget(&make).await;
     failed_to_dead_keeps_key_blocked_under_deadblocks(&make).await;
     retry_now_on_non_head_does_not_make_it_due(&make).await;
+    any_parked_reflects_entries(&make).await;
 }

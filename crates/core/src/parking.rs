@@ -142,6 +142,12 @@ pub trait ParkingStore: Send + Sync {
         now: i64,
     ) -> Result<(), ParkError>;
 
+    /// Whether `partition` of `pipeline` holds any entry, of any status. A cheap existence probe
+    /// for callers that would otherwise run [`ParkingStore::due`] and
+    /// [`ParkingStore::blocked_keys`] to learn that there is nothing to do: `false` means both
+    /// would return empty, under either [`Blocking`].
+    async fn any_parked(&self, pipeline: &str, partition: u32) -> Result<bool, ParkError>;
+
     /// The group keys among `keys` that are blocked in `partition` under `blocking` (see the
     /// module docs), in the order they appear in `keys`. Precondition: `keys` are distinct.
     async fn blocked_keys(

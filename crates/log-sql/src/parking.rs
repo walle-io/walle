@@ -81,7 +81,7 @@ impl PgParking {
         PgParking::from_pool(pool).await
     }
 
-    /// Use an existing pool (e.g. [`PgLog::pool`](crate::PgLog::pool)) and apply walle's
+    /// Use an existing pool (e.g. [`PgLog::read_pool`](crate::PgLog::read_pool)) and apply walle's
     /// migrations if they are not applied yet. The pool's connections are left unchanged.
     pub async fn from_pool(pool: PgPool) -> Result<PgParking, ParkError> {
         // Migrating changes the connection's search_path, so it must not go back to the pool.
@@ -250,6 +250,18 @@ impl ParkingStore for PgParking {
         .await
         .map_err(backend)?;
         Ok(())
+    }
+
+    async fn any_parked(&self, pipeline: &str, partition: u32) -> Result<bool, ParkError> {
+        // One index probe on `parked_by_key`'s (pipeline, partition) prefix.
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM walle.parked WHERE pipeline = $1 AND partition = $2)",
+        )
+        .bind(pipeline)
+        .bind(i64::from(partition))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(backend)
     }
 
     async fn blocked_keys(

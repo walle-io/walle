@@ -19,8 +19,9 @@ use tokio_util::sync::CancellationToken;
 use walle::cli::Role;
 use walle::config::Config;
 use walle::run::run;
+use walle_core::log::AppendPhase;
 use walle_telemetry::Telemetry;
-use walle_telemetry::testing::MetricsCapture;
+use walle_telemetry::testing::{MetricsCapture, Snapshot};
 use walle_testkit::pg::PgContainer;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -64,6 +65,26 @@ struct Args {
     /// Also print p50/p95/p99 of each pipeline stage, read from walle's own latency histograms.
     #[arg(long)]
     stages: bool,
+    /// Run the whole bench this many times, each in fresh containers, printing every run's report
+    /// and then the median, min and max of the headline numbers.
+    #[arg(long, default_value_t = 1)]
+    repeat: u32,
+    /// Run walle's gauge sampler at this period (e.g. 5s) while measuring, to see its load.
+    /// Needs the metrics capture, so it also turns on the capture.
+    #[arg(long, value_parser = humantime::parse_duration)]
+    sampler: Option<Duration>,
+    /// The source's `batch_max_fill` in milliseconds (default: walle's default).
+    #[arg(long)]
+    fill_ms: Option<u64>,
+    /// The source's `max_in_flight_batches` (default: walle's default).
+    #[arg(long)]
+    in_flight: Option<u32>,
+    /// `system_db_pool.reader` (default: walle's default for the partition count).
+    #[arg(long)]
+    reader_pool: Option<u32>,
+    /// `system_db_pool.worker` (default: walle's default for the partition count).
+    #[arg(long)]
+    worker_pool: Option<u32>,
 }
 
 /// Pipeline stage histograms (seconds), in pipeline order.
@@ -76,36 +97,118 @@ const STAGES: [&str; 6] = [
     "walle.delivery.latency",
 ];
 
+/// Gauges only the sampler records; shown under `--sampler` to prove it ran.
+const SAMPLER_GAUGES: [&str; 2] = ["walle.log.lag", "walle.source.slot.lag"];
+
+/// Worker tick phases (`walle.worker.phase.duration{phase}`).
+const WORKER_PHASES: [&str; 9] = [
+    "expire", "retry", "read", "blocked", "resolve", "deliver", "park", "commit", "wait",
+];
+
 /// One stage's observation count and bucket-interpolated percentiles, in milliseconds.
 #[derive(Debug)]
 struct StageStats {
-    name: &'static str,
+    name: String,
     count: u64,
     p50_ms: f64,
     p95_ms: f64,
     p99_ms: f64,
 }
 
-/// Reads every stage histogram, merging all attribute series; absent stages report count 0.
-async fn read_stages(capture: &MetricsCapture) -> Vec<StageStats> {
-    let snapshot = capture.collect().await;
-    STAGES
+fn stats(snapshot: &Snapshot, name: &str, attributes: &[(&str, &str)]) -> StageStats {
+    let ms = |q: f64| {
+        snapshot
+            .histogram_quantile(name, attributes, q)
+            .map_or(0.0, |s| s * 1000.0)
+    };
+    let label = attributes
         .iter()
-        .map(|&name| {
-            let ms = |q: f64| {
-                snapshot
-                    .histogram_quantile(name, &[], q)
-                    .map_or(0.0, |s| s * 1000.0)
-            };
-            StageStats {
-                name,
-                count: snapshot.histogram_count(name, &[]).unwrap_or(0),
-                p50_ms: ms(0.50),
-                p95_ms: ms(0.95),
-                p99_ms: ms(0.99),
-            }
-        })
-        .collect()
+        .map(|(k, v)| format!("{{{k}={v}}}"))
+        .collect::<String>();
+    StageStats {
+        name: format!("{name}{label}"),
+        count: snapshot.histogram_count(name, attributes).unwrap_or(0),
+        p50_ms: ms(0.50),
+        p95_ms: ms(0.95),
+        p99_ms: ms(0.99),
+    }
+}
+
+/// Reads every stage histogram, merging all attribute series; absent stages report count 0.
+async fn read_stages(capture: &MetricsCapture) -> (Vec<StageStats>, Vec<StageStats>) {
+    let snapshot = capture.collect().await;
+    let stages = STAGES
+        .iter()
+        .map(|&name| stats(&snapshot, name, &[]))
+        .collect();
+    // The probe histograms: one line per `phase` value, then the unlabelled ones.
+    let mut probes = Vec::new();
+    for phase in AppendPhase::ALL {
+        let attributes = [("phase", phase.as_str())];
+        probes.push(stats(
+            &snapshot,
+            "walle.log.append.phase.duration",
+            &attributes,
+        ));
+    }
+    probes.push(stats(&snapshot, "walle.log.visible.latency", &[]));
+    probes.push(stats(&snapshot, "walle.source.batch.fill", &[]));
+    for phase in WORKER_PHASES {
+        let attributes = [("phase", phase)];
+        probes.push(stats(&snapshot, "walle.worker.phase.duration", &attributes));
+    }
+    (stages, probes)
+}
+
+/// Median, minimum and maximum of `values` (the median of an even count is the middle pair's
+/// mean). `None` when empty.
+fn median_min_max(values: &[f64]) -> Option<(f64, f64, f64)> {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let (&min, &max) = (sorted.first()?, sorted.last()?);
+    let mid = sorted.len() / 2;
+    let median = if sorted.len().is_multiple_of(2) {
+        (sorted[mid - 1] + sorted[mid]) / 2.0
+    } else {
+        sorted[mid]
+    };
+    Some((median, min, max))
+}
+
+/// The machine's 1-minute load average, best effort (`/proc/loadavg`, else `sysctl vm.loadavg`).
+fn load_average() -> Option<f64> {
+    if let Ok(text) = std::fs::read_to_string("/proc/loadavg") {
+        return text.split_whitespace().next()?.parse().ok();
+    }
+    let out = std::process::Command::new("sysctl")
+        .args(["-n", "vm.loadavg"])
+        .output()
+        .ok()?;
+    // "{ 1.23 1.45 1.67 }"
+    String::from_utf8(out.stdout)
+        .ok()?
+        .split_whitespace()
+        .find_map(|word| word.parse().ok())
+}
+
+/// Prints the median, min and max of each headline number over `reports`.
+fn print_summary(reports: &[Report]) {
+    println!("summary over {} runs (median, min, max):", reports.len());
+    type Headline = (&'static str, &'static str, fn(&Report) -> f64);
+    let rows: [Headline; 6] = [
+        ("receiver p50", "ms", |r| r.receiver_ms(0.50)),
+        ("receiver p95", "ms", |r| r.receiver_ms(0.95)),
+        ("receiver p99", "ms", |r| r.receiver_ms(0.99)),
+        ("rows/s into the log", "", |r| r.log_rate()),
+        ("rows/s delivered", "", |r| r.delivered_rate()),
+        ("peak slot lag", "s", |r| r.slot_lag_secs()),
+    ];
+    for (name, unit, value) in rows {
+        let values: Vec<f64> = reports.iter().map(value).collect();
+        if let Some((median, min, max)) = median_min_max(&values) {
+            println!("  {name:<22} {median:>10.1}  {min:>10.1}  {max:>10.1} {unit}");
+        }
+    }
 }
 
 /// Results of one run.
@@ -122,9 +225,30 @@ struct Report {
     wal_bytes_per_sec: f64,
     /// Per-stage latencies; empty unless `--stages`.
     stages: Vec<StageStats>,
+    /// Probe histograms (append, worker phases, visible latency, batch fill); empty unless
+    /// `--stages`.
+    probes: Vec<StageStats>,
+    /// Sampler gauges read back from the capture; empty unless `--sampler`.
+    sampler_gauges: Vec<(&'static str, Option<f64>)>,
 }
 
 impl Report {
+    fn receiver_ms(&self, q: f64) -> f64 {
+        self.latency_us.value_at_quantile(q) as f64 / 1000.0
+    }
+
+    fn log_rate(&self) -> f64 {
+        rate(self.rows, self.log_secs)
+    }
+
+    fn delivered_rate(&self) -> f64 {
+        rate(self.delivered, self.delivered_secs)
+    }
+
+    fn slot_lag_secs(&self) -> f64 {
+        self.peak_slot_lag_bytes as f64 / self.wal_bytes_per_sec.max(1.0)
+    }
+
     fn print(&self, args: &Args) {
         let ms = |q: f64| self.latency_us.value_at_quantile(q) as f64 / 1000.0;
         println!(
@@ -170,6 +294,12 @@ impl Report {
             self.peak_slot_lag_bytes as f64 / self.wal_bytes_per_sec.max(1.0),
             self.wal_bytes_per_sec / (1024.0 * 1024.0)
         );
+        for (name, value) in &self.sampler_gauges {
+            match value {
+                Some(v) => println!("sampler gauge {name}: {v}"),
+                None => println!("sampler gauge {name}: not recorded"),
+            }
+        }
         if !self.stages.is_empty() {
             println!(
                 "stages (bucket-interpolated, ms; latencies run from the source commit time):"
@@ -188,6 +318,13 @@ impl Report {
                 ms(0.99),
                 self.latency_us.len()
             );
+            println!("probes (bucket-interpolated, ms; durations of one operation):");
+            for probe in &self.probes {
+                println!(
+                    "  {:<52} p50 {:>8.1}  p95 {:>8.1}  p99 {:>8.1}  n={}",
+                    probe.name, probe.p50_ms, probe.p95_ms, probe.p99_ms, probe.count
+                );
+            }
         }
     }
 }
@@ -307,6 +444,19 @@ impl Server {
         let mut url = url::Url::parse(&self.admin_url).expect("valid pg url");
         url.set_path(name);
         url.to_string()
+    }
+}
+
+/// The `system_db_pool` section for the sizes given, or nothing when both are defaults.
+fn system_db_pool_yaml(reader: Option<u32>, worker: Option<u32>) -> String {
+    let entries: Vec<String> = [("reader", reader), ("worker", worker)]
+        .into_iter()
+        .filter_map(|(name, size)| size.map(|n| format!("{name}: {n}")))
+        .collect();
+    if entries.is_empty() {
+        String::new()
+    } else {
+        format!("system_db_pool: {{ {} }}\n", entries.join(", "))
     }
 }
 
@@ -430,24 +580,45 @@ async fn run_bench(args: Args) -> Report {
 system_db: "{sys_url}"
 log: {{ partitions: {partitions} }}
 sources:
-  - {{ id: bench, kind: postgres, connection: "{src_url}", publication: bench_pub }}
-pipelines:
+  - {{ id: bench, kind: postgres, connection: "{src_url}", publication: bench_pub{fill} }}
+{pools}{telemetry}pipelines:
   - id: hook
     source: bench
     sink: {{ kind: webhook, config: {{ url: "{uri}/hook" }} }}
 "#,
         partitions = args.partitions,
         uri = server.uri(),
+        fill = args
+            .fill_ms
+            .map(|ms| format!(", batch_max_fill: {ms}ms"))
+            .into_iter()
+            .chain(
+                args.in_flight
+                    .map(|n| format!(", max_in_flight_batches: {n}"))
+            )
+            .collect::<String>(),
+        pools = system_db_pool_yaml(args.reader_pool, args.worker_pool),
+        // A section with no exporters: nothing listens or exports, but walle then runs its
+        // gauge sampler, at the interval of the capture-backed telemetry below.
+        telemetry = if args.sampler.is_some() {
+            "telemetry: { sample_interval: 1s }\n"
+        } else {
+            ""
+        },
     );
     let config = Config::parse_with_env(&yaml, |_| None).expect("valid config");
     let shutdown = CancellationToken::new();
     let roles = BTreeSet::from([Role::Reader, Role::Worker]);
     let token = shutdown.clone();
-    let capture = args.stages.then(|| Arc::new(MetricsCapture::new()));
+    let capture = (args.stages || args.sampler.is_some()).then(|| Arc::new(MetricsCapture::new()));
+    let sampler_interval = args.sampler;
     let run_capture = capture.clone();
     let mut walle = tokio::spawn(async move {
         let telemetry = match &run_capture {
-            Some(capture) => capture.telemetry(),
+            Some(capture) => match sampler_interval {
+                Some(interval) => capture.telemetry_sampled(interval),
+                None => capture.telemetry(),
+            },
             None => Telemetry::start(None).await.expect("no-op telemetry"),
         };
         run(config, roles, token, &telemetry).await
@@ -504,9 +675,19 @@ pipelines:
     decoder.abort();
 
     let log_secs = log_window_secs(&sys_url, started_wall).await;
-    let stages = match &capture {
-        Some(capture) => read_stages(capture).await,
-        None => Vec::new(),
+    let (stages, probes) = match &capture {
+        Some(capture) if args.stages => read_stages(capture).await,
+        _ => (Vec::new(), Vec::new()),
+    };
+    let sampler_gauges = match (&capture, args.sampler) {
+        (Some(capture), Some(_)) => {
+            let snapshot = capture.collect().await;
+            SAMPLER_GAUGES
+                .iter()
+                .map(|&name| (name, snapshot.gauge(name, &[])))
+                .collect()
+        }
+        _ => Vec::new(),
     };
     let latency_us = delivery.latency_us.lock().expect("lock").clone();
     Report {
@@ -519,6 +700,8 @@ pipelines:
         peak_slot_lag_bytes: peak_lag.load(Ordering::SeqCst),
         wal_bytes_per_sec,
         stages,
+        probes,
+        sampler_gauges,
     }
 }
 
@@ -574,13 +757,49 @@ async fn main() {
             .init();
     }
     let args = Args::parse();
-    let report = run_bench(args.clone()).await;
-    report.print(&args);
+    assert!(args.repeat > 0, "--repeat must be at least 1");
+    let mut reports = Vec::new();
+    for run in 1..=args.repeat {
+        match load_average() {
+            Some(load) => println!("run {run}/{}: load average (1m) {load:.2}", args.repeat),
+            None => println!("run {run}/{}: load average unavailable", args.repeat),
+        }
+        let report = run_bench(args.clone()).await;
+        report.print(&args);
+        reports.push(report);
+    }
+    if reports.len() > 1 {
+        print_summary(&reports);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_is_median_min_max() {
+        assert_eq!(median_min_max(&[]), None);
+        assert_eq!(median_min_max(&[3.0]), Some((3.0, 3.0, 3.0)));
+        assert_eq!(median_min_max(&[9.0, 1.0, 4.0]), Some((4.0, 1.0, 9.0)));
+        assert_eq!(
+            median_min_max(&[1.0, 2.0, 3.0, 10.0]),
+            Some((2.5, 1.0, 10.0))
+        );
+    }
+
+    #[test]
+    fn pool_flags_render_config() {
+        assert_eq!(system_db_pool_yaml(None, None), "");
+        assert_eq!(
+            system_db_pool_yaml(Some(8), Some(9)),
+            "system_db_pool: { reader: 8, worker: 9 }\n"
+        );
+        assert_eq!(
+            system_db_pool_yaml(None, Some(9)),
+            "system_db_pool: { worker: 9 }\n"
+        );
+    }
 
     #[tokio::test]
     #[ignore = "needs Docker"]

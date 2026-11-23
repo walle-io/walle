@@ -27,6 +27,15 @@ impl PgContainer {
     /// # Panics
     /// If Docker is unavailable or the container fails to start.
     pub async fn start() -> PgContainer {
+        Self::start_with(&[]).await
+    }
+
+    /// Like [`start`](Self::start), with extra server settings, e.g.
+    /// `&[("track_commit_timestamp", "on")]`.
+    ///
+    /// # Panics
+    /// If Docker is unavailable or the container fails to start.
+    pub async fn start_with(settings: &[(&str, &str)]) -> PgContainer {
         let version = std::env::var("WALLE_TEST_PG").unwrap_or_else(|_| "17".into());
         let image = GenericImage::new("postgres", version.as_str())
             .with_exposed_port(5432.tcp())
@@ -34,22 +43,31 @@ impl PgContainer {
         let container = image
             .with_env_var("POSTGRES_USER", USER)
             .with_env_var("POSTGRES_PASSWORD", PASSWORD)
-            .with_cmd([
-                "-c",
-                "wal_level=logical",
-                "-c",
-                "max_replication_slots=10",
-                "-c",
-                "max_wal_senders=10",
-            ])
+            .with_cmd(
+                [
+                    "wal_level=logical".to_string(),
+                    "max_replication_slots=10".into(),
+                    "max_wal_senders=10".into(),
+                ]
+                .into_iter()
+                .chain(settings.iter().map(|(k, v)| format!("{k}={v}")))
+                .flat_map(|setting| ["-c".to_string(), setting]),
+            )
             .start()
             .await
             .unwrap_or_else(|e| panic!("start postgres:{version}: {e}"));
-        let host = container
+        let host = match container
             .get_host()
             .await
             .expect("container host")
-            .to_string();
+            .to_string()
+        {
+            // Every test opens many connections; resolving `localhost` for each one has been
+            // seen to take 100 ms or hang in the host's resolver (macOS `getaddrinfo`), which
+            // breaks timing checks. The mapped port listens on IPv4.
+            host if host == "localhost" => "127.0.0.1".to_string(),
+            host => host,
+        };
         let port = container
             .get_host_port_ipv4(5432)
             .await

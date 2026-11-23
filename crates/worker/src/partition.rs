@@ -57,6 +57,8 @@ impl From<LogError> for Interrupt {
     fn from(e: LogError) -> Self {
         match e {
             LogError::Backend(e) => Self::Transient(format!("log: {e}")),
+            // Only emitters return it; transient wherever it surfaces.
+            e @ LogError::Poisoned { .. } => Self::Transient(format!("log: {e}")),
             e => Self::Stop(e.into()),
         }
     }
@@ -136,6 +138,22 @@ pub(crate) struct PartitionWorker {
     held: Option<Held>,
     /// Earliest `next_attempt_at` this worker scheduled that has not passed yet.
     next_due: Option<i64>,
+    /// While in the future, this worker knows its partition has nothing parked, and a tick skips
+    /// the parking probes (`due`, `blocked_keys`), treating both as empty. `None` means it does
+    /// not know. Set by [`Self::parking_may_be_nonempty`] from `any_parked`, cleared by
+    /// [`Self::park`] (before the park) and by [`Self::load_committed`].
+    ///
+    /// Why a known-empty partition stays empty without this worker's `park`:
+    /// - Only this worker parks in its `(pipeline, partition)`: a lease takeover fences the old
+    ///   worker out at its next commit, and `load_committed` (every lease (re)load) clears this.
+    /// - Operators (`walle dlq retry` / `skip` / `discard`) reach the store only through
+    ///   `retry_now` and `remove`, which update or delete existing entries and never insert one.
+    ///   `purge_oldest` and `expire_dead` also only delete.
+    ///
+    /// So an operator action on a partition with entries finds `None` here (an entry existed when
+    /// `any_parked` last answered, which cleared it) and is noticed on the next tick, at most
+    /// [`IDLE_WAIT`] later, exactly as before.
+    nothing_parked_until: Option<Instant>,
     last_expiry: Option<i64>,
     last_limit_warning: Option<Instant>,
     /// Consecutive transient errors, for backoff.
@@ -182,6 +200,7 @@ impl PartitionWorker {
             blocking,
             held: None,
             next_due: None,
+            nothing_parked_until: None,
             last_expiry: None,
             last_limit_warning: None,
             failures: 0,
@@ -228,8 +247,18 @@ impl PartitionWorker {
         if self.config.delivery == DeliveryGuarantee::AtMostOnce {
             return self.at_most_once_tick(from).await;
         }
+        let started = Instant::now();
         self.expire().await?;
-        let retried = self.retry_path(*from).await?;
+        self.recorder.phase("expire", started.elapsed());
+        // Decided once per tick: the retry path and the log path both follow it. A tick that
+        // skips the probes (the partition is known to have nothing parked) records no `retry`
+        // sample.
+        let started = Instant::now();
+        let (probing, may_be_parked) = self.parking_may_be_nonempty().await?;
+        let retried = may_be_parked && self.retry_path(*from).await?;
+        if probing {
+            self.recorder.phase("retry", started.elapsed());
+        }
 
         if let Some(held) = self.held.take() {
             let room = self.make_room(&held.park).await;
@@ -239,13 +268,40 @@ impl PartitionWorker {
             if !room? {
                 return Ok(Step::Stalled);
             }
+            let started = Instant::now();
             self.park(park).await?;
+            self.recorder.phase("park", started.elapsed());
             self.held = None;
+            let started = Instant::now();
             self.commit(from, commit_to).await?;
+            self.recorder.phase("commit", started.elapsed());
             return Ok(Step::Busy);
         }
 
-        self.log_path(from, retried).await
+        self.log_path(from, retried, may_be_parked).await
+    }
+
+    /// `(probed, may_be_parked)`: whether `any_parked` was asked, and whether the parked store may
+    /// hold entries of this partition, so the tick must run `due` and `blocked_keys`. Asks
+    /// `any_parked` unless [`Self::nothing_parked_until`] still holds; `false` starts a window of
+    /// [`IDLE_WAIT`] in which later ticks skip the probes. One clock read decides, so the `retry`
+    /// sample always matches the work done.
+    async fn parking_may_be_nonempty(&mut self) -> Result<(bool, bool), Interrupt> {
+        if self.known_nothing_parked() {
+            return Ok((false, false));
+        }
+        let any = self
+            .parking
+            .any_parked(&self.config.pipeline, self.partition)
+            .await?;
+        self.nothing_parked_until = (!any).then(|| Instant::now() + IDLE_WAIT);
+        Ok((true, any))
+    }
+
+    /// Whether the window in which this worker knows nothing is parked is still open.
+    fn known_nothing_parked(&self) -> bool {
+        self.nothing_parked_until
+            .is_some_and(|until| until > Instant::now())
     }
 
     /// Delete dead entries older than `max_age`, at most once per [`EXPIRY_INTERVAL_MICROS`].
@@ -380,11 +436,18 @@ impl PartitionWorker {
     }
 
     /// Read the next batch, deliver what is not blocked, park the rest, commit past it all.
-    async fn log_path(&mut self, from: &mut Offset, retried: bool) -> Result<Step, Interrupt> {
+    async fn log_path(
+        &mut self,
+        from: &mut Offset,
+        retried: bool,
+        may_be_parked: bool,
+    ) -> Result<Step, Interrupt> {
+        let started = Instant::now();
         let entries = self
             .log
             .read(self.partition, *from, self.config.max_batch)
             .await?;
+        self.recorder.phase("read", started.elapsed());
         let Some(last) = entries.last() else {
             return Ok(if retried { Step::Busy } else { Step::Idle });
         };
@@ -400,17 +463,27 @@ impl PartitionWorker {
                     distinct.push(w.key.clone());
                 }
             }
-            let mut blocked: HashSet<Bytes> = self
-                .parking
-                .blocked_keys(
-                    &self.config.pipeline,
-                    self.partition,
-                    &distinct,
-                    self.blocking,
-                )
-                .await?
-                .into_iter()
-                .collect();
+            // `may_be_parked` is this tick's answer from `any_parked` (or the open window): a
+            // known-empty partition has no blocked keys. A park by this worker clears the window,
+            // so a key that fails below blocks the next batch.
+            let mut blocked: HashSet<Bytes> = if !may_be_parked {
+                HashSet::new()
+            } else {
+                let started = Instant::now();
+                let blocked = self
+                    .parking
+                    .blocked_keys(
+                        &self.config.pipeline,
+                        self.partition,
+                        &distinct,
+                        self.blocking,
+                    )
+                    .await?
+                    .into_iter()
+                    .collect();
+                self.recorder.phase("blocked", started.elapsed());
+                blocked
+            };
 
             let send: Vec<&Wanted> = wanted
                 .iter()
@@ -420,9 +493,13 @@ impl PartitionWorker {
             if let Some(first) = send.first() {
                 let mut changes: Vec<Change> = send.iter().map(|w| w.change.clone()).collect();
                 let keys: Vec<Bytes> = send.iter().map(|w| w.key.clone()).collect();
+                let started = Instant::now();
                 self.schemas.resolve(&mut changes).await?;
+                self.recorder.phase("resolve", started.elapsed());
                 self.recorder.read(&changes);
+                let started = Instant::now();
                 let results = self.deliver(&changes, &keys, first.offset).await?;
+                self.recorder.phase("deliver", started.elapsed());
                 outcome.extend(send.iter().map(|w| w.offset).zip(results));
             }
 
@@ -471,6 +548,7 @@ impl PartitionWorker {
         }
 
         if !park.is_empty() {
+            let started = Instant::now();
             if !self.make_room(&park).await? {
                 self.held = Some(Held {
                     park,
@@ -479,17 +557,22 @@ impl PartitionWorker {
                 return Ok(Step::Stalled);
             }
             self.park(park).await?;
+            self.recorder.phase("park", started.elapsed());
         }
+        let started = Instant::now();
         self.commit(from, read_end).await?;
+        self.recorder.phase("commit", started.elapsed());
         Ok(Step::Busy)
     }
 
     /// `at_most_once`: commit past the batch, then deliver it once; failures are tombstoned.
     async fn at_most_once_tick(&mut self, from: &mut Offset) -> Result<Step, Interrupt> {
+        let started = Instant::now();
         let entries = self
             .log
             .read(self.partition, *from, self.config.max_batch)
             .await?;
+        self.recorder.phase("read", started.elapsed());
         let Some(last) = entries.last() else {
             return Ok(Step::Idle);
         };
@@ -497,17 +580,23 @@ impl PartitionWorker {
         let wanted = self.wanted(entries);
         // Resolved before the commit: an error after it would lose the batch.
         let mut changes: Vec<Change> = wanted.iter().map(|w| w.change.clone()).collect();
+        let started = Instant::now();
         self.schemas.resolve(&mut changes).await?;
+        self.recorder.phase("resolve", started.elapsed());
         self.recorder.read(&changes);
+        let started = Instant::now();
         if !self.commit_before_delivery(*from, read_end).await? {
             return Ok(Step::Busy); // shutdown
         }
+        self.recorder.phase("commit", started.elapsed());
         *from = read_end;
         let Some(first) = wanted.first() else {
             return Ok(Step::Busy);
         };
 
+        let started = Instant::now();
         let outcome = self.call_sink(&changes).await;
+        self.recorder.phase("deliver", started.elapsed());
         let now = (self.clock)();
         let stone = |w: &Wanted| Tombstone {
             pipeline: self.config.pipeline.clone(),
@@ -788,7 +877,10 @@ impl PartitionWorker {
     }
 
     /// Park `entries`, recording them by status.
-    async fn park(&self, entries: Vec<NewParked>) -> Result<(), Interrupt> {
+    async fn park(&mut self, entries: Vec<NewParked>) -> Result<(), Interrupt> {
+        // Before the write, so neither a failed nor an ambiguous park (it may have landed) leaves
+        // the loop believing the partition is empty.
+        self.nothing_parked_until = None;
         let retrying = entries
             .iter()
             .filter(|e| e.status == ParkedStatus::Retrying)
@@ -892,10 +984,13 @@ impl PartitionWorker {
             return Ok(());
         };
         // Data is available iff `end > from`, so wait with `after = from`.
-        tokio::select! {
+        let started = Instant::now();
+        let result = tokio::select! {
             () = self.shutdown.cancelled() => Ok(()),
             waited = self.log.wait_for(self.partition, from, timeout) => waited.map(drop).map_err(Interrupt::from),
-        }
+        };
+        self.recorder.phase("wait", started.elapsed());
+        result
     }
 
     /// Sleep while held back by `discard: block`: backoff, at most [`IDLE_WAIT`] and at most
@@ -944,6 +1039,8 @@ impl PartitionWorker {
     /// The committed offset (0 if none), retrying backend errors with backoff. `None` if shutdown
     /// fired first.
     async fn load_committed(&mut self) -> Result<Option<Offset>, WorkerError> {
+        // A lease (re)load: whatever was known about the parked store is stale.
+        self.nothing_parked_until = None;
         let mut attempt = 0;
         loop {
             if self.shutdown.is_cancelled() {

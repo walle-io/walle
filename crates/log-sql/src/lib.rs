@@ -7,5 +7,5 @@ mod postgres;
 mod schemas;
 
 pub use parking::PgParking;
-pub use postgres::PgLog;
+pub use postgres::{PgLog, PgLogPools};
 pub use schemas::PgSchemaRegistry;

@@ -7,6 +7,7 @@ use std::time::Duration;
 use bytesize::ByteSize;
 use serde::{Deserialize, Deserializer};
 use walle_core::sink::{DeliveryGuarantee, SinkRegistry};
+use walle_source_postgres::PostgresSourceConfig;
 use walle_telemetry::TelemetryConfig;
 use walle_worker::{Discard, Exhausted, FailurePolicy, ParkLimits, RetryPolicy};
 
@@ -26,6 +27,52 @@ pub struct Config {
     /// Metrics and trace export. Omitted: telemetry is off.
     #[serde(default)]
     pub telemetry: Option<TelemetryConfig>,
+    /// Connection pool sizes for the system DB. Omitted: sized from `log.partitions`.
+    #[serde(default)]
+    pub system_db_pool: SystemDbPoolConfig,
+}
+
+/// Connections per walle process to the system DB, one pool per role. A role a process does not
+/// run opens no connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SystemDbPoolConfig {
+    /// Appends and schema registration. Omitted: `log.partitions + 4` (measured: 10 connections
+    /// were slower at 16 partitions, 32 not faster).
+    #[serde(default)]
+    pub reader: Option<u32>,
+    /// Reads, commits, parking, schema lookups and the gauge sampler. Omitted:
+    /// `log.partitions + 8` (measured, see `reader`).
+    #[serde(default)]
+    pub worker: Option<u32>,
+}
+
+impl SystemDbPoolConfig {
+    const MAX_SIZE: u32 = 1024;
+
+    /// The reader pool's `max_connections` for a log with `partitions` partitions.
+    pub fn reader_size(&self, partitions: u32) -> u32 {
+        self.reader.unwrap_or_else(|| partitions.saturating_add(4))
+    }
+
+    /// The worker pool's `max_connections` for a log with `partitions` partitions.
+    pub fn worker_size(&self, partitions: u32) -> u32 {
+        self.worker.unwrap_or_else(|| partitions.saturating_add(8))
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        for (name, size) in [("reader", self.reader), ("worker", self.worker)] {
+            if let Some(size) = size
+                && !(1..=Self::MAX_SIZE).contains(&size)
+            {
+                return Err(format!(
+                    "system_db_pool.{name} must be in 1..={}",
+                    Self::MAX_SIZE
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -60,6 +107,30 @@ pub struct SourceConfig {
     /// Pause reading while memory use is high. Omitted: never pause.
     #[serde(default)]
     pub memory_backpressure: Option<MemoryBackpressureConfig>,
+    /// Longest a partially filled etl batch waits for more changes (1ms to 10s).
+    #[serde(
+        default = "SourceConfig::default_batch_max_fill",
+        deserialize_with = "duration"
+    )]
+    pub batch_max_fill: Duration,
+    /// Most batches whose log emits may be in flight at once (1 to 16). 1 makes each batch
+    /// durable before the next one is dispatched.
+    #[serde(default = "SourceConfig::default_max_in_flight_batches")]
+    pub max_in_flight_batches: u32,
+}
+
+impl SourceConfig {
+    const MIN_BATCH_MAX_FILL: Duration = Duration::from_millis(1);
+    const MAX_BATCH_MAX_FILL: Duration = Duration::from_secs(10);
+    const MAX_IN_FLIGHT_BATCHES: u32 = 16;
+
+    fn default_max_in_flight_batches() -> u32 {
+        PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT
+    }
+
+    fn default_batch_max_fill() -> Duration {
+        Duration::from_millis(PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS)
+    }
 }
 
 /// Pause reading at `pause_ratio` of memory capacity, resume below `resume_ratio`. Capacity is
@@ -312,13 +383,29 @@ impl Config {
         if self.log.partitions == 0 {
             return invalid("log.partitions must be greater than 0".into());
         }
+        if let Err(why) = self.system_db_pool.validate() {
+            return invalid(why);
+        }
         if let Some(telemetry) = &self.telemetry
             && let Err(why) = telemetry.validate()
         {
             return invalid(why.to_string());
         }
         let mut source_ids = HashSet::new();
-        for source in &self.sources {
+        for (index, source) in self.sources.iter().enumerate() {
+            if !(SourceConfig::MIN_BATCH_MAX_FILL..=SourceConfig::MAX_BATCH_MAX_FILL)
+                .contains(&source.batch_max_fill)
+            {
+                return invalid(format!(
+                    "sources[{index}].batch_max_fill must be between 1ms and 10s"
+                ));
+            }
+            if !(1..=SourceConfig::MAX_IN_FLIGHT_BATCHES).contains(&source.max_in_flight_batches) {
+                return invalid(format!(
+                    "sources[{index}].max_in_flight_batches must be in 1..={}",
+                    SourceConfig::MAX_IN_FLIGHT_BATCHES
+                ));
+            }
             if !source_ids.insert(source.id.as_str()) {
                 return invalid(format!("duplicate source id {:?}", source.id));
             }
@@ -834,5 +921,92 @@ pipelines:
             let err = parse(&with_on_failure(block)).unwrap_err();
             assert!(err.to_string().contains("nope"), "{err}");
         }
+    }
+
+    #[test]
+    fn config_without_new_keys_uses_defaults() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/walle.yaml");
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.sources[0].batch_max_fill, Duration::from_millis(50));
+        assert_eq!(config.sources[0].max_in_flight_batches, 1);
+        assert_eq!(config.system_db_pool, SystemDbPoolConfig::default());
+        assert_eq!(config.system_db_pool.reader_size(16), 20);
+        assert_eq!(config.system_db_pool.worker_size(16), 24);
+    }
+
+    #[test]
+    fn new_keys_parse() {
+        let config = parse(
+            "
+system_db: postgres://sys
+system_db_pool: { reader: 7, worker: 9 }
+sources:
+  - { id: main, kind: postgres, connection: postgres://src, publication: pub, batch_max_fill: 5ms, max_in_flight_batches: 4 }
+",
+        )
+        .unwrap();
+        assert_eq!(config.sources[0].batch_max_fill, Duration::from_millis(5));
+        assert_eq!(config.sources[0].max_in_flight_batches, 4);
+        assert_eq!(config.system_db_pool.reader_size(16), 7);
+        assert_eq!(config.system_db_pool.worker_size(16), 9);
+    }
+
+    #[test]
+    fn batch_max_fill_out_of_range_is_rejected() {
+        for bad in ["0ms", "11s"] {
+            let yaml = format!(
+                "
+system_db: postgres://sys
+sources:
+  - {{ id: main, kind: postgres, connection: postgres://src, publication: pub, batch_max_fill: {bad} }}
+"
+            );
+            let err = parse(&yaml).unwrap_err().to_string();
+            assert!(err.contains("sources[0].batch_max_fill"), "{bad}: {err}");
+        }
+        for ok in ["1ms", "10s"] {
+            let yaml = format!(
+                "
+system_db: postgres://sys
+sources:
+  - {{ id: main, kind: postgres, connection: postgres://src, publication: pub, batch_max_fill: {ok} }}
+"
+            );
+            parse(&yaml).unwrap();
+        }
+    }
+
+    #[test]
+    fn max_in_flight_batches_out_of_range_is_rejected() {
+        let yaml = |n: &str| {
+            format!(
+                "
+system_db: postgres://sys
+sources:
+  - {{ id: main, kind: postgres, connection: postgres://src, publication: pub }}
+  - {{ id: other, kind: postgres, connection: postgres://src, publication: pub, max_in_flight_batches: {n} }}
+"
+            )
+        };
+        for bad in ["0", "17"] {
+            let err = parse(&yaml(bad)).unwrap_err().to_string();
+            assert!(
+                err.contains("sources[1].max_in_flight_batches"),
+                "{bad}: {err}"
+            );
+        }
+        for ok in ["1", "16"] {
+            parse(&yaml(ok)).unwrap();
+        }
+    }
+
+    #[test]
+    fn pool_size_zero_is_rejected() {
+        for (key, bad) in [("reader", "0"), ("worker", "0"), ("reader", "1025")] {
+            let yaml = format!("system_db: postgres://sys\nsystem_db_pool: {{ {key}: {bad} }}\n");
+            let err = parse(&yaml).unwrap_err().to_string();
+            assert!(err.contains(&format!("system_db_pool.{key}")), "{err}");
+        }
+        parse("system_db: postgres://sys\nsystem_db_pool: { reader: 1024 }\n").unwrap();
     }
 }

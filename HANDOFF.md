@@ -406,6 +406,586 @@ does not separate the fill window, WAL decode, queueing behind the emit, the log
 cost. Plan 3c should add the missing probes (etl batch-ready -> destination entered, append commit -> worker read,
 lock/pool waits) before choosing between them.
 
+## Bench v2 (2026-11-25) — latency pass
+Plan 3c, Task 3: measured baseline and ranking of the latency candidates. Measurement only, no product code changed
+(branch at 33440f0: Task 1 probes, Task 2 knobs). Raw outputs: `.superpowers/sdd/2026-11-25-latency/bench/t3-*.txt`.
+
+### Baseline
+Machine: Apple M2 Pro, 10 cores, 32 GB, macOS 15.7.2, Docker Desktop 29.9.3 with 10 CPUs / 7.6 GB; Postgres 17 in two
+containers (source, system DB), receiver and walle in one release process. Command (every run, plus the knob flags named):
+`cargo run -q -p walle-bench --release -- --rows 1000000 --writers 8 --batch 1000 --partitions 16 --rate 50000 --stages --repeat 3`.
+Every number below is the median over the 3 repeats of that run's per-repeat figure, with min-max of the 3 in brackets
+(a median of three p99s, not a pooled p99).
+
+The machine was not idle and this is the main caveat of the whole section. Six unrelated Docker containers (TimescaleDB,
+RabbitMQ, Redis) were up for the whole session; macOS Storage/Spotlight indexers, Chrome and Cursor were running; swap was
+2.7 of 3 GB in use. During the session other tool sessions on the same Mac ran heavy `cargo`/`clang` builds: two runs
+(pools 32/40, first attempt; `--sampler 1s`, first three attempts) collapsed under a 1-minute load of 30-280 and were thrown
+away (kept as `*-CONTAMINATED*.txt`), then rerun in a quieter window. The "load average" the bench prints before repeats 2
+and 3 largely contains the previous repeat's own work, so the ~8-10 below is mostly the bench itself; only the first
+repeat's figure of the first run is an outside baseline (session start, `t3-env.txt`: 4.89 / 6.96 / 8.37 for 1 / 5 / 15 min).
+The six unrelated containers belong to other sessions; I did not try to stop them and left them running. Load before each repeat (1m):
+
+| run | repeat 1 / 2 / 3 |
+|---|---|
+| (a) pools 10/10, fill 50 | 4.58 / 5.40 / 5.95 |
+| (b) pools 20/24, fill 50 (defaults) | 7.71 / 8.53 / 9.40 |
+| fill 20 | 9.08 / 8.84 / 8.78 |
+| fill 10 | 8.20 / 9.55 / 9.23 |
+| fill 5 | 9.35 / 9.89 / 9.88 |
+| pools 32/40 | 24.99 / 20.00 / 16.39 (elevated: tail of an external build; indicative only) |
+| `--sampler 1s` | 9.02 / 8.68 / 8.47 |
+
+Baselines: (a) `--reader-pool 10 --worker-pool 10` reproduces `main`'s single pool of 10 as closely as two pools can;
+(b) the Task 2 defaults (fill 50, pools 20/24). Both held the 50k rows/s input (about 50,040 rows/s) and delivered every
+row; (a) into the log 49,806 rows/s [49,636-49,824], delivered 49,688 [49,526-49,692], peak slot lag 0.5 s [0.4-0.5];
+(b) into the log 49,875 [49,777-49,963], delivered 49,672 [49,509-49,692], peak slot lag 0.6 s [0.4-0.9].
+Receiver (exact), ms:
+
+| | p50 | p95 | p99 |
+|---|---|---|---|
+| (a) 10/10 | 174.3 [152.1-179.8] | 296.7 [271.4-373.8] | 381.2 [374.5-525.3] |
+| (b) 20/24 | 182.0 [174.2-207.2] | 452.9 [335.4-579.6] | 571.4 [423.4-812.0] |
+
+(a) and (b) are not distinguishable: the p50 and p99 ranges overlap. The larger pools did not improve latency (see
+Ranking, "pool"); (b)'s p99 is noisy (423-812 ms across three repeats of the same configuration), so a p99 difference under
+~400 ms between single runs of anything in this section is not a finding.
+
+Stage and probe lines (ms, bucket-interpolated, so good to the bucket width: 1-25 ms steps up to 100 ms, then 25-250 ms;
+the bounds are listed in `bench/README.md`). `n` per run is about 1.0 M changes for latency lines, 1,552-2,032 appends and
+97-127 batches (across the (a) and (b) repeats), ~4,800 worker ticks. **1 ms floor:** the first histogram bound is 1 ms, so any
+value below 1 ms is interpolated to ~0.5 ms (p50) / ~1.0 ms (p95, p99) whatever its true size. `encode`, `head`, `notify`,
+`commit`, `expire`, `resolve` and `park` are pinned at that floor; the figures in those rows are upper bounds, and any sum made from
+them below is an upper bound too:
+
+| line (ms) | (a) 10/10 p50 | (a) p99 | (b) 20/24 p50 | (b) p99 |
+|---|---|---|---|---|
+| source.receive.latency | 102.6 [91.2-107.3] | 274.5 [261.1-390.4] | 109.8 [101.2-118.5] | 399.6 [286.6-679.6] |
+| source.batch.duration | 116.4 [96.0-117.8] | 244.0 [236.5-372.7] | 120.0 [114.4-132.8] | 298.2 [297.0-380.6] |
+| log.append.duration | 56.8 [47.9-57.1] | 173.6 [138.9-259.1] | 60.8 [56.6-64.3] | 219.4 [217.9-329.5] |
+| worker.read.latency | 173.4 [151.4-179.5] | 392.0 [383.0-554.6] | 181.9 [173.2-205.4] | 662.6 [441.6-855.8] |
+| delivery.duration | 0.6 [0.6-0.6] | 2.4 [2.4-2.4] | 0.6 [0.6-0.6] | 2.4 [2.4-2.5] |
+| delivery.latency | 174.3 [152.5-180.6] | 392.1 [383.9-557.3] | 183.0 [174.1-206.8] | 663.2 [442.5-857.2] |
+| append.phase{acquire} | 2.0 [1.8-2.0] | 58.8 [47.4-69.3] | 1.7 [1.7-1.8] | 19.1 [15.6-23.4] |
+| append.phase{fence} | 35.9 [30.6-36.4] | 146.6 [119.9-193.9] | 51.7 [48.4-54.3] | 199.2 [194.0-303.0] |
+| append.phase{head} | 0.7 [0.6-0.7] | 5.4 [4.6-6.6] | 0.7 [0.7-0.8] | 6.2 [5.9-8.1] |
+| append.phase{encode} | 0.5 [0.5-0.5] | 2.2 [1.1-2.3] | 0.5 [0.5-0.6] | 2.4 [2.1-2.4] |
+| append.phase{write} | 3.1 [2.2-3.1] | 8.5 [7.1-11.1] | 3.2 [2.9-3.5] | 9.8 [9.7-14.3] |
+| append.phase{notify} | 0.6 [0.6-0.6] | 3.5 [2.7-4.1] | 0.6 [0.6-0.6] | 4.3 [4.2-4.4] |
+| append.phase{commit} | 0.9 [0.9-1.0] | 6.8 [4.9-7.2] | 1.0 [1.0-1.2] | 9.2 [6.8-15.3] |
+| log.visible.latency | 12.1 [4.8-12.3] | 37.0 [21.4-46.6] | 12.6 [11.3-13.9] | 68.3 [41.5-79.4] |
+| source.batch.fill (newest - oldest commit_ts in a batch) | 160.3 [136.4-161.8] | 294.0 [278.8-397.7] | 162.8 [152.7-175.5] | 396.5 [344.0-467.7] |
+| worker.phase{expire} | 0.5 [0.5-0.5] | 1.0 [1.0-1.0] | 0.5 [0.5-0.5] | 1.0 [1.0-1.0] |
+| worker.phase{retry} | 0.7 [0.7-0.7] | 5.0 [4.4-6.1] | 0.8 [0.7-0.9] | 5.7 [5.0-7.3] |
+| worker.phase{read} | 2.1 [1.7-2.1] | 7.6 [6.8-9.5] | 2.2 [2.0-2.5] | 11.4 [9.0-13.2] |
+| worker.phase{blocked} | 0.7 [0.7-0.7] | 6.5 [4.7-6.6] | 0.8 [0.7-0.9] | 6.8 [6.2-8.1] |
+| worker.phase{resolve} | 0.5 [0.5-0.5] | 1.0 [1.0-1.0] | 0.5 [0.5-0.5] | 1.0 [1.0-1.0] |
+| worker.phase{deliver} | 0.7 [0.6-0.7] | 2.4 [2.4-2.4] | 0.7 [0.6-0.7] | 2.5 [2.4-2.5] |
+| worker.phase{park} | no samples (nothing parked) | | no samples | |
+| worker.phase{commit} | 1.4 [1.0-1.4] | 10.2 [5.7-15.5] | 1.4 [1.4-1.7] | 13.7 [11.9-18.2] |
+| worker.phase{wait} (idle wait, not latency) | 157.5 [142.9-158.3] | 383.7 [334.2-505.6] | 160.8 [156.5-169.0] | 469.4 [386.1-505.0] |
+| receiver commit -> deliver (exact) | 174.3 [152.1-179.8] | 381.2 [374.5-525.3] | 182.0 [174.2-207.2] | 571.4 [423.4-812.0] |
+
+Sweeps of the existing knobs (pools 20/24 unless named; receiver in ms, exact; the fill 50 row is baseline (b)):
+
+| run | into the log rows/s | delivered rows/s | peak lag | receiver p50 | receiver p99 | batch.duration p50 / p99 | append fence p50 |
+|---|---|---|---|---|---|---|---|
+| fill 50 (b) | 49,875 | 49,672 | 0.6 s | 182.0 [174.2-207.2] | 571.4 [423.4-812.0] | 120.0 / 298.2 | 51.7 |
+| fill 20 | 49,928 [49,908-49,940] | 49,751 | 0.4 s | 127.3 [118.1-131.5] | 326.9 [277.2-332.5] | 91.1 / 183.3 | 39.6 |
+| fill 10 | 49,892 [49,790-49,961] | 49,746 | 0.3 s [0.3-0.8] | 135.7 [101.2-151.8] | 289.0 [219.6-861.2] | 84.8 / 153.0 | 36.9 |
+| fill 5 | 44,953 [40,886-46,879] | 44,855 | 2.5 s [1.4-4.3] | 1716 [827-2251] | 2480 [1414-4514] | 56.9 / 184.6 | 24.4 |
+| pools 10/10, fill 50 (a) | 49,806 | 49,688 | 0.5 s | 174.3 [152.1-179.8] | 381.2 [374.5-525.3] | 116.4 / 244.0 | 35.9 |
+| pools 32/40, fill 50 (load 16-25) | 49,630 [45,553-49,637] | 49,314 | 0.6 s [0.4-1.2] | 189.2 [188.3-205.7] | 476.2 [337.9-1768.4] | 120.5 / 350.5 | 52.4 |
+| `--sampler 1s`, fill 50 | 49,672 [49,535-49,701] | 49,280 | 0.5 s [0.5-0.6] | 178.3 [172.2-183.4] | 434.9 [428.8-577.5] | 112.5 / 341.5 | 47.1 |
+
+Reading the sweeps, in terms the spreads support:
+- Fill window: 20 and 10 ms beat 50 ms on p50 (118-132 and 101-152 vs 174-207 ms, ranges do not overlap) and, for fill 20,
+  on p99 (277-333 vs 423-812 ms, no overlap). Fill 10's p99 range (220-861) overlaps (b)'s, so its p99 gain is not
+  established. Into-log throughput holds at ~49.9k rows/s down to fill 10.
+  **Fill 5 is not sustainable on this machine**: into the log 45.0k [40.9k-46.9k] rows/s against a 50k input, the queue
+  grows and the receiver p50 is 1.7 s. A smaller window makes more and smaller appends (5,168 appends per run at fill 5
+  against 1,712 at fill 50), `batch.duration` is 57 ms at fill 5 against 120 ms at fill 50 with a batch carrying a tenth of the rows, i.e. about 2x
+  less time for 10x fewer rows, so the cost does not scale with rows. The data cannot separate a per-batch from a per-append
+  cost (batches and appends both rose ~3x), so the cap is per batch or per append, not per row.
+- Pools: 10/10, 20/24 and 32/40 give overlapping receiver p50 (174 / 182 / 189 ms) and p99 (381 / 571 / 476 ms) ranges, so
+  no pool size is measurably better (the 32/40 run is load-affected and only indicative). What the pool does change is the
+  append `acquire` p99: 58.8 ms (10 conns), 19.1 (20), 10.4 (32); the `fence` p50 grows 35.9 -> 51.7 -> 52.4 ms over the same
+  runs, while `append.duration` p99 does not fall (173.6 -> 219.4 -> 229.8). The wait moved from the pool to the fence.
+- Sampler: see Ranking, T8.
+
+### Ranking
+How to read the shares: every probe is a bucket-interpolated percentile, so a difference of two of them is only good to the
+bucket width (25 ms around 100 ms, 50 ms around 150-200 ms, up to 250 ms above 300 ms). Percentiles of different
+quantities do not add (a sum of p99s overstates the p99 of the sum); where I add them I say it is an upper bound. "Share"
+means the part of the receiver p50/p99 that the candidate's own probe measures, or that a stated model attributes to it;
+anything model-derived is marked. The T4 and T5 shares overlap and must not be summed: both derive from
+`batch.duration`, and T5 shrinks the stall that T4's share is computed from.
+
+Confirmed or rejected hypotheses from the plan's pre-plan check:
+1. **Inline emit blocks intake: confirmed.** `source.batch.fill` is the span of commit times inside one batch, i.e. the
+   length of one intake cycle. Across the fill sweep it equals window + `batch.duration` of the previous emit:
+   fill 5: 60.1 vs 5 + 56.9 = 61.9 ms; fill 10: 91.7 vs 10 + 84.8 = 94.8; fill 20: 97.7 vs 20 + 91.1 = 111.1;
+   fill 50 (b): 162.8 vs 50 + 120.0 = 170.0 (all p50). The window is only 8-30% of the cycle; the rest is the time the apply
+   loop spends inside `write_events`. The planned diagnostic with `--fill-ms 5` is confounded: that run is saturated (into
+   the log 45k rows/s, receiver p50 1.7 s, so `receive.latency` there is queueing, not the window). At fill 10 and 20, which
+   are sustained, `receive.latency` p50 is 79.7 [58.4-94.1] and 70.8 [69.2-72.7] ms against windows of 10 and 20 ms, 4-8x the
+   window, while `batch.duration` p50 is 84.8 and 91.1 ms: the stall, not the window, is what the p50 is made of.
+2. **`writer_epochs` row lock serialises the 16 appends of a batch: supported, not proven.** `append.phase{fence}` is the
+   largest phase by far: p50 35.9 (a) / 51.7 (b) ms of an append p50 of 56.8 / 60.8 (63% / 85%); p99 146.6 / 199.2 of
+   173.6 / 219.4 (84% / 91%); every other phase except `acquire` is 0.5-3.2 ms at p50. Arithmetic check (medians of
+   phases, with four of the five phases pinned at the 1 ms floor, so this is an upper bound and the result is "not
+   contradicted", not confirmed): the work inside the transaction after the fence (head + encode + write + notify +
+   commit) is at most 5.8 ms (a) / 6.0 ms (b) at p50; 16 of them back to back are at most 93 / 96 ms, against a `batch.duration` p50 of
+   116 / 120 ms, and a queue of 16 behind a lock held at most ~6 ms makes a mean wait of at most ~45 ms, against a fence p50 of
+   36-52 ms. Likewise at fill 10 and 20 (fence 36.9 / 39.6 ms; 16 x 5.8 = at most 93 vs `batch.duration` 84.8 / 91.1), where
+   the bound is already below the measured duration's lower end, so the fit is not contradicted but loose.
+   The fence statement itself is a single-row update that the other phases (head, 0.7 ms) show cannot take tens of ms, so
+   the time is wait. Not proven: there is no probe that separates a lock wait from a slow statement. Pool size grew the
+   fence (35.9 -> 51.7 ms from 10 to 20 connections) while shrinking the pool wait, which fits a lock queue that more
+   concurrent appends make longer. Caveat: the fence p50 ranges do not overlap ((a) 30.6-36.4 vs (b) 48.4-54.3 ms), but the runs were
+   not interleaved and (a) ran first at lower load (4.6-6.0 vs 7.7-9.4), so part of this may be a load or run-order effect.
+3. **`pg_notify` commit lock: not supported.** `phase{notify}` p50 0.6 ms, p99 3.5 / 4.3 ms; `phase{commit}` p50 0.9 / 1.0 ms,
+   p99 6.8 / 9.2 ms (it includes the notify lock and the WAL flush). A commit that already takes ~1 ms at p50 leaves no room
+   for a notable lock wait. No fsync-only baseline commit was measured (that needs a code change), so this rests on the
+   absolute figure. Note that at the moment the appends commit one at a time because of 2, so a commit lock could not queue;
+   it may show once 2 is fixed.
+4. **Pool waits: real but absorbed.** `phase{acquire}` p50 1.7-2.0 ms, p99 58.8 ms at 10 connections, 19.1 at 20, 10.4 at 32.
+   The receiver did not improve (see the sweeps), so the pool is not the limiter once the fence is in the path.
+
+| rank | candidate (task) | probe | measured share | decision |
+|---|---|---|---|---|
+| 1 | `writer_epochs` lock (T5) | `append.phase{fence}`; non-fence phases x16 vs `batch.duration` | fence p50 36-52 ms, p99 147-199 ms = 63-85% of an append p50, 84-91% of its p99; ~80-100% of `batch.duration` (p50 116-120, p99 244-298) is the serialised chain. Receiver step "reader has the batch -> worker read" (`worker.read.latency` - `receive.latency`) is 70.8 ms (a) / 72.1 ms (b) at p50 (+-25 ms), and 117 ms (a) / 263 ms (b, noisy) at p99. Removing the queue would leave about one append's non-fence work (p50 ~6 ms, sum of p99s <= ~26 ms, upper bound), so up to ~90-100 ms of the chain at p50 and ~200 ms at p99. Upper-end estimate, not a measurement | **keep** |
+| 2 | inline-emit stall (T4) | `batch.fill` vs window + `batch.duration`; `receive.latency` | stall = `batch.duration` is 70% of the intake cycle at fill 50 (120 of 170 ms) and 89% at fill 10. Model (an event waits half a cycle at p50, a whole one at p99; `receive.latency` p99 399.6 ms matches `batch.fill` p99 396.5 ms): D/2 ~ 45-60 ms of `receive.latency` p50 (102.6-109.8 ms), and up to `batch.duration` p99 ~244-298 ms of its p99 (274.5-399.6 ms). Model-derived | **keep** |
+| 3 | notify -> worker hop (T6) | `log.visible.latency`; `phase{notify}`, `phase{commit}` | hop p50 12.1 / 12.6 ms (3.8 at fill 10 and 20), p99 37.0 / 68.3 ms (14.4-19.1 at fill 10 and 20), ~7% of receiver p50 and ~10-12% of its p99 at fill 50. The `pg_notify` statement itself: notify p50 0.6, p99 3.5-4.3 ms; commit p50 0.9-1.0, p99 6.8-9.2 ms, per append and serialised by 2 anyway, so under 2 ms at p50, <= ~14 ms as a sum of p99s (upper bound) | **keep**: scope is the hop (p99 > 2 ms), and the notify lock is expected to matter once T5 lets commits overlap; the data does not show it today |
+| 4 | per-key parking probes (T7) | `worker.phase{expire,retry,blocked,resolve}`; `delivery.latency` - `worker.read.latency` | direct on-path figure: `delivery.latency` - `worker.read.latency` at p99 is 0.1 ms (a) / 0.6 ms (b) (raw, below the bucket width), **which is below the 2 ms keep threshold** (p50 difference 0.9-1.1 ms). The probe phases sum to at most 2.4 (a) / 2.6 ms (b) at p50 per tick (expire and resolve at the 1 ms floor, so an upper bound); p99 sums <= 13.5 / 14.5 ms (upper bound, they do not add). About 4,800 ticks per 20 s run each issue 4 extra DB round trips (DB load, not measured latency) | **keep, re-gated after T6**: T7 re-gated after T6 — its second half (one-statement read, `wait_for` without a head query) acts on the visible-latency hop T6 changes; after T6, re-measure worker phases and `visible.latency` and skip T7 if the remaining query share of the hop is < 2 ms p99 |
+| 5 | JSON payload (T9) | `append.phase{encode}`; `worker.phase{read}` | encode p50 0.5, p99 2.2-2.4 ms per append; it runs after the fence, i.e. inside the serialised chain, so at most 16 x 0.5 = ~8 ms per batch at p50 (upper bound, encode is at the 1 ms floor; <= 7% of `batch.duration`). Worker decode is inside `phase{read}` (p50 2.1-2.2, p99 7.6-11.4 ms, SQL fetch and decode together) and cannot be split out. The < 5 ms-per-batch gate cannot be shown to hold (the upper bound of encode p99 + read p99 is ~14 ms; the serialised p50 is at most ~8 ms) | **keep, gate to be re-checked**: after T5 the encode cost per batch falls from at most ~8 ms serialised to <= 2.4 ms p99 in parallel, so T9 should re-read `encode` and `read` from the post-T6/T7 run before starting and skip itself if encode p99 + decode share is < 5 ms |
+| 6 | sampler query load (T8) | `--sampler 1s` vs none | not detectable: receiver p50 178.3 [172.2-183.4] vs 182.0 [174.2-207.2] ms, p99 434.9 [428.8-577.5] vs 571.4 [423.4-812.0] ms, into the log 49,672 vs 49,875 rows/s, fence p50 47.1 vs 51.7 ms, append/worker phases unchanged within their spreads. Differences of medians are within the run-to-run spread (p50 33 ms, p99 ~390 ms) and have the wrong sign for a cost. The sampler does 16 x 2 point reads, one parked-stats query and one slot query per second (~35 queries/s, well under 1% of one connection's time). The experiment cannot resolve 2 ms; the rule's < 2 ms threshold is met on the query-rate argument and on "no effect visible", not on a measured 2 ms bound | **drop T8**, ruling: measured effect < the 33 ms p50 / ~390 ms p99 noise floor, no per-phase shift, ~35 small queries/s. Into the log and delivered were ~0.4% lower than (b) (49,672 vs 49,875; 49,280 vs 49,672), but the source insert rate also fell (49,992 vs 50,042 rows/s), so it is probably not walle-caused. Tasks 4, 5, 6, 7, 9 keep their order |
+
+Pool (T2 knob, not a plan task): no measurable gain from 10/10 to 20/24 to 32/40 on the receiver; `acquire` p99 falls
+58.8 -> 19.1 -> 10.4 ms but the fence absorbs it. Fill window (T2 knob): 10-20 ms measured better than 50 ms and 5 ms
+unsustainable at this load; Task 10 sets the default from the post-T4..T7 numbers, since the pipelined emit changes the
+stall that drives this.
+
+Can p99 reach <= 150 ms? **Not shown by this data.** Best measured configurations (no code change) are fill 20: p99 326.9
+[277.2-332.5] ms and fill 10: 289.0 [219.6-861.2] ms; the baselines are 381-571 ms. The largest identified pieces are the
+stall and the serialised chain, both visible as `batch.duration` (p99 153 ms at fill 10, 183 at fill 20, 244-298 at fill 50).
+Crude lower bound from these numbers (percentiles do not subtract, so order of magnitude only): fill 20 p99 327 ms minus
+`batch.duration` p99 183 ms leaves ~144 ms; fill 10 p99 289 minus 153 leaves ~136 ms (both good to a bucket width, ~25-50 ms, so 110-190 ms). Even
+deleting the whole emit time leaves a p99 around the 150 ms target, with no margin, so reaching <= 150 ms is likely not possible with T4 + T5 alone; T6 (the hop, 14-19 ms p99) and
+knob tuning are needed on top, and the 1000-row transactions, which put a floor under the tail (every row of a transaction is
+measured against one commit time), plus a run-to-run p99 noise of about +-200 ms remain. Continue with the
+rest regardless. The measurements above were made on a loaded laptop with a Docker VM, so the absolute numbers carry that
+noise; the ranking by share is the finding, not the milliseconds.
+
+### Pipelined emit (Task 4)
+Branch at dd0efcf (pipelined emit, `sources[].max_in_flight_batches`, bench `--in-flight`). Same command as the baseline
+plus `--in-flight N`; "before" is baseline (b) above (fill 50, pools 20/24, Task 3 code, where `write_events` emitted
+inline). Raw outputs: `.superpowers/sdd/2026-11-25-latency/bench/t4-inflight-{1,2,4}.txt`, a second in-flight 2 run
+`t4-inflight-2-rerun.txt`, machine state `t4-env.txt`. Median over the 3 repeats [min-max]; latencies in ms. Note that
+`batch.duration` now runs from receipt until the batch is durable (it used to end when the inline emit returned, which was
+the same point), and that `n` batches per repeat doubled at in-flight 1 and 2.
+
+| | (b) before | in-flight 1 | in-flight 2 | in-flight 2 rerun | in-flight 4 |
+|---|---|---|---|---|---|
+| load (1m) before repeats | 7.7 / 8.5 / 9.4 | 7.6 / 7.5 / 7.1 | 7.1 / 6.3 / 5.8 | 8.8 / 7.7 / 18.4 | 5.9 / 6.9 / 9.8 |
+| receiver p50 | 182.0 [174.2-207.2] | 151.4 [137.0-156.5] | 142.6 [111.1-728.1] | 11,674 [223-14,623] | 1,211 [234-5,145] |
+| receiver p99 | 571.4 [423.4-812.0] | 1,201 [796-1,294] | 875.0 [437.8-3,050] | 19,563 [5,235-21,512] | 2,029 [1,185-6,832] |
+| into the log rows/s | 49,875 [49,777-49,963] | 49,685 [49,654-49,713] | 49,212 [49,208-49,642] | 25,298 [24,032-40,019] | 46,854 [37,615-48,204] |
+| delivered rows/s | 49,672 [49,509-49,692] | 49,542 [49,512-49,571] | 49,051 [49,005-49,546] | 25,216 [23,880-39,598] | 46,778 [37,556-47,934] |
+| peak slot lag s | 0.6 [0.4-0.9] | 1.2 [0.8-1.6] | 1.2 [0.6-3.1] | 11.4 [4.2-13.1] | 2.6 [1.5-6.8] |
+| receive.latency p50 / p99 | 109.8 / 399.6 | 97.2 [83.2-99.1] / 1,241 [727-2,023] | 76.2 [61.5-563] / 679 [291-4,667] | 14,061 / 29,681 | 805 [130-4,545] / 2,452 [848-9,885] |
+| batch.duration p50 / p99 | 120.0 / 298.2 | 70.8 [70.0-71.5] / 384 [288-608] | 79.1 [72.7-128.5] / 521 [336-716] | 653 / 2,386 | 558 [146-745] / 2,088 [827-2,449] |
+| batch.fill p50 / p99 | 162.8 / 396.5 | 67.7 [62.6-71.4] / 484 [375-493] | 49.4 [49.1-60.4] / 439 [246-473] | 200 / 753 | 210 [58-213] / 390 [374-400] |
+| append.phase{fence} p50 / p99 | 51.7 / 199.2 | 30.9 [29.6-31.3] / 196 [186-237] | 30.7 [28.7-37.1] / 329 [219-474] | 134 / 1,681 | 59.2 [35.6-81.6] / 737 [391-988] |
+| batches per repeat | 97-112 | 214-225 | 183-257 | 96-207 | 103-208 |
+
+Reading:
+- **The stall is gone; intake no longer waits for the emit.** `batch.fill` p50 fell from 162.8 to 67.7 (in-flight 1) and
+  49.4 ms (in-flight 2), i.e. to about the 50 ms window plus nothing at in-flight 2, instead of window + `batch.duration`.
+  `receive.latency` p50 fell from 109.8 to 97.2 / 76.2 ms (in-flight 2's first two repeats 61.5 and 76.2).
+- **p50 improved at in-flight 1** (151.4 [137.0-156.5] vs 182.0 [174.2-207.2]: the ranges do not overlap, so it counts
+  under the protocol). In-flight 2's median (142.6) is lower still but its range (111-728) overlaps everything, so it is not
+  established.
+- **p99 got worse at every setting, and deeper pipelines lose throughput.** In-flight 1 p99 1,201 [796-1,294] vs 571
+  [423-812]: the ranges barely touch, so this is a regression, not noise. In-flight 4 fell behind the 50k input in every
+  repeat (37.6-48.2k rows/s into the log) and the in-flight 2 rerun collapsed (24-40k rows/s, receiver p50 11.7 s).
+- **Why: the serialised fence (T5) is now the throughput cap.** With the stall removed, etl dispatches a batch as soon as
+  the previous result arrives instead of waiting a full window after it, so batches are about half the size and twice as
+  many (214-257 per repeat against 97-112), and every batch still makes up to 16 appends that queue on the one
+  `writer_epochs` row lock. Bench v2 already found the cost per batch roughly constant ("the throughput cap is per batch, not
+  per append", fill 5 saturated at 45k rows/s); halving the batch size moves this setup to the edge of that cap, so any slow
+  batch builds a queue that the system recovers from slowly (the p99 and slot lag), and with more batches in flight
+  (in-flight 2 and 4) the appends of overlapping batches contend on the same lock: the fence p99 rises from 196 (1) to 329
+  (2) and 737 ms (4), and the collapsed repeats show fence p50 of 82-148 ms. Once in that state the batches grow back to
+  ~200 ms of fill (`batch.fill` p50 200-213 in the collapsed repeats) but each takes 0.5-0.75 s to make durable.
+- **Load caveat.** The 1-minute load before the repeats was 5.8-9.8 for every run except the in-flight 2 rerun (18.4 before
+  its third repeat; its first two started at 8.8 and 7.7, and its second repeat already collapsed). macOS storage indexers
+  (StorageManagementService, Storage.appex at 20-80% CPU) and `mediaanalysisd` (95%) ran throughout; six unrelated Docker
+  containers (TimescaleDB x4, RabbitMQ, Redis) were up and idle (< 1% CPU); no other `cargo`/`rustc` build was running when
+  I checked (19:31 and 19:40). The two in-flight 2 runs (875 vs 19,563 ms median p99) show how unstable this regime is on
+  this machine; I would not read more than the direction from them.
+- **What this means for the plan.** Task 4's correctness work is in, and in-flight 1 already gives the p50 gain, but its
+  latency benefit on the tail cannot be shown until T5 removes the per-batch serialisation; re-measure in-flight 1/2/4 after
+  T5. Until then the default of 2 (set by this task pending Task 10) is not the best measured value: in-flight 1 was the only
+  setting that held throughput in all repeats. Task 10 should pick it from the post-T5 runs.
+- **Interim default (review ruling): `max_in_flight_batches = 1`**, the only value that held throughput in every repeat;
+  re-measured after T5 and in Task 10.
+
+### Fencing without the row lock (Task 5)
+Branch at b5c3fba: appends no longer upsert and hold the writer's `writer_epochs` row. A `PgLog` records a
+`(writer, epoch)` once (a "bump" under the writer's exclusive advisory lock) and every append takes that advisory lock
+shared and reads the stored epoch, so one writer's appends to different partitions run concurrently (see the
+`postgres.rs` module docs, "Fencing"). Same command as above plus `--in-flight N`; "before" is Task 4's run at the same
+in-flight value. Raw outputs: `.superpowers/sdd/2026-11-25-latency/bench/t5-inflight-{1,2,4}.txt`, machine state
+`t5-env.txt`. Median over the 3 repeats [min-max]; latencies in ms.
+
+| | T4 in-flight 1 | **T5 in-flight 1** | T4 in-flight 2 | **T5 in-flight 2** | T4 in-flight 4 | **T5 in-flight 4** |
+|---|---|---|---|---|---|---|
+| load (1m) before repeats | 7.6 / 7.5 / 7.1 | 12.2 / 11.4 / 9.9 | 7.1 / 6.3 / 5.8 | 5.8 / 5.5 / 6.5 | 5.9 / 6.9 / 9.8 | 6.9 / 7.4 / 10.2 |
+| receiver p50 | 151.4 [137.0-156.5] | 71.2 [70.5-89.6] | 142.6 [111.1-728.1] | 73.7 [70.7-78.2] | 1,211 [234-5,145] | 86.3 [78.7-100.4] |
+| receiver p99 | 1,201 [796-1,294] | 130.0 [120.0-1,150] | 875.0 [437.8-3,050] | 173.8 [160.6-202.8] | 2,029 [1,185-6,832] | 389.1 [158.6-1,026] |
+| into the log rows/s | 49,685 [49,654-49,713] | 49,917 [48,445-49,942] | 49,212 [49,208-49,642] | 49,991 [49,988-49,998] | 46,854 [37,615-48,204] | 49,960 [49,939-50,002] |
+| delivered rows/s | 49,542 [49,512-49,571] | 49,850 [48,321-49,871] | 49,051 [49,005-49,546] | 49,918 [49,908-49,924] | 46,778 [37,556-47,934] | 49,877 [49,876-49,924] |
+| peak slot lag s | 1.2 [0.8-1.6] | 0.1 [0.1-1.1] | 1.2 [0.6-3.1] | 0.3 [0.2-0.3] | 2.6 [1.5-6.8] | 0.5 [0.3-1.1] |
+| append.phase{fence} p50 / p99 | 30.9 / 196 | 1.6 [1.6-1.7] / 5.0 [4.3-10.0] | 30.7 / 329 | 1.7 [1.6-1.7] / 4.9 [4.3-7.3] | 59.2 / 737 | 1.7 [1.7-1.7] / 6.6 [4.4-7.2] |
+| append.duration p50 / p99 | n/r | 15.7 [15.1-16.3] / 39.2 [37.6-59.5] | n/r | 15.4 [15.1-15.7] / 38.7 [36.7-46.6] | n/r | 15.4 [15.0-15.5] / 53.8 [39.9-70.0] |
+| batch.duration p50 / p99 | 70.8 / 384 | 27.7 [27.3-28.6] / 55.9 [46.5-499] | 79.1 / 521 | 27.3 [27.0-28.0] / 49.7 [46.4-84.3] | 558 / 2,088 | 27.7 [27.0-28.0] / 72.5 [57.8-393.5] |
+| receive.latency p50 / p99 | 97.2 / 1,241 | 40.6 [39.2-57.1] / 95.4 [89.3-1,673] | 76.2 / 679 | 43.9 [39.1-52.3] / 128.1 [121.6-172.3] | 805 / 2,452 | 56.3 [51.4-71.4] / 386.6 [124.2-900] |
+| batch.fill p50 / p99 | 67.7 / 484 | 42.9 [42.9-44.3] / 86.5 [84.8-366.3] | 49.4 / 439 | 43.2 [42.1-43.5] / 105.2 [87.3-117.5] | 210 / 390 | 43.5 [43.1-45.0] / 103.6 [98.3-293.5] |
+| batches per repeat | 214-225 | 301-345 | 183-257 | 336-351 | 103-208 | 313-350 |
+
+(n/r: not recorded in the Task 4 table.)
+
+Reading:
+- **The fence is no longer a cost.** `phase{fence}` p50 fell from 31-59 ms (30.9 at in-flight 1 and 2, 59.2 at in-flight 4) to 1.6-1.7 ms and its p99 from 196-737 ms to
+  4.9-6.6 ms at every in-flight value: it is now one shared advisory lock and one indexed read. `append.duration` p50 is
+  ~15 ms, dominated by `write` and `commit` (4-5 ms each, see the raw files), and `batch.duration` p50 fell from 71-558
+  to ~27 ms because a batch's 16 appends now overlap instead of queueing on one row.
+- **Latency improved at every setting, and it counts under the protocol.** At in-flight 1 the receiver p50 moved
+  151.4 -> 71.2 ms (more than the 19.5 ms spread before) and the p99 1,201 -> 130 ms (more than the 498 ms spread
+  before). In-flight 2 and 4 improve by even more against their unstable Task 4 runs. Throughput held the 50k input in
+  every repeat at every setting (48.4-50.0k rows/s into the log), and in-flight 4 no longer collapses.
+- **Best in-flight value: 1 or 2; 4 is worse.** In-flight 1 has the lowest medians (p50 71.2, p99 130.0), in-flight 2 the
+  tightest spread (p99 160.6-202.8, no outlier repeat) and the highest throughput. Their difference in median p99 (44 ms)
+  is inside in-flight 1's spread, so neither is established as better. In-flight 4 is worse in the tail (median p99
+  389 ms, 158-1,026) because deeper pipelines make batches wait for each other's durability on the same partitions.
+  Input for Task 10, default unchanged here (1).
+- **Load caveat.** In-flight 1 ran first, at a 1-minute load of 12.2 / 11.4 / 9.9 (macOS `StorageManagementService` and
+  `PerfPowerServices` at 50-65% CPU, and two idle Postgres test containers left over from an interrupted test run, removed
+  before in-flight 2). Its first repeat is the outlier (p99 1,150, 48.4k rows/s); the other two are 120 and 130 ms. In-flight 2
+  and 4 ran at 5.5-10.2. Six unrelated Docker containers (TimescaleDB x4, RabbitMQ, one more) were up and idle; no other
+  `cargo`/`rustc` build ran.
+
+### Notify outside the transaction (Task 6)
+Branch at cd4b3bb: appends no longer call `pg_notify` inside their transaction. After a commit that appended something,
+`PgLog` wakes its own process's waiters directly and queues the partition for a notifier task, which sends the pending set
+as one comma-separated payload on a dedicated connection in autocommit (`postgres.rs` module docs, "Wakeups"). The append
+phase `notify` is gone. Same command as above plus `--in-flight N`. Raw outputs:
+`.superpowers/sdd/2026-11-25-latency/bench/t6-inflight-{1,2}.txt`, reruns `t6-inflight-{1,2}-rerun.txt`, machine state
+`t6-env.txt`, and a **control** run of the Task 5 code (e9f9ae0, built separately) made in the same window,
+`t6-control-t5code-inflight-{1,2}.txt`. Run order: T6 1, T6 2, control 1, T6 1 rerun, control 2, T6 2 rerun.
+Median over the 3 repeats [min-max]; latencies in ms.
+
+**The machine was much worse than during Task 5, and the receiver numbers below do not compare with Task 5's.** The
+control (Task 5 code, unchanged) gave receiver p99 999 [503-2,482] (in-flight 1) and 1,776 [1,637-1,920] ms (in-flight 2)
+against Task 5's own 130 and 174 ms. Swap use was 4.8 of 6 GB (2.7 of 3 GB in Task 3), macOS `StorageManagementService`,
+`ApplicationsStorageExtension` and `Storage.appex` used 50-150% CPU together throughout, and the 1-minute load before
+repeats was 6.4-19.0. Six unrelated Docker containers (TimescaleDB x4, RabbitMQ, Redis) were up and idle (< 2% CPU); no
+other `cargo`/`rustc` build ran during the runs (the control's own build finished before them; the wait for the 1-minute load to
+fall below 7 applied before the in-flight 1 control, whose repeats started at 6.4-7.3, and the other runs started at the loads in the table, up to 19.0). Every DB-side probe of the control is 1.5-3x its Task 5 value (`append.duration` p99 140-282 vs 39 ms), so
+the database container itself was slow.
+
+| | T5 in-flight 1 (Task 5 run) | control T5 code, 1 | **T6 in-flight 1** | **T6 1 rerun** | T5 in-flight 2 (Task 5 run) | control T5 code, 2 | **T6 in-flight 2** | **T6 2 rerun** |
+|---|---|---|---|---|---|---|---|---|
+| load (1m) before repeats | 12.2 / 11.4 / 9.9 | 6.4 / 6.7 / 7.3 | 16.2 / 15.3 / 14.4 | 9.7 / 17.4 / 19.0 | 5.8 / 5.5 / 6.5 | 13.1 / 13.2 / 13.4 | 8.6 / 8.1 / 10.6 | 10.9 / 11.1 / 11.5 |
+| receiver p50 | 71.2 [70.5-89.6] | 178.4 [74.9-826.9] | 82.0 [78.3-95.0] | 359.2 [180.7-459.5] | 73.7 [70.7-78.2] | 438.0 [276.2-562.2] | 148.2 [135.8-203.4] | 227.7 [171.1-333.3] |
+| receiver p99 | 130.0 [120.0-1,150] | 999 [503-2,482] | 696 [344-1,090] | 1,355 [747-1,928] | 173.8 [160.6-202.8] | 1,776 [1,637-1,920] | 1,273 [1,273-1,507] | 1,016 [969-1,576] |
+| into the log rows/s | 49,917 [48,445-49,942] | 49,316 [47,989-49,878] | 49,511 [48,863-49,964] | 48,442 [48,308-49,707] | 49,991 [49,988-49,998] | 48,229 [47,311-49,768] | 49,889 [48,250-49,909] | 49,146 [47,686-49,760] |
+| delivered rows/s | 49,850 [48,321-49,871] | 49,166 [47,701-49,756] | 49,432 [48,753-49,842] | 48,271 [48,236-49,384] | 49,918 [49,908-49,924] | 48,034 [46,712-49,604] | 49,735 [48,063-49,771] | 48,985 [47,476-49,577] |
+| peak slot lag s | 0.1 [0.1-1.1] | 1.4 [0.6-2.7] | 0.7 [0.4-1.2] | 1.6 [0.8-2.3] | 0.3 [0.2-0.3] | 2.1 [1.8-2.4] | 1.6 [1.4-1.7] | 1.3 [0.7-2.1] |
+| append.phase{commit} p50 / p99 | 5.0 [4.8-5.1] / 21.2 | 7.7 [5.5-9.2] / 39.7 | **2.5 [2.3-2.9]** / 17.1 | **4.0 [3.5-4.5]** / 34.7 | 4.9 [4.9-5.1] / 22.8 | 10.0 [7.5-10.1] / 49.9 | **3.5 [3.2-3.9]** / 24.4 | **5.4 [4.8-6.1]** / 34.3 |
+| append.phase{notify} p50 / p99 | 0.6 / 4.4 | 0.9 / 5.9 | gone | gone | 0.6 / 4.4 | 1.3 / 13.4 | gone | gone |
+| log.visible.latency p50 / p99 | 6.7 [6.5-6.7] / 19.3 [16.9-51.7] | 13.0 [7.0-13.2] / 92.2 [54.3-120.6] | 13.1 [10.9-13.3] / 47.9 [46.3-51.8] | 17.0 [13.4-19.5] / 118.2 [114.1-123.7] | 6.5 / 18.1 [14.9-22.2] | 13.7 [8.7-14.5] / 119.5 [116.9-173.4] | 13.6 [13.4-14.0] / 110.6 [99.2-111.6] | 19.7 [16.6-25.8] / 131.3 [86.1-169.4] |
+| worker.phase{wait} p50 / p99 | 43.1 / 73.0 | 43.7 / 248.8 | 34.2 / 189.8 | 38.3 / 668.7 | 44.1 / 79.2 | 41.4 / 812.0 | 34.4 / 657.3 | 36.5 / 668.7 |
+| worker.phase{read} p50 / p99 | 2.5 / 9.7 | 4.9 / 20.7 | 4.1 / 15.7 | 5.9 / 32.7 | 2.5 / 9.3 | 4.9 / 30.6 | 4.8 / 30.9 | 7.3 / 33.8 |
+
+Reading:
+- **No receiver change can be claimed, either way.** The protocol compares against Task 5's run, and the unchanged Task 5
+  code no longer reproduces it on this machine (control p99 999 / 1,776 vs 130 / 174 ms); all four T6 runs and both controls
+  sit in the same degraded regime, with spreads of 500-1,700 ms. Against the control of the same window, T6's medians are
+  lower in three of four pairs (p99 696 and 1,355 vs 999; 1,273 and 1,016 vs 1,776), but the ranges overlap, so this is
+  not an improvement under the protocol. The tail in every run of both codes is in `source.receive.latency` (p99 640-2,400 ms),
+  i.e. on the reader's side before the log, not in the hop this task changes.
+- **What did move: the append commit.** `phase{commit}` p50 is 2.5-5.4 ms on T6 against 7.7-10.0 ms for the control in the
+  same window (the ranges do not overlap at either in-flight value: 2.3-4.5 vs 5.5-9.2, 3.2-6.1 vs 7.5-10.1), and against
+  4.9-5.0 ms in Task 5's quieter run. That is the database-wide notification queue lock a committing NOTIFY takes, which
+  Bench v2's Ranking (hypothesis 3) expected to show once T5 let commits overlap. Together with the removed `notify`
+  statement (0.6-1.3 ms p50) an append saves about 4-7 ms at p50 against the same-window control (commit 7.7-10.0 down to
+  2.5-5.4, plus notify) and about 2-3 ms against Task 5's quieter run (commit 4.9-5.0 down to 2.5-3.5, plus notify 0.6).
+- **`visible.latency` did not fall.** p50 13-20 ms on T6 vs 13-14 ms for the control (6.5-6.7 ms in Task 5's run); p99
+  48-131 vs 92-120 ms; overlapping. In this setup (reader and workers in one process) the hop is dominated by when the
+  partition's worker gets back to `wait_for`, not by how fast the wakeup arrives: a worker tick (`retry` + `read` +
+  `blocked` + `deliver` + `commit`, p50 ~10-20 ms here) that is still running when a batch commits misses the wakeup and
+  finds the batch at its next head check, so a faster wakeup cannot shorten it. The probe caveat: in-process wakeups fire
+  just before the append returns and `MeteredLog` stamps; a worker whose read beats the stamp is recorded at its next read,
+  which would overstate. That race needs a wakeup, a head query and a read (2-3 round trips) to finish within the
+  microseconds between `notify_waiters` and the stamp, so it should be rare; the n of the probe (4,384-5,232 per repeat,
+  equal to the appends with changes) shows no samples lost.
+- **Numbers for re-gating Task 7** (T6 runs; median [min-max] of the per-repeat values):
+
+  | | T6 in-flight 1 | T6 1 rerun | T6 in-flight 2 | T6 2 rerun |
+  |---|---|---|---|---|
+  | worker.phase{retry} p50 / p99 | 2.3 [1.9-2.3] / 11.5 [10.3-12.7] | 3.1 [2.5-3.4] / 19.6 [19.5-22.2] | 2.5 [2.4-3.0] / 19.0 [13.8-19.0] | 4.1 [3.7-4.6] / 20.4 [19.3-27.9] |
+  | worker.phase{blocked} p50 / p99 | 3.3 [2.4-3.6] / 13.7 [12.2-13.7] | 3.9 [3.8-4.2] / 20.8 [19.7-23.6] | 3.8 [3.6-3.9] / 20.9 [18.3-21.3] | 4.9 [4.7-5.7] / 24.0 [19.9-29.9] |
+  | delivery.latency - worker.read.latency p50 | 0.9 [0.9-1.0] | 2.3 [1.9-2.7] | 1.3 [0.5-2.3] | 2.2 [1.8-2.7] |
+  | delivery.latency - worker.read.latency p99 | 1.7 [0.8-11.6] | 0.5 [0.3-0.7] | 1.2 [0.8-6.3] | 1.2 [0.2-39.6] |
+
+  The direct on-path figure (difference of p99s) has a median under 2 ms in every run but single repeats reach 6-40 ms,
+  and it is a difference of bucket-interpolated percentiles (good to the bucket width, 25-250 ms at these p99s), so it
+  neither passes nor fails the < 2 ms p99 gate convincingly. `retry` + `blocked` are 5.6-9.0 ms at p50 per tick here,
+  roughly 1.5-2.5x their Task 5 values, in line with every other DB-side probe on this machine today. I'd re-measure the
+  gate on a quieter machine before deciding Task 7.
+
+### Worker hop (Task 7)
+Branch at 74bfa3d: the partition loop asks `ParkingStore::any_parked` (one indexed `EXISTS`) at most once per `IDLE_WAIT`
+and, while it knows its partition has nothing parked, skips `due` and `blocked_keys` and records no `retry` / `blocked`
+phase sample for that tick. Only this worker inserts into its `(pipeline, partition)` and operators' `retry_now` /
+`remove` only update or delete, so a known-empty partition stays empty until this worker's own `park`, which clears the
+knowledge before the write (`partition.rs`, field `nothing_parked_until`). `PgLog::read` is one statement (head and rows
+from one snapshot) and `wait_for` returns right after a wakeup without a head query. Same command as above with
+`--in-flight 1`. Raw outputs: `.superpowers/sdd/2026-11-25-latency/bench/t7-inflight-1.txt` and a **control** run of the
+Task 6 code (c3ebf33, built in a separate worktree) in the same window, `t7-control-t6code-inflight-1.txt`. Run order: T7
+first, then the control; nothing else compiled or ran while they did. Median over the 3 repeats [min-max]; latencies in ms.
+A first T7 run in this window (an earlier build of the same change that still probed `blocked_keys` when the one-second
+window expired mid-tick, n=20-51 `blocked` samples per repeat) was discarded and rerun after the fix; its raw output was
+not kept.
+
+Machine state: swap 4.77 of 6.14 GB used (unchanged across both runs), the 1-minute load before each repeat 5.6 / 7.8 / 6.4
+(T7) and 5.3 / 7.2 / 8.5 (control), 5.4-5.6 before the first repeat. Task 6's numbers below were taken at 14-19 and are
+shown for reference only.
+
+| | T6 (HANDOFF, in-flight 1) | control T6 code, same window | **T7 in-flight 1** |
+|---|---|---|---|
+| load (1m) before repeats | 16.2 / 15.3 / 14.4 | 5.3 / 7.2 / 8.5 | 5.6 / 7.8 / 6.4 |
+| receiver p50 | 82.0 [78.3-95.0] | 112.0 [101.1-146.6] | **62.3 [60.9-62.8]** |
+| receiver p99 | 696 [344-1,090] | 551 [471-871] | **122.9 [119.2-144.5]** |
+| into the log rows/s | 49,511 [48,863-49,964] | 49,780 [49,630-49,876] | 49,965 [49,920-49,987] |
+| delivered rows/s | 49,432 [48,753-49,842] | 49,666 [49,564-49,731] | 49,914 [49,857-49,915] |
+| peak slot lag s | 0.7 [0.4-1.2] | 0.6 [0.5-1.0] | 0.1 [0.1-0.2] |
+| worker.phase{retry} p50 / p99 | 2.3 [1.9-2.3] / 11.5 | 2.4 [2.2-2.5] / 13.7 [12.9-14.7] | 2.4 [2.3-2.5] / 12.8 [12.7-13.0] |
+| worker.phase{retry} samples per repeat | n/r | 8,635-10,543 | **320** |
+| worker.phase{blocked} p50 / p99 | 3.3 [2.4-3.6] / 13.7 | 3.6 [3.4-3.6] / 14.6 [14.4-14.9] | no samples |
+| worker.phase{blocked} samples per repeat | n/r | 4,614-5,380 | **0** |
+| worker.phase{read} p50 / p99 | 4.1 / 15.7 | 4.4 [4.0-4.5] / 19.0 [18.8-23.0] | **2.7 [2.6-2.7] / 10.0 [9.8-10.3]** |
+| worker.phase{wait} p50 / p99 | 34.2 / 189.8 | 34.3 [32.7-34.8] / 124 [91-388] | 46.9 [46.8-47.3] / 84.0 [83.4-86.1] |
+| log.visible.latency p50 / p99 | 13.1 [10.9-13.3] / 47.9 | 13.1 [12.6-13.2] / 59.0 [58.5-104.0] | **3.9 [3.9-4.0] / 13.3 [13.0-13.4]** |
+
+(n/r: the HANDOFF table for Task 6 did not record sample counts. T7's 320 `retry` samples are 16 partitions x one
+`any_parked` per second for 20 s.)
+
+Reading:
+- **Under the protocol the receiver latency improved, against the control of the same window.** Median p50 112.0 -> 62.3
+  ms and p99 551 -> 123 ms; T7's worst repeat (p50 62.8, p99 144.5) is better than the control's best (101.1, 471), so the
+  move exceeds the control's min-max spread (45 and 400 ms). `log.visible.latency` p50 fell 13.1 -> 3.9 ms and p99 59 -> 13
+  ms, again with non-overlapping ranges, and the control reproduces Task 6's 13.1 ms. Throughput held the 50k input in
+  every repeat of both (49.6-50.0k rows/s into the log).
+- **Against Task 6's own HANDOFF row only p50 clears the protocol.** p50 82.0 [78.3-95.0] -> 62.3 is beyond that row's
+  spread, but p99 696 -> 123 is smaller than its spread (344-1,090) and is not claimed from it. The strong claim rests on
+  the same-window control above (taken at a very different load than Task 6's 14-19).
+- **What the change removes per tick is smaller than the receiver shift.** The skipped probes were `retry` 2.4 ms and
+  `blocked` 3.6 ms at p50 (about 6 ms per tick, except in the 320 ticks per repeat that run `any_parked`), and the one-statement
+  `read` took p50 4.4 -> 2.7 ms and p99 19 -> 10 ms; together about 8 ms at p50. The receiver p50 moved about 50 ms, so the
+  tick's shorter length alone does not account for it. Plausible mechanism (not shown by these runs): a worker whose tick is
+  still running when a batch commits only sees it at its next head check (Task 6's reading), so a shorter tick and fewer
+  round trips per tick miss fewer wakeups. `wait` p50 rising 34 -> 47 ms is consistent with workers spending more of
+  their time waiting, and its p99 falling 124 -> 84 ms with the tail being shorter, but I did not isolate it.
+- **What these runs do not separate.** Three changes ship together (skipped probes, one-statement `read`, no head query
+  after a wakeup); the runs do not say which contributes how much. One control and one T7 run were made in sequence (T7
+  first), and the control's own median p50 (112 ms) is above Task 6's 82 ms run, which shows window-to-window drift of
+  that size; the comparison rests on one window, so I would repeat it interleaved before quoting the 50 ms.
+- **Safety, tested in memory.** `skips_parking_probes_only_while_nothing_is_parked`: ten failure-free batches cost one
+  `any_parked` and no `due` / `blocked_keys`; a failed key blocks its next change and the change is parked behind the head;
+  an operator's `retry_now` of the dead head redelivers both in order inside `IDLE_WAIT` plus a tick.
+
+### Binary payload (Task 9) — skipped by gate
+Plan 3c, Task 9 was gated on the JSON encode p99 plus the worker's decode share being under 5 ms per batch. The bench
+cannot split decode from the `read` query (the worker `read` phase p99 of ~10 ms includes the SQL), so I timed the codec
+directly. Decision: **JSON kept, no binary encoding, no migration 0008, no `log.encoding` knob.**
+
+- **Method.** A throwaway release-mode example (not committed) built bench-shaped changes: `Op::Insert`, two-column
+  `after` (`Int` id plus a 100-byte `Text`), a `Txn`, `schema_version` set, no trace. It timed `serde_json::to_vec` /
+  `from_slice::<Vec<Change>>` and, for comparison, MessagePack (`rmp-serde`), 3000 iterations after 200 warm-up, `--release`,
+  on the loaded dev machine (Apple M2 Pro, swap in heavy use, other sessions running).
+- **Sizes.** An append at the baseline's `--batch 1000 --partitions 16` carries about 63 changes (1000 / 16, one append per
+  partition per batch); the worker reads at most `max_batch` = 500 (`DEFAULT_MAX_BATCH`), so 500 is the decode worst case.
+- **Numbers (ms per call):**
+
+| n changes | JSON bytes | JSON encode p50 / p99 | JSON decode p50 / p99 | MsgPack bytes | MsgPack encode p50 / p99 | MsgPack decode p50 / p99 |
+|---|---|---|---|---|---|---|
+| 63 (one append) | 28,258 | 0.031 / 0.043 | 0.080 / 0.093 | 12,540 | 0.012 / 0.016 | 0.044 / 0.058 |
+| 500 (one worker read) | 225,671 | 0.204 / 0.228 | 0.613 / 0.700 | 101,351 | 0.089 / 0.101 | 0.349 / 0.377 |
+
+- **Reading.** One 500-change append encodes at p99 0.23 ms and a full 500-change worker read decodes at p99 0.70 ms,
+  together under 1 ms. A baseline batch is 16 appends of about 63 changes: 16 x 0.043 = 0.69 ms encode plus 0.70 ms decode
+  (worst case, a full read) is about 1.4 ms per batch, still well under the 5 ms threshold. In the bench, `phase{encode}`
+  is 1-2 ms (p99 2.2-2.4 ms), above the 1 ms bucket floor, but that phase times everything since Head (including
+  `skip_replayed` and its logging), not only serde: serde accounts for less than 0.05 ms of it at the bench's append size,
+  and the rest of the phase is not isolated. MessagePack, the best case for a binary format, would save only the decode
+  difference on a full worker read, about 0.32 ms at p99 (0.700 - 0.377), and about 0.03 ms of encode per append.
+- **Postcard not measured; not viable as-is (from reading the code, not tested).** Several `Value` pieces deserialize
+  through `deserialize_any`, which postcard does not support: `Value::Json` (`serde_json::Value`), and the `InfI64` / `InfI32` helpers (`InfVisitor`, `crates/core/src/value.rs` ~357) that carry `Timestamp`,
+  `TimestampTz` and `Date` (`Float` has its own `FloatVisitor`, ~284, which also uses `deserialize_any`). A binary format here would have to be self-describing (MessagePack) or `Value` reworked.
+- **Reproducibility.** The harness was throwaway and is not committed (it needs the `rmp-serde` dev-dependency), so the
+  table cannot be reproduced from the repo.
+- **Where the cost is.** The log's per-batch time is in Postgres round trips, locks and commit (see Ranking and Tasks 4-7),
+  not in the payload codec. Revisit only if rows become much wider or `max_batch` much larger (cost is linear in bytes).
+
+### Final results (Task 10)
+Branch at 47b5350 (code unchanged since Task 7; Tasks 8 and 9 were skipped by their gates, so no sampler change and no
+payload encoding knob). Raw outputs: `.superpowers/sdd/2026-11-25-latency/bench/t10-*.txt` (the `*-CONTAMINATED*` files
+are kept but not used). Same command and notation as above (median of the 3 per-repeat figures [min-max]; latency in ms,
+receiver figures exact, probes bucket-interpolated).
+
+**Machine.** Worse than in Task 3 and shared with other sessions for the whole of Task 10: swap 4.6-5.6 of 6.1 GB (the
+last control run saw 5.55 GB), macOS `StorageManagementService` / `ApplicationsStorageExtension` at 20-55% CPU, the same six unrelated
+Docker containers of other sessions (TimescaleDB x4, RabbitMQ, Redis) plus one more that appeared mid-task (I left them
+running), and another session's test binary at ~760% CPU (seen at 23:38; the load was 14-23 around then and 20 again at 00:10). The 1-minute load before a
+run was 2.8-6 after waiting up to 15 minutes (the wait was cut short and the run went ahead at load 23 once, see below), but
+the load printed before repeats 2 and 3 is largely the bench's own previous repeat. Run-to-run variance is therefore
+large and the tail (p99) in particular is not stable: the same defaults gave a median p99 of 139 ms in one window and
+740-1,836 ms in the next two (below). Docker Desktop's VM adds to this. Treat absolute milliseconds as indicative.
+
+**Joint sweep** (Step 1; fill window x `max_in_flight_batches` at default pools 20/24, then pools at the best combination;
+8 runs x `--repeat 3`, `--rows 1000000 --writers 8 --batch 1000 --partitions 16 --rate 50000 --stages`):
+
+| run | load before repeat 1 | receiver p50 | receiver p99 | into the log rows/s | peak slot lag s |
+|---|---|---|---|---|---|
+| fill 10, in-flight 1 | 3.3 | 52.7 [52.7-63.1] | 248.4 [148.7-489.2] | 49,919 [49,914-49,968] | 0.3 [0.2-0.5] |
+| fill 10, in-flight 2 | 3.5 | 45.7 [39.6-63.5] | 212.6 [167.9-830.0] | 49,978 [49,687-49,981] | 0.2 [0.2-0.7] |
+| fill 20, in-flight 1 | 4.3 | 54.1 [52.3-191.1] | 373.8 [132.6-1,826.8] | 49,795 [46,870-49,984] | 0.4 [0.1-1.8] |
+| fill 20, in-flight 2 | 3.9 | 43.0 [42.0-49.7] | 179.7 [179.2-209.0] | 49,973 [49,966-49,999] | 0.2 [0.2-0.2] |
+| **fill 50, in-flight 1 (the defaults)** | 3.5 | 61.7 [61.0-67.5] | **139.3 [132.7-187.6]** | 49,915 [49,633-49,976] | 0.2 [0.2-0.2] |
+| fill 50, in-flight 2 | 2.8 | 60.8 [60.5-61.1] | 158.1 [132.4-195.8] | 49,923 [49,608-49,940] | 0.1 [0.1-0.2] |
+| fill 50, in-flight 1, pools 10/10 | 5.0 | 69.1 [66.2-69.2] | 240.5 [203.8-255.1] | 49,907 [49,876-49,912] | 0.2 [0.2-0.3] |
+| fill 50, in-flight 1, pools 32/40 | 5.5 | 79.7 [72.8-544.8] | 1,778.7 [566.3-2,047.0] | 47,635 [47,616-49,890] | 1.8 [0.7-2.1] |
+
+Pick (rule: lowest median p99 among runs holding the input into the log and slot lag <= 1 s, ties within the spread to smaller
+resources / larger fill / lower in-flight): **fill 50 ms, in-flight 1, pools 20/24, i.e. the existing defaults**. Fill 50 with
+in-flight 1 has the lowest median p99; fill 50 in-flight 2 (158.1) and fill 20 in-flight 2 (179.7) overlap its range, and the tie goes
+to the lower in-flight and larger fill, which is the same pick. Fill 10 and 20 with in-flight 1 have p99 ranges that reach
+490-1,830 ms, and fill 10/20 with in-flight 2 are at 180-213 median; none beats 50/1 beyond the spread. The 10/10 pools run is
+worse (p99 range 204-255 does not overlap 133-188) and the 32/40 run did not hold the input (47.6k rows/s into the log, slot lag
+up to 2.1 s, one repeat at 545 ms p50); a smaller pool is not chosen because it measured worse, a bigger one because it did not
+help. The pool formulas `partitions + 4` / `partitions + 8` stay. Note the picked run's p99 (139 ms) comes from the quietest
+window of the task (load 3.5, 5.1, 7.2); a different window did not reproduce it (below).
+
+**Final measurement at the defaults** (Step 3; no knob flags):
+
+| run | load before repeats | receiver p50 | receiver p95 | receiver p99 | into the log rows/s | delivered rows/s | peak slot lag s |
+|---|---|---|---|---|---|---|---|
+| sweep run `fill 50, in-flight 1` (= defaults), quiet window | 3.5 / 5.1 / 7.2 | 61.7 [61.0-67.5] | 100.7 [97.2-102.5] | **139.3 [132.7-187.6]** | 49,915 [49,633-49,976] | 49,849 [49,568-49,901] | 0.2 [0.2-0.2] |
+| Run A, defaults | 5.3 / 6.1 / 7.1 | 81.2 [77.4-81.9] | 546.3 [242.3-1,532.9] | 740.4 [335.4-1,858.6] | 49,758 [48,943-49,934] | 49,406 [48,772-49,713] | 0.8 [0.4-2.2] |
+| Run A rerun, defaults | 3.9 / 7.4 / 10.3 | 81.3 [65.4-3,790.8] | 1,567.7 [198.8-5,079.0] | 1,836.0 [275.7-5,324.8] | 49,842 [42,072-49,853] | 49,783 [41,991-49,794] | 2.2 [0.4-5.6] |
+| Run B, `--rows 500000 --batch 100` | 4.6 / 6.7 / 9.1 | 57.2 [56.8-91.6] | 202.6 [125.5-1,315.8] | 293.6 [218.8-1,543.2] | 49,855 [49,652-49,919] | 49,788 [49,589-49,827] | 0.2 [0.1-1.7] |
+
+(The first Run A attempt, the first Run B attempt and the first burst attempt (23:22-23:40) collided with another session's
+test run at load 14-23 and were discarded: `t10-finalA-defaults-CONTAMINATED.txt` p99 338.7 [195.2-3,344.4],
+`t10-finalB-batch100-CONTAMINATED.txt` p99 not used. One repeat in each of the final A runs collapsed (p50 1.8-3.8 s,
+into the log 42-47k rows/s) when load rose; the p50 of the other repeats stayed at 62-81 ms.)
+
+Targets: p99 <= 150 ms, >= 50k rows/s into the log, peak slot lag <= 1 s:
+
+| target | result | met |
+|---|---|---|
+| receiver p99 <= 150 ms at 50k rows/s | 139.3 [132.7-187.6] in the quietest window (2 of 3 repeats under 150: 139.3, 132.7; the third 187.6); 740 and 1,836 in the next two windows (best single repeats 195-336 ms); across the 9 repeats of the three non-discarded runs at the defaults the median of the per-repeat p99s is ~335 ms. p50 is 57-81 ms | **Met in one window, not reproduced.** Not reliably met on this machine |
+| >= 50k rows/s into the log | 49.8-49.9k in every run's median, i.e. the 50k input (about 50,040 rows/s) held; individual repeats 42.1-49.9k when the machine degraded | met in the medians |
+| peak slot lag <= 1 s | median 0.2 s (quiet-window sweep run), 0.8 s (Run A), 0.2 s (Run B), 2.2 s [0.4-5.6] (Run A rerun) | met in the quiet-window sweep run, Run B and Run A's first window; **not met in the Run A rerun** (degraded window) |
+
+**Burst** (unpaced, `--rows 1000000 --writers 8 --batch 1000 --partitions 16 --repeat 3`, defaults, `t10-burst.txt`): into the log
+64,575 [61,450-80,827] rows/s, delivered 64,422 [61,296-80,705], peak slot lag 2.1 s [1.6-2.3], receiver p99 13.6 s (queueing). Bench v0
+reached 122,832 rows/s into the log (1.20 s slot lag) on a quiet machine, so this is 53% of v0 and it is **not** a clean
+comparison. To separate machine from code I built the pre-plan commit (aa00ec1) in a scratch worktree and ran it interleaved with
+the current code, single runs (`t10-burst-interleaved.txt`), pairs in order with the 1-minute load at the start of each run:
+pre-plan 80,366 (load 7.4) / 52,145 (27.5) / 79,615 (24.6) rows/s against current code 24,771 (11.9, p50 14.2 s) / 60,502 (26.4) /
+60,355 (17.7) rows/s. A later run of the current code at load ~5-6 (`t10-burst-recheck.txt`, 3 repeats) gave 49.5k / 63.5k / 76.5k,
+median 63.5k. The pre-plan code reached 80k in two of three runs today (against v0's 122k on a quiet machine). A gap of the
+current code against the pre-plan code is possible but **not established**: the loads differ widely between runs, the paired
+runs conflict (the pre-plan 52k run ran at a higher load, 27.5, than the current code's 60k run at 26.4), and n = 3 each. Burst sweeps of `--in-flight` on the current code (each x3): 1 -> 64.6k [61.5k-80.8k]
+(above), 2 -> 62.4k [59.7k-72.8k], 4 -> 93.5k [81.7k-104.9k] (`t10-burst-inflight{2,4}.txt`). In-flight 4 drained fastest in this window (93k), at the price of a worse paced tail (Task 5: in-flight 4 p99 389 ms vs 130-174 ms at
+1-2). The tempting explanation, that with one batch in flight the reader waits for each batch's appends, does not hold up: the
+pre-plan inline emit stalled WAL reads entirely while it appended, so in-flight 1 should do no worse than it. Any gap against the
+pre-plan code is therefore more surprising, not explained, and its cause is unknown. The paced 50k/s
+workload this plan targets does not hit that cap (49.9k held), and all three burst repeats of that run were >= 61k rows/s (the recheck had a 49.5k repeat, and the 24.8k
+single run above was a stall in a degraded moment); the default stays at 1 for latency and bounded replay, and an operator with bursty input can set
+`max_in_flight_batches: 4`.
+
+**Stage and phase breakdown at the defaults** (quiet-window sweep run `t10-fill50-if1.txt`, n per repeat ~1.0 M changes,
+5,248 appends, 328 batches, 10,534 worker ticks; bucket-interpolated except the receiver, 1 ms floor applies to
+`encode`, `commit` of the worker, `expire`, `resolve`):
+
+| line (ms) | p50 | p99 |
+|---|---|---|
+| receiver commit -> deliver (exact) | 61.7 [61.0-67.5] | 139.3 [132.7-187.6] |
+| source.receive.latency (commit -> reader has it) | 36.9 [36.6-45.2] | 110.7 [99.6-125.0] |
+| source.batch.fill (newest - oldest commit_ts) | 43.7 | 89.3 |
+| source.batch.duration (receipt -> durable) | 22.8 | 54.2 |
+| log.append.duration | 16.8 | 46.8 |
+| append.phase acquire / fence / head | 1.7 / 1.6 / 1.7 | 5.3 / 2.6 / 5.0 |
+| append.phase encode / write / commit | 0.5 / 4.6 / 2.3 | 1.0 / 13.6 / 29.5 |
+| log.visible.latency | 4.0 | 14.3 |
+| worker.read.latency (commit -> read from the log) | 62.7 [61.1-68.1] | 143.9 [137.9-182.9] |
+| worker.phase read / commit / deliver | 2.8 / 4.2 / 0.6 | 12.0 / 14.1 / 5.2 |
+| worker.phase retry (the once-per-second `any_parked`, n = 320) | 2.4 | 12.7 |
+| worker.phase blocked / park | no samples | no samples |
+| delivery.duration (the webhook call) | 0.6 | 5.2 |
+| worker.phase wait (idle, not latency) | 46.1 | 88.5 |
+
+Reading: of the 62 ms p50, ~37 ms is before the log (the 50 ms fill window and the etl batch: `receive.latency`, with
+`batch.fill` at 44 ms), ~26 ms from the reader having it to the worker having read it (`batch.duration` 23 ms at p50, of which the append is 17 ms;
+`visible.latency` 4 ms), and ~2 ms delivery. At p99 (139 ms) it is `receive.latency` 111 ms
+(half of that is the window plus 1000-row transactions whose last row waits for the whole transaction) and ~33 ms after it.
+
+**Per-task before/after** (receiver p50 / p99 ms, median [min-max]; "before" is the previous row's code or the control run named;
+at the paced 50k rows/s workload, in-flight 1 unless stated; see each task's section for the loads):
+
+| step | before | after | what moved |
+|---|---|---|---|
+| Task 3 baseline (Task 2 defaults, inline emit, fill 50, pools 20/24) | - | 182.0 [174.2-207.2] / 571.4 [423.4-812.0] | baseline; fence p50 51.7 ms, batch.duration p50 120 |
+| Task 4, pipelined emit | 182.0 / 571.4 | 151.4 [137.0-156.5] / 1,201 [796-1,294] | p50 better, **p99 worse** (the serialised fence became the cap); batch.fill p50 163 -> 68 ms |
+| Task 5, fencing without the row lock | 151.4 / 1,201 | 71.2 [70.5-89.6] / 130.0 [120.0-1,150] | fence p50 31 -> 1.6 ms, p99 196 -> 5 ms; batch.duration p50 71 -> 27.7 ms; the large win |
+| Task 6, notify outside the transaction | control (Task 5 code) same window: 178.4 [74.9-826.9] / 999 [503-2,482] | 82.0 [78.3-95.0] / 696 [344-1,090] | receiver: not distinguishable (degraded window); append commit p50 7.7-10.0 -> 2.5-5.4 ms (ranges disjoint); visible.latency unchanged |
+| Task 7, worker hop | control (Task 6 code) same window: 112.0 [101.1-146.6] / 551 [471-871] | 62.3 [60.9-62.8] / 122.9 [119.2-144.5] | p50 and p99 beyond the control's spread; visible.latency p50 13.1 -> 3.9 ms; retry/blocked probes skipped (320 vs ~9,600 samples) |
+| Task 8, sampler | - | - | dropped: no detectable cost |
+| Task 9, binary payload | - | - | skipped: codec cost 1.4 ms per batch worst case |
+| Task 10, joint sweep + defaults (unchanged code) | - | 61.7 [61.0-67.5] / 139.3 [132.7-187.6] (quiet window); 81.2 / 740 and 81.3 / 1,836 in two degraded windows | the defaults hold; p99 is window-dependent |
+
+Over the whole pass, from the Task 3 baseline (182 / 571 ms) to the best defaults window (62 / 139 ms): p50 -66%, p99 -76%, same
+throughput. Across windows the defaults' median per-repeat p99 is ~335 ms over the 9 repeats of the three non-discarded runs
+(about -41% against 571 ms), and that is the more honest figure for this machine. Task 5 delivers almost all of that; 6 and 7 cut the hop and the worker tick, not the receiver tail the machine hides.
+
+**Is p99 <= 150 ms met?** Only in the quietest window (139 ms, two of three repeats under 150), not in the two later windows
+(740 and 1,836 ms), so I cannot claim it as a reproducible result on this machine. p50 (57-81 ms) is well inside it. The remaining dominant stage is
+the front of the pipeline: `source.receive.latency` p99 111 ms of the 139 (the 50 ms fill window plus waiting for the etl batch
+and for a 1000-row transaction to commit), then the worker hop (`wait` + read, ~26 ms at p50) and the append (p50 17 ms, commit p99 30 ms:
+the system DB's WAL flush). What would be needed, without unsafe changes:
+1. A quiet host or a native Linux Postgres: the tail here is dominated by swap, other sessions and the Docker VM (a collapsed
+   repeat costs seconds); the system DB's commit p99 (30-48 ms) is a disk/VM figure. A dedicated, fast system DB disk is the
+   cheapest lever.
+2. A smaller fill window with enough headroom: at 50k rows/s the window is ~45 ms of the p50 and the p99; fill 10-20 did not
+   improve the median p99 here (their p99 ranges reach 150-1,830 ms in a noisy window) although their p50 is lower (43-54 vs
+   62 ms), so retest 10-20 ms with in-flight 2 on a quiet host (the best p50 in the sweep, 43.0 and 45.7 ms, was there).
+3. Smaller source transactions are a floor the user controls (1000-row transactions put every row of a transaction at the
+   latency of its last row; Run B with `--batch 100` gave p50 57 ms).
+4. Longer term (out of scope here): a direct reader -> worker transport that skips the log's commit and poll, or an etl-level
+   change that emits without waiting for a full window. `synchronous_commit = off` on log appends would take the WAL flush
+   out of the append (commit p50 2.3 ms, p99 30 ms) but loses the "acked only after a durable append" rule, so it is not shipped.
+
+**Caveats.** All numbers are from a laptop (Apple M2 Pro, Docker Desktop VM, source and system DB in two containers on the same
+host, walle and the receiver in one process) that was swapping and shared with other sessions, so absolute values and especially the
+p99 are indicative; the ranking and the large Task 5 and Task 7 moves are the findings. The sweep's picks differ from each
+other by less than the spread in several cases (stated above). The quiet-window result was not repeated, and the burst
+comparison against v0 has no same-day v0 control beyond the pre-plan commit run above.
+
 ## Spike known limitations (2026-11-23)
 
 Full list with details: README, "Known limitations (spike)".

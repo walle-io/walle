@@ -243,6 +243,59 @@ async fn delivered_changes_are_counted_and_timed() {
 }
 
 #[tokio::test]
+async fn worker_phases_recorded() {
+    let log = Arc::new(MemoryLog::new(1));
+    fill(log.as_ref(), &[1, 2, 3]).await;
+    let harness = start(log, ScriptedSink::new(&[], 0), config());
+    wait_until("committed", async || {
+        harness.committed().await == Some(Offset(3))
+    })
+    .await;
+    let (snapshot, _) = harness.stop().await;
+
+    for phase in ["read", "deliver", "commit"] {
+        assert!(
+            snapshot.histogram_count(
+                "walle.worker.phase.duration",
+                &[("pipeline", PIPELINE), ("phase", phase)]
+            ) >= Some(1),
+            "phase {phase}"
+        );
+    }
+}
+
+/// While the worker knows nothing is parked it skips the parking probes, and a skipped probe
+/// records no phase sample: `retry` has only the `any_parked` check, `blocked` none.
+#[tokio::test]
+async fn skipped_parking_probes_record_no_phase_sample() {
+    let log = Arc::new(MemoryLog::new(1));
+    fill(log.as_ref(), &[1, 2, 3]).await;
+    let harness = start(log, ScriptedSink::new(&[], 0), config());
+    wait_until("committed", async || {
+        harness.committed().await == Some(Offset(3))
+    })
+    .await;
+    let (snapshot, _) = harness.stop().await;
+
+    let count = |phase: &str| {
+        snapshot
+            .histogram_count(
+                "walle.worker.phase.duration",
+                &[("pipeline", PIPELINE), ("phase", phase)],
+            )
+            .unwrap_or(0)
+    };
+    assert_eq!(count("blocked"), 0, "no blocked_keys probe was made");
+    // One `any_parked` check per IDLE_WAIT window (two at most, on a loaded box), not one per tick.
+    assert!(
+        (1..=2).contains(&count("retry")),
+        "retry {}",
+        count("retry")
+    );
+    assert!(count("read") >= 1);
+}
+
+#[tokio::test]
 async fn changes_without_a_commit_timestamp_are_not_timed() {
     let log = Arc::new(MemoryLog::new(1));
     let lease = WriterLease {

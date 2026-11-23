@@ -15,7 +15,7 @@ fn lease(epoch: u64) -> WriterLease {
 #[tokio::test]
 async fn emit_routes_by_group_key() {
     let log = Arc::new(MemoryLog::new(4));
-    let emitter = LogEmitter::new(log.clone(), lease(1));
+    let emitter: Arc<dyn Emitter> = Arc::new(LogEmitter::new(log.clone(), lease(1)));
     let batch: Vec<_> = (0..20u64)
         .map(|i| change("src", i, (i % 5) as i64))
         .collect();
@@ -50,7 +50,7 @@ async fn emit_fenced_propagates() {
     log.append(&lease(5), 0, vec![change("src", 1, 1)])
         .await
         .unwrap();
-    let emitter = LogEmitter::new(log.clone(), lease(4));
+    let emitter: Arc<dyn Emitter> = Arc::new(LogEmitter::new(log.clone(), lease(4)));
     assert!(matches!(
         emitter.emit(vec![change("src", 2, 1)]).await,
         Err(LogError::Fenced {
@@ -64,7 +64,7 @@ async fn emit_fenced_propagates() {
 #[tokio::test]
 async fn emit_empty_is_ok() {
     let log = Arc::new(MemoryLog::new(3));
-    let emitter = LogEmitter::new(log.clone(), lease(1));
+    let emitter: Arc<dyn Emitter> = Arc::new(LogEmitter::new(log.clone(), lease(1)));
     emitter.emit(vec![]).await.unwrap();
     for p in 0..3 {
         let next = log.append(&lease(1), p, vec![]).await.unwrap();

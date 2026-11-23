@@ -42,7 +42,7 @@ impl PgSchemaRegistry {
         PgSchemaRegistry::from_pool(pool).await
     }
 
-    /// Use an existing pool (e.g. [`PgLog::pool`](crate::PgLog::pool)) and apply walle's
+    /// Use an existing pool (e.g. [`PgLog::read_pool`](crate::PgLog::read_pool)) and apply walle's
     /// migrations if they are not applied yet. The pool's connections are left unchanged.
     pub async fn from_pool(pool: PgPool) -> Result<PgSchemaRegistry, SchemaError> {
         // Migrating changes the connection's search_path, so it must not go back to the pool.

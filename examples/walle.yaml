@@ -2,6 +2,11 @@
 # a missing variable is an error.
 system_db: postgres://walle:walle@localhost:5432/walle   # walle's own Postgres (etl state + log)
 log: { partitions: 16 }
+# Connections per walle process to the system DB, one pool per role; a role the process does not
+# run opens none. Omitted: reader = log.partitions + 4, worker = log.partitions + 8. 1 to 1024.
+# system_db_pool:
+#   reader: 20     # appends and schema registration
+#   worker: 24     # reads, commits, parking, schema lookups, sampler
 sources:
   - id: main
     kind: postgres
@@ -11,6 +16,14 @@ sources:
     # below resume_ratio. Capacity is the cgroup limit on Linux when one applies, otherwise the
     # whole host's memory (always on macOS). Omitted: never pause.
     # memory_backpressure: { pause_ratio: 0.85, resume_ratio: 0.75 }
+    # Optional: the longest a partially filled etl batch waits for more changes before it is
+    # written to the log, 1ms to 10s. Lower is lower latency at low load, at the cost of more,
+    # smaller batches. Default 50ms (measured best at 50k changes/s; 5ms could not keep up in an early run, before the pipelined emit).
+    # batch_max_fill: 50ms
+    # Optional: how many batches may be appending to the log at once while the reader keeps
+    # reading, 1 to 16. The slot advances only past batches that are durable. 1 waits for each
+    # batch before dispatching the next. Default 1 (2 measured the same within noise, 4 worse).
+    # max_in_flight_batches: 1
 pipelines:
   - id: users-to-hook
     source: main

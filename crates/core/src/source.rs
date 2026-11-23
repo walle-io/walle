@@ -21,7 +21,8 @@ pub trait Source: Send + Sync {
     fn kind(&self) -> &'static str;
 
     /// Stream changes into `emitter` until `shutdown` fires or an error occurs. Acknowledge a
-    /// source position only after the `emit` covering it returned `Ok`.
+    /// source position only after the emit covering it, and every one dispatched before it,
+    /// resolved `Ok`.
     async fn run(
         &self,
         emitter: Arc<dyn Emitter>,

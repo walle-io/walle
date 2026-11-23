@@ -61,6 +61,7 @@ conformance!(
     due_respects_total_budget,
     failed_to_dead_keeps_key_blocked_under_deadblocks,
     retry_now_on_non_head_does_not_make_it_due,
+    any_parked_reflects_entries,
 );
 
 #[tokio::test]
@@ -127,14 +128,14 @@ async fn shares_migrations_with_pg_log() {
 
     let url = fresh_db(&pg).await;
     let log = PgLog::connect(&url, 2).await.expect("log first");
-    let parking = PgParking::from_pool(log.pool().clone())
+    let parking = PgParking::from_pool(log.read_pool().clone())
         .await
         .expect("parking from the log's pool");
     parking.park("p", vec![entry(0, 1)], 0).await.unwrap();
     assert_eq!(parking.usage("p").await.unwrap().messages, 1);
     // The pool's connections keep their default search_path.
     let path: String = sqlx::query_scalar("SHOW search_path")
-        .fetch_one(log.pool())
+        .fetch_one(log.read_pool())
         .await
         .unwrap();
     assert!(!path.split(',').any(|p| p.trim() == "walle"), "{path}");

@@ -1,42 +1,89 @@
 //! Handing changes from a source to the durable log.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use async_trait::async_trait;
+use futures::FutureExt as _;
+use futures::channel::oneshot;
+use futures::future::{BoxFuture, Shared};
 
 use crate::Change;
 use crate::log::{LogError, LogStore, WriterLease};
 use crate::partition_for;
 
-#[async_trait]
+/// Resolves once a dispatched batch is durable, or with the error that stopped it.
+pub type EmitFuture = BoxFuture<'static, Result<(), LogError>>;
+
 pub trait Emitter: Send + Sync {
-    /// Returns only after every change in `batch` is durable. Sources may ack their
-    /// position after `Ok`.
-    async fn emit(&self, batch: Vec<Change>) -> Result<(), LogError>;
+    /// Fix `batch`'s place after every earlier `dispatch` and start it; the future resolves once
+    /// `batch` is durable or with the error that stopped it. Once any dispatched emit has failed,
+    /// every append not yet started and every later dispatch fails with `LogError::Poisoned`
+    /// without writing, until `reset`.
+    ///
+    /// The work runs whether or not the future is polled; dropping it does not cancel it.
+    fn dispatch(&self, batch: Vec<Change>) -> EmitFuture;
+
+    /// Clear a failure. Only valid when every dispatched future has resolved.
+    fn reset(&self);
 }
+
+impl dyn Emitter {
+    /// Dispatch `batch` and wait until it is durable. Sources may ack their position after `Ok`.
+    pub async fn emit(&self, batch: Vec<Change>) -> Result<(), LogError> {
+        self.dispatch(batch).await
+    }
+}
+
+/// Completion of one partition's part of a dispatched batch: `true` once appended, `false` if it
+/// failed or was skipped as poisoned (or its task went away).
+type Tail = Shared<oneshot::Receiver<bool>>;
 
 /// Emits into a `LogStore`, routing each change by `partition_for(group_key)`.
 ///
-/// Not atomic across partitions: on error some partitions may already hold their part of the
-/// batch. The caller must not ack and will re-emit the same batch under the same lease; replay
-/// dedupe in `LogStore::append` then skips the parts already appended, so no duplicates reach
-/// the log. Each partition still receives at most one append per `emit`, so one writer's appends
-/// to a partition stay sequential as long as `emit` calls are.
+/// Dispatches pipeline: each partition's part of a batch runs in its own task as soon as the
+/// same partition's part of the previous batch has been appended, so one writer's appends to a
+/// partition stay sequential and in dispatch (position) order, while different partitions and
+/// later batches overlap. This is what `LogStore::append` replay dedupe needs.
+///
+/// Not atomic across partitions: on error some partitions may already hold their part of this
+/// and later batches. A failed append poisons the emitter, so no append that has not started yet
+/// runs until `reset`; each partition therefore holds a prefix of the dispatched batches. The
+/// caller must not ack and, after every dispatched future resolved, resets and re-emits from its
+/// last acked position under the same lease; replay dedupe then skips exactly the parts already
+/// appended.
 pub struct LogEmitter {
     log: Arc<dyn LogStore>,
     lease: WriterLease,
+    /// Per partition, the completion of the last dispatched append.
+    tails: Mutex<HashMap<u32, Tail>>,
+    poisoned: Arc<AtomicBool>,
 }
 
 impl LogEmitter {
     pub fn new(log: Arc<dyn LogStore>, lease: WriterLease) -> Self {
-        Self { log, lease }
+        Self {
+            log,
+            lease,
+            tails: Mutex::default(),
+            poisoned: Arc::default(),
+        }
+    }
+
+    fn poisoned_error(writer: &str) -> LogError {
+        LogError::Poisoned {
+            writer: writer.to_owned(),
+        }
     }
 }
 
-#[async_trait]
 impl Emitter for LogEmitter {
-    async fn emit(&self, batch: Vec<Change>) -> Result<(), LogError> {
+    fn dispatch(&self, batch: Vec<Change>) -> EmitFuture {
+        if self.poisoned.load(Ordering::SeqCst) {
+            let err = Self::poisoned_error(&self.lease.writer);
+            return async move { Err(err) }.boxed();
+        }
         let partitions = self.log.partitions();
         let mut groups: BTreeMap<u32, Vec<Change>> = BTreeMap::new();
         for change in batch {
@@ -45,12 +92,426 @@ impl Emitter for LogEmitter {
                 .or_default()
                 .push(change);
         }
-        futures::future::try_join_all(
-            groups
-                .into_iter()
-                .map(|(partition, changes)| self.log.append(&self.lease, partition, changes)),
-        )
-        .await?;
-        Ok(())
+        let mut tails = self.tails.lock().unwrap_or_else(PoisonError::into_inner);
+        let tasks: Vec<_> = groups
+            .into_iter()
+            .map(|(partition, changes)| {
+                let (done, cell) = oneshot::channel();
+                let previous = tails.insert(partition, cell.shared());
+                let log = Arc::clone(&self.log);
+                let lease = self.lease.clone();
+                let poisoned = Arc::clone(&self.poisoned);
+                tokio::spawn(async move {
+                    let previous_ok = match previous {
+                        Some(previous) => previous.await.unwrap_or(false),
+                        None => true,
+                    };
+                    if !previous_ok || poisoned.load(Ordering::SeqCst) {
+                        let _ = done.send(false);
+                        return Err(Self::poisoned_error(&lease.writer));
+                    }
+                    // A panicking append fails like any other, so it poisons before its cell
+                    // resolves.
+                    let result = AssertUnwindSafe(log.append(&lease, partition, changes))
+                        .catch_unwind()
+                        .await
+                        .unwrap_or_else(|_| Err(LogError::Backend("log append panicked".into())));
+                    if result.is_err() {
+                        // Before this append's cell resolves, so no later append can miss it.
+                        poisoned.store(true, Ordering::SeqCst);
+                    }
+                    let _ = done.send(result.is_ok());
+                    result.map(drop)
+                })
+            })
+            .collect();
+        drop(tails);
+        let poisoned = Arc::clone(&self.poisoned);
+        async move {
+            let mut first_error = None;
+            for joined in futures::future::join_all(tasks).await {
+                let result = joined.unwrap_or_else(|e| {
+                    // The task went away (aborted at runtime shutdown): nothing later may run.
+                    poisoned.store(true, Ordering::SeqCst);
+                    Err(LogError::Backend(Box::new(e)))
+                });
+                let Err(e) = result else { continue };
+                // Report the failure that stopped the batch over the skips it caused.
+                let replace = match &first_error {
+                    None => true,
+                    Some(LogError::Poisoned { .. }) => !matches!(e, LogError::Poisoned { .. }),
+                    Some(_) => false,
+                };
+                if replace {
+                    first_error = Some(e);
+                }
+            }
+            first_error.map_or(Ok(()), Err)
+        }
+        .boxed()
+    }
+
+    fn reset(&self) {
+        self.tails
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.poisoned.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use async_trait::async_trait;
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::log::{ConsumerGroup, ConsumerLease, LogEntry, Offset, OffsetRange};
+    use crate::{Op, Origin, Position, Row, SourceId, Value};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Mark {
+        Start,
+        End,
+    }
+
+    /// One recorded append: `(mark, partition, batch)`; a batch is the first change's lsn / 10.
+    type Event = (Mark, u32, u64);
+
+    /// The last appended position and the idempotency keys appended at it.
+    type Dedupe = (Position, HashSet<[u8; 16]>);
+
+    #[derive(Default)]
+    struct State {
+        data: Vec<Vec<Change>>,
+        /// Per `(writer, partition)`.
+        dedupe: HashMap<(String, u32), Dedupe>,
+        events: Vec<Event>,
+    }
+
+    /// An in-memory log with replay dedupe that records when each append starts and ends, and
+    /// can hold or fail the append of one `(partition, batch)`.
+    struct TestLog {
+        partitions: u32,
+        state: Mutex<State>,
+        gate: Option<(u32, u64, Arc<Notify>)>,
+        /// Fails the first append of this `(partition, batch)`.
+        fail: Option<(u32, u64)>,
+        /// Panics in every append of this `(partition, batch)`.
+        panic: Option<(u32, u64)>,
+        failed: AtomicBool,
+    }
+
+    impl TestLog {
+        fn new(partitions: u32) -> Self {
+            Self {
+                partitions,
+                state: Mutex::new(State {
+                    data: vec![Vec::new(); partitions as usize],
+                    ..State::default()
+                }),
+                gate: None,
+                fail: None,
+                panic: None,
+                failed: AtomicBool::new(false),
+            }
+        }
+
+        fn events(&self) -> Vec<Event> {
+            self.state.lock().unwrap().events.clone()
+        }
+
+        fn partition(&self, p: u32) -> Vec<Change> {
+            self.state.lock().unwrap().data[p as usize].clone()
+        }
+
+        fn index(&self, event: Event) -> Option<usize> {
+            self.events().iter().position(|e| *e == event)
+        }
+    }
+
+    fn batch_of(change: &Change) -> u64 {
+        change.position.as_postgres().unwrap().0 / 10
+    }
+
+    #[async_trait]
+    impl LogStore for TestLog {
+        fn partitions(&self) -> u32 {
+            self.partitions
+        }
+
+        async fn append(
+            &self,
+            lease: &WriterLease,
+            partition: u32,
+            batch: Vec<Change>,
+        ) -> Result<OffsetRange, LogError> {
+            let tag = batch.first().map_or(0, batch_of);
+            self.state
+                .lock()
+                .unwrap()
+                .events
+                .push((Mark::Start, partition, tag));
+            if let Some((p, b, notify)) = &self.gate
+                && (*p, *b) == (partition, tag)
+            {
+                notify.notified().await;
+            }
+            tokio::task::yield_now().await;
+            if self.panic == Some((partition, tag)) {
+                panic!("injected append panic");
+            }
+            if self.fail == Some((partition, tag)) && !self.failed.swap(true, Ordering::SeqCst) {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .events
+                    .push((Mark::End, partition, tag));
+                return Err(LogError::Backend("injected".into()));
+            }
+            let mut state = self.state.lock().unwrap();
+            let key = (lease.writer.clone(), partition);
+            let start = Offset(state.data[partition as usize].len() as u64);
+            for change in batch {
+                let id = change.idempotency_key();
+                if let Some((last, keys)) = state.dedupe.get(&key)
+                    && (change.position < *last || (change.position == *last && keys.contains(&id)))
+                {
+                    continue;
+                }
+                let entry = state
+                    .dedupe
+                    .entry(key.clone())
+                    .or_insert_with(|| (change.position.clone(), HashSet::new()));
+                if entry.0 != change.position {
+                    *entry = (change.position.clone(), HashSet::new());
+                }
+                entry.1.insert(id);
+                state.data[partition as usize].push(change);
+            }
+            let end = Offset(state.data[partition as usize].len() as u64);
+            state.events.push((Mark::End, partition, tag));
+            Ok(OffsetRange { start, end })
+        }
+
+        async fn read(&self, _: u32, _: Offset, _: usize) -> Result<Vec<LogEntry>, LogError> {
+            unimplemented!()
+        }
+
+        async fn end(&self, _: u32) -> Result<Offset, LogError> {
+            unimplemented!()
+        }
+
+        async fn wait_for(&self, _: u32, _: Offset, _: Duration) -> Result<bool, LogError> {
+            unimplemented!()
+        }
+
+        async fn commit(
+            &self,
+            _: &ConsumerGroup,
+            _: &ConsumerLease,
+            _: u32,
+            _: Offset,
+        ) -> Result<(), LogError> {
+            unimplemented!()
+        }
+
+        async fn committed(&self, _: &ConsumerGroup, _: u32) -> Result<Option<Offset>, LogError> {
+            unimplemented!()
+        }
+    }
+
+    fn lease() -> WriterLease {
+        WriterLease {
+            writer: "reader:src".into(),
+            epoch: 1,
+        }
+    }
+
+    fn change(lsn: u64, key: i64) -> Change {
+        Change {
+            source_id: SourceId::from("src"),
+            namespace: "public".into(),
+            table: "t".into(),
+            op: Op::Insert,
+            key: Row(vec![Value::Int(key)]),
+            before: None,
+            after: None,
+            changed_cols: None,
+            schema_version: 1,
+            position: Position::postgres(lsn, 0),
+            txn: None,
+            origin: Origin::Stream,
+            message: None,
+            schema: None,
+            trace: None,
+        }
+    }
+
+    /// The first key that routes to `partition` of 2.
+    fn key_for(partition: u32) -> i64 {
+        (0..)
+            .find(|&k| partition_for(&change(0, k).group_key(), 2) == partition)
+            .unwrap()
+    }
+
+    /// Batch `b`: two changes for partition 0 and two for partition 1, at lsns `10b..10b+3`.
+    fn batch(b: u64) -> Vec<Change> {
+        let (k0, k1) = (key_for(0), key_for(1));
+        vec![
+            change(b * 10, k0),
+            change(b * 10 + 1, k1),
+            change(b * 10 + 2, k0),
+            change(b * 10 + 3, k1),
+        ]
+    }
+
+    async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn same_partition_appends_run_in_dispatch_order() {
+        let notify = Arc::new(Notify::new());
+        let log = Arc::new(TestLog {
+            gate: Some((0, 1, notify.clone())),
+            ..TestLog::new(2)
+        });
+        let emitter = LogEmitter::new(log.clone(), lease());
+
+        let first = emitter.dispatch(batch(1));
+        let second = emitter.dispatch(batch(2));
+        // Batch 2's partition-1 append completes while batch 1's partition-0 append is held.
+        eventually("batch 2 on partition 1", || {
+            log.index((Mark::End, 1, 2)).is_some()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(log.index((Mark::End, 0, 1)), None);
+        assert_eq!(log.index((Mark::Start, 0, 2)), None, "{:?}", log.events());
+
+        notify.notify_one();
+        first.await.unwrap();
+        second.await.unwrap();
+        let end_first = log.index((Mark::End, 0, 1)).unwrap();
+        let start_second = log.index((Mark::Start, 0, 2)).unwrap();
+        assert!(end_first < start_second, "{:?}", log.events());
+        let lsns: Vec<_> = log
+            .partition(0)
+            .iter()
+            .map(|c| c.position.as_postgres().unwrap().0)
+            .collect();
+        assert_eq!(lsns, [10, 12, 20, 22]);
+    }
+
+    #[tokio::test]
+    async fn pipelined_failure_poisons_later_dispatches_and_replay_is_exact() {
+        let log = Arc::new(TestLog {
+            fail: Some((0, 1)),
+            ..TestLog::new(2)
+        });
+        let emitter = LogEmitter::new(log.clone(), lease());
+
+        let results = [
+            emitter.dispatch(batch(1)),
+            emitter.dispatch(batch(2)),
+            emitter.dispatch(batch(3)),
+        ];
+        let results = futures::future::join_all(results).await;
+        assert!(
+            matches!(results[0], Err(LogError::Backend(_))),
+            "{results:?}"
+        );
+        for result in &results[1..] {
+            assert!(
+                matches!(result, Err(LogError::Poisoned { writer }) if writer == "reader:src"),
+                "{results:?}"
+            );
+        }
+        // Nothing reached partition 0; partition 1 holds a prefix of the batches, in order.
+        assert!(log.partition(0).is_empty(), "{:?}", log.partition(0));
+        let held: Vec<u64> = log.partition(1).iter().map(batch_of).collect();
+        let mut expected = Vec::new();
+        for b in 1..=3 {
+            if expected.len() < held.len() {
+                expected.extend([b, b]);
+            }
+        }
+        assert_eq!(held, expected, "partition 1 is not a prefix");
+
+        // etl replays from its last durable checkpoint after reset.
+        emitter.reset();
+        let replays = [
+            emitter.dispatch(batch(1)),
+            emitter.dispatch(batch(2)),
+            emitter.dispatch(batch(3)),
+        ];
+        for result in futures::future::join_all(replays).await {
+            result.unwrap();
+        }
+        for p in 0..2 {
+            let lsns: Vec<_> = log
+                .partition(p)
+                .iter()
+                .map(|c| c.position.as_postgres().unwrap().0)
+                .collect();
+            let expected: Vec<u64> = (1..=3)
+                .flat_map(|b| [b * 10 + u64::from(p), b * 10 + 2 + u64::from(p)])
+                .collect();
+            assert_eq!(lsns, expected, "partition {p}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_after_failure_without_reset_writes_nothing() {
+        let log = Arc::new(TestLog {
+            fail: Some((0, 1)),
+            ..TestLog::new(2)
+        });
+        let emitter = LogEmitter::new(log.clone(), lease());
+        assert!(matches!(
+            emitter.dispatch(batch(1)).await,
+            Err(LogError::Backend(_))
+        ));
+        let before = log.events().len();
+
+        assert!(matches!(
+            emitter.dispatch(batch(2)).await,
+            Err(LogError::Poisoned { .. })
+        ));
+        assert!(matches!(
+            (&emitter as &dyn Emitter).emit(batch(3)).await,
+            Err(LogError::Poisoned { .. })
+        ));
+        assert_eq!(log.events().len(), before, "{:?}", log.events());
+        assert!(log.partition(0).is_empty());
+    }
+
+    #[tokio::test]
+    async fn panicking_append_poisons_like_a_failure() {
+        let log = Arc::new(TestLog {
+            panic: Some((0, 1)),
+            ..TestLog::new(2)
+        });
+        let emitter = LogEmitter::new(log.clone(), lease());
+        assert!(matches!(
+            emitter.dispatch(batch(1)).await,
+            Err(LogError::Backend(_))
+        ));
+        let before = log.events().len();
+        // Neither partition runs a later append, though partition 1's cell resolved `true`.
+        let second = emitter.dispatch(batch(2));
+        assert!(matches!(second.await, Err(LogError::Poisoned { .. })));
+        assert_eq!(log.events().len(), before, "{:?}", log.events());
+        assert!(log.partition(0).is_empty());
     }
 }

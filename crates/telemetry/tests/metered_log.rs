@@ -87,3 +87,36 @@ async fn replayed_changes_are_not_counted_and_errors_are_labelled() {
         Some(1)
     );
 }
+
+#[tokio::test]
+async fn visible_latency_recorded_once_per_append() {
+    let capture = MetricsCapture::new();
+    let log = MeteredLog::new(
+        Arc::new(MemoryLog::new(1)),
+        LogMetrics::new(&capture.meter()),
+    );
+    let batch = (0..3).map(|i| change("s", 10 + i, i as i64)).collect();
+    log.append(&writer(), 0, batch).await.unwrap();
+
+    // The append's last offset (2) has not been returned yet.
+    log.read(0, Offset(0), 2).await.unwrap();
+    let snapshot = capture.collect().await;
+    assert_eq!(
+        snapshot.histogram_count("walle.log.visible.latency", &[]),
+        None
+    );
+
+    log.read(0, Offset(0), 3).await.unwrap();
+    let snapshot = capture.collect().await;
+    assert_eq!(
+        snapshot.histogram_count("walle.log.visible.latency", &[]),
+        Some(1)
+    );
+
+    log.read(0, Offset(0), 3).await.unwrap();
+    let snapshot = capture.collect().await;
+    assert_eq!(
+        snapshot.histogram_count("walle.log.visible.latency", &[]),
+        Some(1)
+    );
+}

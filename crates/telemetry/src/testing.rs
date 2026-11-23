@@ -46,6 +46,13 @@ impl MetricsCapture {
         Telemetry::with_meter(self.meter())
     }
 
+    /// Like [`telemetry`](Self::telemetry), with the gauge sampler period set to `interval`.
+    pub fn telemetry_sampled(&self, interval: std::time::Duration) -> Telemetry {
+        let mut telemetry = self.telemetry();
+        telemetry.sample_interval = interval;
+        telemetry
+    }
+
     /// Flushes and returns the current cumulative values.
     pub async fn collect(&self) -> Snapshot {
         let provider = self.provider.clone();

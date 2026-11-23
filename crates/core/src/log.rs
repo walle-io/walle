@@ -77,8 +77,57 @@ pub enum LogError {
     NoSuchPartition(u32),
     #[error("offset {offset} unavailable in partition {partition}")]
     OffsetOutOfRange { partition: u32, offset: u64 },
+    /// An earlier append of this writer failed, so this one was not run: appends must stay in
+    /// order. Transient: re-emit after the emitter is reset (see `emit::Emitter`).
+    #[error("an earlier append of writer {writer} failed; re-emit after reset")]
+    Poisoned { writer: String },
     #[error(transparent)]
     Backend(Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// A phase of one log append, for [`AppendObserver`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppendPhase {
+    /// Waiting for a pooled connection and opening the transaction.
+    Acquire,
+    /// The writer-epoch statement, including any lock wait.
+    Fence,
+    /// The head lock and the dedupe read.
+    Head,
+    /// Replay filtering and payload encoding.
+    Encode,
+    /// The head update, batch insert and positions upsert.
+    Write,
+    /// The transaction commit.
+    Commit,
+}
+
+impl AppendPhase {
+    /// Every phase, in the order an append runs them.
+    pub const ALL: [AppendPhase; 6] = [
+        Self::Acquire,
+        Self::Fence,
+        Self::Head,
+        Self::Encode,
+        Self::Write,
+        Self::Commit,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Acquire => "acquire",
+            Self::Fence => "fence",
+            Self::Head => "head",
+            Self::Encode => "encode",
+            Self::Write => "write",
+            Self::Commit => "commit",
+        }
+    }
+}
+
+/// Receives the time a log backend spent in each phase of an append.
+pub trait AppendObserver: Send + Sync {
+    fn phase(&self, phase: AppendPhase, elapsed: Duration);
 }
 
 #[async_trait]
@@ -124,7 +173,9 @@ pub trait LogStore: Send + Sync {
     /// The next offset to be written in `partition` (the high watermark).
     async fn end(&self, partition: u32) -> Result<Offset, LogError>;
 
-    /// Resolve when `end(partition) > after` or `timeout` elapses; returns whether data is available.
+    /// Resolve when `end(partition) > after` or `timeout` elapses. May return `true` spuriously
+    /// right after a wakeup (an append or a notification of one) without `end > after`; callers
+    /// read and, finding nothing, wait again. Returns `false` only on timeout with no new data.
     async fn wait_for(
         &self,
         partition: u32,
@@ -215,6 +266,15 @@ mod tests {
         assert!(warnings.should_warn("reader:a", 0, t0 + Duration::from_secs(60)));
         assert!(!warnings.should_warn("reader:a", 0, t0 + Duration::from_secs(61)));
         assert_eq!(ReplayWarnings::default().interval, REPLAY_WARNING_INTERVAL);
+    }
+
+    #[test]
+    fn append_phase_names_are_stable() {
+        let names: Vec<_> = AppendPhase::ALL.iter().map(|p| p.as_str()).collect();
+        assert_eq!(
+            names,
+            ["acquire", "fence", "head", "encode", "write", "commit"]
+        );
     }
 
     #[test]

@@ -1,10 +1,11 @@
 use std::time::Duration;
 
 use opentelemetry::KeyValue;
+use walle_core::log::{AppendObserver, AppendPhase};
 use walle_telemetry::testing::MetricsCapture;
 use walle_telemetry::{
-    LATENCY_BOUNDARIES, OtlpProtocol, SourceMetrics, Telemetry, TelemetryConfig, TelemetryError,
-    WorkerMetrics,
+    LATENCY_BOUNDARIES, LogMetrics, OtlpProtocol, SourceMetrics, Telemetry, TelemetryConfig,
+    TelemetryError, WorkerMetrics,
 };
 
 fn parse(yaml: &str) -> Result<TelemetryConfig, serde_saphyr::Error> {
@@ -292,4 +293,19 @@ async fn https_endpoint_builds_exporters_without_delaying_startup() {
         assert!(started.elapsed() < Duration::from_secs(2), "{protocol}");
         telemetry.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn append_phases_are_recorded_per_phase() {
+    let capture = MetricsCapture::new();
+    let metrics = LogMetrics::new(&capture.meter());
+    metrics.phase(AppendPhase::Fence, Duration::from_millis(3));
+
+    let snapshot = capture.collect().await;
+    let name = "walle.log.append.phase.duration";
+    assert_eq!(
+        snapshot.histogram_count(name, &[("phase", "fence")]),
+        Some(1)
+    );
+    assert_eq!(snapshot.histogram_count(name, &[("phase", "write")]), None);
 }

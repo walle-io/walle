@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sqlx::postgres::PgPoolOptions;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use walle_core::SourceId;
@@ -13,7 +14,7 @@ use walle_core::parking::{ParkError, ParkingStore};
 use walle_core::schema::{SchemaError, SchemaRegistry};
 use walle_core::sink::{Sink, SinkError};
 use walle_core::source::{Source, SourceError};
-use walle_log_sql::{PgLog, PgParking, PgSchemaRegistry};
+use walle_log_sql::{PgLog, PgLogPools, PgParking, PgSchemaRegistry};
 use walle_source_postgres::{MemoryBackpressure, PostgresSource, PostgresSourceConfig};
 use walle_telemetry::{LogMetrics, MeteredLog, SourceMetrics, Telemetry, WorkerMetrics};
 use walle_worker::{FailurePolicy, Worker, WorkerConfig, WorkerError};
@@ -92,26 +93,54 @@ pub async fn run(
         }
     }
 
-    let pg_log = PgLog::connect(&config.system_db, config.log.partitions).await?;
+    // Readers and workers get pools of their own, sized from the config. Lazy pools open
+    // connections on first use, so a process running one role never opens the other's.
+    let partitions = config.log.partitions;
+    let reader_pool = PgPoolOptions::new()
+        .max_connections(config.system_db_pool.reader_size(partitions))
+        .connect_lazy(&config.system_db)
+        .map_err(|e| RunError::Log(LogError::Backend(Box::new(e))))?;
+    let worker_pool = PgPoolOptions::new()
+        .max_connections(config.system_db_pool.worker_size(partitions))
+        .connect_lazy(&config.system_db)
+        .map_err(|e| RunError::Log(LogError::Backend(Box::new(e))))?;
+    let pg_log = PgLog::with_pools(
+        &config.system_db,
+        partitions,
+        PgLogPools {
+            append: reader_pool.clone(),
+            read: worker_pool.clone(),
+        },
+    )
+    .await?;
     let parking: Option<Arc<dyn ParkingStore>> = if run_workers {
-        Some(Arc::new(PgParking::from_pool(pg_log.pool().clone()).await?))
+        Some(Arc::new(PgParking::from_pool(worker_pool.clone()).await?))
     } else {
         None
     };
-    // One registry for both roles: readers register schemas, workers resolve them.
-    let schemas: Arc<dyn SchemaRegistry> =
-        Arc::new(PgSchemaRegistry::from_pool(pg_log.pool().clone()).await?);
+    // Readers register schemas on the append pool; workers resolve them on the worker pool.
+    let reader_schemas: Option<Arc<dyn SchemaRegistry>> = if run_readers {
+        Some(Arc::new(PgSchemaRegistry::from_pool(reader_pool).await?))
+    } else {
+        None
+    };
+    let worker_schemas: Option<Arc<dyn SchemaRegistry>> = if run_workers {
+        Some(Arc::new(PgSchemaRegistry::from_pool(worker_pool).await?))
+    } else {
+        None
+    };
     let meter = telemetry.meter();
     let log_metrics = LogMetrics::new(&meter);
     let source_metrics = SourceMetrics::new(&meter);
     let worker_metrics = WorkerMetrics::new(&meter);
+    let pg_log = pg_log.with_observer(Arc::new(log_metrics.clone()));
     let log: Arc<dyn LogStore> = Arc::new(MeteredLog::new(Arc::new(pg_log), log_metrics.clone()));
     let epoch = unix_millis();
     let stop = shutdown.child_token();
     let mut tasks: JoinSet<(String, Result<(), RunError>)> = JoinSet::new();
     let mut slot_targets = Vec::new();
 
-    if run_readers {
+    if let Some(schemas) = &reader_schemas {
         for source in &config.sources {
             let id = source.id.clone();
             let emitter: Arc<dyn Emitter> = Arc::new(LogEmitter::new(
@@ -128,13 +157,15 @@ pub async fn run(
                     publication: source.publication.clone(),
                     system_db_url: config.system_db.clone(),
                     pipeline_id: id.clone(),
-                    batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
+                    batch_max_fill_ms: u64::try_from(source.batch_max_fill.as_millis())
+                        .unwrap_or(u64::MAX),
+                    max_in_flight: source.max_in_flight_batches,
                     memory_backpressure: source.memory_backpressure.map(|m| MemoryBackpressure {
                         pause_ratio: m.pause_ratio,
                         resume_ratio: m.resume_ratio,
                     }),
                 },
-                Arc::clone(&schemas),
+                Arc::clone(schemas),
             )
             .with_metrics(source_metrics.clone());
             slot_targets.push(SlotTarget {
@@ -159,13 +190,13 @@ pub async fn run(
 
     let mut sampled_pipelines = Vec::new();
     let sampled_parking = parking.clone();
-    if let Some(parking) = parking {
+    if let (Some(parking), Some(schemas)) = (parking, &worker_schemas) {
         for (pipeline, sink, per_message_outcome) in sinks {
             let pipeline_id = pipeline.id.clone();
             let worker = Worker::new(
                 Arc::clone(&log),
                 Arc::clone(&parking),
-                Arc::clone(&schemas),
+                Arc::clone(schemas),
                 sink,
                 WorkerConfig {
                     per_message_outcome,

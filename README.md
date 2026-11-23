@@ -152,7 +152,10 @@ most once a minute per subject and never stops walle.
 ### Metrics
 
 Durations are in seconds (`s`), sizes in bytes (`By`). Latency histograms use the boundaries
-0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1, 2.5, 5, 10, 30.
+0.001, 0.0025, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.025, 0.03, 0.04, 0.05, 0.06, 0.075, 0.09, 0.1,
+0.125, 0.15, 0.175, 0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1, 2.5, 5, 10, 30. These boundaries changed
+from earlier releases (they are finer between 5 ms and 300 ms), so bucket series recorded before
+the change do not line up with the new ones.
 The Prometheus names replace dots with underscores and add `_total` to counters and the unit to
 the name (`walle_deliveries_total`, `walle_delivery_latency_seconds_bucket`).
 
@@ -160,7 +163,8 @@ the name (`walle_deliveries_total`, `walle_delivery_latency_seconds_bucket`).
 |---|---|---|
 | `walle.source.changes` | counter | `source` |
 | `walle.source.batch.events` | histogram (events per etl batch; boundaries 1, 10, 100, 1k, 10k, 100k) | `source` |
-| `walle.source.batch.duration` | histogram, `s` (convert, register schemas, emit) | `source` |
+| `walle.source.batch.duration` | histogram, `s` (receipt until the batch is durable in the log: convert, register schemas, emit, including any wait behind earlier in-flight batches) | `source` |
+| `walle.source.batch.fill` | histogram, `s` (per destination batch: newest minus oldest `txn.commit_ts`) | `source` |
 | `walle.source.receive.latency` | histogram, `s` (source commit time to the reader receiving it) | `source` |
 | `walle.source.slot.lag` | gauge, `By` (current WAL position minus the slot's confirmed flush) | `source` |
 | `walle.source.slot.lag.time` | gauge, `s` (`pg_stat_replication.flush_lag`) | `source` |
@@ -169,10 +173,13 @@ the name (`walle_deliveries_total`, `walle_delivery_latency_seconds_bucket`).
 | `walle.source.restarts` | counter (in-process reader restarts) | `source`, `reason` (`schema_change`) |
 | `walle.schema.registrations` | counter (table schema versions registered) | `source`, `table` |
 | `walle.log.append.duration` | histogram, `s` | `outcome` (`ok`, `error`) |
+| `walle.log.append.phase.duration` | histogram, `s` (time inside one Postgres log append; `acquire` is the pool wait, `fence` the epoch statement including any lock wait, `head` the head lock and dedupe read, `encode` replay filtering and payload encoding, `write` the head update, batch insert and positions upsert, `commit` the commit including the WAL flush; the wakeup NOTIFY is sent after the commit by a separate connection and is not part of the append) | `phase` (`acquire`, `fence`, `head`, `encode`, `write`, `commit`) |
+| `walle.log.visible.latency` | histogram, `s` (from an append returning `Ok` to the first `read` in this process that returns its last offset; recorded only when the reader and worker share a process. Appends wake same-process workers directly at commit, just before they return, so a read that wins that race is recorded at the next read past it instead, which overstates that sample) | none |
 | `walle.log.append.changes` | counter | none |
 | `walle.log.commit.duration` | histogram, `s` | `outcome` (`ok`, `error`) |
 | `walle.log.lag` | gauge (changes: log end minus committed offset; a group that never committed lags by the whole partition) | `group` (the pipeline id), `partition` |
 | `walle.worker.read.latency` | histogram, `s` (source commit time to read from the log) | `pipeline` |
+| `walle.worker.phase.duration` | histogram, `s` (time per worker tick phase; `wait` is the idle `wait_for`; while a worker knows its partition has nothing parked it skips the `due` and `blocked_keys` probes and records no `retry` or `blocked` sample for that tick; `retry` then covers the once-per-second `any_parked` check and the due query) | `pipeline`, `phase` (`expire`, `retry`, `read`, `blocked`, `resolve`, `deliver`, `park`, `commit`, `wait`) |
 | `walle.delivery.latency` | histogram, `s` (source commit time to sink acknowledgement) | `pipeline`, `sink` |
 | `walle.delivery.duration` | histogram, `s` (one sink call) | `pipeline`, `sink` |
 | `walle.deliveries` | counter (changes) | `pipeline`, `sink`, `outcome` (`ok`, `retryable`, `fatal`) |
@@ -234,6 +241,45 @@ histogram_quantile(0.99, sum by (le, pipeline) (rate(walle_delivery_latency_seco
 max by (source) (walle_source_slot_lag_bytes)
 sum by (pipeline) (walle_log_lag)
 ```
+
+## Tuning
+
+These knobs trade latency against load. All are optional; a config without them uses the
+defaults, which are the best values measured with `walle-bench` (16 partitions, 50k changes/s in
+1000-row transactions, 8 writers; see `HANDOFF.md`, Bench v2). Measured on a laptop with Postgres in
+Docker: absolute numbers will differ on your hardware, so treat the effects as directions and try
+your own load with `walle-bench`.
+
+- `sources[].batch_max_fill` (default `50ms`, range `1ms` to `10s`): the longest a partially filled
+  etl batch waits for more changes before it is appended to the log. At low load it is added to
+  every change's latency; at high load batches fill first and it does not matter. Measured: 10,
+  20 and 50 ms gave the same throughput; 10 and 20 ms had a lower p50 (43-54 vs 62 ms) but not a lower
+  p99 beyond the run-to-run spread, and 50 ms had the lowest median p99. At 5 ms the reader could
+  not keep up with 50k changes/s in an early measurement (before the pipelined emit; not re-run since).
+- `sources[].max_in_flight_batches` (default `1`, range `1` to `16`): how many batches the reader
+  may have appending to the log at once. The reader dispatches a batch's append and goes on reading
+  while it runs; appends to one partition still run one at a time, in order. The slot only advances
+  past a batch once it and every earlier batch are durable, so at most this many batches are read
+  but not yet acknowledged. After a failed append, no append that has not started yet runs
+  (appends already running on other partitions may still commit, so each partition holds a prefix
+  of the batches in dispatch order); the reader waits for those in flight and replays from its
+  last acknowledged position. `1` makes each batch durable before the next one is dispatched.
+  Measured: 1 and 2 were within each other's spread, 4 was worse in the tail. 1 (the default)
+  favours tail latency under steady load; for bursty or unpaced input 4 drained faster in one
+  measurement (~93k vs ~63k rows/s into the log) at the cost of tail latency on paced load. Values
+  above 1 also delay acknowledgements (see Known limitations).
+- `system_db_pool.reader` and `system_db_pool.worker` (1 to 1024; defaults `log.partitions + 4`
+  and `log.partitions + 8`): connections per walle process to the system DB. Readers use theirs
+  for appends and schema registration; workers use theirs for reads, commits, parking, schema
+  lookups and the gauge sampler. Pools connect lazily, so a process running one role opens no
+  connections for the other. Too small a pool serialises appends or worker ticks; every walle
+  process counts against the system DB's `max_connections`. A process also opens connections
+  outside these two pools: a `LISTEN` connection and a notifier connection per log (the notifier
+  connects even in a worker-only process), plus a transient migration connection at startup. Add
+  about 2 per process when sizing `max_connections`. Measured at 16 partitions: in one window 10 and 10
+  was slower than 20 and 24 (median p99 241 vs 139 ms), while an earlier measurement (Bench v2) found the pool sizes indistinguishable; 32 and 40 was not faster.
+
+`walle-bench` takes `--fill-ms`, `--in-flight`, `--reader-pool` and `--worker-pool` to try values.
 
 ## Known limitations (spike)
 
@@ -303,6 +349,24 @@ sum by (pipeline) (walle_log_lag)
   one; a few skips right after a restart are normal, a steady stream is not. To start over from
   the source's new positions, stop walle and run
   `DELETE FROM walle.writer_positions WHERE writer = 'reader:<source_id>';` in the system DB.
+- **Upgrading across the log's fencing change needs every walle process that writes to the
+  system DB stopped first.** Older binaries fence appends with a row lock that newer ones no
+  longer take, so a failover between an old and a new binary could let a stale append commit
+  after the new epoch was recorded. Stop all of them, then start the new version.
+- **Wakeups across processes are best effort.** An append's wakeup `NOTIFY` is sent after its
+  commit, by a separate connection, and coalesces several partitions into one payload
+  (`"3,7,12"`). The batch is already durable at that point, but a `NOTIFY` can be lost: if walle
+  crashes between the commit and the `NOTIFY`, if the append is cancelled after its commit, on a
+  clean shutdown with notifications still queued, or if that connection fails. Workers in other
+  processes then see the batch at their next fallback poll, up to 1 s later. Workers of older
+  binaries understand only single-partition payloads and fall back to that poll for lists, so
+  mixed versions work but wake more slowly.
+- **`max_in_flight_batches` above 1 delays acknowledgements.** The slot advances only past a
+  batch once it and every earlier batch are durable, so with N in flight up to N batches are
+  read but not yet acknowledged, and the slot's confirmed position (and `walle.source.slot.lag`)
+  trails further behind the stream. After a crash or a failed append those batches are re-read
+  from the slot and replayed (the log drops the ones it already holds). The default `1` has no
+  such staleness.
 
 ## Webhook sink
 

@@ -1,11 +1,16 @@
 //! The walle instrument set. Names, units and attributes are a public contract.
 
-use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter, UpDownCounter};
+use std::time::Duration;
 
-/// Latency histogram boundaries, in seconds.
-pub const LATENCY_BOUNDARIES: [f64; 18] = [
-    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1.0, 2.5, 5.0,
-    10.0, 30.0,
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter, UpDownCounter};
+use walle_core::log::{AppendObserver, AppendPhase};
+
+/// Latency histogram boundaries, in seconds. Finer between 5 ms and 300 ms, where the pipeline's
+/// latencies sit.
+pub const LATENCY_BOUNDARIES: [f64; 29] = [
+    0.001, 0.0025, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.025, 0.03, 0.04, 0.05, 0.06, 0.075, 0.09,
+    0.1, 0.125, 0.15, 0.175, 0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1.0, 2.5, 5.0, 10.0, 30.0,
 ];
 
 /// Boundaries of the events-per-batch histogram.
@@ -46,6 +51,8 @@ pub struct SourceMetrics {
     pub changes: Counter<u64>,
     pub batch_events: Histogram<f64>,
     pub batch_duration: Histogram<f64>,
+    /// Newest minus oldest `txn.commit_ts` of a destination batch.
+    pub batch_fill: Histogram<f64>,
     pub receive_latency: Histogram<f64>,
     pub slot_lag: Gauge<i64>,
     pub slot_lag_time: Gauge<f64>,
@@ -73,6 +80,11 @@ impl SourceMetrics {
                 meter,
                 "walle.source.batch.duration",
                 "Convert, register and emit time of one batch",
+            ),
+            batch_fill: seconds(
+                meter,
+                "walle.source.batch.fill",
+                "Newest minus oldest source commit timestamp of one batch",
             ),
             receive_latency: seconds(
                 meter,
@@ -109,10 +121,15 @@ impl SourceMetrics {
     }
 }
 
-/// Log side. Attributes: `outcome` on append/commit durations; `group` and `partition` on `lag`.
+/// Log side. Attributes: `outcome` on append/commit durations; `phase` on `append_phase`; `group`
+/// and `partition` on `lag`.
 #[derive(Clone, Debug)]
 pub struct LogMetrics {
     pub append_duration: Histogram<f64>,
+    pub append_phase: Histogram<f64>,
+    /// From an append returning `Ok` to the first read in this process that returns its last
+    /// offset.
+    pub visible_latency: Histogram<f64>,
     pub append_changes: Counter<u64>,
     pub commit_duration: Histogram<f64>,
     /// Changes: end minus committed.
@@ -123,6 +140,16 @@ impl LogMetrics {
     pub fn new(meter: &Meter) -> Self {
         Self {
             append_duration: seconds(meter, "walle.log.append.duration", "Log append time"),
+            append_phase: seconds(
+                meter,
+                "walle.log.append.phase.duration",
+                "Time inside one log append, by phase",
+            ),
+            visible_latency: seconds(
+                meter,
+                "walle.log.visible.latency",
+                "Append returning Ok to the first read returning its last offset",
+            ),
             append_changes: counter(
                 meter,
                 "walle.log.append.changes",
@@ -138,13 +165,24 @@ impl LogMetrics {
     }
 }
 
-/// Worker side. Attributes: `pipeline` on all; `sink` on delivery metrics; `outcome` on
+impl AppendObserver for LogMetrics {
+    fn phase(&self, phase: AppendPhase, elapsed: Duration) {
+        self.append_phase.record(
+            elapsed.as_secs_f64(),
+            &[KeyValue::new("phase", phase.as_str())],
+        );
+    }
+}
+
+/// Worker side. Attributes: `pipeline` on all; `phase` on `phase_duration`; `sink` on delivery
+/// metrics; `outcome` on
 /// `deliveries` and `retries`; `status` on parked metrics; `reason` on `tombstones`.
 #[derive(Clone, Debug)]
 pub struct WorkerMetrics {
     pub read_latency: Histogram<f64>,
     pub delivery_latency: Histogram<f64>,
     pub delivery_duration: Histogram<f64>,
+    pub phase_duration: Histogram<f64>,
     pub deliveries: Counter<u64>,
     pub retries: Counter<u64>,
     pub parked: Counter<u64>,
@@ -169,6 +207,11 @@ impl WorkerMetrics {
                 "Source commit timestamp to sink acknowledgement",
             ),
             delivery_duration: seconds(meter, "walle.delivery.duration", "One deliver call"),
+            phase_duration: seconds(
+                meter,
+                "walle.worker.phase.duration",
+                "Time per worker tick phase",
+            ),
             deliveries: counter(meter, "walle.deliveries", "Changes by delivery outcome"),
             retries: counter(meter, "walle.retries", "Retry-path attempts"),
             parked: counter(meter, "walle.parked", "Changes parked"),

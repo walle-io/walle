@@ -1504,6 +1504,10 @@ impl ParkingStore for FlakyParking {
         self.check()?;
         self.inner.park(p, e, now).await
     }
+    async fn any_parked(&self, p: &str, partition: u32) -> Result<bool, ParkError> {
+        self.check()?;
+        self.inner.any_parked(p, partition).await
+    }
     async fn blocked_keys(
         &self,
         p: &str,
@@ -1709,5 +1713,385 @@ async fn retry_path_resolves_schema() {
     assert!(
         sink.calls.load(Ordering::SeqCst) >= 2,
         "failed once, then retried"
+    );
+}
+
+/// Delegates to a `MemoryParking`, counting the parking probes the partition loop makes.
+struct CountingParking {
+    inner: Arc<MemoryParking>,
+    any_parked: AtomicUsize,
+    due: AtomicUsize,
+    blocked_keys: AtomicUsize,
+    /// When set, the next `park` writes its entries and then fails with a backend error: the
+    /// ambiguous outcome of a lost reply.
+    fail_next_park: AtomicBool,
+}
+
+impl CountingParking {
+    fn new(inner: Arc<MemoryParking>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            any_parked: AtomicUsize::new(0),
+            due: AtomicUsize::new(0),
+            blocked_keys: AtomicUsize::new(0),
+            fail_next_park: AtomicBool::new(false),
+        })
+    }
+
+    /// `(any_parked, due, blocked_keys)` calls so far.
+    fn probes(&self) -> (usize, usize, usize) {
+        (
+            self.any_parked.load(Ordering::SeqCst),
+            self.due.load(Ordering::SeqCst),
+            self.blocked_keys.load(Ordering::SeqCst),
+        )
+    }
+}
+
+#[async_trait]
+impl ParkingStore for CountingParking {
+    async fn park(&self, p: &str, e: Vec<NewParked>, now: i64) -> Result<(), ParkError> {
+        self.inner.park(p, e, now).await?;
+        if self.fail_next_park.swap(false, Ordering::SeqCst) {
+            return Err(ParkError::Backend("reply lost".into()));
+        }
+        Ok(())
+    }
+    async fn any_parked(&self, p: &str, partition: u32) -> Result<bool, ParkError> {
+        self.any_parked.fetch_add(1, Ordering::SeqCst);
+        self.inner.any_parked(p, partition).await
+    }
+    async fn blocked_keys(
+        &self,
+        p: &str,
+        partition: u32,
+        keys: &[Bytes],
+        b: Blocking,
+    ) -> Result<Vec<Bytes>, ParkError> {
+        self.blocked_keys.fetch_add(1, Ordering::SeqCst);
+        self.inner.blocked_keys(p, partition, keys, b).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn due(
+        &self,
+        p: &str,
+        partition: u32,
+        now: i64,
+        b: Blocking,
+        max_keys: usize,
+        run_len: usize,
+        max_total: usize,
+    ) -> Result<Vec<Vec<Parked>>, ParkError> {
+        self.due.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .due(p, partition, now, b, max_keys, run_len, max_total)
+            .await
+    }
+    async fn delivered(&self, id: ParkedId) -> Result<(), ParkError> {
+        self.inner.delivered(id).await
+    }
+    async fn failed(
+        &self,
+        id: ParkedId,
+        s: ParkedStatus,
+        attempts: u32,
+        next: Option<i64>,
+        error: String,
+        now: i64,
+    ) -> Result<(), ParkError> {
+        self.inner.failed(id, s, attempts, next, error, now).await
+    }
+    async fn usage(&self, p: &str) -> Result<ParkedUsage, ParkError> {
+        self.inner.usage(p).await
+    }
+    async fn stats(&self, p: &str) -> Result<ParkedStats, ParkError> {
+        self.inner.stats(p).await
+    }
+    async fn purge_oldest(
+        &self,
+        p: &str,
+        m: u64,
+        b: u64,
+        reason: &str,
+        now: i64,
+    ) -> Result<u64, ParkError> {
+        self.inner.purge_oldest(p, m, b, reason, now).await
+    }
+    async fn expire_dead(&self, p: &str, before: i64, now: i64) -> Result<u64, ParkError> {
+        self.inner.expire_dead(p, before, now).await
+    }
+    async fn list(&self, p: &str, f: ParkedFilter) -> Result<Vec<Parked>, ParkError> {
+        self.inner.list(p, f).await
+    }
+    async fn retry_now(
+        &self,
+        p: &str,
+        ids: Option<&[ParkedId]>,
+        now: i64,
+    ) -> Result<u64, ParkError> {
+        self.inner.retry_now(p, ids, now).await
+    }
+    async fn remove(
+        &self,
+        p: &str,
+        ids: &[ParkedId],
+        reason: &str,
+        now: i64,
+    ) -> Result<u64, ParkError> {
+        self.inner.remove(p, ids, reason, now).await
+    }
+    async fn tombstone(&self, e: Vec<Tombstone>) -> Result<(), ParkError> {
+        self.inner.tombstone(e).await
+    }
+    async fn tombstones(&self, p: &str, limit: usize) -> Result<Vec<Tombstone>, ParkError> {
+        self.inner.tombstones(p, limit).await
+    }
+}
+
+/// The partition loop probes the parked store (`due`, `blocked_keys`) only while it may hold
+/// something: while this worker knows the partition is empty it asks once (`any_parked`) per
+/// `IDLE_WAIT` instead. A failure resets that knowledge before the batch commits, and an
+/// operator's retry of dead entries is still redelivered within `IDLE_WAIT` and a tick.
+#[tokio::test]
+async fn skips_parking_probes_only_while_nothing_is_parked() {
+    let log = Arc::new(MemoryLog::new(1));
+    let memory = Arc::new(MemoryParking::new());
+    let parking = CountingParking::new(memory.clone());
+    // One change per batch, so ten changes are ten ticks.
+    let cfg = WorkerConfig {
+        max_batch: 1,
+        ..config()
+    };
+    // Key 7's first change fails fatally, once: dead, blocking its key until retried.
+    let sink = ScriptedSink::new(|c, attempt| {
+        (key_of(c) == 7 && lsn_of(c) == 10 && attempt == 0).then(|| SinkError::fatal("poison"))
+    });
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    ));
+
+    // 1. Ten batches without failures: a few `any_parked` checks, no `due` / `blocked_keys`.
+    fill(log.as_ref(), &[1, 2, 3, 4, 5, 6, 8, 9, 10, 11]).await;
+    wait_until("ten batches", Duration::from_secs(2), async || {
+        committed(log.as_ref()).await == Some(Offset(10))
+    })
+    .await;
+    assert_eq!(sink.delivered().len(), 10);
+    // `any_parked` is asked once per IDLE_WAIT window; a loaded box may cross one boundary.
+    let (any, due, blocked) = parking.probes();
+    assert!(
+        (1..=2).contains(&any),
+        "any_parked over ten failure-free batches: {any}"
+    );
+    assert_eq!((due, blocked), (0, 0), "no due / blocked_keys while empty");
+
+    // 2. Key 7 fails: parked as a dead head. The failure itself needed no probe.
+    fill(log.as_ref(), &[7]).await;
+    wait_until("key 7 parked", Duration::from_secs(2), async || {
+        all_parked(&memory).await.len() == 1
+    })
+    .await;
+    wait_until("committed", Duration::from_secs(2), async || {
+        committed(log.as_ref()).await == Some(Offset(11))
+    })
+    .await;
+    assert_eq!(all_parked(&memory).await[0].status, ParkedStatus::Dead);
+
+    // 3. Key 7's next change arrives: the loop knows something may be parked, asks
+    //    `blocked_keys`, and parks the change behind the head instead of delivering it.
+    let (_, _, blocked_before) = parking.probes();
+    fill(log.as_ref(), &[7]).await;
+    wait_until("key 7 parked behind", Duration::from_secs(2), async || {
+        all_parked(&memory).await.len() == 2
+    })
+    .await;
+    wait_until("committed", Duration::from_secs(2), async || {
+        committed(log.as_ref()).await == Some(Offset(12))
+    })
+    .await;
+    assert!(
+        parking.probes().2 > blocked_before,
+        "a batch with the failed key is probed with blocked_keys"
+    );
+    assert!(sink.lsns_of(7).is_empty(), "key 7 stays blocked");
+    assert_eq!(
+        parked_keys(&memory)
+            .await
+            .iter()
+            .map(|(_, o)| *o)
+            .collect::<Vec<_>>(),
+        vec![10, 11]
+    );
+
+    // 4. An operator retries the dead head: both of key 7's entries are redelivered in order
+    //    within IDLE_WAIT (1 s) and a tick.
+    assert_eq!(memory.retry_now(PIPELINE, None, 0).await.unwrap(), 1);
+    wait_until("redelivered", Duration::from_millis(1_500), async || {
+        sink.lsns_of(7) == vec![10, 11]
+    })
+    .await;
+    wait_until("drained", Duration::from_secs(2), async || {
+        all_parked(&memory).await.is_empty()
+    })
+    .await;
+    stop(shutdown, handle).await;
+}
+
+/// Delegates to a `MemoryLog`; when `fail_next_read` is set, the next `read` fails with a
+/// backend error (a transient log error: the partition loop restarts and reloads its lease).
+struct ReadFailOnceLog {
+    inner: Arc<MemoryLog>,
+    fail_next_read: AtomicBool,
+}
+
+#[async_trait]
+impl LogStore for ReadFailOnceLog {
+    fn partitions(&self) -> u32 {
+        self.inner.partitions()
+    }
+    async fn append(
+        &self,
+        lease: &WriterLease,
+        partition: u32,
+        batch: Vec<Change>,
+    ) -> Result<OffsetRange, LogError> {
+        self.inner.append(lease, partition, batch).await
+    }
+    async fn read(
+        &self,
+        partition: u32,
+        from: Offset,
+        max: usize,
+    ) -> Result<Vec<LogEntry>, LogError> {
+        if self.fail_next_read.swap(false, Ordering::SeqCst) {
+            return Err(LogError::Backend("transient".into()));
+        }
+        self.inner.read(partition, from, max).await
+    }
+    async fn end(&self, partition: u32) -> Result<Offset, LogError> {
+        self.inner.end(partition).await
+    }
+    async fn wait_for(
+        &self,
+        partition: u32,
+        after: Offset,
+        timeout: Duration,
+    ) -> Result<bool, LogError> {
+        self.inner.wait_for(partition, after, timeout).await
+    }
+    async fn commit(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+    ) -> Result<(), LogError> {
+        self.inner.commit(group, lease, partition, next).await
+    }
+    async fn committed(
+        &self,
+        group: &ConsumerGroup,
+        partition: u32,
+    ) -> Result<Option<Offset>, LogError> {
+        self.inner.committed(group, partition).await
+    }
+}
+
+/// A park whose reply is lost (the entries landed but the call errored) does not leave the loop
+/// believing the partition is empty: the replayed batch asks `any_parked` again, sees the entry
+/// and probes `blocked_keys`, so the key stays blocked.
+#[tokio::test]
+async fn ambiguous_park_ends_the_nothing_parked_window() {
+    let log = Arc::new(MemoryLog::new(1));
+    let memory = Arc::new(MemoryParking::new());
+    let parking = CountingParking::new(memory.clone());
+    let cfg = WorkerConfig {
+        max_batch: 1,
+        ..config()
+    };
+    let sink = ScriptedSink::new(|c, attempt| {
+        (key_of(c) == 7 && attempt == 0).then(|| SinkError::fatal("poison"))
+    });
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    ));
+
+    // A clean batch opens the window (`any_parked` said empty), no other probes.
+    fill(log.as_ref(), &[1]).await;
+    wait_until("first batch", Duration::from_secs(2), async || {
+        committed(log.as_ref()).await == Some(Offset(1))
+    })
+    .await;
+    let (any, due, blocked) = parking.probes();
+    assert_eq!((any, due, blocked), (1, 0, 0));
+
+    // Key 7 fails fatally; its park lands but reports an error. The worker restarts and replays
+    // the batch against the parked entry.
+    parking.fail_next_park.store(true, Ordering::SeqCst);
+    fill(log.as_ref(), &[7]).await;
+    wait_until("committed", Duration::from_secs(3), async || {
+        committed(log.as_ref()).await == Some(Offset(2))
+    })
+    .await;
+    stop(shutdown, handle).await;
+
+    let (any_after, _, blocked_after) = parking.probes();
+    assert!(any_after > any, "any_parked asked again after the park");
+    assert!(blocked_after > 0, "the replayed batch probes blocked_keys");
+    assert!(sink.lsns_of(7).is_empty(), "key 7 was never delivered");
+    assert_eq!(all_parked(&memory).await.len(), 1, "parked once");
+}
+
+/// A transient log error restarts the partition loop, and the restart (a lease reload) ends the
+/// nothing-parked window: the next tick asks `any_parked` again, well inside `IDLE_WAIT`.
+#[tokio::test]
+async fn transient_restart_ends_the_nothing_parked_window() {
+    let log = Arc::new(ReadFailOnceLog {
+        inner: Arc::new(MemoryLog::new(1)),
+        fail_next_read: AtomicBool::new(false),
+    });
+    let parking = CountingParking::new(Arc::new(MemoryParking::new()));
+    let cfg = WorkerConfig {
+        max_batch: 1,
+        ..config()
+    };
+    let sink = ScriptedSink::new(|_, _| None);
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    ));
+
+    // The first tick asks `any_parked` and opens a one-second window; stay inside it.
+    fill(log.as_ref(), &[1]).await;
+    wait_until("first batch", Duration::from_secs(2), async || {
+        committed(log.as_ref()).await == Some(Offset(1))
+    })
+    .await;
+    let (any, ..) = parking.probes();
+    assert_eq!(any, 1, "one probe opened the window");
+
+    // The next read fails once: a ~100 ms infra backoff, a lease reload, then the batch runs.
+    log.fail_next_read.store(true, Ordering::SeqCst);
+    fill(log.as_ref(), &[2]).await;
+    wait_until("second batch", Duration::from_secs(3), async || {
+        committed(log.as_ref()).await == Some(Offset(2))
+    })
+    .await;
+    let (any_after, ..) = parking.probes();
+    stop(shutdown, handle).await;
+    assert!(
+        any_after > any,
+        "the restart asked any_parked again instead of keeping the window"
     );
 }

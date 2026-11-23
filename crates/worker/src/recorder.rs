@@ -1,7 +1,7 @@
 //! Records one partition's [`WorkerMetrics`]. Attribute arrays are built once, so the hot path
 //! only indexes into them.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use opentelemetry::KeyValue;
 use walle_core::Change;
@@ -51,8 +51,14 @@ pub(crate) enum Reason {
     AtMostOnceFailed,
 }
 
+/// The tick phases of the `phase` attribute of `walle.worker.phase.duration`.
+const PHASES: [&str; 9] = [
+    "expire", "retry", "read", "blocked", "resolve", "deliver", "park", "commit", "wait",
+];
+
 pub(crate) struct Recorder {
     metrics: WorkerMetrics,
+    phases: [[KeyValue; 2]; 9],
     pipeline: [KeyValue; 1],
     sink: [KeyValue; 2],
     deliveries: [[KeyValue; 3]; 3],
@@ -69,6 +75,7 @@ impl Recorder {
             |key: &'static str, value: &'static str| [pipeline_kv(), KeyValue::new(key, value)];
         Self {
             metrics,
+            phases: PHASES.map(|p| with("phase", p)),
             pipeline: [pipeline_kv()],
             sink: [pipeline_kv(), sink_kv()],
             deliveries: OUTCOMES
@@ -87,6 +94,15 @@ impl Recorder {
             .iter()
             .filter_map(|c| c.txn.as_ref())
             .map(move |txn| now.saturating_sub(txn.commit_ts) as f64 / 1e6)
+    }
+
+    /// One tick phase took `elapsed`.
+    pub(crate) fn phase(&self, phase: &'static str, elapsed: Duration) {
+        if let Some(index) = PHASES.iter().position(|p| *p == phase) {
+            self.metrics
+                .phase_duration
+                .record(elapsed.as_secs_f64(), &self.phases[index]);
+        }
     }
 
     /// `changes` were read from the log and resolved.

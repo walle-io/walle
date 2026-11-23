@@ -25,7 +25,7 @@ use walle_core::{
 
 use walle_telemetry::SourceMetrics;
 
-use crate::destination::{Recorder, WalleDestination};
+use crate::destination::{InFlight, Recorder, WalleDestination};
 use crate::seed;
 use crate::store::SeededStore;
 
@@ -41,6 +41,9 @@ pub struct PostgresSourceConfig {
     pub pipeline_id: String,
     /// Longest a partially filled batch waits before it is written.
     pub batch_max_fill_ms: u64,
+    /// Most batches whose log emits may be in flight at once (1..=16). 1 makes every batch
+    /// durable before the next is dispatched.
+    pub max_in_flight: u32,
     /// Pause reading while memory use is high. `None` (the default) never pauses.
     pub memory_backpressure: Option<MemoryBackpressure>,
 }
@@ -57,7 +60,12 @@ pub struct MemoryBackpressure {
 }
 
 impl PostgresSourceConfig {
+    /// Measured best of fill 10, 20 and 50 ms at 50k changes/s (HANDOFF, Bench v2): smaller
+    /// windows made more, smaller batches and did not lower the median p99 beyond its spread.
     pub const DEFAULT_BATCH_MAX_FILL_MS: u64 = 50;
+    /// Measured: 1 and 2 are within each other's spread; 1 keeps the acknowledged position
+    /// closest to the stream and the smallest replay after a crash.
+    pub const DEFAULT_MAX_IN_FLIGHT: u32 = 1;
 }
 
 pub struct PostgresSource {
@@ -300,8 +308,12 @@ impl PostgresSource {
         store: SeededStore<PostgresStore>,
         text_fallback: HashMap<TableId, BTreeSet<String>>,
         emitter: &Arc<dyn Emitter>,
+        in_flight: &Arc<InFlight>,
         shutdown: &CancellationToken,
     ) -> etl::error::EtlResult<()> {
+        // The last pipeline may have left emits in flight, or failed ones; this one replays from
+        // etl's last durable checkpoint, so its first write waits for them and resets the emitter.
+        in_flight.require_reset();
         // A fresh destination per pipeline: its registration cache is keyed by etl's snapshot id,
         // which stays the initial one while the seeded schema changes between pipelines.
         let destination = WalleDestination::new(
@@ -310,7 +322,10 @@ impl PostgresSource {
             Arc::clone(&self.schemas),
         )
         .with_text_fallback(text_fallback)
-        .with_recorder(self.recorder.clone());
+        .with_recorder(self.recorder.clone())
+        .with_in_flight(Arc::clone(in_flight))
+        .with_max_in_flight(self.config.max_in_flight)
+        .with_drain_timeout(Duration::from_millis(config.shutdown_drain_timeout_ms));
         let mut pipeline = Pipeline::new(config, store, destination);
         pipeline.start().await?;
 
@@ -339,6 +354,7 @@ impl Source for PostgresSource {
         emitter: Arc<dyn Emitter>,
         shutdown: CancellationToken,
     ) -> Result<(), SourceError> {
+        let in_flight = Arc::new(InFlight::default());
         let mut last_restart = None;
         // The schemas the last pipeline decoded with, and its schema-change failure.
         let mut failed: Option<(Vec<TableSchema>, EtlError)> = None;
@@ -352,7 +368,14 @@ impl Source for PostgresSource {
             }
             let schemas = seeded.schemas;
             let result = self
-                .run_pipeline(config, store, seeded.text_fallback, &emitter, &shutdown)
+                .run_pipeline(
+                    config,
+                    store,
+                    seeded.text_fallback,
+                    &emitter,
+                    &in_flight,
+                    &shutdown,
+                )
                 .await;
             let err = match result {
                 Ok(()) => return Ok(()),
@@ -389,6 +412,7 @@ mod tests {
             system_db_url: "postgres://u:p@localhost:5432/sys".into(),
             pipeline_id: "src".into(),
             batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
+            max_in_flight: PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,
             memory_backpressure: None,
         }
     }
