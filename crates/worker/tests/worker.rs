@@ -7,10 +7,11 @@ use tokio_util::sync::CancellationToken;
 use walle_core::log::{
     ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore, Offset, OffsetRange, WriterLease,
 };
+use walle_core::parking::{ParkedFilter, ParkingStore};
 use walle_core::sink::{BatchOutcome, Sink, SinkError};
 use walle_core::{Change, SourceId, Value, partition_for};
-use walle_testkit::{MemoryLog, change};
-use walle_worker::{RetryPolicy, Worker, WorkerConfig, WorkerError};
+use walle_testkit::{MemoryLog, MemoryParking, change};
+use walle_worker::{FailurePolicy, RetryPolicy, Worker, WorkerConfig, WorkerError};
 
 const PARTITIONS: u32 = 4;
 
@@ -59,19 +60,30 @@ fn group() -> ConsumerGroup {
 
 fn config() -> WorkerConfig {
     WorkerConfig {
-        group: group(),
-        lease: ConsumerLease {
-            member: "w1".into(),
-            epoch: 1,
+        failure: FailurePolicy {
+            retry: RetryPolicy {
+                initial: Duration::from_millis(1),
+                max: Duration::from_millis(10),
+                max_attempts: None,
+                jitter: 0.0,
+            },
+            ..FailurePolicy::default()
         },
-        partitions: (0..PARTITIONS).collect(),
-        max_batch: 500,
-        retry: RetryPolicy {
-            initial: Duration::from_millis(1),
-            max: Duration::from_millis(10),
-        },
-        source: None,
+        ..WorkerConfig::new(
+            "p",
+            group(),
+            ConsumerLease {
+                member: "w1".into(),
+                epoch: 1,
+            },
+            (0..PARTITIONS).collect(),
+        )
     }
+}
+
+/// A worker over `log` and `sink` with a fresh in-memory parking store.
+fn worker(log: Arc<dyn LogStore>, sink: Arc<dyn Sink>, config: WorkerConfig) -> Worker {
+    Worker::new(log, Arc::new(MemoryParking::new()), sink, config)
 }
 
 type FailFn = dyn Fn(&Change, usize) -> Option<SinkError> + Send + Sync;
@@ -145,7 +157,7 @@ fn spawn_worker(
     CancellationToken,
     tokio::task::JoinHandle<Result<(), WorkerError>>,
 ) {
-    let worker = Worker::new(log.clone(), sink.clone(), config);
+    let worker = worker(log.clone(), sink.clone(), config);
     let shutdown = CancellationToken::new();
     let token = shutdown.clone();
     (
@@ -265,19 +277,36 @@ async fn failure_does_not_block_other_partitions() {
     let sink = TestSink::new(|c, _| {
         (partition_of(key_of(c)) == 0).then(|| SinkError::retryable("partition 0 is down"))
     });
-    let (shutdown, handle) = spawn_worker(&log, &sink, config());
-    wait_until(
-        "partitions 1-3 committed",
-        Duration::from_secs(2),
-        async || all_committed_to_end(&log, &[1, 2, 3]).await,
-    )
+    let parking = Arc::new(MemoryParking::new());
+    let worker = Worker::new(log.clone(), parking.clone(), sink.clone(), config());
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let handle = tokio::spawn(async move { worker.run(token).await });
+    let all: Vec<u32> = (0..PARTITIONS).collect();
+    wait_until("all committed", Duration::from_secs(2), async || {
+        all_committed_to_end(&log, &all).await
+    })
     .await;
-    assert_eq!(committed(&log, 0).await, None);
     stop(shutdown, handle).await.unwrap();
+    // Partition 0's changes were parked, not delivered; the others were delivered.
+    let parked = parking
+        .list(
+            "p",
+            ParkedFilter {
+                status: None,
+                partition: None,
+                limit: 100,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(parked.len(), 5);
+    assert!(parked.iter().all(|e| e.partition == 0));
+    assert_eq!(sink.delivered().len(), 15);
 }
 
 #[tokio::test]
-async fn fatal_on_one_partition_stops_the_whole_run() {
+async fn fatal_sink_error_parks_and_the_run_continues() {
     let log = Arc::new(MemoryLog::new(PARTITIONS));
     for p in 0..PARTITIONS {
         fill(&log, p, &keys_in(p, 5)).await;
@@ -285,26 +314,23 @@ async fn fatal_on_one_partition_stops_the_whole_run() {
     // The fourth message of partition 2 is poison.
     let poison = keys_in(2, 5)[3];
     let sink = TestSink::new(move |c, _| (key_of(c) == poison).then(|| SinkError::fatal("poison")));
-    let worker = Worker::new(log.clone(), sink.clone(), config());
+    let (shutdown, handle) = spawn_worker(&log, &sink, config());
+    let all: Vec<u32> = (0..PARTITIONS).collect();
+    wait_until("all committed", Duration::from_secs(2), async || {
+        all_committed_to_end(&log, &all).await
+    })
+    .await;
 
-    let result = tokio::time::timeout(Duration::from_secs(2), worker.run(CancellationToken::new()))
-        .await
-        .expect("a fatal partition error ends the run promptly");
-    match result {
-        Err(WorkerError::Fatal {
-            partition: 2,
-            offset: 3,
-            message,
-        }) => assert_eq!(message, "poison"),
-        other => panic!("expected Fatal on partition 2 offset 3, got {other:?}"),
-    }
-    assert_eq!(committed(&log, 2).await, Some(Offset(3)));
-
-    // The other partitions have stopped: new data on them is never consumed.
-    let before = committed(&log, 0).await;
+    // Every partition keeps consuming new data.
     fill(&log, 0, &keys_in(0, 7)[5..]).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(committed(&log, 0).await, before);
+    wait_until("new data committed", Duration::from_secs(2), async || {
+        all_committed_to_end(&log, &all).await
+    })
+    .await;
+    assert!(!handle.is_finished());
+    stop(shutdown, handle).await.unwrap();
+    assert_eq!(sink.delivered().len(), 4 * 5 - 1 + 2);
+    assert!(!sink.delivered().iter().any(|(k, _)| *k == poison));
 }
 
 /// Delegates to a `MemoryLog`, failing the first `failures` calls to each of `commit` and
@@ -313,6 +339,9 @@ struct FlakyLog {
     inner: MemoryLog,
     commit_failures: Mutex<usize>,
     committed_failures: Mutex<usize>,
+    read_failures: Mutex<usize>,
+    /// When each failed `read` was called (tokio time).
+    failed_reads: Mutex<Vec<tokio::time::Instant>>,
 }
 
 impl FlakyLog {
@@ -321,6 +350,8 @@ impl FlakyLog {
             inner: MemoryLog::new(partitions),
             commit_failures: Mutex::new(commit_failures),
             committed_failures: Mutex::new(committed_failures),
+            read_failures: Mutex::new(0),
+            failed_reads: Mutex::default(),
         }
     }
 }
@@ -353,6 +384,13 @@ impl LogStore for FlakyLog {
         from: Offset,
         max: usize,
     ) -> Result<Vec<LogEntry>, LogError> {
+        if take_failure(&self.read_failures).is_err() {
+            self.failed_reads
+                .lock()
+                .unwrap()
+                .push(tokio::time::Instant::now());
+            return Err(LogError::Backend("transient".into()));
+        }
         self.inner.read(partition, from, max).await
     }
     async fn end(&self, partition: u32) -> Result<Offset, LogError> {
@@ -400,7 +438,7 @@ async fn transient_commit_and_committed_errors_are_retried() {
         ..config()
     };
     let sink = TestSink::ok();
-    let worker = Worker::new(log.clone(), sink.clone(), cfg);
+    let worker = worker(log.clone(), sink.clone(), cfg);
     let shutdown = CancellationToken::new();
     let token = shutdown.clone();
     let handle = tokio::spawn(async move { worker.run(token).await });
@@ -416,6 +454,70 @@ async fn transient_commit_and_committed_errors_are_retried() {
     lsns.sort_unstable();
     lsns.dedup();
     assert_eq!(lsns, (0..10).collect::<Vec<_>>());
+}
+
+/// Transient infrastructure errors back off on their own schedule (100 ms doubling, capped at
+/// 30 s, ±15 % jitter), whatever the sink retry policy says.
+#[tokio::test(start_paused = true)]
+async fn transient_log_errors_use_the_infra_backoff() {
+    const FAILURES: usize = 14;
+    let log = Arc::new(FlakyLog::new(1, 0, 0));
+    *log.read_failures.lock().unwrap() = FAILURES;
+    let lease = WriterLease {
+        writer: "test".into(),
+        epoch: 1,
+    };
+    let batch = (0..3).map(|i| change("s", i, i as i64)).collect();
+    log.inner.append(&lease, 0, batch).await.unwrap();
+    let mut cfg = WorkerConfig {
+        partitions: vec![0],
+        ..config()
+    };
+    // A sink retry schedule far slower than the infra one: it must not be used.
+    cfg.failure.retry = RetryPolicy {
+        initial: Duration::from_secs(3600),
+        max: Duration::from_secs(3600),
+        max_attempts: None,
+        jitter: 0.0,
+    };
+    let sink = TestSink::ok();
+    let worker = worker(log.clone(), sink.clone(), cfg).with_jitter_seed(7);
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let handle = tokio::spawn(async move { worker.run(token).await });
+
+    let started = tokio::time::Instant::now();
+    while log.inner.committed(&group(), 0).await.unwrap() != Some(Offset(3)) {
+        assert!(
+            started.elapsed() < Duration::from_secs(600),
+            "did not recover from transient read errors"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    stop(shutdown, handle).await.unwrap();
+
+    let reads = log.failed_reads.lock().unwrap().clone();
+    assert_eq!(reads.len(), FAILURES);
+    let gaps: Vec<Duration> = reads.windows(2).map(|w| w[1] - w[0]).collect();
+    let slack = Duration::from_millis(50);
+    assert!(
+        gaps[0] >= Duration::from_millis(85) && gaps[0] <= Duration::from_millis(115) + slack,
+        "first delay {:?}",
+        gaps[0]
+    );
+    for gap in &gaps {
+        assert!(
+            *gap <= Duration::from_secs(30).mul_f64(1.15) + slack,
+            "delay {gap:?} exceeds the 30 s cap"
+        );
+    }
+    assert!(
+        gaps.iter()
+            .rev()
+            .take(3)
+            .all(|g| *g >= Duration::from_secs(25)),
+        "the cap regime was reached: {gaps:?}"
+    );
 }
 
 #[tokio::test]
@@ -489,7 +591,7 @@ async fn fenced_consumer_stops_with_error() {
     };
     log.commit(&cfg.group, &newer, 0, Offset(0)).await.unwrap();
     let sink = TestSink::ok();
-    let worker = Worker::new(log.clone(), sink.clone(), cfg);
+    let worker = worker(log.clone(), sink.clone(), cfg);
     let result = tokio::time::timeout(Duration::from_secs(2), worker.run(CancellationToken::new()))
         .await
         .expect("a fenced partition ends the run once all partitions stopped");
@@ -581,7 +683,7 @@ async fn outcome_of_the_wrong_length_is_fatal() {
         partitions: vec![0],
         ..config()
     };
-    let worker = Worker::new(log.clone(), Arc::new(ShortOutcomeSink), cfg);
+    let worker = worker(log.clone(), Arc::new(ShortOutcomeSink), cfg);
     let result = tokio::time::timeout(Duration::from_secs(2), worker.run(CancellationToken::new()))
         .await
         .expect("a broken sink ends the run promptly");

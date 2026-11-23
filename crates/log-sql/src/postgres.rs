@@ -2,39 +2,52 @@
 //!
 //! # Concurrency design
 //!
-//! **Offsets and visibility.** An append allocates its offsets with
-//! `UPDATE log_heads SET next_offset = next_offset + n ... RETURNING next_offset`, which takes the
-//! partition's head row lock and holds it until the transaction ends. A concurrent append to the
-//! same partition blocks on that lock until the first commits (it then re-reads the updated row
-//! and allocates after it) or aborts (it then allocates the same offsets the aborted one would
-//! have had). So batches of a partition commit in offset order, and the head row and its batch row
-//! commit atomically: the set of committed batches is always a gap-free prefix `[0, head)`, and a
-//! reader can never observe offset N+1 committed while offset N is not.
+//! **Offsets and visibility.** An append reads its partition's head with
+//! `SELECT next_offset FROM log_heads ... FOR UPDATE`, which takes the head row lock and holds it
+//! until the transaction ends, then allocates `[head, head + n)` and stores the new head. A
+//! concurrent append to the same partition blocks on that lock until the first commits (it then
+//! reads the updated row and allocates after it) or aborts (it then allocates the same offsets
+//! the aborted one would have had). So batches of a partition commit in offset order, and the head
+//! row and its batch row commit atomically: the set of committed batches is always a gap-free
+//! prefix `[0, head)`, and a reader can never observe offset N+1 committed while offset N is not.
 //!
 //! **Lock order.** An append locks, in this order and only these: (1) its `writer_epochs` row,
-//! (2) its partition's `log_heads` row. Every append acquires them in the same order, so appends
-//! cannot deadlock with each other. Commits lock only their `consumer_offsets` row and read
-//! `log_heads` without locking, so they cannot take part in a cycle with appends either.
+//! (2) its partition's `log_heads` row, (3) its `(writer, partition)` `writer_positions` row.
+//! Every append acquires them in the same order, so appends cannot deadlock with each other.
+//! Commits lock only their `consumer_offsets` row and read `log_heads` without locking, so they
+//! cannot take part in a cycle with appends either.
 //!
 //! **Fencing.** The writer-epoch upsert only moves the epoch forward and locks the writer's row
 //! until commit. A stale writer's append therefore either commits before the new epoch is recorded
 //! or is rejected, never interleaved after it. A consequence: all appends of one writer serialize
 //! on that row, across partitions.
+//!
+//! **Replay dedupe.** The `writer_positions` row is read under lock 3, the batch filtered against
+//! it, and the row upserted in the same transaction as the batch insert, so the dedupe state and
+//! the log can never disagree after a crash. A batch whose every change is skipped commits only
+//! the epoch update; it moves no head and sends no notification. The row lock only makes
+//! concurrent appends of one `(writer, partition)` safe, not correct: the later-committing one is
+//! filtered against the earlier one's position, so a lower position is skipped. Per the
+//! `LogStore::append` contract, a writer's appends to a partition must be sequential. An append
+//! that skips anything logs a warning, at most once a minute per `(writer, partition)`
+//! ([`ReplayWarnings`]): skips that keep coming mean the source's positions went backwards.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgListener, PgPool, PgPoolOptions};
 use sqlx::{Connection, PgConnection};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use walle_core::Change;
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore, Offset, OffsetRange, WriterLease,
+    ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore, Offset, OffsetRange,
+    ReplayWarnings, WriterLease,
 };
+use walle_core::{Change, Position};
 
 /// `LISTEN`/`NOTIFY` channel; the payload is the partition number.
 const CHANNEL: &str = "walle_log";
@@ -50,6 +63,7 @@ pub struct PgLog {
     partitions: u32,
     wakeups: Arc<[Notify]>,
     listener: JoinHandle<()>,
+    replay_warnings: ReplayWarnings,
 }
 
 impl PgLog {
@@ -66,7 +80,9 @@ impl PgLog {
         let count = i32::try_from(partitions)
             .map_err(|_| LogError::Backend(format!("too many partitions: {partitions}").into()))?;
 
-        migrate(url).await?;
+        let mut conn = PgConnection::connect(url).await.map_err(backend)?;
+        migrate(&mut conn).await.map_err(backend)?;
+        conn.close().await.map_err(backend)?;
         let pool = PgPoolOptions::new().connect(url).await.map_err(backend)?;
         init_meta(&pool, count).await?;
 
@@ -81,7 +97,13 @@ impl PgLog {
             partitions,
             wakeups,
             listener,
+            replay_warnings: ReplayWarnings::default(),
         })
+    }
+
+    /// The connection pool, e.g. to share with [`PgParking::from_pool`](crate::PgParking::from_pool).
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
     }
 
     fn check(&self, partition: u32) -> Result<i32, LogError> {
@@ -125,35 +147,29 @@ fn offset(value: i64) -> Offset {
     Offset(value as u64)
 }
 
-/// Apply the embedded migrations with `search_path = walle`, which also keeps sqlx's
-/// `_sqlx_migrations` table in `walle`, away from other migration sets in the same database.
-async fn migrate(url: &str) -> Result<(), LogError> {
-    let mut conn = PgConnection::connect(url).await.map_err(backend)?;
+/// Apply walle's embedded migrations (the log's and the parking store's) on `conn` with
+/// `search_path = walle`, which also keeps sqlx's `_sqlx_migrations` table in `walle`, away from
+/// other migration sets in the same database. Idempotent; leaves `conn`'s `search_path` changed,
+/// so `conn` must not be returned to a pool afterwards.
+pub(crate) async fn migrate(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query("SET client_min_messages = warning")
-        .execute(&mut conn)
-        .await
-        .map_err(backend)?;
-    let mut tx = conn.begin().await.map_err(backend)?;
+        .execute(&mut *conn)
+        .await?;
+    let mut tx = conn.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(INIT_LOCK_KEY)
         .execute(&mut *tx)
-        .await
-        .map_err(backend)?;
+        .await?;
     sqlx::query("CREATE SCHEMA IF NOT EXISTS walle")
         .execute(&mut *tx)
-        .await
-        .map_err(backend)?;
-    tx.commit().await.map_err(backend)?;
+        .await?;
+    tx.commit().await?;
     sqlx::query("SET search_path = walle")
-        .execute(&mut conn)
-        .await
-        .map_err(backend)?;
+        .execute(&mut *conn)
+        .await?;
     let migrator: Migrator = sqlx::migrate!("./migrations");
-    migrator
-        .run_direct(None, &mut conn, false)
-        .await
-        .map_err(backend)?;
-    conn.close().await.map_err(backend)
+    migrator.run_direct(None, conn, false).await?;
+    Ok(())
 }
 
 /// Record the partition count and create the head rows, or check them against an existing log.
@@ -219,6 +235,76 @@ async fn fan_out(mut listener: PgListener, wakeups: Arc<[Notify]>) {
     }
 }
 
+/// A `writer_positions` row: the last appended position and the idempotency keys appended at it.
+type Dedupe = (Vec<u8>, Vec<Vec<u8>>);
+
+/// Changes an append skipped as replayed: how many, and the position of the first.
+struct Skipped {
+    count: usize,
+    first: Vec<u8>,
+}
+
+/// What [`skip_replayed`] made of a batch.
+struct Replay {
+    /// The changes to append.
+    kept: Vec<Change>,
+    /// The `writer_positions` state to store after appending them; `None` when nothing is kept.
+    state: Option<Dedupe>,
+    /// `None` when nothing was skipped.
+    skipped: Option<Skipped>,
+}
+
+/// The changes of `batch` not already appended according to `last`, the writer's stored
+/// `(position, keys)` for the partition (see `LogStore::append`), with the state to store after
+/// appending them and what was skipped. Positions compare as raw bytes, which is `Position`'s
+/// order.
+fn skip_replayed(last: Option<Dedupe>, batch: Vec<Change>) -> Replay {
+    let mut state = last;
+    let mut kept = Vec::new();
+    let mut skipped: Option<Skipped> = None;
+    for change in batch {
+        let position = change.position.as_bytes();
+        let key = change.idempotency_key().to_vec();
+        let replayed = match &mut state {
+            Some((last, _)) if position < last.as_slice() => true,
+            Some((last, keys)) if position == last.as_slice() => {
+                let seen = keys.contains(&key);
+                if !seen {
+                    keys.push(key);
+                }
+                seen
+            }
+            _ => {
+                state = Some((position.to_vec(), vec![key]));
+                false
+            }
+        };
+        if replayed {
+            match &mut skipped {
+                Some(s) => s.count += 1,
+                None => {
+                    skipped = Some(Skipped {
+                        count: 1,
+                        first: position.to_vec(),
+                    })
+                }
+            }
+            continue;
+        }
+        kept.push(change);
+    }
+    Replay {
+        state: state.filter(|_| !kept.is_empty()),
+        kept,
+        skipped,
+    }
+}
+
+/// A raw stored position, for logging.
+fn position_text(bytes: &[u8]) -> String {
+    Position::from_bytes(Bytes::copy_from_slice(bytes)).to_string()
+}
+
 #[async_trait]
 impl LogStore for PgLog {
     fn partitions(&self) -> u32 {
@@ -233,16 +319,10 @@ impl LogStore for PgLog {
     ) -> Result<OffsetRange, LogError> {
         let p = self.check(partition)?;
         let epoch = epoch_param(lease.epoch)?;
-        let count = batch.len() as i64;
-        let payload = if batch.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_vec(&batch).map_err(backend)?)
-        };
 
         let mut tx = self.pool.begin().await.map_err(backend)?;
 
-        // Lock 1 of 2: the writer's epoch row (see module docs for the lock order). The row is
+        // Lock 1 of 3: the writer's epoch row (see module docs for the lock order). The row is
         // locked even when the WHERE rejects the update, so `current` below is stable.
         let accepted: Option<i64> = sqlx::query_scalar(
             "INSERT INTO walle.writer_epochs AS w (writer, epoch) VALUES ($1, $2) \
@@ -270,7 +350,7 @@ impl LogStore for PgLog {
             });
         }
 
-        let Some(payload) = payload else {
+        if batch.is_empty() {
             let next: i64 =
                 sqlx::query_scalar("SELECT next_offset FROM walle.log_heads WHERE partition = $1")
                     .bind(p)
@@ -282,19 +362,63 @@ impl LogStore for PgLog {
                 start: offset(next),
                 end: offset(next),
             });
-        };
+        }
 
-        // Lock 2 of 2: the partition head, held until commit (see module docs).
-        let end: i64 = sqlx::query_scalar(
-            "UPDATE walle.log_heads SET next_offset = next_offset + $2 \
-             WHERE partition = $1 RETURNING next_offset",
+        // Lock 2 of 3: the partition head, held until commit (see module docs).
+        let head: i64 = sqlx::query_scalar(
+            "SELECT next_offset FROM walle.log_heads WHERE partition = $1 FOR UPDATE",
         )
         .bind(p)
-        .bind(count)
         .fetch_one(&mut *tx)
         .await
         .map_err(backend)?;
-        let start = end - count;
+
+        // Lock 3 of 3: the writer's dedupe state for this partition (absent on its first append).
+        let last: Option<Dedupe> = sqlx::query_as(
+            "SELECT position, keys FROM walle.writer_positions \
+             WHERE writer = $1 AND partition = $2 FOR UPDATE",
+        )
+        .bind(&lease.writer)
+        .bind(p)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let stored = last.as_ref().map(|(position, _)| position_text(position));
+        let replay = skip_replayed(last, batch);
+        if let Some(skipped) = &replay.skipped
+            && self
+                .replay_warnings
+                .should_warn(&lease.writer, partition, std::time::Instant::now())
+        {
+            tracing::warn!(
+                writer = %lease.writer,
+                partition,
+                skipped = skipped.count,
+                stored_position = stored.as_deref().unwrap_or("none"),
+                first_skipped = %position_text(&skipped.first),
+                "append skipped changes at or below the writer's stored position as replayed; \
+                 if the source's positions went backwards (point-in-time restore, standby \
+                 promotion, another cluster), these changes are lost: see README, Known limitations"
+            );
+        }
+        let (kept, Some((position, keys))) = (replay.kept, replay.state) else {
+            // Every change was already appended. Committing keeps the epoch update.
+            tx.commit().await.map_err(backend)?;
+            return Ok(OffsetRange {
+                start: offset(head),
+                end: offset(head),
+            });
+        };
+
+        let start = head;
+        let end = head + kept.len() as i64;
+        let payload = serde_json::to_vec(&kept).map_err(backend)?;
+        sqlx::query("UPDATE walle.log_heads SET next_offset = $2 WHERE partition = $1")
+            .bind(p)
+            .bind(end)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
         sqlx::query(
             "INSERT INTO walle.log_batches (partition, start_offset, end_offset, payload) \
              VALUES ($1, $2, $3, $4)",
@@ -303,6 +427,19 @@ impl LogStore for PgLog {
         .bind(start)
         .bind(end)
         .bind(payload)
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        sqlx::query(
+            "INSERT INTO walle.writer_positions (writer, partition, position, keys) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (writer, partition) \
+             DO UPDATE SET position = EXCLUDED.position, keys = EXCLUDED.keys",
+        )
+        .bind(&lease.writer)
+        .bind(p)
+        .bind(position)
+        .bind(keys)
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
@@ -500,5 +637,46 @@ impl LogStore for PgLog {
         .await
         .map_err(backend)?;
         Ok(committed.map(offset))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use walle_testkit::change;
+
+    use super::*;
+
+    /// A change at `(lsn, 0)` of table `table`: same position, distinct idempotency key per table.
+    fn at(lsn: u64, table: &str) -> Change {
+        Change {
+            table: table.into(),
+            ..change("s", lsn, 1)
+        }
+    }
+
+    fn bytes(lsn: u64) -> Vec<u8> {
+        Position::postgres(lsn, 0).as_bytes().to_vec()
+    }
+
+    #[test]
+    fn skip_replayed_reports_what_it_skipped() {
+        let stored: Dedupe = (bytes(5), vec![at(5, "a").idempotency_key().to_vec()]);
+        let batch = vec![at(3, "a"), at(5, "a"), at(5, "b"), at(7, "a"), at(7, "a")];
+        let replay = skip_replayed(Some(stored.clone()), batch);
+        let kept: Vec<_> = replay.kept.iter().map(|c| c.table.clone()).collect();
+        assert_eq!(kept, vec!["b", "a"]);
+        let skipped = replay.skipped.expect("skipped some");
+        assert_eq!(skipped.count, 3);
+        assert_eq!(skipped.first, bytes(3));
+        assert_eq!(replay.state.expect("state").0, bytes(7));
+
+        // Nothing skipped: nothing to warn about.
+        let fresh = skip_replayed(Some(stored.clone()), vec![at(9, "a")]);
+        assert!(fresh.skipped.is_none());
+        assert_eq!(fresh.kept.len(), 1);
+        // Everything skipped: nothing to append or store.
+        let replay = skip_replayed(Some(stored), vec![at(1, "a")]);
+        assert!(replay.kept.is_empty() && replay.state.is_none());
+        assert_eq!(replay.skipped.expect("skipped").count, 1);
     }
 }

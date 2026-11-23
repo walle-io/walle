@@ -22,6 +22,7 @@ impl Write for Shared {
 async fn conformance() {
     run_all(
         &StdoutSink::new(Box::new(Shared::default())),
+        StdoutSinkFactory.capabilities(),
         sample_changes(),
     )
     .await;

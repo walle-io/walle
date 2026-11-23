@@ -9,11 +9,12 @@ use tokio_util::sync::CancellationToken;
 use walle_core::SourceId;
 use walle_core::emit::{Emitter, LogEmitter};
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore, WriterLease};
+use walle_core::parking::{ParkError, ParkingStore};
 use walle_core::sink::{Sink, SinkError};
 use walle_core::source::{Source, SourceError};
-use walle_log_sql::PgLog;
+use walle_log_sql::{PgLog, PgParking};
 use walle_source_postgres::{MemoryBackpressure, PostgresSource, PostgresSourceConfig};
-use walle_worker::{Worker, WorkerConfig, WorkerError};
+use walle_worker::{FailurePolicy, Worker, WorkerConfig, WorkerError};
 
 use crate::cli::Role;
 use crate::config::{Config, PipelineConfig};
@@ -23,6 +24,8 @@ use crate::registry::default_sink_registry;
 pub enum RunError {
     #[error("log: {0}")]
     Log(#[from] LogError),
+    #[error("parking store: {0}")]
+    Parking(#[from] ParkError),
     #[error("pipeline {pipeline}: cannot build sink: {source}")]
     Sink { pipeline: String, source: SinkError },
     #[error("source {id}: {source}")]
@@ -62,7 +65,7 @@ pub async fn run(
 
     // Build every sink before touching the network, so bad sink config fails fast.
     let registry = default_sink_registry();
-    let mut sinks: Vec<(&PipelineConfig, Arc<dyn Sink>)> = Vec::new();
+    let mut sinks: Vec<(&PipelineConfig, Arc<dyn Sink>, bool)> = Vec::new();
     if run_workers {
         for pipeline in &config.pipelines {
             let sink = registry
@@ -71,12 +74,22 @@ pub async fn run(
                     pipeline: pipeline.id.clone(),
                     source,
                 })?;
-            sinks.push((pipeline, Arc::from(sink)));
+            // Validated config only names registered kinds; `false` (split failed batches) is the
+            // safe assumption otherwise.
+            let per_message_outcome = registry
+                .capabilities(&pipeline.sink.kind)
+                .is_some_and(|caps| caps.per_message_outcome);
+            sinks.push((pipeline, Arc::from(sink), per_message_outcome));
         }
     }
 
-    let log: Arc<dyn LogStore> =
-        Arc::new(PgLog::connect(&config.system_db, config.log.partitions).await?);
+    let pg_log = PgLog::connect(&config.system_db, config.log.partitions).await?;
+    let parking: Option<Arc<dyn ParkingStore>> = if run_workers {
+        Some(Arc::new(PgParking::from_pool(pg_log.pool().clone()).await?))
+    } else {
+        None
+    };
+    let log: Arc<dyn LogStore> = Arc::new(pg_log);
     let epoch = unix_millis();
     let stop = shutdown.child_token();
     let mut tasks: JoinSet<(String, Result<(), RunError>)> = JoinSet::new();
@@ -118,13 +131,17 @@ pub async fn run(
         }
     }
 
-    if run_workers {
-        for (pipeline, sink) in sinks {
+    if let Some(parking) = parking {
+        for (pipeline, sink, per_message_outcome) in sinks {
             let pipeline_id = pipeline.id.clone();
             let worker = Worker::new(
                 Arc::clone(&log),
+                Arc::clone(&parking),
                 sink,
-                worker_config(pipeline, log.partitions(), epoch),
+                WorkerConfig {
+                    per_message_outcome,
+                    ..worker_config(pipeline, log.partitions(), epoch)
+                },
             );
             let stop = stop.clone();
             tasks.spawn(async move {
@@ -171,7 +188,10 @@ async fn supervise(
 fn worker_config(pipeline: &PipelineConfig, partitions: u32, epoch: u64) -> WorkerConfig {
     WorkerConfig {
         source: Some(SourceId(pipeline.source.clone())),
+        delivery: pipeline.sink.delivery,
+        failure: FailurePolicy::from(&pipeline.on_failure),
         ..WorkerConfig::new(
+            pipeline.id.clone(),
             ConsumerGroup(pipeline.id.clone()),
             ConsumerLease {
                 member: format!("worker:{}", pipeline.id),
@@ -193,7 +213,9 @@ fn unix_millis() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{DiscardConfig, ExhaustedConfig, OnFailureConfig};
     use std::time::Duration;
+    use walle_core::sink::DeliveryGuarantee;
 
     type Tasks = JoinSet<(String, Result<(), RunError>)>;
 
@@ -212,20 +234,31 @@ mod tests {
     }
 
     #[test]
-    fn worker_delivers_only_its_pipelines_source() {
+    fn worker_config_from_pipeline() {
         let pipeline = PipelineConfig {
             id: "hook".into(),
             source: "orders_db".into(),
             sink: crate::config::SinkConfig {
                 kind: "stdout".into(),
                 config: serde_json::Value::Null,
+                delivery: DeliveryGuarantee::AtMostOnce,
+            },
+            on_failure: OnFailureConfig {
+                exhausted: ExhaustedConfig::Skip,
+                discard: DiscardConfig::Old,
+                ..OnFailureConfig::default()
             },
         };
         let config = worker_config(&pipeline, 3, 7);
+        assert_eq!(config.pipeline, "hook");
         assert_eq!(config.source, Some(SourceId::from("orders_db")));
         assert_eq!(config.group, ConsumerGroup("hook".into()));
         assert_eq!(config.lease.epoch, 7);
         assert_eq!(config.partitions, vec![0, 1, 2]);
+        assert_eq!(config.delivery, DeliveryGuarantee::AtMostOnce);
+        assert_eq!(config.failure, FailurePolicy::from(&pipeline.on_failure));
+        assert_eq!(config.failure.exhausted, walle_worker::Exhausted::Skip);
+        assert_eq!(config.failure.discard, walle_worker::Discard::Old);
     }
 
     #[tokio::test]

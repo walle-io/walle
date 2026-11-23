@@ -1,7 +1,11 @@
 use clap::Parser;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
-use walle::{cli::Cli, config::Config, run};
+use walle::{
+    cli::{Cli, Command},
+    config::Config,
+    dlq, run,
+};
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
@@ -16,11 +20,27 @@ async fn main() -> std::process::ExitCode {
 
 async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_new(&cli.log)?)
-        .init();
+    let filter = EnvFilter::try_new(&cli.log)?;
+    // Operator commands print their result on stdout; logs stay out of it.
+    if cli.command.is_some() {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
 
     let config = Config::load(&cli.config)?;
+    if let Some(Command::Dlq(args)) = cli.command {
+        let cmd = args.into_command()?;
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = dlq::connect_and_run_dlq(&config, cmd, &mut out).await {
+            tracing::error!(error = %e, "dlq command failed");
+            return Err(e.into());
+        }
+        return Ok(());
+    }
     let roles = cli.effective_roles();
     tracing::info!(?roles, config = %cli.config.display(), "starting walle");
 

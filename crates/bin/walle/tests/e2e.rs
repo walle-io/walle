@@ -2,7 +2,7 @@
 //! log and a worker into a webhook receiver.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,8 +13,11 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use walle::cli::Role;
 use walle::config::Config;
+use walle::dlq::{DlqAction, DlqCommand, connect_and_run_dlq};
 use walle::run::{RunError, run};
+use walle_core::parking::{Parked, ParkedFilter, ParkedStatus, ParkingStore, Tombstone};
 use walle_core::{Change, Op, Row, Value};
+use walle_log_sql::PgParking;
 use walle_testkit::pg::PgContainer;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -51,7 +54,10 @@ fn decode_element(
 /// What the receiver has seen, in arrival order.
 #[derive(Default)]
 struct Received {
+    /// Changes of accepted batches.
     changes: Mutex<Vec<Change>>,
+    /// Changes of every decodable batch, accepted or rejected by the [`Verdict`].
+    attempted: Mutex<Vec<Change>>,
     /// Requests answered with 503 because of the simulated outage.
     rejected: AtomicUsize,
     /// When the first request arrived (the outage window starts there).
@@ -62,12 +68,32 @@ impl Received {
     fn snapshot(&self) -> Vec<Change> {
         self.changes.lock().unwrap().clone()
     }
+
+    fn attempted(&self) -> Vec<Change> {
+        self.attempted.lock().unwrap().clone()
+    }
 }
 
-/// Records every accepted batch; during the outage window answers 503 without recording.
+/// How the receiver answers a decoded batch: `None` accepts it, `Some(status)` rejects the whole
+/// batch with that status.
+type Verdict = Arc<dyn Fn(&[Change]) -> Option<u16> + Send + Sync>;
+
+/// A verdict rejecting, with `status`, every batch holding a change of int key `key` while
+/// `failing` is set.
+fn reject_key(key: i64, status: u16, failing: &Arc<AtomicBool>) -> Verdict {
+    let failing = Arc::clone(failing);
+    Arc::new(move |changes| {
+        (failing.load(Ordering::SeqCst) && changes.iter().any(|c| int_key(c) == key))
+            .then_some(status)
+    })
+}
+
+/// Records every accepted batch; during the outage window answers 503 without recording, and
+/// rejects the batches its verdict refuses (recording them as attempted only).
 struct Recorder {
     received: Arc<Received>,
     outage: Option<Duration>,
+    verdict: Option<Verdict>,
 }
 
 impl Respond for Recorder {
@@ -89,19 +115,47 @@ impl Respond for Recorder {
             .and_then(|body| body.changes.into_iter().map(decode_element).collect());
         match decoded {
             Ok(changes) => {
+                self.received
+                    .attempted
+                    .lock()
+                    .unwrap()
+                    .extend(changes.iter().cloned());
+                if let Some(status) = self.verdict.as_ref().and_then(|v| v(&changes)) {
+                    return ResponseTemplate::new(status);
+                }
                 self.received.changes.lock().unwrap().extend(changes);
                 ResponseTemplate::new(200)
             }
-            // A 4xx is fatal to the sink, so `run` fails and the test reports it.
+            // A 4xx is fatal to the sink: the worker parks the change as dead, so the test never
+            // sees it and fails waiting for it.
             Err(e) => ResponseTemplate::new(400).set_body_string(format!("undecodable body: {e}")),
         }
     }
 }
 
+/// Pipeline id in every harness config.
+const PIPELINE: &str = "hook";
+
+/// Receiver behaviour and pipeline settings of a [`Harness`].
+#[derive(Default)]
+struct Setup {
+    /// Answer 503 to everything for this long after the first request.
+    outage: Option<Duration>,
+    verdict: Option<Verdict>,
+    /// `sink.delivery`; omitted when `None`.
+    delivery: Option<&'static str>,
+    /// The pipeline's `on_failure` value (a YAML flow mapping); omitted when `None`.
+    on_failure: Option<&'static str>,
+}
+
+/// Fast retries, so parked changes are redelivered within a test's time budget.
+const FAST_RETRY: &str = "{ retry: { initial: 10ms, max: 200ms } }";
+
 /// A Postgres container (source DB and system DB), a receiver and a config wiring them.
 struct Harness {
     _pg: PgContainer,
     src: String,
+    sys: String,
     config: Config,
     received: Arc<Received>,
     _server: MockServer,
@@ -110,6 +164,17 @@ struct Harness {
 impl Harness {
     /// `ddl` runs in the source DB and must create publication `e2e_pub`.
     async fn new(ddl: &str, outage: Option<Duration>) -> Harness {
+        Harness::with(
+            ddl,
+            Setup {
+                outage,
+                ..Setup::default()
+            },
+        )
+        .await
+    }
+
+    async fn with(ddl: &str, setup: Setup) -> Harness {
         let pg = PgContainer::start().await;
         pg.create_db(SOURCE_DB).await;
         pg.create_db("sys").await;
@@ -121,7 +186,8 @@ impl Harness {
         Mock::given(method("POST"))
             .respond_with(Recorder {
                 received: Arc::clone(&received),
-                outage,
+                outage: setup.outage,
+                verdict: setup.verdict,
             })
             .mount(&server)
             .await;
@@ -133,15 +199,25 @@ log: {{ partitions: 4 }}
 sources:
   - {{ id: e2e, kind: postgres, connection: "{src}", publication: e2e_pub }}
 pipelines:
-  - id: hook
+  - id: {PIPELINE}
     source: e2e
-    sink: {{ kind: webhook, config: {{ url: "{url}/hook" }} }}
+    sink: {{ kind: webhook,{delivery} config: {{ url: "{url}/hook" }} }}
+{on_failure}
 "#,
             sys = pg.url("sys"),
             url = server.uri(),
+            delivery = setup
+                .delivery
+                .map(|d| format!(" delivery: {d},"))
+                .unwrap_or_default(),
+            on_failure = setup
+                .on_failure
+                .map(|f| format!("    on_failure: {f}"))
+                .unwrap_or_default(),
         );
         let config = Config::parse_with_env(&yaml, |_| None).expect("valid config");
         Harness {
+            sys: pg.url("sys"),
             _pg: pg,
             src,
             config,
@@ -221,6 +297,76 @@ pipelines:
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+}
+
+impl Harness {
+    /// The pipeline's parking store in the system DB, as `walle dlq` opens it.
+    async fn parking(&self) -> PgParking {
+        PgParking::connect(&self.sys)
+            .await
+            .expect("connect parking store")
+    }
+
+    /// Run `walle dlq <action> --pipeline hook` against the system DB; returns its output.
+    async fn dlq(&self, action: DlqAction) -> String {
+        let cmd = DlqCommand {
+            pipeline: PIPELINE.into(),
+            action,
+        };
+        let mut out = Vec::new();
+        connect_and_run_dlq(&self.config, cmd, &mut out)
+            .await
+            .expect("walle dlq");
+        String::from_utf8(out).expect("utf-8 output")
+    }
+}
+
+/// Every parked entry of the pipeline, in id order.
+async fn parked(store: &PgParking) -> Vec<Parked> {
+    let filter = ParkedFilter {
+        status: None,
+        partition: None,
+        limit: usize::MAX,
+    };
+    store.list(PIPELINE, filter).await.expect("list parked")
+}
+
+/// Every tombstone of the pipeline, oldest first.
+async fn tombstones(store: &PgParking) -> Vec<Tombstone> {
+    let mut stones = store
+        .tombstones(PIPELINE, 10_000)
+        .await
+        .expect("list tombstones");
+    stones.reverse();
+    stones
+}
+
+/// Poll `probe` until it returns `Some`, failing on the deadline or if `run` exits.
+async fn poll<T>(
+    running: &mut Running,
+    what: &str,
+    mut probe: impl AsyncFnMut() -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(value) = probe().await {
+            return value;
+        }
+        if running.task.is_finished() {
+            let result = (&mut running.task).await;
+            panic!("run exited while waiting for {what}: {result:?}");
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The `v` column of a change on `items(id, v)` (`None` for a delete).
+fn int_value(change: &Change) -> Option<i64> {
+    match change.after.as_ref()?.0.as_slice() {
+        [_, Value::Int(v)] => Some(*v),
+        other => panic!("unexpected row {other:?}"),
     }
 }
 
@@ -653,4 +799,472 @@ async fn e2e_add_column_then_restart_recovers() {
         }
         assert_eq!(change.after, Some(Row(want)), "row {id}");
     }
+}
+
+const ITEMS_DDL: &str = "create table items(id int primary key, v int not null); \
+                         create publication e2e_pub for table items;";
+
+/// Insert keys `1..=keys` with `v = 0`, then `rounds` updates `v = v + 1`, each its own
+/// transaction.
+async fn write_rounds(h: &Harness, keys: i64, rounds: i64) {
+    exec(
+        &h.src,
+        &format!("insert into items select g, 0 from generate_series(1, {keys}) g"),
+    )
+    .await;
+    for _ in 1..=rounds {
+        exec(&h.src, "update items set v = v + 1").await;
+    }
+}
+
+/// `entries` are key `key`'s changes `v = 0..n` (insert, then updates) in log order.
+fn assert_parked_history(entries: &[Parked], key: i64) {
+    let mut offsets: Vec<u64> = entries.iter().map(|e| e.log_offset.0).collect();
+    offsets.sort_unstable();
+    assert_eq!(
+        entries.iter().map(|e| e.log_offset.0).collect::<Vec<_>>(),
+        offsets,
+        "parked out of log order"
+    );
+    let values: Vec<Option<i64>> = entries.iter().map(|e| int_value(&e.change)).collect();
+    let expected: Vec<Option<i64>> = (0..).take(entries.len()).map(Some).collect();
+    assert_eq!(values, expected, "parked history of key {key}");
+    assert!(entries.iter().all(|e| int_key(&e.change) == key));
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_failing_key_does_not_block_others() {
+    const KEYS: i64 = 50;
+    const ROUNDS: i64 = 9;
+    const FAILING: i64 = 7;
+    let failing = Arc::new(AtomicBool::new(true));
+    let h = Harness::with(
+        ITEMS_DDL,
+        Setup {
+            verdict: Some(reject_key(FAILING, 500, &failing)),
+            on_failure: Some(FAST_RETRY),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let store = h.parking().await;
+    let mut running = h.start().await;
+    write_rounds(&h, KEYS, ROUNDS).await;
+
+    // 500 changes: every key but 7 gets through while 7's ten changes are parked.
+    let per_key = usize::try_from(ROUNDS + 1).unwrap();
+    let total = usize::try_from(KEYS).unwrap() * per_key;
+    h.wait_until(&mut running, "every key but 7", |c| {
+        distinct(c).len() >= total - per_key
+    })
+    .await;
+    let entries = poll(&mut running, "key 7 parked", async || {
+        let entries = parked(&store).await;
+        (entries.len() == per_key).then_some(entries)
+    })
+    .await;
+    assert!(
+        !ids_seen(&h.received.snapshot()).contains(&FAILING),
+        "key {FAILING} delivered while failing"
+    );
+    assert_parked_history(&entries, FAILING);
+    assert!(entries.iter().all(|e| e.status == ParkedStatus::Retrying));
+
+    let listed: Vec<serde_json::Value> = serde_json::from_str(
+        &h.dlq(DlqAction::List {
+            status: None,
+            partition: None,
+            limit: 50,
+            json: true,
+        })
+        .await,
+    )
+    .expect("dlq list --json");
+    let listed_ids: Vec<i64> = listed.iter().map(|e| e["id"].as_i64().unwrap()).collect();
+    assert_eq!(
+        listed_ids,
+        entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+        "dlq list"
+    );
+
+    // The receiver recovers: key 7 is redelivered in order and leaves the parked store.
+    failing.store(false, Ordering::SeqCst);
+    h.wait_until(&mut running, "every change", |c| distinct(c).len() >= total)
+        .await;
+    poll(&mut running, "an empty parked store", async || {
+        parked(&store).await.is_empty().then_some(())
+    })
+    .await;
+    running.stop().await;
+
+    let changes = h.received.snapshot();
+    assert_eq!(distinct(&changes).len(), total, "unexpected extra changes");
+    assert_per_key_order(&changes);
+    assert_histories(&changes, KEYS, ROUNDS);
+    assert!(tombstones(&store).await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_fatal_goes_to_dlq_and_operator_retry_delivers() {
+    const KEYS: i64 = 20;
+    const ROUNDS: i64 = 4;
+    const FAILING: i64 = 3;
+    let failing = Arc::new(AtomicBool::new(true));
+    let h = Harness::with(
+        ITEMS_DDL,
+        Setup {
+            verdict: Some(reject_key(FAILING, 400, &failing)),
+            on_failure: Some(FAST_RETRY),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let store = h.parking().await;
+    let mut running = h.start().await;
+    write_rounds(&h, KEYS, ROUNDS).await;
+
+    let per_key = usize::try_from(ROUNDS + 1).unwrap();
+    let total = usize::try_from(KEYS).unwrap() * per_key;
+    h.wait_until(&mut running, "every key but 3", |c| {
+        distinct(c).len() >= total - per_key
+    })
+    .await;
+    // A 400 is fatal: the head goes dead and, under `exhausted: block`, holds the key's later
+    // changes behind it.
+    let entries = poll(&mut running, "key 3 parked", async || {
+        let entries = parked(&store).await;
+        (entries.len() == per_key).then_some(entries)
+    })
+    .await;
+    assert_parked_history(&entries, FAILING);
+    assert_eq!(entries[0].status, ParkedStatus::Dead, "{:?}", entries[0]);
+    assert!(
+        entries[0]
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("400")),
+        "{:?}",
+        entries[0].last_error
+    );
+
+    // Fixing the receiver alone delivers nothing: dead entries wait for the operator. Several
+    // retry periods (max 200ms) pass without key 3 moving.
+    failing.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        parked(&store).await,
+        entries,
+        "parked entries changed without the operator"
+    );
+    assert!(!ids_seen(&h.received.snapshot()).contains(&FAILING));
+    let dead = entries
+        .iter()
+        .filter(|e| e.status == ParkedStatus::Dead)
+        .count();
+    let out = h
+        .dlq(DlqAction::Retry {
+            id: Vec::new(),
+            all_dead: true,
+        })
+        .await;
+    assert_eq!(out.trim(), format!("retried {dead}"));
+    h.wait_until(&mut running, "every change", |c| distinct(c).len() >= total)
+        .await;
+    poll(&mut running, "an empty parked store", async || {
+        parked(&store).await.is_empty().then_some(())
+    })
+    .await;
+    running.stop().await;
+
+    let changes = h.received.snapshot();
+    assert_eq!(distinct(&changes).len(), total, "unexpected extra changes");
+    assert_per_key_order(&changes);
+    assert_histories(&changes, KEYS, ROUNDS);
+    assert!(tombstones(&store).await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_reader_replay_does_not_duplicate_log() {
+    const KEYS: i64 = 200;
+    const ROUNDS: i64 = 12;
+    let h = Harness::new(
+        "create table events(id int primary key, v int not null); \
+         create publication e2e_pub for table events;",
+        None,
+    )
+    .await;
+    let mut running = h.start().await;
+    // etl confirms each flush to the slot and checkpoints it (etl.replication_progress) within
+    // milliseconds, too narrow a window for a kill to hit reliably. A copy of the slot taken
+    // before any change lets the test rewind both resume frontiers after the kill, as if neither
+    // had been persisted: the restarted reader is then sent every change the log already holds.
+    let mut src = PgConnection::connect(&h.src).await.expect("connect src");
+    let slot: String = sqlx::query_scalar(
+        "select slot_name::text from pg_replication_slots where database = 'src'",
+    )
+    .fetch_one(&mut src)
+    .await
+    .expect("slot name");
+    sqlx::query("select pg_copy_logical_replication_slot($1, 'e2e_rewind')")
+        .bind(&slot)
+        .execute(&mut src)
+        .await
+        .expect("copy slot");
+    let src_url = h.src.clone();
+    let writer = tokio::spawn(async move {
+        exec(
+            &src_url,
+            &format!("insert into events select g, 0 from generate_series(1, {KEYS}) g"),
+        )
+        .await;
+        for _ in 1..=8 {
+            exec(&src_url, "update events set v = v + 1").await;
+        }
+    });
+
+    // Hard kill as soon as a few transactions are in the log, while the writer is still going.
+    let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
+    let threshold = 3 * KEYS;
+    poll(&mut running, "the first appends", async || {
+        let logged: i64 = sqlx::query_scalar(
+            "select coalesce(sum(end_offset - start_offset), 0)::bigint from walle.log_batches",
+        )
+        .fetch_one(&mut sys)
+        .await
+        .expect("count log");
+        (logged >= threshold).then_some(())
+    })
+    .await;
+    running.task.abort();
+    let killed = (&mut running.task).await;
+    assert!(
+        killed.as_ref().is_err_and(|e| e.is_cancelled()),
+        "{killed:?}"
+    );
+    writer.await.expect("writer");
+    h.wait_for_inactive_slot().await;
+    // Replace the slot by the copy, under the slot's own name.
+    for (sql, name) in [
+        ("select pg_drop_replication_slot($1)", slot.as_str()),
+        (
+            "select pg_copy_logical_replication_slot('e2e_rewind', $1)",
+            slot.as_str(),
+        ),
+        ("select pg_drop_replication_slot($1)", "e2e_rewind"),
+    ] {
+        sqlx::query(sql)
+            .bind(name)
+            .execute(&mut src)
+            .await
+            .unwrap_or_else(|e| panic!("rewind slot: {sql}: {e}"));
+    }
+    sqlx::query("delete from etl.replication_progress")
+        .execute(&mut sys)
+        .await
+        .expect("drop etl checkpoint");
+
+    // Precondition: logged transactions are not confirmed to the slot, so the restarted reader
+    // is sent changes the log already holds.
+    let confirmed: i64 = sqlx::query_scalar(
+        "select (confirmed_flush_lsn - '0/0'::pg_lsn)::bigint from pg_replication_slots \
+         where database = 'src'",
+    )
+    .fetch_one(&mut src)
+    .await
+    .expect("read slot");
+    let last_logged = read_log(&mut sys)
+        .await
+        .iter()
+        .map(|c| c.position.as_postgres().expect("postgres position").0)
+        .max()
+        .expect("a non-empty log");
+    assert!(
+        u64::try_from(confirmed).unwrap() <= last_logged,
+        "the kill left nothing to replay: slot confirmed {confirmed:#x}, last logged commit \
+         {last_logged:#x}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let mut running = h.start().await;
+    for _ in 9..=ROUNDS {
+        exec(&h.src, "update events set v = v + 1").await;
+    }
+    let total = usize::try_from(KEYS * (ROUNDS + 1)).unwrap();
+    h.wait_until(&mut running, "every change", |c| distinct(c).len() >= total)
+        .await;
+    running.stop().await;
+    assert_histories(&h.received.snapshot(), KEYS, ROUNDS);
+
+    // The log itself, across every partition, holds each change exactly once (and, read in
+    // partition order, each key's changes in order).
+    let logged = read_log(&mut sys).await;
+    let keys: HashSet<[u8; 16]> = logged.iter().map(Change::idempotency_key).collect();
+    assert_eq!(
+        logged.len(),
+        keys.len(),
+        "the log holds {} duplicate changes",
+        logged.len() - keys.len()
+    );
+    assert_eq!(logged.len(), total, "the log is missing changes");
+    assert_histories(&logged, KEYS, ROUNDS);
+}
+
+/// Every change in the log, partition by partition, in offset order.
+async fn read_log(sys: &mut PgConnection) -> Vec<Change> {
+    let payloads: Vec<Vec<u8>> = sqlx::query_scalar(
+        "select payload from walle.log_batches order by partition, start_offset",
+    )
+    .fetch_all(sys)
+    .await
+    .expect("read log");
+    payloads
+        .iter()
+        .flat_map(|p| serde_json::from_slice::<Vec<Change>>(p).expect("decode log batch"))
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_discard_old_tombstones() {
+    const FAILING: i64 = 9;
+    const CHANGES: usize = 10;
+    const LIMIT: usize = 5;
+    let always = Arc::new(AtomicBool::new(true));
+    let h = Harness::with(
+        ITEMS_DDL,
+        Setup {
+            verdict: Some(reject_key(FAILING, 500, &always)),
+            on_failure: Some(
+                "{ retry: { initial: 10ms, max: 200ms }, limits: { max_messages: 5 }, \
+                 discard: old }",
+            ),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let store = h.parking().await;
+    let mut running = h.start().await;
+
+    // One change per log batch: wait for each to be parked (or purged) before the next, so every
+    // change goes through the limit check on its own.
+    for n in 1..=CHANGES {
+        let sql = if n == 1 {
+            format!("insert into items values ({FAILING}, 0)")
+        } else {
+            format!("update items set v = v + 1 where id = {FAILING}")
+        };
+        exec(&h.src, &sql).await;
+        poll(
+            &mut running,
+            &format!("change {n} accounted for"),
+            async || {
+                let accounted = parked(&store).await.len() + tombstones(&store).await.len();
+                assert!(accounted <= n, "{accounted} entries for {n} changes");
+                (accounted == n).then_some(())
+            },
+        )
+        .await;
+    }
+
+    let entries = parked(&store).await;
+    let stones = tombstones(&store).await;
+    assert_eq!(entries.len(), LIMIT, "{entries:?}");
+    assert_eq!(stones.len(), CHANGES - LIMIT, "{stones:?}");
+    // The newest five are parked, in order; the oldest five were purged.
+    let values: Vec<Option<i64>> = entries.iter().map(|e| int_value(&e.change)).collect();
+    assert_eq!(values, (5..10).map(Some).collect::<Vec<_>>());
+    assert!(entries.iter().all(|e| int_key(&e.change) == FAILING));
+    assert!(
+        stones.iter().all(|t| t.reason == "discarded_old"),
+        "{stones:?}"
+    );
+    assert!(stones.iter().all(|t| t.group_key == entries[0].group_key));
+    let oldest_parked = entries.iter().map(|e| e.log_offset).min().unwrap();
+    assert!(stones.iter().all(|t| t.log_offset < oldest_parked));
+    let purged: HashSet<_> = stones.iter().map(|t| t.log_offset).collect();
+    assert_eq!(purged.len(), CHANGES - LIMIT, "a change tombstoned twice");
+
+    let listed: Vec<serde_json::Value> = serde_json::from_str(
+        &h.dlq(DlqAction::Tombstones {
+            limit: 50,
+            json: true,
+        })
+        .await,
+    )
+    .expect("dlq tombstones --json");
+    assert_eq!(listed.len(), CHANGES - LIMIT);
+    assert!(listed.iter().all(|t| t["reason"] == "discarded_old"));
+
+    running.stop().await;
+    assert!(
+        !ids_seen(&h.received.snapshot()).contains(&FAILING),
+        "key {FAILING} was delivered"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_at_most_once_never_redelivers() {
+    let rejected = Arc::new(AtomicBool::new(false));
+    let verdict: Verdict = {
+        let rejected = Arc::clone(&rejected);
+        // Only the first request fails.
+        Arc::new(move |_| (!rejected.swap(true, Ordering::SeqCst)).then_some(500))
+    };
+    let h = Harness::with(
+        ITEMS_DDL,
+        Setup {
+            verdict: Some(verdict),
+            delivery: Some("at_most_once"),
+            on_failure: Some(FAST_RETRY),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let store = h.parking().await;
+    let mut running = h.start().await;
+
+    exec(&h.src, "insert into items values (1, 0)").await;
+    let stones = poll(&mut running, "the failed change's tombstone", async || {
+        let stones = tombstones(&store).await;
+        (!stones.is_empty()).then_some(stones)
+    })
+    .await;
+    assert_eq!(stones.len(), 1, "{stones:?}");
+    assert_eq!(stones[0].reason, "at_most_once_failed");
+
+    exec(
+        &h.src,
+        "insert into items select g, 0 from generate_series(2, 10) g",
+    )
+    .await;
+    let later: HashSet<i64> = (2..=10).collect();
+    h.wait_until(&mut running, "keys 2..=10", |c| {
+        ids_seen(c).is_superset(&later)
+    })
+    .await;
+
+    // A restart resumes from the committed offset, past the failed change.
+    running.stop().await;
+    h.wait_for_inactive_slot().await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let mut running = h.start().await;
+    exec(&h.src, "insert into items values (11, 0)").await;
+    h.wait_until(&mut running, "key 11", |c| ids_seen(c).contains(&11))
+        .await;
+    running.stop().await;
+
+    let attempts = h
+        .received
+        .attempted()
+        .iter()
+        .filter(|c| int_key(c) == 1)
+        .count();
+    assert_eq!(attempts, 1, "key 1 was sent {attempts} times");
+    assert!(!ids_seen(&h.received.snapshot()).contains(&1));
+    assert!(parked(&store).await.is_empty(), "at_most_once parked");
+    assert_eq!(tombstones(&store).await.len(), 1);
 }

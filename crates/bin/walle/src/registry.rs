@@ -16,6 +16,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn declared_capabilities() {
+        use walle_core::sink::DeliveryGuarantee::{AtLeastOnce, AtMostOnce};
+        let registry = default_sink_registry();
+        let stdout = registry.capabilities("stdout").unwrap();
+        assert_eq!(stdout.guarantees, &[AtMostOnce, AtLeastOnce]);
+        assert!(stdout.per_message_outcome);
+        let webhook = registry.capabilities("webhook").unwrap();
+        assert_eq!(webhook.guarantees, &[AtMostOnce, AtLeastOnce]);
+        assert!(!webhook.per_message_outcome);
+    }
+
+    #[test]
     fn registry_has_stdout_and_webhook() {
         assert_eq!(default_sink_registry().kinds(), vec!["stdout", "webhook"]);
     }

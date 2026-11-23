@@ -305,6 +305,97 @@ pub async fn writers_fence_independently<L: LogStore>(make: impl AsyncFn(u32) ->
     );
 }
 
+fn lsns(entries: &[walle_core::log::LogEntry]) -> Vec<walle_core::Position> {
+    entries.iter().map(|e| e.change.position.clone()).collect()
+}
+
+/// Replaying a batch that is already in the log appends nothing.
+pub async fn reappending_same_batch_appends_nothing<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(1).await;
+    let written = batch(3, 1);
+    assert_eq!(
+        log.append(&lease(1), 0, written.clone()).await.unwrap(),
+        range(0, 3)
+    );
+    assert_eq!(
+        log.append(&lease(1), 0, written).await.unwrap(),
+        range(3, 3)
+    );
+    assert_eq!(log.end(0).await.unwrap(), Offset(3));
+}
+
+/// A replay overlapping the log's tail appends only the changes past it.
+pub async fn partial_replay_appends_only_new<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(1).await;
+    log.append(&lease(1), 0, batch(3, 1)).await.unwrap(); // positions 1..=3
+    assert_eq!(
+        log.append(&lease(1), 0, batch(4, 2)).await.unwrap(), // positions 2..=5
+        range(3, 5)
+    );
+    let tail = log.read(0, Offset(3), 10).await.unwrap();
+    assert_eq!(
+        lsns(&tail),
+        vec![
+            walle_core::Position::postgres(4, 0),
+            walle_core::Position::postgres(5, 0)
+        ]
+    );
+}
+
+/// Changes sharing a position but not an idempotency key are distinct, and each is deduped.
+pub async fn same_position_distinct_keys_are_kept<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(1).await;
+    let at = |table: &str| {
+        let mut c = change("src", 7, 1);
+        c.table = table.into();
+        c
+    };
+    assert_eq!(
+        log.append(&lease(1), 0, vec![at("a"), at("b")])
+            .await
+            .unwrap(),
+        range(0, 2)
+    );
+    assert_eq!(
+        log.append(&lease(1), 0, vec![at("a"), at("b")])
+            .await
+            .unwrap(),
+        range(2, 2)
+    );
+    assert_eq!(
+        log.append(&lease(1), 0, vec![at("b"), at("c")])
+            .await
+            .unwrap(),
+        range(2, 3)
+    );
+    let tail = log.read(0, Offset(2), 10).await.unwrap();
+    assert_eq!(tail[0].change.table, "c");
+}
+
+/// Writer B may append a position writer A already appended.
+pub async fn dedupe_is_per_writer<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(1).await;
+    log.append(&lease_for("reader:src", 1), 0, batch(3, 1))
+        .await
+        .unwrap();
+    assert_eq!(
+        log.append(&lease_for("backfill:bf-1", 1), 0, batch(3, 1))
+            .await
+            .unwrap(),
+        range(3, 6)
+    );
+}
+
+/// A writer may append a position to one partition that it already appended to another.
+pub async fn dedupe_is_per_partition<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(2).await;
+    log.append(&lease(1), 0, batch(3, 1)).await.unwrap();
+    assert_eq!(
+        log.append(&lease(1), 1, batch(3, 1)).await.unwrap(),
+        range(0, 3)
+    );
+}
+
 /// Run every check against fresh stores built by `make(partitions).await` (async so SQL
 /// backends can connect and migrate per store).
 pub async fn run_all<L: LogStore + 'static>(make: impl AsyncFn(u32) -> L) {
@@ -327,4 +418,9 @@ pub async fn run_all<L: LogStore + 'static>(make: impl AsyncFn(u32) -> L) {
     commit_past_end_errors(&make).await;
     read_empty_partition_from_zero_is_empty(&make).await;
     read_max_zero_is_empty(&make).await;
+    reappending_same_batch_appends_nothing(&make).await;
+    partial_replay_appends_only_new(&make).await;
+    same_position_distinct_keys_are_kept(&make).await;
+    dedupe_is_per_writer(&make).await;
+    dedupe_is_per_partition(&make).await;
 }

@@ -2,5 +2,6 @@
 
 pub mod cli;
 pub mod config;
+pub mod dlq;
 pub mod registry;
 pub mod run;

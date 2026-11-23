@@ -12,6 +12,7 @@ repository.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 walle-core.workspace = true
 testcontainers = { workspace = true, optional = true }
 

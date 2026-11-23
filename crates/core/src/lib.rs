@@ -5,6 +5,7 @@ pub mod change;
 pub mod emit;
 mod group_key;
 pub mod log;
+pub mod parking;
 pub mod partition;
 pub mod position;
 pub mod sink;

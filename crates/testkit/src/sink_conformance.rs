@@ -1,6 +1,6 @@
 //! Behaviour every `Sink` must have. Call `run_all` from a sink crate's tests.
 
-use walle_core::sink::Sink;
+use walle_core::sink::{Sink, SinkCapabilities};
 use walle_core::{Change, Op, Position, Row, Value};
 
 use crate::change;
@@ -31,7 +31,9 @@ fn bytes_of(b: &'static [u8]) -> bytes::Bytes {
 }
 
 /// Outcome length must equal batch length for empty, single and full batches; `flush` succeeds.
-pub async fn run_all(sink: &dyn Sink, sample: Vec<Change>) {
+/// When `caps.per_message_outcome` is `false`, every outcome of a batch must be `Ok` or every
+/// one `Err`.
+pub async fn run_all(sink: &dyn Sink, caps: SinkCapabilities, sample: Vec<Change>) {
     assert!(
         sink.deliver(&[]).await.is_empty(),
         "empty batch must yield empty outcome"
@@ -40,5 +42,11 @@ pub async fn run_all(sink: &dyn Sink, sample: Vec<Change>) {
     assert_eq!(one.len(), 1, "outcome length for single batch");
     let all = sink.deliver(&sample).await;
     assert_eq!(all.len(), sample.len(), "outcome length for full batch");
+    if !caps.per_message_outcome {
+        assert!(
+            all.iter().all(Result::is_ok) || all.iter().all(Result::is_err),
+            "sink without per-message outcomes must report one Ok/Err class per batch: {all:?}"
+        );
+    }
     sink.flush().await.expect("flush after deliveries");
 }

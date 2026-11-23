@@ -2,8 +2,12 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use serde::Deserialize;
+use bytesize::ByteSize;
+use serde::{Deserialize, Deserializer};
+use walle_core::sink::{DeliveryGuarantee, SinkRegistry};
+use walle_worker::{Discard, Exhausted, FailurePolicy, ParkLimits, RetryPolicy};
 
 use crate::registry::default_sink_registry;
 
@@ -85,6 +89,161 @@ pub struct PipelineConfig {
     /// Id of one of `sources`.
     pub source: String,
     pub sink: SinkConfig,
+    /// What to do with changes the sink fails to take. Omitted: all defaults.
+    #[serde(default)]
+    pub on_failure: OnFailureConfig,
+}
+
+/// `on_failure`: retry schedule, dead-letter behaviour and parked-store limits. Every default
+/// equals the worker's own [`FailurePolicy::default`].
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct OnFailureConfig {
+    pub retry: RetryConfig,
+    pub exhausted: ExhaustedConfig,
+    pub limits: LimitsConfig,
+    pub discard: DiscardConfig,
+}
+
+/// Backoff `initial` doubling up to `max`; after `max_attempts` delivery attempts (the first one
+/// included) a change goes dead. `null` or omitted: retry forever.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RetryConfig {
+    #[serde(deserialize_with = "duration")]
+    pub initial: Duration,
+    #[serde(deserialize_with = "duration")]
+    pub max: Duration,
+    pub max_attempts: Option<u32>,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        let policy = RetryPolicy::default();
+        Self {
+            initial: policy.initial,
+            max: policy.max,
+            max_attempts: policy.max_attempts,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExhaustedConfig {
+    /// A dead change keeps blocking its key until an operator retries or removes it.
+    #[default]
+    Block,
+    /// Later changes of the key flow past the dead change.
+    Skip,
+}
+
+/// Bounds on the pipeline's parked store. `max_age` applies to dead changes only; `null` or
+/// omitted: they never expire.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LimitsConfig {
+    pub max_messages: u64,
+    pub max_bytes: ByteSize,
+    #[serde(deserialize_with = "optional_duration")]
+    pub max_age: Option<Duration>,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        let limits = ParkLimits::default();
+        Self {
+            max_messages: limits.max_messages,
+            max_bytes: ByteSize::b(limits.max_bytes),
+            max_age: limits.max_age,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscardConfig {
+    /// Stop advancing the partition until there is room (backpressure).
+    #[default]
+    Block,
+    /// Delete the pipeline's oldest parked changes to make room.
+    Old,
+}
+
+impl OnFailureConfig {
+    const MIN_INITIAL: Duration = Duration::from_millis(10);
+    const MAX_RETRY_DELAY: Duration = Duration::from_secs(30 * 86_400);
+    const MIN_MAX_BYTES: ByteSize = ByteSize::kib(1);
+
+    /// Names the offending field, without the pipeline prefix.
+    fn validate(&self) -> Result<(), String> {
+        let retry = &self.retry;
+        if retry.initial.is_zero() {
+            return Err("on_failure.retry.initial must be > 0".into());
+        }
+        if retry.initial < Self::MIN_INITIAL {
+            return Err("on_failure.retry.initial must be >= 10ms".into());
+        }
+        if retry.max > Self::MAX_RETRY_DELAY {
+            return Err("on_failure.retry.max must be <= 30d".into());
+        }
+        if retry.max < retry.initial {
+            return Err("on_failure.retry.max must be >= on_failure.retry.initial".into());
+        }
+        if retry.max_attempts == Some(0) {
+            return Err("on_failure.retry.max_attempts must be >= 1".into());
+        }
+        if self.limits.max_age == Some(Duration::ZERO) {
+            return Err("on_failure.limits.max_age must be > 0".into());
+        }
+        if self.limits.max_messages == 0 {
+            return Err("on_failure.limits.max_messages must be >= 1".into());
+        }
+        if self.limits.max_bytes < Self::MIN_MAX_BYTES {
+            return Err("on_failure.limits.max_bytes must be >= 1KiB".into());
+        }
+        Ok(())
+    }
+}
+
+impl From<&OnFailureConfig> for FailurePolicy {
+    fn from(config: &OnFailureConfig) -> Self {
+        Self {
+            retry: RetryPolicy {
+                initial: config.retry.initial,
+                max: config.retry.max,
+                max_attempts: config.retry.max_attempts,
+                ..RetryPolicy::default()
+            },
+            exhausted: match config.exhausted {
+                ExhaustedConfig::Block => Exhausted::Block,
+                ExhaustedConfig::Skip => Exhausted::Skip,
+            },
+            limits: ParkLimits {
+                max_messages: config.limits.max_messages,
+                max_bytes: config.limits.max_bytes.as_u64(),
+                max_age: config.limits.max_age,
+            },
+            discard: match config.discard {
+                DiscardConfig::Block => Discard::Block,
+                DiscardConfig::Old => Discard::Old,
+            },
+        }
+    }
+}
+
+/// A duration written as `1s`, `10m`, `7d`, ...
+fn duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    humantime::parse_duration(&text).map_err(serde::de::Error::custom)
+}
+
+fn optional_duration<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Duration>, D::Error> {
+    Option::<String>::deserialize(deserializer)?
+        .map(|text| humantime::parse_duration(&text).map_err(serde::de::Error::custom))
+        .transpose()
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -94,6 +253,15 @@ pub struct SinkConfig {
     /// Handed to the sink factory as is.
     #[serde(default)]
     pub config: serde_json::Value,
+    /// Delivery guarantee the pipeline promises; the sink kind must support it.
+    #[serde(default = "SinkConfig::default_delivery")]
+    pub delivery: DeliveryGuarantee,
+}
+
+impl SinkConfig {
+    fn default_delivery() -> DeliveryGuarantee {
+        DeliveryGuarantee::AtLeastOnce
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -131,11 +299,11 @@ impl Config {
         interpolate_tree(&mut tree, &env)?;
         let config: Config =
             serde_json::from_value(tree).map_err(|e| ConfigError::Parse(e.to_string()))?;
-        config.validate()?;
+        config.validate(&default_sink_registry())?;
         Ok(config)
     }
 
-    fn validate(&self) -> Result<(), ConfigError> {
+    fn validate(&self, registry: &SinkRegistry) -> Result<(), ConfigError> {
         let invalid = |msg: String| Err(ConfigError::Invalid(msg));
         if self.log.partitions == 0 {
             return invalid("log.partitions must be greater than 0".into());
@@ -167,7 +335,7 @@ impl Config {
                 ));
             }
         }
-        let kinds = default_sink_registry().kinds();
+        let kinds = registry.kinds();
         let mut pipeline_ids = HashSet::new();
         for pipeline in &self.pipelines {
             if !pipeline_ids.insert(pipeline.id.as_str()) {
@@ -186,6 +354,18 @@ impl Config {
                     pipeline.sink.kind,
                     kinds.join(", ")
                 ));
+            }
+            let supported = registry
+                .capabilities(&pipeline.sink.kind)
+                .is_some_and(|caps| caps.guarantees.contains(&pipeline.sink.delivery));
+            if !supported {
+                return invalid(format!(
+                    "pipeline {}: sink {} does not support {}",
+                    pipeline.id, pipeline.sink.kind, pipeline.sink.delivery
+                ));
+            }
+            if let Err(why) = pipeline.on_failure.validate() {
+                return invalid(format!("pipeline {}: {why}", pipeline.id));
             }
         }
         Ok(())
@@ -248,6 +428,7 @@ fn interpolate(s: &str, env: &impl Fn(&str) -> Option<String>) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use walle_worker::{Discard, Exhausted};
 
     fn no_env(_: &str) -> Option<String> {
         None
@@ -343,6 +524,51 @@ pipelines:
     }
 
     #[test]
+    fn delivery_defaults_to_at_least_once() {
+        let config = parse(MINIMAL).unwrap();
+        assert_eq!(
+            config.pipelines[0].sink.delivery,
+            DeliveryGuarantee::AtLeastOnce
+        );
+    }
+
+    #[test]
+    fn exactly_once_rejected_for_webhook() {
+        let yaml = MINIMAL.replace(
+            "sink: { kind: stdout }",
+            "sink: { kind: webhook, delivery: exactly_once, config: { url: 'http://x' } }",
+        );
+        let err = parse(&yaml).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid config: pipeline p1: sink webhook does not support exactly_once"
+        );
+    }
+
+    #[test]
+    fn at_most_once_accepted_for_webhook() {
+        let yaml = MINIMAL.replace(
+            "sink: { kind: stdout }",
+            "sink: { kind: webhook, delivery: at_most_once, config: { url: 'http://x' } }",
+        );
+        let config = parse(&yaml).unwrap();
+        assert_eq!(
+            config.pipelines[0].sink.delivery,
+            DeliveryGuarantee::AtMostOnce
+        );
+    }
+
+    #[test]
+    fn unknown_delivery_value_rejected() {
+        let yaml = MINIMAL.replace(
+            "sink: { kind: stdout }",
+            "sink: { kind: stdout, delivery: sometimes }",
+        );
+        let err = parse(&yaml).unwrap_err();
+        assert!(err.to_string().contains("sometimes"), "{err}");
+    }
+
+    #[test]
     fn zero_partitions_rejected() {
         let err = parse(&format!("{MINIMAL}log: {{ partitions: 0 }}\n")).unwrap_err();
         assert!(err.to_string().contains("partitions"), "{err}");
@@ -426,5 +652,145 @@ pipelines:
         let block = "{ pause_ratio: 0.9, resume_ratio: 0.8, extra: 1 }";
         let err = parse(&with_backpressure(block)).unwrap_err();
         assert!(err.to_string().contains("extra"), "{err}");
+    }
+
+    fn with_on_failure(block: &str) -> String {
+        format!("{MINIMAL}    on_failure: {block}\n")
+    }
+
+    #[test]
+    fn on_failure_defaults() {
+        let config = parse(MINIMAL).unwrap();
+        let on_failure = &config.pipelines[0].on_failure;
+        assert_eq!(on_failure, &OnFailureConfig::default());
+        assert_eq!(FailurePolicy::from(on_failure), FailurePolicy::default());
+        // An empty block and empty nested blocks are the defaults too.
+        for block in ["{}", "{ retry: {}, limits: {} }"] {
+            let config = parse(&with_on_failure(block)).unwrap();
+            assert_eq!(config.pipelines[0].on_failure, OnFailureConfig::default());
+        }
+    }
+
+    #[test]
+    fn on_failure_full_block_parses() {
+        let config = parse(&with_on_failure(
+            "{ retry: { initial: 2s, max: 5m, max_attempts: 7 }, exhausted: skip, \
+             limits: { max_messages: 50, max_bytes: 2MiB, max_age: 1h }, discard: old }",
+        ))
+        .unwrap();
+        let policy = FailurePolicy::from(&config.pipelines[0].on_failure);
+        assert_eq!(policy.retry.initial, Duration::from_secs(2));
+        assert_eq!(policy.retry.max, Duration::from_secs(300));
+        assert_eq!(policy.retry.max_attempts, Some(7));
+        assert_eq!(policy.exhausted, Exhausted::Skip);
+        assert_eq!(policy.limits.max_messages, 50);
+        assert_eq!(policy.limits.max_bytes, 2 * 1024 * 1024);
+        assert_eq!(policy.limits.max_age, Some(Duration::from_secs(3600)));
+        assert_eq!(policy.discard, Discard::Old);
+    }
+
+    #[test]
+    fn null_max_attempts_and_max_age_mean_unbounded() {
+        let config = parse(&with_on_failure(
+            "{ retry: { max_attempts: null }, limits: { max_age: null } }",
+        ))
+        .unwrap();
+        let policy = FailurePolicy::from(&config.pipelines[0].on_failure);
+        assert_eq!(policy.retry.max_attempts, None);
+        assert_eq!(policy.limits.max_age, None);
+    }
+
+    #[test]
+    fn durations_and_sizes_parse() {
+        let config = parse(&with_on_failure(
+            "{ retry: { initial: 1s, max: 10m }, limits: { max_bytes: 256MiB, max_age: 7d } }",
+        ))
+        .unwrap();
+        let policy = FailurePolicy::from(&config.pipelines[0].on_failure);
+        assert_eq!(policy.retry.initial, Duration::from_secs(1));
+        assert_eq!(policy.retry.max, Duration::from_secs(600));
+        assert_eq!(policy.limits.max_bytes, 256 * 1024 * 1024);
+        assert_eq!(policy.limits.max_age, Some(Duration::from_secs(7 * 86_400)));
+        let config = parse(&with_on_failure("{ limits: { max_bytes: 4096 } }")).unwrap();
+        assert_eq!(
+            config.pipelines[0].on_failure.limits.max_bytes,
+            ByteSize::b(4096)
+        );
+    }
+
+    #[test]
+    fn invalid_retry_rejected() {
+        for (block, field) in [
+            (
+                "{ retry: { initial: 0s } }",
+                "on_failure.retry.initial must be > 0",
+            ),
+            (
+                "{ retry: { initial: 10s, max: 5s } }",
+                "on_failure.retry.max must be >= on_failure.retry.initial",
+            ),
+            (
+                "{ retry: { initial: 1ns } }",
+                "on_failure.retry.initial must be >= 10ms",
+            ),
+            (
+                "{ retry: { max: 31d } }",
+                "on_failure.retry.max must be <= 30d",
+            ),
+            (
+                "{ limits: { max_age: 0s } }",
+                "on_failure.limits.max_age must be > 0",
+            ),
+            (
+                "{ retry: { max_attempts: 0 } }",
+                "on_failure.retry.max_attempts must be >= 1",
+            ),
+            (
+                "{ limits: { max_messages: 0 } }",
+                "on_failure.limits.max_messages must be >= 1",
+            ),
+            (
+                "{ limits: { max_bytes: 1023 } }",
+                "on_failure.limits.max_bytes must be >= 1KiB",
+            ),
+        ] {
+            let err = parse(&with_on_failure(block)).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("invalid config: pipeline p1: {field}"),
+                "{block}"
+            );
+        }
+    }
+
+    #[test]
+    fn unparsable_duration_or_size_rejected() {
+        for block in [
+            "{ retry: { initial: soon } }",
+            "{ limits: { max_bytes: lots } }",
+            "{ limits: { max_age: -1d } }",
+        ] {
+            assert!(parse(&with_on_failure(block)).is_err(), "{block}");
+        }
+    }
+
+    #[test]
+    fn unknown_discard_value_rejected() {
+        let err = parse(&with_on_failure("{ discard: new }")).unwrap_err();
+        assert!(err.to_string().contains("new"), "{err}");
+        let err = parse(&with_on_failure("{ exhausted: sometimes }")).unwrap_err();
+        assert!(err.to_string().contains("sometimes"), "{err}");
+    }
+
+    #[test]
+    fn on_failure_unknown_field_rejected() {
+        for block in [
+            "{ nope: 1 }",
+            "{ retry: { nope: 1 } }",
+            "{ limits: { nope: 1 } }",
+        ] {
+            let err = parse(&with_on_failure(block)).unwrap_err();
+            assert!(err.to_string().contains("nope"), "{err}");
+        }
     }
 }

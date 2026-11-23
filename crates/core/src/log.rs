@@ -1,6 +1,8 @@
 //! The durable internal log between readers/backfillers and workers.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -85,6 +87,25 @@ pub trait LogStore: Send + Sync {
 
     /// Durable when it returns `Ok`. Atomic: all of `batch` or nothing.
     /// An empty batch writes nothing and returns `[next, next)`.
+    ///
+    /// Fencing is checked first: a fenced append writes nothing, not even dedupe state.
+    ///
+    /// **Replay dedupe.** A reader restarting after a crash replays changes from its last
+    /// confirmed position, so it may re-append changes already in the log. Per
+    /// `(lease.writer, partition)` the store remembers the last appended position `P` and the
+    /// set `K` of `idempotency_key`s appended at exactly `P`. In a new batch, a change is
+    /// skipped if `position < P`, or `position == P` and its idempotency key is in `K`.
+    /// Remaining changes are appended in order, and `P`/`K` are updated in the same transaction
+    /// (each kept change is checked against the state left by the ones before it, so a batch
+    /// cannot duplicate itself either). The returned range covers only appended changes
+    /// (`start == end` when all were skipped).
+    ///
+    /// Dedupe requires that one writer's appends to one partition are issued sequentially, never
+    /// concurrently, with positions non-decreasing within a batch and across calls, as they are
+    /// from a reader. A change whose position is below one already appended for that
+    /// `(writer, partition)` is skipped, even if it was never appended itself; backends log a
+    /// [`ReplayWarnings`]-limited warning when an append skips anything. Writers that cannot keep
+    /// that order (backfillers, parallel writers) must use distinct `writer`s.
     async fn append(
         &self,
         lease: &WriterLease,
@@ -129,4 +150,82 @@ pub trait LogStore: Send + Sync {
         group: &ConsumerGroup,
         partition: u32,
     ) -> Result<Option<Offset>, LogError>;
+}
+
+/// How often a log backend warns, per `(writer, partition)`, that an append skipped changes as
+/// replayed (see [`LogStore::append`]).
+pub const REPLAY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Rate limit for the warning a log backend logs when an append skips changes as replayed. A skip
+/// is normal after a reader restart; skips that keep coming can also mean the source's positions
+/// went backwards (point-in-time restore, standby promotion, the source repointed at another
+/// cluster), in which case every change below the stored position is dropped.
+#[derive(Debug)]
+pub struct ReplayWarnings {
+    interval: Duration,
+    last: Mutex<HashMap<(String, u32), Instant>>,
+}
+
+impl ReplayWarnings {
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last: Mutex::default(),
+        }
+    }
+
+    /// Whether to warn now about a skip by `writer` in `partition`: `true` at most once per
+    /// interval for each `(writer, partition)`, recording `now` when it is.
+    pub fn should_warn(&self, writer: &str, partition: u32, now: Instant) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (writer.to_owned(), partition);
+        if last
+            .get(&key)
+            .is_some_and(|t| now.saturating_duration_since(*t) < self.interval)
+        {
+            return false;
+        }
+        last.insert(key, now);
+        true
+    }
+}
+
+impl Default for ReplayWarnings {
+    fn default() -> Self {
+        Self::new(REPLAY_WARNING_INTERVAL)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::Position;
+
+    #[test]
+    fn replay_warnings_are_rate_limited_per_writer_and_partition() {
+        let warnings = ReplayWarnings::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert!(warnings.should_warn("reader:a", 0, t0));
+        assert!(!warnings.should_warn("reader:a", 0, t0 + Duration::from_secs(59)));
+        // Other partitions and writers have their own limit.
+        assert!(warnings.should_warn("reader:a", 1, t0));
+        assert!(warnings.should_warn("reader:b", 0, t0));
+        assert!(warnings.should_warn("reader:a", 0, t0 + Duration::from_secs(60)));
+        assert!(!warnings.should_warn("reader:a", 0, t0 + Duration::from_secs(61)));
+        assert_eq!(ReplayWarnings::default().interval, REPLAY_WARNING_INTERVAL);
+    }
+
+    #[test]
+    fn positions_display_readably() {
+        assert_eq!(
+            Position::postgres(0x1_6B37_48D8, 7).to_string(),
+            "1/6B3748D8:7"
+        );
+        assert_eq!(
+            Position::from_bytes(bytes::Bytes::from_static(b"\x01\xab")).to_string(),
+            "0x01ab"
+        );
+    }
 }

@@ -334,3 +334,30 @@ Full list with details: README, "Known limitations (spike)".
 - A primary-key-changing UPDATE carries the new key only.
 - Webhook rows are positional (no column names yet).
 - A publication including schemas `walle`/`etl` is refused at start.
+
+## Failure handling & delivery guarantees (decided 2026-11-23, plan 3a)
+Informed by reading Sequin's source (v0.14.x): per-group head-of-line blocking, 1 s→10 min backoff, infinite
+retries by default; `max_retry_count` deletes messages (only a 1,000-entry Redis tail remains — no real DLQ);
+memory cap → pause replication (WAL grows); operator skip/redeliver only in the console; idempotency key in
+payload, used natively only by SQS/SNS FIFO.
+
+walle design:
+- **Per-key parking (delivery side, per pipeline):** a failed message and every later message of the same group
+  key are parked in a `ParkingStore` (new core trait; Postgres impl in log-sql, in-memory in testkit, own
+  conformance suite); the worker commits past them so other keys and the log keep flowing. Not part of
+  `LogStore`/`LogEmitter` (ingest side).
+- Parked rows are `retrying` (durable retry queue, redelivered per key in order with jittered exponential backoff)
+  or `dead` (the DLQ, kept with its error until an operator acts).
+- `on_failure.exhausted`: `block` (default — key stays parked behind its dead head) | `skip` (dead, key moves on).
+- `on_failure.limits` {max_messages, max_bytes, max_age (dead only)} + `discard` (NATS semantics):
+  `block` (default — stop accepting new parked entries and stop advancing: backpressure) | `old` (purge oldest
+  entries; every purge counted, logged, and tombstoned: key, offset, reason, no payload).
+- Operator: `walle dlq list|retry|skip|discard` against the system DB now; same ops in the API later.
+- **No replayed duplicates in the log:** each log partition remembers the last source position appended per writer;
+  re-emitted changes at or below it are skipped. Duplicates then only come from the sink hop (idempotency_key).
+- **Delivery guarantees declared by sinks:** `SinkFactory::capabilities() -> SinkCapabilities { guarantees,
+  per_message_outcome }`; pipeline `sink.delivery: at_most_once | at_least_once (default) | exactly_once`,
+  validated at config load. Worker protocol: at_most_once = commit then deliver, no retry/parking;
+  at_least_once = deliver then commit, park on failure; exactly_once = needs a `TransactionalSink` that writes
+  batch + offsets atomically and reports its committed offset on start (Kafka txn, Postgres sink) — defined
+  later; rejected by validation until such a sink exists.

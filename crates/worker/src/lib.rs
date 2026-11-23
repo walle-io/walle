@@ -1,72 +1,87 @@
 //! Worker: reads the durable log per partition and delivers it to a sink, preserving per-key
-//! order with at-least-once semantics.
+//! order.
 //!
-//! One sequential loop per partition. A batch is read from the committed offset, delivered, and
-//! the offset advances only past the prefix the sink acknowledged, so anything after the first
-//! failure is redelivered. A worker configured with a source delivers only that source's changes
-//! and commits past the others' (partitions are shared by all sources).
+//! One sequential task per partition. Under `at_least_once` a change the sink fails is *parked*
+//! (see `walle_core::parking`) and its key is blocked: later changes of that key are parked behind
+//! it, while every other key keeps flowing, and the log offset advances past the whole batch once
+//! its failures are parked. Parked changes are redelivered per key in log order with backoff; a
+//! fatal error or exhausted retries make a change dead (`exhausted` decides whether a dead change
+//! keeps blocking its key). Under `at_most_once` the offset is committed before delivery and
+//! failures are only tombstoned.
+//!
+//! A worker configured with a source delivers only that source's changes and commits past the
+//! others' (partitions are shared by all sources).
+
+mod partition;
+mod policy;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use walle_core::SourceId;
-use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore, Offset};
-use walle_core::sink::{ErrorClass, Sink};
+use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore};
+use walle_core::parking::{ParkError, ParkingStore};
+use walle_core::sink::{DeliveryGuarantee, Sink};
 
-/// How long an idle partition waits for new data before checking for shutdown again.
-const IDLE_WAIT: Duration = Duration::from_secs(1);
+pub use policy::{
+    Clock, Discard, Exhausted, FailurePolicy, INFRA_RETRY, ParkLimits, RetryPolicy, backoff,
+    system_clock,
+};
 
-/// Exponential backoff between retries of a failing partition: `initial`, doubling up to `max`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RetryPolicy {
-    pub initial: Duration,
-    pub max: Duration,
-}
-
-impl Default for RetryPolicy {
-    fn default() -> Self {
-        Self {
-            initial: Duration::from_millis(100),
-            max: Duration::from_secs(30),
-        }
-    }
-}
+use partition::PartitionWorker;
+use policy::Jitter;
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
+    /// The pipeline this worker delivers for; scopes its parked changes and tombstones.
+    pub pipeline: String,
     pub group: ConsumerGroup,
     pub lease: ConsumerLease,
     /// Static assignment (spike): the partitions this worker consumes.
     pub partitions: Vec<u32>,
     pub max_batch: usize,
-    pub retry: RetryPolicy,
     /// Deliver only changes of this source. Other sources' changes in the same partitions are
     /// skipped (never delivered) and committed past. `None` delivers every change.
     pub source: Option<SourceId>,
+    pub delivery: DeliveryGuarantee,
+    pub failure: FailurePolicy,
+    /// The sink's [`SinkCapabilities::per_message_outcome`](walle_core::sink::SinkCapabilities).
+    /// When `false`, a failed batch holding several keys is redelivered one key at a time so only
+    /// the keys that really fail are parked.
+    pub per_message_outcome: bool,
 }
 
 impl WorkerConfig {
     pub const DEFAULT_MAX_BATCH: usize = 500;
 
-    /// All of `partitions`, every source, default batch size and retry policy.
-    pub fn new(group: ConsumerGroup, lease: ConsumerLease, partitions: Vec<u32>) -> Self {
+    /// All of `partitions`, every source, `at_least_once`, default batch size and failure
+    /// policy, and a sink with per-message outcomes.
+    pub fn new(
+        pipeline: impl Into<String>,
+        group: ConsumerGroup,
+        lease: ConsumerLease,
+        partitions: Vec<u32>,
+    ) -> Self {
         Self {
+            pipeline: pipeline.into(),
             group,
             lease,
             partitions,
             max_batch: Self::DEFAULT_MAX_BATCH,
-            retry: RetryPolicy::default(),
             source: None,
+            delivery: DeliveryGuarantee::AtLeastOnce,
+            failure: FailurePolicy::default(),
+            per_message_outcome: true,
         }
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
-    /// The sink reported a non-retryable error for the message at `offset`, or returned an
-    /// outcome whose length differs from its batch (then `offset` is the batch's first).
+    /// The sink returned an outcome whose length differs from its batch (`offset` is the batch's
+    /// first change): which changes it delivered is unknown.
     #[error("fatal sink error on partition {partition} at offset {offset}: {message}")]
     Fatal {
         partition: u32,
@@ -77,34 +92,71 @@ pub enum WorkerError {
     /// partition now).
     #[error(transparent)]
     Log(#[from] LogError),
+    /// A parking-store error that retrying cannot fix.
+    #[error("parking store: {0}")]
+    Parking(#[from] ParkError),
 }
 
 pub struct Worker {
     log: Arc<dyn LogStore>,
+    parking: Arc<dyn ParkingStore>,
     sink: Arc<dyn Sink>,
     config: WorkerConfig,
+    clock: Clock,
+    jitter_seed: u64,
 }
 
 impl Worker {
-    pub fn new(log: Arc<dyn LogStore>, sink: Arc<dyn Sink>, config: WorkerConfig) -> Self {
-        Self { log, sink, config }
+    pub fn new(
+        log: Arc<dyn LogStore>,
+        parking: Arc<dyn ParkingStore>,
+        sink: Arc<dyn Sink>,
+        config: WorkerConfig,
+    ) -> Self {
+        let jitter_seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        Self {
+            log,
+            parking,
+            sink,
+            config,
+            clock: system_clock(),
+            jitter_seed,
+        }
     }
 
-    /// One task per partition. A partition that hits a fatal sink error or a non-retryable log
-    /// error (e.g. fenced) stops the whole worker: the remaining partitions are cancelled and
-    /// that first error is returned once they have stopped. Otherwise returns `Ok` after
-    /// `shutdown` fires.
+    /// Use `clock` instead of the system clock for parking times (`now`, due times, expiry).
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Seed the backoff jitter, for reproducible schedules.
+    pub fn with_jitter_seed(mut self, seed: u64) -> Self {
+        self.jitter_seed = seed;
+        self
+    }
+
+    /// One task per partition. A partition that hits an error retrying cannot fix (a fenced or
+    /// otherwise invalid log operation, a non-backend parking error, a sink breaking its outcome
+    /// contract) stops the whole worker: the remaining partitions are cancelled and that first
+    /// error is returned once they have stopped. Sink errors never stop the run; they park.
+    /// Otherwise returns `Ok` after `shutdown` fires.
     pub async fn run(&self, shutdown: CancellationToken) -> Result<(), WorkerError> {
         let shutdown = shutdown.child_token();
         let mut tasks = JoinSet::new();
         for &partition in &self.config.partitions {
-            let partition_worker = PartitionWorker {
-                log: Arc::clone(&self.log),
-                sink: Arc::clone(&self.sink),
-                config: self.config.clone(),
+            let partition_worker = PartitionWorker::new(
+                Arc::clone(&self.log),
+                Arc::clone(&self.parking),
+                Arc::clone(&self.sink),
+                self.config.clone(),
                 partition,
-                shutdown: shutdown.clone(),
-            };
+                shutdown.clone(),
+                Arc::clone(&self.clock),
+                Jitter::new(self.jitter_seed ^ u64::from(partition).wrapping_mul(0x9E37_79B9)),
+            );
             tasks.spawn(partition_worker.run());
         }
 
@@ -124,164 +176,5 @@ impl Worker {
             }
         }
         first_error.map_or(Ok(()), Err)
-    }
-}
-
-struct PartitionWorker {
-    log: Arc<dyn LogStore>,
-    sink: Arc<dyn Sink>,
-    config: WorkerConfig,
-    partition: u32,
-    shutdown: CancellationToken,
-}
-
-impl PartitionWorker {
-    async fn run(self) -> Result<(), WorkerError> {
-        let p = self.partition;
-        let policy = self.config.retry;
-        let mut delay = policy.initial;
-        let Some(mut from) = self.load_committed(&mut delay).await? else {
-            return Ok(());
-        };
-
-        while !self.shutdown.is_cancelled() {
-            let entries = match self.log.read(p, from, self.config.max_batch).await {
-                Ok(entries) => entries,
-                Err(LogError::Backend(e)) => {
-                    tracing::warn!(partition = p, error = %e, "log read failed, retrying");
-                    self.backoff(&mut delay, policy).await;
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            };
-
-            if entries.is_empty() {
-                // Data is available iff `end > from`, so wait with `after = from`.
-                let waited = tokio::select! {
-                    () = self.shutdown.cancelled() => break,
-                    waited = self.log.wait_for(p, from, IDLE_WAIT) => waited,
-                };
-                match waited {
-                    Ok(_) => {}
-                    Err(LogError::Backend(e)) => {
-                        tracing::warn!(partition = p, error = %e, "log wait failed, retrying");
-                        self.backoff(&mut delay, policy).await;
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-                continue;
-            }
-
-            // Offset just past this read, and the wanted changes with their offsets.
-            let read_end = entries.last().map_or(from, |e| Offset(e.offset.0 + 1));
-            let (offsets, batch): (Vec<Offset>, Vec<_>) = entries
-                .iter()
-                .filter(|e| self.wanted(&e.change))
-                .map(|e| (e.offset, e.change.clone()))
-                .unzip();
-            let outcome = if batch.is_empty() {
-                Vec::new()
-            } else {
-                self.sink.deliver(&batch).await
-            };
-            if outcome.len() != batch.len() {
-                // A broken sink: which changes it delivered is unknown, so nothing is committed.
-                return Err(WorkerError::Fatal {
-                    partition: p,
-                    offset: from.0,
-                    message: format!(
-                        "sink {} returned {} results for {} changes",
-                        self.sink.kind(),
-                        outcome.len(),
-                        batch.len()
-                    ),
-                });
-            }
-            // Everything before the first failure was delivered; anything after it is redelivered
-            // (the sink contract treats it as undelivered), which keeps per-key order. Skipped
-            // changes of other sources before the failure are committed past with the rest.
-            let delivered = outcome
-                .iter()
-                .position(Result::is_err)
-                .unwrap_or(batch.len());
-            let next = offsets.get(delivered).copied().unwrap_or(read_end);
-
-            if next > from {
-                match self
-                    .log
-                    .commit(&self.config.group, &self.config.lease, p, next)
-                    .await
-                {
-                    Ok(()) => {
-                        from = next;
-                        delay = policy.initial;
-                    }
-                    Err(LogError::Backend(e)) => {
-                        // The commit may or may not have landed: resume from what the log says.
-                        tracing::warn!(partition = p, error = %e, "commit failed, retrying");
-                        self.backoff(&mut delay, policy).await;
-                        match self.load_committed(&mut delay).await? {
-                            Some(committed) => from = committed,
-                            None => break,
-                        }
-                        continue;
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-
-            if let Some(Err(err)) = outcome.get(delivered) {
-                match err.class {
-                    ErrorClass::Fatal => {
-                        return Err(WorkerError::Fatal {
-                            partition: p,
-                            offset: from.0,
-                            message: err.message.clone(),
-                        });
-                    }
-                    ErrorClass::Retryable => {
-                        tracing::warn!(partition = p, offset = from.0, error = %err, "retryable sink error");
-                        self.backoff(&mut delay, policy).await;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether `change` is for this worker's source.
-    fn wanted(&self, change: &walle_core::Change) -> bool {
-        self.config
-            .source
-            .as_ref()
-            .is_none_or(|source| *source == change.source_id)
-    }
-
-    /// The committed offset (0 if none), retrying backend errors with backoff. `None` if shutdown
-    /// fired first.
-    async fn load_committed(&self, delay: &mut Duration) -> Result<Option<Offset>, WorkerError> {
-        let p = self.partition;
-        loop {
-            if self.shutdown.is_cancelled() {
-                return Ok(None);
-            }
-            match self.log.committed(&self.config.group, p).await {
-                Ok(committed) => return Ok(Some(committed.unwrap_or(Offset(0)))),
-                Err(LogError::Backend(e)) => {
-                    tracing::warn!(partition = p, error = %e, "reading committed offset failed, retrying");
-                    self.backoff(delay, self.config.retry).await;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-
-    /// Sleep `delay` (cut short by shutdown), then double it up to the policy maximum.
-    async fn backoff(&self, delay: &mut Duration, policy: RetryPolicy) {
-        tokio::select! {
-            () = self.shutdown.cancelled() => {}
-            () = tokio::time::sleep(*delay) => {}
-        }
-        *delay = (*delay * 2).min(policy.max);
     }
 }

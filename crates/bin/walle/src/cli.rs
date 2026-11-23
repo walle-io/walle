@@ -3,6 +3,8 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use crate::dlq::DlqArgs;
+
 /// What a walle process does. One binary, any combination of roles.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Role {
@@ -44,12 +46,22 @@ pub struct Cli {
     pub roles: Vec<Role>,
 
     /// Path to the YAML config file.
-    #[arg(long, default_value = "walle.yaml")]
+    #[arg(long, global = true, default_value = "walle.yaml")]
     pub config: PathBuf,
 
     /// Log filter (tracing EnvFilter syntax).
-    #[arg(long, env = "WALLE_LOG", default_value = "info")]
+    #[arg(long, global = true, env = "WALLE_LOG", default_value = "info")]
     pub log: String,
+
+    /// Without a subcommand walle runs its roles.
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum Command {
+    /// Inspect and act on parked and dead changes.
+    Dlq(DlqArgs),
 }
 
 impl Cli {
@@ -66,7 +78,8 @@ impl Cli {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
+    use crate::dlq::{DlqAction, DlqCommand, StatusArg};
+    use clap::{CommandFactory, Parser};
 
     fn roles(args: &[&str]) -> Vec<Role> {
         let cli =
@@ -117,5 +130,138 @@ mod tests {
     fn config_defaults_to_walle_yaml() {
         let cli = Cli::try_parse_from(["walle"]).unwrap();
         assert_eq!(cli.config, std::path::PathBuf::from("walle.yaml"));
+    }
+
+    #[test]
+    fn no_subcommand_runs() {
+        let cli = Cli::try_parse_from(["walle", "--roles=worker"]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(
+            cli.effective_roles().into_iter().collect::<Vec<_>>(),
+            [Role::Worker]
+        );
+    }
+
+    fn dlq(args: &[&str]) -> Result<(Cli, DlqCommand), clap::Error> {
+        let cli = Cli::try_parse_from(["walle", "dlq"].iter().chain(args))?;
+        let Some(Command::Dlq(args)) = cli.command.clone() else {
+            panic!("not a dlq command");
+        };
+        let cmd = args.clone().into_command().map_err(|e| {
+            Cli::command().error(clap::error::ErrorKind::MissingRequiredArgument, e)
+        })?;
+        Ok((cli, cmd))
+    }
+
+    #[test]
+    fn dlq_list_parses() {
+        let (cli, cmd) = dlq(&[
+            "list",
+            "--config",
+            "c.yaml",
+            "--pipeline",
+            "p",
+            "--status",
+            "dead",
+            "--partition",
+            "3",
+            "--limit",
+            "7",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(cli.config, std::path::PathBuf::from("c.yaml"));
+        assert_eq!(cmd.pipeline, "p");
+        let DlqAction::List {
+            status,
+            partition,
+            limit,
+            json,
+        } = cmd.action
+        else {
+            panic!("not list");
+        };
+        assert_eq!(status, Some(StatusArg::Dead));
+        assert_eq!((partition, limit, json), (Some(3), 7, true));
+    }
+
+    #[test]
+    fn dlq_list_defaults() {
+        let (cli, cmd) = dlq(&["list", "--pipeline", "p"]).unwrap();
+        assert_eq!(cli.config, std::path::PathBuf::from("walle.yaml"));
+        let DlqAction::List {
+            status,
+            partition,
+            limit,
+            json,
+        } = cmd.action
+        else {
+            panic!("not list");
+        };
+        assert_eq!((status, partition, limit, json), (None, None, 50, false));
+    }
+
+    #[test]
+    fn global_flags_work_before_the_subcommand() {
+        let cli = Cli::try_parse_from([
+            "walle",
+            "--config",
+            "c.yaml",
+            "dlq",
+            "tombstones",
+            "--pipeline",
+            "p",
+        ])
+        .unwrap();
+        assert_eq!(cli.config, std::path::PathBuf::from("c.yaml"));
+    }
+
+    #[test]
+    fn dlq_requires_pipeline() {
+        assert!(dlq(&["list"]).is_err());
+    }
+
+    #[test]
+    fn id_flag_repeats() {
+        let (_, cmd) = dlq(&["retry", "--pipeline", "p", "--id", "1", "--id", "2", "3"]).unwrap();
+        let DlqAction::Retry { id, all_dead } = cmd.action else {
+            panic!("not retry")
+        };
+        assert_eq!((id, all_dead), (vec![1, 2, 3], false));
+    }
+
+    #[test]
+    fn retry_and_discard_need_exactly_one_target() {
+        assert!(dlq(&["retry", "--pipeline", "p"]).is_err());
+        assert!(dlq(&["retry", "--pipeline", "p", "--id", "1", "--all-dead"]).is_err());
+        assert!(dlq(&["discard", "--pipeline", "p"]).is_err());
+        assert!(dlq(&["discard", "--pipeline", "p", "--all-dead", "--all", "--yes"]).is_err());
+        assert!(dlq(&["skip", "--pipeline", "p"]).is_err());
+    }
+
+    #[test]
+    fn discard_all_requires_yes() {
+        assert!(dlq(&["discard", "--pipeline", "p", "--all"]).is_err());
+        let (_, cmd) = dlq(&["discard", "--pipeline", "p", "--all", "--yes"]).unwrap();
+        assert!(matches!(
+            cmd.action,
+            DlqAction::Discard {
+                all: true,
+                yes: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn tombstones_parses() {
+        let (_, cmd) = dlq(&["tombstones", "--pipeline", "p", "--limit", "5", "--json"]).unwrap();
+        assert!(matches!(
+            cmd.action,
+            DlqAction::Tombstones {
+                limit: 5,
+                json: true
+            }
+        ));
     }
 }

@@ -95,6 +95,31 @@ async fn read_max_zero_is_empty() {
     c::read_max_zero_is_empty(async |n| MemoryLog::new(n)).await;
 }
 
+#[tokio::test]
+async fn reappending_same_batch_appends_nothing() {
+    c::reappending_same_batch_appends_nothing(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn partial_replay_appends_only_new() {
+    c::partial_replay_appends_only_new(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn same_position_distinct_keys_are_kept() {
+    c::same_position_distinct_keys_are_kept(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn dedupe_is_per_writer() {
+    c::dedupe_is_per_writer(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn dedupe_is_per_partition() {
+    c::dedupe_is_per_partition(async |n| MemoryLog::new(n)).await;
+}
+
 #[test]
 #[should_panic(expected = "at least one partition")]
 fn memory_log_rejects_zero_partitions() {

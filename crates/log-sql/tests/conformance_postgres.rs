@@ -59,6 +59,11 @@ conformance!(
     commit_past_end_errors,
     read_empty_partition_from_zero_is_empty,
     read_max_zero_is_empty,
+    reappending_same_batch_appends_nothing,
+    partial_replay_appends_only_new,
+    same_position_distinct_keys_are_kept,
+    dedupe_is_per_writer,
+    dedupe_is_per_partition,
 );
 
 #[tokio::test]
@@ -84,7 +89,10 @@ async fn concurrent_writers_get_disjoint_offsets() {
     for w in ["reader:src", "backfill:bf-1"] {
         for i in 0..50 {
             let log = Arc::clone(&log);
-            let change = walle_testkit::change(w, 1 + i, i as i64);
+            // One position with a distinct table per append: the appends commit in any order,
+            // and replay dedupe would skip a lower position committing after a higher one.
+            let mut change = walle_testkit::change(w, 1, i as i64);
+            change.table = format!("t{i}");
             appends.push(async move {
                 let range = log
                     .append(&writer(w), 0, vec![change.clone()])

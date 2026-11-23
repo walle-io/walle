@@ -1,12 +1,16 @@
-//! Shared test fixtures and conformance suites. Every `LogStore` and `Sink` backend runs these.
+//! Shared test fixtures and conformance suites. Every `LogStore`, `ParkingStore` and `Sink` backend
+//! runs these.
 
 pub mod log_conformance;
 mod memory_log;
+mod memory_parking;
+pub mod parking_conformance;
 #[cfg(feature = "pg")]
 pub mod pg;
 pub mod sink_conformance;
 
 pub use memory_log::MemoryLog;
+pub use memory_parking::MemoryParking;
 
 use walle_core::{Change, Op, Origin, Position, Row, SourceId, Value};
 

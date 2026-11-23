@@ -16,8 +16,10 @@ name = "walle"
 path = "src/main.rs"
 
 [dependencies]
+bytesize.workspace = true
 clap.workspace = true
 etl-postgres.workspace = true
+humantime.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
@@ -34,6 +36,7 @@ walle-source-postgres.workspace = true
 walle-worker.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 sqlx.workspace = true
 walle-testkit = { workspace = true, features = ["pg"] }
 wiremock.workspace = true

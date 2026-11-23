@@ -25,7 +25,7 @@ async fn server_with(status: u16) -> MockServer {
 async fn conformance() {
     let server = server_with(200).await;
     let sink = WebhookSink::new(config(&server)).unwrap();
-    run_all(&sink, sample_changes()).await;
+    run_all(&sink, WebhookSinkFactory.capabilities(), sample_changes()).await;
 }
 
 #[tokio::test]

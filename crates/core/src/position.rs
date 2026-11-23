@@ -37,6 +37,18 @@ impl Position {
     }
 }
 
+/// A Postgres position (16 bytes) prints as `LSN:ordinal` with the LSN in Postgres' `X/X` form;
+/// any other encoding prints as `0x` and its hex bytes.
+impl std::fmt::Display for Position {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some((lsn, ordinal)) = self.as_postgres() {
+            return write!(f, "{:X}/{:X}:{ordinal}", lsn >> 32, lsn & 0xFFFF_FFFF);
+        }
+        f.write_str("0x")?;
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

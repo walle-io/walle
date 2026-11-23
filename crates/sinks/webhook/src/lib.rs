@@ -15,7 +15,9 @@ use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use walle_core::Change;
-use walle_core::sink::{BatchOutcome, Sink, SinkError, SinkFactory};
+use walle_core::sink::{
+    BatchOutcome, DeliveryGuarantee, Sink, SinkCapabilities, SinkError, SinkFactory,
+};
 
 /// Bytes of a failing response body kept in a `Fatal` error message.
 const ERROR_BODY_LIMIT: usize = 512;
@@ -203,6 +205,17 @@ pub struct WebhookSinkFactory;
 impl SinkFactory for WebhookSinkFactory {
     fn kind(&self) -> &'static str {
         "webhook"
+    }
+
+    fn capabilities(&self) -> SinkCapabilities {
+        SinkCapabilities {
+            guarantees: &[
+                DeliveryGuarantee::AtMostOnce,
+                DeliveryGuarantee::AtLeastOnce,
+            ],
+            // One POST per batch: all messages succeed or fail together.
+            per_message_outcome: false,
+        }
     }
 
     fn build(&self, config: serde_json::Value) -> Result<Box<dyn Sink>, SinkError> {

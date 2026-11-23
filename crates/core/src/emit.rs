@@ -19,8 +19,10 @@ pub trait Emitter: Send + Sync {
 /// Emits into a `LogStore`, routing each change by `partition_for(group_key)`.
 ///
 /// Not atomic across partitions: on error some partitions may already hold their part of the
-/// batch. The caller must not ack and will re-emit; duplicates share an `idempotency_key`
-/// (at-least-once).
+/// batch. The caller must not ack and will re-emit the same batch under the same lease; replay
+/// dedupe in `LogStore::append` then skips the parts already appended, so no duplicates reach
+/// the log. Each partition still receives at most one append per `emit`, so one writer's appends
+/// to a partition stay sequential as long as `emit` calls are.
 pub struct LogEmitter {
     log: Arc<dyn LogStore>,
     lease: WriterLease,

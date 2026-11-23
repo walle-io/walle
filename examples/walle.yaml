@@ -14,4 +14,13 @@ sources:
 pipelines:
   - id: users-to-hook
     source: main
-    sink: { kind: webhook, config: { url: http://localhost:9000/hook } }
+    # delivery: at_most_once | at_least_once (default). exactly_once is not supported by any
+    # sink yet and is rejected at startup.
+    sink: { kind: webhook, delivery: at_least_once, config: { url: http://localhost:9000/hook } }
+    # What to do with changes the sink fails to take. All fields optional; the values below are
+    # the defaults except where marked. Durations: 500ms, 1s, 10m, 7d. Sizes: 4096, 64KiB, 256MiB.
+    # on_failure:
+    #   retry: { initial: 1s, max: 10m, max_attempts: null }   # null: retry forever
+    #   exhausted: block               # block | skip: what a dead change means for its key
+    #   limits: { max_messages: 100000, max_bytes: 256MiB, max_age: null }  # max_age: dead only
+    #   discard: block                 # block | old: what to do when the limits are reached
