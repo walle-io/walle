@@ -85,6 +85,22 @@ fn put_value(buf: &mut BytesMut, value: &Value) {
             buf.put_u8(0x09);
             buf.put_i32(*d);
         }
+        Value::TimestampTz(t) => {
+            buf.put_u8(0x0C);
+            buf.put_i64(*t);
+        }
+        Value::Time(t) => {
+            buf.put_u8(0x0D);
+            buf.put_i64(*t);
+        }
+        Value::TimeTz {
+            micros,
+            offset_secs,
+        } => {
+            buf.put_u8(0x0E);
+            buf.put_i64(*micros);
+            buf.put_i32(*offset_secs);
+        }
         Value::Uuid(u) => {
             buf.put_u8(0x0A);
             buf.put_slice(u);

@@ -1,6 +1,11 @@
 //! Behaviour every `LogStore` must have. Call `run_all` from a backend's tests.
 
-use walle_core::log::{ConsumerGroup, LogError, LogStore, Offset, OffsetRange, WriterLease};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use walle_core::log::{
+    ConsumerGroup, ConsumerLease, LogError, LogStore, Offset, OffsetRange, WriterLease,
+};
 
 use crate::change;
 
@@ -11,6 +16,13 @@ fn lease(epoch: u64) -> WriterLease {
 fn lease_for(writer: &str, epoch: u64) -> WriterLease {
     WriterLease {
         writer: writer.into(),
+        epoch,
+    }
+}
+
+fn consumer(epoch: u64) -> ConsumerLease {
+    ConsumerLease {
+        member: "m1".into(),
         epoch,
     }
 }
@@ -101,7 +113,7 @@ pub async fn bad_partition_errors<L: LogStore>(make: impl AsyncFn(u32) -> L) {
     ));
     let g = ConsumerGroup("g".into());
     assert!(matches!(
-        log.commit(&g, 2, Offset(0)).await,
+        log.commit(&g, &consumer(1), 2, Offset(0)).await,
         Err(LogError::NoSuchPartition(2))
     ));
     assert!(matches!(
@@ -133,11 +145,132 @@ pub async fn stale_epoch_is_fenced<L: LogStore>(make: impl AsyncFn(u32) -> L) {
 
 pub async fn commit_roundtrip<L: LogStore>(make: impl AsyncFn(u32) -> L) {
     let log = make(1).await;
+    log.append(&lease(1), 0, batch(3, 1)).await.unwrap();
     let (g1, g2) = (ConsumerGroup("g1".into()), ConsumerGroup("g2".into()));
     assert_eq!(log.committed(&g1, 0).await.unwrap(), None);
-    log.commit(&g1, 0, Offset(3)).await.unwrap();
+    log.commit(&g1, &consumer(1), 0, Offset(3)).await.unwrap();
     assert_eq!(log.committed(&g1, 0).await.unwrap(), Some(Offset(3)));
     assert_eq!(log.committed(&g2, 0).await.unwrap(), None);
+}
+
+pub async fn end_tracks_appends<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(1).await;
+    assert_eq!(log.end(0).await.unwrap(), Offset(0));
+    log.append(&lease(1), 0, batch(3, 1)).await.unwrap();
+    assert_eq!(log.end(0).await.unwrap(), Offset(3));
+    log.append(&lease(1), 0, batch(2, 10)).await.unwrap();
+    assert_eq!(log.end(0).await.unwrap(), Offset(5));
+}
+
+pub async fn wait_for_returns_true_when_data_exists<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(1).await;
+    log.append(&lease(1), 0, batch(1, 1)).await.unwrap();
+    let started = Instant::now();
+    assert!(
+        log.wait_for(0, Offset(0), Duration::from_secs(1))
+            .await
+            .unwrap()
+    );
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+pub async fn wait_for_wakes_on_append<L: LogStore + 'static>(make: impl AsyncFn(u32) -> L) {
+    let log = Arc::new(make(1).await);
+    let writer = Arc::clone(&log);
+    let appender = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        writer.append(&lease(1), 0, batch(1, 1)).await.unwrap();
+    });
+    let started = Instant::now();
+    assert!(
+        log.wait_for(0, Offset(0), Duration::from_secs(5))
+            .await
+            .unwrap()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "wait_for did not wake promptly on append"
+    );
+    appender.await.unwrap();
+}
+
+pub async fn wait_for_times_out<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(1).await;
+    let started = Instant::now();
+    assert!(
+        !log.wait_for(0, Offset(0), Duration::from_millis(100))
+            .await
+            .unwrap()
+    );
+    assert!(started.elapsed() >= Duration::from_millis(90));
+}
+
+pub async fn stale_consumer_is_fenced<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(1).await;
+    log.append(&lease(1), 0, batch(3, 1)).await.unwrap();
+    let g = ConsumerGroup("g".into());
+    log.commit(&g, &consumer(2), 0, Offset(1)).await.unwrap();
+    match log.commit(&g, &consumer(1), 0, Offset(2)).await {
+        Err(LogError::ConsumerFenced {
+            group,
+            partition: 0,
+            member,
+            epoch: 1,
+            current: 2,
+        }) => {
+            assert_eq!(group, "g");
+            assert_eq!(member, "m1");
+        }
+        other => panic!("expected ConsumerFenced, got {other:?}"),
+    }
+    assert_eq!(log.committed(&g, 0).await.unwrap(), Some(Offset(1)));
+    log.commit(&g, &consumer(2), 0, Offset(2)).await.unwrap();
+    assert_eq!(log.committed(&g, 0).await.unwrap(), Some(Offset(2)));
+}
+
+pub async fn commit_cannot_regress<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(1).await;
+    log.append(&lease(1), 0, batch(5, 1)).await.unwrap();
+    let g = ConsumerGroup("g".into());
+    log.commit(&g, &consumer(1), 0, Offset(4)).await.unwrap();
+    assert!(matches!(
+        log.commit(&g, &consumer(1), 0, Offset(2)).await,
+        Err(LogError::CommitRegression {
+            partition: 0,
+            committed: 4,
+            next: 2,
+            ..
+        })
+    ));
+    assert_eq!(log.committed(&g, 0).await.unwrap(), Some(Offset(4)));
+    // Re-committing the same offset is allowed.
+    log.commit(&g, &consumer(1), 0, Offset(4)).await.unwrap();
+}
+
+pub async fn commit_past_end_errors<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(1).await;
+    log.append(&lease(1), 0, batch(2, 1)).await.unwrap();
+    let g = ConsumerGroup("g".into());
+    assert!(matches!(
+        log.commit(&g, &consumer(1), 0, Offset(3)).await,
+        Err(LogError::OffsetOutOfRange {
+            partition: 0,
+            offset: 3
+        })
+    ));
+    assert_eq!(log.committed(&g, 0).await.unwrap(), None);
+    log.commit(&g, &consumer(1), 0, Offset(2)).await.unwrap();
+}
+
+pub async fn read_empty_partition_from_zero_is_empty<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(1).await;
+    assert!(log.read(0, Offset(0), 10).await.unwrap().is_empty());
+}
+
+pub async fn read_max_zero_is_empty<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(1).await;
+    log.append(&lease(1), 0, batch(2, 1)).await.unwrap();
+    assert!(log.read(0, Offset(0), 0).await.unwrap().is_empty());
 }
 
 /// Fencing is per writer across all partitions, not per partition.
@@ -174,7 +307,7 @@ pub async fn writers_fence_independently<L: LogStore>(make: impl AsyncFn(u32) ->
 
 /// Run every check against fresh stores built by `make(partitions).await` (async so SQL
 /// backends can connect and migrate per store).
-pub async fn run_all<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn run_all<L: LogStore + 'static>(make: impl AsyncFn(u32) -> L) {
     append_assigns_contiguous_offsets(&make).await;
     empty_append_consumes_nothing(&make).await;
     read_returns_in_order_and_respects_max(&make).await;
@@ -185,4 +318,13 @@ pub async fn run_all<L: LogStore>(make: impl AsyncFn(u32) -> L) {
     fencing_spans_partitions(&make).await;
     writers_fence_independently(&make).await;
     commit_roundtrip(&make).await;
+    end_tracks_appends(&make).await;
+    wait_for_returns_true_when_data_exists(&make).await;
+    wait_for_wakes_on_append(&make).await;
+    wait_for_times_out(&make).await;
+    stale_consumer_is_fenced(&make).await;
+    commit_cannot_regress(&make).await;
+    commit_past_end_errors(&make).await;
+    read_empty_partition_from_zero_is_empty(&make).await;
+    read_max_zero_is_empty(&make).await;
 }

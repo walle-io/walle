@@ -13,6 +13,11 @@ async-trait.workspace = true
 bytes.workspace = true
 tokio.workspace = true
 walle-core.workspace = true
+testcontainers = { workspace = true, optional = true }
+
+[features]
+# Postgres testcontainers helper (`walle_testkit::pg`); only crates that opt in compile it.
+pg = ["dep:testcontainers"]
 
 [lints]
 workspace = true

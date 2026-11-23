@@ -1,0 +1,296 @@
+//! Single-process run: readers, log and workers wired from a `Config`.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use walle_core::SourceId;
+use walle_core::emit::{Emitter, LogEmitter};
+use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore, WriterLease};
+use walle_core::sink::{Sink, SinkError};
+use walle_core::source::{Source, SourceError};
+use walle_log_sql::PgLog;
+use walle_source_postgres::{MemoryBackpressure, PostgresSource, PostgresSourceConfig};
+use walle_worker::{Worker, WorkerConfig, WorkerError};
+
+use crate::cli::Role;
+use crate::config::{Config, PipelineConfig};
+use crate::registry::default_sink_registry;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error("log: {0}")]
+    Log(#[from] LogError),
+    #[error("pipeline {pipeline}: cannot build sink: {source}")]
+    Sink { pipeline: String, source: SinkError },
+    #[error("source {id}: {source}")]
+    Source { id: String, source: SourceError },
+    #[error("worker for pipeline {pipeline}: {source}")]
+    Worker {
+        pipeline: String,
+        source: WorkerError,
+    },
+    #[error("{task} exited unexpectedly")]
+    Exited { task: String },
+    #[error("{0}")]
+    Config(String),
+}
+
+/// Run the requested `roles` until `shutdown` fires, or until a source or worker fails (the rest
+/// is then stopped and that error returned).
+///
+/// Each pipeline receives the changes of its own source only. Spike limitation: it receives all of
+/// that source's tables.
+pub async fn run(
+    config: Config,
+    roles: BTreeSet<Role>,
+    shutdown: CancellationToken,
+) -> Result<(), RunError> {
+    for role in &roles {
+        if !matches!(role, Role::Reader | Role::Worker) {
+            tracing::warn!(?role, "role not implemented yet");
+        }
+    }
+    let run_readers = roles.contains(&Role::Reader);
+    let run_workers = roles.contains(&Role::Worker);
+    if !run_readers && !run_workers {
+        shutdown.cancelled().await;
+        return Ok(());
+    }
+
+    // Build every sink before touching the network, so bad sink config fails fast.
+    let registry = default_sink_registry();
+    let mut sinks: Vec<(&PipelineConfig, Arc<dyn Sink>)> = Vec::new();
+    if run_workers {
+        for pipeline in &config.pipelines {
+            let sink = registry
+                .build(&pipeline.sink.kind, pipeline.sink.config.clone())
+                .map_err(|source| RunError::Sink {
+                    pipeline: pipeline.id.clone(),
+                    source,
+                })?;
+            sinks.push((pipeline, Arc::from(sink)));
+        }
+    }
+
+    let log: Arc<dyn LogStore> =
+        Arc::new(PgLog::connect(&config.system_db, config.log.partitions).await?);
+    let epoch = unix_millis();
+    let stop = shutdown.child_token();
+    let mut tasks: JoinSet<(String, Result<(), RunError>)> = JoinSet::new();
+
+    if run_readers {
+        for source in &config.sources {
+            let id = source.id.clone();
+            let emitter: Arc<dyn Emitter> = Arc::new(LogEmitter::new(
+                Arc::clone(&log),
+                WriterLease {
+                    writer: format!("reader:{id}"),
+                    epoch,
+                },
+            ));
+            let reader = PostgresSource::new(PostgresSourceConfig {
+                source_id: SourceId(id.clone()),
+                connection_url: source.connection.clone(),
+                publication: source.publication.clone(),
+                system_db_url: config.system_db.clone(),
+                pipeline_id: id.clone(),
+                batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
+                memory_backpressure: source.memory_backpressure.map(|m| MemoryBackpressure {
+                    pause_ratio: m.pause_ratio,
+                    resume_ratio: m.resume_ratio,
+                }),
+            });
+            let stop = stop.clone();
+            tasks.spawn(async move {
+                tracing::info!(source = %id, "reader starting");
+                let result = reader
+                    .run(emitter, stop)
+                    .await
+                    .map_err(|source| RunError::Source {
+                        id: id.clone(),
+                        source,
+                    });
+                (format!("reader:{id}"), result)
+            });
+        }
+    }
+
+    if run_workers {
+        for (pipeline, sink) in sinks {
+            let pipeline_id = pipeline.id.clone();
+            let worker = Worker::new(
+                Arc::clone(&log),
+                sink,
+                worker_config(pipeline, log.partitions(), epoch),
+            );
+            let stop = stop.clone();
+            tasks.spawn(async move {
+                tracing::info!(pipeline = %pipeline_id, "worker starting");
+                let result = worker.run(stop).await.map_err(|source| RunError::Worker {
+                    pipeline: pipeline_id.clone(),
+                    source,
+                });
+                (format!("worker:{pipeline_id}"), result)
+            });
+        }
+    }
+
+    supervise(tasks, stop, shutdown).await
+}
+
+/// Wait for all `tasks`. The first failure cancels `stop` (so the others wind down) and is the
+/// error returned. A task that returns `Ok` while `shutdown` has not fired exited without being
+/// asked to, which is also a failure.
+async fn supervise(
+    mut tasks: JoinSet<(String, Result<(), RunError>)>,
+    stop: CancellationToken,
+    shutdown: CancellationToken,
+) -> Result<(), RunError> {
+    let mut first_error = None;
+    while let Some(joined) = tasks.join_next().await {
+        let (name, result) = match joined {
+            Ok(done) => done,
+            Err(join) => std::panic::resume_unwind(join.into_panic()),
+        };
+        let error = match result {
+            Ok(()) if shutdown.is_cancelled() || first_error.is_some() => continue,
+            Ok(()) => RunError::Exited { task: name },
+            Err(e) => e,
+        };
+        tracing::error!(error = %error, "stopping");
+        stop.cancel();
+        first_error.get_or_insert(error);
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// `pipeline`'s worker: its own consumer group, every partition, and only its source's changes.
+fn worker_config(pipeline: &PipelineConfig, partitions: u32, epoch: u64) -> WorkerConfig {
+    WorkerConfig {
+        source: Some(SourceId(pipeline.source.clone())),
+        ..WorkerConfig::new(
+            ConsumerGroup(pipeline.id.clone()),
+            ConsumerLease {
+                member: format!("worker:{}", pipeline.id),
+                epoch,
+            },
+            (0..partitions).collect(),
+        )
+    }
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    type Tasks = JoinSet<(String, Result<(), RunError>)>;
+
+    fn boom(msg: &str) -> RunError {
+        RunError::Config(msg.to_owned())
+    }
+
+    async fn finish(
+        tasks: Tasks,
+        stop: CancellationToken,
+        shutdown: CancellationToken,
+    ) -> Result<(), RunError> {
+        tokio::time::timeout(Duration::from_secs(2), supervise(tasks, stop, shutdown))
+            .await
+            .expect("supervise returns")
+    }
+
+    #[test]
+    fn worker_delivers_only_its_pipelines_source() {
+        let pipeline = PipelineConfig {
+            id: "hook".into(),
+            source: "orders_db".into(),
+            sink: crate::config::SinkConfig {
+                kind: "stdout".into(),
+                config: serde_json::Value::Null,
+            },
+        };
+        let config = worker_config(&pipeline, 3, 7);
+        assert_eq!(config.source, Some(SourceId::from("orders_db")));
+        assert_eq!(config.group, ConsumerGroup("hook".into()));
+        assert_eq!(config.lease.epoch, 7);
+        assert_eq!(config.partitions, vec![0, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn failing_task_cancels_siblings_and_is_returned() {
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.child_token();
+        let mut tasks = Tasks::new();
+        let sibling_stop = stop.clone();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            sibling_stop.cancelled().await;
+            let _ = seen_tx.send(());
+            ("sibling".to_owned(), Ok(()))
+        });
+        tasks.spawn(async { ("bad".to_owned(), Err(boom("boom"))) });
+
+        let result = finish(tasks, stop.clone(), shutdown.clone()).await;
+        assert!(matches!(result, Err(RunError::Config(m)) if m == "boom"));
+        assert!(stop.is_cancelled());
+        assert!(!shutdown.is_cancelled());
+        seen_rx.await.expect("sibling observed cancellation");
+    }
+
+    #[tokio::test]
+    async fn shutdown_returns_ok() {
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.child_token();
+        let mut tasks = Tasks::new();
+        for name in ["a", "b"] {
+            let stop = stop.clone();
+            tasks.spawn(async move {
+                stop.cancelled().await;
+                (name.to_owned(), Ok(()))
+            });
+        }
+        shutdown.cancel();
+        finish(tasks, stop, shutdown).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_error_wins() {
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.child_token();
+        let mut tasks = Tasks::new();
+        tasks.spawn(async { ("first".to_owned(), Err(boom("first"))) });
+        let second_stop = stop.clone();
+        tasks.spawn(async move {
+            second_stop.cancelled().await;
+            ("second".to_owned(), Err(boom("second")))
+        });
+        let result = finish(tasks, stop, shutdown).await;
+        assert!(matches!(result, Err(RunError::Config(m)) if m == "first"));
+    }
+
+    #[tokio::test]
+    async fn unrequested_clean_exit_is_an_error_naming_the_task() {
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.child_token();
+        let mut tasks = Tasks::new();
+        tasks.spawn(async { ("reader:main".to_owned(), Ok(())) });
+        let result = finish(tasks, stop.clone(), shutdown).await;
+        match result {
+            Err(e @ RunError::Exited { .. }) => assert!(e.to_string().contains("reader:main")),
+            other => panic!("expected Exited, got {other:?}"),
+        }
+        assert!(stop.is_cancelled());
+    }
+}

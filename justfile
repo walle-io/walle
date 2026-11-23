@@ -9,4 +9,8 @@ clippy:
 test:
     cargo test --workspace
 
+# Integration tests (need Docker); Postgres version from WALLE_TEST_PG (default 17).
+it:
+    cargo test --workspace -- --ignored
+
 ci: fmt clippy test

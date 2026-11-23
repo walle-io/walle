@@ -288,3 +288,49 @@ Open items for the spike plan (from the final review):
 - `Value` gaps before the PG reader lands: time, timetz, interval, timestamptz vs timestamp, PG ±infinity.
 - Sink input type for transformed output (payload + original idempotency_key + group key).
 - Compute the partition once at the reader instead of allocating `group_key()` per hop.
+
+## Bench v0 (2026-11-22, Apple M2 Pro 10 cores, 32 GB, macOS 15.7.2, Docker Desktop 29.9.3 with 10 CPUs / 7.6 GB)
+Postgres 17 in two containers (source, system DB), receiver and walle in one release process on the same
+host, 1,000,000 rows into one table (~100 byte payload), 8 writers, 1000 rows/txn, 16 log partitions, memory
+backpressure off. Run command:
+`cargo run -p walle-bench --release -- --rows 1000000 --writers 8 --batch 1000 --partitions 16 [--rate 50000]`
+(`bench/README.md` explains the metrics and caveats). Docker Desktop runs containers in a VM on a Mac, so absolute
+numbers differ on native Linux.
+
+| metric | target | actual: paced 50k rows/s | actual: unpaced burst |
+|---|---|---|---|
+| rows/s into the log | >= 50,000 | 49,899 (input held at 50,000) | 122,832 |
+| rows/s delivered | (not targeted) | 49,814 | 120,675 |
+| commit->deliver p50 / p95 / p99 / max | p99 <= 150 ms | 114 / 179 / **325** / 446 ms | 3,740 / 6,582 / 6,881 / 6,918 ms |
+| peak slot lag | <= 1 s | 4.9 MiB = 0.42 s at 11.6 MiB/s WAL | 209 MiB = 1.20 s at 174 MiB/s WAL |
+
+Other runs: `--copy` unpaced 1M rows: 123,222 rows/s into the log, 122,496 delivered; `--rate 100000`: 99,138 into
+the log, 98,244 delivered, p99 377 ms, lag 0.36 s.
+
+Reading: the log ceiling on this machine is ~120k changes/s, 2.4x the target, and slot lag stays under 1 s while
+input is paced (the unpaced burst, which writes at 700k+ rows/s, reaches 1.2 s). The burst latency is queueing, not
+a steady-state figure. The target miss is **p99 commit->deliver at the sustained 50k rows/s: 325 ms vs 150 ms
+(2.2x)**; p50 is already 114 ms.
+
+Open items (suspects, not profiled and not optimized here; measure before acting):
+1. Latency floor: p50 is ~114 ms at 50k rows/s even with 100-row transactions (`--batch 100`, 500k rows paced at
+   50k/s: p50 115 / p95 246 / p99 342 ms), so transaction size is not the cause. Candidates: the etl batch fill
+   window (`DEFAULT_BATCH_MAX_FILL_MS` = 50) and the worker's notify/poll hop.
+2. PgLog serializes one writer's appends across partitions via the `writer_epochs` row lock.
+3. `pg_notify` takes a database-wide commit lock, so all non-empty appends commit serially.
+4. PgLog pool is the sqlx default of 10 connections.
+5. The etl destination emits inline in `write_events`, so receiving the next WAL batch waits on the log append.
+6. The log payload is JSON (CPU on encode, decode in the worker and the webhook body, plus WAL size on the system DB).
+
+## Spike known limitations (2026-11-23)
+
+Full list with details: README, "Known limitations (spike)".
+- walle must run under a restart policy; it exits non-zero on fatal errors.
+- DDL on a published table makes walle exit; the restart re-reads every table's schema and resumes
+  (drop/rename of a column can fail again while pre-DDL changes are unacknowledged).
+- No initial snapshot of existing rows.
+- Changes to a table added to the publication are lost until walle restarts.
+- TRUNCATE is not ordered with row changes of its table in other partitions.
+- A primary-key-changing UPDATE carries the new key only.
+- Webhook rows are positional (no column names yet).
+- A publication including schemas `walle`/`etl` is refused at start.

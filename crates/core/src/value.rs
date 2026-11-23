@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 /// A column value. No source-specific types leak past a reader.
 ///
 /// JSON form is adjacently tagged (`{"t": "int", "v": 1}`); non-finite floats are the strings
-/// `"NaN"`, `"Infinity"`, `"-Infinity"`, bytes are standard base64, UUIDs are hyphenated hex.
+/// `"NaN"`, `"Infinity"`, `"-Infinity"`, bytes are standard base64, UUIDs are hyphenated hex, and
+/// infinite dates/timestamps are the strings `"infinity"` / `"-infinity"`.
+/// `Decimal` carries `"NaN"`, `"Infinity"`, `"-Infinity"` for non-finite numerics.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(from = "repr::Value")]
 pub enum Value {
@@ -19,10 +21,21 @@ pub enum Value {
     Text(String),
     Bytes(Bytes),
     Json(serde_json::Value),
-    /// Microseconds since the Unix epoch, UTC.
+    /// Timestamp *without* time zone: microseconds since the Unix epoch, wall-clock read as UTC.
+    /// `i64::MAX` / `i64::MIN` mean +/-infinity.
     Timestamp(i64),
-    /// Days since the Unix epoch.
+    /// Timestamp *with* time zone: microseconds since the Unix epoch, UTC.
+    /// `i64::MAX` / `i64::MIN` mean +/-infinity.
+    TimestampTz(i64),
+    /// Days since the Unix epoch. `i32::MAX` / `i32::MIN` mean +/-infinity.
     Date(i32),
+    /// Time of day without time zone: microseconds since midnight.
+    Time(i64),
+    /// Time of day with time zone: microseconds since midnight plus the offset east of UTC.
+    TimeTz {
+        micros: i64,
+        offset_secs: i32,
+    },
     Uuid([u8; 16]),
     Array(Vec<Value>),
 }
@@ -51,8 +64,11 @@ mod repr {
         Text(String),
         Bytes(B64),
         Json(serde_json::Value),
-        Timestamp(i64),
-        Date(i32),
+        Timestamp(InfI64),
+        TimestampTz(InfI64),
+        Date(InfI32),
+        Time(i64),
+        TimeTz { micros: i64, offset_secs: i32 },
         Uuid(Uuid),
         Array(Vec<super::Value>),
     }
@@ -68,8 +84,11 @@ mod repr {
         Text(&'a str),
         Bytes(B64Ref<'a>),
         Json(&'a serde_json::Value),
-        Timestamp(i64),
-        Date(i32),
+        Timestamp(InfI64),
+        TimestampTz(InfI64),
+        Date(InfI32),
+        Time(i64),
+        TimeTz { micros: i64, offset_secs: i32 },
         Uuid(UuidRef<'a>),
         Array(&'a [super::Value]),
     }
@@ -77,6 +96,10 @@ mod repr {
     pub(super) struct Float(pub f64);
     pub(super) struct B64(pub Bytes);
     pub(super) struct Uuid(pub [u8; 16]);
+    /// `i64::MAX` / `i64::MIN` as `"infinity"` / `"-infinity"`, otherwise a plain integer.
+    pub(super) struct InfI64(pub i64);
+    /// `i32::MAX` / `i32::MIN` as `"infinity"` / `"-infinity"`, otherwise a plain integer.
+    pub(super) struct InfI32(pub i32);
     pub(super) struct B64Ref<'a>(&'a Bytes);
     pub(super) struct UuidRef<'a>(&'a [u8; 16]);
 
@@ -122,6 +145,27 @@ mod repr {
         }
     }
 
+    impl Serialize for InfI64 {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            super::infinity::serialize(self.0, i64::MAX, i64::MIN, s, S::serialize_i64)
+        }
+    }
+    impl<'de> Deserialize<'de> for InfI64 {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            super::infinity::deserialize(d, i64::MAX, i64::MIN).map(InfI64)
+        }
+    }
+    impl Serialize for InfI32 {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            super::infinity::serialize(self.0, i32::MAX, i32::MIN, s, S::serialize_i32)
+        }
+    }
+    impl<'de> Deserialize<'de> for InfI32 {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            super::infinity::deserialize(d, i32::MAX, i32::MIN).map(InfI32)
+        }
+    }
+
     impl From<Value> for super::Value {
         fn from(v: Value) -> Self {
             match v {
@@ -133,8 +177,17 @@ mod repr {
                 Value::Text(t) => Self::Text(t),
                 Value::Bytes(B64(b)) => Self::Bytes(b),
                 Value::Json(j) => Self::Json(j),
-                Value::Timestamp(t) => Self::Timestamp(t),
-                Value::Date(d) => Self::Date(d),
+                Value::Timestamp(InfI64(t)) => Self::Timestamp(t),
+                Value::TimestampTz(InfI64(t)) => Self::TimestampTz(t),
+                Value::Date(InfI32(d)) => Self::Date(d),
+                Value::Time(t) => Self::Time(t),
+                Value::TimeTz {
+                    micros,
+                    offset_secs,
+                } => Self::TimeTz {
+                    micros,
+                    offset_secs,
+                },
                 Value::Uuid(Uuid(u)) => Self::Uuid(u),
                 Value::Array(a) => Self::Array(a),
             }
@@ -153,8 +206,17 @@ mod repr {
                 V::Text(t) => Self::Text(t),
                 V::Bytes(b) => Self::Bytes(B64Ref(b)),
                 V::Json(j) => Self::Json(j),
-                V::Timestamp(t) => Self::Timestamp(*t),
-                V::Date(d) => Self::Date(*d),
+                V::Timestamp(t) => Self::Timestamp(InfI64(*t)),
+                V::TimestampTz(t) => Self::TimestampTz(InfI64(*t)),
+                V::Date(d) => Self::Date(InfI32(*d)),
+                V::Time(t) => Self::Time(*t),
+                V::TimeTz {
+                    micros,
+                    offset_secs,
+                } => Self::TimeTz {
+                    micros: *micros,
+                    offset_secs: *offset_secs,
+                },
                 V::Uuid(u) => Self::Uuid(UuidRef(u)),
                 V::Array(a) => Self::Array(a),
             }
@@ -177,24 +239,122 @@ mod float {
         }
     }
 
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Repr<'a> {
-        Num(f64),
-        #[serde(borrow)]
-        Str(std::borrow::Cow<'a, str>),
-    }
+    /// Visitor-based rather than `#[serde(untagged)]`: untagged buffers numbers through serde's
+    /// `Content`, which breaks under serde_json's `arbitrary_precision` feature (enabled
+    /// workspace-wide by etl's dependency).
+    struct FloatVisitor;
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
-        match Repr::deserialize(d)? {
-            Repr::Num(f) => Ok(f),
-            Repr::Str(s) => match s.as_ref() {
+    impl<'de> de::Visitor<'de> for FloatVisitor {
+        type Value = f64;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a number, \"NaN\", \"Infinity\" or \"-Infinity\"")
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<f64, E> {
+            Ok(v)
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<f64, E> {
+            Ok(v as f64)
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<f64, E> {
+            Ok(v as f64)
+        }
+
+        /// serde_json with `arbitrary_precision` presents numbers to `deserialize_any` as a map.
+        fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<f64, A::Error> {
+            let n = serde_json::Number::deserialize(de::value::MapAccessDeserializer::new(map))?;
+            n.as_f64()
+                .ok_or_else(|| de::Error::custom(format!("number out of range: {n}")))
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<f64, E> {
+            match v {
                 "NaN" => Ok(f64::NAN),
                 "Infinity" => Ok(f64::INFINITY),
                 "-Infinity" => Ok(f64::NEG_INFINITY),
-                other => Err(de::Error::custom(format!("invalid float: {other}"))),
-            },
+                other => Err(E::custom(format!("invalid float: {other}"))),
+            }
         }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        d.deserialize_any(FloatVisitor)
+    }
+}
+
+/// Postgres' +/-infinity sentinels for dates and timestamps: the integer extremes.
+mod infinity {
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    pub fn serialize<T: Copy + PartialEq, S: Serializer>(
+        v: T,
+        max: T,
+        min: T,
+        s: S,
+        int: fn(S, T) -> Result<S::Ok, S::Error>,
+    ) -> Result<S::Ok, S::Error> {
+        if v == max {
+            s.serialize_str("infinity")
+        } else if v == min {
+            s.serialize_str("-infinity")
+        } else {
+            int(s, v)
+        }
+    }
+
+    /// Visitor-based rather than `#[serde(untagged)]`: untagged buffers numbers through serde's
+    /// `Content`, which breaks under serde_json's `arbitrary_precision` feature (enabled
+    /// workspace-wide by etl's dependency).
+    struct InfVisitor<T> {
+        max: T,
+        min: T,
+    }
+
+    impl<'de, T: TryFrom<i64> + TryFrom<u64>> de::Visitor<'de> for InfVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an integer, \"infinity\" or \"-infinity\"")
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<T, E> {
+            T::try_from(v).map_err(|_| E::custom(format!("integer out of range: {v}")))
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<T, E> {
+            T::try_from(v).map_err(|_| E::custom(format!("integer out of range: {v}")))
+        }
+
+        /// serde_json with `arbitrary_precision` presents numbers to `deserialize_any` as a map.
+        fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            let n = serde_json::Number::deserialize(de::value::MapAccessDeserializer::new(map))?;
+            if let Some(v) = n.as_i64() {
+                self.visit_i64(v)
+            } else if let Some(v) = n.as_u64() {
+                self.visit_u64(v)
+            } else {
+                Err(de::Error::custom(format!("not an integer: {n}")))
+            }
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<T, E> {
+            match v {
+                "infinity" => Ok(self.max),
+                "-infinity" => Ok(self.min),
+                other => Err(E::custom(format!("invalid infinity: {other}"))),
+            }
+        }
+    }
+
+    pub fn deserialize<'de, T: TryFrom<i64> + TryFrom<u64>, D: Deserializer<'de>>(
+        d: D,
+        max: T,
+        min: T,
+    ) -> Result<T, D::Error> {
+        d.deserialize_any(InfVisitor { max, min })
     }
 }
 
@@ -264,12 +424,77 @@ mod tests {
             Value::Json(serde_json::json!({"a": [1, 2]})),
             Value::Timestamp(1_700_000_000_000_000),
             Value::Date(19_000),
+            Value::TimestampTz(1_700_000_000_000_000),
+            Value::Time(43_200_000_000),
+            Value::TimeTz {
+                micros: 0,
+                offset_secs: 19_800,
+            },
+            Value::Decimal("NaN".into()),
             Value::Uuid([7u8; 16]),
             Value::Array(vec![Value::Int(1), Value::Null]),
         ];
         for v in &values {
             assert_eq!(&roundtrip(v), v);
         }
+    }
+
+    #[test]
+    fn new_variants_in_value_json_roundtrip() {
+        for v in [
+            Value::TimestampTz(-1),
+            Value::Time(0),
+            Value::Decimal("-Infinity".into()),
+        ] {
+            assert_eq!(roundtrip(&v), v);
+        }
+    }
+
+    #[test]
+    fn timestamp_infinity_json() {
+        let cases = [
+            (
+                Value::Timestamp(i64::MAX),
+                r#"{"t":"timestamp","v":"infinity"}"#,
+            ),
+            (
+                Value::Timestamp(i64::MIN),
+                r#"{"t":"timestamp","v":"-infinity"}"#,
+            ),
+            (Value::Date(i32::MIN), r#"{"t":"date","v":"-infinity"}"#),
+            (Value::Date(i32::MAX), r#"{"t":"date","v":"infinity"}"#),
+            (
+                Value::TimestampTz(i64::MAX),
+                r#"{"t":"timestamp_tz","v":"infinity"}"#,
+            ),
+            (
+                Value::TimestampTz(i64::MIN),
+                r#"{"t":"timestamp_tz","v":"-infinity"}"#,
+            ),
+        ];
+        for (v, json) in cases {
+            assert_eq!(serde_json::to_string(&v).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Value>(json).unwrap(), v);
+        }
+    }
+
+    #[test]
+    fn infinity_accepts_raw_sentinel_integers_and_rejects_junk() {
+        let raw = format!(r#"{{"t":"timestamp","v":{}}}"#, i64::MAX);
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap(),
+            Value::Timestamp(i64::MAX)
+        );
+        assert!(serde_json::from_str::<Value>(r#"{"t":"date","v":"forever"}"#).is_err());
+    }
+
+    #[test]
+    fn timetz_roundtrip() {
+        let v = Value::TimeTz {
+            micros: 3_600_000_000,
+            offset_secs: -18_000,
+        };
+        assert_eq!(roundtrip(&v), v);
     }
 
     #[test]

@@ -1,0 +1,23 @@
+[package]
+name = "walle-log-sql"
+description = "SQL-backed walle log (Postgres)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+walle-core.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+walle-testkit = { workspace = true, features = ["pg"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,6 @@
+//! walle process: CLI, config and the single-process `run`.
+
+pub mod cli;
+pub mod config;
+pub mod registry;
+pub mod run;

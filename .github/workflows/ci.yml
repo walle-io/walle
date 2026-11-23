@@ -2,6 +2,7 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 env:
@@ -18,9 +19,9 @@ jobs:
       - name: fmt
         run: cargo fmt --all --check
       - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
   msrv:
     runs-on: ubuntu-latest
@@ -30,4 +31,23 @@ jobs:
         run: rustup toolchain install 1.95 --profile minimal
       - uses: Swatinem/rust-cache@v2
       - name: check
-        run: cargo +1.95 check --workspace
+        run: cargo +1.95 check --workspace --locked
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [15, 16, 17, 18, 19]
+    env:
+      WALLE_TEST_PG: ${{ matrix.pg }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Pull postgres:${{ matrix.pg }}
+        run: docker pull postgres:${{ matrix.pg }}
+      - name: integration tests
+        run: cargo test --workspace --locked -- --ignored

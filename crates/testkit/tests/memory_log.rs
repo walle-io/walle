@@ -51,6 +51,57 @@ async fn commit_roundtrip() {
 }
 
 #[tokio::test]
+async fn end_tracks_appends() {
+    c::end_tracks_appends(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn wait_for_returns_true_when_data_exists() {
+    c::wait_for_returns_true_when_data_exists(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn wait_for_wakes_on_append() {
+    c::wait_for_wakes_on_append(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn wait_for_times_out() {
+    c::wait_for_times_out(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn stale_consumer_is_fenced() {
+    c::stale_consumer_is_fenced(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn commit_cannot_regress() {
+    c::commit_cannot_regress(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn commit_past_end_errors() {
+    c::commit_past_end_errors(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn read_empty_partition_from_zero_is_empty() {
+    c::read_empty_partition_from_zero_is_empty(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn read_max_zero_is_empty() {
+    c::read_max_zero_is_empty(async |n| MemoryLog::new(n)).await;
+}
+
+#[test]
+#[should_panic(expected = "at least one partition")]
+fn memory_log_rejects_zero_partitions() {
+    let _ = MemoryLog::new(0);
+}
+
+#[tokio::test]
 async fn run_all() {
     c::run_all(async |n| MemoryLog::new(n)).await;
 }

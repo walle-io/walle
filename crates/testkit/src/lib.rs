@@ -2,6 +2,8 @@
 
 pub mod log_conformance;
 mod memory_log;
+#[cfg(feature = "pg")]
+pub mod pg;
 pub mod sink_conformance;
 
 pub use memory_log::MemoryLog;

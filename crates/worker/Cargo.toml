@@ -1,0 +1,22 @@
+[package]
+name = "walle-worker"
+description = "walle worker: ordered, at-least-once delivery of the log to a sink"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+walle-core.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+walle-testkit.workspace = true
+
+[lints]
+workspace = true

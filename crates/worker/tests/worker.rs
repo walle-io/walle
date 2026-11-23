@@ -1,0 +1,597 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
+use walle_core::log::{
+    ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore, Offset, OffsetRange, WriterLease,
+};
+use walle_core::sink::{BatchOutcome, Sink, SinkError};
+use walle_core::{Change, SourceId, Value, partition_for};
+use walle_testkit::{MemoryLog, change};
+use walle_worker::{RetryPolicy, Worker, WorkerConfig, WorkerError};
+
+const PARTITIONS: u32 = 4;
+
+fn key_of(c: &Change) -> i64 {
+    match c.key.0[0] {
+        Value::Int(k) => k,
+        ref other => panic!("unexpected key {other:?}"),
+    }
+}
+
+fn lsn_of(c: &Change) -> u64 {
+    // `change(.., lsn, ..)` encodes the lsn in the position; tests use lsn == offset in partition.
+    c.position.as_postgres().expect("postgres position").0
+}
+
+fn partition_of(key: i64) -> u32 {
+    partition_for(&change("s", 0, key).group_key(), PARTITIONS)
+}
+
+/// `n` distinct keys that all land in `partition`.
+fn keys_in(partition: u32, n: usize) -> Vec<i64> {
+    (0..)
+        .filter(|k| partition_of(*k) == partition)
+        .take(n)
+        .collect()
+}
+
+/// Appends `keys` (in order) to `partition`, with lsn == offset within the partition.
+async fn fill(log: &MemoryLog, partition: u32, keys: &[i64]) {
+    let lease = WriterLease {
+        writer: "test".into(),
+        epoch: 1,
+    };
+    let start = log.end(partition).await.unwrap().0;
+    let batch = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| change("s", start + i as u64, *k))
+        .collect();
+    log.append(&lease, partition, batch).await.unwrap();
+}
+
+fn group() -> ConsumerGroup {
+    ConsumerGroup("g".into())
+}
+
+fn config() -> WorkerConfig {
+    WorkerConfig {
+        group: group(),
+        lease: ConsumerLease {
+            member: "w1".into(),
+            epoch: 1,
+        },
+        partitions: (0..PARTITIONS).collect(),
+        max_batch: 500,
+        retry: RetryPolicy {
+            initial: Duration::from_millis(1),
+            max: Duration::from_millis(10),
+        },
+        source: None,
+    }
+}
+
+type FailFn = dyn Fn(&Change, usize) -> Option<SinkError> + Send + Sync;
+
+/// Records delivered `(key, lsn)` pairs. `fail` decides per message (given how many times that
+/// message was attempted before) whether to fail it. Honours the sink ordering contract: after a
+/// failure, later messages with the same key fail too; other keys are still delivered.
+struct TestSink {
+    delivered: Mutex<Vec<(i64, u64)>>,
+    attempts: Mutex<BTreeMap<(i64, u64), usize>>,
+    fail: Box<FailFn>,
+}
+
+impl TestSink {
+    fn new(
+        fail: impl Fn(&Change, usize) -> Option<SinkError> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            delivered: Mutex::default(),
+            attempts: Mutex::default(),
+            fail: Box::new(fail),
+        })
+    }
+
+    fn ok() -> Arc<Self> {
+        Self::new(|_, _| None)
+    }
+
+    fn delivered(&self) -> Vec<(i64, u64)> {
+        self.delivered.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Sink for TestSink {
+    fn kind(&self) -> &'static str {
+        "test"
+    }
+
+    async fn deliver(&self, batch: &[Change]) -> BatchOutcome {
+        let mut failed_keys = Vec::new();
+        batch
+            .iter()
+            .map(|c| {
+                let id = (key_of(c), lsn_of(c));
+                let attempt = {
+                    let mut attempts = self.attempts.lock().unwrap();
+                    let n = attempts.entry(id).or_default();
+                    *n += 1;
+                    *n - 1
+                };
+                if failed_keys.contains(&id.0) {
+                    return Err(SinkError::retryable("earlier message of this key failed"));
+                }
+                if let Some(err) = (self.fail)(c, attempt) {
+                    failed_keys.push(id.0);
+                    return Err(err);
+                }
+                self.delivered.lock().unwrap().push(id);
+                Ok(())
+            })
+            .collect()
+    }
+}
+
+fn spawn_worker(
+    log: &Arc<MemoryLog>,
+    sink: &Arc<TestSink>,
+    config: WorkerConfig,
+) -> (
+    CancellationToken,
+    tokio::task::JoinHandle<Result<(), WorkerError>>,
+) {
+    let worker = Worker::new(log.clone(), sink.clone(), config);
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    (
+        shutdown,
+        tokio::spawn(async move { worker.run(token).await }),
+    )
+}
+
+async fn wait_until(what: &str, timeout: Duration, mut cond: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !cond().await {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn committed(log: &MemoryLog, partition: u32) -> Option<Offset> {
+    log.committed(&group(), partition).await.unwrap()
+}
+
+async fn all_committed_to_end(log: &MemoryLog, partitions: &[u32]) -> bool {
+    for p in partitions {
+        let end = log.end(*p).await.unwrap();
+        if committed(log, *p).await != Some(end) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn stop(
+    shutdown: CancellationToken,
+    handle: tokio::task::JoinHandle<Result<(), WorkerError>>,
+) -> Result<(), WorkerError> {
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("run returns after shutdown")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn delivers_all_and_commits() {
+    let log = Arc::new(MemoryLog::new(PARTITIONS));
+    for k in 0..20 {
+        fill(&log, partition_of(k), &[k]).await;
+    }
+    let sink = TestSink::ok();
+    let (shutdown, handle) = spawn_worker(&log, &sink, config());
+
+    let all: Vec<u32> = (0..PARTITIONS).collect();
+    wait_until("all committed", Duration::from_secs(2), async || {
+        all_committed_to_end(&log, &all).await
+    })
+    .await;
+    stop(shutdown, handle).await.unwrap();
+
+    let mut keys: Vec<i64> = sink.delivered().iter().map(|(k, _)| *k).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, (0..20).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn retryable_failure_retries_in_order() {
+    let log = Arc::new(MemoryLog::new(PARTITIONS));
+    // Partition 0: key 7 appears three times, interleaved with other keys.
+    let others = keys_in(0, 4);
+    let k7 = others[0];
+    let seq = [k7, others[1], k7, others[2], others[3], k7];
+    fill(&log, 0, &seq).await;
+    // Fail the first delivery of the first k7 message only.
+    let sink = TestSink::new(move |c, attempt| {
+        (key_of(c) == k7 && lsn_of(c) == 0 && attempt == 0).then(|| SinkError::retryable("boom"))
+    });
+    let (shutdown, handle) = spawn_worker(&log, &sink, config());
+    wait_until("committed", Duration::from_secs(2), async || {
+        committed(&log, 0).await == Some(Offset(seq.len() as u64))
+    })
+    .await;
+    stop(shutdown, handle).await.unwrap();
+
+    let delivered = sink.delivered();
+    for key in &others {
+        let log_order: Vec<u64> = seq
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| k == &key)
+            .map(|(i, _)| i as u64)
+            .collect();
+        let mut seen: Vec<u64> = delivered
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, l)| *l)
+            .collect();
+        assert!(
+            seen.windows(2).all(|w| w[0] <= w[1]),
+            "key {key} went out of order: {seen:?}"
+        );
+        for lsn in &log_order {
+            let times = seen.iter().filter(|l| *l == lsn).count();
+            assert!(
+                (1..=2).contains(&times),
+                "key {key} lsn {lsn} delivered {times}x"
+            );
+        }
+        seen.dedup();
+        assert_eq!(seen, log_order, "key {key}");
+    }
+}
+
+#[tokio::test]
+async fn failure_does_not_block_other_partitions() {
+    let log = Arc::new(MemoryLog::new(PARTITIONS));
+    for p in 0..PARTITIONS {
+        fill(&log, p, &keys_in(p, 5)).await;
+    }
+    let sink = TestSink::new(|c, _| {
+        (partition_of(key_of(c)) == 0).then(|| SinkError::retryable("partition 0 is down"))
+    });
+    let (shutdown, handle) = spawn_worker(&log, &sink, config());
+    wait_until(
+        "partitions 1-3 committed",
+        Duration::from_secs(2),
+        async || all_committed_to_end(&log, &[1, 2, 3]).await,
+    )
+    .await;
+    assert_eq!(committed(&log, 0).await, None);
+    stop(shutdown, handle).await.unwrap();
+}
+
+#[tokio::test]
+async fn fatal_on_one_partition_stops_the_whole_run() {
+    let log = Arc::new(MemoryLog::new(PARTITIONS));
+    for p in 0..PARTITIONS {
+        fill(&log, p, &keys_in(p, 5)).await;
+    }
+    // The fourth message of partition 2 is poison.
+    let poison = keys_in(2, 5)[3];
+    let sink = TestSink::new(move |c, _| (key_of(c) == poison).then(|| SinkError::fatal("poison")));
+    let worker = Worker::new(log.clone(), sink.clone(), config());
+
+    let result = tokio::time::timeout(Duration::from_secs(2), worker.run(CancellationToken::new()))
+        .await
+        .expect("a fatal partition error ends the run promptly");
+    match result {
+        Err(WorkerError::Fatal {
+            partition: 2,
+            offset: 3,
+            message,
+        }) => assert_eq!(message, "poison"),
+        other => panic!("expected Fatal on partition 2 offset 3, got {other:?}"),
+    }
+    assert_eq!(committed(&log, 2).await, Some(Offset(3)));
+
+    // The other partitions have stopped: new data on them is never consumed.
+    let before = committed(&log, 0).await;
+    fill(&log, 0, &keys_in(0, 7)[5..]).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(committed(&log, 0).await, before);
+}
+
+/// Delegates to a `MemoryLog`, failing the first `failures` calls to each of `commit` and
+/// `committed` with a backend error.
+struct FlakyLog {
+    inner: MemoryLog,
+    commit_failures: Mutex<usize>,
+    committed_failures: Mutex<usize>,
+}
+
+impl FlakyLog {
+    fn new(partitions: u32, commit_failures: usize, committed_failures: usize) -> Self {
+        Self {
+            inner: MemoryLog::new(partitions),
+            commit_failures: Mutex::new(commit_failures),
+            committed_failures: Mutex::new(committed_failures),
+        }
+    }
+}
+
+fn take_failure(counter: &Mutex<usize>) -> Result<(), LogError> {
+    let mut left = counter.lock().unwrap();
+    if *left > 0 {
+        *left -= 1;
+        return Err(LogError::Backend("transient".into()));
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl LogStore for FlakyLog {
+    fn partitions(&self) -> u32 {
+        self.inner.partitions()
+    }
+    async fn append(
+        &self,
+        lease: &WriterLease,
+        partition: u32,
+        batch: Vec<Change>,
+    ) -> Result<OffsetRange, LogError> {
+        self.inner.append(lease, partition, batch).await
+    }
+    async fn read(
+        &self,
+        partition: u32,
+        from: Offset,
+        max: usize,
+    ) -> Result<Vec<LogEntry>, LogError> {
+        self.inner.read(partition, from, max).await
+    }
+    async fn end(&self, partition: u32) -> Result<Offset, LogError> {
+        self.inner.end(partition).await
+    }
+    async fn wait_for(
+        &self,
+        partition: u32,
+        after: Offset,
+        timeout: Duration,
+    ) -> Result<bool, LogError> {
+        self.inner.wait_for(partition, after, timeout).await
+    }
+    async fn commit(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+    ) -> Result<(), LogError> {
+        take_failure(&self.commit_failures)?;
+        self.inner.commit(group, lease, partition, next).await
+    }
+    async fn committed(
+        &self,
+        group: &ConsumerGroup,
+        partition: u32,
+    ) -> Result<Option<Offset>, LogError> {
+        take_failure(&self.committed_failures)?;
+        self.inner.committed(group, partition).await
+    }
+}
+
+#[tokio::test]
+async fn transient_commit_and_committed_errors_are_retried() {
+    let log = Arc::new(FlakyLog::new(1, 3, 2));
+    let lease = WriterLease {
+        writer: "test".into(),
+        epoch: 1,
+    };
+    let batch = (0..10).map(|i| change("s", i, i as i64)).collect();
+    log.inner.append(&lease, 0, batch).await.unwrap();
+    let cfg = WorkerConfig {
+        partitions: vec![0],
+        ..config()
+    };
+    let sink = TestSink::ok();
+    let worker = Worker::new(log.clone(), sink.clone(), cfg);
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let handle = tokio::spawn(async move { worker.run(token).await });
+
+    wait_until("all committed", Duration::from_secs(2), async || {
+        log.inner.committed(&group(), 0).await.unwrap() == Some(Offset(10))
+    })
+    .await;
+    stop(shutdown, handle).await.unwrap();
+    // Redelivery after a failed commit is allowed (at-least-once), loss is not.
+    let mut lsns: Vec<u64> = sink.delivered().iter().map(|(_, l)| *l).collect();
+    lsns.dedup();
+    lsns.sort_unstable();
+    lsns.dedup();
+    assert_eq!(lsns, (0..10).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn resumes_from_committed_offset() {
+    let log = Arc::new(MemoryLog::new(1));
+    fill(&log, 0, &(0..10).collect::<Vec<_>>()).await;
+    let cfg = WorkerConfig {
+        partitions: vec![0],
+        ..config()
+    };
+    log.commit(&cfg.group, &cfg.lease, 0, Offset(5))
+        .await
+        .unwrap();
+    let sink = TestSink::ok();
+    let (shutdown, handle) = spawn_worker(&log, &sink, cfg);
+    wait_until("committed", Duration::from_secs(2), async || {
+        committed(&log, 0).await == Some(Offset(10))
+    })
+    .await;
+    stop(shutdown, handle).await.unwrap();
+    let lsns: Vec<u64> = sink.delivered().iter().map(|(_, l)| *l).collect();
+    assert_eq!(lsns, (5..10).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn shutdown_is_prompt() {
+    let log = Arc::new(MemoryLog::new(PARTITIONS));
+    let sink = TestSink::ok();
+    let (shutdown, handle) = spawn_worker(&log, &sink, config());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = Instant::now();
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+/// Pins the `wait_for` argument: `after = from` (data is available iff `end > from`). An append
+/// at exactly `from` must wake an idle worker well before the 1 s poll timeout.
+#[tokio::test]
+async fn idle_worker_wakes_on_append_at_next_offset() {
+    let log = Arc::new(MemoryLog::new(1));
+    let cfg = WorkerConfig {
+        partitions: vec![0],
+        ..config()
+    };
+    let sink = TestSink::ok();
+    let (shutdown, handle) = spawn_worker(&log, &sink, cfg);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = Instant::now();
+    fill(&log, 0, &[1]).await;
+    wait_until("delivery", Duration::from_secs(2), async || {
+        !sink.delivered().is_empty()
+    })
+    .await;
+    assert!(started.elapsed() < Duration::from_millis(500));
+    stop(shutdown, handle).await.unwrap();
+}
+
+#[tokio::test]
+async fn fenced_consumer_stops_with_error() {
+    let log = Arc::new(MemoryLog::new(1));
+    fill(&log, 0, &[1, 2]).await;
+    let cfg = WorkerConfig {
+        partitions: vec![0],
+        ..config()
+    };
+    // A newer owner already committed with a higher epoch.
+    let newer = ConsumerLease {
+        member: "w2".into(),
+        epoch: 5,
+    };
+    log.commit(&cfg.group, &newer, 0, Offset(0)).await.unwrap();
+    let sink = TestSink::ok();
+    let worker = Worker::new(log.clone(), sink.clone(), cfg);
+    let result = tokio::time::timeout(Duration::from_secs(2), worker.run(CancellationToken::new()))
+        .await
+        .expect("a fenced partition ends the run once all partitions stopped");
+    assert!(matches!(result, Err(WorkerError::Log(_))), "got {result:?}");
+}
+
+/// Appends `(source, key)` changes (in order) to partition 0, with lsn == offset.
+async fn fill_sources(log: &MemoryLog, changes: &[(&str, i64)]) {
+    let lease = WriterLease {
+        writer: "test".into(),
+        epoch: 1,
+    };
+    let start = log.end(0).await.unwrap().0;
+    let batch = changes
+        .iter()
+        .enumerate()
+        .map(|(i, (source, k))| change(source, start + i as u64, *k))
+        .collect();
+    log.append(&lease, 0, batch).await.unwrap();
+}
+
+fn single_partition_for(source: &str) -> WorkerConfig {
+    WorkerConfig {
+        partitions: vec![0],
+        source: Some(SourceId::from(source)),
+        ..config()
+    }
+}
+
+#[tokio::test]
+async fn delivers_only_its_source_and_commits_past_the_rest() {
+    let log = Arc::new(MemoryLog::new(1));
+    // Interleaved, and ending in a run of the other source.
+    fill_sources(&log, &[("a", 1), ("b", 2), ("a", 3), ("b", 4), ("b", 5)]).await;
+    let sink = TestSink::ok();
+    let (shutdown, handle) = spawn_worker(&log, &sink, single_partition_for("a"));
+    wait_until("committed to the end", Duration::from_secs(2), async || {
+        committed(&log, 0).await == Some(Offset(5))
+    })
+    .await;
+    // A batch of only the other source is committed past too.
+    fill_sources(&log, &[("b", 6), ("b", 7)]).await;
+    wait_until(
+        "committed to the new end",
+        Duration::from_secs(2),
+        async || committed(&log, 0).await == Some(Offset(7)),
+    )
+    .await;
+    stop(shutdown, handle).await.unwrap();
+    assert_eq!(sink.delivered(), vec![(1, 0), (3, 2)]);
+}
+
+#[tokio::test]
+async fn failure_after_skipped_changes_resumes_at_the_failed_change() {
+    let log = Arc::new(MemoryLog::new(1));
+    fill_sources(&log, &[("a", 1), ("b", 2), ("a", 3), ("b", 4)]).await;
+    // Key 3 (offset 2) fails once.
+    let sink = TestSink::new(|c, attempt| {
+        (key_of(c) == 3 && attempt == 0).then(|| SinkError::retryable("boom"))
+    });
+    let (shutdown, handle) = spawn_worker(&log, &sink, single_partition_for("a"));
+    wait_until("committed to the end", Duration::from_secs(2), async || {
+        committed(&log, 0).await == Some(Offset(4))
+    })
+    .await;
+    stop(shutdown, handle).await.unwrap();
+    assert_eq!(sink.delivered(), vec![(1, 0), (3, 2)]);
+}
+
+/// Returns one result fewer than the batch has changes.
+struct ShortOutcomeSink;
+
+#[async_trait]
+impl Sink for ShortOutcomeSink {
+    fn kind(&self) -> &'static str {
+        "short"
+    }
+
+    async fn deliver(&self, batch: &[Change]) -> BatchOutcome {
+        vec![Ok(()); batch.len() - 1]
+    }
+}
+
+#[tokio::test]
+async fn outcome_of_the_wrong_length_is_fatal() {
+    let log = Arc::new(MemoryLog::new(1));
+    fill(&log, 0, &[1, 2, 3]).await;
+    let cfg = WorkerConfig {
+        partitions: vec![0],
+        ..config()
+    };
+    let worker = Worker::new(log.clone(), Arc::new(ShortOutcomeSink), cfg);
+    let result = tokio::time::timeout(Duration::from_secs(2), worker.run(CancellationToken::new()))
+        .await
+        .expect("a broken sink ends the run promptly");
+    match result {
+        Err(WorkerError::Fatal {
+            partition: 0,
+            offset: 0,
+            message,
+        }) => assert!(message.contains("2 results for 3 changes"), "{message}"),
+        other => panic!("expected Fatal on partition 0 offset 0, got {other:?}"),
+    }
+    assert_eq!(committed(&log, 0).await, None);
+}

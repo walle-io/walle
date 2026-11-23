@@ -1,0 +1,25 @@
+[package]
+name = "walle-sink-webhook"
+description = "walle sink that POSTs batches of changes as JSON to an HTTP endpoint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+blake3.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+walle-core.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+walle-testkit.workspace = true
+wiremock.workspace = true
+
+[lints]
+workspace = true

@@ -84,12 +84,21 @@ pub struct Change {
 }
 
 impl Change {
-    /// `blake3(source_id ++ 0x00 ++ position)[..16]`: identical for redeliveries of one change.
+    /// blake3 over the length-prefixed (`u32` LE) source id, namespace, table and position, first
+    /// 16 bytes: identical for redeliveries of one change, distinct for the per-table changes of
+    /// one position (multi-table truncate), and unambiguous for any field contents.
     pub fn idempotency_key(&self) -> [u8; 16] {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(self.source_id.0.as_bytes());
-        hasher.update(&[0x00]);
-        hasher.update(self.position.as_bytes());
+        for field in [
+            self.source_id.0.as_bytes(),
+            self.namespace.as_bytes(),
+            self.table.as_bytes(),
+            self.position.as_bytes(),
+        ] {
+            let len = u32::try_from(field.len()).expect("field longer than u32::MAX bytes");
+            hasher.update(&len.to_le_bytes());
+            hasher.update(field);
+        }
         let mut out = [0u8; 16];
         out.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
         out
@@ -139,10 +148,31 @@ mod tests {
 
     #[test]
     fn idempotency_key_golden() {
-        // blake3(b"src1" ++ 0x00 ++ be(1) ++ be(0))[..16], computed independently.
+        // blake3 over u32-LE-length-prefixed "src1", "public", "users" and the 16-byte position
+        // (be(1) ++ be(0)), first 16 bytes; computed independently with Python's `blake3`.
         let key = change("src1", Position::postgres(1, 0)).idempotency_key();
         let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hex, "76deacad4059119bdddbb921e7bc852b");
+        assert_eq!(hex, "3be738d67db0037a66d822c3ef322f4e");
+    }
+
+    #[test]
+    fn idempotency_key_differs_by_table() {
+        let p = Position::postgres(5, 5);
+        let mut a = change("s", p.clone());
+        let mut b = change("s", p);
+        a.table = "a".into();
+        b.table = "b".into();
+        assert_ne!(a.idempotency_key(), b.idempotency_key());
+    }
+
+    #[test]
+    fn idempotency_key_unambiguous_with_nul() {
+        let p = Position::postgres(5, 5);
+        let mut a = change("a\0", p.clone());
+        a.namespace = "x".into();
+        let mut b = change("a", p);
+        b.namespace = "\0x".into();
+        assert_ne!(a.idempotency_key(), b.idempotency_key());
     }
 
     #[test]
@@ -184,6 +214,26 @@ mod tests {
             "010400000073726331060000007075626c696305000000757365727302000000020000000000000001050100000061"
         );
         assert_eq!(crate::partition_for(&c.group_key(), 16), 14);
+    }
+
+    #[test]
+    fn group_key_new_tags() {
+        let hex = |v: Value| -> String {
+            keyed("s", "t", vec![v])
+                .group_key()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        assert!(hex(Value::TimestampTz(1)).ends_with("0c0000000000000001"));
+        assert!(hex(Value::Time(1)).ends_with("0d0000000000000001"));
+        assert!(
+            hex(Value::TimeTz {
+                micros: 1,
+                offset_secs: -1
+            })
+            .ends_with("0e0000000000000001ffffffff")
+        );
     }
 
     #[test]

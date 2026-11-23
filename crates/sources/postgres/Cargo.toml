@@ -1,0 +1,31 @@
+[package]
+name = "walle-source-postgres"
+description = "walle Postgres source built on supabase/etl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+walle-core.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+etl.workspace = true
+etl-postgres.workspace = true
+percent-encoding.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+uuid.workspace = true
+walle-log-sql.workspace = true
+walle-testkit = { workspace = true, features = ["pg"] }
+
+[lints]
+workspace = true
