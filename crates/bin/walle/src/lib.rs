@@ -5,3 +5,5 @@ pub mod config;
 pub mod dlq;
 pub mod registry;
 pub mod run;
+pub mod sampler;
+pub mod schemas;

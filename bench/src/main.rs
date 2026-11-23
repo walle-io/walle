@@ -19,6 +19,8 @@ use tokio_util::sync::CancellationToken;
 use walle::cli::Role;
 use walle::config::Config;
 use walle::run::run;
+use walle_telemetry::Telemetry;
+use walle_telemetry::testing::MetricsCapture;
 use walle_testkit::pg::PgContainer;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -59,6 +61,51 @@ struct Args {
     /// Give up if delivery has not finished this long after the first insert.
     #[arg(long, default_value_t = 1800)]
     timeout_secs: u64,
+    /// Also print p50/p95/p99 of each pipeline stage, read from walle's own latency histograms.
+    #[arg(long)]
+    stages: bool,
+}
+
+/// Pipeline stage histograms (seconds), in pipeline order.
+const STAGES: [&str; 6] = [
+    "walle.source.receive.latency",
+    "walle.source.batch.duration",
+    "walle.log.append.duration",
+    "walle.worker.read.latency",
+    "walle.delivery.duration",
+    "walle.delivery.latency",
+];
+
+/// One stage's observation count and bucket-interpolated percentiles, in milliseconds.
+#[derive(Debug)]
+struct StageStats {
+    name: &'static str,
+    count: u64,
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+}
+
+/// Reads every stage histogram, merging all attribute series; absent stages report count 0.
+async fn read_stages(capture: &MetricsCapture) -> Vec<StageStats> {
+    let snapshot = capture.collect().await;
+    STAGES
+        .iter()
+        .map(|&name| {
+            let ms = |q: f64| {
+                snapshot
+                    .histogram_quantile(name, &[], q)
+                    .map_or(0.0, |s| s * 1000.0)
+            };
+            StageStats {
+                name,
+                count: snapshot.histogram_count(name, &[]).unwrap_or(0),
+                p50_ms: ms(0.50),
+                p95_ms: ms(0.95),
+                p99_ms: ms(0.99),
+            }
+        })
+        .collect()
 }
 
 /// Results of one run.
@@ -73,6 +120,8 @@ struct Report {
     peak_slot_lag_bytes: i64,
     /// Source WAL generated while inserting, bytes per second.
     wal_bytes_per_sec: f64,
+    /// Per-stage latencies; empty unless `--stages`.
+    stages: Vec<StageStats>,
 }
 
 impl Report {
@@ -121,6 +170,25 @@ impl Report {
             self.peak_slot_lag_bytes as f64 / self.wal_bytes_per_sec.max(1.0),
             self.wal_bytes_per_sec / (1024.0 * 1024.0)
         );
+        if !self.stages.is_empty() {
+            println!(
+                "stages (bucket-interpolated, ms; latencies run from the source commit time):"
+            );
+            for stage in &self.stages {
+                println!(
+                    "  {:<30} p50 {:>8.1}  p95 {:>8.1}  p99 {:>8.1}  n={}",
+                    stage.name, stage.p50_ms, stage.p95_ms, stage.p99_ms, stage.count
+                );
+            }
+            println!(
+                "  {:<30} p50 {:>8.1}  p95 {:>8.1}  p99 {:>8.1}  n={}",
+                "receiver commit->deliver",
+                ms(0.50),
+                ms(0.95),
+                ms(0.99),
+                self.latency_us.len()
+            );
+        }
     }
 }
 
@@ -130,10 +198,12 @@ fn rate(rows: u64, secs: f64) -> f64 {
 
 #[derive(Deserialize)]
 struct Body {
+    /// Payload version; the stubs below read the v1 shape.
+    version: u32,
     changes: Vec<ChangeStub>,
 }
 
-/// Just enough of a change to measure latency.
+/// Just enough of a payload v1 change to measure latency.
 #[derive(Deserialize)]
 struct ChangeStub {
     txn: Option<TxnStub>,
@@ -176,6 +246,7 @@ fn unix_micros() -> i64 {
 async fn decode(mut queue: mpsc::UnboundedReceiver<(i64, Vec<u8>)>, delivery: Arc<Delivery>) {
     while let Some((received_at, body)) = queue.recv().await {
         let body: Body = serde_json::from_slice(&body).expect("receiver got a valid webhook body");
+        assert_eq!(body.version, 1, "bench decodes payload v1 only");
         let mut latency = delivery.latency_us.lock().expect("lock");
         let mut count = 0;
         for change in &body.changes {
@@ -371,7 +442,16 @@ pipelines:
     let config = Config::parse_with_env(&yaml, |_| None).expect("valid config");
     let shutdown = CancellationToken::new();
     let roles = BTreeSet::from([Role::Reader, Role::Worker]);
-    let mut walle = tokio::spawn(run(config, roles, shutdown.clone()));
+    let token = shutdown.clone();
+    let capture = args.stages.then(|| Arc::new(MetricsCapture::new()));
+    let run_capture = capture.clone();
+    let mut walle = tokio::spawn(async move {
+        let telemetry = match &run_capture {
+            Some(capture) => capture.telemetry(),
+            None => Telemetry::start(None).await.expect("no-op telemetry"),
+        };
+        run(config, roles, token, &telemetry).await
+    });
 
     wait_for_active_slot(&src_url, &mut walle).await;
 
@@ -424,6 +504,10 @@ pipelines:
     decoder.abort();
 
     let log_secs = log_window_secs(&sys_url, started_wall).await;
+    let stages = match &capture {
+        Some(capture) => read_stages(capture).await,
+        None => Vec::new(),
+    };
     let latency_us = delivery.latency_us.lock().expect("lock").clone();
     Report {
         rows: args.rows,
@@ -434,6 +518,7 @@ pipelines:
         latency_us,
         peak_slot_lag_bytes: peak_lag.load(Ordering::SeqCst),
         wal_bytes_per_sec,
+        stages,
     }
 }
 
@@ -500,9 +585,22 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs Docker"]
     async fn bench_smoke() {
-        let args = Args::parse_from(["bench", "--rows", "10000", "--timeout-secs", "120"]);
+        let args = Args::parse_from([
+            "bench",
+            "--rows",
+            "10000",
+            "--timeout-secs",
+            "120",
+            "--stages",
+        ]);
         let report = run_bench(args).await;
         assert_eq!(report.delivered, 10_000);
         assert!(report.latency_us.len() == 10_000);
+        assert_eq!(report.stages.len(), STAGES.len());
+        for stage in &report.stages {
+            assert!(stage.count > 0, "no observations for {}", stage.name);
+            assert!(stage.p99_ms > 0.0, "p99 is zero for {}", stage.name);
+            assert!(stage.p50_ms <= stage.p99_ms, "p50 > p99 for {}", stage.name);
+        }
     }
 }

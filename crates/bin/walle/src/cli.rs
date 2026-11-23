@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use crate::dlq::DlqArgs;
+use crate::schemas::SchemasArgs;
 
 /// What a walle process does. One binary, any combination of roles.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -62,6 +63,8 @@ pub struct Cli {
 pub enum Command {
     /// Inspect and act on parked and dead changes.
     Dlq(DlqArgs),
+    /// Act on a source's registered table schema history.
+    Schemas(SchemasArgs),
 }
 
 impl Cli {
@@ -251,6 +254,35 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn schemas_forget_parses() {
+        use crate::schemas::SchemasAction;
+        let cli = Cli::try_parse_from([
+            "walle",
+            "schemas",
+            "forget",
+            "--source",
+            "pg",
+            "--table",
+            "public.items",
+            "--config",
+            "c.yaml",
+        ])
+        .unwrap();
+        assert_eq!(cli.config, std::path::PathBuf::from("c.yaml"));
+        let Some(Command::Schemas(args)) = cli.command else {
+            panic!("not a schemas command");
+        };
+        assert_eq!(
+            args.action,
+            SchemasAction::Forget {
+                source: "pg".into(),
+                table: "public.items".into(),
+            }
+        );
+        assert!(Cli::try_parse_from(["walle", "schemas", "forget", "--source", "pg"]).is_err());
     }
 
     #[test]

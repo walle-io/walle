@@ -24,3 +24,11 @@ pipelines:
     #   exhausted: block               # block | skip: what a dead change means for its key
     #   limits: { max_messages: 100000, max_bytes: 256MiB, max_age: null }  # max_age: dead only
     #   discard: block                 # block | old: what to do when the limits are reached
+# Metrics and traces. Omitted: telemetry is off (nothing is exported, nothing listens). See the
+# "Observability" section of the README for every metric.
+# telemetry:
+#   service_name: walle
+#   otlp: { endpoint: "http://localhost:4317", protocol: grpc, export_interval: 10s }  # grpc | http
+#   traces: { sample_ratio: 0.0 }       # 0..1; above 0 needs otlp
+#   prometheus: { listen: "127.0.0.1:9464" }   # GET /metrics
+#   sample_interval: 5s                 # gauge sampler: slot and log lag, parked usage

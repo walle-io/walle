@@ -7,6 +7,7 @@ use std::time::Duration;
 use bytesize::ByteSize;
 use serde::{Deserialize, Deserializer};
 use walle_core::sink::{DeliveryGuarantee, SinkRegistry};
+use walle_telemetry::TelemetryConfig;
 use walle_worker::{Discard, Exhausted, FailurePolicy, ParkLimits, RetryPolicy};
 
 use crate::registry::default_sink_registry;
@@ -22,6 +23,9 @@ pub struct Config {
     pub sources: Vec<SourceConfig>,
     #[serde(default)]
     pub pipelines: Vec<PipelineConfig>,
+    /// Metrics and trace export. Omitted: telemetry is off.
+    #[serde(default)]
+    pub telemetry: Option<TelemetryConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -308,6 +312,11 @@ impl Config {
         if self.log.partitions == 0 {
             return invalid("log.partitions must be greater than 0".into());
         }
+        if let Some(telemetry) = &self.telemetry
+            && let Err(why) = telemetry.validate()
+        {
+            return invalid(why.to_string());
+        }
         let mut source_ids = HashSet::new();
         for source in &self.sources {
             if !source_ids.insert(source.id.as_str()) {
@@ -493,6 +502,39 @@ pipelines:
         let err = parse("system_db: ${WALLE_NOPE}\n").unwrap_err();
         assert!(matches!(err, ConfigError::MissingEnv { .. }));
         assert!(err.to_string().contains("WALLE_NOPE"), "{err}");
+    }
+
+    #[test]
+    fn telemetry_section_parses() {
+        let yaml = format!(
+            "{MINIMAL}telemetry:
+  service_name: walle-eu
+  otlp: {{ endpoint: \"http://collector:4317\", protocol: http, export_interval: 5s }}
+  traces: {{ sample_ratio: 0.25 }}
+  prometheus: {{ listen: \"127.0.0.1:9464\" }}
+  sample_interval: 2s
+"
+        );
+        let telemetry = parse(&yaml).unwrap().telemetry.expect("telemetry parsed");
+        assert_eq!(telemetry.service_name, "walle-eu");
+        assert_eq!(telemetry.traces.sample_ratio, 0.25);
+        assert_eq!(telemetry.sample_interval, Duration::from_secs(2));
+        let otlp = telemetry.otlp.expect("otlp");
+        assert_eq!(otlp.endpoint, "http://collector:4317");
+        assert_eq!(otlp.export_interval, Duration::from_secs(5));
+        assert_eq!(telemetry.prometheus.unwrap().listen.port(), 9464);
+    }
+
+    #[test]
+    fn telemetry_omitted_is_none() {
+        assert_eq!(parse(MINIMAL).unwrap().telemetry, None);
+    }
+
+    #[test]
+    fn invalid_telemetry_is_rejected_with_the_rest_of_the_config() {
+        let yaml = format!("{MINIMAL}telemetry: {{ traces: {{ sample_ratio: 0.5 }} }}\n");
+        let error = parse(&yaml).unwrap_err().to_string();
+        assert!(error.contains("sample_ratio"), "{error}");
     }
 
     #[test]

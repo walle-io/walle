@@ -1,7 +1,8 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
-use walle_core::Change;
+use walle_core::schema::{Column, TableSchema};
 use walle_core::sink::{ErrorClass, Sink, SinkFactory};
 use walle_sink_webhook::{WebhookConfig, WebhookSink, WebhookSinkFactory};
 use walle_testkit::sink_conformance::{run_all, sample_changes};
@@ -29,10 +30,26 @@ async fn conformance() {
 }
 
 #[tokio::test]
-async fn posts_changes_json() {
+async fn body_is_payload_v1() {
     let server = server_with(200).await;
     let sink = WebhookSink::new(config(&server)).unwrap();
-    let batch = sample_changes();
+    let mut batch = sample_changes();
+    // Resolve the schema of the second change (`sample_changes` carries none).
+    batch[1].schema = Some(Arc::new(TableSchema {
+        source_id: batch[1].source_id.clone(),
+        namespace: batch[1].namespace.clone(),
+        table: batch[1].table.clone(),
+        version: 1,
+        columns: vec![Column {
+            name: "id".into(),
+            type_name: "int8".into(),
+            nullable: false,
+            key_ordinal: Some(1),
+            source: json!(null),
+        }],
+        first_position: batch[1].position.clone(),
+        last_position: batch[1].position.clone(),
+    }));
     let outcome = sink.deliver(&batch).await;
     assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
 
@@ -41,22 +58,25 @@ async fn posts_changes_json() {
     let req = &requests[0];
     assert_eq!(req.headers["content-type"], "application/json");
     let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-    // Each element is the change's own fields plus its hex idempotency key.
-    let changes: Vec<Change> = serde_json::from_value(body["changes"].clone()).unwrap();
-    assert_eq!(changes.len(), batch.len());
-    for (element, expected) in body["changes"].as_array().unwrap().iter().zip(&batch) {
+    assert_eq!(body["version"], 1);
+    let elements = body["changes"].as_array().unwrap();
+    assert_eq!(elements.len(), batch.len());
+    for (element, expected) in elements.iter().zip(&batch) {
         let hex: String = expected
             .idempotency_key()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(element["idempotency_key"], hex.as_str());
+        assert_eq!(element["table"], expected.table.as_str());
+        assert!(element["key"].is_object(), "{element}");
+        assert!(element.get("trace").is_none() && element.get("changed_cols").is_none());
     }
-    for (got, expected) in changes.iter().zip(&batch) {
-        // NaN != NaN, so compare the stable identity instead of the whole row.
-        assert_eq!(got.idempotency_key(), expected.idempotency_key());
-        assert_eq!(got.table, expected.table);
-    }
+    // Resolved names, and positional ones where no schema is known.
+    assert_eq!(elements[1]["key"], json!({"id": {"t": "int", "v": 1}}));
+    assert_eq!(elements[1]["after"], json!({"id": {"t": "int", "v": 1}}));
+    assert_eq!(elements[0]["after"], json!({"1": {"t": "int", "v": 1}}));
+    assert_eq!(elements[3]["after"]["2"]["t"], "float");
 }
 
 #[tokio::test]
@@ -268,4 +288,43 @@ async fn request_errors_do_not_leak_the_url() {
     for secret in ["secret", "s3cr3tpath"] {
         assert!(!err.message.contains(secret), "{}", err.message);
     }
+}
+
+#[tokio::test]
+async fn forwards_traceparent_header() {
+    use tracing::Instrument as _;
+    use wiremock::matchers::header_regex;
+
+    let trace = "0af7651916cd43dd8448eb211c80319c";
+    let server = MockServer::start().await;
+    // The delivery span continues the change's trace with a span of its own.
+    Mock::given(method("POST"))
+        .and(header_regex(
+            "traceparent",
+            &format!("^00-{trace}-[0-9a-f]{{16}}-01$"),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let sink = WebhookSink::new(config(&server)).unwrap();
+    let capture = walle_telemetry::testing::TraceCapture::new(1.0);
+    let _guard = tracing::subscriber::set_default(capture.subscriber());
+
+    let traceparent = format!("00-{trace}-b7ad6b7169203331-01");
+    let span = walle_telemetry::trace::deliver_span(&[&traceparent]);
+    let outcome = sink.deliver(&sample_changes()).instrument(span).await;
+    assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
+
+    // Outside any sampled span, no header is sent.
+    let plain = server_with(200).await;
+    let sink = WebhookSink::new(config(&plain)).unwrap();
+    assert!(
+        sink.deliver(&sample_changes())
+            .await
+            .iter()
+            .all(Result::is_ok)
+    );
+    let requests = plain.received_requests().await.unwrap();
+    assert!(!requests[0].headers.contains_key("traceparent"));
 }

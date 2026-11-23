@@ -1,0 +1,325 @@
+//! Gauge sampler: log lag, parked usage and replication slot statistics, recorded on a timer.
+//!
+//! The sampler only reads, never fails `run`: every error is logged (at most once a minute per
+//! subject) and the next tick tries again.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use opentelemetry::KeyValue;
+use sqlx::{Connection, PgConnection};
+use tokio_util::sync::CancellationToken;
+use walle_core::log::{ConsumerGroup, LogStore};
+use walle_core::parking::{ParkedUsage, ParkingStore};
+use walle_source_postgres::slot_stats;
+use walle_telemetry::{LogMetrics, SourceMetrics, WorkerMetrics};
+
+/// Upper bound for connecting to a source and for one slot statistics query.
+const SOURCE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Minimum time between two warnings about the same subject.
+const WARN_EVERY: Duration = Duration::from_secs(60);
+/// Every `wal_status` Postgres reports; the current one is 1, the others 0, so a status change
+/// never leaves a stale series at 1.
+const WAL_STATUSES: [&str; 4] = ["reserved", "extended", "unreserved", "lost"];
+
+/// A source whose replication slot is sampled.
+#[derive(Clone)]
+pub struct SlotTarget {
+    pub source: String,
+    pub slot: String,
+    pub connection_url: String,
+}
+
+// The connection URL carries the password, so it is never printed.
+impl std::fmt::Debug for SlotTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotTarget")
+            .field("source", &self.source)
+            .field("slot", &self.slot)
+            .field("connection_url", &"<redacted>")
+            .finish()
+    }
+}
+
+/// What the sampler reads and records into.
+pub struct SamplerContext {
+    pub log: Arc<dyn LogStore>,
+    /// Pipelines (each its own consumer group) whose log lag and parked usage are sampled.
+    pub pipelines: Vec<String>,
+    /// `None` when this process runs no workers.
+    pub parking: Option<Arc<dyn ParkingStore>>,
+    pub sources: Vec<SlotTarget>,
+    pub log_metrics: LogMetrics,
+    pub worker_metrics: WorkerMetrics,
+    pub source_metrics: SourceMetrics,
+}
+
+/// Samples every `interval` until `shutdown` fires.
+pub async fn run(ctx: SamplerContext, interval: Duration, shutdown: CancellationToken) {
+    let mut sampler = Sampler::new(ctx);
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            _ = ticker.tick() => {}
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = sampler.sample() => {}
+        }
+    }
+}
+
+struct Sampler {
+    ctx: SamplerContext,
+    /// One read-only connection per source, opened lazily and dropped on error.
+    connections: HashMap<String, PgConnection>,
+    last_warned: HashMap<String, Instant>,
+}
+
+impl Sampler {
+    fn new(ctx: SamplerContext) -> Self {
+        Self {
+            ctx,
+            connections: HashMap::new(),
+            last_warned: HashMap::new(),
+        }
+    }
+
+    async fn sample(&mut self) {
+        self.sample_log_lag().await;
+        self.sample_parked().await;
+        self.sample_slots().await;
+    }
+
+    fn warn(&mut self, subject: String, message: &str, error: &dyn std::fmt::Display) {
+        let now = Instant::now();
+        let due = self
+            .last_warned
+            .get(&subject)
+            .is_none_or(|last| now.duration_since(*last) >= WARN_EVERY);
+        if due {
+            tracing::warn!(%subject, %error, "{message}");
+            self.last_warned.insert(subject, now);
+        }
+    }
+
+    /// `end - committed` per pipeline group and partition; a group that never committed lags by
+    /// the whole partition.
+    async fn sample_log_lag(&mut self) {
+        let log = Arc::clone(&self.ctx.log);
+        for pipeline in self.ctx.pipelines.clone() {
+            let group = ConsumerGroup(pipeline.clone());
+            for partition in 0..log.partitions() {
+                let read = async {
+                    let end = log.end(partition).await?;
+                    let committed = log.committed(&group, partition).await?;
+                    Ok::<_, walle_core::log::LogError>((end, committed))
+                };
+                match read.await {
+                    Ok((end, committed)) => {
+                        let lag = end.0.saturating_sub(committed.map_or(0, |offset| offset.0));
+                        self.ctx.log_metrics.lag.record(
+                            i64::try_from(lag).unwrap_or(i64::MAX),
+                            &[
+                                KeyValue::new("group", pipeline.clone()),
+                                KeyValue::new("partition", i64::from(partition)),
+                            ],
+                        );
+                    }
+                    Err(error) => self.warn(
+                        format!("log lag {pipeline}"),
+                        "cannot sample log lag",
+                        &error,
+                    ),
+                }
+            }
+        }
+    }
+
+    async fn sample_parked(&mut self) {
+        let Some(parking) = self.ctx.parking.clone() else {
+            return;
+        };
+        for pipeline in self.ctx.pipelines.clone() {
+            match parking.stats(&pipeline).await {
+                Ok(stats) => {
+                    for (status, usage) in [("retrying", stats.retrying), ("dead", stats.dead)] {
+                        self.record_parked(&pipeline, status, usage);
+                    }
+                }
+                Err(error) => self.warn(
+                    format!("parked {pipeline}"),
+                    "cannot sample parked usage",
+                    &error,
+                ),
+            }
+        }
+    }
+
+    fn record_parked(&self, pipeline: &str, status: &'static str, usage: ParkedUsage) {
+        let attributes = [
+            KeyValue::new("pipeline", pipeline.to_owned()),
+            KeyValue::new("status", status),
+        ];
+        let metrics = &self.ctx.worker_metrics;
+        metrics.parked_messages.record(
+            i64::try_from(usage.messages).unwrap_or(i64::MAX),
+            &attributes,
+        );
+        metrics
+            .parked_bytes
+            .record(i64::try_from(usage.bytes).unwrap_or(i64::MAX), &attributes);
+    }
+
+    async fn sample_slots(&mut self) {
+        for target in self.ctx.sources.clone() {
+            if let Err(error) = self.sample_slot(&target).await {
+                // Reconnect on the next tick.
+                self.connections.remove(&target.source);
+                self.warn(
+                    format!("slot {}", target.source),
+                    "cannot sample replication slot statistics",
+                    &error,
+                );
+            }
+        }
+    }
+
+    async fn sample_slot(&mut self, target: &SlotTarget) -> Result<(), String> {
+        if !self.connections.contains_key(&target.source) {
+            let connected = tokio::time::timeout(
+                SOURCE_TIMEOUT,
+                PgConnection::connect(&target.connection_url),
+            )
+            .await
+            .map_err(|_| "connect timed out".to_owned())?
+            .map_err(|error| error.to_string())?;
+            self.connections.insert(target.source.clone(), connected);
+        }
+        let conn = self
+            .connections
+            .get_mut(&target.source)
+            .ok_or("connection missing")?;
+        let stats = tokio::time::timeout(SOURCE_TIMEOUT, slot_stats(conn, &target.slot))
+            .await
+            .map_err(|_| "slot statistics query timed out".to_owned())?
+            .map_err(|error| error.to_string())?;
+        // No slot row (first start, slot dropped): nothing to record this tick.
+        let Some(stats) = stats else {
+            return Ok(());
+        };
+        let source = [KeyValue::new("source", target.source.clone())];
+        let metrics = &self.ctx.source_metrics;
+        metrics
+            .slot_lag
+            .record(i64::try_from(stats.lag_bytes).unwrap_or(i64::MAX), &source);
+        if let Some(lag_time) = stats.lag_time {
+            metrics
+                .slot_lag_time
+                .record(lag_time.as_secs_f64(), &source);
+        }
+        if let Some(safe) = stats.safe_wal_size {
+            metrics.slot_safe_wal_size.record(safe, &source);
+        }
+        if let Some(current) = &stats.wal_status {
+            for status in WAL_STATUSES {
+                metrics.slot_wal_status.record(
+                    i64::from(status == current),
+                    &[
+                        KeyValue::new("source", target.source.clone()),
+                        KeyValue::new("status", status),
+                    ],
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use walle_core::log::{ConsumerLease, Offset, WriterLease};
+    use walle_core::parking::{NewParked, ParkedStatus};
+    use walle_telemetry::testing::MetricsCapture;
+    use walle_testkit::{MemoryLog, MemoryParking, change};
+
+    #[tokio::test]
+    async fn sampler_records_log_lag_and_parked() {
+        let capture = MetricsCapture::new();
+        let telemetry = capture.telemetry();
+        let meter = telemetry.meter();
+        let log = Arc::new(MemoryLog::new(2));
+        let writer = WriterLease {
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let batch = |lsns: &[u64]| lsns.iter().map(|&l| change("s", l, 1)).collect::<Vec<_>>();
+        log.append(&writer, 0, batch(&[1, 2, 3, 4, 5]))
+            .await
+            .unwrap();
+        log.append(&writer, 1, batch(&[6, 7])).await.unwrap();
+        let lease = ConsumerLease {
+            member: "m".into(),
+            epoch: 1,
+        };
+        log.commit(&ConsumerGroup("p1".into()), &lease, 0, Offset(2))
+            .await
+            .unwrap();
+
+        let parking = Arc::new(MemoryParking::new());
+        let parked = |offset: u64, status| NewParked {
+            partition: 0,
+            log_offset: Offset(offset),
+            group_key: bytes::Bytes::from_static(b"k"),
+            change: change("s", offset, 1),
+            status,
+            attempts: 1,
+            next_attempt_at: None,
+            last_error: None,
+        };
+        parking
+            .park(
+                "p1",
+                vec![
+                    parked(0, ParkedStatus::Retrying),
+                    parked(1, ParkedStatus::Dead),
+                    parked(2, ParkedStatus::Dead),
+                ],
+                0,
+            )
+            .await
+            .unwrap();
+
+        let mut sampler = Sampler::new(SamplerContext {
+            log: log.clone(),
+            pipelines: vec!["p1".into()],
+            parking: Some(parking),
+            sources: Vec::new(),
+            log_metrics: LogMetrics::new(&meter),
+            worker_metrics: WorkerMetrics::new(&meter),
+            source_metrics: SourceMetrics::new(&meter),
+        });
+        sampler.sample().await;
+
+        let snapshot = capture.collect().await;
+        // Partition 0: end 5, committed 2. Partition 1 never committed: lag is its whole end.
+        let lag = |partition: &str| {
+            snapshot.gauge(
+                "walle.log.lag",
+                &[("group", "p1"), ("partition", partition)],
+            )
+        };
+        assert_eq!(lag("0"), Some(3.0));
+        assert_eq!(lag("1"), Some(2.0));
+        let parked = |name: &str, status: &str| {
+            snapshot.gauge(name, &[("pipeline", "p1"), ("status", status)])
+        };
+        assert_eq!(parked("walle.parked.messages", "retrying"), Some(1.0));
+        assert_eq!(parked("walle.parked.messages", "dead"), Some(2.0));
+        assert!(parked("walle.parked.bytes", "dead").unwrap() > 0.0);
+    }
+}

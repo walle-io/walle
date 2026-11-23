@@ -8,8 +8,8 @@
 use bytes::Bytes;
 use walle_core::log::Offset;
 use walle_core::parking::{
-    Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStatus, ParkedUsage,
-    ParkingStore, Tombstone, change_bytes,
+    Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStats, ParkedStatus,
+    ParkedUsage, ParkingStore, Tombstone, change_bytes,
 };
 
 use crate::change;
@@ -511,6 +511,47 @@ pub async fn usage_counts_messages_and_bytes<S: ParkingStore>(make: impl AsyncFn
     );
 }
 
+pub async fn stats_split_by_status<S: ParkingStore>(make: impl AsyncFn() -> S) {
+    let store = make().await;
+    assert_eq!(store.stats(P).await.unwrap(), ParkedStats::default());
+
+    let (r0, r1, d) = (retrying(0, 1, "a"), retrying(1, 2, "b"), dead(2, 33, "c"));
+    let (r0b, r1b, db) = (
+        change_bytes(&r0.change),
+        change_bytes(&r1.change),
+        change_bytes(&d.change),
+    );
+    store.park(P, vec![r0, r1, d], 0).await.unwrap();
+    store.park(Q, vec![retrying(0, 4, "z")], 0).await.unwrap();
+    assert_eq!(
+        store.stats(P).await.unwrap(),
+        ParkedStats {
+            retrying: ParkedUsage {
+                messages: 2,
+                bytes: r0b + r1b
+            },
+            dead: ParkedUsage {
+                messages: 1,
+                bytes: db
+            },
+        }
+    );
+    assert_eq!(store.stats(Q).await.unwrap().dead, ParkedUsage::default());
+
+    // Failing an entry past its retries moves it between the two counts.
+    let id = find(&store, P, 1, 2).await.id;
+    store
+        .failed(id, ParkedStatus::Dead, 5, None, "boom".into(), 10)
+        .await
+        .unwrap();
+    let stats = store.stats(P).await.unwrap();
+    assert_eq!((stats.retrying.messages, stats.dead.messages), (1, 2));
+    assert_eq!(
+        stats.retrying.bytes + stats.dead.bytes,
+        store.usage(P).await.unwrap().bytes
+    );
+}
+
 pub async fn purge_oldest_tombstones_and_fits_limits<S: ParkingStore>(make: impl AsyncFn() -> S) {
     let store = make().await;
     // Parked in this order, so ids ascend with it; offsets deliberately do not.
@@ -999,6 +1040,7 @@ pub async fn run_all<S: ParkingStore>(make: impl AsyncFn() -> S) {
     due_respects_next_attempt_at(&make).await;
     failed_updates_attempts_and_schedule(&make).await;
     usage_counts_messages_and_bytes(&make).await;
+    stats_split_by_status(&make).await;
     purge_oldest_tombstones_and_fits_limits(&make).await;
     expire_dead_only_touches_old_dead(&make).await;
     expire_dead_counts_from_death_not_park(&make).await;

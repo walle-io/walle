@@ -19,6 +19,7 @@ tokio-util.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 walle = { path = "../crates/bin/walle" }
+walle-telemetry = { workspace = true, features = ["testing"] }
 walle-testkit = { workspace = true, features = ["pg"] }
 wiremock.workspace = true
 

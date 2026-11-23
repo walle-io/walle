@@ -10,15 +10,18 @@ use walle_core::SourceId;
 use walle_core::emit::{Emitter, LogEmitter};
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore, WriterLease};
 use walle_core::parking::{ParkError, ParkingStore};
+use walle_core::schema::{SchemaError, SchemaRegistry};
 use walle_core::sink::{Sink, SinkError};
 use walle_core::source::{Source, SourceError};
-use walle_log_sql::{PgLog, PgParking};
+use walle_log_sql::{PgLog, PgParking, PgSchemaRegistry};
 use walle_source_postgres::{MemoryBackpressure, PostgresSource, PostgresSourceConfig};
+use walle_telemetry::{LogMetrics, MeteredLog, SourceMetrics, Telemetry, WorkerMetrics};
 use walle_worker::{FailurePolicy, Worker, WorkerConfig, WorkerError};
 
 use crate::cli::Role;
 use crate::config::{Config, PipelineConfig};
 use crate::registry::default_sink_registry;
+use crate::sampler::{self, SamplerContext, SlotTarget};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
@@ -26,6 +29,8 @@ pub enum RunError {
     Log(#[from] LogError),
     #[error("parking store: {0}")]
     Parking(#[from] ParkError),
+    #[error("schema registry: {0}")]
+    Schema(#[from] SchemaError),
     #[error("pipeline {pipeline}: cannot build sink: {source}")]
     Sink { pipeline: String, source: SinkError },
     #[error("source {id}: {source}")]
@@ -46,10 +51,14 @@ pub enum RunError {
 ///
 /// Each pipeline receives the changes of its own source only. Spike limitation: it receives all of
 /// that source's tables.
+///
+/// `telemetry` supplies the meter every component records into; the gauge sampler runs when the
+/// config has a `telemetry` section. The caller shuts `telemetry` down after this returns.
 pub async fn run(
     config: Config,
     roles: BTreeSet<Role>,
     shutdown: CancellationToken,
+    telemetry: &Telemetry,
 ) -> Result<(), RunError> {
     for role in &roles {
         if !matches!(role, Role::Reader | Role::Worker) {
@@ -89,10 +98,18 @@ pub async fn run(
     } else {
         None
     };
-    let log: Arc<dyn LogStore> = Arc::new(pg_log);
+    // One registry for both roles: readers register schemas, workers resolve them.
+    let schemas: Arc<dyn SchemaRegistry> =
+        Arc::new(PgSchemaRegistry::from_pool(pg_log.pool().clone()).await?);
+    let meter = telemetry.meter();
+    let log_metrics = LogMetrics::new(&meter);
+    let source_metrics = SourceMetrics::new(&meter);
+    let worker_metrics = WorkerMetrics::new(&meter);
+    let log: Arc<dyn LogStore> = Arc::new(MeteredLog::new(Arc::new(pg_log), log_metrics.clone()));
     let epoch = unix_millis();
     let stop = shutdown.child_token();
     let mut tasks: JoinSet<(String, Result<(), RunError>)> = JoinSet::new();
+    let mut slot_targets = Vec::new();
 
     if run_readers {
         for source in &config.sources {
@@ -104,17 +121,26 @@ pub async fn run(
                     epoch,
                 },
             ));
-            let reader = PostgresSource::new(PostgresSourceConfig {
-                source_id: SourceId(id.clone()),
+            let reader = PostgresSource::new(
+                PostgresSourceConfig {
+                    source_id: SourceId(id.clone()),
+                    connection_url: source.connection.clone(),
+                    publication: source.publication.clone(),
+                    system_db_url: config.system_db.clone(),
+                    pipeline_id: id.clone(),
+                    batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
+                    memory_backpressure: source.memory_backpressure.map(|m| MemoryBackpressure {
+                        pause_ratio: m.pause_ratio,
+                        resume_ratio: m.resume_ratio,
+                    }),
+                },
+                Arc::clone(&schemas),
+            )
+            .with_metrics(source_metrics.clone());
+            slot_targets.push(SlotTarget {
+                source: id.clone(),
+                slot: reader.slot_name(),
                 connection_url: source.connection.clone(),
-                publication: source.publication.clone(),
-                system_db_url: config.system_db.clone(),
-                pipeline_id: id.clone(),
-                batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
-                memory_backpressure: source.memory_backpressure.map(|m| MemoryBackpressure {
-                    pause_ratio: m.pause_ratio,
-                    resume_ratio: m.resume_ratio,
-                }),
             });
             let stop = stop.clone();
             tasks.spawn(async move {
@@ -131,18 +157,23 @@ pub async fn run(
         }
     }
 
+    let mut sampled_pipelines = Vec::new();
+    let sampled_parking = parking.clone();
     if let Some(parking) = parking {
         for (pipeline, sink, per_message_outcome) in sinks {
             let pipeline_id = pipeline.id.clone();
             let worker = Worker::new(
                 Arc::clone(&log),
                 Arc::clone(&parking),
+                Arc::clone(&schemas),
                 sink,
                 WorkerConfig {
                     per_message_outcome,
                     ..worker_config(pipeline, log.partitions(), epoch)
                 },
-            );
+            )
+            .with_metrics(worker_metrics.clone());
+            sampled_pipelines.push(pipeline_id.clone());
             let stop = stop.clone();
             tasks.spawn(async move {
                 tracing::info!(pipeline = %pipeline_id, "worker starting");
@@ -155,7 +186,28 @@ pub async fn run(
         }
     }
 
-    supervise(tasks, stop, shutdown).await
+    // The sampler is best effort: it is not supervised, and stops with the rest.
+    let sampler = config.telemetry.is_some().then(|| {
+        tokio::spawn(sampler::run(
+            SamplerContext {
+                log: Arc::clone(&log),
+                pipelines: sampled_pipelines,
+                parking: sampled_parking,
+                sources: slot_targets,
+                log_metrics,
+                worker_metrics,
+                source_metrics,
+            },
+            telemetry.sample_interval(),
+            stop.clone(),
+        ))
+    });
+    let result = supervise(tasks, stop.clone(), shutdown).await;
+    stop.cancel();
+    if let Some(sampler) = sampler {
+        let _ = sampler.await;
+    }
+    result
 }
 
 /// Wait for all `tasks`. The first failure cancels `stop` (so the others wind down) and is the
@@ -189,6 +241,7 @@ fn worker_config(pipeline: &PipelineConfig, partitions: u32, epoch: u64) -> Work
     WorkerConfig {
         source: Some(SourceId(pipeline.source.clone())),
         delivery: pipeline.sink.delivery,
+        sink_kind: pipeline.sink.kind.clone(),
         failure: FailurePolicy::from(&pipeline.on_failure),
         ..WorkerConfig::new(
             pipeline.id.clone(),

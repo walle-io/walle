@@ -1,11 +1,13 @@
 //! Webhook sink: one HTTP POST per delivered batch.
 //!
-//! The body is `{"changes": [...]}`: each element is the change's JSON fields plus
-//! `"idempotency_key"`, the lowercase hex of `Change::idempotency_key()` (32 characters), which is
-//! the same on every redelivery of that change. Rows are positional (schema column order); column
-//! names are not sent yet. The `idempotency-key` header is the hex blake3 digest of the batch's
-//! per-change idempotency keys in order, so redelivering the same batch repeats the key.
+//! The body is payload v1: `{"version": 1, "changes": [...]}`, each element a
+//! [`ChangeV1`](walle_core::payload::ChangeV1) (rows as objects keyed by column name, plus
+//! `"idempotency_key"`, the lowercase hex of `Change::idempotency_key()`, which is the same on
+//! every redelivery of that change). The `idempotency-key` header is the hex blake3 digest of the
+//! batch's per-change idempotency keys in order, so redelivering the same batch repeats the key.
 //! The outcome is all-Ok or all-Err with one class; there is no per-change result over HTTP.
+//! Inside a sampled trace (the worker's delivery span), the W3C `traceparent` header continues
+//! it at the receiver.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -15,14 +17,17 @@ use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use walle_core::Change;
+use walle_core::payload::ChangeV1;
 use walle_core::sink::{
     BatchOutcome, DeliveryGuarantee, Sink, SinkCapabilities, SinkError, SinkFactory,
 };
+use walle_telemetry::trace::current_traceparent;
 
 /// Bytes of a failing response body kept in a `Fatal` error message.
 const ERROR_BODY_LIMIT: usize = 512;
 
 const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+const TRACEPARENT_HEADER: &str = "traceparent";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,34 +45,8 @@ fn default_timeout_ms() -> u64 {
 
 #[derive(Serialize)]
 struct Body<'a> {
-    changes: Vec<Element<'a>>,
-}
-
-/// One change with its idempotency key alongside its own fields.
-#[derive(Serialize)]
-struct Element<'a> {
-    idempotency_key: String,
-    #[serde(flatten)]
-    change: &'a Change,
-}
-
-impl<'a> Element<'a> {
-    fn new(change: &'a Change) -> Self {
-        Self {
-            idempotency_key: hex(&change.idempotency_key()),
-            change,
-        }
-    }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        })
+    version: u32,
+    changes: Vec<ChangeV1<'a>>,
 }
 
 pub struct WebhookSink {
@@ -123,15 +102,20 @@ impl WebhookSink {
         }
         let key = hasher.finalize().to_hex();
 
-        let response = self
+        let mut request = self
             .client
             .post(self.url.clone())
             .headers(self.headers.clone())
             .header(IDEMPOTENCY_KEY_HEADER, key.as_str())
-            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_TYPE, "application/json");
+        if let Some(traceparent) = current_traceparent() {
+            request = request.header(TRACEPARENT_HEADER, traceparent);
+        }
+        let response = request
             .body(
                 serde_json::to_vec(&Body {
-                    changes: batch.iter().map(Element::new).collect(),
+                    version: 1,
+                    changes: batch.iter().map(ChangeV1).collect(),
                 })
                 .map_err(|e| SinkError::fatal(format!("serialize batch: {e}")))?,
             )

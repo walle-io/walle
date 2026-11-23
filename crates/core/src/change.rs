@@ -1,10 +1,12 @@
 //! The canonical change envelope.
 
 use std::fmt;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
+use crate::schema::TableSchema;
 use crate::{Position, Value};
 
 /// Stable identifier of a configured source.
@@ -81,6 +83,13 @@ pub struct Change {
     pub txn: Option<Txn>,
     pub origin: Origin,
     pub message: Option<LogicalMessage>,
+    /// The table schema at `schema_version`, resolved by the worker. Never stored in the log or
+    /// in parked rows.
+    #[serde(skip)]
+    pub schema: Option<Arc<TableSchema>>,
+    /// W3C `traceparent`, set only on sampled changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<String>,
 }
 
 impl Change {
@@ -143,6 +152,8 @@ mod tests {
                 prefix: "p".into(),
                 content: Bytes::from_static(b"\x01"),
             }),
+            schema: None,
+            trace: None,
         }
     }
 
@@ -281,6 +292,45 @@ mod tests {
             keyed("s", "t", vec![Value::Float(-0.0)]).group_key(),
             keyed("s", "t", vec![Value::Float(0.0)]).group_key()
         );
+    }
+
+    #[test]
+    fn change_json_omits_schema_and_absent_trace() {
+        let mut c = change("src1", Position::postgres(10, 2));
+        c.schema = Some(Arc::new(TableSchema {
+            source_id: SourceId::from("src1"),
+            namespace: "public".into(),
+            table: "users".into(),
+            version: 3,
+            columns: vec![],
+            first_position: Position::postgres(1, 0),
+            last_position: Position::postgres(1, 0),
+        }));
+        let value = serde_json::to_value(&c).unwrap();
+        let obj = value.as_object().unwrap();
+        assert!(!obj.contains_key("schema"));
+        assert!(!obj.contains_key("trace"));
+        let back: Change = serde_json::from_value(value).unwrap();
+        assert_eq!(back.schema, None);
+    }
+
+    #[test]
+    fn trace_roundtrips_when_set() {
+        let mut c = change("src1", Position::postgres(10, 2));
+        c.trace = Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".into());
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(json.contains("\"trace\""));
+        let back: Change = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn idempotency_key_ignores_trace() {
+        let a = change("src1", Position::postgres(10, 2));
+        let mut b = a.clone();
+        b.trace = Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".into());
+        assert_eq!(a.idempotency_key(), b.idempotency_key());
+        assert_eq!(a.group_key(), b.group_key());
     }
 
     #[test]

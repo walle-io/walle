@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::sync::Mutex;
 use walle_core::parking::{
-    Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStatus, ParkedUsage,
-    ParkingStore, Tombstone, change_bytes,
+    Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStats, ParkedStatus,
+    ParkedUsage, ParkingStore, Tombstone, change_bytes,
 };
 
 /// In-memory `ParkingStore` for tests. Not durable.
@@ -59,6 +59,19 @@ impl State {
                 messages: u.messages + 1,
                 bytes: u.bytes + e.bytes,
             })
+    }
+
+    fn stats(&self, pipeline: &str) -> ParkedStats {
+        let mut stats = ParkedStats::default();
+        for e in self.entries.values().filter(|e| e.pipeline == pipeline) {
+            let usage = match e.status {
+                ParkedStatus::Retrying => &mut stats.retrying,
+                ParkedStatus::Dead => &mut stats.dead,
+            };
+            usage.messages += 1;
+            usage.bytes += e.bytes;
+        }
+        stats
     }
 
     /// The entries of each key in `partition` that count under `blocking` (see
@@ -236,6 +249,10 @@ impl ParkingStore for MemoryParking {
 
     async fn usage(&self, pipeline: &str) -> Result<ParkedUsage, ParkError> {
         Ok(self.state.lock().await.usage(pipeline))
+    }
+
+    async fn stats(&self, pipeline: &str) -> Result<ParkedStats, ParkError> {
+        Ok(self.state.lock().await.stats(pipeline))
     }
 
     async fn purge_oldest(

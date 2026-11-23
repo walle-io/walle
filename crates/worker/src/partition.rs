@@ -9,14 +9,19 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 use walle_core::Change;
 use walle_core::log::{LogError, LogStore, Offset};
 use walle_core::parking::{
     Blocking, NewParked, ParkError, Parked, ParkedStatus, ParkingStore, Tombstone, change_bytes,
 };
-use walle_core::sink::{DeliveryGuarantee, ErrorClass, Sink, SinkError};
+use walle_core::schema::SchemaError;
+use walle_core::sink::{BatchOutcome, DeliveryGuarantee, ErrorClass, Sink, SinkError};
+use walle_telemetry::trace::deliver_span;
 
 use crate::policy::{Clock, Discard, INFRA_RETRY, Jitter, backoff, micros};
+use crate::recorder::{Outcome, Reason, Recorder};
+use crate::schemas::SchemaCache;
 use crate::{WorkerConfig, WorkerError};
 
 /// Longest an idle (or held-back) partition sleeps before checking the log and the parked store
@@ -57,6 +62,14 @@ impl From<LogError> for Interrupt {
     }
 }
 
+impl From<SchemaError> for Interrupt {
+    fn from(e: SchemaError) -> Self {
+        match e {
+            SchemaError::Backend(e) => Self::Transient(format!("schema registry: {e}")),
+        }
+    }
+}
+
 impl From<ParkError> for Interrupt {
     fn from(e: ParkError) -> Self {
         match e {
@@ -82,6 +95,17 @@ enum Attempt {
     NotAttempted,
 }
 
+impl Attempt {
+    /// `None` for a change that was never sent.
+    fn outcome(&self) -> Option<Outcome> {
+        match self {
+            Self::Delivered => Some(Outcome::Ok),
+            Self::Failed(e) => Some(Outcome::failed(e)),
+            Self::NotAttempted => None,
+        }
+    }
+}
+
 impl From<Result<(), SinkError>> for Attempt {
     fn from(result: Result<(), SinkError>) -> Self {
         match result {
@@ -101,6 +125,7 @@ struct Wanted {
 pub(crate) struct PartitionWorker {
     log: Arc<dyn LogStore>,
     parking: Arc<dyn ParkingStore>,
+    schemas: Arc<SchemaCache>,
     sink: Arc<dyn Sink>,
     config: WorkerConfig,
     partition: u32,
@@ -117,6 +142,16 @@ pub(crate) struct PartitionWorker {
     failures: u32,
     /// Consecutive held-back ticks, for backoff.
     stalls: u32,
+    recorder: Recorder,
+    /// Whether a `discard: block` stall episode is open (counted once, however many ticks).
+    stalled: bool,
+}
+
+impl Drop for PartitionWorker {
+    fn drop(&mut self) {
+        // A partition that stops while stalled must not leave the gauge up.
+        self.set_stalled(false);
+    }
 }
 
 impl PartitionWorker {
@@ -124,17 +159,20 @@ impl PartitionWorker {
     pub(crate) fn new(
         log: Arc<dyn LogStore>,
         parking: Arc<dyn ParkingStore>,
+        schemas: Arc<SchemaCache>,
         sink: Arc<dyn Sink>,
         config: WorkerConfig,
         partition: u32,
         shutdown: CancellationToken,
         clock: Clock,
         jitter: Jitter,
+        recorder: Recorder,
     ) -> Self {
         let blocking = config.failure.exhausted.blocking();
         Self {
             log,
             parking,
+            schemas,
             sink,
             config,
             partition,
@@ -148,6 +186,8 @@ impl PartitionWorker {
             last_limit_warning: None,
             failures: 0,
             stalls: 0,
+            recorder,
+            stalled: false,
         }
     }
 
@@ -199,9 +239,7 @@ impl PartitionWorker {
             if !room? {
                 return Ok(Step::Stalled);
             }
-            self.parking
-                .park(&self.config.pipeline, park, (self.clock)())
-                .await?;
+            self.park(park).await?;
             self.held = None;
             self.commit(from, commit_to).await?;
             return Ok(Step::Busy);
@@ -228,6 +266,7 @@ impl PartitionWorker {
             .expire_dead(&self.config.pipeline, before, now)
             .await?;
         self.last_expiry = Some(now);
+        self.recorder.tombstones(Reason::Expired, expired);
         if expired > 0 {
             tracing::info!(partition = self.partition, expired, "expired dead changes");
         }
@@ -279,8 +318,9 @@ impl PartitionWorker {
             )
             .await?;
         let due: Vec<&Parked> = runs.iter().flatten().collect();
-        let changes: Vec<Change> = due.iter().map(|e| e.change.clone()).collect();
+        let mut changes: Vec<Change> = due.iter().map(|e| e.change.clone()).collect();
         let keys: Vec<Bytes> = due.iter().map(|e| e.group_key.clone()).collect();
+        self.schemas.resolve(&mut changes).await?;
         let mut outcome = self
             .deliver(&changes, &keys, first_offset)
             .await?
@@ -296,9 +336,11 @@ impl PartitionWorker {
                     Attempt::NotAttempted => continue,
                     Attempt::Delivered => {
                         delivered_any = true;
+                        self.recorder.retry(Outcome::Ok);
                         (self.parking.delivered(entry.id).await, false)
                     }
                     Attempt::Failed(error) => {
+                        self.recorder.retry(Outcome::failed(&error));
                         let attempts = entry.attempts.saturating_add(1);
                         let (status, next) = self.after_failure(&error, attempts, now);
                         tracing::debug!(
@@ -376,8 +418,10 @@ impl PartitionWorker {
                 .collect();
             let mut outcome: HashMap<Offset, Attempt> = HashMap::new();
             if let Some(first) = send.first() {
-                let changes: Vec<Change> = send.iter().map(|w| w.change.clone()).collect();
+                let mut changes: Vec<Change> = send.iter().map(|w| w.change.clone()).collect();
                 let keys: Vec<Bytes> = send.iter().map(|w| w.key.clone()).collect();
+                self.schemas.resolve(&mut changes).await?;
+                self.recorder.read(&changes);
                 let results = self.deliver(&changes, &keys, first.offset).await?;
                 outcome.extend(send.iter().map(|w| w.offset).zip(results));
             }
@@ -434,9 +478,7 @@ impl PartitionWorker {
                 });
                 return Ok(Step::Stalled);
             }
-            self.parking
-                .park(&self.config.pipeline, park, (self.clock)())
-                .await?;
+            self.park(park).await?;
         }
         self.commit(from, read_end).await?;
         Ok(Step::Busy)
@@ -453,6 +495,10 @@ impl PartitionWorker {
         };
         let read_end = Offset(last.offset.0 + 1);
         let wanted = self.wanted(entries);
+        // Resolved before the commit: an error after it would lose the batch.
+        let mut changes: Vec<Change> = wanted.iter().map(|w| w.change.clone()).collect();
+        self.schemas.resolve(&mut changes).await?;
+        self.recorder.read(&changes);
         if !self.commit_before_delivery(*from, read_end).await? {
             return Ok(Step::Busy); // shutdown
         }
@@ -461,8 +507,7 @@ impl PartitionWorker {
             return Ok(Step::Busy);
         };
 
-        let changes: Vec<Change> = wanted.iter().map(|w| w.change.clone()).collect();
-        let outcome = self.sink.deliver(&changes).await;
+        let outcome = self.call_sink(&changes).await;
         let now = (self.clock)();
         let stone = |w: &Wanted| Tombstone {
             pipeline: self.config.pipeline.clone(),
@@ -482,6 +527,8 @@ impl PartitionWorker {
                 changes.len(),
             )));
         }
+        self.recorder
+            .deliveries(&changes, outcome.iter().map(|r| Some(Outcome::of(r))));
         let stones: Vec<Tombstone> = wanted
             .iter()
             .zip(&outcome)
@@ -547,7 +594,11 @@ impl PartitionWorker {
         let mut attempt = 0;
         loop {
             match self.parking.tombstone(stones.clone()).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.recorder
+                        .tombstones(Reason::AtMostOnceFailed, stones.len() as u64);
+                    return Ok(());
+                }
                 Err(ParkError::Backend(error)) => {
                     tracing::warn!(partition = self.partition, %error, "writing tombstones failed, retrying");
                 }
@@ -627,7 +678,34 @@ impl PartitionWorker {
         keys: &[Bytes],
         first_offset: Offset,
     ) -> Result<Vec<Attempt>, Interrupt> {
-        let outcome = self.sink.deliver(changes).await;
+        let attempts = self.deliver_split(changes, keys, first_offset).await?;
+        self.recorder
+            .deliveries(changes, attempts.iter().map(Attempt::outcome));
+        Ok(attempts)
+    }
+
+    /// One timed sink call, in a `walle.deliver` span continuing the batch's sampled traces.
+    async fn call_sink(&self, batch: &[Change]) -> BatchOutcome {
+        let started = Instant::now();
+        // Empty (no allocation) unless some change was sampled.
+        let traces: Vec<&str> = batch.iter().filter_map(|c| c.trace.as_deref()).collect();
+        let span = deliver_span(&traces);
+        if !span.is_none() {
+            span.record("pipeline", self.config.pipeline.as_str());
+            span.record("changes", batch.len());
+        }
+        let outcome = self.sink.deliver(batch).instrument(span).await;
+        self.recorder.call(started.elapsed().as_secs_f64());
+        outcome
+    }
+
+    async fn deliver_split(
+        &self,
+        changes: &[Change],
+        keys: &[Bytes],
+        first_offset: Offset,
+    ) -> Result<Vec<Attempt>, Interrupt> {
+        let outcome = self.call_sink(changes).await;
         if outcome.len() != changes.len() {
             return Err(Interrupt::Stop(self.wrong_length(
                 first_offset,
@@ -660,7 +738,7 @@ impl PartitionWorker {
                 continue;
             }
             let batch: Vec<Change> = run.iter().map(|&i| changes[i].clone()).collect();
-            let results = self.sink.deliver(&batch).await;
+            let results = self.call_sink(&batch).await;
             if results.len() != batch.len() {
                 return Err(Interrupt::Stop(self.wrong_length(
                     first_offset,
@@ -694,6 +772,37 @@ impl PartitionWorker {
     /// which alone exceed a limit are admitted once the store is empty (so the partition always
     /// makes progress).
     async fn make_room(&mut self, entries: &[NewParked]) -> Result<bool, Interrupt> {
+        let room = self.check_room(entries).await;
+        if let Ok(room) = &room {
+            self.set_stalled(!room);
+        }
+        room
+    }
+
+    /// Open or close the stall episode: counted once when it opens, not on every held-back tick.
+    fn set_stalled(&mut self, stalled: bool) {
+        if self.stalled != stalled {
+            self.stalled = stalled;
+            self.recorder.stalled(stalled);
+        }
+    }
+
+    /// Park `entries`, recording them by status.
+    async fn park(&self, entries: Vec<NewParked>) -> Result<(), Interrupt> {
+        let retrying = entries
+            .iter()
+            .filter(|e| e.status == ParkedStatus::Retrying)
+            .count();
+        let dead = entries.len() - retrying;
+        self.parking
+            .park(&self.config.pipeline, entries, (self.clock)())
+            .await?;
+        self.recorder.parked(ParkedStatus::Retrying, retrying);
+        self.recorder.parked(ParkedStatus::Dead, dead);
+        Ok(())
+    }
+
+    async fn check_room(&mut self, entries: &[NewParked]) -> Result<bool, Interrupt> {
         let limits = self.config.failure.limits;
         let messages = entries.len() as u64;
         let bytes: u64 = entries.iter().map(|e| change_bytes(&e.change)).sum();
@@ -738,6 +847,7 @@ impl PartitionWorker {
                         (self.clock)(),
                     )
                     .await?;
+                self.recorder.tombstones(Reason::DiscardedOld, purged);
                 tracing::warn!(
                     partition = self.partition,
                     purged,

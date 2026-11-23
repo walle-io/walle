@@ -9,21 +9,29 @@
 //! keeps blocking its key). Under `at_most_once` the offset is committed before delivery and
 //! failures are only tombstoned.
 //!
+//! Before delivery every change gets its table schema from the schema registry (`schemas`).
+//!
 //! A worker configured with a source delivers only that source's changes and commits past the
 //! others' (partitions are shared by all sources).
 
 mod partition;
 mod policy;
+mod recorder;
+pub mod schemas;
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use opentelemetry::metrics::MeterProvider as _;
+use opentelemetry::metrics::noop::NoopMeterProvider;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use walle_core::SourceId;
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore};
 use walle_core::parking::{ParkError, ParkingStore};
+use walle_core::schema::SchemaRegistry;
 use walle_core::sink::{DeliveryGuarantee, Sink};
+use walle_telemetry::WorkerMetrics;
 
 pub use policy::{
     Clock, Discard, Exhausted, FailurePolicy, INFRA_RETRY, ParkLimits, RetryPolicy, backoff,
@@ -32,6 +40,8 @@ pub use policy::{
 
 use partition::PartitionWorker;
 use policy::Jitter;
+use recorder::Recorder;
+use schemas::SchemaCache;
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -51,6 +61,8 @@ pub struct WorkerConfig {
     /// When `false`, a failed batch holding several keys is redelivered one key at a time so only
     /// the keys that really fail are parked.
     pub per_message_outcome: bool,
+    /// The sink kind, as the `sink` attribute of the delivery metrics.
+    pub sink_kind: String,
 }
 
 impl WorkerConfig {
@@ -74,6 +86,7 @@ impl WorkerConfig {
             delivery: DeliveryGuarantee::AtLeastOnce,
             failure: FailurePolicy::default(),
             per_message_outcome: true,
+            sink_kind: "unknown".into(),
         }
     }
 }
@@ -100,16 +113,19 @@ pub enum WorkerError {
 pub struct Worker {
     log: Arc<dyn LogStore>,
     parking: Arc<dyn ParkingStore>,
+    schemas: Arc<SchemaCache>,
     sink: Arc<dyn Sink>,
     config: WorkerConfig,
     clock: Clock,
     jitter_seed: u64,
+    metrics: WorkerMetrics,
 }
 
 impl Worker {
     pub fn new(
         log: Arc<dyn LogStore>,
         parking: Arc<dyn ParkingStore>,
+        schemas: Arc<dyn SchemaRegistry>,
         sink: Arc<dyn Sink>,
         config: WorkerConfig,
     ) -> Self {
@@ -119,11 +135,19 @@ impl Worker {
         Self {
             log,
             parking,
+            schemas: Arc::new(SchemaCache::new(schemas)),
             sink,
             config,
             clock: system_clock(),
             jitter_seed,
+            metrics: WorkerMetrics::new(&NoopMeterProvider::new().meter("walle")),
         }
+    }
+
+    /// Record into `metrics` instead of the default no-op meter.
+    pub fn with_metrics(mut self, metrics: WorkerMetrics) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// Use `clock` instead of the system clock for parking times (`now`, due times, expiry).
@@ -150,12 +174,18 @@ impl Worker {
             let partition_worker = PartitionWorker::new(
                 Arc::clone(&self.log),
                 Arc::clone(&self.parking),
+                Arc::clone(&self.schemas),
                 Arc::clone(&self.sink),
                 self.config.clone(),
                 partition,
                 shutdown.clone(),
                 Arc::clone(&self.clock),
                 Jitter::new(self.jitter_seed ^ u64::from(partition).wrapping_mul(0x9E37_79B9)),
+                Recorder::new(
+                    self.metrics.clone(),
+                    &self.config.pipeline,
+                    &self.config.sink_kind,
+                ),
             );
             tasks.spawn(partition_worker.run());
         }

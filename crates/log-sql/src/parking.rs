@@ -25,8 +25,8 @@ use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::{Connection, Row};
 use walle_core::log::Offset;
 use walle_core::parking::{
-    Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStatus, ParkedUsage,
-    ParkingStore, Tombstone, change_bytes,
+    Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStats, ParkedStatus,
+    ParkedUsage, ParkingStore, Tombstone, change_bytes,
 };
 
 use crate::postgres::migrate;
@@ -432,6 +432,34 @@ impl ParkingStore for PgParking {
             messages: messages as u64,
             bytes: bytes as u64,
         })
+    }
+
+    async fn stats(&self, pipeline: &str) -> Result<ParkedStats, ParkError> {
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT status, count(*), coalesce(sum(bytes), 0)::bigint FROM walle.parked \
+             WHERE pipeline = $1 GROUP BY status",
+        )
+        .bind(pipeline)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        let mut stats = ParkedStats::default();
+        for (status, messages, bytes) in rows {
+            let usage = ParkedUsage {
+                messages: messages as u64,
+                bytes: bytes as u64,
+            };
+            match status.as_str() {
+                "retrying" => stats.retrying = usage,
+                "dead" => stats.dead = usage,
+                other => {
+                    return Err(ParkError::Backend(
+                        format!("unknown parked status {other:?}").into(),
+                    ));
+                }
+            }
+        }
+        Ok(stats)
     }
 
     async fn purge_oldest(

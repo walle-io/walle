@@ -10,7 +10,7 @@ use etl::{
     event::{BeginEvent, Event},
     schema::{IdentityType, ReplicatedTableSchema},
 };
-use walle_core::{Change, Op, Origin, Position, Row, SourceId, Txn, Value};
+use walle_core::{Change, Op, Origin, Position, Row, SourceId, Txn, Value, schema::Column};
 
 /// Microseconds between the Unix epoch and the Postgres epoch (2000-01-01).
 const PG_EPOCH_OFFSET_MICROS: i64 = 946_684_800_000_000;
@@ -262,26 +262,62 @@ fn base_change(
         }),
         origin: Origin::Stream,
         message: None,
+        schema: None,
+        trace: None,
     }
 }
 
-/// Convert an etl event into a walle change.
+/// Convert an etl event into walle changes, each paired with the schema it was decoded with.
 ///
 /// Insert, update and delete yield one change. A `Truncate` yields one change per truncated table,
 /// in order; all share the event's position, so their idempotency keys (source + position) are
 /// equal while their group keys differ. `Begin`, `Commit` and `Relation` yield nothing.
-pub fn event_to_changes(event: &Event, ctx: &ChangeContext) -> Vec<Change> {
+pub fn event_to_changes<'a>(
+    event: &'a Event,
+    ctx: &ChangeContext,
+) -> Vec<(Change, &'a ReplicatedTableSchema)> {
     match event {
         Event::Truncate(e) => e
             .truncated_tables
             .iter()
-            .map(|schema| base_change(Op::Truncate, schema, e.commit_lsn.into(), e.tx_ordinal, ctx))
+            .map(|schema| {
+                let change =
+                    base_change(Op::Truncate, schema, e.commit_lsn.into(), e.tx_ordinal, ctx);
+                (change, schema)
+            })
             .collect(),
         other => row_event_to_change(other, ctx).into_iter().collect(),
     }
 }
 
-fn row_event_to_change(event: &Event, ctx: &ChangeContext) -> Option<Change> {
+/// The replicated columns of `schema` (those selected by the `RELATION` mask), in row order, as
+/// registered in the schema history. `key_ordinal` follows the canonical key rule of `change.key`.
+pub fn schema_columns(schema: &ReplicatedTableSchema) -> Vec<Column> {
+    let key_positions = KeyPlan::of(schema).full;
+    schema
+        .column_schemas()
+        .enumerate()
+        .map(|(idx, c)| Column {
+            name: c.name.clone(),
+            type_name: c.typ.name().to_owned(),
+            nullable: c.nullable,
+            key_ordinal: key_positions
+                .iter()
+                .position(|&p| p == idx)
+                .and_then(|i| u16::try_from(i + 1).ok()),
+            source: serde_json::json!({
+                "attnum": c.ordinal_position,
+                "type_oid": c.typ.oid(),
+                "typmod": c.modifier,
+            }),
+        })
+        .collect()
+}
+
+fn row_event_to_change<'a>(
+    event: &'a Event,
+    ctx: &ChangeContext,
+) -> Option<(Change, &'a ReplicatedTableSchema)> {
     match event {
         Event::Begin(_) | Event::Commit(_) | Event::Relation(_) | Event::Truncate(_) => None,
         Event::Insert(e) => {
@@ -289,7 +325,7 @@ fn row_event_to_change(event: &Event, ctx: &ChangeContext) -> Option<Change> {
             let mut c = base_change(Op::Insert, schema, e.commit_lsn.into(), e.tx_ordinal, ctx);
             c.key = pick(e.table_row.values(), &KeyPlan::of(schema).full);
             c.after = Some(to_row(&e.table_row));
-            Some(c)
+            Some((c, schema))
         }
         Event::Update(e) => {
             let schema = &e.replicated_table_schema;
@@ -320,7 +356,7 @@ fn row_event_to_change(event: &Event, ctx: &ChangeContext) -> Option<Change> {
             if let Some(OldTableRow::Full(old)) = &e.old_table_row {
                 c.before = Some(to_row(old));
             }
-            Some(c)
+            Some((c, schema))
         }
         Event::Delete(e) => {
             let schema = &e.replicated_table_schema;
@@ -335,7 +371,7 @@ fn row_event_to_change(event: &Event, ctx: &ChangeContext) -> Option<Change> {
                 }
                 None => {}
             }
-            Some(c)
+            Some((c, schema))
         }
     }
 }
@@ -376,7 +412,7 @@ mod tests {
     fn one(event: &Event) -> Change {
         let mut changes = event_to_changes(event, &ctx());
         assert_eq!(changes.len(), 1);
-        changes.remove(0)
+        changes.remove(0).0
     }
 
     fn ctx() -> ChangeContext {
@@ -590,7 +626,7 @@ mod tests {
             },
         );
         assert_eq!(cs.len(), 1);
-        let c = cs.remove(0);
+        let c = cs.remove(0).0;
         assert_eq!(c.op, Op::Insert);
         assert_eq!(c.namespace, "public");
         assert_eq!(c.table, "users");
@@ -767,7 +803,14 @@ mod tests {
             options: 0,
             truncated_tables: vec![schema(), other],
         });
-        let changes = event_to_changes(&event, &ctx());
+        let pairs = event_to_changes(&event, &ctx());
+        // Each change is paired with its own table's schema.
+        let schema_names: Vec<_> = pairs
+            .iter()
+            .map(|(_, s)| (s.name().schema.as_str(), s.name().name.as_str()))
+            .collect();
+        assert_eq!(schema_names, [("public", "users"), ("app", "orders")]);
+        let changes: Vec<Change> = pairs.into_iter().map(|(c, _)| c).collect();
         let names: Vec<_> = changes
             .iter()
             .map(|c| (c.namespace.as_str(), c.table.as_str()))
@@ -904,9 +947,63 @@ mod tests {
                 table_row: row(vec![Cell::I64(1), Cell::Null, Cell::Null]),
             })
         };
-        let a = event_to_changes(&mk(1), &ctx).remove(0).txn.unwrap();
-        let b = event_to_changes(&mk(2), &ctx).remove(0).txn.unwrap();
+        let a = event_to_changes(&mk(1), &ctx).remove(0).0.txn.unwrap();
+        let b = event_to_changes(&mk(2), &ctx).remove(0).0.txn.unwrap();
         assert_eq!((a.seq, b.seq), (1, 2));
         assert_eq!((a.id, a.commit_ts, b.id, b.commit_ts), (5, 77, 5, 77));
+    }
+
+    #[test]
+    fn schema_columns_follow_relation_mask() {
+        let table = TableSchema::new(
+            TableId::new(7),
+            TableName::new("public".to_owned(), "t".to_owned()),
+            vec![
+                ColumnSchema::new("b".to_owned(), Type::TEXT, -1, 2, true),
+                ColumnSchema::new("a".to_owned(), Type::INT4, -1, 1, false).with_primary_key(2),
+                ColumnSchema::new("gone".to_owned(), Type::TEXT, -1, 3, true),
+                ColumnSchema::new("c".to_owned(), Type::INT4_ARRAY, -1, 5, true)
+                    .with_primary_key(1),
+            ],
+        );
+        let masked = ReplicatedTableSchema::from_mask(
+            Arc::new(table),
+            ReplicationMask::from_bytes(vec![1, 1, 0, 1]),
+        );
+        let columns = schema_columns(&masked);
+        let summary: Vec<_> = columns
+            .iter()
+            .map(|c| {
+                (
+                    c.name.as_str(),
+                    c.type_name.as_str(),
+                    c.nullable,
+                    c.key_ordinal,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("b", "text", true, None),
+                ("a", "int4", false, Some(2)),
+                ("c", "_int4", true, Some(1)),
+            ]
+        );
+        assert_eq!(
+            columns[1].source,
+            serde_json::json!({"attnum": 1, "type_oid": Type::INT4.oid(), "typmod": -1})
+        );
+        assert_eq!(columns[2].source["attnum"], 5);
+        // Same rule as `change.key`: the key is `c` then `a`.
+        let event = Event::Insert(InsertEvent {
+            commit_lsn: PgLsn::from(1),
+            tx_ordinal: 1,
+            replicated_table_schema: masked.clone(),
+            table_row: row(vec![Cell::String("x".into()), Cell::I32(10), Cell::Null]),
+        });
+        assert_eq!(one(&event).key, Row(vec![Value::Null, Value::Int(10)]));
+        let pairs = event_to_changes(&event, &ctx());
+        assert_eq!(schema_columns(pairs[0].1), columns);
     }
 }

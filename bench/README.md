@@ -8,12 +8,14 @@ wiremock receiver, inserts rows from N writers and prints:
 - rows/s delivered to the receiver,
 - commit-to-deliver latency p50/p95/p99/max,
 - peak slot lag (`pg_current_wal_lsn() - confirmed_flush_lsn`, sampled every 500 ms), also
-  converted to seconds at the WAL rate observed while inserting.
+  converted to seconds at the WAL rate observed while inserting,
+- with `--stages`: p50/p95/p99 of each pipeline stage (see below).
 
 ```sh
 cargo run -p walle-bench --release -- --rows 1000000 --writers 8 --batch 1000 --partitions 16
 cargo run -p walle-bench --release -- --rows 1000000 --rate 50000   # steady state, paced writers
 cargo run -p walle-bench --release -- --copy                        # COPY instead of INSERT ... SELECT
+cargo run -p walle-bench --release -- --rate 50000 --stages        # per-stage latency breakdown
 cargo test -p walle-bench -- --ignored                              # smoke test, needs Docker
 ```
 
@@ -22,6 +24,19 @@ uses an existing server (superuser, any database; it creates and drops `bench_sr
 `bench_sys`); `--sys-pg-url` puts walle's system DB on another server. By default the source and
 the system DB are two separate containers, so log writes do not show up in the source's WAL and
 slot lag.
+
+## Stage breakdown (`--stages`)
+
+`--stages` runs walle with an in-memory metrics capture instead of the no-op telemetry and, after
+the run, prints one line per histogram next to the receiver-side commit-to-deliver figures:
+`walle.source.receive.latency`, `walle.source.batch.duration`, `walle.log.append.duration`,
+`walle.worker.read.latency`, `walle.delivery.duration`, `walle.delivery.latency`. All attribute
+series of a histogram are merged. The percentiles are interpolated linearly inside the histogram
+bucket that holds them (bucket bounds are 1, 2.5, 5, 10, 25, 50, 75, 100, 150, 200, 300, 500, 750 ms
+and 1, 2.5, 5, 10, 30 s for the latency histograms), so they are accurate to the bucket width, not
+exact; the receiver-side numbers are exact. The `latency` histograms are measured from the source
+commit time (`txn.commit_ts`) and share the clock caveat below; the `duration` histograms time one
+operation. The capture adds a little recording overhead to the run.
 
 ## Reading the numbers
 

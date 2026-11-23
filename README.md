@@ -101,17 +101,185 @@ With `exhausted: block`, a dead change keeps blocking its key until it is retrie
 `walle dlq retry` prints a warning saying so. Commands exit non-zero on any error (unknown
 pipeline, unreachable system DB); with `--json`, only the JSON goes to stdout, logs go to stderr.
 
+### Forgetting a table's schema history
+
+`walle schemas forget` drops one table's registered schema versions from the history the reader
+seeds from, so its next start decodes the table with its current columns only (the versions still
+resolve for changes already in walle's log, and their numbers are never reused). It is the escape
+for one case: a column dropped and re-added under the same name, which the reader refuses while
+changes from before the drop are unacknowledged. To make such DDL without decoding anything into
+the wrong columns:
+
+1. With walle running and caught up, stop writes to the table.
+2. Stop walle.
+3. Run the DDL.
+4. Run `walle schemas forget --source pg --table public.items --config walle.yaml`.
+5. Start walle.
+
+If the reader already refused to start, forgetting lets it start, but the table's changes written
+before the DDL and still unacknowledged on the slot then decode with the current columns, possibly
+into the wrong ones.
+
+`forget` is **not** an escape when the reader stops because it cannot reconstruct a column set
+(several DDL statements in one unacknowledged window, see
+[Known limitations](#known-limitations-spike)): it only removes column sets the reader still needs.
+
+## Observability
+
+Telemetry is off unless the config has a `telemetry:` section: no exporter, no listener, no
+traces. It never blocks or fails delivery; exporter errors are logged, never propagated, and an
+unreachable collector does not delay startup.
+
+```yaml
+telemetry:
+  service_name: walle                     # resource attribute; default "walle"
+  otlp:                                   # omitted: no OTLP export
+    endpoint: http://localhost:4317       # http:// or https://; with protocol http, the collector base URL
+    protocol: grpc                        # grpc (default) | http (protobuf)
+    export_interval: 10s                  # metrics push period
+  traces:
+    sample_ratio: 0.0                     # fraction of source batches traced, 0..1; above 0 needs otlp
+  prometheus:
+    listen: 127.0.0.1:9464                # GET /metrics; omitted: no endpoint
+  sample_interval: 5s                     # period of the gauge sampler
+```
+
+The gauge sampler reads log lag, parked usage and replication slot statistics every
+`sample_interval`. It opens its own read-only connection to each source (queries on `pg_catalog`
+only; nothing is created in the source) and reconnects on error; a failing sample is logged at
+most once a minute per subject and never stops walle.
+
+### Metrics
+
+Durations are in seconds (`s`), sizes in bytes (`By`). Latency histograms use the boundaries
+0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1, 2.5, 5, 10, 30.
+The Prometheus names replace dots with underscores and add `_total` to counters and the unit to
+the name (`walle_deliveries_total`, `walle_delivery_latency_seconds_bucket`).
+
+| Metric | Type, unit | Attributes |
+|---|---|---|
+| `walle.source.changes` | counter | `source` |
+| `walle.source.batch.events` | histogram (events per etl batch; boundaries 1, 10, 100, 1k, 10k, 100k) | `source` |
+| `walle.source.batch.duration` | histogram, `s` (convert, register schemas, emit) | `source` |
+| `walle.source.receive.latency` | histogram, `s` (source commit time to the reader receiving it) | `source` |
+| `walle.source.slot.lag` | gauge, `By` (current WAL position minus the slot's confirmed flush) | `source` |
+| `walle.source.slot.lag.time` | gauge, `s` (`pg_stat_replication.flush_lag`) | `source` |
+| `walle.source.slot.safe_wal_size` | gauge, `By` | `source` |
+| `walle.source.slot.wal_status` | gauge (1 for the slot's current status, 0 for the others) | `source`, `status` (`reserved`, `extended`, `unreserved`, `lost`) |
+| `walle.source.restarts` | counter (in-process reader restarts) | `source`, `reason` (`schema_change`) |
+| `walle.schema.registrations` | counter (table schema versions registered) | `source`, `table` |
+| `walle.log.append.duration` | histogram, `s` | `outcome` (`ok`, `error`) |
+| `walle.log.append.changes` | counter | none |
+| `walle.log.commit.duration` | histogram, `s` | `outcome` (`ok`, `error`) |
+| `walle.log.lag` | gauge (changes: log end minus committed offset; a group that never committed lags by the whole partition) | `group` (the pipeline id), `partition` |
+| `walle.worker.read.latency` | histogram, `s` (source commit time to read from the log) | `pipeline` |
+| `walle.delivery.latency` | histogram, `s` (source commit time to sink acknowledgement) | `pipeline`, `sink` |
+| `walle.delivery.duration` | histogram, `s` (one sink call) | `pipeline`, `sink` |
+| `walle.deliveries` | counter (changes) | `pipeline`, `sink`, `outcome` (`ok`, `retryable`, `fatal`) |
+| `walle.retries` | counter (retry-path attempts) | `pipeline`, `outcome` |
+| `walle.parked` | counter (changes parked) | `pipeline`, `status` (`retrying`, `dead`) |
+| `walle.parked.messages` | gauge | `pipeline`, `status` |
+| `walle.parked.bytes` | gauge, `By` | `pipeline`, `status` |
+| `walle.tombstones` | counter | `pipeline`, `reason` (`discarded_old`, `expired`, `at_most_once_failed`) |
+| `walle.discard.block.stalls` | counter (stall episodes of a discard-blocked partition) | `pipeline` |
+| `walle.partitions.stalled` | up-down counter (partitions currently stalled) | `pipeline` |
+
+Notes:
+
+- `walle.deliveries{outcome="retryable"}` counts every change the sink failed, including later
+  changes of the same key that the worker refused to send after the first one failed.
+  `walle.retries` counts retry-path attempts instead, so the two differ.
+- The latency metrics (`walle.source.receive.latency`, `walle.worker.read.latency`,
+  `walle.delivery.latency`) measure from the source's commit timestamp, so clock skew between the
+  source database and the walle host shifts them (a skewed clock can even push them below zero,
+  which is recorded as 0).
+- `walle.source.slot.lag.time` needs a role that can read the walsender's row in
+  `pg_stat_replication` (the replication role itself or `pg_read_all_stats`); without it, or
+  while the reader is not connected, the metric is not updated. The other slot gauges and
+  `walle.log.lag` are likewise not updated on a tick where the slot, the row or the query is
+  missing; exporters keep reporting the last recorded value (cumulative export), so a stale
+  value can outlive the condition.
+- `partition` appears only on `walle.log.lag` and `table` only on `walle.schema.registrations`.
+
+### Traces
+
+With `traces.sample_ratio` above 0 (and `otlp` set), that fraction of source batches is traced.
+A sampled batch is the root span `walle.source.batch` (`source`, `events`), with `log.append`
+(`partition`, `changes`) as a child. Each change of the batch carries the batch's W3C
+`traceparent` through the log, and the worker continues it: one sink call is a `walle.deliver`
+span (`pipeline`, `changes`) whose parent is the first traced change of the call and which links
+the other traces it carries. The webhook sink forwards the `traceparent` header to the receiver.
+Unsampled batches cost one check each.
+
+### Prometheus
+
+```yaml
+telemetry:
+  prometheus: { listen: 0.0.0.0:9464 }
+```
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: walle
+    static_configs:
+      - targets: ["walle-host:9464"]
+```
+
+Example queries:
+
+```promql
+sum by (pipeline) (rate(walle_deliveries_total{outcome="ok"}[1m]))
+histogram_quantile(0.99, sum by (le, pipeline) (rate(walle_delivery_latency_seconds_bucket[5m])))
+max by (source) (walle_source_slot_lag_bytes)
+sum by (pipeline) (walle_log_lag)
+```
+
 ## Known limitations (spike)
 
 - **Run walle under a restart policy** (systemd, Kubernetes, ...). A fatal sink error no longer
   stops the process: the change is parked as dead (see `on_failure`). walle still exits non-zero
   on log or fencing errors rather than limping on, and etl's retry budget for a failing table
   does not reset within a process.
-- **DDL on a published table makes walle restart.** After e.g. `ALTER TABLE ... ADD COLUMN`, the
-  reader fails on the table's next change and walle exits; on restart it re-reads every published
-  table's schema and resumes without loss. Changes replayed from before the DDL carry the new
-  schema (an added column is simply absent from them). Dropping or renaming a column can fail
-  again on restart if changes from before the DDL are still unacknowledged.
+- **DDL on a published table.** At every start the reader decodes each table with the union of
+  its current columns and every schema version that changes still unacknowledged on the slot
+  were written with, so changes from before a `DROP COLUMN` or `RENAME COLUMN` keep their old
+  columns. When the slot has nothing pending (its `confirmed_flush_lsn` has reached the current
+  WAL position) the union is the current columns alone. "Pending" counts any WAL after the
+  slot's confirmed position, including the DDL's own, so DDL run while walle is stopped always
+  leaves something pending.
+  - Adding or renaming a column while walle runs restarts the reader inside the process (a few
+    seconds of added latency); a second such restart within 60 s exits walle instead, for its
+    restart policy. Nothing is lost when one DDL statement separates the pending changes from the
+    current catalog; several can stop the reader (next item).
+  - **Several DDL statements on one table inside one unacknowledged window can stop the reader
+    permanently.** The union knows only the column sets the reader has decoded (registered) and
+    the current catalog. When pending changes carry a column name in neither, the reader stops
+    with an error naming the unknown columns. Examples: a column added, written to and dropped
+    again before the reader decodes those writes; a rename chain `a` → `b` → `c` with writes in
+    between; the swap `ADD a_new; RENAME a TO a_old; RENAME a_new TO a; DROP a_old`. Neither a
+    restart nor `walle schemas forget` helps. The only remedy is to drop the replication slot
+    named in the error and start over, which loses the changes still in the slot. To avoid it,
+    run multi-statement DDL with walle caught up and writes to the table stopped, or let the
+    reader catch up between statements. (A schema change and its revert, A → B → A, is handled:
+    the registry records the latest sighting of each column set.)
+  - After a column's type changes, its values decode as `text` (pre-change and new ones alike)
+    for as long as a schema version with the old type can still replay at a reader start; the
+    first start after that uses the new type again. Changing a type while walle runs does not
+    restart the reader: values decode with the type seeded at its start until the next start.
+  - A type change and its revert (e.g. `int4` → `int8` → `int4`) while older changes are still
+    pending can crash-loop the reader: the version seen while the column was `int8` is
+    registered as `text` by the fallback, which records no type, so the reader seeds the column
+    as `int4` again and pending values written as `int8` that overflow `int4` fail to decode at
+    every start. The remedy is again to drop the slot and start over.
+  - A column dropped and re-added under the same name is refused at a reader start while
+    anything is pending: the reader stops with an error naming the table and column. Make such
+    DDL with the procedure under [Forgetting a table's schema
+    history](#forgetting-a-tables-schema-history). Done while walle runs (also a rename swap
+    inside one transaction) it is **not detected**: etl matches columns by name, so values decode
+    in the column order seeded at the reader's start, possibly into the wrong columns, until the
+    next start. etl logs the WARN "relation message does not match the stored table schema" when
+    that happens; watch for it.
 - **No initial snapshot.** Only changes made after walle first starts on a publication are
   streamed; existing rows are not copied.
 - **Adding a table to the publication needs a restart.** Changes to a table added while walle runs
@@ -122,7 +290,6 @@ pipeline, unreachable system DB); with `--json`, only the JSON goes to stdout, l
 - **A primary-key-changing UPDATE loses the old key.** The change carries the new key only (the old
   row is in `before` only under `REPLICA IDENTITY FULL`) and is ordered with the new key's changes,
   so a receiver keyed on the primary key does not see the old key go away.
-- **Webhook rows are positional.** Rows carry values in column order without column names.
 - **Every pipeline of a source receives all of that source's tables.** Table filters arrive with
   CEL.
 - **A publication must not include walle's own tables** (schemas `walle` and `etl`); walle refuses
@@ -139,20 +306,30 @@ pipeline, unreachable system DB); with `--json`, only the JSON goes to stdout, l
 
 ## Webhook sink
 
-Each delivered batch is one `POST` with a JSON body:
+Each delivered batch is one `POST` with a JSON body (payload v1):
 
 ```json
-{"changes": [{"idempotency_key": "3be738d67db0037a66d822c3ef322f4e", "source_id": "main",
-              "namespace": "public", "table": "users", "op": "update",
-              "key": [{"t": "int", "v": 1}], "before": null,
-              "after": [{"t": "int", "v": 1}, {"t": "text", "v": "new"}], "...": "..."}]}
+{"version": 1,
+ "changes": [{"idempotency_key": "3be738d67db0037a66d822c3ef322f4e", "source_id": "main",
+              "namespace": "public", "table": "users", "op": "update", "schema_version": 2,
+              "key": {"id": {"t": "int", "v": 1}}, "before": null,
+              "after": {"id": {"t": "int", "v": 1}, "name": {"t": "text", "v": "new"}},
+              "changed": ["name"], "position": "...", "txn": {"...": "..."},
+              "origin": {"kind": "stream"}, "message": null}]}
 ```
 
-Each element is one change's fields plus `idempotency_key`: 32 lowercase hex characters that are
-identical on every redelivery of that change, so receivers can drop duplicates (delivery is
-at-least-once). The `idempotency-key` header identifies the whole batch the same way. Rows
-(`key`, `before`, `after`) are positional lists of tagged values, in the table's column order;
-column names are not sent yet.
+Each element is one change. `idempotency_key` is 32 lowercase hex characters that are identical on
+every redelivery of that change, so receivers can drop duplicates (delivery is at-least-once). The
+`idempotency-key` header identifies the whole batch the same way.
+
+Rows (`key`, `before`, `after`) are objects keyed by column name, in column order, whose values
+are tagged `{"t", "v"}` values. `key` holds the primary-key columns in key order. `changed` lists
+the names of the columns an update changed, or is `null` when the source does not know. Names come
+from the table's schema at `schema_version`, as recorded by the reader (see `walle schemas`). A
+change written before schemas were recorded (`schema_version` 0) is still delivered, with
+positional names `"1"`, `"2"`, ... and a warning logged once per table.
+
+The stdout sink prints one such change object per line (without the `version`/`changes` wrapper).
 
 ## Development
 

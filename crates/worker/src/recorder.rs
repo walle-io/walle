@@ -1,0 +1,166 @@
+//! Records one partition's [`WorkerMetrics`]. Attribute arrays are built once, so the hot path
+//! only indexes into them.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use opentelemetry::KeyValue;
+use walle_core::Change;
+use walle_core::parking::ParkedStatus;
+use walle_core::sink::{ErrorClass, SinkError};
+use walle_telemetry::WorkerMetrics;
+
+/// The result of one change's delivery, as the `outcome` attribute.
+#[derive(Clone, Copy)]
+pub(crate) enum Outcome {
+    Ok,
+    Retryable,
+    Fatal,
+}
+
+impl Outcome {
+    pub(crate) fn of(result: &Result<(), SinkError>) -> Self {
+        match result {
+            Ok(()) => Self::Ok,
+            Err(e) => Self::failed(e),
+        }
+    }
+
+    pub(crate) fn failed(error: &SinkError) -> Self {
+        match error.class {
+            ErrorClass::Retryable => Self::Retryable,
+            ErrorClass::Fatal => Self::Fatal,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Retryable => "retryable",
+            Self::Fatal => "fatal",
+        }
+    }
+}
+
+const OUTCOMES: [Outcome; 3] = [Outcome::Ok, Outcome::Retryable, Outcome::Fatal];
+
+/// Why changes were tombstoned, as the `reason` attribute.
+#[derive(Clone, Copy)]
+pub(crate) enum Reason {
+    DiscardedOld,
+    Expired,
+    AtMostOnceFailed,
+}
+
+pub(crate) struct Recorder {
+    metrics: WorkerMetrics,
+    pipeline: [KeyValue; 1],
+    sink: [KeyValue; 2],
+    deliveries: [[KeyValue; 3]; 3],
+    retries: [[KeyValue; 2]; 3],
+    parked: [[KeyValue; 2]; 2],
+    tombstones: [[KeyValue; 2]; 3],
+}
+
+impl Recorder {
+    pub(crate) fn new(metrics: WorkerMetrics, pipeline: &str, sink: &str) -> Self {
+        let pipeline_kv = || KeyValue::new("pipeline", pipeline.to_owned());
+        let sink_kv = || KeyValue::new("sink", sink.to_owned());
+        let with =
+            |key: &'static str, value: &'static str| [pipeline_kv(), KeyValue::new(key, value)];
+        Self {
+            metrics,
+            pipeline: [pipeline_kv()],
+            sink: [pipeline_kv(), sink_kv()],
+            deliveries: OUTCOMES
+                .map(|o| [pipeline_kv(), sink_kv(), KeyValue::new("outcome", o.name())]),
+            retries: OUTCOMES.map(|o| with("outcome", o.name())),
+            parked: ["retrying", "dead"].map(|s| with("status", s)),
+            tombstones: ["discarded_old", "expired", "at_most_once_failed"]
+                .map(|r| with("reason", r)),
+        }
+    }
+
+    /// Time since each change's source commit, for changes that carry a timestamp.
+    fn latencies<'a>(changes: &'a [Change]) -> impl Iterator<Item = f64> + 'a {
+        let now = unix_micros();
+        changes
+            .iter()
+            .filter_map(|c| c.txn.as_ref())
+            .map(move |txn| now.saturating_sub(txn.commit_ts) as f64 / 1e6)
+    }
+
+    /// `changes` were read from the log and resolved.
+    pub(crate) fn read(&self, changes: &[Change]) {
+        for latency in Self::latencies(changes) {
+            self.metrics.read_latency.record(latency, &self.pipeline);
+        }
+    }
+
+    /// One sink call took `seconds`.
+    pub(crate) fn call(&self, seconds: f64) {
+        self.metrics.delivery_duration.record(seconds, &self.sink);
+    }
+
+    /// The outcome of each of `changes` (`None`: never sent, not a delivery). Acknowledged
+    /// changes also record their delivery latency.
+    pub(crate) fn deliveries(
+        &self,
+        changes: &[Change],
+        outcomes: impl Iterator<Item = Option<Outcome>>,
+    ) {
+        let now = unix_micros();
+        let mut counts = [0u64; 3];
+        for (change, outcome) in changes.iter().zip(outcomes) {
+            let Some(outcome) = outcome else { continue };
+            counts[outcome as usize] += 1;
+            if let (Outcome::Ok, Some(txn)) = (outcome, &change.txn) {
+                let latency = now.saturating_sub(txn.commit_ts) as f64 / 1e6;
+                self.metrics.delivery_latency.record(latency, &self.sink);
+            }
+        }
+        for (count, attributes) in counts.into_iter().zip(&self.deliveries) {
+            if count > 0 {
+                self.metrics.deliveries.add(count, attributes);
+            }
+        }
+    }
+
+    /// A retry-path attempt of one parked change.
+    pub(crate) fn retry(&self, outcome: Outcome) {
+        self.metrics.retries.add(1, &self.retries[outcome as usize]);
+    }
+
+    pub(crate) fn parked(&self, status: ParkedStatus, count: usize) {
+        if count > 0 {
+            let status = match status {
+                ParkedStatus::Retrying => 0,
+                ParkedStatus::Dead => 1,
+            };
+            self.metrics.parked.add(count as u64, &self.parked[status]);
+        }
+    }
+
+    pub(crate) fn tombstones(&self, reason: Reason, count: u64) {
+        if count > 0 {
+            self.metrics
+                .tombstones
+                .add(count, &self.tombstones[reason as usize]);
+        }
+    }
+
+    /// A partition entered (`true`) or left (`false`) a `discard: block` stall.
+    pub(crate) fn stalled(&self, entered: bool) {
+        if entered {
+            self.metrics.discard_block_stalls.add(1, &self.pipeline);
+        }
+        self.metrics
+            .partitions_stalled
+            .add(if entered { 1 } else { -1 }, &self.pipeline);
+    }
+}
+
+fn unix_micros() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as i64)
+}

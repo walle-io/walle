@@ -15,9 +15,12 @@ use walle::cli::Role;
 use walle::config::Config;
 use walle::dlq::{DlqAction, DlqCommand, connect_and_run_dlq};
 use walle::run::{RunError, run};
+use walle::schemas::{SchemasAction, connect_and_run_schemas};
 use walle_core::parking::{Parked, ParkedFilter, ParkedStatus, ParkingStore, Tombstone};
+use walle_core::schema::SchemaRegistry;
 use walle_core::{Change, Op, Row, Value};
-use walle_log_sql::PgParking;
+use walle_log_sql::{PgParking, PgSchemaRegistry};
+use walle_telemetry::Telemetry;
 use walle_testkit::pg::PgContainer;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -28,27 +31,126 @@ const SOURCE_DB: &str = "src";
 
 #[derive(Deserialize)]
 struct Body {
-    changes: Vec<serde_json::Map<String, serde_json::Value>>,
+    version: u32,
+    changes: Vec<Element>,
 }
 
-/// A webhook body element: the change's fields plus its hex `idempotency_key`, which must match
-/// the key computed from the change.
-fn decode_element(
-    mut element: serde_json::Map<String, serde_json::Value>,
-) -> Result<Change, String> {
-    let key = element
-        .remove("idempotency_key")
-        .ok_or("element without idempotency_key")?;
-    let change: Change = serde_json::from_value(element.into()).map_err(|e| e.to_string())?;
+/// A JSON object whose entries keep their wire order (a `serde_json::Map` may sort them).
+struct Ordered(Vec<(String, Value)>);
+
+impl<'de> Deserialize<'de> for Ordered {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Ordered;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object of tagged values")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Ordered, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry::<String, Value>()? {
+                    entries.push(entry);
+                }
+                Ok(Ordered(entries))
+            }
+        }
+        d.deserialize_map(Visitor)
+    }
+}
+
+impl Ordered {
+    fn row(&self) -> Row {
+        Row(self.0.iter().map(|(_, v)| v.clone()).collect())
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.0.iter().map(|(n, _)| n.clone()).collect()
+    }
+}
+
+/// One payload v1 element. Deliberately strict: an unknown field fails the decode.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Element {
+    idempotency_key: String,
+    source_id: walle_core::SourceId,
+    namespace: String,
+    table: String,
+    op: Op,
+    schema_version: u32,
+    key: Ordered,
+    before: Option<Ordered>,
+    after: Option<Ordered>,
+    changed: Option<Vec<String>>,
+    position: walle_core::Position,
+    txn: Option<walle_core::Txn>,
+    origin: walle_core::Origin,
+    message: Option<walle_core::LogicalMessage>,
+}
+
+/// A decoded webhook element: the change with positional rows (values in column order), and the
+/// column names the body gave its `after` row (its `key` row for a delete).
+struct Decoded {
+    change: Change,
+    names: Vec<String>,
+}
+
+/// Decodes a payload v1 element; its `idempotency_key` must match the key computed from the
+/// change, and `changed` must name columns of the row.
+fn decode_element(element: Element) -> Result<Decoded, String> {
+    let names = element
+        .after
+        .as_ref()
+        .or(element.before.as_ref())
+        .map_or_else(|| element.key.names(), Ordered::names);
+    let changed_cols = element
+        .changed
+        .as_ref()
+        .map(|changed| {
+            changed
+                .iter()
+                .map(|n| {
+                    names
+                        .iter()
+                        .position(|x| x == n)
+                        .and_then(|i| u16::try_from(i).ok())
+                        .ok_or_else(|| format!("changed column {n} not in {names:?}"))
+                })
+                .collect::<Result<Vec<u16>, String>>()
+        })
+        .transpose()?;
+    let change = Change {
+        source_id: element.source_id,
+        namespace: element.namespace,
+        table: element.table,
+        op: element.op,
+        key: element.key.row(),
+        before: element.before.as_ref().map(Ordered::row),
+        after: element.after.as_ref().map(Ordered::row),
+        changed_cols,
+        schema_version: element.schema_version,
+        position: element.position,
+        txn: element.txn,
+        origin: element.origin,
+        message: element.message,
+        schema: None,
+        trace: None,
+    };
     let expected: String = change
         .idempotency_key()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    if key != expected.as_str() {
-        return Err(format!("idempotency_key {key} != {expected}"));
+    if element.idempotency_key != expected {
+        return Err(format!(
+            "idempotency_key {} != {expected}",
+            element.idempotency_key
+        ));
     }
-    Ok(change)
+    Ok(Decoded { change, names })
 }
 
 /// What the receiver has seen, in arrival order.
@@ -58,6 +160,8 @@ struct Received {
     changes: Mutex<Vec<Change>>,
     /// Changes of every decodable batch, accepted or rejected by the [`Verdict`].
     attempted: Mutex<Vec<Change>>,
+    /// The column names of the first delivery of each change, by idempotency key.
+    names: Mutex<HashMap<[u8; 16], Vec<String>>>,
     /// Requests answered with 503 because of the simulated outage.
     rejected: AtomicUsize,
     /// When the first request arrived (the outage window starts there).
@@ -67,6 +171,16 @@ struct Received {
 impl Received {
     fn snapshot(&self) -> Vec<Change> {
         self.changes.lock().unwrap().clone()
+    }
+
+    /// The column names the body gave `change`'s row.
+    fn names_of(&self, change: &Change) -> Vec<String> {
+        self.names
+            .lock()
+            .unwrap()
+            .get(&change.idempotency_key())
+            .cloned()
+            .expect("change was delivered")
     }
 
     fn attempted(&self) -> Vec<Change> {
@@ -110,11 +224,24 @@ impl Respond for Recorder {
                 return ResponseTemplate::new(503);
             }
         }
-        let decoded: Result<Vec<Change>, String> = serde_json::from_slice::<Body>(&request.body)
+        let decoded: Result<Vec<Decoded>, String> = serde_json::from_slice::<Body>(&request.body)
             .map_err(|e| e.to_string())
-            .and_then(|body| body.changes.into_iter().map(decode_element).collect());
+            .and_then(|body| {
+                if body.version != 1 {
+                    return Err(format!("payload version {}", body.version));
+                }
+                body.changes.into_iter().map(decode_element).collect()
+            });
         match decoded {
-            Ok(changes) => {
+            Ok(decoded) => {
+                let mut names = self.received.names.lock().unwrap();
+                for d in &decoded {
+                    names
+                        .entry(d.change.idempotency_key())
+                        .or_insert_with(|| d.names.clone());
+                }
+                drop(names);
+                let changes: Vec<Change> = decoded.into_iter().map(|d| d.change).collect();
                 self.received
                     .attempted
                     .lock()
@@ -146,6 +273,8 @@ struct Setup {
     delivery: Option<&'static str>,
     /// The pipeline's `on_failure` value (a YAML flow mapping); omitted when `None`.
     on_failure: Option<&'static str>,
+    /// A top-level `telemetry:` block, appended to the config as given; omitted when `None`.
+    telemetry: Option<String>,
 }
 
 /// Fast retries, so parked changes are redelivered within a test's time budget.
@@ -203,6 +332,7 @@ pipelines:
     source: e2e
     sink: {{ kind: webhook,{delivery} config: {{ url: "{url}/hook" }} }}
 {on_failure}
+{telemetry}
 "#,
             sys = pg.url("sys"),
             url = server.uri(),
@@ -214,6 +344,7 @@ pipelines:
                 .on_failure
                 .map(|f| format!("    on_failure: {f}"))
                 .unwrap_or_default(),
+            telemetry = setup.telemetry.unwrap_or_default(),
         );
         let config = Config::parse_with_env(&yaml, |_| None).expect("valid config");
         Harness {
@@ -229,7 +360,7 @@ pipelines:
     /// Start `run` and wait until the replication slot is streaming, so later writes are
     /// captured.
     async fn start(&self) -> Running {
-        let running = Running::start(self.config.clone());
+        let running = Running::start(self.config.clone()).await;
         self.wait_for_active_slot(&running).await;
         running
     }
@@ -377,11 +508,23 @@ struct Running {
 }
 
 impl Running {
-    fn start(config: Config) -> Running {
+    async fn start(config: Config) -> Running {
+        let telemetry = Telemetry::start(None).await.expect("no-op telemetry");
+        Running::start_with(config, telemetry)
+    }
+
+    /// Like [`Running::start`] with the telemetry `run` records into; shut down when `run`
+    /// returns, as the binary does.
+    fn start_with(config: Config, telemetry: Telemetry) -> Running {
         init_tracing();
         let shutdown = CancellationToken::new();
         let roles = BTreeSet::from([Role::Reader, Role::Worker]);
-        let task = tokio::spawn(run(config, roles, shutdown.clone()));
+        let token = shutdown.clone();
+        let task = tokio::spawn(async move {
+            let result = run(config, roles, token, &telemetry).await;
+            telemetry.shutdown().await;
+            result
+        });
         Running { task, shutdown }
     }
 
@@ -740,15 +883,152 @@ async fn e2e_webhook_outage_recovers() {
     assert_histories(&changes, KEYS, ROUNDS);
 }
 
-#[tokio::test]
-#[ignore = "needs Docker"]
-async fn e2e_add_column_then_restart_recovers() {
-    let h = Harness::new(
-        "create table items(id int primary key, v int not null); \
-         create publication e2e_pub for table items;",
-        None,
+/// The system DB's schema registry; one per test.
+async fn registry(h: &Harness) -> PgSchemaRegistry {
+    PgSchemaRegistry::connect(&h.sys)
+        .await
+        .expect("connect schema registry")
+}
+
+/// The column names of the schema version `change` was stamped with, resolved through the
+/// registry in the system DB (the decoded rows are positional).
+async fn column_names(registry: &PgSchemaRegistry, change: &Change) -> Vec<String> {
+    let schema = registry
+        .get(
+            &change.source_id,
+            &change.namespace,
+            &change.table,
+            change.schema_version,
+        )
+        .await
+        .expect("read schema")
+        .unwrap_or_else(|| panic!("schema version {} not registered", change.schema_version));
+    schema.columns.iter().map(|c| c.name.clone()).collect()
+}
+
+/// `items(id, a, b)`, where `b` is the column the DDL tests drop or rename.
+const ABC_DDL: &str = "create table items(id int primary key, a int not null, b text); \
+                       create publication e2e_pub for table items;";
+
+/// Deliver one row (so the slot exists and a schema version is registered), stop walle, then
+/// with walle down insert rows 1..=50, run `ddl`, and insert rows 51..=100 with `insert_new`.
+/// Restart and wait for every row; returns the first delivery of rows 1..=100 in position order.
+async fn ddl_while_stopped(h: &Harness, ddl: &str, insert_new: &str) -> Vec<Change> {
+    let mut running = h.start().await;
+    exec(&h.src, "insert into items values (0, 0, 'zero')").await;
+    h.wait_until(&mut running, "the first row", |c| ids_seen(c).contains(&0))
+        .await;
+    running.stop().await;
+    h.wait_for_inactive_slot().await;
+
+    exec(
+        &h.src,
+        "insert into items select g, g, 'b' || g from generate_series(1, 50) g",
     )
     .await;
+    exec(&h.src, ddl).await;
+    exec(&h.src, insert_new).await;
+
+    let all: HashSet<i64> = (0..=100).collect();
+    let mut running = h.start().await;
+    h.wait_until(&mut running, "all 100 rows after the restart", |c| {
+        ids_seen(c).is_superset(&all)
+    })
+    .await;
+    running.stop().await;
+
+    let changes = h.received.snapshot();
+    assert_per_key_order(&changes);
+    let mut rows: Vec<Change> = distinct(&changes)
+        .into_iter()
+        .filter(|c| int_key(c) > 0)
+        .cloned()
+        .collect();
+    assert_eq!(rows.len(), 100, "unexpected extra changes");
+    rows.sort_by_key(|c| c.position.clone());
+    let ids: Vec<i64> = rows.iter().map(int_key).collect();
+    assert_eq!(ids, (1..=100).collect::<Vec<_>>(), "rows out of order");
+    rows
+}
+
+/// Rows 1..=50 were written before the DDL and decode with `old`'s columns; rows 51..=100 with
+/// `new`'s. Each group has one schema version, and the two differ.
+async fn assert_versions(
+    h: &Harness,
+    rows: &[Change],
+    old: &[&str],
+    new: &[&str],
+    after: impl Fn(i64) -> Row,
+) {
+    let registry = registry(h).await;
+    for change in rows {
+        let id = int_key(change);
+        let want = if id <= 50 { old } else { new };
+        assert_eq!(column_names(&registry, change).await, want, "row {id}");
+        assert_eq!(
+            h.received.names_of(change),
+            want,
+            "row {id} names on the wire"
+        );
+        assert_eq!(change.after, Some(after(id)), "row {id}");
+    }
+    let version = |range: std::ops::RangeInclusive<i64>| -> BTreeSet<u32> {
+        rows.iter()
+            .filter(|c| range.contains(&int_key(c)))
+            .map(|c| c.schema_version)
+            .collect()
+    };
+    let (before, after) = (version(1..=50), version(51..=100));
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_ne!(before, after);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_drop_column_with_unacked_changes_survives_restart() {
+    let h = Harness::new(ABC_DDL, None).await;
+    let rows = ddl_while_stopped(
+        &h,
+        "alter table items drop column b",
+        "insert into items select g, g from generate_series(51, 100) g",
+    )
+    .await;
+    assert_versions(&h, &rows, &["id", "a", "b"], &["id", "a"], |id| {
+        let mut row = vec![Value::Int(id), Value::Int(id)];
+        if id <= 50 {
+            row.push(Value::Text(format!("b{id}")));
+        }
+        Row(row)
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_rename_column_with_unacked_changes_survives_restart() {
+    let h = Harness::new(ABC_DDL, None).await;
+    let rows = ddl_while_stopped(
+        &h,
+        "alter table items rename column b to c",
+        "insert into items select g, g, 'c' || g from generate_series(51, 100) g",
+    )
+    .await;
+    assert_versions(&h, &rows, &["id", "a", "b"], &["id", "a", "c"], |id| {
+        let text = if id <= 50 { "b" } else { "c" };
+        Row(vec![
+            Value::Int(id),
+            Value::Int(id),
+            Value::Text(format!("{text}{id}")),
+        ])
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_live_add_column_restarts_reader_in_process() {
+    let h = Harness::new(ITEMS_DDL, None).await;
     let mut running = h.start().await;
     exec(
         &h.src,
@@ -760,44 +1040,145 @@ async fn e2e_add_column_then_restart_recovers() {
     })
     .await;
 
+    // walle's stored schema predates the ALTER, so etl rejects the next RELATION message; the
+    // reader re-seeds and restarts inside the same `run` (which `wait_until` checks is still
+    // running).
     exec(
         &h.src,
         "alter table items add column extra text; \
          insert into items select g, g, 'x' || g from generate_series(11, 20) g;",
     )
     .await;
-
-    // walle's stored schema predates the ALTER, so etl rejects the new RELATION message and the
-    // reader fails; `run` must exit (for the restart policy), never stall silently.
-    let result = tokio::time::timeout(WAIT, &mut running.task)
-        .await
-        .expect("run exits after the ALTER")
-        .expect("run task");
-    match result {
-        Err(e) => assert!(e.to_string().contains("extra"), "{e}"),
-        Ok(()) => panic!("run exited Ok without a shutdown"),
-    }
-
-    // The restart re-reads the table's schema from the catalogs and resumes from the slot.
-    tokio::time::sleep(Duration::from_millis(5)).await;
     let all: HashSet<i64> = (1..=20).collect();
-    let mut running = Running::start(h.config.clone());
-    h.wait_until(&mut running, "all 20 rows after the restart", |c| {
+    h.wait_until(&mut running, "all 20 rows", |c| {
         ids_seen(c).is_superset(&all)
     })
     .await;
+    assert!(!running.task.is_finished(), "run exited");
     running.stop().await;
 
     let changes = h.received.snapshot();
     let distinct = distinct(&changes);
     assert_eq!(distinct.len(), 20, "{distinct:?}");
+    let registry = registry(&h).await;
     for change in distinct {
         let id = int_key(change);
         let mut want = vec![Value::Int(id), Value::Int(id)];
+        let mut names = vec!["id", "v"];
         if id > 10 {
             want.push(Value::Text(format!("x{id}")));
+            names.push("extra");
         }
         assert_eq!(change.after, Some(Row(want)), "row {id}");
+        assert_eq!(column_names(&registry, change).await, names, "row {id}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_drop_and_readd_column_is_refused_until_forgotten() {
+    let h = Harness::new(ABC_DDL, None).await;
+    let mut running = h.start().await;
+    exec(&h.src, "insert into items values (0, 0, 'zero')").await;
+    h.wait_until(&mut running, "the first row", |c| ids_seen(c).contains(&0))
+        .await;
+    running.stop().await;
+    h.wait_for_inactive_slot().await;
+
+    // `b` comes back at a new attnum. The DDL's own WAL is unconfirmed on the slot, so the
+    // reader cannot tell the registered `b` will never replay, and refuses to start.
+    exec(
+        &h.src,
+        "alter table items drop column b; alter table items add column b text; \
+         insert into items values (1, 1, 'new');",
+    )
+    .await;
+    let running = Running::start(h.config.clone()).await;
+    let result = tokio::time::timeout(WAIT, running.task)
+        .await
+        .expect("run exits on the refusal")
+        .expect("run task");
+    let err = result.expect_err("start refused").to_string();
+    assert!(
+        err.contains("walle schemas forget --source e2e --table public.items"),
+        "{err}"
+    );
+
+    let mut out = Vec::new();
+    connect_and_run_schemas(
+        &h.config,
+        SchemasAction::Forget {
+            source: "e2e".into(),
+            table: "public.items".into(),
+        },
+        &mut out,
+    )
+    .await
+    .expect("walle schemas forget");
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "forgot 1 schema version(s) of public.items (source e2e)\n"
+    );
+
+    let mut running = h.start().await;
+    h.wait_until(&mut running, "the row after the DDL", |c| {
+        ids_seen(c).contains(&1)
+    })
+    .await;
+    running.stop().await;
+    let changes = h.received.snapshot();
+    let row = distinct(&changes)
+        .into_iter()
+        .find(|c| int_key(c) == 1)
+        .expect("row 1")
+        .clone();
+    assert_eq!(
+        row.after,
+        Some(Row(vec![
+            Value::Int(1),
+            Value::Int(1),
+            Value::Text("new".into())
+        ]))
+    );
+    assert_eq!(
+        column_names(&registry(&h).await, &row).await,
+        ["id", "a", "b"]
+    );
+}
+
+/// A column added, written to and dropped again while walle is stopped is in neither the registry
+/// nor the catalog: the re-seed after etl rejects it seeds the same schemas, so `run` stops at
+/// once with an error naming the column and the remedy, instead of restarting.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_unknown_replayed_column_stops_the_reader_with_the_remedy() {
+    let h = Harness::new(ABC_DDL, None).await;
+    let mut running = h.start().await;
+    exec(&h.src, "insert into items values (0, 0, 'zero')").await;
+    h.wait_until(&mut running, "the first row", |c| ids_seen(c).contains(&0))
+        .await;
+    running.stop().await;
+    h.wait_for_inactive_slot().await;
+
+    exec(
+        &h.src,
+        "alter table items add column gone text; \
+         insert into items values (1, 1, 'b1', 'g1'); \
+         alter table items drop column gone;",
+    )
+    .await;
+    let running = Running::start(h.config.clone()).await;
+    let result = tokio::time::timeout(WAIT, running.task)
+        .await
+        .expect("run exits on the unreconstructable schema")
+        .expect("run task");
+    let err = result.expect_err("reader stops").to_string();
+    for part in [
+        "columns (gone)",
+        "cannot reconstruct",
+        "drop the replication slot",
+    ] {
+        assert!(err.contains(part), "{part:?} in {err}");
     }
 }
 
@@ -1267,4 +1648,123 @@ async fn e2e_at_most_once_never_redelivers() {
     assert!(!ids_seen(&h.received.snapshot()).contains(&1));
     assert!(parked(&store).await.is_empty(), "at_most_once parked");
     assert_eq!(tombstones(&store).await.len(), 1);
+}
+
+/// The sample value of the first line of `body` that starts with `prefix` and holds every
+/// `contains` fragment.
+fn metric_value(body: &str, prefix: &str, contains: &[&str]) -> Option<f64> {
+    body.lines()
+        .filter(|line| line.starts_with(prefix) && contains.iter().all(|c| line.contains(c)))
+        .find_map(|line| line.rsplit(' ').next()?.parse().ok())
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_prometheus_exposes_pipeline_metrics() {
+    const CHANGES: i64 = 100;
+    let h = Harness::with(
+        "create table items(id int primary key, v int not null); \
+         create publication e2e_pub for table items;",
+        Setup {
+            telemetry: Some(
+                "telemetry:\n  prometheus: { listen: \"127.0.0.1:0\" }\n  sample_interval: 200ms\n"
+                    .into(),
+            ),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let telemetry = Telemetry::start(h.config.telemetry.as_ref())
+        .await
+        .expect("telemetry starts");
+    let address = telemetry.prometheus_addr().expect("prometheus is bound");
+    let mut running = Running::start_with(h.config.clone(), telemetry);
+    h.wait_for_active_slot(&running).await;
+
+    exec(
+        &h.src,
+        &format!("insert into items select g, 0 from generate_series(1, {CHANGES}) g"),
+    )
+    .await;
+    h.wait_until(&mut running, "every change", |c| {
+        distinct(c).len() >= usize::try_from(CHANGES).unwrap()
+    })
+    .await;
+
+    // Counters are recorded synchronously; the gauges follow the sampler's next tick.
+    let url = format!("http://{address}/metrics");
+    let deadline = Instant::now() + WAIT;
+    let body = loop {
+        let body = reqwest::get(&url)
+            .await
+            .expect("scrape")
+            .text()
+            .await
+            .expect("scrape body");
+        let ready = metric_value(&body, "walle_deliveries_total", &["outcome=\"ok\""])
+            == Some(CHANGES as f64)
+            && body.contains("walle_source_slot_lag_bytes")
+            && body.contains("walle_log_lag");
+        if ready {
+            break body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "metrics never became complete:\n{body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(
+        body.contains("walle_delivery_latency_seconds_bucket"),
+        "{body}"
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_telemetry_endpoint_down_does_not_affect_delivery() {
+    const CHANGES: i64 = 100;
+    // A port that was just free and now refuses connections.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind")
+        .local_addr()
+        .expect("local addr")
+        .port();
+    let h = Harness::with(
+        "create table items(id int primary key, v int not null); \
+         create publication e2e_pub for table items;",
+        Setup {
+            telemetry: Some(format!(
+                "telemetry:\n  otlp: {{ endpoint: \"http://127.0.0.1:{closed}\", export_interval: 200ms }}\n  \
+                 traces: {{ sample_ratio: 1.0 }}\n  sample_interval: 200ms\n"
+            )),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let telemetry = Telemetry::start(h.config.telemetry.as_ref())
+        .await
+        .expect("an unreachable collector does not fail startup");
+    // Export spans too. `#[tokio::test]` runs on one thread, so a thread-scoped default covers
+    // every task `run` spawns, without touching the global subscriber.
+    let _traces = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
+        tracing_subscriber::registry(),
+        telemetry.tracing_layer().expect("traces are enabled"),
+    ));
+    let mut running = Running::start_with(h.config.clone(), telemetry);
+    h.wait_for_active_slot(&running).await;
+
+    exec(
+        &h.src,
+        &format!("insert into items select g, 0 from generate_series(1, {CHANGES}) g"),
+    )
+    .await;
+    h.wait_until(&mut running, "every change", |c| {
+        distinct(c).len() >= usize::try_from(CHANGES).unwrap()
+    })
+    .await;
+    // Shutdown flushes against the dead collector; it is capped, never hangs.
+    running.stop().await;
+    assert_eq!(distinct(&h.received.snapshot()).len(), 100);
 }

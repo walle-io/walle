@@ -20,9 +20,11 @@ bytesize.workspace = true
 clap.workspace = true
 etl-postgres.workspace = true
 humantime.workspace = true
+opentelemetry.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
+sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -33,11 +35,13 @@ walle-log-sql.workspace = true
 walle-sink-stdout.workspace = true
 walle-sink-webhook.workspace = true
 walle-source-postgres.workspace = true
+walle-telemetry.workspace = true
 walle-worker.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
-sqlx.workspace = true
+reqwest.workspace = true
+walle-telemetry = { workspace = true, features = ["testing"] }
 walle-testkit = { workspace = true, features = ["pg"] }
 wiremock.workspace = true
 

@@ -1,10 +1,11 @@
-//! Development sink: one JSON line per change.
+//! Development sink: one payload v1 JSON object per line (see `walle_core::payload`).
 
 use std::io::Write;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 use walle_core::Change;
+use walle_core::payload::ChangeV1;
 use walle_core::sink::{
     BatchOutcome, DeliveryGuarantee, Sink, SinkCapabilities, SinkError, SinkFactory,
 };
@@ -44,9 +45,9 @@ impl Sink for StdoutSink {
     }
 }
 
-/// One JSON line.
+/// One payload v1 JSON line.
 fn encode(change: &Change) -> Result<Vec<u8>, SinkError> {
-    let mut line = serde_json::to_vec(change)
+    let mut line = serde_json::to_vec(&ChangeV1(change))
         .map_err(|e| SinkError::fatal(format!("serialize change: {e}")))?;
     line.push(b'\n');
     Ok(line)

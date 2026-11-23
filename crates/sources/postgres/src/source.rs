@@ -1,6 +1,8 @@
 //! `PostgresSource`: an etl pipeline streaming one publication into walle's log.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use etl::{
@@ -8,18 +10,24 @@ use etl::{
         BatchConfig, InvalidatedSlotBehavior, MemoryBackpressureConfig, PgConnectionConfig,
         PipelineConfig, TableSyncCopyConfig, TcpKeepaliveConfig, TlsConfig,
     },
+    error::{ErrorKind, EtlError},
     pipeline::Pipeline,
+    schema::{TableId, TableSchema},
     store::PostgresStore,
 };
 use tokio_util::sync::CancellationToken;
 use walle_core::{
     SourceId,
     emit::Emitter,
+    schema::SchemaRegistry,
     source::{Source, SourceError},
 };
 
-use crate::destination::WalleDestination;
+use walle_telemetry::SourceMetrics;
+
+use crate::destination::{Recorder, WalleDestination};
 use crate::seed;
+use crate::store::SeededStore;
 
 #[derive(Debug, Clone)]
 pub struct PostgresSourceConfig {
@@ -54,11 +62,30 @@ impl PostgresSourceConfig {
 
 pub struct PostgresSource {
     config: PostgresSourceConfig,
+    /// Where every table schema the stream shows is registered before its changes are emitted.
+    schemas: Arc<dyn SchemaRegistry>,
+    recorder: Recorder,
 }
 
 impl PostgresSource {
-    pub fn new(config: PostgresSourceConfig) -> Self {
-        Self { config }
+    pub fn new(config: PostgresSourceConfig, schemas: Arc<dyn SchemaRegistry>) -> Self {
+        let recorder = Recorder::noop(&config.source_id);
+        Self {
+            config,
+            schemas,
+            recorder,
+        }
+    }
+
+    /// Record into `metrics` instead of the default no-op meter.
+    pub fn with_metrics(mut self, metrics: SourceMetrics) -> Self {
+        self.recorder = Recorder::new(metrics, &self.config.source_id);
+        self
+    }
+
+    /// The name of etl's apply-worker replication slot for this source's pipeline.
+    pub fn slot_name(&self) -> String {
+        seed::apply_slot_name_lossy(&self.config.pipeline_id)
     }
 
     pub(crate) fn pipeline_config(&self) -> Result<PipelineConfig, SourceError> {
@@ -177,33 +204,115 @@ fn etl_failure(err: etl::error::EtlError) -> SourceError {
     SourceError::Other(format!("etl pipeline: {err}"))
 }
 
-#[async_trait]
-impl Source for PostgresSource {
-    fn kind(&self) -> &'static str {
-        "postgres"
-    }
+/// After a restart on a schema change, another schema change within this window ends `run`
+/// with the error instead (the process exits and its supervisor restarts it), so a schema the
+/// re-seed cannot fix does not loop.
+const SCHEMA_RESTART_WINDOW: Duration = Duration::from_secs(60);
 
-    async fn run(
+/// Whether the pipeline failed because a `RELATION` message named a column missing from the
+/// stored schema: DDL on a published table that a re-seed picks up.
+fn is_schema_change(err: &etl::error::EtlError) -> bool {
+    err.kinds().contains(&ErrorKind::CorruptedTableSchema)
+}
+
+/// Whether a schema-change failure now restarts the pipeline in-process, given when the previous
+/// such restart happened.
+fn restart_allowed(previous: Option<Instant>, now: Instant) -> bool {
+    previous.is_none_or(|at| now.duration_since(at) >= SCHEMA_RESTART_WINDOW)
+}
+
+/// Whether the re-seed after a schema-change failure can let the stream pass where it failed: it
+/// must seed other schemas than the failed pipeline decoded with. The same schemas fail the same
+/// `RELATION` message again.
+fn reseed_changes_schemas(failed_with: &[TableSchema], reseeded: &[TableSchema]) -> bool {
+    fn by_table(schemas: &[TableSchema]) -> Vec<&TableSchema> {
+        let mut sorted: Vec<&TableSchema> = schemas.iter().collect();
+        sorted.sort_by_key(|s| s.id);
+        sorted
+    }
+    by_table(failed_with) != by_table(reseeded)
+}
+
+/// The columns a schema-change failure names as unknown, as etl lists them (a long list is
+/// shortened), if its detail says.
+fn unknown_columns(err: &EtlError) -> Option<String> {
+    if let Some(errors) = err.errors() {
+        return errors.iter().find_map(unknown_columns);
+    }
+    if err.kind() != ErrorKind::CorruptedTableSchema {
+        return None;
+    }
+    let (_, rest) = err.detail()?.split_once("Unknown columns: ")?;
+    let (columns, _) = rest.split_once(". This may")?;
+    Some(columns.to_owned())
+}
+
+/// The error that ends `run` when a re-seed cannot fix a schema-change failure.
+fn unreconstructable_schema(err: &EtlError, slot: &str) -> SourceError {
+    let columns = unknown_columns(err).map_or_else(
+        || "columns".to_owned(),
+        |columns| format!("columns ({columns})"),
+    );
+    SourceError::Other(format!(
+        "the replication stream shows {columns} of a published table that neither its registered \
+         schema versions nor its current catalog have (several DDL statements on the table while \
+         changes from before them were unacknowledged), so the reader cannot reconstruct the \
+         column set those changes were written with. Restarting does not help, nor does \
+         `walle schemas forget`. To recover, drop the replication slot {slot:?} and start over; \
+         the changes still in the slot are lost. See the README, \"Known limitations\", DDL on a \
+         published table. etl pipeline: {err}"
+    ))
+}
+
+impl PostgresSource {
+    /// Seed etl's store for one pipeline.
+    async fn seed(
         &self,
-        emitter: Arc<dyn Emitter>,
-        shutdown: CancellationToken,
-    ) -> Result<(), SourceError> {
-        let config = self.pipeline_config()?;
+        config: &PipelineConfig,
+    ) -> Result<(SeededStore<PostgresStore>, seed::Seeded), SourceError> {
         let store = PostgresStore::new(config.id.clone(), config.store_pg_connection().clone())
             .await
             .map_err(etl_failure)?;
+        let store = SeededStore::new(store);
         // etl would otherwise read table schemas through helper functions in the source DB.
-        seed::seed_store(
+        let seeded = seed::seed_store(
             &store,
             &self.config.connection_url,
             &self.config.publication,
             &self.config.pipeline_id,
+            self.schemas.as_ref(),
+            &self.config.source_id,
         )
         .await
         .map_err(|e| SourceError::Other(format!("seeding etl state: {e}")))?;
-        let destination = WalleDestination::new(self.config.source_id.clone(), emitter);
+        tracing::debug!(
+            source = %self.config.source_id,
+            readied = seeded.readied.len(),
+            "seeded etl state"
+        );
+        Ok((store, seeded))
+    }
+
+    /// Run one pipeline on a seeded store until it ends or `shutdown` fires.
+    async fn run_pipeline(
+        &self,
+        config: PipelineConfig,
+        store: SeededStore<PostgresStore>,
+        text_fallback: HashMap<TableId, BTreeSet<String>>,
+        emitter: &Arc<dyn Emitter>,
+        shutdown: &CancellationToken,
+    ) -> etl::error::EtlResult<()> {
+        // A fresh destination per pipeline: its registration cache is keyed by etl's snapshot id,
+        // which stays the initial one while the seeded schema changes between pipelines.
+        let destination = WalleDestination::new(
+            self.config.source_id.clone(),
+            Arc::clone(emitter),
+            Arc::clone(&self.schemas),
+        )
+        .with_text_fallback(text_fallback)
+        .with_recorder(self.recorder.clone());
         let mut pipeline = Pipeline::new(config, store, destination);
-        pipeline.start().await.map_err(etl_failure)?;
+        pipeline.start().await?;
 
         // `wait` owns the pipeline's tasks once polled and aborts them if dropped, so keep the
         // one future alive across a shutdown request.
@@ -216,7 +325,55 @@ impl Source for PostgresSource {
                 wait.await
             }
         }
-        .map_err(etl_failure)
+    }
+}
+
+#[async_trait]
+impl Source for PostgresSource {
+    fn kind(&self) -> &'static str {
+        "postgres"
+    }
+
+    async fn run(
+        &self,
+        emitter: Arc<dyn Emitter>,
+        shutdown: CancellationToken,
+    ) -> Result<(), SourceError> {
+        let mut last_restart = None;
+        // The schemas the last pipeline decoded with, and its schema-change failure.
+        let mut failed: Option<(Vec<TableSchema>, EtlError)> = None;
+        loop {
+            let config = self.pipeline_config()?;
+            let (store, seeded) = self.seed(&config).await?;
+            if let Some((failed_with, err)) = failed.take()
+                && !reseed_changes_schemas(&failed_with, &seeded.schemas)
+            {
+                return Err(unreconstructable_schema(&err, &self.slot_name()));
+            }
+            let schemas = seeded.schemas;
+            let result = self
+                .run_pipeline(config, store, seeded.text_fallback, &emitter, &shutdown)
+                .await;
+            let err = match result {
+                Ok(()) => return Ok(()),
+                Err(err) => err,
+            };
+            let now = Instant::now();
+            if shutdown.is_cancelled()
+                || !is_schema_change(&err)
+                || !restart_allowed(last_restart, now)
+            {
+                return Err(etl_failure(err));
+            }
+            tracing::warn!(
+                source = %self.config.source_id,
+                error = %err,
+                "schema changed on a published table; re-seeding"
+            );
+            last_restart = Some(now);
+            self.recorder.restart_for_schema_change();
+            failed = Some((schemas, err));
+        }
     }
 }
 
@@ -236,15 +393,123 @@ mod tests {
         }
     }
 
+    fn source(config: PostgresSourceConfig) -> PostgresSource {
+        PostgresSource::new(
+            config,
+            Arc::new(walle_testkit::MemorySchemaRegistry::default()),
+        )
+    }
+
+    #[test]
+    fn schema_change_restarts_unless_one_happened_within_the_window() {
+        let now = Instant::now();
+        assert!(restart_allowed(None, now));
+        assert!(restart_allowed(Some(now), now + SCHEMA_RESTART_WINDOW));
+        assert!(!restart_allowed(
+            Some(now),
+            now + SCHEMA_RESTART_WINDOW - Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn only_corrupted_table_schema_is_a_schema_change() {
+        use etl::etl_error;
+        assert!(is_schema_change(&etl_error!(
+            ErrorKind::CorruptedTableSchema,
+            "unknown columns"
+        )));
+        assert!(!is_schema_change(&etl_error!(
+            ErrorKind::SourceSchemaError,
+            "other"
+        )));
+        let many: etl::error::EtlError = vec![
+            etl_error!(ErrorKind::SourceSchemaError, "other"),
+            etl_error!(ErrorKind::CorruptedTableSchema, "unknown columns"),
+        ]
+        .into();
+        assert!(is_schema_change(&many));
+    }
+
+    fn seeded_schema(id: u32, columns: &[&str]) -> TableSchema {
+        use etl::schema::{ColumnSchema, TableName, Type};
+        TableSchema::new(
+            TableId::new(id),
+            TableName::new("public".into(), format!("t{id}")),
+            columns
+                .iter()
+                .zip(1..)
+                .map(|(name, attnum)| {
+                    ColumnSchema::new((*name).into(), Type::INT4, -1, attnum, true)
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn reseed_with_the_same_schemas_cannot_help() {
+        let a = seeded_schema(1, &["id", "a"]);
+        let b = seeded_schema(2, &["id"]);
+        let failed_with = [a.clone(), b.clone()];
+        // Same schemas, in any table order: the stream fails again, so `run` stops.
+        assert!(!reseed_changes_schemas(
+            &failed_with,
+            &[a.clone(), b.clone()]
+        ));
+        assert!(!reseed_changes_schemas(
+            &failed_with,
+            &[b.clone(), a.clone()]
+        ));
+        // A column more (the catalog or the registry changed): restart.
+        let widened = seeded_schema(1, &["id", "a", "c"]);
+        assert!(reseed_changes_schemas(&failed_with, &[widened, b.clone()]));
+        // A table more or less: restart.
+        assert!(reseed_changes_schemas(&failed_with, &[a]));
+        assert!(reseed_changes_schemas(
+            std::slice::from_ref(&b),
+            &[b.clone(), seeded_schema(3, &["id"])]
+        ));
+    }
+
+    #[test]
+    fn unreconstructable_schema_names_the_unknown_columns_and_the_remedy() {
+        use etl::etl_error;
+        let unknown: EtlError =
+            etl::schema::SchemaError::UnknownReplicatedColumns(vec!["x".into(), "a_old".into()])
+                .into();
+        assert_eq!(unknown_columns(&unknown).as_deref(), Some("x, a_old"));
+        // Inside an aggregate, after an error of another kind.
+        let many: EtlError =
+            vec![etl_error!(ErrorKind::SourceSchemaError, "other"), unknown].into();
+        assert_eq!(unknown_columns(&many).as_deref(), Some("x, a_old"));
+        let message = unreconstructable_schema(&many, "apply_slot").to_string();
+        for part in [
+            "columns (x, a_old)",
+            "cannot reconstruct",
+            "walle schemas forget",
+            "drop the replication slot \"apply_slot\"",
+            "Known limitations",
+        ] {
+            assert!(message.contains(part), "{part:?} in {message}");
+        }
+        // No detail to name them by: the message still says what happened.
+        let bare = etl_error!(ErrorKind::CorruptedTableSchema, "unknown columns");
+        assert_eq!(unknown_columns(&bare), None);
+        let message = unreconstructable_schema(&bare, "slot").to_string();
+        assert!(
+            message.contains("shows columns of a published table"),
+            "{message}"
+        );
+    }
+
     #[test]
     fn memory_backpressure_off_by_default() {
-        let etl = PostgresSource::new(config()).pipeline_config().unwrap();
+        let etl = source(config()).pipeline_config().unwrap();
         assert_eq!(etl.memory_backpressure, None);
     }
 
     #[test]
     fn memory_backpressure_maps_to_etl_thresholds() {
-        let source = PostgresSource::new(PostgresSourceConfig {
+        let source = source(PostgresSourceConfig {
             memory_backpressure: Some(MemoryBackpressure {
                 pause_ratio: 0.9,
                 resume_ratio: 0.8,

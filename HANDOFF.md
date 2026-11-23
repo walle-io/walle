@@ -322,17 +322,114 @@ Open items (suspects, not profiled and not optimized here; measure before acting
 5. The etl destination emits inline in `write_events`, so receiving the next WAL batch waits on the log append.
 6. The log payload is JSON (CPU on encode, decode in the worker and the webhook body, plus WAL size on the system DB).
 
+## Bench v1 — stage breakdown (2026-11-24)
+Machine: Apple M2 Pro 10 cores, 32 GB, macOS 15.7.2, Docker Desktop 29.9.3 with 10 CPUs / 7.6 GB; same two-container
+Postgres 17 setup as Bench v0. Commands (`--stages` records walle's own histograms through an in-memory capture and
+prints them next to the receiver's):
+`cargo run -p walle-bench --release -- --rows 1000000 --writers 8 --batch 1000 --partitions 16 --rate 50000 --stages`
+and `--rows 500000 --batch 100` otherwise identical. Both runs held the 50k rows/s input (50,044 and 49,995 rows/s) and
+delivered every row. Caveats: the machine was not idle (load average ~6 before the runs; Cursor, a Spotlight/storage
+indexer and six unrelated Docker containers were running), the capture adds some recording overhead, and these are
+single runs, so the differences from Bench v0 (p50 114 -> 139 ms, p99 325 -> 230 ms) are not a regression or an
+improvement claim. Stage percentiles are bucket-interpolated (bounds 1, 2.5, 5, 10, 25, 50, 75, 100, 150, 200, 300, 500,
+750 ms, 1, 2.5, 5, 10, 30 s), so they are good to the bucket width (up to 100 ms above 200 ms); the receiver-side
+row is exact (hdrhistogram). All `latency` stages are measured from the source commit time (`txn.commit_ts`), the
+`duration` stages time one operation; `n` for `duration` stages counts operations (batches, appends, deliver calls),
+for `latency` stages changes.
+
+Run A: 1,000,000 rows, 1000 rows/txn (rows/s into the log 49,748, delivered 49,669, peak slot lag 2.8 MiB = 0.24 s):
+
+| stage (ms) | p50 | p95 | p99 | n |
+|---|---|---|---|---|
+| walle.source.receive.latency (commit -> reader has the batch) | 80.2 | 145.0 | 169.1 | 1,000,000 |
+| walle.source.batch.duration (destination handles one etl batch, emit inline) | 82.6 | 99.4 | 135.1 | 149 |
+| walle.log.append.duration (one partition append) | 33.1 | 73.6 | 94.7 | 2,384 |
+| walle.worker.read.latency (commit -> worker reads it from the log) | 138.8 | 228.6 | 285.7 | 1,000,000 |
+| walle.delivery.duration (one webhook call) | 0.6 | 1.9 | 2.4 | 2,481 |
+| walle.delivery.latency (commit -> delivered) | 139.7 | 231.5 | 286.3 | 1,000,000 |
+| receiver commit -> deliver (exact) | 138.8 | 207.7 | 230.1 | 1,000,000 |
+
+Run B: 500,000 rows, 100 rows/txn (into the log 49,396/s, delivered 49,255/s, peak slot lag 2.8 MiB = 0.24 s):
+
+| stage (ms) | p50 | p95 | p99 | n |
+|---|---|---|---|---|
+| walle.source.receive.latency | 76.7 | 144.7 | 168.7 | 500,000 |
+| walle.source.batch.duration | 88.3 | 124.3 | 144.9 | 72 |
+| walle.log.append.duration | 35.0 | 85.1 | 97.4 | 1,152 |
+| walle.worker.read.latency | 140.3 | 247.7 | 289.5 | 500,000 |
+| walle.delivery.duration | 0.6 | 2.0 | 2.4 | 1,204 |
+| walle.delivery.latency | 141.1 | 249.8 | 290.0 | 500,000 |
+| receiver commit -> deliver (exact) | 141.1 | 212.0 | 232.4 | 500,000 |
+
+Where the ~140 ms p50 goes (latency stages are cumulative from commit, so read them as steps; the steps below are
+differences of two p50s, not the p50 of a difference, and each p50 is only good to its bucket width: 25 ms at ~80 ms,
+50 ms at ~140 ms, so a difference is good to tens of ms):
+- commit -> reader has the batch (`source.receive.latency` p50): 80.2 ms (A) / 76.7 ms (B), ~57% / ~55% of the end-to-end
+  p50.
+- reader has the batch -> worker read (`worker.read.latency` minus `source.receive.latency`): 58.6 ms (A) / 63.6 ms (B),
+  ~43% / ~45%.
+- worker read -> delivered: not resolvable from the latency histograms (their difference, ~1 ms, is below the bucket
+  width and is an interpolation artefact); the per-call `delivery.duration` is the real figure, 0.6 ms p50 / 2.4 ms p99.
+
+Bench v0 suspects, ranked by what the measurements can support (all percentages approximate, from p50 x count rather
+than means):
+1. **Pre-log block: etl fill window + WAL decode + waiting behind the inline emit (suspects 1 first half and 5), not
+   separable with the current instruments.** `source.receive.latency` is ~80 / 77 ms p50 and the same at 100-row and
+   1000-row transactions. The destination emits inline, so a batch that arrives while the previous `write_events` is still
+   running waits for it, and that wait is inside this number. The fill window's own share (50 ms is only its upper
+   bound) is unmeasured. The inline emit itself is measured by `source.batch.duration`: p50 82.6 / 88.3 ms, p99 135 / 145 ms,
+   149 / 72 batches in 20.1 / 10.2 s, so the destination is busy roughly 61% / 62% of the time (149 x 82.6 ms / 20.1 s;
+   72 x 88.3 ms / 10.2 s), which makes queueing behind it plausible. Needed: a stage for etl batch-ready -> destination
+   entered.
+2. **Log append cost** (suspects 2, 3, 4: `writer_epochs` lock, `pg_notify` commit lock, pool of 10).
+   `log.append.duration` p50 33.1 / 35.0 ms, p99 94.7 / 97.4 ms, 2,384 / 1,152 appends = 16 per batch (one per partition).
+   16 x 33 ms = ~530 ms of append time per batch against an 83 ms `batch.duration`, so the appends overlap (at least
+   ~6 on average); they are not run one after another. Consequences: one append (33 ms p50) is at most ~40% of
+   `batch.duration`, and that share is only valid because of the overlap. The data cannot show whether the locks hurt:
+   the overlap means the `writer_epochs` row lock and the `pg_notify` commit lock are not serialising this
+   writer's appends end to end (that would take at least 16 x their hold time, and the batch is far shorter than 16 x
+   33 ms), but either lock could still be what makes each append take 33 ms, as could pool acquire (16 appends on a pool of
+   10). `append.duration` includes any lock or pool wait, so the three cannot be told apart without separate probes.
+3. **Worker notify/poll hop** (suspect 1, second half): not isolated. 59-64 ms is the whole reader-to-worker step and
+   contains the emit and appends above; there is no append-commit -> worker-read stage, so the hop's own share is
+   unknown (anywhere from ~0 up to that step minus the emit time).
+4. **JSON log payload** (suspect 6): not isolated. Encode cost is inside `batch.duration` and decode inside the
+   worker step; neither is split out, and nothing here attributes any part of `batch.duration` to encoding.
+5. **Delivery / webhook sink**: measured and negligible (`delivery.duration` 0.6 ms p50, 2.4 ms p99), so it is not a
+   target.
+
+Reading: at 50k rows/s the commit -> deliver p99 is 230 / 232 ms exact (286 / 290 ms bucket-interpolated). The measured
+time sits before the log write completes: roughly 57% before the reader has the batch and ~43% between that and the
+worker read, while delivery is negligible. Within that, the data supports only these statements: the destination's
+inline emit is busy ~60% of the time, one partition append takes ~33 ms p50, and the appends of a batch overlap. It
+does not separate the fill window, WAL decode, queueing behind the emit, the log locks, the notify/poll hop or JSON
+cost. Plan 3c should add the missing probes (etl batch-ready -> destination entered, append commit -> worker read,
+lock/pool waits) before choosing between them.
+
 ## Spike known limitations (2026-11-23)
 
 Full list with details: README, "Known limitations (spike)".
 - walle must run under a restart policy; it exits non-zero on fatal errors.
-- DDL on a published table makes walle exit; the restart re-reads every table's schema and resumes
-  (drop/rename of a column can fail again while pre-DDL changes are unacknowledged).
+- DDL on a published table: the reader seeds the union of the catalog schema and every schema version
+  still replayable from the slot (catalog only when nothing is pending), and restarts in-process on
+  live `ADD`/`RENAME COLUMN` (a second restart within 60 s exits). A changed type decodes as `text` while
+  a version with the old type can replay at a reader start. A column dropped and re-added under one
+  name is refused at a reader start while anything is pending; the safe procedure is: walle caught up,
+  writes to the table stopped, stop walle, DDL, `walle schemas forget`, start walle. Done live it is not
+  detected and decodes in the seeded column order until the next start (etl WARN "relation message does
+  not match the stored table schema").
+- Several DDL statements on one table inside one unacknowledged window can stop the reader permanently
+  when a column name the stream still replays was never seen by the reader and is no longer in the
+  catalog (add+write+drop, rename chains with writes between, the add/rename/rename/drop swap). A restart
+  or `walle schemas forget` does not help; the reader detects an unchanged re-seed and exits with an error
+  naming the unknown columns; the remedy is to drop the slot and start over (its changes are lost).
+  A→B→A is handled (`last_position` records each column set's latest sighting). A type change and its
+  revert (`int4`→`int8`→`int4`) with older changes pending can crash-loop on values overflowing the
+  reverted type.
 - No initial snapshot of existing rows.
 - Changes to a table added to the publication are lost until walle restarts.
 - TRUNCATE is not ordered with row changes of its table in other partitions.
 - A primary-key-changing UPDATE carries the new key only.
-- Webhook rows are positional (no column names yet).
 - A publication including schemas `walle`/`etl` is refused at start.
 
 ## Failure handling & delivery guarantees (decided 2026-11-23, plan 3a)

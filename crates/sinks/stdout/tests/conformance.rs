@@ -2,7 +2,6 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use walle_core::sink::{ErrorClass, Sink, SinkFactory};
-use walle_core::{Change, Value};
 use walle_sink_stdout::{StdoutSink, StdoutSinkFactory};
 use walle_testkit::sink_conformance::{run_all, sample_changes};
 
@@ -40,16 +39,27 @@ async fn writes_one_json_line_per_change() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), sample.len());
     for (line, expected) in lines.iter().zip(&sample) {
-        let got: Change = serde_json::from_str(line).unwrap();
-        if expected.position == sample[3].position {
-            // NaN != NaN: compare the awkward row field by field.
-            let row = &got.after.as_ref().unwrap().0;
-            assert!(matches!(row[1], Value::Float(f) if f.is_nan()));
-            assert_eq!(row[2], expected.after.as_ref().unwrap().0[2]);
-        } else {
-            assert_eq!(&got, expected);
+        let got: serde_json::Value = serde_json::from_str(line).unwrap();
+        let hex: String = expected
+            .idempotency_key()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(got["idempotency_key"], hex.as_str());
+        assert_eq!(got["table"], expected.table.as_str());
+        assert!(got.get("version").is_none(), "one change per line: {got}");
+        // No schema resolved: rows are objects with positional names.
+        assert!(got["key"]["1"].is_object(), "{got}");
+        for field in ["before", "after"] {
+            assert!(got[field].is_object() || got[field].is_null(), "{got}");
         }
     }
+    let awkward: serde_json::Value = serde_json::from_str(lines[3]).unwrap();
+    assert_eq!(
+        awkward["after"]["1"],
+        serde_json::json!({"t": "int", "v": 2})
+    );
+    assert_eq!(awkward["after"]["2"]["t"], "float");
 }
 
 #[test]

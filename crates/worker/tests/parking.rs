@@ -14,12 +14,13 @@ use walle_core::log::{
     ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore, Offset, OffsetRange, WriterLease,
 };
 use walle_core::parking::{
-    Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStatus, ParkedUsage,
-    ParkingStore, Tombstone,
+    Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStats, ParkedStatus,
+    ParkedUsage, ParkingStore, Tombstone,
 };
+use walle_core::schema::SchemaRegistry as _;
 use walle_core::sink::{BatchOutcome, DeliveryGuarantee, Sink, SinkError};
 use walle_core::{Change, Value};
-use walle_testkit::{MemoryLog, MemoryParking, change};
+use walle_testkit::{MemoryLog, MemoryParking, MemorySchemaRegistry, change};
 use walle_worker::{
     Clock, Discard, Exhausted, FailurePolicy, ParkLimits, RetryPolicy, Worker, WorkerConfig,
     WorkerError, backoff,
@@ -315,6 +316,7 @@ async fn failing_key_parks_others_flow() {
     let (shutdown, handle) = spawn(Worker::new(
         log.clone(),
         parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
         sink.clone(),
         config(),
     ));
@@ -360,7 +362,13 @@ async fn parked_key_drains_in_order_after_recovery() {
         },
         ..config()
     };
-    let (shutdown, handle) = spawn(Worker::new(log.clone(), parking.clone(), sink.clone(), cfg));
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    ));
     wait_until("key 7 parked", Duration::from_secs(2), async || {
         parked_keys(&parking).await.len() == 3
     })
@@ -403,6 +411,7 @@ async fn hot_key_drains_while_writes_continue() {
     let (shutdown, handle) = spawn(Worker::new(
         log.clone(),
         parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
         sink.clone(),
         config(),
     ));
@@ -457,6 +466,7 @@ async fn fatal_parks_dead_and_blocks_by_default() {
     let (shutdown, handle) = spawn(Worker::new(
         log.clone(),
         parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
         sink.clone(),
         config(),
     ));
@@ -493,7 +503,13 @@ async fn exhausted_skip_unblocks_after_dead() {
     });
     let mut cfg = config();
     cfg.failure.exhausted = Exhausted::Skip;
-    let (shutdown, handle) = spawn(Worker::new(log.clone(), parking.clone(), sink.clone(), cfg));
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    ));
     wait_until("key 7 flows past", Duration::from_secs(2), async || {
         sink.lsns_of(7) == vec![2]
     })
@@ -523,7 +539,13 @@ async fn max_attempts_moves_to_dead() {
         max_attempts: Some(3),
         ..retry(1, 5)
     };
-    let (shutdown, handle) = spawn(Worker::new(log.clone(), parking.clone(), sink.clone(), cfg));
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    ));
     wait_until("dead", Duration::from_secs(2), async || {
         all_parked(&parking)
             .await
@@ -688,7 +710,13 @@ async fn fenced_worker_with_idle_log_does_not_redeliver_parked() {
     log.commit(&group(), &lease(2), 0, Offset(0)).await.unwrap();
 
     let sink = ScriptedSink::new(|_, _| None);
-    let worker = Worker::new(log.clone(), parking.clone(), sink.clone(), config());
+    let worker = Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        config(),
+    );
     let result = tokio::time::timeout(Duration::from_secs(2), worker.run(CancellationToken::new()))
         .await
         .expect("a fenced worker stops");
@@ -714,7 +742,13 @@ async fn crash_between_park_and_commit_is_idempotent() {
     fill(log.as_ref(), &[7, 1, 7, 2]).await;
 
     let failing = ScriptedSink::new(|c, _| (key_of(c) == 7).then(|| SinkError::retryable("down")));
-    let first = Worker::new(log.clone(), parking.clone(), failing.clone(), config());
+    let first = Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        failing.clone(),
+        config(),
+    );
     let result = tokio::time::timeout(Duration::from_secs(2), first.run(CancellationToken::new()))
         .await
         .expect("a fenced commit ends the run");
@@ -741,6 +775,7 @@ async fn crash_between_park_and_commit_is_idempotent() {
     let (shutdown, handle) = spawn(Worker::new(
         log.clone(),
         parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
         healthy.clone(),
         cfg,
     ));
@@ -774,7 +809,13 @@ async fn all_or_nothing_sink_isolates_failing_key() {
         per_message_outcome: false,
         ..config()
     };
-    let (shutdown, handle) = spawn(Worker::new(log.clone(), parking.clone(), sink.clone(), cfg));
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    ));
     wait_until("committed", Duration::from_secs(2), async || {
         committed(log.as_ref()).await == Some(Offset(5))
     })
@@ -799,7 +840,13 @@ async fn all_or_nothing_fatal_is_attributed_to_its_key_only() {
         per_message_outcome: false,
         ..config()
     };
-    let (shutdown, handle) = spawn(Worker::new(log.clone(), parking.clone(), sink.clone(), cfg));
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    ));
     wait_until("committed", Duration::from_secs(2), async || {
         committed(log.as_ref()).await == Some(Offset(3))
     })
@@ -829,7 +876,13 @@ async fn shutdown_during_split_parks_the_remaining_keys() {
         per_message_outcome: false,
         ..config()
     };
-    let (shutdown, handle) = spawn(Worker::new(log.clone(), parking.clone(), sink.clone(), cfg));
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    ));
     wait_split_started(&sink).await;
     let cancelled = Instant::now();
     stop(shutdown, handle).await;
@@ -867,7 +920,13 @@ async fn shutdown_during_split_does_not_charge_attempts() {
         ..config()
     };
     cfg.failure.retry.max_attempts = Some(1);
-    let (shutdown, handle) = spawn(Worker::new(log.clone(), parking.clone(), sink.clone(), cfg));
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    ));
     wait_split_started(&sink).await;
     stop(shutdown, handle).await;
 
@@ -918,7 +977,13 @@ async fn retry_tick_delivers_at_most_max_batch_changes() {
         max_batch: 500,
         ..config()
     };
-    let (shutdown, handle) = spawn(Worker::new(log.clone(), parking.clone(), sink.clone(), cfg));
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    ));
     wait_until("drained", Duration::from_secs(3), async || {
         all_parked(&parking).await.is_empty()
     })
@@ -970,7 +1035,14 @@ async fn retry_run_charges_only_the_first_failure() {
         };
         // A frozen clock: the failed entry is never due again during the test.
         let (_, clock) = manual_clock(1_000);
-        let worker = Worker::new(log.clone(), parking.clone(), sink.clone(), cfg).with_clock(clock);
+        let worker = Worker::new(
+            log.clone(),
+            parking.clone(),
+            Arc::new(MemorySchemaRegistry::new()),
+            sink.clone(),
+            cfg,
+        )
+        .with_clock(clock);
         let (shutdown, handle) = spawn(worker);
         wait_until("one redelivery", Duration::from_secs(2), async || {
             sink.calls() >= 1
@@ -1032,7 +1104,13 @@ async fn shutdown_during_retry_split_leaves_unsent_heads_untouched() {
         ..config()
     };
     cfg.failure.retry.max_attempts = Some(3);
-    let (shutdown, handle) = spawn(Worker::new(log.clone(), parking.clone(), sink.clone(), cfg));
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    ));
     wait_split_started(&sink).await;
     stop(shutdown, handle).await;
 
@@ -1056,7 +1134,13 @@ async fn discard_block_holds_at_limit() {
     cfg.failure.retry = retry(200, 1000);
     cfg.failure.limits.max_messages = 2;
     cfg.failure.discard = Discard::Block;
-    let (shutdown, handle) = spawn(Worker::new(log.clone(), parking.clone(), sink.clone(), cfg));
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    ));
     fill(log.as_ref(), &[7, 8]).await;
     wait_until("two parked", Duration::from_secs(2), async || {
         committed(log.as_ref()).await == Some(Offset(2))
@@ -1110,7 +1194,13 @@ async fn discard_block_parks_an_oversized_batch_into_an_empty_store() {
     cfg.failure.limits.max_messages = 2;
     cfg.failure.discard = Discard::Block;
     fill(log.as_ref(), &[7, 7, 1, 7]).await;
-    let (shutdown, handle) = spawn(Worker::new(log.clone(), parking.clone(), sink.clone(), cfg));
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    ));
     wait_until("advances", Duration::from_secs(3), async || {
         committed(log.as_ref()).await == Some(Offset(4))
     })
@@ -1138,7 +1228,13 @@ async fn discard_old_purges_and_tombstones() {
     cfg.failure.retry = retry(200, 1000);
     cfg.failure.limits.max_messages = 2;
     cfg.failure.discard = Discard::Old;
-    let (shutdown, handle) = spawn(Worker::new(log.clone(), parking.clone(), sink.clone(), cfg));
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    ));
     fill(log.as_ref(), &[7, 8]).await;
     wait_until("two parked", Duration::from_secs(2), async || {
         committed(log.as_ref()).await == Some(Offset(2))
@@ -1181,7 +1277,14 @@ async fn max_age_expires_dead_only() {
     cfg.failure.limits.max_age = Some(Duration::from_secs(60));
     let start = 1_700_000_000_000_000;
     let (now, clock) = manual_clock(start);
-    let worker = Worker::new(log.clone(), parking.clone(), sink.clone(), cfg).with_clock(clock);
+    let worker = Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    )
+    .with_clock(clock);
     let (shutdown, handle) = spawn(worker);
     wait_until("both parked", Duration::from_secs(2), async || {
         committed(log.as_ref()).await == Some(Offset(2))
@@ -1218,7 +1321,14 @@ async fn max_age_counts_from_death() {
     cfg.failure.limits.max_age = Some(Duration::from_secs(60));
     let start = 1_700_000_000_000_000;
     let (now, clock) = manual_clock(start);
-    let worker = Worker::new(log.clone(), parking.clone(), sink.clone(), cfg).with_clock(clock);
+    let worker = Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    )
+    .with_clock(clock);
     let (shutdown, handle) = spawn(worker);
     wait_until("parked", Duration::from_secs(2), async || {
         committed(log.as_ref()).await == Some(Offset(1))
@@ -1264,6 +1374,7 @@ async fn operator_remove_unblocks_running_worker() {
     let (shutdown, handle) = spawn(Worker::new(
         log.clone(),
         parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
         sink.clone(),
         config(),
     ));
@@ -1305,6 +1416,7 @@ async fn removal_during_retry_delivery_is_harmless() {
     let (shutdown, handle) = spawn(Worker::new(
         log.clone(),
         parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
         sink.clone(),
         config(),
     ));
@@ -1336,7 +1448,13 @@ async fn at_most_once_commits_before_delivery_and_never_retries() {
         delivery: DeliveryGuarantee::AtMostOnce,
         ..config()
     };
-    let (shutdown, handle) = spawn(Worker::new(log.clone(), parking.clone(), sink.clone(), cfg));
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    ));
     wait_until("tombstoned", Duration::from_secs(2), async || {
         !tombstones(&parking).await.is_empty()
     })
@@ -1432,6 +1550,10 @@ impl ParkingStore for FlakyParking {
         self.check()?;
         self.inner.usage(p).await
     }
+    async fn stats(&self, p: &str) -> Result<ParkedStats, ParkError> {
+        self.check()?;
+        self.inner.stats(p).await
+    }
     async fn purge_oldest(
         &self,
         p: &str,
@@ -1493,7 +1615,13 @@ async fn transient_parking_errors_are_retried() {
     let sink = ScriptedSink::new(|c, attempt| {
         (key_of(c) == 7 && lsn_of(c) == 0 && attempt == 0).then(|| SinkError::retryable("down"))
     });
-    let (shutdown, handle) = spawn(Worker::new(log.clone(), parking, sink.clone(), config()));
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking,
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        config(),
+    ));
     wait_until(
         "drained and committed",
         Duration::from_secs(5),
@@ -1511,4 +1639,75 @@ async fn transient_parking_errors_are_retried() {
     assert_strictly_increasing("key 7", &k7);
     assert!(sink.lsns_of(1).contains(&1));
     assert!(sink.lsns_of(2).contains(&3));
+}
+
+/// Fails each change's first delivery, then records the schema version of what it delivers.
+#[derive(Default)]
+struct SchemaCheckSink {
+    calls: AtomicUsize,
+    versions: Mutex<Vec<Option<u32>>>,
+}
+
+#[async_trait]
+impl Sink for SchemaCheckSink {
+    fn kind(&self) -> &'static str {
+        "schema-check"
+    }
+
+    async fn deliver(&self, batch: &[Change]) -> BatchOutcome {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return vec![Err(SinkError::retryable("down")); batch.len()];
+        }
+        let mut versions = self.versions.lock().unwrap();
+        versions.extend(batch.iter().map(|c| c.schema.as_ref().map(|s| s.version)));
+        vec![Ok(()); batch.len()]
+    }
+}
+
+#[tokio::test]
+async fn retry_path_resolves_schema() {
+    let log = Arc::new(MemoryLog::new(1));
+    let parking = Arc::new(MemoryParking::new());
+    let registry = Arc::new(MemorySchemaRegistry::new());
+    let version = registry
+        .register(walle_core::schema::NewSchema {
+            source_id: walle_core::SourceId::from("s"),
+            namespace: "public".into(),
+            table: "t".into(),
+            columns: vec![walle_core::schema::Column {
+                name: "id".into(),
+                type_name: "int8".into(),
+                nullable: false,
+                key_ordinal: Some(1),
+                source: serde_json::Value::Null,
+            }],
+            first_position: walle_core::Position::postgres(0, 0),
+        })
+        .await
+        .unwrap()
+        .version;
+    assert_eq!(version, 1, "the testkit change carries schema_version 1");
+    fill(log.as_ref(), &[7]).await;
+
+    let sink = Arc::new(SchemaCheckSink::default());
+    let (shutdown, handle) = spawn(Worker::new(
+        log.clone(),
+        parking.clone(),
+        registry,
+        sink.clone(),
+        config(),
+    ));
+    wait_until(
+        "parked then redelivered",
+        Duration::from_secs(3),
+        async || !sink.versions.lock().unwrap().is_empty() && all_parked(&parking).await.is_empty(),
+    )
+    .await;
+    stop(shutdown, handle).await;
+
+    assert_eq!(*sink.versions.lock().unwrap(), vec![Some(1)]);
+    assert!(
+        sink.calls.load(Ordering::SeqCst) >= 2,
+        "failed once, then retried"
+    );
 }

@@ -1,0 +1,189 @@
+//! The walle instrument set. Names, units and attributes are a public contract.
+
+use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter, UpDownCounter};
+
+/// Latency histogram boundaries, in seconds.
+pub const LATENCY_BOUNDARIES: [f64; 18] = [
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1.0, 2.5, 5.0,
+    10.0, 30.0,
+];
+
+/// Boundaries of the events-per-batch histogram.
+pub const BATCH_EVENT_BOUNDARIES: [f64; 6] = [1.0, 10.0, 100.0, 1_000.0, 10_000.0, 100_000.0];
+
+fn counter(meter: &Meter, name: &'static str, description: &'static str) -> Counter<u64> {
+    meter
+        .u64_counter(name)
+        .with_description(description)
+        .build()
+}
+
+fn seconds(meter: &Meter, name: &'static str, description: &'static str) -> Histogram<f64> {
+    meter
+        .f64_histogram(name)
+        .with_unit("s")
+        .with_description(description)
+        .with_boundaries(LATENCY_BOUNDARIES.to_vec())
+        .build()
+}
+
+fn gauge(meter: &Meter, name: &'static str, description: &'static str) -> Gauge<i64> {
+    meter.i64_gauge(name).with_description(description).build()
+}
+
+fn bytes_gauge(meter: &Meter, name: &'static str, description: &'static str) -> Gauge<i64> {
+    meter
+        .i64_gauge(name)
+        .with_unit("By")
+        .with_description(description)
+        .build()
+}
+
+/// Source side. Attributes: `source` on all; `status` on `slot_wal_status`; `reason` on
+/// `restarts`; `table` on `schema_registrations`.
+#[derive(Clone, Debug)]
+pub struct SourceMetrics {
+    pub changes: Counter<u64>,
+    pub batch_events: Histogram<f64>,
+    pub batch_duration: Histogram<f64>,
+    pub receive_latency: Histogram<f64>,
+    pub slot_lag: Gauge<i64>,
+    pub slot_lag_time: Gauge<f64>,
+    pub slot_safe_wal_size: Gauge<i64>,
+    /// 1 for the current status.
+    pub slot_wal_status: Gauge<i64>,
+    pub restarts: Counter<u64>,
+    pub schema_registrations: Counter<u64>,
+}
+
+impl SourceMetrics {
+    pub fn new(meter: &Meter) -> Self {
+        Self {
+            changes: counter(
+                meter,
+                "walle.source.changes",
+                "Changes received from the source",
+            ),
+            batch_events: meter
+                .f64_histogram("walle.source.batch.events")
+                .with_description("Events per etl batch")
+                .with_boundaries(BATCH_EVENT_BOUNDARIES.to_vec())
+                .build(),
+            batch_duration: seconds(
+                meter,
+                "walle.source.batch.duration",
+                "Convert, register and emit time of one batch",
+            ),
+            receive_latency: seconds(
+                meter,
+                "walle.source.receive.latency",
+                "Source commit timestamp to write_events",
+            ),
+            slot_lag: bytes_gauge(
+                meter,
+                "walle.source.slot.lag",
+                "Replication slot lag behind the current WAL position",
+            ),
+            slot_lag_time: meter
+                .f64_gauge("walle.source.slot.lag.time")
+                .with_unit("s")
+                .with_description("pg_stat_replication flush lag")
+                .build(),
+            slot_safe_wal_size: bytes_gauge(
+                meter,
+                "walle.source.slot.safe_wal_size",
+                "WAL the slot can still retain before it is invalidated",
+            ),
+            slot_wal_status: gauge(
+                meter,
+                "walle.source.slot.wal_status",
+                "1 for the slot's current wal_status",
+            ),
+            restarts: counter(meter, "walle.source.restarts", "In-process source restarts"),
+            schema_registrations: counter(
+                meter,
+                "walle.schema.registrations",
+                "Table schema versions registered",
+            ),
+        }
+    }
+}
+
+/// Log side. Attributes: `outcome` on append/commit durations; `group` and `partition` on `lag`.
+#[derive(Clone, Debug)]
+pub struct LogMetrics {
+    pub append_duration: Histogram<f64>,
+    pub append_changes: Counter<u64>,
+    pub commit_duration: Histogram<f64>,
+    /// Changes: end minus committed.
+    pub lag: Gauge<i64>,
+}
+
+impl LogMetrics {
+    pub fn new(meter: &Meter) -> Self {
+        Self {
+            append_duration: seconds(meter, "walle.log.append.duration", "Log append time"),
+            append_changes: counter(
+                meter,
+                "walle.log.append.changes",
+                "Changes appended to the log",
+            ),
+            commit_duration: seconds(meter, "walle.log.commit.duration", "Offset commit time"),
+            lag: gauge(
+                meter,
+                "walle.log.lag",
+                "Changes between the log end and the committed offset",
+            ),
+        }
+    }
+}
+
+/// Worker side. Attributes: `pipeline` on all; `sink` on delivery metrics; `outcome` on
+/// `deliveries` and `retries`; `status` on parked metrics; `reason` on `tombstones`.
+#[derive(Clone, Debug)]
+pub struct WorkerMetrics {
+    pub read_latency: Histogram<f64>,
+    pub delivery_latency: Histogram<f64>,
+    pub delivery_duration: Histogram<f64>,
+    pub deliveries: Counter<u64>,
+    pub retries: Counter<u64>,
+    pub parked: Counter<u64>,
+    pub parked_messages: Gauge<i64>,
+    pub parked_bytes: Gauge<i64>,
+    pub tombstones: Counter<u64>,
+    pub discard_block_stalls: Counter<u64>,
+    pub partitions_stalled: UpDownCounter<i64>,
+}
+
+impl WorkerMetrics {
+    pub fn new(meter: &Meter) -> Self {
+        Self {
+            read_latency: seconds(
+                meter,
+                "walle.worker.read.latency",
+                "Source commit timestamp to read from the log",
+            ),
+            delivery_latency: seconds(
+                meter,
+                "walle.delivery.latency",
+                "Source commit timestamp to sink acknowledgement",
+            ),
+            delivery_duration: seconds(meter, "walle.delivery.duration", "One deliver call"),
+            deliveries: counter(meter, "walle.deliveries", "Changes by delivery outcome"),
+            retries: counter(meter, "walle.retries", "Retry-path attempts"),
+            parked: counter(meter, "walle.parked", "Changes parked"),
+            parked_messages: gauge(meter, "walle.parked.messages", "Parked messages by status"),
+            parked_bytes: bytes_gauge(meter, "walle.parked.bytes", "Parked bytes by status"),
+            tombstones: counter(meter, "walle.tombstones", "Changes tombstoned"),
+            discard_block_stalls: counter(
+                meter,
+                "walle.discard.block.stalls",
+                "Stall episodes of a discard-blocked partition",
+            ),
+            partitions_stalled: meter
+                .i64_up_down_counter("walle.partitions.stalled")
+                .with_description("Partitions currently stalled")
+                .build(),
+        }
+    }
+}

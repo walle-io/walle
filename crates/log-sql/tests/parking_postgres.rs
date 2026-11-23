@@ -48,6 +48,7 @@ conformance!(
     due_respects_next_attempt_at,
     failed_updates_attempts_and_schedule,
     usage_counts_messages_and_bytes,
+    stats_split_by_status,
     purge_oldest_tombstones_and_fits_limits,
     expire_dead_only_touches_old_dead,
     expire_dead_counts_from_death_not_park,

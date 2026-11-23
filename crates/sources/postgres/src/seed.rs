@@ -7,13 +7,15 @@
 //! stores it with the table marked `Ready`. etl then never runs table sync for these tables: the
 //! apply worker decodes them from the stored schema plus the stream's `RELATION` messages.
 //!
-//! The schema is rewritten from the catalogs on every start, for every published table (`Ready`
-//! ones included). Without etl's DDL event trigger nothing else advances it: after DDL on a
-//! published table (e.g. `ADD COLUMN`) etl rejects the next `RELATION` message, the pipeline
-//! fails, and the restart picks up the current schema. Only one schema per table is kept (at
-//! the initial snapshot), so changes replayed from before the DDL decode with the new schema; an
-//! added column is simply absent from them, but a dropped or renamed column that a replayed
-//! `RELATION` still names fails again (see the README's known limitations).
+//! The schema is rewritten on every start, for every published table (`Ready` ones included),
+//! as the union of the current catalog schema and every registered schema version the stream
+//! can still replay from the apply slot's `confirmed_flush_lsn` (see [`crate::union`]). etl
+//! decodes each `RELATION` message's columns by name from that one stored schema, so changes
+//! from before a `DROP COLUMN` or `RENAME COLUMN` still decode with the columns they were
+//! written with. Without etl's DDL event trigger nothing else advances the stored schema: after
+//! DDL that adds a name (`ADD COLUMN`, `RENAME COLUMN`) etl rejects the next `RELATION` message,
+//! the pipeline fails, and the source re-seeds and restarts it. The pipeline's store keeps the
+//! seeded schemas in memory only (see [`crate::store`]).
 //!
 //! The queries mirror the etl source migrations at the pinned rev
 //! (`crates/etl/migrations/source/20261109120000_describe_schema_fixed_rendering.up.sql` and
@@ -21,7 +23,7 @@
 //! `crates/etl/src/postgres/client/transaction.rs`; the mapping mirrors etl's
 //! `build_table_schema` / `build_column_schemas` in `crates/etl/src/postgres/codec/event.rs`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use etl::{
     schema::{ColumnSchema, SnapshotId, TableId, TableName, TableSchema},
@@ -34,6 +36,12 @@ use etl_postgres::{
     type_utils::convert_type_oid_to_type,
 };
 use sqlx::{Connection, PgConnection, Row};
+use walle_core::{
+    Position, SourceId,
+    schema::{SchemaError, SchemaRegistry},
+};
+
+use crate::union::{UnionError, UnionSchema, replayable, union_schema};
 
 /// One column as `etl.describe_table_schema` plus etl's base-type resolution report it.
 #[derive(Debug, Clone, PartialEq)]
@@ -257,10 +265,11 @@ pub(crate) async fn read_publication_tables(
     Ok(tables)
 }
 
-/// Store the current catalog schema of every table of `publication`, and the `Ready` state for
-/// every one that is not `Ready` in etl's store: unknown tables, and tables a table-sync attempt
-/// left in another state (`Init`, `Errored`, ...). `Ready` tables keep their state but get their
-/// schema refreshed, so a table altered since the last start decodes with its new columns.
+/// Store the union schema (see the module docs) of every table of `publication`, and the
+/// `Ready` state for every one that is not `Ready` in etl's store: unknown tables, and tables a
+/// table-sync attempt left in another state (`Init`, `Errored`, ...). `Ready` tables keep their
+/// state but get their schema refreshed, so a table altered since the last start decodes with
+/// its new columns.
 ///
 /// Then, for every published table, drop this pipeline's idle table-sync slot if one exists. A
 /// failed table-sync attempt creates that slot before it fails, and etl never runs table sync
@@ -268,13 +277,15 @@ pub(crate) async fn read_publication_tables(
 /// every start, independent of seeding, so a crash or failed drop is retried next start.
 ///
 /// Fails, before writing anything, if the publication includes a table of schema `walle` or
-/// `etl` (the system DB's own tables).
+/// `etl` (the system DB's own tables), or if a table's replayable versions cannot be unioned.
 pub(crate) async fn seed_store<S>(
     store: &S,
     source_url: &str,
     publication: &str,
     pipeline_id: &str,
-) -> Result<Vec<TableId>, SeedError>
+    registry: &dyn SchemaRegistry,
+    source_id: &SourceId,
+) -> Result<Seeded, SeedError>
 where
     S: SchemaStore + StateStore,
 {
@@ -290,10 +301,145 @@ where
             tables: internal.join(", "),
         });
     }
-    let published: Vec<TableId> = tables.iter().map(|t| TableId::new(t.oid)).collect();
-    let seeded = seed_tables(store, tables).await?;
+    let resume = resume_position(apply_slot_progress(source_url, pipeline_id).await?)?;
+    let unions = union_schemas(
+        &tables,
+        registry.history(source_id).await?,
+        resume.as_ref(),
+        source_id,
+    )?;
+    let published: Vec<TableId> = unions.iter().map(|u| u.schema.id).collect();
+    let mut text_fallback = HashMap::new();
+    let mut schemas = Vec::with_capacity(unions.len());
+    for union in unions {
+        if !union.text_fallback.is_empty() {
+            text_fallback.insert(union.schema.id, union.text_fallback);
+        }
+        schemas.push(union.schema);
+    }
+    let readied = seed_tables(store, schemas.clone()).await?;
     drop_idle_table_sync_slots(source_url, pipeline_id, &published).await?;
-    Ok(seeded)
+    Ok(Seeded {
+        readied,
+        text_fallback,
+        schemas,
+    })
+}
+
+/// What [`seed_store`] did.
+#[derive(Debug, Default)]
+pub(crate) struct Seeded {
+    /// Tables it set `Ready`.
+    pub readied: Vec<TableId>,
+    /// Per table, the columns seeded as `text` only by the union's type fallback.
+    pub text_fallback: HashMap<TableId, BTreeSet<String>>,
+    /// The schema seeded for each published table (in no particular order).
+    pub schemas: Vec<TableSchema>,
+}
+
+/// The union schema of every table in `tables`, from `history` (every registered version of the
+/// source) and the stream's resume position.
+fn union_schemas(
+    tables: &[CatalogTable],
+    history: Vec<walle_core::schema::TableSchema>,
+    resume: Option<&Position>,
+    source_id: &SourceId,
+) -> Result<Vec<UnionSchema>, SeedError> {
+    let mut by_table: HashMap<(String, String), Vec<walle_core::schema::TableSchema>> =
+        HashMap::new();
+    for version in history {
+        by_table
+            .entry((version.namespace.clone(), version.table.clone()))
+            .or_default()
+            .push(version);
+    }
+    tables
+        .iter()
+        .map(|table| {
+            let key = (table.schema_name.clone(), table.table_name.clone());
+            let versions = by_table.get(&key).map_or(&[][..], Vec::as_slice);
+            union_schema(table, &replayable(versions, resume)).map_err(|e| match e {
+                UnionError::NameReused { table, column } => SeedError::NameReused {
+                    source_id: source_id.clone(),
+                    table,
+                    column,
+                },
+                other => SeedError::Union(other),
+            })
+        })
+        .collect()
+}
+
+/// The apply slot's progress, read in one statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SlotProgress {
+    confirmed_flush_lsn: i64,
+    current_wal_lsn: i64,
+}
+
+/// Where the stream resumes, if anything there is still to replay: `None` when the slot does not
+/// exist yet, or when its `confirmed_flush_lsn` has reached the current WAL position (nothing
+/// pending, so no registered version can replay and the union is the catalog alone).
+fn resume_position(progress: Option<SlotProgress>) -> Result<Option<Position>, SeedError> {
+    let Some(progress) = progress else {
+        return Ok(None);
+    };
+    if progress.confirmed_flush_lsn >= progress.current_wal_lsn {
+        return Ok(None);
+    }
+    let lsn = u64::try_from(progress.confirmed_flush_lsn).map_err(|_| {
+        SeedError::Slot(format!(
+            "confirmed_flush_lsn {} out of range",
+            progress.confirmed_flush_lsn
+        ))
+    })?;
+    Ok(Some(Position::postgres(lsn, 0)))
+}
+
+/// The name of the pipeline's apply-worker replication slot.
+pub(crate) fn apply_slot_name(pipeline_id: &str) -> Result<String, SeedError> {
+    String::try_from(EtlReplicationSlot::for_apply_worker(pipeline_id))
+        .map_err(|e| SeedError::Slot(e.to_string()))
+}
+
+/// Like [`apply_slot_name`], but a name over Postgres' length limit is returned as is. No such
+/// slot exists, so looking it up finds nothing; the pipeline itself refuses to start with it.
+pub(crate) fn apply_slot_name_lossy(pipeline_id: &str) -> String {
+    use etl_postgres::slots::EtlReplicationSlotError::{InvalidSlotName, InvalidSlotNameLength};
+    String::try_from(EtlReplicationSlot::for_apply_worker(pipeline_id)).unwrap_or_else(
+        |e| match e {
+            InvalidSlotNameLength(name) | InvalidSlotName(name) => name,
+        },
+    )
+}
+
+/// The apply worker's slot progress (read-only), or `None` when the slot does not exist yet.
+async fn apply_slot_progress(
+    source_url: &str,
+    pipeline_id: &str,
+) -> Result<Option<SlotProgress>, SeedError> {
+    let slot = apply_slot_name(pipeline_id)?;
+    let mut conn = PgConnection::connect(source_url).await?;
+    let mut tx = conn.begin().await?;
+    sqlx::query("set transaction read only")
+        .execute(&mut *tx)
+        .await?;
+    let row: Option<(Option<i64>, i64)> = sqlx::query_as(
+        "select (confirmed_flush_lsn - '0/0'::pg_catalog.pg_lsn)::int8,
+                (pg_catalog.pg_current_wal_lsn() - '0/0'::pg_catalog.pg_lsn)::int8
+         from pg_catalog.pg_replication_slots
+         where slot_name = $1 and database = pg_catalog.current_database()",
+    )
+    .bind(slot)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row.and_then(|(confirmed, current)| {
+        confirmed.map(|confirmed_flush_lsn| SlotProgress {
+            confirmed_flush_lsn,
+            current_wal_lsn: current,
+        })
+    }))
 }
 
 /// Schemas of walle's log and etl's state store. Streaming their tables would feed walle's own
@@ -323,19 +469,18 @@ async fn drop_idle_table_sync_slots(
     Ok(())
 }
 
-/// The store half of [`seed_store`]: refreshes every schema and returns the tables it set
-/// `Ready`.
-async fn seed_tables<S>(store: &S, tables: Vec<CatalogTable>) -> etl::error::EtlResult<Vec<TableId>>
+/// The store half of [`seed_store`]: stores every schema and returns the tables it set `Ready`.
+async fn seed_tables<S>(store: &S, schemas: Vec<TableSchema>) -> etl::error::EtlResult<Vec<TableId>>
 where
     S: SchemaStore + StateStore,
 {
     let states = store.get_table_states().await?;
     let mut seeded = Vec::new();
-    for table in tables {
-        let id = TableId::new(table.oid);
+    for schema in schemas {
+        let id = schema.id;
         // Schema first: a crash before the state write leaves the table not `Ready`, and the
         // next start seeds it again (the schema write is an upsert).
-        store.store_table_schema(table_schema(table)).await?;
+        store.store_table_schema(schema).await?;
         if matches!(states.get(&id), Some(TableState::Ready)) {
             continue;
         }
@@ -351,8 +496,26 @@ pub(crate) enum SeedError {
     Catalog(#[from] sqlx::Error),
     #[error("writing etl state: {0}")]
     Store(#[from] etl::error::EtlError),
-    #[error("naming a table-sync slot: {0}")]
+    #[error("replication slot: {0}")]
     Slot(String),
+    #[error("reading schema history: {0}")]
+    Registry(#[from] SchemaError),
+    #[error(transparent)]
+    Union(UnionError),
+    #[error(
+        "column {column:?} of {table} was dropped and re-added under the same name while changes \
+         from before the drop are still unacknowledged, and the reader cannot decode both. To \
+         start with the current columns, run `walle schemas forget --source {source_id} --table \
+         {table}` and start walle again; the pending changes of that table written before the \
+         DDL may then decode into the wrong columns. To avoid this next time: with walle running \
+         and caught up, stop writes to the table, stop walle, run the DDL, run `walle schemas \
+         forget`, then start walle"
+    )]
+    NameReused {
+        source_id: SourceId,
+        table: String,
+        column: String,
+    },
     #[error(
         "publication {publication:?} includes walle's own tables ({tables}), which would feed \
          walle's writes back into the stream; publish only application tables (not FOR ALL \
@@ -364,6 +527,7 @@ pub(crate) enum SeedError {
 #[cfg(test)]
 mod tests {
     use etl::schema::Type;
+    use walle_core::{Position, SourceId};
 
     use super::*;
 
@@ -503,7 +667,9 @@ mod tests {
             with_oid(42, "a"),
         ];
 
-        let seeded = seed_tables(&store, catalog.clone()).await.expect("seed");
+        let seeded = seed_tables(&store, catalog.iter().cloned().map(table_schema).collect())
+            .await
+            .expect("seed");
 
         let ids = |oids: &[u32]| oids.iter().map(|&o| TableId::new(o)).collect::<Vec<_>>();
         assert_eq!(seeded, ids(&[7, 8, 42]));
@@ -526,6 +692,69 @@ mod tests {
         let mut expected: Vec<TableSchema> = catalog.into_iter().map(table_schema).collect();
         expected.sort_by_key(|s| s.id);
         assert_eq!(schemas, expected);
+    }
+
+    /// `b` was dropped and re-added: the catalog has it at attnum 4, the registered version at 3.
+    fn reused_name() -> (Vec<CatalogTable>, Vec<walle_core::schema::TableSchema>) {
+        let catalog = table(
+            vec![
+                column("id", 1, 23, -1, "integer"),
+                column("b", 4, 25, -1, "text"),
+            ],
+            vec![1],
+        );
+        let registered = walle_core::schema::TableSchema {
+            source_id: SourceId::from("src"),
+            namespace: "public".into(),
+            table: "t".into(),
+            version: 1,
+            columns: ["id", "b"]
+                .iter()
+                .zip([(1, 23), (3, 25)])
+                .map(|(name, (attnum, oid))| walle_core::schema::Column {
+                    name: (*name).into(),
+                    type_name: "x".into(),
+                    nullable: true,
+                    key_ordinal: None,
+                    source: serde_json::json!({"attnum": attnum, "type_oid": oid, "typmod": -1}),
+                })
+                .collect(),
+            first_position: Position::postgres(10, 0),
+            last_position: Position::postgres(10, 0),
+        };
+        (vec![catalog], vec![registered])
+    }
+
+    #[test]
+    fn nothing_pending_on_the_slot_means_catalog_only() {
+        let progress = |confirmed, current| {
+            Some(SlotProgress {
+                confirmed_flush_lsn: confirmed,
+                current_wal_lsn: current,
+            })
+        };
+        assert_eq!(resume_position(None).unwrap(), None);
+        assert_eq!(resume_position(progress(50, 50)).unwrap(), None);
+        assert_eq!(resume_position(progress(60, 50)).unwrap(), None);
+        assert_eq!(
+            resume_position(progress(40, 50)).unwrap(),
+            Some(Position::postgres(40, 0))
+        );
+
+        let source = SourceId::from("src");
+        let (tables, history) = reused_name();
+        let unions = union_schemas(&tables, history.clone(), None, &source).expect("union");
+        assert_eq!(unions[0].schema, table_schema(tables[0].clone()));
+
+        // With changes pending the reused name is refused, naming the escape command.
+        let pending = resume_position(progress(40, 50)).unwrap();
+        let err = union_schemas(&tables, history, pending.as_ref(), &source)
+            .expect_err("reused name")
+            .to_string();
+        assert!(
+            err.contains("walle schemas forget --source src --table public.t"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -591,7 +820,11 @@ mod etl_parity {
         let store = PostgresStore::new(config.id.clone(), config.store_pg_connection().clone())
             .await
             .expect("store");
-        let destination = WalleDestination::new(SourceId::from("parity"), Arc::new(Discard));
+        let destination = WalleDestination::new(
+            SourceId::from("parity"),
+            Arc::new(Discard),
+            Arc::new(walle_testkit::MemorySchemaRegistry::new()),
+        );
         let mut pipeline = Pipeline::new(config, store.clone(), destination);
         pipeline.start().await.expect("start");
 
@@ -616,15 +849,18 @@ mod etl_parity {
 
     /// walle's own config (no copy, etl state in `sys`), apart from the migrations switch.
     fn test_config(src: &str, sys: &str) -> PipelineConfig {
-        crate::source::PostgresSource::new(crate::PostgresSourceConfig {
-            source_id: SourceId::from("parity"),
-            connection_url: src.into(),
-            publication: "parity_pub".into(),
-            system_db_url: sys.into(),
-            pipeline_id: "parity".into(),
-            batch_max_fill_ms: 50,
-            memory_backpressure: None,
-        })
+        crate::source::PostgresSource::new(
+            crate::PostgresSourceConfig {
+                source_id: SourceId::from("parity"),
+                connection_url: src.into(),
+                publication: "parity_pub".into(),
+                system_db_url: sys.into(),
+                pipeline_id: "parity".into(),
+                batch_max_fill_ms: 50,
+                memory_backpressure: None,
+            },
+            Arc::new(walle_testkit::MemorySchemaRegistry::new()),
+        )
         .pipeline_config()
         .expect("config")
     }
@@ -668,9 +904,12 @@ mod slot_cleanup {
         .expect("store");
 
         // First start: the table becomes Ready.
-        let seeded = seed_store(&store, &src, "slots_pub", "slots")
+        let registry = walle_testkit::MemorySchemaRegistry::new();
+        let source_id = walle_core::SourceId::from("slots");
+        let seeded = seed_store(&store, &src, "slots_pub", "slots", &registry, &source_id)
             .await
-            .expect("first seed");
+            .expect("first seed")
+            .readied;
         assert_eq!(seeded.len(), 1);
         let table_id = seeded[0];
 
@@ -691,9 +930,10 @@ mod slot_cleanup {
         assert_eq!(slot_names(&mut conn).await, before);
 
         // Next start: nothing to seed, but the leftover slot is dropped anyway.
-        let seeded = seed_store(&store, &src, "slots_pub", "slots")
+        let seeded = seed_store(&store, &src, "slots_pub", "slots", &registry, &source_id)
             .await
-            .expect("second seed");
+            .expect("second seed")
+            .readied;
         assert!(seeded.is_empty(), "{seeded:?}");
         assert_eq!(
             slot_names(&mut conn).await,
@@ -744,15 +984,18 @@ mod internal_tables {
         .expect("create tables");
 
         // The source DB doubles as the system DB.
-        let source = crate::source::PostgresSource::new(crate::PostgresSourceConfig {
-            source_id: SourceId::from("loop"),
-            connection_url: src.clone(),
-            publication: "loop_pub".into(),
-            system_db_url: src.clone(),
-            pipeline_id: "loop".into(),
-            batch_max_fill_ms: 50,
-            memory_backpressure: None,
-        });
+        let source = crate::source::PostgresSource::new(
+            crate::PostgresSourceConfig {
+                source_id: SourceId::from("loop"),
+                connection_url: src.clone(),
+                publication: "loop_pub".into(),
+                system_db_url: src.clone(),
+                pipeline_id: "loop".into(),
+                batch_max_fill_ms: 50,
+                memory_backpressure: None,
+            },
+            Arc::new(walle_testkit::MemorySchemaRegistry::new()),
+        );
         let result = tokio::time::timeout(
             Duration::from_secs(30),
             source.run(Arc::new(Discard), CancellationToken::new()),
@@ -770,5 +1013,113 @@ mod internal_tables {
             .await
             .expect("store");
         assert!(store.get_table_states().await.expect("states").is_empty());
+    }
+}
+
+/// A dropped-and-re-added column is refused only while the apply slot has something pending.
+#[cfg(test)]
+mod pending {
+    use etl::store::MemoryStore;
+    use sqlx::{Connection, PgConnection};
+    use walle_core::schema::{NewSchema, SchemaRegistry};
+    use walle_testkit::pg::PgContainer;
+
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn reused_name_is_refused_only_while_changes_are_pending() {
+        let pg = PgContainer::start().await;
+        pg.create_db("pending_src").await;
+        let src = pg.url("pending_src");
+        let mut conn = PgConnection::connect(&src).await.expect("connect");
+        sqlx::raw_sql(
+            "create table t(id int primary key, b text); \
+             create publication pending_pub for table t;",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("create table");
+        let registry = walle_testkit::MemorySchemaRegistry::new();
+        let source_id = SourceId::from("pending");
+        // The version the stream showed before the DDL: `b` at attnum 2.
+        let tables = read_publication_tables(&src, "pending_pub")
+            .await
+            .expect("catalog");
+        let before = union_schema(&tables[0], &[]).expect("union").schema;
+        let columns = before
+            .column_schemas
+            .iter()
+            .map(|c| walle_core::schema::Column {
+                name: c.name.clone(),
+                type_name: c.typ.name().to_owned(),
+                nullable: c.nullable,
+                key_ordinal: None,
+                source: serde_json::json!({
+                    "attnum": c.ordinal_position, "type_oid": c.typ.oid(), "typmod": c.modifier,
+                }),
+            })
+            .collect();
+        registry
+            .register(NewSchema {
+                source_id: source_id.clone(),
+                namespace: "public".into(),
+                table: "t".into(),
+                columns,
+                first_position: Position::postgres(1, 0),
+            })
+            .await
+            .expect("register");
+
+        // The reader's slot (as etl names it), then the DDL: `b` comes back at attnum 3, in WAL
+        // the slot has not confirmed.
+        let slot = String::try_from(EtlReplicationSlot::for_apply_worker("pending")).unwrap();
+        sqlx::query("select pg_create_logical_replication_slot($1, 'pgoutput')")
+            .bind(&slot)
+            .execute(&mut conn)
+            .await
+            .expect("create slot");
+        sqlx::raw_sql("alter table t drop column b; alter table t add column b text;")
+            .execute(&mut conn)
+            .await
+            .expect("ddl");
+
+        let store = MemoryStore::new();
+        let err = seed_store(
+            &store,
+            &src,
+            "pending_pub",
+            "pending",
+            &registry,
+            &source_id,
+        )
+        .await
+        .expect_err("pending: refused");
+        assert!(
+            matches!(err, SeedError::NameReused { ref column, .. } if column == "b"),
+            "{err}"
+        );
+
+        // Everything confirmed: the catalog alone is seeded.
+        sqlx::query("select pg_replication_slot_advance($1, pg_current_wal_lsn())")
+            .bind(&slot)
+            .execute(&mut conn)
+            .await
+            .expect("advance slot");
+        seed_store(
+            &store,
+            &src,
+            "pending_pub",
+            "pending",
+            &registry,
+            &source_id,
+        )
+        .await
+        .expect("nothing pending: seeded");
+        let seeded = store.get_table_schemas().await.expect("schemas");
+        let tables = read_publication_tables(&src, "pending_pub")
+            .await
+            .expect("catalog");
+        assert_eq!(*seeded[0], table_schema(tables[0].clone()));
     }
 }

@@ -98,6 +98,13 @@ pub struct ParkedUsage {
     pub bytes: u64,
 }
 
+/// [`ParkedUsage`] of a pipeline split by status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ParkedStats {
+    pub retrying: ParkedUsage,
+    pub dead: ParkedUsage,
+}
+
 /// Selects entries for [`ParkingStore::list`]; `None` fields match everything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParkedFilter {
@@ -187,6 +194,9 @@ pub trait ParkingStore: Send + Sync {
 
     /// Count and total [`Parked::bytes`] of the pipeline's entries, both statuses.
     async fn usage(&self, pipeline: &str) -> Result<ParkedUsage, ParkError>;
+
+    /// [`ParkingStore::usage`] split by status.
+    async fn stats(&self, pipeline: &str) -> Result<ParkedStats, ParkError>;
 
     /// Delete the pipeline's entries in ascending `id` order, any status, until
     /// `messages <= max_messages` and `bytes <= max_bytes`; tombstone each with `reason` at `now`.

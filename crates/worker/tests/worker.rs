@@ -8,9 +8,10 @@ use walle_core::log::{
     ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore, Offset, OffsetRange, WriterLease,
 };
 use walle_core::parking::{ParkedFilter, ParkingStore};
+use walle_core::schema::SchemaRegistry as _;
 use walle_core::sink::{BatchOutcome, Sink, SinkError};
 use walle_core::{Change, SourceId, Value, partition_for};
-use walle_testkit::{MemoryLog, MemoryParking, change};
+use walle_testkit::{MemoryLog, MemoryParking, MemorySchemaRegistry, change};
 use walle_worker::{FailurePolicy, RetryPolicy, Worker, WorkerConfig, WorkerError};
 
 const PARTITIONS: u32 = 4;
@@ -83,7 +84,13 @@ fn config() -> WorkerConfig {
 
 /// A worker over `log` and `sink` with a fresh in-memory parking store.
 fn worker(log: Arc<dyn LogStore>, sink: Arc<dyn Sink>, config: WorkerConfig) -> Worker {
-    Worker::new(log, Arc::new(MemoryParking::new()), sink, config)
+    Worker::new(
+        log,
+        Arc::new(MemoryParking::new()),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink,
+        config,
+    )
 }
 
 type FailFn = dyn Fn(&Change, usize) -> Option<SinkError> + Send + Sync;
@@ -278,7 +285,13 @@ async fn failure_does_not_block_other_partitions() {
         (partition_of(key_of(c)) == 0).then(|| SinkError::retryable("partition 0 is down"))
     });
     let parking = Arc::new(MemoryParking::new());
-    let worker = Worker::new(log.clone(), parking.clone(), sink.clone(), config());
+    let worker = Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        config(),
+    );
     let shutdown = CancellationToken::new();
     let token = shutdown.clone();
     let handle = tokio::spawn(async move { worker.run(token).await });
@@ -696,4 +709,156 @@ async fn outcome_of_the_wrong_length_is_fatal() {
         other => panic!("expected Fatal on partition 0 offset 0, got {other:?}"),
     }
     assert_eq!(committed(&log, 0).await, None);
+}
+
+/// Records `(schema version, column names)` of every delivered change.
+#[derive(Default)]
+struct SchemaSink {
+    seen: Mutex<Vec<(u32, Vec<String>)>>,
+}
+
+#[async_trait]
+impl Sink for SchemaSink {
+    fn kind(&self) -> &'static str {
+        "schema"
+    }
+
+    async fn deliver(&self, batch: &[Change]) -> BatchOutcome {
+        let mut seen = self.seen.lock().unwrap();
+        for c in batch {
+            let schema = c.schema.as_ref().expect("worker resolved the schema");
+            let names = schema.columns.iter().map(|c| c.name.clone()).collect();
+            seen.push((schema.version, names));
+        }
+        vec![Ok(()); batch.len()]
+    }
+}
+
+fn column(name: &str) -> walle_core::schema::Column {
+    walle_core::schema::Column {
+        name: name.into(),
+        type_name: "text".into(),
+        nullable: true,
+        key_ordinal: None,
+        source: serde_json::Value::Null,
+    }
+}
+
+/// A change of `s.public.t` at `version` whose `after` row is `width` wide.
+fn wide_change(lsn: u64, version: u32, width: usize) -> Change {
+    let mut c = change("s", lsn, 1);
+    c.schema_version = version;
+    c.after = Some(walle_core::Row(vec![Value::Int(1); width]));
+    c
+}
+
+#[tokio::test]
+async fn delivers_changes_with_resolved_schema() {
+    let log = Arc::new(MemoryLog::new(1));
+    let registry = Arc::new(MemorySchemaRegistry::new());
+    let version = registry
+        .register(walle_core::schema::NewSchema {
+            source_id: SourceId::from("s"),
+            namespace: "public".into(),
+            table: "t".into(),
+            columns: vec![column("id"), column("name")],
+            first_position: walle_core::Position::postgres(0, 0),
+        })
+        .await
+        .unwrap()
+        .version;
+    let lease = WriterLease {
+        writer: "test".into(),
+        epoch: 1,
+    };
+    log.append(&lease, 0, vec![wide_change(0, version, 2)])
+        .await
+        .unwrap();
+
+    let sink = Arc::new(SchemaSink::default());
+    let cfg = WorkerConfig {
+        partitions: vec![0],
+        ..config()
+    };
+    let worker = Worker::new(
+        log.clone(),
+        Arc::new(MemoryParking::new()),
+        registry,
+        sink.clone(),
+        cfg,
+    );
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let handle = tokio::spawn(async move { worker.run(token).await });
+    wait_until("committed", Duration::from_secs(2), async || {
+        all_committed_to_end(&log, &[0]).await
+    })
+    .await;
+    stop(shutdown, handle).await.unwrap();
+    assert_eq!(
+        *sink.seen.lock().unwrap(),
+        vec![(1, vec!["id".to_owned(), "name".to_owned()])]
+    );
+}
+
+/// A change written before schemas were recorded (version 0) is delivered with positional names,
+/// not parked and not stalled.
+#[tokio::test]
+async fn unknown_version_uses_positional_names() {
+    let log = Arc::new(MemoryLog::new(1));
+    let lease = WriterLease {
+        writer: "test".into(),
+        epoch: 1,
+    };
+    log.append(
+        &lease,
+        0,
+        vec![
+            wide_change(0, 0, 3),
+            wide_change(1, 7, 2),
+            wide_change(2, 0, 3),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let sink = Arc::new(SchemaSink::default());
+    let parking = Arc::new(MemoryParking::new());
+    let cfg = WorkerConfig {
+        partitions: vec![0],
+        ..config()
+    };
+    let worker = Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        sink.clone(),
+        cfg,
+    );
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let handle = tokio::spawn(async move { worker.run(token).await });
+    wait_until("committed", Duration::from_secs(2), async || {
+        all_committed_to_end(&log, &[0]).await
+    })
+    .await;
+    stop(shutdown, handle).await.unwrap();
+
+    let names = |n: usize| (1..=n).map(|i| i.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        *sink.seen.lock().unwrap(),
+        vec![(0, names(3)), (7, names(2)), (0, names(3))]
+    );
+    let parked = parking
+        .list(
+            "p",
+            ParkedFilter {
+                status: None,
+                partition: None,
+                limit: 100,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(parked.is_empty(), "{parked:?}");
 }
