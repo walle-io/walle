@@ -8,14 +8,17 @@ use sqlx::postgres::PgPoolOptions;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use walle_core::SourceId;
+use walle_core::backfill::{BackfillError, BackfillStore};
 use walle_core::emit::{Emitter, LogEmitter};
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore, WriterLease};
 use walle_core::parking::{ParkError, ParkingStore};
 use walle_core::schema::{SchemaError, SchemaRegistry};
 use walle_core::sink::{Sink, SinkError};
 use walle_core::source::{Source, SourceError};
-use walle_log_sql::{PgLog, PgLogPools, PgParking, PgSchemaRegistry};
-use walle_source_postgres::{MemoryBackpressure, PostgresSource, PostgresSourceConfig};
+use walle_log_sql::{PgBackfills, PgLog, PgLogPools, PgParking, PgSchemaRegistry};
+use walle_source_postgres::{
+    InitialSnapshot, MemoryBackpressure, PostgresSource, PostgresSourceConfig,
+};
 use walle_telemetry::{LogMetrics, MeteredLog, SourceMetrics, Telemetry, WorkerMetrics};
 use walle_worker::{FailurePolicy, Worker, WorkerConfig, WorkerError};
 
@@ -32,6 +35,8 @@ pub enum RunError {
     Parking(#[from] ParkError),
     #[error("schema registry: {0}")]
     Schema(#[from] SchemaError),
+    #[error("backfill store: {0}")]
+    Backfill(#[from] BackfillError),
     #[error("pipeline {pipeline}: cannot build sink: {source}")]
     Sink { pipeline: String, source: SinkError },
     #[error("source {id}: {source}")]
@@ -120,7 +125,15 @@ pub async fn run(
     };
     // Readers register schemas on the append pool; workers resolve them on the worker pool.
     let reader_schemas: Option<Arc<dyn SchemaRegistry>> = if run_readers {
-        Some(Arc::new(PgSchemaRegistry::from_pool(reader_pool).await?))
+        Some(Arc::new(
+            PgSchemaRegistry::from_pool(reader_pool.clone()).await?,
+        ))
+    } else {
+        None
+    };
+    // Every reader runs its source's backfills; their state lives in the same system DB.
+    let backfills: Option<Arc<dyn BackfillStore>> = if run_readers {
+        Some(Arc::new(PgBackfills::from_pool(reader_pool).await?))
     } else {
         None
     };
@@ -140,7 +153,7 @@ pub async fn run(
     let mut tasks: JoinSet<(String, Result<(), RunError>)> = JoinSet::new();
     let mut slot_targets = Vec::new();
 
-    if let Some(schemas) = &reader_schemas {
+    if let (Some(schemas), Some(backfills)) = (&reader_schemas, &backfills) {
         for source in &config.sources {
             let id = source.id.clone();
             let emitter: Arc<dyn Emitter> = Arc::new(LogEmitter::new(
@@ -167,7 +180,9 @@ pub async fn run(
                 },
                 Arc::clone(schemas),
             )
-            .with_metrics(source_metrics.clone());
+            .with_metrics(source_metrics.clone())
+            .with_backfills(Arc::clone(backfills), source.backfill_config())
+            .with_initial_snapshots(initial_snapshots(&config, &source.id));
             slot_targets.push(SlotTarget {
                 source: id.clone(),
                 slot: reader.slot_name(),
@@ -267,6 +282,28 @@ async fn supervise(
     first_error.map_or(Ok(()), Err)
 }
 
+/// The initial-snapshot requests of source `id`: one for the source itself when it sets
+/// `initial_snapshot`, and one per pipeline of the source that does, limited to that pipeline.
+fn initial_snapshots(config: &Config, id: &str) -> Vec<InitialSnapshot> {
+    let source = config
+        .sources
+        .iter()
+        .filter(|s| s.id == id && s.initial_snapshot)
+        .map(|_| InitialSnapshot {
+            key: "source".to_owned(),
+            pipelines: None,
+        });
+    let pipelines = config
+        .pipelines
+        .iter()
+        .filter(|p| p.source == id && p.initial_snapshot)
+        .map(|p| InitialSnapshot {
+            key: format!("pipeline:{}", p.id),
+            pipelines: Some(vec![p.id.clone()]),
+        });
+    source.chain(pipelines).collect()
+}
+
 /// `pipeline`'s worker: its own consumer group, every partition, and only its source's changes.
 fn worker_config(pipeline: &PipelineConfig, partitions: u32, epoch: u64) -> WorkerConfig {
     WorkerConfig {
@@ -332,6 +369,7 @@ mod tests {
                 discard: DiscardConfig::Old,
                 ..OnFailureConfig::default()
             },
+            initial_snapshot: false,
         };
         let config = worker_config(&pipeline, 3, 7);
         assert_eq!(config.pipeline, "hook");
@@ -343,6 +381,38 @@ mod tests {
         assert_eq!(config.failure, FailurePolicy::from(&pipeline.on_failure));
         assert_eq!(config.failure.exhausted, walle_worker::Exhausted::Skip);
         assert_eq!(config.failure.discard, walle_worker::Discard::Old);
+    }
+
+    #[test]
+    fn initial_snapshots_from_source_and_pipelines() {
+        let config = Config::parse_with_env(
+            "
+system_db: postgres://sys
+sources:
+  - { id: a, kind: postgres, connection: postgres://x, publication: pub, initial_snapshot: true }
+  - { id: b, kind: postgres, connection: postgres://x, publication: pub }
+pipelines:
+  - { id: pa, source: a, sink: { kind: stdout } }
+  - { id: pb1, source: b, initial_snapshot: true, sink: { kind: stdout } }
+  - { id: pb2, source: b, sink: { kind: stdout } }
+",
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            initial_snapshots(&config, "a"),
+            vec![InitialSnapshot {
+                key: "source".into(),
+                pipelines: None
+            }]
+        );
+        assert_eq!(
+            initial_snapshots(&config, "b"),
+            vec![InitialSnapshot {
+                key: "pipeline:pb1".into(),
+                pipelines: Some(vec!["pb1".into()])
+            }]
+        );
     }
 
     #[tokio::test]

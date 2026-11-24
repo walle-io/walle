@@ -45,6 +45,7 @@ macro_rules! conformance {
 conformance!(
     append_assigns_contiguous_offsets,
     empty_append_consumes_nothing,
+    empty_append_fences_lower_epochs,
     read_returns_in_order_and_respects_max,
     read_past_end_errors,
     partitions_are_independent,
@@ -1172,4 +1173,115 @@ async fn single_statement_read_keeps_bounds() {
         log.read(2, Offset(0), 5).await,
         Err(LogError::NoSuchPartition(2))
     ));
+}
+
+/// A stale reader process's backfill appends against the new process's start fence (an empty
+/// append as `backfill:<source>` at the new epoch). Once the fence returns, every old-epoch
+/// append is `Fenced`; an old-epoch append in flight during the fence either commits before the
+/// new epoch is recorded or is fenced and writes nothing.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn stale_backfill_append_after_bump_is_fenced() {
+    const ITERATIONS: usize = 50;
+    const IN_FLIGHT_BATCH: u64 = 2_000;
+    let backfill = |epoch| WriterLease {
+        writer: "backfill:s".into(),
+        epoch,
+    };
+    let pg = PgContainer::start_with(&[("track_commit_timestamp", "on")]).await;
+
+    // Sequentially: append at epoch 1, fence at epoch 2, then epoch 1 is fenced anywhere.
+    let url = fresh_db(&pg).await;
+    let old = PgLog::connect(&url, 2).await.unwrap();
+    let new = PgLog::connect(&url, 2).await.unwrap();
+    old.append(&backfill(1), 0, vec![walle_testkit::change("s", 1, 1)])
+        .await
+        .unwrap();
+    new.append(&backfill(2), 0, vec![]).await.unwrap();
+    assert_fenced(
+        old.append(&backfill(1), 1, vec![walle_testkit::change("s", 2, 1)])
+            .await,
+        1,
+        2,
+    );
+
+    // Raced: the fence lands while an epoch-1 append to another partition is in flight.
+    let (mut committed, mut fenced) = (0, 0);
+    for iteration in 0..ITERATIONS {
+        let url = fresh_db(&pg).await;
+        let admin = admin(&url).await;
+        let old = Arc::new(PgLog::connect(&url, 2).await.unwrap());
+        let new = PgLog::connect(&url, 2).await.unwrap();
+        log_epoch_writes(&admin).await;
+        old.append(&backfill(1), 0, vec![walle_testkit::change("s", 1, 1)])
+            .await
+            .unwrap();
+        drop(old.append_pool().acquire().await.unwrap());
+        drop(new.append_pool().acquire().await.unwrap());
+        // Vary which side gets ahead, and by how much, from one iteration to the next.
+        let (append_delay, fence_delay) = match iteration % 2 {
+            0 => (0, (iteration as u64 / 2) % 5 * 400),
+            _ => ((iteration as u64 / 2) % 5 * 400, 0),
+        };
+        let in_flight = tokio::spawn({
+            let old = Arc::clone(&old);
+            async move {
+                let batch = (100..100 + IN_FLIGHT_BATCH)
+                    .map(|lsn| walle_testkit::change("s", lsn, 1))
+                    .collect();
+                tokio::time::sleep(Duration::from_micros(append_delay)).await;
+                old.append(&backfill(1), 1, batch).await
+            }
+        });
+        let fence = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_micros(fence_delay)).await;
+            new.append(&backfill(2), 0, vec![]).await
+        });
+        fence.await.unwrap().unwrap();
+        let result = in_flight.await.unwrap();
+        let recorded: i64 = sqlx::query_scalar(
+            "SELECT min((extract(epoch FROM pg_xact_commit_timestamp(xid(writer_xid))) \
+                         * 1000000)::bigint) \
+             FROM public.test_epoch_writes WHERE epoch = 2",
+        )
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+        match result {
+            Ok(range) => {
+                let at = committed_at(&admin, 1, range.start.0 as i64).await;
+                assert!(
+                    at < recorded,
+                    "iteration {iteration}: an epoch-1 append committed at {at}, after the fence \
+                     recorded epoch 2 at {recorded}"
+                );
+                committed += 1;
+            }
+            Err(LogError::Fenced { epoch, current, .. }) => {
+                assert_eq!((epoch, current), (1, 2), "iteration {iteration}");
+                let (batches, _, _) = log_state(&admin).await;
+                assert!(
+                    batches.iter().all(|&(p, _, _)| p == 0),
+                    "iteration {iteration}: a fenced append wrote {batches:?}"
+                );
+                fenced += 1;
+            }
+            Err(e) => panic!("iteration {iteration}: append failed: {e}"),
+        }
+        assert_fenced(
+            old.append(&backfill(1), 1, vec![walle_testkit::change("s", 5_000, 1)])
+                .await,
+            1,
+            2,
+        );
+        drop_epoch_write_log(&admin).await;
+    }
+    eprintln!(
+        "{ITERATIONS} iterations: {committed} in-flight epoch-1 appends committed before the \
+         fence, {fenced} fenced"
+    );
+    assert!(
+        committed > 0 && fenced > 0,
+        "the race never produced both outcomes: {committed} committed, {fenced} fenced"
+    );
 }

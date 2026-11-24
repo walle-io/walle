@@ -1,7 +1,8 @@
 //! `PostgresSource`: an etl pipeline streaming one publication into walle's log.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -18,6 +19,7 @@ use etl::{
 use tokio_util::sync::CancellationToken;
 use walle_core::{
     SourceId,
+    backfill::BackfillStore,
     emit::Emitter,
     schema::SchemaRegistry,
     source::{Source, SourceError},
@@ -25,7 +27,11 @@ use walle_core::{
 
 use walle_telemetry::SourceMetrics;
 
-use crate::destination::{InFlight, Recorder, WalleDestination};
+use crate::backfill::manager::{
+    BackfillConfig, BackfillRecorder, Manager, ManagerParts, PgSourceDb, SeededSchemas,
+};
+use crate::backfill::reconcile::Reconciler;
+use crate::destination::{IdleRecovery, InFlight, Recorder, StreamSchemas, WalleDestination};
 use crate::seed;
 use crate::store::SeededStore;
 
@@ -68,25 +74,106 @@ impl PostgresSourceConfig {
     pub const DEFAULT_MAX_IN_FLIGHT: u32 = 1;
 }
 
+/// One initial-snapshot request: backfills of every published table, created when the reader
+/// starts and only the first time for its `key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitialSnapshot {
+    /// The idempotency marker: `"source"`, or `"pipeline:<id>"`.
+    pub key: String,
+    /// The pipelines that receive the rows; `None` is every pipeline of the source.
+    pub pipelines: Option<Vec<String>>,
+}
+
 pub struct PostgresSource {
     config: PostgresSourceConfig,
     /// Where every table schema the stream shows is registered before its changes are emitted.
     schemas: Arc<dyn SchemaRegistry>,
     recorder: Recorder,
+    backfill_recorder: BackfillRecorder,
+    /// Where backfills are read from; `None` runs no backfill manager.
+    backfills: Option<(Arc<dyn BackfillStore>, BackfillConfig)>,
+    /// Requested initial snapshots, created (once per key) at the start of every run. Needs
+    /// `backfills`.
+    initial_snapshots: Vec<InitialSnapshot>,
+    /// The current run's [`ReaderLink`], once `run` has fenced.
+    link: Mutex<Option<ReaderLink>>,
+    /// The next backfill position, kept across runs: a later run on an emitter of the same epoch
+    /// must not assign a position at or below one already appended (the log's dedupe drops it).
+    backfill_positions: Arc<AtomicU64>,
+}
+
+/// What one run of the reader shares with the backfill manager. Created once per `run`, after the
+/// start fence, and handed to every pipeline of that run, so the reconciler's windows, history and
+/// frontier and the stream's schemas survive in-process pipeline restarts.
+#[derive(Clone)]
+pub(crate) struct ReaderLink {
+    pub reconciler: Arc<Reconciler>,
+    pub stream_schemas: Arc<StreamSchemas>,
+    /// The schema each table was last seeded with, replaced on every (re-)seed.
+    pub seeded: Arc<SeededSchemas>,
+    /// Recovers the run's emitter after a failed chunk emit while the stream is idle.
+    pub recovery: Arc<IdleRecovery>,
+}
+
+/// What every pipeline of one `run` shares.
+struct RunShared {
+    emitter: Arc<dyn Emitter>,
+    /// Emits the last pipeline left in flight, settled by the next one's first write.
+    in_flight: Arc<InFlight>,
+    link: ReaderLink,
 }
 
 impl PostgresSource {
     pub fn new(config: PostgresSourceConfig, schemas: Arc<dyn SchemaRegistry>) -> Self {
         let recorder = Recorder::noop(&config.source_id);
+        let backfill_recorder = BackfillRecorder::noop(&config.source_id);
         Self {
             config,
             schemas,
             recorder,
+            backfill_recorder,
+            backfills: None,
+            initial_snapshots: Vec::new(),
+            link: Mutex::new(None),
+            backfill_positions: Arc::default(),
         }
+    }
+
+    /// Run the backfill manager inside the reader: it picks up this source's backfills from
+    /// `store` and paces them by `config`. Without it the reader runs no backfills.
+    pub fn with_backfills(mut self, store: Arc<dyn BackfillStore>, config: BackfillConfig) -> Self {
+        self.backfills = Some((store, config));
+        self
+    }
+
+    /// Create backfills of every published table for each of `requests`, before the pipeline
+    /// starts, the first time a request's key is seen (see [`BackfillStore::create_initial`]).
+    /// Requires [`Self::with_backfills`]. A builder rather than a [`PostgresSourceConfig`] field:
+    /// the config is plain data that stays constructible without a store.
+    pub fn with_initial_snapshots(mut self, requests: Vec<InitialSnapshot>) -> Self {
+        self.initial_snapshots = requests;
+        self
+    }
+
+    /// The current run's reconciler and stream schemas; `None` until `run` has fenced.
+    #[cfg_attr(
+        not(any(test, feature = "testing")),
+        expect(
+            dead_code,
+            reason = "`run` hands its link to the manager directly; only tests read it from outside"
+        )
+    )]
+    pub(crate) fn reader_link(&self) -> Option<ReaderLink> {
+        self.link
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Record into `metrics` instead of the default no-op meter.
     pub fn with_metrics(mut self, metrics: SourceMetrics) -> Self {
+        self.backfill_recorder =
+            BackfillRecorder::new(metrics.backfill.clone(), &self.config.source_id);
         self.recorder = Recorder::new(metrics, &self.config.source_id);
         self
     }
@@ -307,25 +394,26 @@ impl PostgresSource {
         config: PipelineConfig,
         store: SeededStore<PostgresStore>,
         text_fallback: HashMap<TableId, BTreeSet<String>>,
-        emitter: &Arc<dyn Emitter>,
-        in_flight: &Arc<InFlight>,
+        run: &RunShared,
         shutdown: &CancellationToken,
     ) -> etl::error::EtlResult<()> {
         // The last pipeline may have left emits in flight, or failed ones; this one replays from
         // etl's last durable checkpoint, so its first write waits for them and resets the emitter.
-        in_flight.require_reset();
+        run.in_flight.require_reset();
         // A fresh destination per pipeline: its registration cache is keyed by etl's snapshot id,
         // which stays the initial one while the seeded schema changes between pipelines.
         let destination = WalleDestination::new(
             self.config.source_id.clone(),
-            Arc::clone(emitter),
+            Arc::clone(&run.emitter),
             Arc::clone(&self.schemas),
         )
         .with_text_fallback(text_fallback)
         .with_recorder(self.recorder.clone())
-        .with_in_flight(Arc::clone(in_flight))
+        .with_in_flight(Arc::clone(&run.in_flight))
         .with_max_in_flight(self.config.max_in_flight)
-        .with_drain_timeout(Duration::from_millis(config.shutdown_drain_timeout_ms));
+        .with_drain_timeout(Duration::from_millis(config.shutdown_drain_timeout_ms))
+        .with_reconciler(Arc::clone(&run.link.reconciler))
+        .with_stream_schemas(Arc::clone(&run.link.stream_schemas));
         let mut pipeline = Pipeline::new(config, store, destination);
         pipeline.start().await?;
 
@@ -354,7 +442,146 @@ impl Source for PostgresSource {
         emitter: Arc<dyn Emitter>,
         shutdown: CancellationToken,
     ) -> Result<(), SourceError> {
-        let in_flight = Arc::new(InFlight::default());
+        // Before any pipeline starts: record this process's epoch for its own writer and for
+        // `backfill:<source>`. A previous process's appends as either commit before this or are
+        // fenced, so none lands after this process's first change on a partition.
+        let backfill_writer = format!("backfill:{}", self.config.source_id);
+        emitter.fence(&[&backfill_writer]).await?;
+        let in_flight: Arc<InFlight> = Arc::default();
+        let reconciler = Arc::new(Reconciler::with_counter(
+            self.config.source_id.clone(),
+            Arc::clone(&emitter),
+            Arc::clone(&self.backfill_positions),
+        ));
+        let link = ReaderLink {
+            recovery: Arc::new(IdleRecovery::new(
+                Arc::clone(&in_flight),
+                Arc::clone(&emitter),
+                Arc::clone(&reconciler),
+            )),
+            reconciler,
+            stream_schemas: Arc::default(),
+            seeded: Arc::default(),
+        };
+        *self.link.lock().unwrap_or_else(PoisonError::into_inner) = Some(link.clone());
+        self.create_initial_snapshots().await?;
+        let manager = match &self.backfills {
+            Some((store, config)) => {
+                let manager = Manager::new(ManagerParts {
+                    source_id: self.config.source_id.clone(),
+                    publication: self.config.publication.clone(),
+                    slot: self.slot_name(),
+                    store: Arc::clone(store),
+                    db: Arc::new(PgSourceDb {
+                        config: pg_connection(&self.config.connection_url)?,
+                    }),
+                    reconciler: Arc::clone(&link.reconciler),
+                    recovery: Arc::clone(&link.recovery),
+                    stream_schemas: Arc::clone(&link.stream_schemas),
+                    seeded: Arc::clone(&link.seeded),
+                    registry: Arc::clone(&self.schemas),
+                    config: config.clone(),
+                    recorder: self.backfill_recorder.clone(),
+                });
+                let stop = shutdown.child_token();
+                Some((stop.clone(), tokio::spawn(manager.run(stop))))
+            }
+            None => None,
+        };
+        let run = RunShared {
+            emitter,
+            in_flight,
+            link,
+        };
+        let result = self.run_pipelines(&run, &shutdown).await;
+        // The manager stops with the run; a chunk it dispatched is awaited by the destination's
+        // shutdown, and its windows die with the run's reconciler.
+        if let Some((stop, task)) = manager {
+            stop.cancel();
+            if let Err(e) = task.await {
+                tracing::warn!(source = %self.config.source_id, error = %e, "backfill manager panicked");
+            }
+        }
+        result
+    }
+}
+
+/// The `(schema, table)`s an initial snapshot backfills, and the names (`schema.table`) of the
+/// published tables it skips because they have no primary key (a backfill of one would fail).
+fn initial_snapshot_tables(
+    published: Vec<seed::CatalogTable>,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let (tables, skipped): (Vec<_>, Vec<_>) = published
+        .into_iter()
+        .partition(|t| !t.primary_key_attnums.is_empty());
+    (
+        tables
+            .into_iter()
+            .map(|t| (t.schema_name, t.table_name))
+            .collect(),
+        skipped
+            .into_iter()
+            .map(|t| format!("{}.{}", t.schema_name, t.table_name))
+            .collect(),
+    )
+}
+
+impl PostgresSource {
+    /// Create the requested initial snapshots with the publication's current tables that have a
+    /// primary key. A key that
+    /// already has its marker creates nothing, and is not retried. A failure ends the run (the
+    /// supervisor restarts it); nothing was committed then, as the marker and the backfills are
+    /// created in one transaction.
+    async fn create_initial_snapshots(&self) -> Result<(), SourceError> {
+        if self.initial_snapshots.is_empty() {
+            return Ok(());
+        }
+        let Some((store, _)) = &self.backfills else {
+            return Err(SourceError::Other(
+                "initial snapshots are requested but the source has no backfill store".into(),
+            ));
+        };
+        let published =
+            seed::read_publication_tables(&self.config.connection_url, &self.config.publication)
+                .await
+                .map_err(|e| SourceError::Other(format!("reading the published tables: {e}")))?;
+        let (tables, skipped) = initial_snapshot_tables(published);
+        if !skipped.is_empty() {
+            tracing::warn!(
+                source = %self.config.source_id,
+                tables = %skipped.join(", "),
+                "initial snapshot skips published tables without a primary key; they cannot be \
+                 backfilled"
+            );
+        }
+        for request in &self.initial_snapshots {
+            let created = store
+                .create_initial(
+                    &self.config.source_id,
+                    &request.key,
+                    request.pipelines.clone(),
+                    tables.clone(),
+                )
+                .await
+                .map_err(|e| {
+                    SourceError::Other(format!("creating initial snapshot {:?}: {e}", request.key))
+                })?;
+            tracing::info!(
+                source = %self.config.source_id,
+                key = %request.key,
+                backfills = created.len(),
+                "initial snapshot requested"
+            );
+        }
+        Ok(())
+    }
+
+    /// Runs pipelines until one ends for good: in-process restarts on schema changes.
+    async fn run_pipelines(
+        &self,
+        run: &RunShared,
+        shutdown: &CancellationToken,
+    ) -> Result<(), SourceError> {
         let mut last_restart = None;
         // The schemas the last pipeline decoded with, and its schema-change failure.
         let mut failed: Option<(Vec<TableSchema>, EtlError)> = None;
@@ -367,15 +594,9 @@ impl Source for PostgresSource {
                 return Err(unreconstructable_schema(&err, &self.slot_name()));
             }
             let schemas = seeded.schemas;
+            run.link.seeded.replace(&schemas);
             let result = self
-                .run_pipeline(
-                    config,
-                    store,
-                    seeded.text_fallback,
-                    &emitter,
-                    &in_flight,
-                    &shutdown,
-                )
+                .run_pipeline(config, store, seeded.text_fallback, run, shutdown)
                 .await;
             let err = match result {
                 Ok(()) => return Ok(()),
@@ -624,5 +845,138 @@ mod tests {
     fn other_query_parameters_are_rejected_by_name() {
         let err = tls_of("postgres://u:p@h/db?sslmode=disable&application_name=x").unwrap_err();
         assert!(err.contains("application_name"), "{err}");
+    }
+
+    /// Records fences; fails them when told to.
+    #[derive(Default)]
+    struct Fences {
+        fenced: std::sync::Mutex<Vec<Vec<String>>>,
+        fail: bool,
+    }
+
+    impl Emitter for Fences {
+        fn dispatch(&self, _batch: Vec<walle_core::Change>) -> walle_core::emit::EmitFuture {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn dispatch_as(
+            &self,
+            _writer: &str,
+            _batch: Vec<walle_core::Change>,
+        ) -> walle_core::emit::EmitFuture {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn epoch(&self) -> u64 {
+            1
+        }
+
+        fn fence(&self, writers: &[&str]) -> walle_core::emit::EmitFuture {
+            self.fenced
+                .lock()
+                .unwrap()
+                .push(writers.iter().map(|w| (*w).to_owned()).collect());
+            let fail = self.fail;
+            Box::pin(async move {
+                if fail {
+                    Err(walle_core::log::LogError::Backend("down".into()))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn reset(&self) {}
+    }
+
+    /// A source whose system DB refuses connections: `run` fails at the first seed.
+    fn unreachable() -> PostgresSource {
+        source(PostgresSourceConfig {
+            system_db_url: "postgres://u:p@127.0.0.1:1/sys".into(),
+            ..config()
+        })
+    }
+
+    fn catalog_table(name: &str, primary_key: &[i32]) -> seed::CatalogTable {
+        seed::CatalogTable {
+            oid: 1,
+            schema_name: "public".into(),
+            table_name: name.into(),
+            columns: Vec::new(),
+            primary_key_attnums: primary_key.to_vec(),
+            primary_key_deferrable: false,
+        }
+    }
+
+    /// The initial snapshot copies only tables a backfill can copy; the others are named.
+    #[test]
+    fn initial_snapshot_skips_tables_without_a_primary_key() {
+        let (tables, skipped) = initial_snapshot_tables(vec![
+            catalog_table("a", &[1]),
+            catalog_table("log", &[]),
+            catalog_table("b", &[2, 1]),
+            catalog_table("events", &[]),
+        ]);
+        assert_eq!(
+            tables,
+            [("public".into(), "a".into()), ("public".into(), "b".into())]
+        );
+        assert_eq!(skipped, ["public.log", "public.events"]);
+    }
+
+    #[tokio::test]
+    async fn run_fences_the_backfill_writer_before_any_pipeline() {
+        let source = unreachable();
+        let emitter = Arc::new(Fences::default());
+        let err = source
+            .run(emitter.clone(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        // The fence came first; the seed (the first pipeline step) failed after it.
+        assert!(err.to_string().contains("etl"), "{err}");
+        assert_eq!(
+            *emitter.fenced.lock().unwrap(),
+            [vec!["backfill:src".to_owned()]]
+        );
+        let link = source.reader_link().expect("the run's reconciler is kept");
+        assert_eq!(link.reconciler.frontier(), 0);
+        assert!(link.stream_schemas.get("public", "t").is_none());
+    }
+
+    /// Backfill positions continue across runs of one source: a second run on an emitter of the
+    /// same epoch would otherwise assign positions the log's dedupe drops.
+    #[tokio::test]
+    async fn backfill_positions_continue_across_runs() {
+        let source = unreachable();
+        let emitter = Arc::new(Fences::default());
+        source
+            .run(emitter.clone(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        let first = source.reader_link().expect("first run's link");
+        source
+            .run(emitter, CancellationToken::new())
+            .await
+            .unwrap_err();
+        let second = source.reader_link().expect("second run's link");
+        assert!(!Arc::ptr_eq(&first.reconciler, &second.reconciler));
+        assert!(Arc::ptr_eq(
+            first.reconciler.counter(),
+            second.reconciler.counter()
+        ));
+    }
+
+    #[tokio::test]
+    async fn failed_fence_ends_run_before_any_pipeline() {
+        let source = unreachable();
+        let emitter = Arc::new(Fences {
+            fail: true,
+            ..Fences::default()
+        });
+        let err = source
+            .run(emitter, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SourceError::Emit(_)), "{err}");
     }
 }

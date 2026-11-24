@@ -10,7 +10,7 @@ use walle_core::log::{
 use walle_core::parking::{ParkedFilter, ParkingStore};
 use walle_core::schema::SchemaRegistry as _;
 use walle_core::sink::{BatchOutcome, Sink, SinkError};
-use walle_core::{Change, SourceId, Value, partition_for};
+use walle_core::{Change, Origin, SourceId, Value, partition_for};
 use walle_testkit::{MemoryLog, MemoryParking, MemorySchemaRegistry, change};
 use walle_worker::{FailurePolicy, RetryPolicy, Worker, WorkerConfig, WorkerError};
 
@@ -655,6 +655,51 @@ async fn delivers_only_its_source_and_commits_past_the_rest() {
     .await;
     stop(shutdown, handle).await.unwrap();
     assert_eq!(sink.delivered(), vec![(1, 0), (3, 2)]);
+}
+
+#[tokio::test]
+async fn skips_backfill_rows_not_targeting_pipeline() {
+    let log = Arc::new(MemoryLog::new(1));
+    let backfill = |pipelines: Option<Vec<&str>>| Origin::Backfill {
+        backfill_id: "bf-1".into(),
+        pipelines: pipelines.map(|p| p.into_iter().map(str::to_owned).collect()),
+    };
+    // Offsets 0..5: stream, untargeted backfill row, row for another pipeline, row naming this
+    // pipeline ("p") among others, and a last row for another pipeline.
+    let origins = [
+        Origin::Stream,
+        backfill(None),
+        backfill(Some(vec!["other"])),
+        backfill(Some(vec!["other", "p"])),
+        backfill(Some(vec!["other"])),
+    ];
+    let lease = WriterLease {
+        writer: "test".into(),
+        epoch: 1,
+    };
+    let batch = origins
+        .into_iter()
+        .enumerate()
+        .map(|(i, origin)| Change {
+            origin,
+            ..change("s", i as u64, i as i64)
+        })
+        .collect();
+    log.append(&lease, 0, batch).await.unwrap();
+
+    let sink = TestSink::ok();
+    let cfg = WorkerConfig {
+        partitions: vec![0],
+        ..config()
+    };
+    let (shutdown, handle) = spawn_worker(&log, &sink, cfg);
+    // Skipped rows are committed past, the trailing one included.
+    wait_until("committed to the end", Duration::from_secs(2), async || {
+        committed(&log, 0).await == Some(Offset(5))
+    })
+    .await;
+    stop(shutdown, handle).await.unwrap();
+    assert_eq!(sink.delivered(), vec![(0, 0), (1, 1), (3, 3)]);
 }
 
 #[tokio::test]

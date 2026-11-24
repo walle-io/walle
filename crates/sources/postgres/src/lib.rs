@@ -1,12 +1,59 @@
 #![doc = "walle Postgres source built on supabase/etl"]
 
+pub(crate) mod backfill;
 pub mod convert;
 mod destination;
+#[cfg(test)]
+mod replay_test;
 mod seed;
 mod slot_stats;
 mod source;
 mod store;
 mod union;
 
+pub use backfill::manager::BackfillConfig;
 pub use slot_stats::{SlotStats, slot_stats};
-pub use source::{MemoryBackpressure, PostgresSource, PostgresSourceConfig};
+pub use source::{InitialSnapshot, MemoryBackpressure, PostgresSource, PostgresSourceConfig};
+
+/// The chunk reader for the crate's integration tests; not a stable API.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub mod backfill_testing {
+    pub use crate::backfill::chunk::{ChunkError, ChunkRead, ChunkRequest, read_chunk};
+    pub use crate::backfill::snapshot::PgSnapshot;
+    use bytes::Bytes;
+    use etl::{data::Cell, schema::ReplicatedTableSchema};
+    use walle_core::{Change, Row};
+
+    use crate::PostgresSource;
+
+    /// The schema the running `source`'s stream last decoded `namespace.table` with.
+    pub fn stream_schema(
+        source: &PostgresSource,
+        namespace: &str,
+        table: &str,
+    ) -> Option<ReplicatedTableSchema> {
+        source
+            .reader_link()?
+            .stream_schemas
+            .get(namespace, table)
+            .map(|(schema, _version)| schema)
+    }
+
+    /// A source connection like the backfill manager's, from a `postgres://` URL.
+    pub async fn connect(url: &str) -> Result<sqlx::PgConnection, sqlx::Error> {
+        let config =
+            crate::source::pg_connection(url).map_err(|e| sqlx::Error::Configuration(e.into()))?;
+        crate::backfill::chunk::connect_source(&config).await
+    }
+
+    /// See [`crate::convert::key_for`].
+    pub fn key_for(schema: &ReplicatedTableSchema, full_row: &[Cell]) -> Row {
+        crate::convert::key_for(schema, full_row)
+    }
+
+    /// See [`crate::convert::group_key_with`].
+    pub fn group_key_with(change: &mut Change, key: Row) -> Bytes {
+        crate::convert::group_key_with(change, key)
+    }
+}

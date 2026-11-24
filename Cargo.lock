@@ -4300,6 +4300,7 @@ dependencies = [
  "futures",
  "opentelemetry",
  "percent-encoding",
+ "proptest",
  "serde_json",
  "sqlx",
  "thiserror",
@@ -4310,6 +4311,7 @@ dependencies = [
  "uuid",
  "walle-core",
  "walle-log-sql",
+ "walle-source-postgres",
  "walle-telemetry",
  "walle-testkit",
 ]

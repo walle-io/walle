@@ -124,6 +124,98 @@ into the wrong ones.
 (several DDL statements in one unacknowledged window, see
 [Known limitations](#known-limitations-spike)): it only removes column sets the reader still needs.
 
+## Backfills
+
+A backfill copies a table's current rows to the pipelines of its source, through the same log and
+workers as the stream. Use it to seed a new sink, to re-send a table after a sink was wrong, or to
+snapshot everything when a source is first connected.
+
+**What a sink receives.** Every copied row is a change with `op: read` and `origin.kind:
+backfill` (with the `backfill_id`, and `pipelines` when the backfill is limited to some pipelines;
+a pipeline not named never sees the row). The row has the key and `after` of the stream's
+changes, decoded exactly like a streamed row, and no `before`.
+
+**Guarantees.**
+
+- *Per-key order.* For one primary key, a sink sees every change from transactions that finished
+  before the chunk's snapshot, then the row read, then every change from transactions that
+  finished after it. A copied row never arrives after a newer change of its key, never overwrites
+  one, and never makes a stream change disappear. A row whose key changed in the stream while its
+  chunk was waiting is dropped from the chunk (it is counted as `evicted`); the stream already
+  carries its newer state.
+- *At-least-once.* A backfill that is redone (the reader restarted, a chunk was abandoned or its
+  append failed) re-sends rows from its last durable cursor, so a sink can see a row twice. Sinks
+  should upsert; `read` rows of one backfill with the same key carry the same state or a newer one.
+- *Not a point-in-time snapshot of the table.* Each chunk is read in its own read-only
+  transaction, so one backfill is consistent per chunk and per key, not across the whole table.
+- *Primary key required.* The table must be published by the source's publication and have a
+  primary key. Otherwise the backfill fails, and `walle backfill status` shows why. A backfill
+  also fails when its filter is rejected by the source, or its table is dropped.
+- *Nothing is written to the source.* Chunks are read in `READ ONLY` transactions; the backfill
+  state lives in walle's system DB (schema `walle`).
+
+**Starting.** Backfills are copied by the reader of the source, so it must be running. The CLI
+only records the request (it does not connect to the source), and the reader picks it up within a
+second.
+
+```bash
+# One backfill per table (schema.table); optionally rows matching a SQL filter, and only for some
+# pipelines of the source. Prints id, table and state per backfill.
+walle backfill start --source main --table public.users --table public.orders \
+  --filter 'id > 1000' --pipeline users-to-hook --config walle.yaml
+# All backfills, optionally of one source, or in some states (pending, running, completed,
+# cancelled, failed); --json prints one array.
+walle backfill list --source main --state running pending --config walle.yaml
+# One backfill: state, rows, chunks, evicted rows, estimated rows and progress %, cursor, error,
+# and times. The estimate is the planner's (`pg_class.reltuples`), so progress is approximate.
+walle backfill status bf-1 --config walle.yaml
+# Stop a pending or running backfill. Rows already delivered stay delivered. A finished backfill
+# cannot be cancelled (an error).
+walle backfill cancel bf-1 --config walle.yaml
+```
+
+`start` checks the source id and every `--pipeline` against the config (a pipeline must read that
+source); it cannot tell whether a table exists, so an unknown table fails its backfill instead.
+`--table` takes `schema.table` only, with unquoted names, and one backfill is made per table.
+
+**Initial snapshot.** With `initial_snapshot: true` on a source, the first start of the reader
+with that setting creates a backfill of every table the publication holds at that moment, for
+every pipeline of the source. On a pipeline, `initial_snapshot: true` does the same for that
+pipeline only (so adding a pipeline later can seed just its sink). It happens once per setting:
+later starts, and tables published later, copy nothing. To copy more, use `walle backfill start`.
+The request is created before the stream starts, but the copy runs behind it like any backfill.
+
+**Config.** Per source, all optional:
+
+```yaml
+sources:
+  - id: main
+    initial_snapshot: false     # true: every published table, all pipelines, on the first start
+    backfill:
+      chunk_size: 5000          # rows per chunk, 1 to 1,000,000
+      max_tables: 2             # tables copied at once, 1 to 64
+      max_pending_chunks: 2     # chunks between read and durable, 1 to 16
+      max_rows_per_second: null # rows read per second across the source's tables, null: unlimited
+      statement_timeout: 5min   # limit of each chunk query, 0 (no limit) or 1ms to 24h
+pipelines:
+  - id: users-to-hook
+    initial_snapshot: false     # true: every published table of its source, this pipeline only
+```
+
+`statement_timeout` is set in each chunk's transaction, in place of the 30 s the reader's source
+connections use otherwise. A chunk that exceeds it fails and is retried with a backoff; while a
+backfill retries, `walle backfill status` shows the last error (cleared by the next durable chunk).
+The tenth failure in a row of one kind (one SQLSTATE, such as a statement timeout) fails the
+backfill; the source being unreachable never does. A filter that cannot use an index on a large
+table is the usual cause: raise the timeout, set it to 0, or lower `chunk_size`.
+
+**Idle sources.** A chunk is placed in the log once the stream has passed the chunk's snapshot
+point. When the source has no traffic, the reader only learns that from the replication slot's
+confirmed position, which moves when Postgres sends a keepalive after some WAL activity (walle's
+own log writes count when the system DB is on the same cluster). On a source with no WAL at all,
+a backfill can therefore wait until the next write or keepalive; it is not stuck, and it
+proceeds as soon as the position moves.
+
 ## Observability
 
 Telemetry is off unless the config has a `telemetry:` section: no exporter, no listener, no
@@ -172,6 +264,12 @@ the name (`walle_deliveries_total`, `walle_delivery_latency_seconds_bucket`).
 | `walle.source.slot.wal_status` | gauge (1 for the slot's current status, 0 for the others) | `source`, `status` (`reserved`, `extended`, `unreserved`, `lost`) |
 | `walle.source.restarts` | counter (in-process reader restarts) | `source`, `reason` (`schema_change`) |
 | `walle.schema.registrations` | counter (table schema versions registered) | `source`, `table` |
+| `walle.backfill.rows` | counter, `{row}` (backfilled rows dispatched after eviction and durable in the log) | `source`, `table` |
+| `walle.backfill.chunks` | counter, `{chunk}` (chunk outcomes; `abandoned` chunks are redone with a new snapshot, `failed` covers failed reads, failed emits and failed validation) | `source`, `table`, `outcome` (`emitted`, `abandoned`, `failed`); `reason` (`lingering`, `history_gap`, `schema_mismatch`) on `abandoned` |
+| `walle.backfill.evicted` | counter, `{row}` (chunk rows dropped because the stream had a newer change of the key) | `source`, `table` |
+| `walle.backfill.chunk.duration` | histogram, `s` (time per chunk phase: `select` the chunk query, `wait` the wait for the stream to pass the chunk's snapshot, `emit` the log append) | `source`, `phase` (`select`, `wait`, `emit`) |
+| `walle.backfill.active` | gauge, `{backfill}` (backfills running in this reader) | `source` |
+| `walle.backfill.estimated_rows` | gauge, `{row}` (`pg_class.reltuples` of the table when its backfill started; absent before the table's first analyze) | `source`, `table` |
 | `walle.log.append.duration` | histogram, `s` | `outcome` (`ok`, `error`) |
 | `walle.log.append.phase.duration` | histogram, `s` (time inside one Postgres log append; `acquire` is the pool wait, `fence` the epoch statement including any lock wait, `head` the head lock and dedupe read, `encode` replay filtering and payload encoding, `write` the head update, batch insert and positions upsert, `commit` the commit including the WAL flush; the wakeup NOTIFY is sent after the commit by a separate connection and is not part of the append) | `phase` (`acquire`, `fence`, `head`, `encode`, `write`, `commit`) |
 | `walle.log.visible.latency` | histogram, `s` (from an append returning `Ok` to the first `read` in this process that returns its last offset; recorded only when the reader and worker share a process. Appends wake same-process workers directly at commit, just before they return, so a read that wins that race is recorded at the next read past it instead, which overstates that sample) | none |
@@ -326,8 +424,54 @@ your own load with `walle-bench`.
     in the column order seeded at the reader's start, possibly into the wrong columns, until the
     next start. etl logs the WARN "relation message does not match the stored table schema" when
     that happens; watch for it.
-- **No initial snapshot.** Only changes made after walle first starts on a publication are
-  streamed; existing rows are not copied.
+- **Backfills** (see [Backfills](#backfills)):
+  - *Primary key required.* A table without one cannot be backfilled; its backfill fails.
+  - *`read` is a state, not an event.* A backfilled row has `op: read` and `origin.kind:
+    backfill`: the row as the chunk's snapshot saw it, with no `before` and no `txn`. It may
+    repeat a state the stream already delivered, so a sink should upsert it rather than treat
+    it as an insert.
+  - *Duplicates after a redo.* Delivery is at-least-once: when a chunk is redone (the reader
+    restarted, the chunk was abandoned or its append failed) its rows are sent again from the
+    last durable cursor, carrying the same state or a newer one.
+  - *Unchanged TOAST values.* As for streaming, an update that leaves a TOASTed column unchanged
+    carries NULL for it (and leaves it out of `changed`). A sink that replaces whole rows
+    overwrites the value a backfill copied; merge by `changed` instead.
+  - *An evicted key gets only what the stream carries.* A row whose key changed in the stream
+    while its chunk waited is dropped from the chunk (`evicted`); the backfill does not read it
+    again. Under the default replica identity, an update that leaves a TOASTed column unchanged
+    carries NULL for it, so if such an update evicted the key, the sink never receives that
+    column's value from the backfill (only from a later update that changes it). Use `REPLICA
+    IDENTITY FULL` on such tables, or start another backfill of the affected keys.
+  - *Idle sources.* A chunk waits until the stream has passed its snapshot; on a source without
+    traffic only a keepalive moves that, which comes after some WAL activity (walle's own log
+    writes count when the system DB shares the cluster: about 0.2 s per chunk in the tests). On
+    a cluster with no WAL at all, a chunk waits for the next write or keepalive.
+  - *Long-running transactions stall backfills.* A transaction that was already running when
+    the reader's backfills became active makes every chunk whose snapshot it is still in abandon
+    itself (`walle.backfill.chunks{outcome="abandoned",reason="history_gap"}`) and retry, with a
+    backoff doubling to 30 s, until it ends. Transaction ids are cluster-wide, so this includes
+    transactions in other databases of the source's cluster (and walle's own, normally short,
+    when the system DB shares it). The same holds for prepared (two-phase) transactions and for
+    sessions left idle in a transaction that holds an xid, anywhere in the cluster: until they are
+    committed, rolled back or ended, chunks keep abandoning. Watch
+    `walle.backfill.chunks{outcome="abandoned",reason="history_gap"}` growing while
+    `walle.backfill.rows` stands still, and look for them in `pg_prepared_xacts` and in
+    `pg_stat_activity` (`state = 'idle in transaction'`, `backend_xid` set).
+  - *Only the source's reader copies.* Backfills run in the process that has the `reader` role
+    for their source; `walle backfill start` only records the request. Without a running reader
+    a backfill stays pending.
+  - *Upgrade workers first.* Workers older than backfills cannot decode the `op: read` rows a
+    backfill writes into the log. When readers and workers run as separate processes, upgrade
+    every worker before any reader, or at least before starting a backfill or enabling
+    `initial_snapshot`.
+  - *Tables without a primary key are skipped by the initial snapshot.* They cannot be backfilled
+    (see above), so `initial_snapshot: true` creates no backfill for them and the reader logs a
+    warning naming them.
+  - *Initial snapshot twice.* `initial_snapshot: true` on a source and on one of its pipelines
+    copies every table twice to that pipeline (two backfills).
+  - *The initial snapshot is taken once, even if empty.* Starting with the flag while the
+    publication holds no table records the flag as done: tables published later are not copied.
+    Use `walle backfill start` for them.
 - **Adding a table to the publication needs a restart.** Changes to a table added while walle runs
   are lost until walle restarts; restart walle before writing to the new table.
 - **TRUNCATE is not ordered with row changes on other partitions.** Order holds per primary key;
@@ -386,6 +530,10 @@ Each element is one change. `idempotency_key` is 32 lowercase hex characters tha
 every redelivery of that change, so receivers can drop duplicates (delivery is at-least-once). The
 `idempotency-key` header identifies the whole batch the same way.
 
+`op` is one of `insert`, `update`, `delete`, `truncate`, `message` or `read`. `read` is a row's
+current state read by a backfill, not a change made at that moment (`origin.kind` is `backfill`,
+with the `backfill_id` and, when the backfill is limited to some pipelines, `pipelines`).
+
 Rows (`key`, `before`, `after`) are objects keyed by column name, in column order, whose values
 are tagged `{"t", "v"}` values. `key` holds the primary-key columns in key order. `changed` lists
 the names of the columns an update changed, or is `null` when the source does not know. Names come
@@ -400,5 +548,13 @@ The stdout sink prints one such change object per line (without the `version`/`c
 ```bash
 just ci   # fmt + clippy + tests
 ```
+
+## Third-party code
+
+`crates/sources/postgres/src/backfill/text_codec.rs` is vendored from
+[supabase/etl](https://github.com/supabase/etl) (Apache-2.0), pinned at rev
+`bb1eec6342d4a7437c74d5fe26c0f994b7ab6a0d`, files `crates/etl/src/postgres/codec/{text,time,bool,hex}.rs`.
+It is etl's Postgres text-format cell parser, so backfilled rows decode exactly like streamed
+ones. The file's header names its origin and lists the (small) modifications.
 
 Licensed under Apache-2.0.

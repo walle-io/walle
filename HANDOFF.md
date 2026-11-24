@@ -1006,7 +1006,7 @@ Full list with details: README, "Known limitations (spike)".
   A→B→A is handled (`last_position` records each column set's latest sighting). A type change and its
   revert (`int4`→`int8`→`int4`) with older changes pending can crash-loop on values overflowing the
   reverted type.
-- No initial snapshot of existing rows.
+- No initial snapshot of existing rows (since plan 4a: backfills and `initial_snapshot`, see "Backfills (plan 4a)").
 - Changes to a table added to the publication are lost until walle restarts.
 - TRUNCATE is not ordered with row changes of its table in other partitions.
 - A primary-key-changing UPDATE carries the new key only.
@@ -1038,3 +1038,81 @@ walle design:
   at_least_once = deliver then commit, park on failure; exactly_once = needs a `TransactionalSink` that writes
   batch + offsets atomically and reports its committed offset on start (Kafka txn, Postgres sink) — defined
   later; rejected by validation until such a sink exists.
+
+## Backfills (plan 4a, 2026-11-26)
+
+Plan: `docs/superpowers/plans/2026-11-26-backfills.md` (its "The ordering argument" is the spec).
+User-facing: README "Backfills" and "Known limitations" → Backfills.
+
+**Design.**
+- Backfills run inside the reader process of their source, the only process that sees the stream.
+  A chunk is one keyset `SELECT` in a `REPEATABLE READ READ ONLY` transaction whose first statement
+  reads `pg_current_snapshot()` (S) and `pg_current_wal_insert_lsn()` (L). Nothing is created in the
+  source; state is `walle.backfills` in the system DB, with a cursor that only moves over a durable
+  prefix of chunks.
+- The `Reconciler` (shared by the etl destination and the backfill manager) opens a window per chunk
+  before its transaction starts and records every stream batch into it under the lock that dispatches
+  the batch. A chunk is dispatched once the frontier (last dispatched commit end, or the slot's polled
+  `confirmed_flush_lsn`) has reached L, after evicting every key with a change from a transaction S
+  cannot see. Rows go through the reader's own `LogEmitter` chains as writer `backfill:<source>`, with
+  positions `bf ‖ epoch ‖ counter`, as `Op::Read` with `Origin::Backfill { backfill_id, pipelines }`.
+- An in-progress transaction of S that the stream already dispatched before the window opened (a
+  sync-rep wait) is detected through the `XidHistory` and the chunk is redone (`lingering`); a snapshot
+  whose `xmin` is below the history's floor is redone too (`history_gap`). A failed append pauses the
+  reconciler and rolls the frontier back until etl's replay.
+- Rows are decoded with a vendored copy of etl's text parser (Apache-2.0) and the stream's schema, so a
+  copied row equals the streamed one. `initial_snapshot` per source and per pipeline creates backfills
+  once (a marker in the system DB); `walle backfill start|list|status|cancel` records intent only.
+
+**Measured idle-source chunk wait** (`e2e_backfill_on_idle_source_completes`: 1,400 rows, chunks of 500,
+no writes, system DB on the source's cluster; `walle.backfill.chunk.duration{phase="wait"}`, Apple M2 Pro,
+Docker Desktop, PG 17): p50 0.19–0.20 s, max 0.20–0.21 s, min 0.07–0.10 s over four runs; the whole
+backfill took 1.2 s. The keepalive-driven frontier is fast enough here; the etl hook stays a 4b item for
+sources on a cluster with no WAL at all.
+
+**E2E suite** (`crates/bin/walle/tests/e2e.rs`, ignored, each with its own container; `assert_backfill_order`
+checks per key that a `read` row comes after every stream change its snapshot saw and before every one it
+did not, that the last state equals the source and that every row was delivered):
+Wall time per test on PG 17, run alone (container start included, about 2.5 s):
+
+| test | time | notes |
+|---|---|---|
+| `e2e_backfill_under_concurrent_writes_keeps_per_key_order` | 6.7 s | 20k rows, chunks of 500, 4 writers (~6.8k updates); backfill 2.5 s, 41 chunks, ~50 rows evicted |
+| `e2e_backfill_with_open_transaction_across_chunk` | 22.9 s | commit and rollback variants, each behind a paced activator backfill |
+| `e2e_sync_rep_lingering_commit_is_not_reordered` | 11.1 s | one `lingering` abandon, then the redo after `pg_cancel_backend` |
+| `e2e_reader_crash_mid_backfill_resumes_in_order` | 11.5 s | hard kill after 2 durable chunks, ~28k updates across the kill |
+| `e2e_backfill_crash_mid_chunk_no_reorder` | 22.1 s | one failed chunk append on partition 0 (trigger in the system DB); redo backoff dominates |
+| `e2e_visible_change_append_failure_while_chunk_pending_no_reorder` | 32.5 s | the chunk is inserted behind the failing stream append; etl's 10 s apply retry dominates |
+| `e2e_backfill_on_idle_source_completes` | 4.8 s | see the wait above |
+| `e2e_initial_snapshot_per_pipeline` | 4.6 s | |
+| `e2e_filtered_backfill_emits_only_matching_rows` | 5.9 s | |
+| `e2e_source_db_untouched_by_backfill` | 5.7 s | catalog diff before/after an initial and a filtered backfill |
+
+The whole e2e binary (26 tests, in parallel) takes 52–68 s. The full `cargo test --workspace -- --ignored`
+passed 149/149 on PG 17 and 15, and 148/149 on PG 19: the one failure was a then-new assertion of the
+open-transaction test (no abandons at all; a `history_gap` redo happened under load). After narrowing it to
+no `lingering` abandons, the e2e binary passed 26/26 on PG 19, 17 and 15.
+
+Found by the suite (no implementation bug): a transaction already running when the manager activates
+stalls chunks with `history_gap` until it ends, and since xids are cluster-wide this includes other
+databases of the cluster, walle's own system DB among them when it shares the cluster (a slow log append
+did it in a test). Documented in README Known limitations; the tests start their source transactions
+after a paced activator backfill has set the floor.
+
+**Upgrade order** with split roles: workers before readers (or before any backfill or `initial_snapshot`
+starts). An older worker cannot decode the `op: read` rows backfills write into the log. README Known
+limitations says so too.
+
+**Final-review fixes** (`.superpowers/sdd/2026-11-26-backfills/final-fix-report.md`): no table starts
+before the apply slot exists with a `confirmed_flush_lsn` (a chunk snapshot from before the slot's
+consistent point could miss a transaction that is neither in it nor streamed); the xid history is not
+pruned while a window awaits its snapshot; chunks run with their own `backfill.statement_timeout`
+(default 5 min) and a backfill shows its last retried error and fails after ten failures in a row of one
+SQLSTATE; backfill positions continue across runs of one source; filter lexing matches Postgres around
+`E'...'` and dollar quotes; tables without a primary key are skipped by the initial snapshot.
+
+**4b (its own plan):** key-range splitting of one table read in parallel; adaptive throttling from slot lag
+or source load; tables without a primary key; byte-based chunk sizing; the management API; an in-process
+stream-frontier hook for idle sources (an upstream etl change); re-reading evicted keys in a follow-up
+point chunk (an evicted key now gets only what the stream carries, so under the default replica identity
+an unchanged TOASTed column never reaches the sink from the backfill).

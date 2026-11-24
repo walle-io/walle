@@ -156,8 +156,8 @@ fn matches<'a>(
     })
 }
 
-/// Histogram series matching the filter: (bounds, bucket counts, count, sum).
-type Series = (Vec<f64>, Vec<u64>, u64, f64);
+/// Histogram series matching the filter: (bounds, bucket counts, count, sum, min, max).
+type Series = (Vec<f64>, Vec<u64>, u64, f64, Option<f64>, Option<f64>);
 
 fn sum_points<T: Number>(
     data: &MetricData<T>,
@@ -193,6 +193,8 @@ fn histogram_series<T: Number>(data: &MetricData<T>, wanted: &[(&str, &str)]) ->
                 p.bucket_counts().collect(),
                 p.count(),
                 p.sum().as_f64(),
+                p.min().map(Number::as_f64),
+                p.max().map(Number::as_f64),
             )
         })
         .collect()
@@ -245,6 +247,22 @@ impl Snapshot {
         (!series.is_empty()).then(|| series.iter().map(|s| s.3).sum())
     }
 
+    /// Smallest recorded value across the matching series.
+    pub fn histogram_min(&self, name: &str, attributes: &[(&str, &str)]) -> Option<f64> {
+        self.series(name, attributes)
+            .iter()
+            .filter_map(|s| s.4)
+            .reduce(f64::min)
+    }
+
+    /// Largest recorded value across the matching series.
+    pub fn histogram_max(&self, name: &str, attributes: &[(&str, &str)]) -> Option<f64> {
+        self.series(name, attributes)
+            .iter()
+            .filter_map(|s| s.5)
+            .reduce(f64::max)
+    }
+
     /// Bucket upper bounds of the first matching series.
     pub fn histogram_bounds(&self, name: &str, attributes: &[(&str, &str)]) -> Option<Vec<f64>> {
         self.series(name, attributes)
@@ -265,7 +283,7 @@ impl Snapshot {
         let first = series.first()?;
         let bounds = first.0.clone();
         let mut counts = vec![0u64; first.1.len()];
-        for (_, buckets, _, _) in &series {
+        for (_, buckets, ..) in &series {
             for (total, count) in counts.iter_mut().zip(buckets) {
                 *total += count;
             }

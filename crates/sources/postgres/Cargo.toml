@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# The `backfill_testing` facade the integration tests drive the chunk reader through.
+testing = []
+
 [dependencies]
 walle-core.workspace = true
 walle-telemetry.workspace = true
@@ -17,6 +21,7 @@ etl.workspace = true
 etl-postgres.workspace = true
 opentelemetry.workspace = true
 percent-encoding.workspace = true
+uuid.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
@@ -27,7 +32,10 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-uuid.workspace = true
+# Self dev-dependency: turns the `testing` feature on for this crate's own tests.
+walle-source-postgres = { workspace = true, features = ["testing"] }
+proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 walle-log-sql.workspace = true
 walle-telemetry = { workspace = true, features = ["testing"] }
 walle-testkit = { workspace = true, features = ["pg"] }

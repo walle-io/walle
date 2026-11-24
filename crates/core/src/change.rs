@@ -39,6 +39,8 @@ pub enum Op {
     Delete,
     Truncate,
     Message,
+    /// A row read by a backfill or an initial snapshot: its current state, not a change.
+    Read,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,7 +58,29 @@ pub struct Txn {
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum Origin {
     Stream,
-    Backfill { backfill_id: String },
+    /// A row emitted by a backfill. `pipelines` limits delivery to the named pipelines; `None`
+    /// delivers to every pipeline.
+    Backfill {
+        backfill_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pipelines: Option<Vec<String>>,
+    },
+}
+
+impl Origin {
+    /// Whether a change with this origin is meant for `pipeline`.
+    pub fn targets(&self, pipeline: &str) -> bool {
+        match self {
+            Self::Stream
+            | Self::Backfill {
+                pipelines: None, ..
+            } => true,
+            Self::Backfill {
+                pipelines: Some(names),
+                ..
+            } => names.iter().any(|n| n == pipeline),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +171,7 @@ mod tests {
             }),
             origin: Origin::Backfill {
                 backfill_id: "bf-1".into(),
+                pipelines: None,
             },
             message: Some(LogicalMessage {
                 prefix: "p".into(),
@@ -155,6 +180,36 @@ mod tests {
             schema: None,
             trace: None,
         }
+    }
+
+    #[test]
+    fn read_op_and_backfill_origin_roundtrip() {
+        assert_eq!(serde_json::to_string(&Op::Read).unwrap(), "\"read\"");
+        assert_eq!(serde_json::from_str::<Op>("\"read\"").unwrap(), Op::Read);
+
+        let plain = Origin::Backfill {
+            backfill_id: "bf-1".into(),
+            pipelines: None,
+        };
+        let json = serde_json::to_value(&plain).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "backfill", "backfill_id": "bf-1"})
+        );
+        assert_eq!(serde_json::from_value::<Origin>(json).unwrap(), plain);
+
+        let scoped = Origin::Backfill {
+            backfill_id: "bf-2".into(),
+            pipelines: Some(vec!["a".into()]),
+        };
+        let json = serde_json::to_value(&scoped).unwrap();
+        assert_eq!(json["pipelines"], serde_json::json!(["a"]));
+        assert_eq!(serde_json::from_value::<Origin>(json).unwrap(), scoped);
+
+        assert!(Origin::Stream.targets("p"));
+        assert!(plain.targets("anything"));
+        assert!(scoped.targets("a"));
+        assert!(!scoped.targets("b"));
     }
 
     #[test]

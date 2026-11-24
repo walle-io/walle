@@ -114,7 +114,7 @@ pub(crate) fn table_schema(table: CatalogTable) -> TableSchema {
 }
 
 /// The session settings `etl.describe_table_schema` pins, so defaults render identically.
-const PINNED_SETTINGS: &[&str] = &[
+pub(crate) const PINNED_SETTINGS: &[&str] = &[
     "set local search_path = pg_catalog",
     "set local datestyle = 'ISO'",
     "set local intervalstyle = 'postgres'",
@@ -200,6 +200,50 @@ fn oid(value: i64, what: &str) -> Result<u32, sqlx::Error> {
     u32::try_from(value).map_err(|_| sqlx::Error::Protocol(format!("{what} {value} is not an oid")))
 }
 
+/// Read the catalog data of the table with oid `table_oid` (columns, primary key and its
+/// deferrability), with whatever snapshot the connection's transaction has.
+pub(crate) async fn read_catalog_table(
+    conn: &mut PgConnection,
+    table_oid: i64,
+) -> Result<CatalogTable, sqlx::Error> {
+    let name = sqlx::query(TABLE_NAME_SQL)
+        .bind(table_oid)
+        .fetch_one(&mut *conn)
+        .await?;
+    let columns = sqlx::query(COLUMNS_SQL)
+        .bind(table_oid)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(|row| {
+            Ok(CatalogColumn {
+                attname: row.try_get("attname")?,
+                attnum: row.try_get("attnum")?,
+                atttypid: oid(row.try_get("atttypid")?, "type")?,
+                atttypmod: row.try_get("atttypmod")?,
+                formatted_type: row.try_get("formatted_type")?,
+                base_type_oid: oid(row.try_get("base_type_oid")?, "type")?,
+                base_typmod: row.try_get("base_typmod")?,
+                base_formatted_type: row.try_get("base_formatted_type")?,
+                attnotnull: row.try_get("attnotnull")?,
+                default_expression: row.try_get("default_expression")?,
+            })
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    let pk = sqlx::query(PRIMARY_KEY_SQL)
+        .bind(table_oid)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(CatalogTable {
+        oid: oid(table_oid, "table")?,
+        schema_name: name.try_get("schema_name")?,
+        table_name: name.try_get("table_name")?,
+        columns,
+        primary_key_attnums: pk.try_get("attnums")?,
+        primary_key_deferrable: pk.try_get("deferrable")?,
+    })
+}
+
 /// Read every table of `publication` from the source catalogs in one read-only transaction.
 pub(crate) async fn read_publication_tables(
     source_url: &str,
@@ -224,42 +268,7 @@ pub(crate) async fn read_publication_tables(
 
     let mut tables = Vec::with_capacity(table_oids.len());
     for table_oid in table_oids {
-        let name = sqlx::query(TABLE_NAME_SQL)
-            .bind(table_oid)
-            .fetch_one(&mut *tx)
-            .await?;
-        let columns = sqlx::query(COLUMNS_SQL)
-            .bind(table_oid)
-            .fetch_all(&mut *tx)
-            .await?
-            .into_iter()
-            .map(|row| {
-                Ok(CatalogColumn {
-                    attname: row.try_get("attname")?,
-                    attnum: row.try_get("attnum")?,
-                    atttypid: oid(row.try_get("atttypid")?, "type")?,
-                    atttypmod: row.try_get("atttypmod")?,
-                    formatted_type: row.try_get("formatted_type")?,
-                    base_type_oid: oid(row.try_get("base_type_oid")?, "type")?,
-                    base_typmod: row.try_get("base_typmod")?,
-                    base_formatted_type: row.try_get("base_formatted_type")?,
-                    attnotnull: row.try_get("attnotnull")?,
-                    default_expression: row.try_get("default_expression")?,
-                })
-            })
-            .collect::<Result<Vec<_>, sqlx::Error>>()?;
-        let pk = sqlx::query(PRIMARY_KEY_SQL)
-            .bind(table_oid)
-            .fetch_one(&mut *tx)
-            .await?;
-        tables.push(CatalogTable {
-            oid: oid(table_oid, "table")?,
-            schema_name: name.try_get("schema_name")?,
-            table_name: name.try_get("table_name")?,
-            columns,
-            primary_key_attnums: pk.try_get("attnums")?,
-            primary_key_deferrable: pk.try_get("deferrable")?,
-        });
+        tables.push(read_catalog_table(&mut tx, table_oid).await?);
     }
     tx.commit().await?;
     Ok(tables)
@@ -787,6 +796,18 @@ mod etl_parity {
             Box::pin(async { Ok(()) })
         }
 
+        fn dispatch_as(&self, _writer: &str, batch: Vec<Change>) -> walle_core::emit::EmitFuture {
+            self.dispatch(batch)
+        }
+
+        fn epoch(&self) -> u64 {
+            1
+        }
+
+        fn fence(&self, _writers: &[&str]) -> walle_core::emit::EmitFuture {
+            Box::pin(async { Ok(()) })
+        }
+
         fn reset(&self) {}
     }
 
@@ -962,6 +983,18 @@ mod internal_tables {
 
     impl Emitter for Discard {
         fn dispatch(&self, _batch: Vec<Change>) -> walle_core::emit::EmitFuture {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn dispatch_as(&self, _writer: &str, batch: Vec<Change>) -> walle_core::emit::EmitFuture {
+            self.dispatch(batch)
+        }
+
+        fn epoch(&self) -> u64 {
+            1
+        }
+
+        fn fence(&self, _writers: &[&str]) -> walle_core::emit::EmitFuture {
             Box::pin(async { Ok(()) })
         }
 

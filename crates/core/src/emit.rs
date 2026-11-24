@@ -25,6 +25,19 @@ pub trait Emitter: Send + Sync {
     /// The work runs whether or not the future is polled; dropping it does not cancel it.
     fn dispatch(&self, batch: Vec<Change>) -> EmitFuture;
 
+    /// Like `dispatch`, as writer `writer` with this emitter's epoch, in the same per-partition
+    /// order and under the same poison rule: it is ordered against `dispatch`es of the reader's own
+    /// writer, and a failure poisons both.
+    fn dispatch_as(&self, writer: &str, batch: Vec<Change>) -> EmitFuture;
+
+    /// The writer epoch this emitter appends with.
+    fn epoch(&self) -> u64;
+
+    /// Record this emitter's epoch for its own writer and for each of `writers`, with one empty
+    /// append each, so an older process's later appends as those writers are fenced. Ordered and
+    /// poisoned like `dispatch`.
+    fn fence(&self, writers: &[&str]) -> EmitFuture;
+
     /// Clear a failure. Only valid when every dispatched future has resolved.
     fn reset(&self);
 }
@@ -76,30 +89,21 @@ impl LogEmitter {
             writer: writer.to_owned(),
         }
     }
-}
 
-impl Emitter for LogEmitter {
-    fn dispatch(&self, batch: Vec<Change>) -> EmitFuture {
+    /// The shared dispatch path: queue each `(lease, partition, changes)` after the previous
+    /// append to its partition, whichever writer made it.
+    fn dispatch_parts(&self, parts: Vec<(WriterLease, u32, Vec<Change>)>) -> EmitFuture {
         if self.poisoned.load(Ordering::SeqCst) {
             let err = Self::poisoned_error(&self.lease.writer);
             return async move { Err(err) }.boxed();
         }
-        let partitions = self.log.partitions();
-        let mut groups: BTreeMap<u32, Vec<Change>> = BTreeMap::new();
-        for change in batch {
-            groups
-                .entry(partition_for(&change.group_key(), partitions))
-                .or_default()
-                .push(change);
-        }
         let mut tails = self.tails.lock().unwrap_or_else(PoisonError::into_inner);
-        let tasks: Vec<_> = groups
+        let tasks: Vec<_> = parts
             .into_iter()
-            .map(|(partition, changes)| {
+            .map(|(lease, partition, changes)| {
                 let (done, cell) = oneshot::channel();
                 let previous = tails.insert(partition, cell.shared());
                 let log = Arc::clone(&self.log);
-                let lease = self.lease.clone();
                 let poisoned = Arc::clone(&self.poisoned);
                 tokio::spawn(async move {
                     let previous_ok = match previous {
@@ -151,6 +155,57 @@ impl Emitter for LogEmitter {
         .boxed()
     }
 
+    fn group(
+        &self,
+        lease: &WriterLease,
+        batch: Vec<Change>,
+    ) -> Vec<(WriterLease, u32, Vec<Change>)> {
+        let partitions = self.log.partitions();
+        let mut groups: BTreeMap<u32, Vec<Change>> = BTreeMap::new();
+        for change in batch {
+            groups
+                .entry(partition_for(&change.group_key(), partitions))
+                .or_default()
+                .push(change);
+        }
+        groups
+            .into_iter()
+            .map(|(partition, changes)| (lease.clone(), partition, changes))
+            .collect()
+    }
+}
+
+impl Emitter for LogEmitter {
+    fn dispatch(&self, batch: Vec<Change>) -> EmitFuture {
+        self.dispatch_parts(self.group(&self.lease, batch))
+    }
+
+    fn dispatch_as(&self, writer: &str, batch: Vec<Change>) -> EmitFuture {
+        let lease = WriterLease {
+            writer: writer.to_owned(),
+            epoch: self.lease.epoch,
+        };
+        self.dispatch_parts(self.group(&lease, batch))
+    }
+
+    fn epoch(&self) -> u64 {
+        self.lease.epoch
+    }
+
+    fn fence(&self, writers: &[&str]) -> EmitFuture {
+        let parts = std::iter::once(self.lease.writer.as_str())
+            .chain(writers.iter().copied())
+            .map(|writer| {
+                let lease = WriterLease {
+                    writer: writer.to_owned(),
+                    epoch: self.lease.epoch,
+                };
+                (lease, 0, Vec::new())
+            })
+            .collect();
+        self.dispatch_parts(parts)
+    }
+
     fn reset(&self) {
         self.tails
             .lock()
@@ -192,6 +247,8 @@ mod tests {
         /// Per `(writer, partition)`.
         dedupe: HashMap<(String, u32), Dedupe>,
         events: Vec<Event>,
+        /// `(writer, epoch, partition, batch)` of every append, in start order.
+        appends: Vec<(String, u64, u32, u64)>,
     }
 
     /// An in-memory log with replay dedupe that records when each append starts and ends, and
@@ -230,6 +287,10 @@ mod tests {
             self.state.lock().unwrap().data[p as usize].clone()
         }
 
+        fn appends(&self) -> Vec<(String, u64, u32, u64)> {
+            self.state.lock().unwrap().appends.clone()
+        }
+
         fn index(&self, event: Event) -> Option<usize> {
             self.events().iter().position(|e| *e == event)
         }
@@ -252,11 +313,13 @@ mod tests {
             batch: Vec<Change>,
         ) -> Result<OffsetRange, LogError> {
             let tag = batch.first().map_or(0, batch_of);
-            self.state
-                .lock()
-                .unwrap()
-                .events
-                .push((Mark::Start, partition, tag));
+            {
+                let mut state = self.state.lock().unwrap();
+                state.events.push((Mark::Start, partition, tag));
+                state
+                    .appends
+                    .push((lease.writer.clone(), lease.epoch, partition, tag));
+            }
             if let Some((p, b, notify)) = &self.gate
                 && (*p, *b) == (partition, tag)
             {
@@ -512,6 +575,89 @@ mod tests {
         let second = emitter.dispatch(batch(2));
         assert!(matches!(second.await, Err(LogError::Poisoned { .. })));
         assert_eq!(log.events().len(), before, "{:?}", log.events());
+        assert!(log.partition(0).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispatch_as_shares_partition_order_with_dispatch() {
+        let notify = Arc::new(Notify::new());
+        let log = Arc::new(TestLog {
+            gate: Some((0, 1, notify.clone())),
+            ..TestLog::new(2)
+        });
+        let emitter = LogEmitter::new(log.clone(), lease());
+        let key = key_for(0);
+
+        let a = emitter.dispatch(vec![change(10, key)]);
+        let b = emitter.dispatch_as("backfill:s", vec![change(20, key)]);
+        let c = emitter.dispatch(vec![change(30, key)]);
+        eventually("A to start", || log.index((Mark::Start, 0, 1)).is_some()).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(log.index((Mark::Start, 0, 2)), None, "{:?}", log.events());
+
+        notify.notify_one();
+        a.await.unwrap();
+        b.await.unwrap();
+        c.await.unwrap();
+        let lsns: Vec<_> = log
+            .partition(0)
+            .iter()
+            .map(|c| c.position.as_postgres().unwrap().0)
+            .collect();
+        assert_eq!(lsns, [10, 20, 30]);
+        assert_eq!(
+            log.appends(),
+            [
+                ("reader:src".to_owned(), 1, 0, 1),
+                ("backfill:s".to_owned(), 1, 0, 2),
+                ("reader:src".to_owned(), 1, 0, 3),
+            ]
+        );
+        assert_eq!(emitter.epoch(), 1);
+    }
+
+    #[tokio::test]
+    async fn dispatch_as_failure_poisons_reader() {
+        let log = Arc::new(TestLog {
+            fail: Some((0, 2)),
+            ..TestLog::new(2)
+        });
+        let emitter = LogEmitter::new(log.clone(), lease());
+        let key = key_for(0);
+
+        let a = emitter.dispatch(vec![change(10, key)]);
+        let b = emitter.dispatch_as("backfill:s", vec![change(20, key)]);
+        let c = emitter.dispatch(vec![change(30, key)]);
+        a.await.unwrap();
+        assert!(matches!(b.await, Err(LogError::Backend(_))));
+        assert!(matches!(c.await, Err(LogError::Poisoned { .. })));
+        assert_eq!(log.index((Mark::Start, 0, 3)), None, "{:?}", log.events());
+        assert_eq!(log.partition(0).len(), 1);
+        // A dispatch after the failure is refused too, from either writer.
+        assert!(matches!(
+            emitter
+                .dispatch_as("backfill:s", vec![change(40, key)])
+                .await,
+            Err(LogError::Poisoned { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn fence_appends_an_empty_batch_per_writer_with_the_emitter_epoch() {
+        let log = Arc::new(TestLog::new(2));
+        let emitter = LogEmitter::new(log.clone(), lease());
+
+        emitter.fence(&["backfill:s", "other"]).await.unwrap();
+        let mut appends = log.appends();
+        appends.sort();
+        assert_eq!(
+            appends,
+            [
+                ("backfill:s".to_owned(), 1, 0, 0),
+                ("other".to_owned(), 1, 0, 0),
+                ("reader:src".to_owned(), 1, 0, 0),
+            ]
+        );
         assert!(log.partition(0).is_empty());
     }
 }

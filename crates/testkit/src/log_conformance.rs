@@ -62,6 +62,32 @@ pub async fn empty_append_consumes_nothing<L: LogStore>(make: impl AsyncFn(u32) 
     );
 }
 
+/// An empty append records the writer's epoch, and is fenced like any other append.
+pub async fn empty_append_fences_lower_epochs<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(2).await;
+    assert_eq!(log.append(&lease(5), 0, vec![]).await.unwrap(), range(0, 0));
+    match log.append(&lease(4), 1, batch(1, 1)).await {
+        Err(LogError::Fenced {
+            epoch: 4,
+            current: 5,
+            ..
+        }) => {}
+        other => panic!("expected Fenced, got {other:?}"),
+    }
+    assert!(
+        log.read(1, Offset(0), 10).await.unwrap().is_empty(),
+        "fenced append wrote data"
+    );
+    assert!(matches!(
+        log.append(&lease(3), 0, vec![]).await,
+        Err(LogError::Fenced { .. })
+    ));
+    assert_eq!(
+        log.append(&lease(5), 1, batch(1, 2)).await.unwrap(),
+        range(0, 1)
+    );
+}
+
 pub async fn read_returns_in_order_and_respects_max<L: LogStore>(make: impl AsyncFn(u32) -> L) {
     let log = make(1).await;
     let written = batch(5, 100);
@@ -401,6 +427,7 @@ pub async fn dedupe_is_per_partition<L: LogStore>(make: impl AsyncFn(u32) -> L) 
 pub async fn run_all<L: LogStore + 'static>(make: impl AsyncFn(u32) -> L) {
     append_assigns_contiguous_offsets(&make).await;
     empty_append_consumes_nothing(&make).await;
+    empty_append_fences_lower_epochs(&make).await;
     read_returns_in_order_and_respects_max(&make).await;
     read_past_end_errors(&make).await;
     partitions_are_independent(&make).await;

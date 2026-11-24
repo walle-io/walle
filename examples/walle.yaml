@@ -24,12 +24,28 @@ sources:
     # reading, 1 to 16. The slot advances only past batches that are durable. 1 waits for each
     # batch before dispatching the next. Default 1 (2 measured the same within noise, 4 worse).
     # max_in_flight_batches: 1
+    # Optional: copy every table the publication holds, to every pipeline of this source, the
+    # first time the reader starts with this set. Later starts (and tables published later) copy
+    # nothing; use `walle backfill start` for those. Rows arrive as `read` changes. Default false.
+    # initial_snapshot: true
+    # Optional: how this source's backfills are paced (initial snapshot and `walle backfill`).
+    # backfill:
+    #   chunk_size: 5000            # rows per chunk, 1 to 1,000,000
+    #   max_tables: 2               # tables copied at once, 1 to 64
+    #   max_pending_chunks: 2       # chunks between read and durable, 1 to 16
+    #   max_rows_per_second: null   # rows read per second across the source's tables; null: unlimited
+    #   statement_timeout: 5min     # limit of each chunk query; 0 (no limit) or 1ms to 24h. The
+    #                               # tenth failure in a row of one kind fails the backfill.
 pipelines:
   - id: users-to-hook
     source: main
     # delivery: at_most_once | at_least_once (default). exactly_once is not supported by any
     # sink yet and is rejected at startup.
     sink: { kind: webhook, delivery: at_least_once, config: { url: http://localhost:9000/hook } }
+    # Optional: copy every published table of the source to this pipeline only, the first time
+    # the reader starts with this set (it seeds just this sink; other pipelines get nothing).
+    # Default false.
+    # initial_snapshot: true
     # What to do with changes the sink fails to take. All fields optional; the values below are
     # the defaults except where marked. Durations: 500ms, 1s, 10m, 7d. Sizes: 4096, 64KiB, 256MiB.
     # on_failure:

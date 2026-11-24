@@ -1,6 +1,7 @@
 #![doc = "walle core types and traits"]
 
 mod b64;
+pub mod backfill;
 pub mod change;
 pub mod emit;
 mod group_key;

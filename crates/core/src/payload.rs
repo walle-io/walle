@@ -1,5 +1,8 @@
 //! Payload v1: the wire form of a change for the webhook and stdout sinks.
 //!
+//! `op` is `insert`, `update`, `delete`, `truncate`, `message` or `read` (a row read by a
+//! backfill).
+//!
 //! Rows are JSON objects keyed by column name (in column order) whose values keep the tagged
 //! `{"t","v"}` form. Names come from the change's resolved [`TableSchema`]; a change without one
 //! uses positional names `"1"`, `"2"`, ... (the same names the worker synthesizes for an unknown
@@ -198,6 +201,34 @@ mod tests {
             serde_json::to_value(&c.position).unwrap().as_str().unwrap(),
         );
         assert_eq!(serde_json::to_string(&ChangeV1(&c)).unwrap(), expected);
+    }
+
+    #[test]
+    fn payload_v1_backfill_read_origin() {
+        let mut c = update();
+        c.op = Op::Read;
+        c.before = None;
+        c.txn = None;
+        c.position = Position::backfill(3, 4);
+        c.origin = Origin::Backfill {
+            backfill_id: "bf-1".into(),
+            pipelines: Some(vec!["a".into()]),
+        };
+        let v = serde_json::to_value(ChangeV1(&c)).unwrap();
+        assert_eq!(v["op"], "read");
+        assert_eq!(
+            v["origin"],
+            serde_json::json!({"kind": "backfill", "backfill_id": "bf-1", "pipelines": ["a"]})
+        );
+        c.origin = Origin::Backfill {
+            backfill_id: "bf-1".into(),
+            pipelines: None,
+        };
+        let v = serde_json::to_value(ChangeV1(&c)).unwrap();
+        assert_eq!(
+            v["origin"],
+            serde_json::json!({"kind": "backfill", "backfill_id": "bf-1"})
+        );
     }
 
     #[test]

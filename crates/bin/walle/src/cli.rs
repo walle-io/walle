@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use crate::backfill::BackfillArgs;
 use crate::dlq::DlqArgs;
 use crate::schemas::SchemasArgs;
 
@@ -65,6 +66,8 @@ pub enum Command {
     Dlq(DlqArgs),
     /// Act on a source's registered table schema history.
     Schemas(SchemasArgs),
+    /// Copy tables of a source to its pipelines, and watch or cancel those copies.
+    Backfill(BackfillArgs),
 }
 
 impl Cli {
@@ -143,6 +146,73 @@ mod tests {
             cli.effective_roles().into_iter().collect::<Vec<_>>(),
             [Role::Worker]
         );
+    }
+
+    fn backfill(args: &[&str]) -> Result<crate::backfill::BackfillAction, clap::Error> {
+        let cli = Cli::try_parse_from(["walle", "backfill"].iter().chain(args))?;
+        let Some(Command::Backfill(args)) = cli.command else {
+            panic!("not a backfill command");
+        };
+        Ok(args.action)
+    }
+
+    #[test]
+    fn backfill_start_parses() {
+        use crate::backfill::BackfillAction;
+        let action = backfill(&[
+            "start",
+            "--source",
+            "pg",
+            "--table",
+            "public.a",
+            "--table",
+            "public.b",
+            "--filter",
+            "id > 1",
+            "--pipeline",
+            "p1",
+            "p2",
+        ])
+        .unwrap();
+        assert_eq!(
+            action,
+            BackfillAction::Start {
+                source: "pg".into(),
+                table: vec!["public.a".into(), "public.b".into()],
+                filter: Some("id > 1".into()),
+                pipeline: vec!["p1".into(), "p2".into()],
+            }
+        );
+        assert!(backfill(&["start", "--source", "pg"]).is_err());
+        assert!(backfill(&["start", "--table", "public.a"]).is_err());
+    }
+
+    #[test]
+    fn backfill_other_actions_parse() {
+        use crate::backfill::{BackfillAction, StateArg};
+        assert_eq!(
+            backfill(&[
+                "list", "--source", "pg", "--state", "running", "failed", "--json"
+            ])
+            .unwrap(),
+            BackfillAction::List {
+                source: Some("pg".into()),
+                state: vec![StateArg::Running, StateArg::Failed],
+                json: true,
+            }
+        );
+        assert_eq!(
+            backfill(&["status", "bf-1", "--json"]).unwrap(),
+            BackfillAction::Status {
+                id: "bf-1".into(),
+                json: true
+            }
+        );
+        assert_eq!(
+            backfill(&["cancel", "bf-1"]).unwrap(),
+            BackfillAction::Cancel { id: "bf-1".into() }
+        );
+        assert!(backfill(&["cancel"]).is_err());
     }
 
     fn dlq(args: &[&str]) -> Result<(Cli, DlqCommand), clap::Error> {

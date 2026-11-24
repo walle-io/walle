@@ -11,16 +11,19 @@ use serde_json::json;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use walle::backfill::{BackfillAction, SourceInfo, run_backfill};
 use walle::cli::Role;
 use walle::config::Config;
 use walle::dlq::{DlqAction, DlqCommand, connect_and_run_dlq};
 use walle::run::{RunError, run};
 use walle::schemas::{SchemasAction, connect_and_run_schemas};
+use walle_core::backfill::{Backfill, BackfillState, BackfillStore};
 use walle_core::parking::{Parked, ParkedFilter, ParkedStatus, ParkingStore, Tombstone};
 use walle_core::schema::SchemaRegistry;
-use walle_core::{Change, Op, Row, Value};
-use walle_log_sql::{PgParking, PgSchemaRegistry};
+use walle_core::{Change, Op, Origin, Row, Value};
+use walle_log_sql::{PgBackfills, PgParking, PgSchemaRegistry};
 use walle_telemetry::Telemetry;
+use walle_telemetry::testing::{MetricsCapture, Snapshot};
 use walle_testkit::pg::PgContainer;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -275,6 +278,14 @@ struct Setup {
     on_failure: Option<&'static str>,
     /// A top-level `telemetry:` block, appended to the config as given; omitted when `None`.
     telemetry: Option<String>,
+    /// Extra server settings of the container (`-c name=value`).
+    pg_settings: &'static [(&'static str, &'static str)],
+    /// Extra entries of the source's flow mapping, e.g. `initial_snapshot: true`.
+    source_extra: Option<&'static str>,
+    /// Extra entries of the pipeline's mapping, as YAML lines indented by four spaces.
+    pipeline_extra: Option<&'static str>,
+    /// A second pipeline `hook2` on the same source, with its own receiver; its extra entries.
+    second_pipeline: Option<&'static str>,
 }
 
 /// Fast retries, so parked changes are redelivered within a test's time budget.
@@ -287,7 +298,9 @@ struct Harness {
     sys: String,
     config: Config,
     received: Arc<Received>,
-    _server: MockServer,
+    /// What pipeline `hook2` received (empty without [`Setup::second_pipeline`]).
+    received2: Arc<Received>,
+    _servers: Vec<MockServer>,
 }
 
 impl Harness {
@@ -304,7 +317,7 @@ impl Harness {
     }
 
     async fn with(ddl: &str, setup: Setup) -> Harness {
-        let pg = PgContainer::start().await;
+        let pg = PgContainer::start_with(setup.pg_settings).await;
         pg.create_db(SOURCE_DB).await;
         pg.create_db("sys").await;
         let src = pg.url(SOURCE_DB);
@@ -320,20 +333,49 @@ impl Harness {
             })
             .mount(&server)
             .await;
+        let received2 = Arc::new(Received::default());
+        let mut servers = vec![];
+        let second = match setup.second_pipeline {
+            Some(extra) => {
+                let server2 = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(Recorder {
+                        received: Arc::clone(&received2),
+                        outage: None,
+                        verdict: None,
+                    })
+                    .mount(&server2)
+                    .await;
+                let yaml = format!(
+                    "  - id: hook2\n    source: e2e\n    sink: {{ kind: webhook, config: {{ url: \"{}/hook\" }} }}\n{extra}\n",
+                    server2.uri()
+                );
+                servers.push(server2);
+                yaml
+            }
+            None => String::new(),
+        };
 
         let yaml = format!(
             r#"
 system_db: "{sys}"
 log: {{ partitions: 4 }}
 sources:
-  - {{ id: e2e, kind: postgres, connection: "{src}", publication: e2e_pub }}
+  - {{ id: e2e, kind: postgres, connection: "{src}", publication: e2e_pub{source_extra} }}
 pipelines:
   - id: {PIPELINE}
     source: e2e
     sink: {{ kind: webhook,{delivery} config: {{ url: "{url}/hook" }} }}
 {on_failure}
+{pipeline_extra}
+{second}
 {telemetry}
 "#,
+            source_extra = setup
+                .source_extra
+                .map(|e| format!(", {e}"))
+                .unwrap_or_default(),
+            pipeline_extra = setup.pipeline_extra.unwrap_or_default(),
             sys = pg.url("sys"),
             url = server.uri(),
             delivery = setup
@@ -353,7 +395,11 @@ pipelines:
             src,
             config,
             received,
-            _server: server,
+            received2,
+            _servers: {
+                servers.push(server);
+                servers
+            },
         }
     }
 
@@ -474,12 +520,18 @@ async fn tombstones(store: &PgParking) -> Vec<Tombstone> {
 }
 
 /// Poll `probe` until it returns `Some`, failing on the deadline or if `run` exits.
-async fn poll<T>(
+async fn poll<T>(running: &mut Running, what: &str, probe: impl AsyncFnMut() -> Option<T>) -> T {
+    poll_for(running, what, WAIT, probe).await
+}
+
+/// [`poll`] with its own deadline.
+async fn poll_for<T>(
     running: &mut Running,
     what: &str,
+    timeout: Duration,
     mut probe: impl AsyncFnMut() -> Option<T>,
 ) -> T {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + timeout;
     loop {
         if let Some(value) = probe().await {
             return value;
@@ -1767,4 +1819,1050 @@ async fn e2e_telemetry_endpoint_down_does_not_affect_delivery() {
     // Shutdown flushes against the dead collector; it is capped, never hangs.
     running.stop().await;
     assert_eq!(distinct(&h.received.snapshot()).len(), 100);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Backfills: the ordering argument of the backfill design, end to end against real Postgres.
+// ---------------------------------------------------------------------------------------------
+
+/// The table of the backfill tests. Writers only ever run `version = version + 1`, so per key the
+/// version orders the row's states, and a row read by a chunk carries the version of the last
+/// transaction its snapshot saw.
+const VERSIONED_DDL: &str = "create table versioned(id int primary key, version int not null); \
+     create publication e2e_pub for table versioned;";
+const VERSIONED: &str = "versioned";
+
+/// `VERSIONED_DDL` plus rows `1..=rows`, all at version 0. They exist before walle starts, so
+/// only a backfill can deliver them.
+fn versioned_ddl(rows: i64) -> String {
+    format!("{VERSIONED_DDL} insert into versioned select g, 0 from generate_series(1, {rows}) g;")
+}
+
+/// The `version` of a change on `versioned` (`None` for a delete).
+fn version_of(change: &Change) -> Option<i64> {
+    int_value(change)
+}
+
+/// Asserts the backfill guarantees on what a pipeline received for table `versioned`, given the
+/// source's rows at the end (`id → version`). Duplicates of a redelivery are removed first (the
+/// first delivery of each idempotency key counts). For every key:
+/// - (a) a `Read` row with version r comes after every stream change with version ≤ r (the
+///   changes its snapshot saw) and before every stream change with version > r (the changes it
+///   did not see); in particular no `Read` row comes after a newer stream change. Stream changes
+///   come in increasing version order.
+/// - (b) the last delivered state equals the source row (or the key is deleted).
+/// - (c) every source row was delivered at least once, by a `Read` row or a stream change.
+fn assert_backfill_order(changes: &[Change], final_rows: &HashMap<i64, i64>) {
+    let mut per_key: HashMap<i64, Vec<(Op, Option<i64>)>> = HashMap::new();
+    for change in distinct(changes) {
+        if change.table != VERSIONED {
+            continue;
+        }
+        let read = change.op == Op::Read;
+        assert_eq!(
+            read,
+            matches!(change.origin, Origin::Backfill { .. }),
+            "op {:?} with origin {:?}",
+            change.op,
+            change.origin
+        );
+        per_key
+            .entry(int_key(change))
+            .or_default()
+            .push((change.op, version_of(change)));
+    }
+    for (key, history) in &per_key {
+        let stream: Vec<Option<i64>> = history
+            .iter()
+            .filter(|(op, _)| *op != Op::Read)
+            .map(|(_, v)| *v)
+            .collect();
+        for pair in stream.windows(2) {
+            if let [Some(a), Some(b)] = pair {
+                assert!(
+                    a < b,
+                    "key {key}: stream versions out of order: {history:?}"
+                );
+            }
+        }
+        for (i, (op, version)) in history.iter().enumerate() {
+            if *op != Op::Read {
+                continue;
+            }
+            let r = version.unwrap_or_else(|| panic!("key {key}: read row without a row"));
+            for (other, v) in &history[..i] {
+                if let (false, Some(v)) = (*other == Op::Read, v) {
+                    assert!(
+                        *v <= r,
+                        "key {key}: read row (version {r}) after a newer stream change \
+                         (version {v}): {history:?}"
+                    );
+                }
+            }
+            for (other, v) in &history[i + 1..] {
+                if let (false, Some(v)) = (*other == Op::Read, v) {
+                    assert!(
+                        *v > r,
+                        "key {key}: stream change (version {v}) seen by the read row's snapshot \
+                         (version {r}) delivered after it: {history:?}"
+                    );
+                }
+            }
+        }
+    }
+    for (key, version) in final_rows {
+        let history = per_key
+            .get(key)
+            .unwrap_or_else(|| panic!("(c) key {key} (version {version}) was never delivered"));
+        let (_, last) = history.last().expect("non-empty history");
+        assert_eq!(
+            *last,
+            Some(*version),
+            "(b) key {key}: last delivered state differs from the source: {history:?}"
+        );
+    }
+    for (key, history) in &per_key {
+        if !final_rows.contains_key(key) {
+            assert_eq!(
+                history.last().map(|(op, _)| *op),
+                Some(Op::Delete),
+                "(b) key {key} is not in the source but its last change is not a delete"
+            );
+        }
+    }
+}
+
+/// The source's rows of `versioned`, `id → version`.
+async fn source_versions(src: &str) -> HashMap<i64, i64> {
+    let mut conn = PgConnection::connect(src).await.expect("connect src");
+    let rows: Vec<(i32, i32)> = sqlx::query_as("select id, version from versioned")
+        .fetch_all(&mut conn)
+        .await
+        .expect("read versioned");
+    rows.into_iter()
+        .map(|(id, v)| (i64::from(id), i64::from(v)))
+        .collect()
+}
+
+/// The last delivered version of every key of `versioned`, after dropping duplicates.
+fn delivered_versions(changes: &[Change]) -> HashMap<i64, Option<i64>> {
+    distinct(changes)
+        .into_iter()
+        .filter(|c| c.table == VERSIONED)
+        .map(|c| (int_key(c), version_of(c)))
+        .collect()
+}
+
+/// Keys of the `Read` rows (first deliveries) of `table`.
+fn read_keys(changes: &[Change], table: &str) -> Vec<i64> {
+    distinct(changes)
+        .into_iter()
+        .filter(|c| c.op == Op::Read && c.table == table)
+        .map(int_key)
+        .collect()
+}
+
+impl Harness {
+    async fn backfills(&self) -> PgBackfills {
+        PgBackfills::connect(&self.sys)
+            .await
+            .expect("connect backfill store")
+    }
+
+    /// `walle backfill start --source e2e --table public.<table> [--filter ..]`; returns the id.
+    async fn start_backfill(&self, table: &str, filter: Option<&str>) -> String {
+        let store = self.backfills().await;
+        let mut out = Vec::new();
+        run_backfill(
+            &store,
+            &SourceInfo::from_config(&self.config),
+            BackfillAction::Start {
+                source: "e2e".into(),
+                table: vec![format!("public.{table}")],
+                filter: filter.map(str::to_owned),
+                pipeline: vec![],
+            },
+            &mut out,
+        )
+        .await
+        .expect("walle backfill start");
+        let out = String::from_utf8(out).expect("utf-8 output");
+        out.split('\t').next().expect("an id").to_owned()
+    }
+
+    /// Start `run` recording metrics into a fresh capture.
+    async fn start_captured(&self) -> (Running, MetricsCapture) {
+        let capture = MetricsCapture::new();
+        let running = Running::start_with(self.config.clone(), capture.telemetry());
+        self.wait_for_active_slot(&running).await;
+        (running, capture)
+    }
+
+    /// Poll until the source's `versioned` rows and the last delivered states agree for every
+    /// key (the source is read once, when this is called: writers must have stopped).
+    async fn wait_converged(&self, running: &mut Running, timeout: Duration) -> HashMap<i64, i64> {
+        let source = source_versions(&self.src).await;
+        let received = Arc::clone(&self.received);
+        poll_for(
+            running,
+            "delivered states equal the source",
+            timeout,
+            async || {
+                let delivered = delivered_versions(&received.snapshot());
+                source
+                    .iter()
+                    .all(|(k, v)| delivered.get(k) == Some(&Some(*v)))
+                    .then_some(())
+            },
+        )
+        .await;
+        source
+    }
+}
+
+/// Poll until backfill `id` is Completed (failing if it fails or is cancelled).
+async fn wait_completed(
+    running: &mut Running,
+    store: &PgBackfills,
+    id: &str,
+    timeout: Duration,
+) -> Backfill {
+    poll_for(
+        running,
+        &format!("backfill {id} completed"),
+        timeout,
+        async || {
+            let b = store.get(id).await.expect("get backfill").expect("exists");
+            assert!(
+                !matches!(b.state, BackfillState::Failed | BackfillState::Cancelled),
+                "backfill {id} ended {:?}: {:?}",
+                b.state,
+                b.error
+            );
+            (b.state == BackfillState::Completed).then_some(b)
+        },
+    )
+    .await
+}
+
+/// Poll until backfill `id` has at least `chunks` durable chunks.
+async fn wait_chunks(running: &mut Running, store: &PgBackfills, id: &str, chunks: u64) {
+    poll(running, &format!("{chunks} chunks of {id}"), async || {
+        let b = store.get(id).await.expect("get backfill").expect("exists");
+        assert_ne!(b.state, BackfillState::Failed, "{:?}", b.error);
+        (b.chunks >= chunks).then_some(())
+    })
+    .await;
+}
+
+/// Writers each running single-row transactions `version = version + 1` on random keys of
+/// `1..=keys` until stopped.
+struct Writers {
+    stop: Arc<AtomicBool>,
+    tasks: Vec<JoinHandle<u64>>,
+}
+
+impl Writers {
+    fn spawn(src: &str, writers: u64, keys: i64) -> Writers {
+        let stop = Arc::new(AtomicBool::new(false));
+        let tasks = (0..writers)
+            .map(|n| {
+                let (src, stop) = (src.to_owned(), Arc::clone(&stop));
+                tokio::spawn(async move {
+                    let mut conn = PgConnection::connect(&src).await.expect("connect writer");
+                    // xorshift64*, seeded per writer: random enough, no dependency.
+                    let mut state = 0x9E37_79B9_7F4A_7C15_u64 ^ (n + 1).wrapping_mul(0xA24B_AED4);
+                    let mut updates = 0;
+                    while !stop.load(Ordering::SeqCst) {
+                        state ^= state >> 12;
+                        state ^= state << 25;
+                        state ^= state >> 27;
+                        let r = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+                        let key = i64::try_from(r % u64::try_from(keys).unwrap()).unwrap() + 1;
+                        sqlx::query("update versioned set version = version + 1 where id = $1")
+                            .bind(i32::try_from(key).unwrap())
+                            .execute(&mut conn)
+                            .await
+                            .expect("writer update");
+                        updates += 1;
+                    }
+                    updates
+                })
+            })
+            .collect();
+        Writers { stop, tasks }
+    }
+
+    /// Stop every writer; the number of committed updates.
+    async fn stop(self) -> u64 {
+        self.stop.store(true, Ordering::SeqCst);
+        let mut total = 0;
+        for task in self.tasks {
+            total += task.await.expect("writer task");
+        }
+        total
+    }
+}
+
+/// `walle.backfill.chunks` for `outcome` (and `reason`, when given).
+fn chunks_metric(snapshot: &Snapshot, outcome: &str, reason: Option<&str>) -> f64 {
+    chunks_metric_of(snapshot, None, outcome, reason)
+}
+
+/// [`chunks_metric`] of one table only, when `table` is given.
+fn chunks_metric_of(
+    snapshot: &Snapshot,
+    table: Option<&str>,
+    outcome: &str,
+    reason: Option<&str>,
+) -> f64 {
+    let mut attributes = vec![("outcome", outcome)];
+    attributes.extend(table.map(|t| ("table", t)));
+    attributes.extend(reason.map(|r| ("reason", r)));
+    snapshot
+        .counter("walle.backfill.chunks", &attributes)
+        .unwrap_or(0.0)
+}
+
+/// Installs, in the system DB, a trigger on `walle.writer_positions` that fails the append of a
+/// writer on one partition (or any) when armed: the whole append transaction rolls back, as if
+/// the log backend failed it. Every append of a non-empty batch writes that table.
+async fn install_append_fault(sys: &str) {
+    exec(
+        sys,
+        r"create sequence public.e2e_fault_hits;
+          create table public.e2e_fault(writer text not null, part int, times int not null,
+                                        sleep_ms int not null);
+          create function public.e2e_fault() returns trigger language plpgsql as $$
+          declare f record;
+          begin
+            select * into f from public.e2e_fault
+              where writer = new.writer and (part is null or part = new.partition);
+            -- A sequence survives the rollback the failure causes; a counter in a table would not.
+            if found and nextval('public.e2e_fault_hits') <= f.times then
+              perform pg_sleep(f.sleep_ms / 1000.0);
+              raise exception 'e2e: injected append failure (writer %, partition %)',
+                new.writer, new.partition;
+            end if;
+            return new;
+          end $$;
+          create trigger e2e_fault before insert on walle.writer_positions
+            for each row execute function public.e2e_fault();",
+    )
+    .await;
+}
+
+/// Fail the next `times` appends of `writer` (on `partition`, or on any when `None`), each after
+/// sleeping `sleep_ms` inside the append transaction.
+async fn arm_append_fault(
+    sys: &str,
+    writer: &str,
+    partition: Option<u32>,
+    times: i32,
+    sleep_ms: i32,
+) {
+    let part = partition.map_or_else(|| "null".to_owned(), |p| p.to_string());
+    exec(
+        sys,
+        &format!("insert into public.e2e_fault values ('{writer}', {part}, {times}, {sleep_ms})"),
+    )
+    .await;
+}
+
+/// How many appends matched an armed fault: the first `times` of them failed.
+async fn append_fault_hits(sys: &str) -> i64 {
+    let mut conn = PgConnection::connect(sys).await.expect("connect sys");
+    sqlx::query_scalar(
+        "select case when is_called then last_value else 0 end from public.e2e_fault_hits",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .expect("read fault hits")
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_backfill_under_concurrent_writes_keeps_per_key_order() {
+    const ROWS: i64 = 20_000;
+    let h = Harness::with(
+        &versioned_ddl(ROWS),
+        Setup {
+            source_extra: Some("backfill: { chunk_size: 500 }"),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let store = h.backfills().await;
+    let (mut running, capture) = h.start_captured().await;
+
+    let writers = Writers::spawn(&h.src, 4, ROWS);
+    let id = h.start_backfill(VERSIONED, None).await;
+    let started = Instant::now();
+    let backfill = wait_completed(&mut running, &store, &id, Duration::from_secs(180)).await;
+    let backfill_took = started.elapsed();
+    let updates = writers.stop().await;
+    let final_rows = h
+        .wait_converged(&mut running, Duration::from_secs(120))
+        .await;
+    let metrics = capture.collect().await;
+    running.stop().await;
+
+    let changes = h.received.snapshot();
+    assert_backfill_order(&changes, &final_rows);
+    let evicted = metrics
+        .counter("walle.backfill.evicted", &[])
+        .unwrap_or(0.0);
+    eprintln!(
+        "concurrent writes: {updates} updates, backfill {:?} in {backfill_took:?}, {} chunks, \
+         {} rows, {evicted} evicted ({} in the store), abandoned {}",
+        backfill.state,
+        backfill.chunks,
+        backfill.rows,
+        backfill.evicted,
+        chunks_metric(&metrics, "abandoned", None)
+    );
+    assert!(
+        evicted > 0.0,
+        "no chunk row was evicted ({updates} updates)"
+    );
+    assert_eq!(
+        backfill.rows + backfill.evicted,
+        u64::try_from(ROWS).unwrap()
+    );
+}
+
+/// The tables of the tests that need the backfill manager active (its xid history's floor set)
+/// before a source transaction starts: a throttled backfill of `other` keeps it active. A
+/// transaction that is already running when the manager activates is below the floor, and every
+/// chunk whose snapshot it is in abandons itself (`history_gap`) until it ends: see README,
+/// Known limitations.
+fn activator_ddl(versioned_rows: i64) -> String {
+    format!(
+        "create table versioned(id int primary key, version int not null); \
+         insert into versioned select g, 0 from generate_series(1, {versioned_rows}) g; \
+         create table other(id int primary key, v int not null); \
+         insert into other select g, 0 from generate_series(1, 2000) g; \
+         create publication e2e_pub for table versioned, other;"
+    )
+}
+
+/// Paces `other` (2,000 rows) over about five seconds.
+const ACTIVATOR_PACING: &str = "backfill: { chunk_size: 50, max_rows_per_second: 400 }";
+
+/// One transaction updates keys of the first chunk's range and stays open while that chunk is
+/// read and made durable, then commits or rolls back.
+async fn open_transaction_across_chunk(commit: bool) {
+    const ROWS: i64 = 200;
+    const TOUCHED: i64 = 10;
+    let h = Harness::with(
+        &activator_ddl(ROWS),
+        Setup {
+            source_extra: Some(ACTIVATOR_PACING),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let store = h.backfills().await;
+    let (mut running, capture) = h.start_captured().await;
+    let other = h.start_backfill("other", None).await;
+    wait_chunks(&mut running, &store, &other, 1).await;
+
+    let mut open = PgConnection::connect(&h.src).await.expect("connect");
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "begin; update versioned set version = version + 1 where id <= {TOUCHED}"
+    )))
+    .execute(&mut open)
+    .await
+    .expect("open transaction");
+    let id = h.start_backfill(VERSIONED, None).await;
+    wait_chunks(&mut running, &store, &id, 1).await;
+    let end = if commit { "commit" } else { "rollback" };
+    sqlx::raw_sql(AssertSqlSafe(end.to_owned()))
+        .execute(&mut open)
+        .await
+        .expect("end transaction");
+    for id in [&other, &id] {
+        wait_completed(&mut running, &store, id, Duration::from_secs(120)).await;
+    }
+    let final_rows = h
+        .wait_converged(&mut running, Duration::from_secs(60))
+        .await;
+    // Give a (wrong) late change of the rolled-back keys time to show up.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let metrics = capture.collect().await;
+    running.stop().await;
+
+    let changes = h.received.snapshot();
+    assert_backfill_order(&changes, &final_rows);
+    for key in 1..=TOUCHED {
+        let history: Vec<(Op, Option<i64>)> = distinct(&changes)
+            .into_iter()
+            .filter(|c| c.table == VERSIONED && int_key(c) == key)
+            .map(|c| (c.op, version_of(c)))
+            .collect();
+        let expected = if commit {
+            vec![(Op::Read, Some(0)), (Op::Update, Some(1))]
+        } else {
+            vec![(Op::Read, Some(0))]
+        };
+        assert_eq!(history, expected, "{end}: key {key}");
+    }
+    // The open transaction is in the chunk's xip but was never dispatched before its window, so
+    // it never makes a chunk abandon itself as lingering. (A `history_gap` redo can still happen
+    // under load: some transaction of walle's own system DB, on this cluster, running at
+    // activation. It costs a redo, not order.)
+    assert_eq!(
+        chunks_metric(&metrics, "abandoned", Some("lingering")),
+        0.0,
+        "the open transaction made a chunk abandon itself as lingering"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_backfill_with_open_transaction_across_chunk() {
+    open_transaction_across_chunk(true).await;
+    open_transaction_across_chunk(false).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_sync_rep_lingering_commit_is_not_reordered() {
+    // `other` keeps the backfill manager active (see `activator_ddl`) before the lingering
+    // transaction starts, so that transaction is above the floor and in the history.
+    let h = Harness::with(
+        &activator_ddl(10),
+        Setup {
+            pg_settings: &[
+                ("synchronous_standby_names", "walle_never"),
+                ("synchronous_commit", "local"),
+            ],
+            source_extra: Some(ACTIVATOR_PACING),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let store = h.backfills().await;
+    let (mut running, capture) = h.start_captured().await;
+    let other = h.start_backfill("other", None).await;
+    wait_chunks(&mut running, &store, &other, 1).await;
+
+    // Commits locally, then waits for a standby that never comes: its commit is flushed and
+    // streamed while it is still in progress for every snapshot.
+    let src = h.src.clone();
+    let lingering = tokio::spawn(async move {
+        exec(
+            &src,
+            "begin; set local synchronous_commit = remote_write; \
+             update versioned set version = version + 1 where id = 1; commit;",
+        )
+        .await;
+    });
+    let mut conn = PgConnection::connect(&h.src).await.expect("connect");
+    let waiter: i32 = poll(&mut running, "the sync-rep waiter", async || {
+        sqlx::query_scalar("select pid from pg_stat_activity where wait_event = 'SyncRep'")
+            .fetch_optional(&mut conn)
+            .await
+            .expect("pg_stat_activity")
+    })
+    .await;
+    let versioned = h.start_backfill(VERSIONED, None).await;
+    poll_for(
+        &mut running,
+        "a chunk of versioned abandoned as lingering",
+        Duration::from_secs(60),
+        async || {
+            let metrics = capture.collect().await;
+            let lingering =
+                chunks_metric_of(&metrics, Some(VERSIONED), "abandoned", Some("lingering"));
+            (lingering >= 1.0).then_some(())
+        },
+    )
+    .await;
+    let cancelled: bool = sqlx::query_scalar("select pg_cancel_backend($1)")
+        .bind(waiter)
+        .fetch_one(&mut conn)
+        .await
+        .expect("cancel the waiter");
+    assert!(cancelled);
+    lingering.await.expect("lingering transaction");
+
+    for id in [&other, &versioned] {
+        wait_completed(&mut running, &store, id, Duration::from_secs(120)).await;
+    }
+    let final_rows = h
+        .wait_converged(&mut running, Duration::from_secs(60))
+        .await;
+    let metrics = capture.collect().await;
+    running.stop().await;
+    assert_eq!(final_rows.get(&1), Some(&1));
+    assert_backfill_order(&h.received.snapshot(), &final_rows);
+    eprintln!(
+        "lingering: abandoned lingering {}, history_gap {}",
+        chunks_metric(&metrics, "abandoned", Some("lingering")),
+        chunks_metric(&metrics, "abandoned", Some("history_gap"))
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_reader_crash_mid_backfill_resumes_in_order() {
+    const ROWS: i64 = 10_000;
+    let h = Harness::with(
+        &versioned_ddl(ROWS),
+        Setup {
+            source_extra: Some("backfill: { chunk_size: 500, max_rows_per_second: 2000 }"),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let store = h.backfills().await;
+    let mut running = h.start().await;
+    let writers = Writers::spawn(&h.src, 4, ROWS);
+    let id = h.start_backfill(VERSIONED, None).await;
+    wait_chunks(&mut running, &store, &id, 2).await;
+
+    // Hard kill: drop `run` mid-backfill, without shutdown or drain; the writers keep going.
+    running.task.abort();
+    let killed = (&mut running.task).await;
+    assert!(
+        killed.as_ref().is_err_and(|e| e.is_cancelled()),
+        "{killed:?}"
+    );
+    let at_kill = store.get(&id).await.expect("get").expect("exists");
+    assert_eq!(at_kill.state, BackfillState::Running, "{at_kill:?}");
+    h.wait_for_inactive_slot().await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let mut running = h.start().await;
+    let backfill = wait_completed(&mut running, &store, &id, Duration::from_secs(180)).await;
+    let updates = writers.stop().await;
+    let final_rows = h
+        .wait_converged(&mut running, Duration::from_secs(120))
+        .await;
+    running.stop().await;
+    eprintln!(
+        "crash: {updates} updates, {} chunks durable at the kill, {} in all",
+        at_kill.chunks, backfill.chunks
+    );
+    assert_backfill_order(&h.received.snapshot(), &final_rows);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_backfill_crash_mid_chunk_no_reorder() {
+    const ROWS: i64 = 5_000;
+    let h = Harness::with(
+        &versioned_ddl(ROWS),
+        Setup {
+            source_extra: Some("backfill: { chunk_size: 500 }"),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let store = h.backfills().await;
+    let (mut running, capture) = h.start_captured().await;
+    install_append_fault(&h.sys).await;
+    // The first chunk append on partition 0 fails; the chunk's appends on the other partitions
+    // may land (a durable prefix per partition), and the stream's emitter is poisoned with it.
+    arm_append_fault(&h.sys, "backfill:e2e", Some(0), 1, 0).await;
+    let writers = Writers::spawn(&h.src, 4, ROWS);
+    let id = h.start_backfill(VERSIONED, None).await;
+    let backfill = wait_completed(&mut running, &store, &id, Duration::from_secs(180)).await;
+    let updates = writers.stop().await;
+    let final_rows = h
+        .wait_converged(&mut running, Duration::from_secs(120))
+        .await;
+    let metrics = capture.collect().await;
+    running.stop().await;
+
+    assert!(
+        append_fault_hits(&h.sys).await >= 1,
+        "the fault never fired"
+    );
+    assert!(
+        chunks_metric(&metrics, "failed", None) >= 1.0,
+        "no chunk emit failed"
+    );
+    eprintln!(
+        "chunk append failure: {updates} updates, {} chunks",
+        backfill.chunks
+    );
+    assert_backfill_order(&h.received.snapshot(), &final_rows);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_visible_change_append_failure_while_chunk_pending_no_reorder() {
+    let h = Harness::with(
+        &activator_ddl(200),
+        Setup {
+            // A long batch fill: two transactions committed seconds apart reach the destination
+            // in one batch, so the chunk can be read between them.
+            source_extra: Some(
+                "batch_max_fill: 4s, backfill: { chunk_size: 50, max_rows_per_second: 400 }",
+            ),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let store = h.backfills().await;
+    let (mut running, capture) = h.start_captured().await;
+    install_append_fault(&h.sys).await;
+    // The failing append below holds an xid of this cluster (the system DB shares it) while it
+    // sleeps; it must start after the manager's history floor, or every chunk would abandon
+    // itself (`history_gap`) instead of waiting.
+    let other = h.start_backfill("other", None).await;
+    wait_chunks(&mut running, &store, &other, 1).await;
+
+    // The stream's next append sleeps, then fails.
+    arm_append_fault(&h.sys, "reader:e2e", None, 1, 4_000).await;
+    // X: visible to the first chunk of `versioned`, which is read while X waits in etl's batch.
+    exec(
+        &h.src,
+        "update versioned set version = version + 1 where id = 1",
+    )
+    .await;
+    let id = h.start_backfill(VERSIONED, None).await;
+    poll(&mut running, "the backfill picked up", async || {
+        let b = store.get(&id).await.expect("get").expect("exists");
+        (b.state == BackfillState::Running).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Y: committed after the chunk's snapshot, so invisible to it (key 2 is evicted), and its
+    // commit ends past the chunk's insert LSN. X and Y are dispatched in one batch whose append
+    // fails: the frontier passes the chunk, which is inserted behind that doomed append.
+    exec(
+        &h.src,
+        "update versioned set version = version + 1 where id = 2",
+    )
+    .await;
+    assert_eq!(
+        append_fault_hits(&h.sys).await,
+        0,
+        "a stream append started before Y committed, so X and Y may not share the failing batch"
+    );
+    let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
+    let sleeping = async |sys: &mut PgConnection| -> bool {
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from pg_stat_activity where wait_event = 'PgSleep'",
+        )
+        .fetch_one(sys)
+        .await
+        .expect("pg_stat_activity")
+            > 0
+    };
+    poll(&mut running, "the failing stream append", async || {
+        sleeping(&mut sys).await.then_some(())
+    })
+    .await;
+    // The only injected failure is that stream append, so a failed chunk emit of `versioned`
+    // proves its chunk was dispatched behind it (into the chain the failure poisons).
+    poll_for(
+        &mut running,
+        "a chunk of versioned failed behind the stream append",
+        Duration::from_secs(60),
+        async || {
+            let metrics = capture.collect().await;
+            (chunks_metric_of(&metrics, Some(VERSIONED), "failed", None) >= 1.0).then_some(())
+        },
+    )
+    .await;
+    // etl replays X and Y after its retry delay (10 s); the destination's recover pauses the
+    // reconciler and rolls the frontier back before it resets the emitter.
+    for id in [&other, &id] {
+        wait_completed(&mut running, &store, id, Duration::from_secs(120)).await;
+    }
+    let final_rows = h
+        .wait_converged(&mut running, Duration::from_secs(60))
+        .await;
+    let metrics = capture.collect().await;
+    running.stop().await;
+
+    assert!(
+        append_fault_hits(&h.sys).await >= 1,
+        "the fault never fired"
+    );
+    eprintln!(
+        "visible change append failure: versioned chunks failed {}, emitted {}, abandoned {}; \
+         all tables failed {}",
+        chunks_metric_of(&metrics, Some(VERSIONED), "failed", None),
+        chunks_metric_of(&metrics, Some(VERSIONED), "emitted", None),
+        chunks_metric_of(&metrics, Some(VERSIONED), "abandoned", None),
+        chunks_metric(&metrics, "failed", None),
+    );
+    let changes = h.received.snapshot();
+    assert_backfill_order(&changes, &final_rows);
+    // Key 1: the replayed update, then the row of a chunk that saw it, and nothing else.
+    let key1: Vec<(Op, Option<i64>)> = distinct(&changes)
+        .into_iter()
+        .filter(|c| c.table == VERSIONED && int_key(c) == 1)
+        .map(|c| (c.op, version_of(c)))
+        .collect();
+    assert_eq!(key1.first(), Some(&(Op::Update, Some(1))), "{key1:?}");
+    assert!(
+        key1.len() >= 2 && key1[1..].iter().all(|e| *e == (Op::Read, Some(1))),
+        "{key1:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_backfill_on_idle_source_completes() {
+    // Three chunks: 500, 500 and a short last one (a table of exactly 1,500 rows would take a
+    // fourth, empty chunk to see its end).
+    const ROWS: i64 = 1_400;
+    let h = Harness::with(
+        &versioned_ddl(ROWS),
+        Setup {
+            source_extra: Some("backfill: { chunk_size: 500 }"),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let store = h.backfills().await;
+    let (mut running, capture) = h.start_captured().await;
+    let started = Instant::now();
+    let id = h.start_backfill(VERSIONED, None).await;
+    let backfill = wait_completed(&mut running, &store, &id, Duration::from_secs(120)).await;
+    let took = started.elapsed();
+    let final_rows = h
+        .wait_converged(&mut running, Duration::from_secs(30))
+        .await;
+    let metrics = capture.collect().await;
+    running.stop().await;
+
+    assert_eq!(backfill.chunks, 3, "{backfill:?}");
+    assert_backfill_order(&h.received.snapshot(), &final_rows);
+    let wait = [("phase", "wait")];
+    let name = "walle.backfill.chunk.duration";
+    let count = metrics.histogram_count(name, &wait).expect("wait recorded");
+    let sum = metrics.histogram_sum(name, &wait).expect("wait sum");
+    let min = metrics.histogram_min(name, &wait).expect("wait min");
+    let max = metrics.histogram_max(name, &wait).expect("wait max");
+    // With three observations the median is exact: the sum less the two extremes.
+    let p50 = if count == 3 {
+        sum - min - max
+    } else {
+        metrics
+            .histogram_quantile(name, &wait, 0.5)
+            .expect("wait p50")
+    };
+    eprintln!(
+        "idle source: backfill of {ROWS} rows in {took:?}; chunk wait over {count} chunks: \
+         p50 {p50:.3}s, min {min:.3}s, max {max:.3}s, sum {sum:.3}s"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_initial_snapshot_per_pipeline() {
+    const ROWS: i64 = 100;
+    let h = Harness::with(
+        &versioned_ddl(ROWS),
+        Setup {
+            pipeline_extra: Some("    initial_snapshot: true"),
+            second_pipeline: Some(""),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let store = h.backfills().await;
+    let mut running = h.start().await;
+    exec(
+        &h.src,
+        "update versioned set version = version + 1 where id <= 5; \
+         insert into versioned select g, 0 from generate_series(101, 110) g;",
+    )
+    .await;
+    let backfill = poll(&mut running, "the initial backfill", async || {
+        store
+            .list(None, &[])
+            .await
+            .expect("list backfills")
+            .into_iter()
+            .next()
+    })
+    .await;
+    assert_eq!(backfill.pipelines, Some(vec![PIPELINE.to_owned()]));
+    wait_completed(&mut running, &store, &backfill.id, Duration::from_secs(60)).await;
+    let final_rows = h.wait_converged(&mut running, WAIT).await;
+    let live = |c: &[Change]| {
+        distinct(c)
+            .iter()
+            .filter(|c| c.op != Op::Read)
+            .map(|c| c.idempotency_key())
+            .collect::<HashSet<_>>()
+    };
+    let expected_live = live(&h.received.snapshot());
+    assert_eq!(expected_live.len(), 15, "5 updates and 10 inserts");
+    let received2 = Arc::clone(&h.received2);
+    poll(&mut running, "the live changes on hook2", async || {
+        (live(&received2.snapshot()) == expected_live).then_some(())
+    })
+    .await;
+    running.stop().await;
+
+    assert_backfill_order(&h.received.snapshot(), &final_rows);
+    // Every pre-existing row the stream did not touch is copied. Keys 1..=5 are copied unless
+    // their update was invisible to the chunk and evicted it (the stream carries their state);
+    // the live inserts are copied too when they committed before the chunk read their range.
+    let copied: HashSet<i64> = read_keys(&h.received.snapshot(), VERSIONED)
+        .into_iter()
+        .collect();
+    assert!(copied.is_superset(&(6..=ROWS).collect()), "{copied:?}");
+    assert!(copied.is_subset(&(1..=ROWS + 10).collect()), "{copied:?}");
+    assert!(
+        read_keys(&h.received2.snapshot(), VERSIONED).is_empty(),
+        "hook2 received backfilled rows"
+    );
+    assert_eq!(h.received2.snapshot().len(), 15);
+}
+
+/// The initial snapshot of a source whose rows change continuously from before walle's first
+/// start. etl creates the apply slot asynchronously on that start; a chunk snapshot taken before
+/// the slot's consistent point would miss an update committing between the two (not in the
+/// chunk, never streamed), and the key would never converge. The manager waits for the slot.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_initial_snapshot_with_writes_from_before_the_first_start() {
+    const ROWS: i64 = 5_000;
+    let h = Harness::with(
+        &versioned_ddl(ROWS),
+        Setup {
+            source_extra: Some("initial_snapshot: true, backfill: { chunk_size: 200 }"),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let store = h.backfills().await;
+    let writers = Writers::spawn(&h.src, 4, ROWS);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Not `h.start()`, which waits for the slot: the manager may start before etl created it.
+    let mut running = Running::start(h.config.clone()).await;
+    let initial = poll(&mut running, "the initial backfill", async || {
+        store
+            .list(None, &[])
+            .await
+            .expect("list backfills")
+            .into_iter()
+            .next()
+    })
+    .await;
+    let backfill =
+        wait_completed(&mut running, &store, &initial.id, Duration::from_secs(180)).await;
+    let updates = writers.stop().await;
+    let final_rows = h
+        .wait_converged(&mut running, Duration::from_secs(120))
+        .await;
+    running.stop().await;
+    eprintln!(
+        "writes from before the first start: {updates} updates, {} chunks, {} rows, {} evicted",
+        backfill.chunks, backfill.rows, backfill.evicted
+    );
+    assert_backfill_order(&h.received.snapshot(), &final_rows);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_filtered_backfill_emits_only_matching_rows() {
+    const ROWS: i64 = 1_000;
+    let h = Harness::with(
+        &versioned_ddl(ROWS),
+        Setup {
+            source_extra: Some("backfill: { chunk_size: 100 }"),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let store = h.backfills().await;
+    let mut running = h.start().await;
+    let id = h.start_backfill(VERSIONED, Some("id % 3 = 0")).await;
+    let backfill = wait_completed(&mut running, &store, &id, Duration::from_secs(60)).await;
+    let matching: Vec<i64> = (1..=ROWS).filter(|id| id % 3 == 0).collect();
+    let received = Arc::clone(&h.received);
+    poll(&mut running, "every matching row", async || {
+        (read_keys(&received.snapshot(), VERSIONED).len() >= matching.len()).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    running.stop().await;
+
+    let changes = h.received.snapshot();
+    let mut copied = read_keys(&changes, VERSIONED);
+    copied.sort_unstable();
+    assert_eq!(copied, matching, "copied keys");
+    assert_eq!(backfill.rows, u64::try_from(matching.len()).unwrap());
+    assert!(
+        distinct(&changes)
+            .iter()
+            .all(|c| c.op == Op::Read && version_of(c) == Some(0)),
+        "only read rows at version 0"
+    );
+}
+
+/// Every relation, function, sequence, event trigger, trigger, schema and publication of the
+/// database, outside temporary schemas, as sorted lines.
+async fn catalog(url: &str) -> Vec<String> {
+    let mut conn = PgConnection::connect(url).await.expect("connect");
+    sqlx::query_scalar(
+        "select line from (
+           select 'relation ' || n.nspname || '.' || c.relname || ' ' || c.relkind::text as line
+             from pg_class c join pg_namespace n on n.oid = c.relnamespace
+             where n.nspname !~ '^pg_(toast_)?temp_'
+           union all
+           select 'function ' || n.nspname || '.' || p.proname || '(' ||
+                  pg_get_function_identity_arguments(p.oid) || ')'
+             from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+           union all select 'event trigger ' || evtname from pg_event_trigger
+           union all select 'trigger ' || tgname from pg_trigger
+           union all select 'schema ' || nspname from pg_namespace
+             where nspname !~ '^pg_(toast_)?temp_'
+           union all select 'publication ' || pubname from pg_publication
+           union all select 'type ' || n.nspname || '.' || t.typname
+             from pg_type t join pg_namespace n on n.oid = t.typnamespace
+             where n.nspname !~ '^pg_(toast_)?temp_'
+         ) catalog order by line",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .expect("read catalog")
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_source_db_untouched_by_backfill() {
+    const ROWS: i64 = 2_000;
+    let h = Harness::with(
+        &versioned_ddl(ROWS),
+        Setup {
+            source_extra: Some("initial_snapshot: true, backfill: { chunk_size: 500 }"),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let before = catalog(&h.src).await;
+    let store = h.backfills().await;
+    let mut running = h.start().await;
+    let initial = poll(&mut running, "the initial backfill", async || {
+        store
+            .list(None, &[])
+            .await
+            .expect("list backfills")
+            .into_iter()
+            .next()
+    })
+    .await;
+    wait_completed(&mut running, &store, &initial.id, Duration::from_secs(60)).await;
+    let filtered = h.start_backfill(VERSIONED, Some("id > 1000")).await;
+    wait_completed(&mut running, &store, &filtered, Duration::from_secs(60)).await;
+    running.stop().await;
+    let after = catalog(&h.src).await;
+
+    let added: Vec<&String> = after.iter().filter(|l| !before.contains(l)).collect();
+    let removed: Vec<&String> = before.iter().filter(|l| !after.contains(l)).collect();
+    assert!(
+        added.is_empty() && removed.is_empty(),
+        "the source catalog changed: added {added:?}, removed {removed:?}"
+    );
 }

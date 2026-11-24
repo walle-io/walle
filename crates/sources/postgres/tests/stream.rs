@@ -327,6 +327,18 @@ struct GatedEmitter {
 }
 
 impl Emitter for GatedEmitter {
+    fn dispatch_as(&self, writer: &str, batch: Vec<Change>) -> EmitFuture {
+        self.inner.dispatch_as(writer, batch)
+    }
+
+    fn epoch(&self) -> u64 {
+        self.inner.epoch()
+    }
+
+    fn fence(&self, writers: &[&str]) -> EmitFuture {
+        self.inner.fence(writers)
+    }
+
     fn dispatch(&self, batch: Vec<Change>) -> EmitFuture {
         let (passed, rx) = tokio::sync::oneshot::channel::<()>();
         let previous = self
@@ -471,6 +483,18 @@ struct Depth {
 }
 
 impl Emitter for Depth {
+    fn dispatch_as(&self, writer: &str, batch: Vec<Change>) -> EmitFuture {
+        self.inner.dispatch_as(writer, batch)
+    }
+
+    fn epoch(&self) -> u64 {
+        self.inner.epoch()
+    }
+
+    fn fence(&self, writers: &[&str]) -> EmitFuture {
+        self.inner.fence(writers)
+    }
+
     fn dispatch(&self, batch: Vec<Change>) -> EmitFuture {
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         let emit = self.inner.dispatch(batch);
@@ -782,6 +806,91 @@ async fn pipelined_emit_survives_injected_append_failure() {
             .take(5)
             .collect::<Vec<_>>()
     );
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(40), run)
+        .await
+        .expect("source stops after shutdown")
+        .expect("source task")
+        .expect("source run");
+}
+
+/// At start, before any pipeline, the reader records its epoch for `backfill:<source>` as well as
+/// its own writer, so an older process's backfill appends are fenced from then on.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn reader_start_fences_backfill_writer() {
+    let pg = PgContainer::start().await;
+    pg.create_db("src").await;
+    pg.create_db("sys").await;
+    let src = pg.url("src");
+    let sys = pg.url("sys");
+    exec(
+        &src,
+        "create table users(id int primary key, name text); \
+         create publication pub for table users;",
+    )
+    .await;
+
+    let log = Arc::new(PgLog::connect(&sys, PARTITIONS).await.expect("connect log"));
+    // An older process (epoch 2) had appended as the backfill writer.
+    let stale = WriterLease {
+        writer: "backfill:src".into(),
+        epoch: 2,
+    };
+    log.append(&stale, 1, vec![walle_testkit::change("src", 1, 1)])
+        .await
+        .expect("old backfill append");
+    let emitter = Arc::new(LogEmitter::new(
+        log.clone(),
+        WriterLease {
+            writer: "reader:src".into(),
+            epoch: 3,
+        },
+    ));
+    let schemas = Arc::new(
+        PgSchemaRegistry::from_pool(log.read_pool().clone())
+            .await
+            .expect("schema registry"),
+    );
+    let source = PostgresSource::new(
+        PostgresSourceConfig {
+            source_id: SourceId::from("src"),
+            connection_url: src.clone(),
+            publication: "pub".into(),
+            system_db_url: sys.clone(),
+            pipeline_id: "src".into(),
+            batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
+            max_in_flight: PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,
+            memory_backpressure: None,
+        },
+        schemas,
+    );
+    let shutdown = CancellationToken::new();
+    let run = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move { source.run(emitter, shutdown).await }
+    });
+    // Once the pipeline streams (its slot is active), the fence has committed.
+    wait_for_slot(&src, &run).await;
+
+    let mut conn = PgConnection::connect(&sys).await.expect("connect");
+    let epochs: Vec<(String, i64)> =
+        sqlx::query_as("select writer, epoch from walle.writer_epochs order by writer")
+            .fetch_all(&mut conn)
+            .await
+            .expect("writer epochs");
+    assert_eq!(
+        epochs,
+        [("backfill:src".to_owned(), 3), ("reader:src".to_owned(), 3)]
+    );
+    match log
+        .append(&stale, 2, vec![walle_testkit::change("src", 2, 1)])
+        .await
+    {
+        Err(LogError::Fenced { epoch, current, .. }) => assert_eq!((epoch, current), (2, 3)),
+        other => panic!("expected the old backfill writer fenced, got {other:?}"),
+    }
 
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(40), run)

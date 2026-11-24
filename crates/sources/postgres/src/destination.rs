@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use bytes::Bytes;
 use etl::{
     data::TableRow,
     destination::{
@@ -37,8 +38,49 @@ use walle_core::{
 use tracing::Instrument as _;
 use walle_telemetry::{SourceMetrics, trace::current_traceparent};
 
-use crate::convert::{ChangeContext, event_to_changes, schema_columns, txn_from_begin};
+use crate::backfill::reconcile::{Reconciler, StreamBatch};
+use crate::convert::{
+    ChangeContext, convert_event, group_key_with, schema_columns, txn_from_begin,
+};
 use crate::union::TEXT_FALLBACK_FACT;
+
+/// The schema the stream last decoded each table with, and its registered version: what a
+/// backfill chunk of that table is read and stamped with. Shared across the pipelines of one
+/// source run; written only when a table's column set changes (a sighting), so a steady stream
+/// never takes its lock.
+#[derive(Default)]
+pub(crate) struct StreamSchemas {
+    by_table: Mutex<HashMap<(String, String), (ReplicatedTableSchema, u32)>>,
+}
+
+impl StreamSchemas {
+    pub fn get(&self, namespace: &str, table: &str) -> Option<(ReplicatedTableSchema, u32)> {
+        self.by_table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(namespace.to_owned(), table.to_owned()))
+            .cloned()
+    }
+
+    fn set(&self, namespace: &str, table: &str, schema: &ReplicatedTableSchema, version: u32) {
+        self.by_table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                (namespace.to_owned(), table.to_owned()),
+                (schema.clone(), version),
+            );
+    }
+}
+
+/// One converted write: its changes (each with the schema it was decoded with), the largest end
+/// LSN of its `Commit`s, and the old group keys of its key-changing updates.
+struct Converted<'a> {
+    changes: Vec<(Change, &'a ReplicatedTableSchema)>,
+    commit_end_lsn: Option<u64>,
+    /// `(index into changes, old group key)`, ascending; empty unless an update changed its key.
+    moved_keys: Vec<(usize, Bytes)>,
+}
 
 /// Identifies one registered column set: etl's snapshot of the table plus the masks that select
 /// the replicated and identity columns out of it.
@@ -162,6 +204,9 @@ pub(crate) struct InFlight {
     accepted_in_a_row: AtomicU32,
     /// The tasks that report results.
     results: Mutex<JoinSet<()>>,
+    /// Serialises a write's recover and dispatch with an [`IdleRecovery`]. Uncontended unless
+    /// the backfill manager recovers.
+    gate: tokio::sync::Mutex<()>,
 }
 
 impl InFlight {
@@ -195,6 +240,21 @@ impl InFlight {
             }
             writes.pop_front();
         }
+    }
+
+    /// Every dispatched stream write resolved `Ok`, no error is pending a recover and no result
+    /// is still being reported.
+    fn idle(&self) -> bool {
+        if self.failed.load(Ordering::SeqCst) {
+            return false;
+        }
+        let resolved = self
+            .writes()
+            .iter()
+            .all(|(_, w)| matches!(w.clone().now_or_never(), Some(Ok(()))));
+        let mut results = self.results.lock().unwrap_or_else(PoisonError::into_inner);
+        while results.try_join_next().is_some() {}
+        resolved && results.is_empty()
     }
 
     fn spawn_result(&self, task: impl Future<Output = ()> + Send + 'static) {
@@ -252,6 +312,54 @@ async fn wait_until_unresolved(
     Ok(())
 }
 
+/// Resets the run's emitter outside a stream write, for the backfill manager: a failed chunk
+/// emit poisons the emitter shared with the stream, but only a failed stream result makes the
+/// next write recover, so on an idle stream nothing would.
+///
+/// It recovers only while the stream is idle — every dispatched stream write resolved `Ok`
+/// and no result is still being reported — holding the gate a write takes for its recover and
+/// dispatch, so no write is dispatched meanwhile. Then every stream emit is durable and none
+/// needs replaying, and the destination's own recover is exactly what remains: pause the
+/// reconciler (no chunk is inserted, the frontier rolls back), await the chunk emits in flight,
+/// reset the emitter, resume. With a stream write unresolved it does nothing and leaves the
+/// recover to the next write, which sees that write's failure.
+pub(crate) struct IdleRecovery {
+    in_flight: Arc<InFlight>,
+    emitter: Arc<dyn Emitter>,
+    reconciler: Arc<Reconciler>,
+}
+
+impl IdleRecovery {
+    pub(crate) fn new(
+        in_flight: Arc<InFlight>,
+        emitter: Arc<dyn Emitter>,
+        reconciler: Arc<Reconciler>,
+    ) -> Self {
+        Self {
+            in_flight,
+            emitter,
+            reconciler,
+        }
+    }
+
+    /// Recover unless the reconciler already recovered past `seen` (then `true` at once).
+    /// `false` when the stream is not idle.
+    pub(crate) async fn recover(&self, seen: u64) -> bool {
+        let _gate = self.in_flight.gate.lock().await;
+        if self.reconciler.recoveries() > seen {
+            return true;
+        }
+        if !self.in_flight.idle() {
+            return false;
+        }
+        let chunks = self.reconciler.pause();
+        futures::future::join_all(chunks).await;
+        self.emitter.reset();
+        self.reconciler.resume();
+        true
+    }
+}
+
 /// Converts each streamed batch into changes and dispatches its emit, reporting the result to
 /// etl once the result policy allows (see [`WalleDestination::submit`]). `Durable` is only ever
 /// reported once this write and every earlier one are in the log, so etl never advances its slot
@@ -279,6 +387,10 @@ pub(crate) struct WalleDestination {
     max_in_flight: u32,
     /// How long [`Destination::shutdown`] waits for in-flight emits.
     drain_timeout: Duration,
+    /// Puts backfill chunks into the dispatch order: every batch is recorded and dispatched
+    /// under its lock. Shared across the pipelines of one source run.
+    reconciler: Option<Arc<Reconciler>>,
+    stream_schemas: Arc<StreamSchemas>,
 }
 
 impl WalleDestination {
@@ -301,7 +413,21 @@ impl WalleDestination {
             drain_timeout: Duration::from_millis(
                 etl::config::PipelineConfig::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
             ),
+            reconciler: None,
+            stream_schemas: Arc::default(),
         }
+    }
+
+    /// Dispatch every batch through `reconciler`, which must wrap this destination's emitter.
+    pub(crate) fn with_reconciler(mut self, reconciler: Arc<Reconciler>) -> Self {
+        self.reconciler = Some(reconciler);
+        self
+    }
+
+    /// Record the schema each table was last decoded with into `stream_schemas`.
+    pub(crate) fn with_stream_schemas(mut self, stream_schemas: Arc<StreamSchemas>) -> Self {
+        self.stream_schemas = stream_schemas;
+        self
     }
 
     /// At most `max_in_flight` (at least 1) writes in flight; 1 reports every write `Durable`
@@ -348,25 +474,38 @@ impl WalleDestination {
         columns
     }
 
-    /// Convert `events` in order, tracking transaction boundaries. Returns the changes, each
-    /// with the schema it was decoded with.
-    fn convert<'a>(&self, events: &'a [Event]) -> Vec<(Change, &'a ReplicatedTableSchema)> {
+    /// Convert `events` in order, tracking transaction boundaries.
+    fn convert<'a>(&self, events: &'a [Event]) -> Converted<'a> {
         let mut open_txn = self.open_txn.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut changes = Vec::with_capacity(events.len());
+        let mut converted = Converted {
+            changes: Vec::with_capacity(events.len()),
+            commit_end_lsn: None,
+            moved_keys: Vec::new(),
+        };
         for event in events {
             match event {
                 Event::Begin(begin) => *open_txn = Some(txn_from_begin(begin)),
-                Event::Commit(_) => *open_txn = None,
+                Event::Commit(commit) => {
+                    *open_txn = None;
+                    let end = u64::from(commit.end_lsn);
+                    converted.commit_end_lsn = converted.commit_end_lsn.max(Some(end));
+                }
                 other => {
                     let ctx = ChangeContext {
                         source_id: self.source_id.clone(),
                         txn: open_txn.clone(),
                     };
-                    changes.extend(event_to_changes(other, &ctx));
+                    if let Some(old) = convert_event(other, &ctx, &mut converted.changes) {
+                        let idx = converted.changes.len() - 1;
+                        let change = &mut converted.changes[idx].0;
+                        converted
+                            .moved_keys
+                            .push((idx, group_key_with(change, old)));
+                    }
                 }
             }
         }
-        changes
+        converted
     }
 
     /// Set `schema_version` on every change. Each change whose table's previous change used
@@ -392,7 +531,7 @@ impl WalleDestination {
                 last.insert(table, idx);
             }
         }
-        for idx in sightings {
+        for &idx in &sightings {
             let (change, schema) = &changes[idx];
             let registered = self
                 .schemas
@@ -419,6 +558,17 @@ impl WalleDestination {
             change.schema_version = cache[key];
         }
         drop(cache);
+        // Once every registration of the batch succeeded; in sighting order, so each table ends
+        // with the column set of its last change.
+        for idx in sightings {
+            let (change, schema) = &changes[idx];
+            self.stream_schemas.set(
+                &change.namespace,
+                &change.table,
+                schema,
+                change.schema_version,
+            );
+        }
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         for (table, idx) in last {
             current.insert(table, keys[idx].clone());
@@ -445,14 +595,17 @@ impl WalleDestination {
         durability: WriteEventsDurability,
         reply: Reply,
     ) {
+        let gate = self.in_flight.gate.lock().await;
         self.recover().await;
         let seq = self.in_flight.next_seq.fetch_add(1, Ordering::SeqCst);
         if let Err(e) = self.dispatch(&events, seq).await {
             self.in_flight.require_reset();
             self.in_flight.accepted_in_a_row.store(0, Ordering::SeqCst);
+            drop(gate);
             reply(Err(e));
             return;
         }
+        drop(gate);
         let in_flight = Arc::clone(&self.in_flight);
         let max_in_flight = self.max_in_flight;
         self.in_flight.spawn_result(async move {
@@ -462,10 +615,20 @@ impl WalleDestination {
     }
 
     /// After a reported error, wait for every in-flight emit, then reset the emitter.
+    ///
+    /// With a reconciler, it is paused first (no chunk is inserted until the reset, and the
+    /// frontier rolls back, since etl replays every commit not known durable), and the chunk emits
+    /// in flight are awaited too: a chunk's appends share the emitter's chains, and a reset is only
+    /// valid once every dispatched emit resolved.
     async fn recover(&self) {
         if !self.in_flight.failed.load(Ordering::SeqCst) {
             return;
         }
+        let chunks = self
+            .reconciler
+            .as_ref()
+            .map(|r| r.pause())
+            .unwrap_or_default();
         // Results of an earlier pipeline that went away are never reported.
         drop(std::mem::take(
             &mut *self
@@ -474,11 +637,18 @@ impl WalleDestination {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         ));
-        futures::future::join_all(self.in_flight.all()).await;
+        futures::future::join(
+            futures::future::join_all(self.in_flight.all()),
+            futures::future::join_all(chunks),
+        )
+        .await;
         self.emitter.reset();
         self.in_flight.writes().clear();
         self.in_flight.accepted_in_a_row.store(0, Ordering::SeqCst);
         self.in_flight.failed.store(false, Ordering::SeqCst);
+        if let Some(reconciler) = &self.reconciler {
+            reconciler.resume();
+        }
     }
 
     /// Convert, register schemas and dispatch the emit as write `seq`. A batch with changes runs
@@ -486,26 +656,40 @@ impl WalleDestination {
     /// its `traceparent`.
     async fn dispatch(&self, events: &[Event], seq: u64) -> EtlResult<()> {
         let started = Instant::now();
-        let changes = self.convert(events);
-        if changes.is_empty() {
+        let converted = self.convert(events);
+        if converted.changes.is_empty() {
+            // A batch of only a `Commit` (etl split its transaction) still moves the frontier.
+            if let (Some(reconciler), Some(lsn)) = (&self.reconciler, converted.commit_end_lsn) {
+                let batch = StreamBatch {
+                    changes: Vec::new(),
+                    commit_end_lsn: Some(lsn),
+                    moved_keys: Vec::new(),
+                };
+                drop(reconciler.dispatch_stream(batch, |_| futures::future::ok(()).boxed()));
+            }
             return Ok(());
         }
         let span = tracing::info_span!(
             "walle.source.batch",
             source = %self.source_id,
-            events = changes.len()
+            events = converted.changes.len()
         );
-        self.dispatch_changes(changes, started, seq)
+        self.dispatch_changes(converted, started, seq)
             .instrument(span)
             .await
     }
 
     async fn dispatch_changes(
         &self,
-        mut changes: Vec<(Change, &ReplicatedTableSchema)>,
+        converted: Converted<'_>,
         started: Instant,
         seq: u64,
     ) -> EtlResult<()> {
+        let Converted {
+            mut changes,
+            commit_end_lsn,
+            moved_keys,
+        } = converted;
         // One check per batch; an unsampled batch allocates nothing per change.
         if let Some(traceparent) = current_traceparent() {
             for (change, _) in &mut changes {
@@ -518,9 +702,20 @@ impl WalleDestination {
             self.recorder.finished(started);
             return Err(schema_error(e));
         }
-        let emit = self
-            .emitter
-            .dispatch(changes.into_iter().map(|(c, _)| c).collect());
+        let changes: Vec<Change> = changes.into_iter().map(|(c, _)| c).collect();
+        // Recorded into the reconciler's windows and dispatched under one lock, so no chunk is
+        // inserted between the two.
+        let emit = match &self.reconciler {
+            Some(reconciler) => reconciler.dispatch_stream(
+                StreamBatch {
+                    changes,
+                    commit_end_lsn,
+                    moved_keys,
+                },
+                |batch| self.emitter.dispatch(batch),
+            ),
+            None => self.emitter.dispatch(changes),
+        };
         let recorder = self.recorder.clone();
         let task = tokio::spawn(
             async move {
@@ -543,10 +738,16 @@ impl WalleDestination {
         Ok(())
     }
 
-    /// Wait up to `bound` for every in-flight emit and the results waiting on them; then stop
-    /// reporting, so a write unresolved at the bound is never reported.
+    /// Wait up to `bound` for every in-flight emit (the reconciler's chunk emits too) and the
+    /// results waiting on them; then stop reporting, so a write unresolved at the bound is never
+    /// reported.
     pub(crate) async fn shutdown_within(&self, bound: Duration) -> EtlResult<()> {
         let writes = self.in_flight.all();
+        let chunks = self
+            .reconciler
+            .as_ref()
+            .map(|r| r.in_flight())
+            .unwrap_or_default();
         let mut results = std::mem::take(
             &mut *self
                 .in_flight
@@ -555,7 +756,11 @@ impl WalleDestination {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         let drained = tokio::time::timeout(bound, async {
-            futures::future::join_all(writes).await;
+            futures::future::join(
+                futures::future::join_all(writes),
+                futures::future::join_all(chunks),
+            )
+            .await;
             while results.join_next().await.is_some() {}
         })
         .await;
@@ -734,6 +939,18 @@ mod tests {
     impl Emitter for Capture {
         fn dispatch(&self, batch: Vec<Change>) -> walle_core::emit::EmitFuture {
             self.0.lock().unwrap().extend(batch);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn dispatch_as(&self, _writer: &str, batch: Vec<Change>) -> walle_core::emit::EmitFuture {
+            self.dispatch(batch)
+        }
+
+        fn epoch(&self) -> u64 {
+            1
+        }
+
+        fn fence(&self, _writers: &[&str]) -> walle_core::emit::EmitFuture {
             Box::pin(async { Ok(()) })
         }
 
@@ -1023,6 +1240,22 @@ mod tests {
                 Box::pin(async { Err(LogError::Backend("down".into())) })
             }
 
+            fn dispatch_as(
+                &self,
+                _writer: &str,
+                batch: Vec<Change>,
+            ) -> walle_core::emit::EmitFuture {
+                self.dispatch(batch)
+            }
+
+            fn epoch(&self) -> u64 {
+                1
+            }
+
+            fn fence(&self, _writers: &[&str]) -> walle_core::emit::EmitFuture {
+                Box::pin(async { Ok(()) })
+            }
+
             fn reset(&self) {}
         }
         let metrics = walle_telemetry::testing::MetricsCapture::new();
@@ -1156,6 +1389,18 @@ mod tests {
             Box::pin(async move { rx.await.expect("released") })
         }
 
+        fn dispatch_as(&self, _writer: &str, batch: Vec<Change>) -> walle_core::emit::EmitFuture {
+            self.dispatch(batch)
+        }
+
+        fn epoch(&self) -> u64 {
+            1
+        }
+
+        fn fence(&self, _writers: &[&str]) -> walle_core::emit::EmitFuture {
+            Box::pin(async { Ok(()) })
+        }
+
         fn reset(&self) {
             self.resets.fetch_add(1, Ordering::SeqCst);
         }
@@ -1222,6 +1467,50 @@ mod tests {
             emitter.release(i, Ok(()));
             assert_eq!(status(reply).await, DestinationWriteStatus::Durable);
         }
+    }
+
+    /// The idle recover does nothing while a stream write is unresolved (that write recovers),
+    /// and recovers (pause, await chunk emits, reset, resume) once every write resolved.
+    #[tokio::test]
+    async fn idle_recover_is_refused_while_a_stream_write_is_unresolved() {
+        let (dest, emitter) = held(1);
+        let in_flight: Arc<InFlight> = Arc::default();
+        let reconciler = Arc::new(Reconciler::new(SourceId::from("src"), emitter.clone()));
+        let dest = dest
+            .with_in_flight(Arc::clone(&in_flight))
+            .with_reconciler(Arc::clone(&reconciler));
+        let recovery = IdleRecovery::new(in_flight, emitter.clone(), Arc::clone(&reconciler));
+
+        let reply = submit(
+            &dest,
+            users_insert(10),
+            WriteEventsDurability::RequireDurable,
+        )
+        .await;
+        assert!(!recovery.recover(0).await, "a stream write is unresolved");
+        assert_eq!(emitter.resets.load(Ordering::SeqCst), 0);
+        assert_eq!(reconciler.recoveries(), 0);
+
+        emitter.release(0, Ok(()));
+        assert_eq!(status(reply).await, DestinationWriteStatus::Durable);
+        assert!(recovery.recover(0).await);
+        assert_eq!(emitter.resets.load(Ordering::SeqCst), 1);
+        assert_eq!(reconciler.recoveries(), 1);
+        // Already recovered past 0: nothing more.
+        assert!(recovery.recover(0).await);
+        assert_eq!(emitter.resets.load(Ordering::SeqCst), 1);
+
+        // A failed stream write leaves the recover to the next write.
+        let reply = submit(
+            &dest,
+            users_insert(20),
+            WriteEventsDurability::RequireDurable,
+        )
+        .await;
+        emitter.release(1, Err(LogError::Poisoned { writer: "w".into() }));
+        assert!(reply.await.unwrap().is_err());
+        assert!(!recovery.recover(1).await);
+        assert_eq!(emitter.resets.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1337,5 +1626,293 @@ mod tests {
             !matches!(received, Ok(Ok(DestinationWriteStatus::Durable))),
             "{received:?}"
         );
+    }
+
+    // --- The reconciler ------------------------------------------------------------------
+
+    use crate::backfill::reconcile::{ChunkRow, Insert, Reconciler};
+    use crate::backfill::snapshot::PgSnapshot;
+    use etl::data::OldTableRow;
+    use etl::event::UpdateEvent;
+    use walle_core::{Op, Origin, Row, Value};
+
+    /// An active reconciler with one window on `public.t` whose snapshot sees xids below 10.
+    fn windowed(
+        emitter: Arc<dyn Emitter>,
+    ) -> (Arc<Reconciler>, crate::backfill::reconcile::WindowId) {
+        let r = Arc::new(Reconciler::new(SourceId::from("src"), emitter));
+        r.activate();
+        r.set_floor(&PgSnapshot::parse("1:10:").unwrap());
+        let w = r.open("public", "t");
+        r.snapshot_taken(w, &PgSnapshot::parse("10:20:").unwrap())
+            .unwrap();
+        (r, w)
+    }
+
+    fn begin(xid: u32) -> Event {
+        Event::Begin(BeginEvent {
+            commit_lsn: PgLsn::from(90),
+            tx_ordinal: 0,
+            timestamp: 0,
+            xid,
+        })
+    }
+
+    fn commit(end: u64) -> Event {
+        Event::Commit(CommitEvent {
+            commit_lsn: PgLsn::from(end - 1),
+            tx_ordinal: 9,
+            flags: 0,
+            end_lsn: PgLsn::from(end),
+            timestamp: 0,
+        })
+    }
+
+    fn insert_key(schema: &ReplicatedTableSchema, key: i64, lsn: u64) -> Event {
+        Event::Insert(InsertEvent {
+            commit_lsn: PgLsn::from(lsn),
+            tx_ordinal: 1,
+            replicated_table_schema: schema.clone(),
+            table_row: TableRow::new(vec![Cell::I64(key)]),
+        })
+    }
+
+    /// A chunk row of `public.t` for `key`.
+    fn chunk_row(key: i64) -> ChunkRow {
+        let change = Change {
+            source_id: SourceId::from("src"),
+            namespace: "public".into(),
+            table: "t".into(),
+            op: Op::Read,
+            key: Row(vec![Value::Int(key)]),
+            before: None,
+            after: Some(Row(vec![Value::Int(key)])),
+            changed_cols: None,
+            schema_version: 1,
+            position: Position::postgres(0, 0),
+            txn: None,
+            origin: Origin::Backfill {
+                backfill_id: "bf".into(),
+                pipelines: None,
+            },
+            message: None,
+            schema: None,
+            trace: None,
+        };
+        ChunkRow {
+            key: change.group_key(),
+            change,
+        }
+    }
+
+    #[track_caller]
+    fn inserted(insert: Insert) -> (u64, u64) {
+        match insert {
+            Insert::Dispatched { rows, evicted, .. } => (rows, evicted),
+            Insert::NotYet(_) => panic!("NotYet"),
+            Insert::Closed(_) => panic!("Closed"),
+        }
+    }
+
+    fn keys(changes: &[Change]) -> Vec<(Origin, Row)> {
+        changes
+            .iter()
+            .map(|c| (c.origin.clone(), c.key.clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn stream_batches_go_through_the_reconciler() {
+        let capture = Arc::new(Capture::default());
+        let (r, w) = windowed(capture.clone());
+        let dest = destination(&Registry::new(false), &capture).with_reconciler(r.clone());
+        let t = table(1, "t", &["id"]);
+        // xid 25 is invisible in the window's snapshot: its key is recorded and evicted.
+        dest.write([begin(25), insert_key(&t, 1, 95), commit(100)])
+            .await
+            .unwrap();
+        assert_eq!(r.frontier(), 100);
+        let (rows, evicted) =
+            inserted(r.try_insert(w, vec![chunk_row(1), chunk_row(2)], 100, None));
+        assert_eq!((rows, evicted), (1, 1));
+        let changes = capture.0.lock().unwrap().clone();
+        let chunk = Origin::Backfill {
+            backfill_id: "bf".into(),
+            pipelines: None,
+        };
+        // The stream batch was dispatched once, then the chunk's surviving row.
+        assert_eq!(
+            keys(&changes),
+            [
+                (Origin::Stream, Row(vec![Value::Int(1)])),
+                (chunk, Row(vec![Value::Int(2)])),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_only_batch_moves_frontier() {
+        let capture = Arc::new(Capture::default());
+        let r = Arc::new(Reconciler::new(SourceId::from("src"), capture.clone()));
+        let dest = destination(&Registry::new(false), &capture).with_reconciler(r.clone());
+        let t = table(1, "t", &["id"]);
+        // etl split the transaction: its changes in one batch, its commit in the next.
+        dest.write([begin(5), insert_key(&t, 1, 95)]).await.unwrap();
+        assert_eq!(r.frontier(), 0);
+        assert_eq!(r.last_stream_position(), Some(Position::postgres(95, 1)));
+        dest.write([commit(120)]).await.unwrap();
+        assert_eq!(r.frontier(), 120);
+        assert_eq!(
+            capture.0.lock().unwrap().len(),
+            1,
+            "nothing more dispatched"
+        );
+    }
+
+    /// An update that moved a row from key 1 to key 3 in an invisible transaction evicts the
+    /// chunk's rows for both keys.
+    #[tokio::test]
+    async fn key_changing_update_records_the_old_key() {
+        let capture = Arc::new(Capture::default());
+        let (r, w) = windowed(capture.clone());
+        let dest = destination(&Registry::new(false), &capture).with_reconciler(r.clone());
+        let t = table(1, "t", &["id"]);
+        let update = Event::Update(UpdateEvent {
+            commit_lsn: PgLsn::from(95),
+            tx_ordinal: 1,
+            replicated_table_schema: t.clone(),
+            updated_table_row: etl::data::UpdatedTableRow::Full(TableRow::new(vec![Cell::I64(3)])),
+            old_table_row: Some(OldTableRow::Key(TableRow::new(vec![Cell::I64(1)]))),
+        });
+        dest.write([begin(25), update, commit(100)]).await.unwrap();
+        let (rows, evicted) =
+            inserted(r.try_insert(w, vec![chunk_row(1), chunk_row(2), chunk_row(3)], 100, None));
+        assert_eq!((rows, evicted), (1, 2));
+        let last = capture.0.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last.key, Row(vec![Value::Int(2)]));
+    }
+
+    #[tokio::test]
+    async fn stream_schemas_track_the_last_decoded_schema() {
+        let capture = Arc::new(Capture::default());
+        let schemas = Arc::new(StreamSchemas::default());
+        let dest =
+            destination(&Registry::new(false), &capture).with_stream_schemas(schemas.clone());
+        assert!(schemas.get("public", "users").is_none());
+        let before = table(1, "users", &["id"]);
+        let mut after = table(1, "users", &["id", "name"]);
+        let mut inner = after.inner().clone();
+        inner.snapshot_id = SnapshotId::new(PgLsn::from(50), PgLsn::from(49));
+        after = ReplicatedTableSchema::all(Arc::new(inner));
+        dest.write([insert(&before, 10)]).await.unwrap();
+        let (schema, version) = schemas.get("public", "users").unwrap();
+        assert_eq!((schema.column_schemas().count(), version), (1, 1));
+        dest.write([insert(&before, 11), insert(&after, 60)])
+            .await
+            .unwrap();
+        let (schema, version) = schemas.get("public", "users").unwrap();
+        assert_eq!((schema.column_schemas().count(), version), (2, 2));
+        assert!(schemas.get("public", "orders").is_none());
+    }
+
+    #[tokio::test]
+    async fn recover_waits_for_chunk_emits_before_reset() {
+        let (dest, emitter) = held(1);
+        let (r, w) = windowed(emitter.clone());
+        let dest = dest.with_reconciler(r.clone());
+        let t = table(1, "t", &["id"]);
+        let reply = submit(
+            &dest,
+            vec![begin(5), insert_key(&t, 9, 95), commit(100)],
+            WriteEventsDurability::RequireDurable,
+        )
+        .await;
+        emitter.release(0, Ok(()));
+        assert_eq!(status(reply).await, DestinationWriteStatus::Durable);
+        // The chunk's emit (1) stays in flight; the next stream batch (2) fails.
+        let _ = inserted(r.try_insert(w, vec![chunk_row(1)], 100, None));
+        assert_eq!(emitter.dispatched(), 2);
+        let reply = submit(
+            &dest,
+            vec![begin(6), insert_key(&t, 8, 105), commit(110)],
+            WriteEventsDurability::RequireDurable,
+        )
+        .await;
+        emitter.release(2, Err(LogError::Backend("down".into())));
+        tokio::time::timeout(Duration::from_secs(5), reply)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+
+        // etl's replay: no reset (and nothing dispatched) until the chunk's emit resolved.
+        let (tx, reply) = tokio::sync::oneshot::channel();
+        let replay = tokio::spawn({
+            let dest = dest.clone();
+            async move {
+                dest.submit(
+                    vec![begin(6), insert_key(&t, 8, 105), commit(110)],
+                    WriteEventsDurability::RequireDurable,
+                    Box::new(move |result| {
+                        let _ = tx.send(result);
+                    }),
+                )
+                .await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(emitter.resets.load(Ordering::SeqCst), 0);
+        assert_eq!(emitter.dispatched(), 3);
+        emitter.release(1, Ok(()));
+        tokio::time::timeout(Duration::from_secs(5), replay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(emitter.resets.load(Ordering::SeqCst), 1);
+        assert_eq!(emitter.dispatched(), 4);
+        // Only the replayed commit counts after the recover.
+        assert_eq!(r.frontier(), 110);
+        emitter.release(3, Ok(()));
+        assert_eq!(status(reply).await, DestinationWriteStatus::Durable);
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_chunk_emits() {
+        let (dest, emitter) = held(1);
+        let (r, w) = windowed(emitter.clone());
+        let dest = dest.with_reconciler(r.clone());
+        dest.write_commit_only(100).await;
+        let _ = inserted(r.try_insert(w, vec![chunk_row(1)], 100, None));
+        let shutdown = tokio::spawn({
+            let dest = dest.clone();
+            async move { dest.shutdown_within(Duration::from_secs(5)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !shutdown.is_finished(),
+            "shutdown did not wait for the chunk"
+        );
+        emitter.release(0, Ok(()));
+        tokio::time::timeout(Duration::from_secs(5), shutdown)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    impl WalleDestination {
+        /// Move the frontier with a commit-only batch.
+        async fn write_commit_only(&self, end: u64) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.submit(
+                vec![commit(end)],
+                WriteEventsDurability::RequireDurable,
+                Box::new(move |result| {
+                    let _ = tx.send(result);
+                }),
+            )
+            .await;
+            rx.await.unwrap().unwrap();
+        }
     }
 }

@@ -7,7 +7,7 @@ use std::time::Duration;
 use bytesize::ByteSize;
 use serde::{Deserialize, Deserializer};
 use walle_core::sink::{DeliveryGuarantee, SinkRegistry};
-use walle_source_postgres::PostgresSourceConfig;
+use walle_source_postgres::{BackfillConfig, PostgresSourceConfig};
 use walle_telemetry::TelemetryConfig;
 use walle_worker::{Discard, Exhausted, FailurePolicy, ParkLimits, RetryPolicy};
 
@@ -117,9 +117,96 @@ pub struct SourceConfig {
     /// durable before the next one is dispatched.
     #[serde(default = "SourceConfig::default_max_in_flight_batches")]
     pub max_in_flight_batches: u32,
+    /// Copy every published table, for every pipeline of this source, the first time the source
+    /// starts with this set. Later starts (and later tables) copy nothing.
+    #[serde(default)]
+    pub initial_snapshot: bool,
+    /// How this source's backfills are paced. Omitted: all defaults.
+    #[serde(default)]
+    pub backfill: BackfillSettings,
+}
+
+/// `backfill:` of a source: the knobs of the backfill manager. Every default equals
+/// [`BackfillConfig::default`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BackfillSettings {
+    /// Rows per chunk (1 to 1,000,000).
+    pub chunk_size: u32,
+    /// Tables copied at once (1 to 64).
+    pub max_tables: u32,
+    /// Chunks of one table between read and durable (1 to 16).
+    pub max_pending_chunks: u32,
+    /// Rows read per second across the source's tables (at least 1). `null`: unlimited.
+    pub max_rows_per_second: Option<u32>,
+    /// The `statement_timeout` of each chunk query (`0`, or 1ms to 24h). `0`: no limit.
+    #[serde(deserialize_with = "duration_or_zero")]
+    pub statement_timeout: Duration,
+}
+
+impl Default for BackfillSettings {
+    fn default() -> Self {
+        let defaults = BackfillConfig::default();
+        Self {
+            chunk_size: defaults.chunk_size,
+            max_tables: defaults.max_tables,
+            max_pending_chunks: defaults.max_pending_chunks,
+            max_rows_per_second: defaults.max_rows_per_second,
+            statement_timeout: defaults.statement_timeout,
+        }
+    }
+}
+
+impl BackfillSettings {
+    const MAX_CHUNK_SIZE: u32 = 1_000_000;
+    const MAX_TABLES: u32 = 64;
+    const MAX_PENDING_CHUNKS: u32 = 16;
+    const MAX_STATEMENT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+    /// Names the offending field, without the `sources[n].` prefix.
+    fn validate(&self) -> Result<(), String> {
+        let ranges = [
+            ("chunk_size", self.chunk_size, Self::MAX_CHUNK_SIZE),
+            ("max_tables", self.max_tables, Self::MAX_TABLES),
+            (
+                "max_pending_chunks",
+                self.max_pending_chunks,
+                Self::MAX_PENDING_CHUNKS,
+            ),
+        ];
+        for (name, value, max) in ranges {
+            if !(1..=max).contains(&value) {
+                return Err(format!("backfill.{name} must be in 1..={max}"));
+            }
+        }
+        if self.max_rows_per_second == Some(0) {
+            return Err("backfill.max_rows_per_second must be >= 1 (or null for unlimited)".into());
+        }
+        let timeout = self.statement_timeout;
+        if !timeout.is_zero()
+            && !(Duration::from_millis(1)..=Self::MAX_STATEMENT_TIMEOUT).contains(&timeout)
+        {
+            return Err(
+                "backfill.statement_timeout must be 0 (no limit) or between 1ms and 24h".into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl SourceConfig {
+    /// The backfill manager's config: these knobs, the manager's own timings by default.
+    pub fn backfill_config(&self) -> BackfillConfig {
+        BackfillConfig {
+            chunk_size: self.backfill.chunk_size,
+            max_tables: self.backfill.max_tables,
+            max_pending_chunks: self.backfill.max_pending_chunks,
+            max_rows_per_second: self.backfill.max_rows_per_second,
+            statement_timeout: self.backfill.statement_timeout,
+            ..BackfillConfig::default()
+        }
+    }
+
     const MIN_BATCH_MAX_FILL: Duration = Duration::from_millis(1);
     const MAX_BATCH_MAX_FILL: Duration = Duration::from_secs(10);
     const MAX_IN_FLIGHT_BATCHES: u32 = 16;
@@ -167,6 +254,10 @@ pub struct PipelineConfig {
     /// What to do with changes the sink fails to take. Omitted: all defaults.
     #[serde(default)]
     pub on_failure: OnFailureConfig,
+    /// Copy every published table of `source` to this pipeline only, the first time the source
+    /// starts with this set. Later starts copy nothing.
+    #[serde(default)]
+    pub initial_snapshot: bool,
 }
 
 /// `on_failure`: retry schedule, dead-letter behaviour and parked-store limits. Every default
@@ -313,6 +404,26 @@ fn duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::E
     humantime::parse_duration(&text).map_err(serde::de::Error::custom)
 }
 
+/// `backfill.statement_timeout`: a duration, or the number `0` for none.
+fn duration_or_zero<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Text {
+        Number(u64),
+        Text(String),
+    }
+    match Text::deserialize(deserializer)? {
+        Text::Number(0) => Ok(Duration::ZERO),
+        Text::Number(n) => Err(serde::de::Error::custom(format!(
+            "backfill.statement_timeout {n} has no unit: write a duration such as 5min, or 0 \
+             for none"
+        ))),
+        Text::Text(text) => humantime::parse_duration(&text).map_err(|e| {
+            serde::de::Error::custom(format!("backfill.statement_timeout {text:?}: {e}"))
+        }),
+    }
+}
+
 fn optional_duration<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Duration>, D::Error> {
@@ -405,6 +516,9 @@ impl Config {
                     "sources[{index}].max_in_flight_batches must be in 1..={}",
                     SourceConfig::MAX_IN_FLIGHT_BATCHES
                 ));
+            }
+            if let Err(why) = source.backfill.validate() {
+                return invalid(format!("sources[{index}].{why}"));
             }
             if !source_ids.insert(source.id.as_str()) {
                 return invalid(format!("duplicate source id {:?}", source.id));
@@ -1008,5 +1122,99 @@ sources:
             assert!(err.contains(&format!("system_db_pool.{key}")), "{err}");
         }
         parse("system_db: postgres://sys\nsystem_db_pool: { reader: 1024 }\n").unwrap();
+    }
+
+    #[test]
+    fn backfill_knobs_parse_and_validate() {
+        let config = parse(
+            "
+system_db: postgres://sys
+sources:
+  - id: main
+    kind: postgres
+    connection: postgres://src
+    publication: pub
+    initial_snapshot: true
+    backfill: { chunk_size: 1000, max_tables: 3, max_pending_chunks: 4, max_rows_per_second: 200, statement_timeout: 90s }
+",
+        )
+        .unwrap();
+        let source = &config.sources[0];
+        assert!(source.initial_snapshot);
+        let backfill = source.backfill_config();
+        assert_eq!(backfill.chunk_size, 1000);
+        assert_eq!(backfill.max_tables, 3);
+        assert_eq!(backfill.max_pending_chunks, 4);
+        assert_eq!(backfill.max_rows_per_second, Some(200));
+        assert_eq!(backfill.statement_timeout, Duration::from_secs(90));
+
+        let yaml = |knob: &str, value: &str| {
+            format!(
+                "
+system_db: postgres://sys
+sources:
+  - {{ id: main, kind: postgres, connection: postgres://src, publication: pub }}
+  - {{ id: other, kind: postgres, connection: postgres://src, publication: pub, backfill: {{ {knob}: {value} }} }}
+"
+            )
+        };
+        for (knob, bad, ok) in [
+            ("chunk_size", ["0", "1000001"], ["1", "1000000"]),
+            ("max_tables", ["0", "65"], ["1", "64"]),
+            ("max_pending_chunks", ["0", "17"], ["1", "16"]),
+            ("max_rows_per_second", ["0", "0"], ["1", "1000000"]),
+            ("statement_timeout", ["500us", "25h"], ["0", "1ms"]),
+            ("statement_timeout", ["1d 1s", "1d 1s"], ["24h", "0s"]),
+        ] {
+            for bad in bad {
+                let err = parse(&yaml(knob, bad)).unwrap_err().to_string();
+                assert!(
+                    err.contains(&format!("sources[1].backfill.{knob}")),
+                    "{knob}={bad}: {err}"
+                );
+            }
+            for ok in ok {
+                parse(&yaml(knob, ok)).unwrap();
+            }
+        }
+        parse(&yaml("max_rows_per_second", "null")).unwrap();
+        for bad in ["soon", "30"] {
+            let err = parse(&yaml("statement_timeout", bad))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("backfill.statement_timeout"), "{err}");
+        }
+        let err = parse(&yaml("chunk", "5")).unwrap_err().to_string();
+        assert!(err.contains("chunk"), "{err}");
+    }
+
+    #[test]
+    fn config_without_backfill_keys_uses_defaults() {
+        let config = parse(MINIMAL).unwrap();
+        assert!(!config.sources[0].initial_snapshot);
+        assert!(!config.pipelines[0].initial_snapshot);
+        assert_eq!(
+            config.sources[0].backfill_config(),
+            walle_source_postgres::BackfillConfig::default()
+        );
+    }
+
+    #[test]
+    fn pipeline_initial_snapshot_needs_its_source() {
+        let yaml = |source: &str| {
+            format!(
+                "
+system_db: postgres://sys
+sources:
+  - {{ id: main, kind: postgres, connection: postgres://src, publication: pub }}
+pipelines:
+  - {{ id: p1, source: {source}, initial_snapshot: true, sink: {{ kind: stdout }} }}
+"
+            )
+        };
+        let config = parse(&yaml("main")).unwrap();
+        assert!(config.pipelines[0].initial_snapshot);
+        let err = parse(&yaml("gone")).unwrap_err().to_string();
+        assert!(err.contains("p1") && err.contains("gone"), "{err}");
     }
 }

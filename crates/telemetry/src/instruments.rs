@@ -61,6 +61,8 @@ pub struct SourceMetrics {
     pub slot_wal_status: Gauge<i64>,
     pub restarts: Counter<u64>,
     pub schema_registrations: Counter<u64>,
+    /// The backfill manager's instruments; it runs inside the reader of its source.
+    pub backfill: BackfillMetrics,
 }
 
 impl SourceMetrics {
@@ -117,6 +119,65 @@ impl SourceMetrics {
                 "walle.schema.registrations",
                 "Table schema versions registered",
             ),
+            backfill: BackfillMetrics::new(meter),
+        }
+    }
+}
+
+/// Backfill side. Attributes: `source` on all; `table` on `rows`, `chunks`, `evicted` and
+/// `estimated_rows`; `outcome` (`emitted`, `abandoned`, `failed`) on `chunks`, with `reason`
+/// (`lingering`, `history_gap`, `schema_mismatch`) on abandoned chunks; `phase` (`select`, `wait`,
+/// `emit`) on `chunk_duration`.
+#[derive(Clone, Debug)]
+pub struct BackfillMetrics {
+    /// Rows dispatched (after eviction) and durable.
+    pub rows: Counter<u64>,
+    pub chunks: Counter<u64>,
+    /// Chunk rows dropped because the stream had a newer change.
+    pub evicted: Counter<u64>,
+    /// Time per chunk phase; `wait` is the wait for the stream frontier.
+    pub chunk_duration: Histogram<f64>,
+    /// Running backfills in this reader.
+    pub active: Gauge<i64>,
+    /// `pg_class.reltuples` of the table when its backfill started.
+    pub estimated_rows: Gauge<i64>,
+}
+
+impl BackfillMetrics {
+    pub fn new(meter: &Meter) -> Self {
+        Self {
+            rows: meter
+                .u64_counter("walle.backfill.rows")
+                .with_unit("{row}")
+                .with_description("Backfill rows dispatched (after eviction)")
+                .build(),
+            chunks: meter
+                .u64_counter("walle.backfill.chunks")
+                .with_unit("{chunk}")
+                .with_description("Backfill chunks by outcome")
+                .build(),
+            evicted: meter
+                .u64_counter("walle.backfill.evicted")
+                .with_unit("{row}")
+                .with_description(
+                    "Backfill chunk rows dropped because the stream had a newer change",
+                )
+                .build(),
+            chunk_duration: seconds(
+                meter,
+                "walle.backfill.chunk.duration",
+                "Time per backfill chunk phase",
+            ),
+            active: meter
+                .i64_gauge("walle.backfill.active")
+                .with_unit("{backfill}")
+                .with_description("Running backfills in this reader")
+                .build(),
+            estimated_rows: meter
+                .i64_gauge("walle.backfill.estimated_rows")
+                .with_unit("{row}")
+                .with_description("pg_class.reltuples of the table when its backfill started")
+                .build(),
         }
     }
 }

@@ -6,6 +6,7 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{EnvFilter, Layer as _};
 use walle::{
+    backfill,
     cli::{Cli, Command},
     config::Config,
     dlq, run, schemas,
@@ -39,6 +40,14 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         let mut out = std::io::stdout().lock();
         if let Err(e) = dlq::connect_and_run_dlq(&config, cmd, &mut out).await {
             tracing::error!(error = %e, "dlq command failed");
+            return Err(e.into());
+        }
+        return Ok(());
+    }
+    if let Some(Command::Backfill(args)) = cli.command {
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = backfill::connect_and_run_backfill(&config, args.action, &mut out).await {
+            tracing::error!(error = %e, "backfill command failed");
             return Err(e.into());
         }
         return Ok(());

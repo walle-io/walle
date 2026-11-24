@@ -1,0 +1,225 @@
+use std::collections::{BTreeMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use tokio::sync::Mutex;
+use walle_core::SourceId;
+use walle_core::backfill::{
+    Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, NewBackfill,
+};
+
+/// In-memory `BackfillStore` for tests. Not durable.
+pub struct MemoryBackfills {
+    state: Mutex<State>,
+}
+
+struct State {
+    next: u64,
+    /// Keyed by sequence number, so iteration is in id order.
+    rows: BTreeMap<u64, Backfill>,
+    markers: HashSet<(SourceId, String)>,
+}
+
+impl MemoryBackfills {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(State {
+                next: 1,
+                rows: BTreeMap::new(),
+                markers: HashSet::new(),
+            }),
+        }
+    }
+}
+
+impl Default for MemoryBackfills {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+}
+
+fn insert(state: &mut State, new: NewBackfill) -> Backfill {
+    let n = state.next;
+    state.next += 1;
+    let at = now();
+    let b = Backfill {
+        id: format!("bf-{n}"),
+        source_id: new.source_id,
+        namespace: new.namespace,
+        table: new.table,
+        filter: new.filter,
+        pipelines: new.pipelines,
+        initial: new.initial,
+        state: BackfillState::Pending,
+        cursor: None,
+        rows: 0,
+        chunks: 0,
+        evicted: 0,
+        estimated_rows: None,
+        error: None,
+        created_at: at,
+        updated_at: at,
+        finished_at: None,
+    };
+    state.rows.insert(n, b.clone());
+    b
+}
+
+fn find<'a>(state: &'a mut State, id: &str) -> Result<&'a mut Backfill, BackfillError> {
+    state
+        .rows
+        .values_mut()
+        .find(|b| b.id == id)
+        .ok_or_else(|| BackfillError::NotFound(id.into()))
+}
+
+fn invalid(b: &Backfill, to: BackfillState) -> BackfillError {
+    BackfillError::InvalidTransition {
+        id: b.id.clone(),
+        from: b.state,
+        to,
+    }
+}
+
+fn finish(b: &mut Backfill, to: BackfillState, at: i64) {
+    b.state = to;
+    b.updated_at = at;
+    b.finished_at = Some(at);
+}
+
+#[async_trait]
+impl BackfillStore for MemoryBackfills {
+    async fn create(&self, new: NewBackfill) -> Result<Backfill, BackfillError> {
+        Ok(insert(&mut *self.state.lock().await, new))
+    }
+
+    async fn create_initial(
+        &self,
+        source: &SourceId,
+        initial: &str,
+        pipelines: Option<Vec<String>>,
+        tables: Vec<(String, String)>,
+    ) -> Result<Vec<Backfill>, BackfillError> {
+        let mut state = self.state.lock().await;
+        if !state.markers.insert((source.clone(), initial.to_string())) {
+            return Ok(Vec::new());
+        }
+        Ok(tables
+            .into_iter()
+            .map(|(namespace, table)| {
+                insert(
+                    &mut state,
+                    NewBackfill {
+                        source_id: source.clone(),
+                        namespace,
+                        table,
+                        filter: None,
+                        pipelines: pipelines.clone(),
+                        initial: Some(initial.to_string()),
+                    },
+                )
+            })
+            .collect())
+    }
+
+    async fn get(&self, id: &str) -> Result<Option<Backfill>, BackfillError> {
+        let state = self.state.lock().await;
+        Ok(state.rows.values().find(|b| b.id == id).cloned())
+    }
+
+    async fn list(
+        &self,
+        source: Option<&SourceId>,
+        states: &[BackfillState],
+    ) -> Result<Vec<Backfill>, BackfillError> {
+        let state = self.state.lock().await;
+        Ok(state
+            .rows
+            .values()
+            .filter(|b| source.is_none_or(|s| &b.source_id == s))
+            .filter(|b| states.is_empty() || states.contains(&b.state))
+            .cloned()
+            .collect())
+    }
+
+    async fn start(
+        &self,
+        id: &str,
+        estimated_rows: Option<u64>,
+    ) -> Result<Backfill, BackfillError> {
+        let mut state = self.state.lock().await;
+        let b = find(&mut state, id)?;
+        if !matches!(b.state, BackfillState::Pending | BackfillState::Running) {
+            return Err(invalid(b, BackfillState::Running));
+        }
+        b.state = BackfillState::Running;
+        if estimated_rows.is_some() {
+            b.estimated_rows = estimated_rows;
+        }
+        b.updated_at = now();
+        Ok(b.clone())
+    }
+
+    async fn chunk_done(&self, id: &str, done: ChunkDone) -> Result<Backfill, BackfillError> {
+        let mut state = self.state.lock().await;
+        let b = find(&mut state, id)?;
+        let to = if done.last {
+            BackfillState::Completed
+        } else {
+            BackfillState::Running
+        };
+        if b.state != BackfillState::Running {
+            return Err(invalid(b, to));
+        }
+        b.cursor = Some(done.cursor);
+        b.error = None;
+        b.rows += done.rows;
+        b.evicted += done.evicted;
+        b.chunks += 1;
+        let at = now();
+        if done.last {
+            finish(b, to, at);
+        } else {
+            b.updated_at = at;
+        }
+        Ok(b.clone())
+    }
+
+    async fn note_error(&self, id: &str, error: &str) -> Result<Backfill, BackfillError> {
+        let mut state = self.state.lock().await;
+        let b = find(&mut state, id)?;
+        if b.state.is_terminal() {
+            return Err(invalid(b, BackfillState::Running));
+        }
+        b.error = Some(error.into());
+        b.updated_at = now();
+        Ok(b.clone())
+    }
+
+    async fn fail(&self, id: &str, error: &str) -> Result<Backfill, BackfillError> {
+        let mut state = self.state.lock().await;
+        let b = find(&mut state, id)?;
+        if b.state.is_terminal() {
+            return Err(invalid(b, BackfillState::Failed));
+        }
+        b.error = Some(error.into());
+        finish(b, BackfillState::Failed, now());
+        Ok(b.clone())
+    }
+
+    async fn cancel(&self, id: &str) -> Result<Backfill, BackfillError> {
+        let mut state = self.state.lock().await;
+        let b = find(&mut state, id)?;
+        if b.state.is_terminal() {
+            return Err(invalid(b, BackfillState::Cancelled));
+        }
+        finish(b, BackfillState::Cancelled, now());
+        Ok(b.clone())
+    }
+}

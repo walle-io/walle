@@ -135,7 +135,9 @@ pub trait LogStore: Send + Sync {
     fn partitions(&self) -> u32;
 
     /// Durable when it returns `Ok`. Atomic: all of `batch` or nothing.
-    /// An empty batch writes nothing and returns `[next, next)`.
+    /// An empty batch writes no data and returns `[next, next)`, but it is still an append by
+    /// `lease`: it records `lease.epoch` for the writer, fencing every lower epoch on all
+    /// partitions, and fails with `Fenced` if the epoch is already lower than the writer's.
     ///
     /// Fencing is checked first: a fenced append writes nothing, not even dedupe state.
     ///

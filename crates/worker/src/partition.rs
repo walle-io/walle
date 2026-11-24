@@ -708,7 +708,8 @@ impl PartitionWorker {
         }
     }
 
-    /// The changes of `entries` for this worker's source.
+    /// The changes of `entries` for this worker's source that target this pipeline (a backfill
+    /// row may name the pipelines it is for). The rest are committed past with the batch.
     fn wanted(&self, entries: Vec<walle_core::log::LogEntry>) -> Vec<Wanted> {
         entries
             .into_iter()
@@ -717,6 +718,7 @@ impl PartitionWorker {
                     .source
                     .as_ref()
                     .is_none_or(|source| *source == e.change.source_id)
+                    && e.change.origin.targets(&self.config.pipeline)
             })
             .map(|e| Wanted {
                 offset: e.offset,

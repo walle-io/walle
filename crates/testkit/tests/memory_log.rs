@@ -11,6 +11,11 @@ async fn empty_append_consumes_nothing() {
 }
 
 #[tokio::test]
+async fn empty_append_fences_lower_epochs() {
+    c::empty_append_fences_lower_epochs(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
 async fn read_returns_in_order_and_respects_max() {
     c::read_returns_in_order_and_respects_max(async |n| MemoryLog::new(n)).await;
 }

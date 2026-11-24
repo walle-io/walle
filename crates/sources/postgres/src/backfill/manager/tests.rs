@@ -1,0 +1,1129 @@
+//! The manager against a scripted fake source, a fake emitter and `MemoryBackfills`, on tokio's
+//! paused clock.
+
+use std::collections::VecDeque;
+use std::sync::OnceLock;
+
+use etl::schema::{ColumnSchema, TableId, TableName, Type};
+use futures::channel::oneshot;
+use walle_core::backfill::NewBackfill;
+use walle_core::emit::{EmitFuture, Emitter};
+use walle_core::log::LogError;
+use walle_core::{Txn, Value};
+use walle_telemetry::testing::MetricsCapture;
+use walle_testkit::{MemoryBackfills, MemorySchemaRegistry};
+
+use super::*;
+use crate::backfill::reconcile::StreamBatch;
+
+const SOURCE: &str = "src";
+
+/// What a scripted read does instead of the default (snapshot `10:20:`, the next rows).
+#[derive(Debug, Clone)]
+enum Script {
+    /// Read the rows with this snapshot.
+    Snapshot(&'static str),
+    SchemaMismatch,
+    Source,
+    /// A row's text does not parse (the chunk reader's decode error).
+    Decode,
+    /// The server fails the chunk query with this SQLSTATE (e.g. `57014`, a statement timeout).
+    Database(&'static str),
+    /// Before returning, the stream dispatches an update of `key` by raw xid `xid` (committing
+    /// at LSN 1), recorded in the chunk's open window.
+    StreamWrite {
+        key: i64,
+        xid: u32,
+    },
+}
+
+/// The fake source database.
+struct World {
+    /// The table's keys, ascending; each row is `(key, key * 10)`.
+    keys: Vec<i64>,
+    /// The activation snapshot (its xmax is the history floor).
+    floor: &'static str,
+    slot: Option<u64>,
+    probe: Result<Option<u64>, &'static str>,
+    script: VecDeque<Script>,
+    /// `(after, when)` per read started.
+    reads: Vec<(Option<i64>, Instant)>,
+    /// The insert LSN of read n (0-based) is `lsn_step * (n + 1)`.
+    lsn_step: u64,
+    /// The harness publishes the (empty) seeded schemas before the manager starts.
+    seeded: bool,
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self {
+            keys: Vec::new(),
+            floor: "1:10:",
+            slot: Some(u64::MAX),
+            probe: Ok(Some(42)),
+            script: VecDeque::new(),
+            reads: Vec::new(),
+            lsn_step: 1,
+            seeded: true,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Fake {
+    world: Arc<Mutex<World>>,
+    reconciler: Arc<OnceLock<Arc<Reconciler>>>,
+}
+
+impl Fake {
+    fn world(&self) -> std::sync::MutexGuard<'_, World> {
+        self.world.lock().unwrap()
+    }
+
+    fn reads(&self) -> Vec<(Option<i64>, Instant)> {
+        self.world().reads.clone()
+    }
+}
+
+#[async_trait]
+impl SourceDb for Fake {
+    async fn connect(&self) -> Result<Box<dyn SourceConn>, ChunkError> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+fn schema() -> ReplicatedTableSchema {
+    ReplicatedTableSchema::all(Arc::new(TableSchema::new(
+        TableId::new(1),
+        TableName::new("public".to_owned(), "t".to_owned()),
+        vec![
+            ColumnSchema::new("id".to_owned(), Type::INT8, -1, 1, false).with_primary_key(1),
+            ColumnSchema::new("v".to_owned(), Type::INT8, -1, 2, true),
+        ],
+    )))
+}
+
+fn stream_change(key: i64, xid: u32) -> Change {
+    Change {
+        source_id: SourceId::from(SOURCE),
+        namespace: "public".into(),
+        table: "t".into(),
+        op: Op::Update,
+        key: Row(vec![Value::Int(key)]),
+        before: None,
+        after: None,
+        changed_cols: None,
+        schema_version: 1,
+        position: Position::postgres(1, 0),
+        txn: Some(Txn {
+            id: u64::from(xid),
+            commit_ts: 0,
+            seq: 0,
+            last: true,
+        }),
+        origin: Origin::Stream,
+        message: None,
+        schema: None,
+        trace: None,
+    }
+}
+
+#[async_trait]
+impl SourceConn for Fake {
+    async fn snapshot(&mut self) -> Result<PgSnapshot, ChunkError> {
+        Ok(PgSnapshot::parse(self.world().floor).unwrap())
+    }
+
+    async fn probe(
+        &mut self,
+        _namespace: &str,
+        _table: &str,
+        _publication: &str,
+    ) -> Result<Option<u64>, ChunkError> {
+        match self.world().probe {
+            Ok(estimate) => Ok(estimate),
+            Err("not_published") => Err(ChunkError::NotPublished),
+            Err(_) => Err(ChunkError::NoPrimaryKey),
+        }
+    }
+
+    async fn read_chunk(
+        &mut self,
+        req: ChunkRequest<'_>,
+        _stream: Option<ReplicatedTableSchema>,
+        _seeded: Option<Arc<TableSchema>>,
+    ) -> Result<ChunkRead, ChunkError> {
+        let after = req
+            .after
+            .map(|a| a[0].as_deref().unwrap().parse::<i64>().unwrap());
+        let (script, keys, insert_lsn) = {
+            let mut world = self.world();
+            world.reads.push((after, Instant::now()));
+            let n = world.reads.len() as u64;
+            let keys: Vec<i64> = world
+                .keys
+                .iter()
+                .copied()
+                .filter(|&k| after.is_none_or(|a| k > a))
+                .take(req.limit as usize)
+                .collect();
+            (world.script.pop_front(), keys, world.lsn_step * n)
+        };
+        let mut snapshot = "10:20:";
+        match script {
+            None => {}
+            Some(Script::Snapshot(s)) => snapshot = s,
+            Some(Script::SchemaMismatch) => {
+                return Err(ChunkError::SchemaMismatch("columns differ".into()));
+            }
+            Some(Script::Source) => return Err(ChunkError::Source(sqlx::Error::PoolClosed)),
+            Some(Script::Database(code)) => {
+                return Err(ChunkError::Source(sqlx::Error::Database(Box::new(
+                    DbError(code),
+                ))));
+            }
+            Some(Script::Decode) => {
+                return Err(ChunkError::Source(sqlx::Error::Decode(
+                    "column v: bad text".into(),
+                )));
+            }
+            Some(Script::StreamWrite { key, xid }) => {
+                let reconciler = self.reconciler.get().unwrap();
+                drop(reconciler.dispatch_stream(
+                    StreamBatch {
+                        changes: vec![stream_change(key, xid)],
+                        commit_end_lsn: Some(1),
+                        moved_keys: Vec::new(),
+                    },
+                    |_| futures::future::ok(()).boxed(),
+                ));
+            }
+        }
+        Ok(ChunkRead {
+            snapshot: PgSnapshot::parse(snapshot).unwrap(),
+            insert_lsn,
+            schema: schema(),
+            last: keys.len() < req.limit as usize,
+            rows: keys
+                .iter()
+                .map(|&k| vec![Cell::I64(k), Cell::I64(k * 10)])
+                .collect(),
+            keys_text: keys.iter().map(|k| vec![Some(k.to_string())]).collect(),
+        })
+    }
+
+    async fn confirmed_flush(&mut self, _slot: &str) -> Result<Option<u64>, ChunkError> {
+        Ok(self.world().slot)
+    }
+}
+
+/// A server error with a SQLSTATE, like the one Postgres sends for a statement timeout.
+#[derive(Debug)]
+struct DbError(&'static str);
+
+impl std::fmt::Display for DbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Like Postgres's error: the message.
+        f.write_str(sqlx::error::DatabaseError::message(self))
+    }
+}
+
+impl std::error::Error for DbError {}
+
+impl sqlx::error::DatabaseError for DbError {
+    fn message(&self) -> &str {
+        "canceling statement due to statement timeout"
+    }
+
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        Some(self.0.into())
+    }
+
+    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+        self
+    }
+
+    fn kind(&self) -> sqlx::error::ErrorKind {
+        sqlx::error::ErrorKind::Other
+    }
+}
+
+/// How the next chunk emit resolves.
+enum Plan {
+    Ok,
+    Hold(oneshot::Receiver<()>),
+    Fail,
+}
+
+/// `(writer, positions, keys)` of one `dispatch_as`.
+type Dispatch = (String, Vec<Position>, Vec<i64>);
+
+/// Records every dispatch, stream (writer `reader`) and chunk, in dispatch order; resolves each
+/// chunk emit as planned (immediately `Ok` by default). Like the log emitter, a failed emit
+/// poisons it: every later dispatch fails until `reset`.
+#[derive(Default)]
+struct Emits {
+    log: Mutex<Vec<Dispatch>>,
+    plan: Mutex<VecDeque<Plan>>,
+    poisoned: Arc<std::sync::atomic::AtomicBool>,
+    resets: std::sync::atomic::AtomicUsize,
+}
+
+fn poisoned() -> LogError {
+    LogError::Poisoned {
+        writer: "backfill:src".into(),
+    }
+}
+
+impl Emits {
+    fn dispatches(&self) -> Vec<Dispatch> {
+        self.log.lock().unwrap().clone()
+    }
+
+    fn plan(&self, plan: Plan) {
+        self.plan.lock().unwrap().push_back(plan);
+    }
+}
+
+impl Emitter for Emits {
+    fn dispatch(&self, batch: Vec<Change>) -> EmitFuture {
+        self.record("reader", &batch);
+        if self.poisoned.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(async { Err(poisoned()) });
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn dispatch_as(&self, writer: &str, batch: Vec<Change>) -> EmitFuture {
+        self.record(writer, &batch);
+        if self.poisoned.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(async { Err(poisoned()) });
+        }
+        match self.plan.lock().unwrap().pop_front() {
+            None | Some(Plan::Ok) => Box::pin(async { Ok(()) }),
+            Some(Plan::Hold(rx)) => Box::pin(async move {
+                let _ = rx.await;
+                Ok(())
+            }),
+            Some(Plan::Fail) => {
+                let poisoned_flag = Arc::clone(&self.poisoned);
+                Box::pin(async move {
+                    poisoned_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Err(poisoned())
+                })
+            }
+        }
+    }
+
+    fn epoch(&self) -> u64 {
+        7
+    }
+
+    fn fence(&self, _writers: &[&str]) -> EmitFuture {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn reset(&self) {
+        self.resets
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.poisoned
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Emits {
+    fn record(&self, writer: &str, batch: &[Change]) {
+        self.log.lock().unwrap().push((
+            writer.to_owned(),
+            batch.iter().map(|c| c.position.clone()).collect(),
+            batch
+                .iter()
+                .map(|c| match c.key.0[0] {
+                    Value::Int(k) => k,
+                    ref other => panic!("key {other:?}"),
+                })
+                .collect(),
+        ));
+    }
+
+    /// The chunk dispatches only.
+    fn chunks(&self) -> Vec<Dispatch> {
+        self.dispatches()
+            .into_iter()
+            .filter(|(w, _, _)| w.starts_with("backfill:"))
+            .collect()
+    }
+}
+
+/// `MemoryBackfills` that records every `chunk_done` call.
+#[derive(Default)]
+struct Recording {
+    inner: MemoryBackfills,
+    done: Mutex<Vec<ChunkDone>>,
+    /// Every `note_error`, in order.
+    noted: Mutex<Vec<String>>,
+}
+
+impl Recording {
+    fn done(&self) -> Vec<ChunkDone> {
+        self.done.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl BackfillStore for Recording {
+    async fn create(&self, new: NewBackfill) -> Result<Backfill, BackfillError> {
+        self.inner.create(new).await
+    }
+
+    async fn create_initial(
+        &self,
+        source: &SourceId,
+        initial: &str,
+        pipelines: Option<Vec<String>>,
+        tables: Vec<(String, String)>,
+    ) -> Result<Vec<Backfill>, BackfillError> {
+        self.inner
+            .create_initial(source, initial, pipelines, tables)
+            .await
+    }
+
+    async fn get(&self, id: &str) -> Result<Option<Backfill>, BackfillError> {
+        self.inner.get(id).await
+    }
+
+    async fn list(
+        &self,
+        source: Option<&SourceId>,
+        states: &[BackfillState],
+    ) -> Result<Vec<Backfill>, BackfillError> {
+        self.inner.list(source, states).await
+    }
+
+    async fn start(
+        &self,
+        id: &str,
+        estimated_rows: Option<u64>,
+    ) -> Result<Backfill, BackfillError> {
+        self.inner.start(id, estimated_rows).await
+    }
+
+    async fn chunk_done(&self, id: &str, done: ChunkDone) -> Result<Backfill, BackfillError> {
+        self.done.lock().unwrap().push(done.clone());
+        self.inner.chunk_done(id, done).await
+    }
+
+    async fn note_error(&self, id: &str, error: &str) -> Result<Backfill, BackfillError> {
+        self.noted.lock().unwrap().push(error.to_owned());
+        self.inner.note_error(id, error).await
+    }
+
+    async fn fail(&self, id: &str, error: &str) -> Result<Backfill, BackfillError> {
+        self.inner.fail(id, error).await
+    }
+
+    async fn cancel(&self, id: &str) -> Result<Backfill, BackfillError> {
+        self.inner.cancel(id).await
+    }
+}
+
+struct Harness {
+    store: Arc<Recording>,
+    fake: Fake,
+    emits: Arc<Emits>,
+    reconciler: Arc<Reconciler>,
+    seeded: Arc<SeededSchemas>,
+    shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+    id: String,
+}
+
+fn config() -> BackfillConfig {
+    BackfillConfig {
+        chunk_size: 5,
+        ..BackfillConfig::default()
+    }
+}
+
+/// A manager over a table with keys `1..=rows` and one backfill of it, started.
+async fn start(
+    config: BackfillConfig,
+    rows: i64,
+    world: impl FnOnce(&mut World),
+    emits: impl FnOnce(&Emits),
+    metrics: Option<BackfillMetrics>,
+) -> Harness {
+    let fake = Fake::default();
+    {
+        let mut w = fake.world();
+        w.keys = (1..=rows).collect();
+        world(&mut w);
+    }
+    let emitter = Arc::new(Emits::default());
+    emits(&emitter);
+    let reconciler = Arc::new(Reconciler::new(SourceId::from(SOURCE), emitter.clone()));
+    fake.reconciler.set(reconciler.clone()).ok().unwrap();
+    let store = Arc::new(Recording::default());
+    let id = store
+        .create(NewBackfill {
+            source_id: SourceId::from(SOURCE),
+            namespace: "public".into(),
+            table: "t".into(),
+            filter: None,
+            pipelines: Some(vec!["p".into()]),
+            initial: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    let source = SourceId::from(SOURCE);
+    let recorder = match metrics {
+        Some(metrics) => BackfillRecorder::new(metrics, &source),
+        None => BackfillRecorder::noop(&source),
+    };
+    let seeded = Arc::new(SeededSchemas::default());
+    if fake.world().seeded {
+        seeded.replace(&[]);
+    }
+    let manager = Manager::new(ManagerParts {
+        source_id: source,
+        publication: "pub".into(),
+        slot: "slot".into(),
+        store: store.clone(),
+        db: Arc::new(fake.clone()),
+        reconciler: reconciler.clone(),
+        recovery: Arc::new(IdleRecovery::new(
+            Arc::default(),
+            emitter.clone(),
+            reconciler.clone(),
+        )),
+        stream_schemas: Arc::default(),
+        seeded: seeded.clone(),
+        registry: Arc::new(MemorySchemaRegistry::new()),
+        config,
+        recorder,
+    });
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(manager.run(shutdown.clone()));
+    Harness {
+        store,
+        fake,
+        emits: emitter,
+        reconciler,
+        seeded,
+        shutdown,
+        task,
+        id,
+    }
+}
+
+impl Harness {
+    async fn backfill(&self) -> Backfill {
+        self.store.get(&self.id).await.unwrap().unwrap()
+    }
+
+    /// Waits (on the paused clock) until the backfill is in `state`.
+    async fn until_state(&self, state: BackfillState) -> Backfill {
+        for _ in 0..100_000 {
+            let b = self.backfill().await;
+            if b.state == state {
+                return b;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "backfill never reached {state:?}: {:?}",
+            self.backfill().await
+        );
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        self.task.await.unwrap();
+    }
+}
+
+/// Waits (on the paused clock) until `f` holds.
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..100_000 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never: {what}");
+}
+
+fn cursor(k: i64) -> Vec<Option<String>> {
+    vec![Some(k.to_string())]
+}
+
+#[tokio::test(start_paused = true)]
+async fn cursor_advances_only_over_durable_prefix() {
+    let (tx1, rx1) = oneshot::channel();
+    let (tx2, rx2) = oneshot::channel();
+    let h = start(
+        config(),
+        10,
+        |_| {},
+        |e| {
+            e.plan(Plan::Hold(rx1));
+            e.plan(Plan::Hold(rx2));
+        },
+        None,
+    )
+    .await;
+    until("both chunks dispatched", || h.emits.dispatches().len() == 2).await;
+    tx2.send(()).unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(h.store.done().is_empty(), "chunk 2 is durable, chunk 1 not");
+    assert_eq!(h.backfill().await.cursor, None);
+
+    tx1.send(()).unwrap();
+    let b = h.until_state(BackfillState::Completed).await;
+    let cursors: Vec<_> = h.store.done().into_iter().map(|d| d.cursor).collect();
+    assert_eq!(cursors, vec![cursor(5), cursor(10), cursor(10)]);
+    assert_eq!((b.rows, b.chunks), (10, 3));
+    // Each chunk's rows are the backfill's own writer, targets carried.
+    let keys: Vec<i64> = h
+        .emits
+        .dispatches()
+        .into_iter()
+        .inspect(|(w, _, _)| assert_eq!(w, "backfill:src"))
+        .flat_map(|(_, _, k)| k)
+        .collect();
+    assert_eq!(keys, (1..=10).collect::<Vec<_>>());
+    h.stop().await;
+}
+
+/// Also the idle-stream case: no stream write ever comes, so the manager's idle recover resets
+/// the poisoned emitter and the redo completes.
+#[tokio::test(start_paused = true)]
+async fn failed_chunk_is_redone_with_new_positions() {
+    let h = start(config(), 5, |_| {}, |e| e.plan(Plan::Fail), None).await;
+    until("chunk 1 dispatched", || h.emits.chunks().len() == 1).await;
+    let reads_before = h.fake.reads().len();
+    let b = h.until_state(BackfillState::Completed).await;
+    // Recovered once, by the manager (there is no stream write), then redone.
+    assert_eq!(h.reconciler.recoveries(), 1);
+    assert_eq!(h.emits.resets.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(h.emits.dispatches().iter().all(|(w, _, _)| w != "reader"));
+    let reads = h.fake.reads();
+    assert_eq!(
+        reads[reads_before].0, None,
+        "redo starts at the durable cursor"
+    );
+    let dispatches = h.emits.chunks();
+    assert_eq!(dispatches.len(), 2);
+    let failed_max = dispatches[0].1.iter().max().unwrap();
+    assert!(dispatches[1].1.iter().all(|p| p > failed_max));
+    assert_eq!(dispatches[0].2, dispatches[1].2);
+    assert_eq!(b.rows, 5);
+    h.stop().await;
+}
+
+/// The idle recover changes no order: a stream batch dispatched before the redo's chunk is in
+/// the dispatch log before it, one dispatched after it after it.
+#[tokio::test(start_paused = true)]
+async fn idle_recover_keeps_dispatch_order() {
+    let h = start(
+        config(),
+        5,
+        // The slot exists but its frontier never passes a chunk.
+        |w| {
+            w.slot = Some(0);
+            w.lsn_step = 10;
+        },
+        |e| e.plan(Plan::Fail),
+        None,
+    )
+    .await;
+    let stream = |key: i64| {
+        let emits = h.emits.clone();
+        drop(h.reconciler.dispatch_stream(
+            StreamBatch {
+                changes: vec![stream_change(key, 5)],
+                commit_end_lsn: Some(1_000),
+                moved_keys: Vec::new(),
+            },
+            move |batch| emits.dispatch(batch),
+        ));
+    };
+    until("chunk 1 read", || !h.fake.reads().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Passes chunk 1's insert LSN: chunk 1 is dispatched and fails, poisoning the emitter.
+    stream(100);
+    until("chunk 1 failed", || h.emits.chunks().len() == 1).await;
+    // The idle recover rolled the frontier back; the redo waits for the stream again.
+    until("the redo read", || {
+        h.fake
+            .reads()
+            .iter()
+            .skip(1)
+            .any(|(after, _)| after.is_none())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(h.reconciler.recoveries(), 1);
+    assert_eq!(h.emits.chunks().len(), 1, "the redo waits for the frontier");
+    stream(101);
+    until("redo dispatched", || h.emits.chunks().len() == 2).await;
+    stream(102);
+    let order: Vec<(String, Vec<i64>)> = h
+        .emits
+        .dispatches()
+        .into_iter()
+        .map(|(w, _, k)| (w, k))
+        .collect();
+    let chunk = (1..=5).collect::<Vec<i64>>();
+    assert_eq!(
+        order,
+        vec![
+            ("reader".to_owned(), vec![100]),
+            ("backfill:src".to_owned(), chunk.clone()),
+            ("reader".to_owned(), vec![101]),
+            ("backfill:src".to_owned(), chunk),
+            ("reader".to_owned(), vec![102]),
+        ]
+    );
+    h.until_state(BackfillState::Completed).await;
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn decode_errors_fail_after_five_retries() {
+    let h = start(
+        config(),
+        10,
+        |w| w.script.extend(std::iter::repeat_n(Script::Decode, 6)),
+        |_| {},
+        None,
+    )
+    .await;
+    let b = h.until_state(BackfillState::Failed).await;
+    assert_eq!(h.fake.reads().len(), 6);
+    let error = b.error.as_deref().unwrap();
+    assert!(
+        error.contains("bad text") && error.contains("after 5 retries"),
+        "{b:?}"
+    );
+    assert!(h.emits.dispatches().is_empty());
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_chunk_is_read_before_the_first_seed() {
+    let h = start(config(), 3, |w| w.seeded = false, |_| {}, None).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(h.fake.reads().is_empty());
+    assert_eq!(h.backfill().await.state, BackfillState::Pending);
+    h.seeded.replace(&[]);
+    let b = h.until_state(BackfillState::Completed).await;
+    assert_eq!(b.rows, 3);
+    h.stop().await;
+}
+
+/// On a source's first start etl creates the apply slot asynchronously. A chunk snapshot taken
+/// before the slot's consistent point could miss a transaction committing between the two (not
+/// in the chunk, never streamed), so nothing starts until the slot has a confirmed position.
+#[tokio::test(start_paused = true)]
+async fn no_table_starts_before_the_apply_slot_exists() {
+    let h = start(config(), 3, |w| w.slot = None, |_| {}, None).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(h.fake.reads().is_empty());
+    assert_eq!(h.backfill().await.state, BackfillState::Pending);
+    assert_eq!(h.reconciler.open_windows(), 0);
+    h.fake.world().slot = Some(1);
+    let b = h.until_state(BackfillState::Completed).await;
+    assert_eq!(b.rows, 3);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_chunks_are_capped() {
+    let h = start(
+        BackfillConfig {
+            max_pending_chunks: 2,
+            ..config()
+        },
+        100,
+        // The slot exists but its frontier never passes a chunk.
+        |w| w.slot = Some(0),
+        |_| {},
+        None,
+    )
+    .await;
+    until("two reads", || h.fake.reads().len() == 2).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(h.fake.reads().len(), 2, "the third read never starts");
+    assert!(h.emits.dispatches().is_empty());
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_stops_dispatch() {
+    let h = start(
+        config(),
+        20,
+        |w| {
+            w.lsn_step = 100;
+            w.slot = Some(100);
+        },
+        |_| {},
+        None,
+    )
+    .await;
+    until("chunk 1 durable", || h.store.done().len() == 1).await;
+    h.store.cancel(&h.id).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The frontier now passes every chunk, but the cancel was seen.
+    h.fake.world().slot = Some(u64::MAX);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(h.emits.dispatches().len(), 1);
+    assert_eq!(h.backfill().await.state, BackfillState::Cancelled);
+    assert_eq!(h.reconciler.open_windows(), 0);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandon_retries_with_backoff_then_succeeds() {
+    let h = start(
+        config(),
+        3,
+        // xmin 5 is below the history floor 10.
+        |w| w.script.push_back(Script::Snapshot("5:20:")),
+        |_| {},
+        None,
+    )
+    .await;
+    let b = h.until_state(BackfillState::Completed).await;
+    let reads = h.fake.reads();
+    assert_eq!(reads.len(), 2);
+    assert_eq!((reads[0].0, reads[1].0), (None, None));
+    let gap = reads[1].1 - reads[0].1;
+    assert!(
+        gap >= Duration::from_secs(1) && gap < Duration::from_millis(1500),
+        "{gap:?}"
+    );
+    assert_eq!(h.emits.dispatches().len(), 1);
+    assert_eq!(b.rows, 3);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rate_limit_paces_reads() {
+    let h = start(
+        BackfillConfig {
+            max_rows_per_second: Some(10),
+            ..config()
+        },
+        100,
+        |_| {},
+        |_| {},
+        None,
+    )
+    .await;
+    until("eight reads", || h.fake.reads().len() >= 8).await;
+    let reads = h.fake.reads();
+    let t0 = reads[0].1;
+    let in_first_two_seconds = reads
+        .iter()
+        .filter(|(_, at)| *at - t0 < Duration::from_secs(2))
+        .count();
+    assert_eq!(in_first_two_seconds, 4, "two chunks of 5 rows per second");
+    for pair in reads.windows(2) {
+        assert!(pair[1].1 - pair[0].1 >= Duration::from_millis(500));
+    }
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn metrics_recorded_per_outcome() {
+    let capture = MetricsCapture::new();
+    let h = start(
+        config(),
+        10,
+        |w| {
+            w.script.extend([
+                Script::Snapshot("5:20:"),
+                Script::SchemaMismatch,
+                // Xid 25 is invisible to `10:20:`: key 3 is evicted.
+                Script::StreamWrite { key: 3, xid: 25 },
+            ]);
+        },
+        |e| {
+            e.plan(Plan::Ok);
+            e.plan(Plan::Fail);
+        },
+        Some(BackfillMetrics::new(&capture.meter())),
+    )
+    .await;
+    // The idle recover resets the emitter; the chunk is redone.
+    let b = h.until_state(BackfillState::Completed).await;
+    assert_eq!((b.rows, b.evicted), (9, 1));
+    h.stop().await;
+
+    let m = capture.collect().await;
+    let table = [("source", SOURCE), ("table", "t")];
+    let chunks = |outcome: &str, reason: Option<&str>| {
+        let mut attributes = vec![("source", SOURCE), ("table", "t"), ("outcome", outcome)];
+        attributes.extend(reason.map(|r| ("reason", r)));
+        m.counter("walle.backfill.chunks", &attributes)
+    };
+    assert_eq!(chunks("abandoned", Some("history_gap")), Some(1.0));
+    assert_eq!(chunks("abandoned", Some("schema_mismatch")), Some(1.0));
+    assert_eq!(chunks("failed", None), Some(1.0));
+    // Keys 1..=5 (3 evicted), the redo of 6..=10, and the empty last chunk.
+    assert_eq!(chunks("emitted", None), Some(3.0));
+    assert_eq!(
+        m.counter("walle.backfill.rows", &table),
+        Some(b.rows as f64)
+    );
+    assert_eq!(
+        m.counter("walle.backfill.evicted", &table),
+        Some(b.evicted as f64)
+    );
+    for phase in ["select", "wait", "emit"] {
+        assert!(
+            m.histogram_count(
+                "walle.backfill.chunk.duration",
+                &[("source", SOURCE), ("phase", phase)]
+            )
+            .unwrap()
+                > 0,
+            "{phase}"
+        );
+    }
+    assert_eq!(m.gauge("walle.backfill.estimated_rows", &table), Some(42.0));
+    assert_eq!(
+        m.gauge("walle.backfill.active", &[("source", SOURCE)]),
+        Some(0.0)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_table_fails_without_emitting() {
+    for (probe, reason) in [
+        ("not_published", "not in the publication"),
+        ("no_pk", "no primary key"),
+    ] {
+        let h = start(config(), 10, |w| w.probe = Err(probe), |_| {}, None).await;
+        let b = h.until_state(BackfillState::Failed).await;
+        assert!(b.error.as_deref().unwrap().contains(reason), "{b:?}");
+        assert!(h.fake.reads().is_empty());
+        assert!(h.emits.dispatches().is_empty());
+        h.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn schema_mismatch_fails_after_five_retries() {
+    let h = start(
+        config(),
+        10,
+        |w| {
+            w.script
+                .extend(std::iter::repeat_n(Script::SchemaMismatch, 6))
+        },
+        |_| {},
+        None,
+    )
+    .await;
+    let b = h.until_state(BackfillState::Failed).await;
+    assert_eq!(h.fake.reads().len(), 6);
+    assert!(b.error.as_deref().unwrap().contains("schema"), "{b:?}");
+    // Backoff 1 + 2 + 4 + 8 + 16 s between the six reads.
+    let reads = h.fake.reads();
+    assert!(reads[5].1 - reads[0].1 >= Duration::from_secs(31));
+    assert!(h.emits.dispatches().is_empty());
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn source_error_reconnects_and_resumes() {
+    let h = start(
+        config(),
+        10,
+        |w| w.script.extend([Script::Source, Script::Source]),
+        |_| {},
+        None,
+    )
+    .await;
+    let b = h.until_state(BackfillState::Completed).await;
+    assert_eq!(b.rows, 10);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rows_carry_targets_and_read_op() {
+    // Through the reconciler's dispatch: rows are `Op::Read` with the backfill's origin.
+    struct Capture(Mutex<Vec<Change>>);
+    impl Emitter for Capture {
+        fn dispatch(&self, _batch: Vec<Change>) -> EmitFuture {
+            Box::pin(async { Ok(()) })
+        }
+        fn dispatch_as(&self, _writer: &str, batch: Vec<Change>) -> EmitFuture {
+            self.0.lock().unwrap().extend(batch);
+            Box::pin(async { Ok(()) })
+        }
+        fn epoch(&self) -> u64 {
+            7
+        }
+        fn fence(&self, _writers: &[&str]) -> EmitFuture {
+            Box::pin(async { Ok(()) })
+        }
+        fn reset(&self) {}
+    }
+    let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+    let fake = Fake::default();
+    fake.world().keys = vec![1, 2];
+    let reconciler = Arc::new(Reconciler::new(SourceId::from(SOURCE), capture.clone()));
+    fake.reconciler.set(reconciler.clone()).ok().unwrap();
+    let store = Arc::new(MemoryBackfills::new());
+    let id = store
+        .create(NewBackfill {
+            source_id: SourceId::from(SOURCE),
+            namespace: "public".into(),
+            table: "t".into(),
+            filter: None,
+            pipelines: Some(vec!["p".into()]),
+            initial: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    let seeded = Arc::new(SeededSchemas::default());
+    seeded.replace(&[]);
+    let manager = Manager::new(ManagerParts {
+        source_id: SourceId::from(SOURCE),
+        publication: "pub".into(),
+        slot: "slot".into(),
+        store: store.clone(),
+        db: Arc::new(fake.clone()),
+        recovery: Arc::new(IdleRecovery::new(
+            Arc::default(),
+            capture.clone(),
+            reconciler.clone(),
+        )),
+        reconciler,
+        stream_schemas: Arc::default(),
+        seeded,
+        registry: Arc::new(MemorySchemaRegistry::new()),
+        config: config(),
+        recorder: BackfillRecorder::noop(&SourceId::from(SOURCE)),
+    });
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(manager.run(shutdown.clone()));
+    for _ in 0..10_000 {
+        if store.get(&id).await.unwrap().unwrap().state == BackfillState::Completed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    shutdown.cancel();
+    task.await.unwrap();
+    let rows = capture.0.lock().unwrap().clone();
+    assert_eq!(rows.len(), 2);
+    for (row, k) in rows.iter().zip([1i64, 2]) {
+        assert_eq!(row.op, Op::Read);
+        assert_eq!(row.key, Row(vec![Value::Int(k)]));
+        assert_eq!(
+            row.after,
+            Some(Row(vec![Value::Int(k), Value::Int(k * 10)]))
+        );
+        assert_eq!(
+            row.origin,
+            Origin::Backfill {
+                backfill_id: id.clone(),
+                pipelines: Some(vec!["p".into()]),
+            }
+        );
+        assert!(row.txn.is_none() && row.before.is_none() && row.changed_cols.is_none());
+        assert!(row.position.as_backfill().is_some());
+        assert!(row.schema_version > 0, "registered: {row:?}");
+    }
+}
+
+/// A chunk query the server keeps failing the same way (a statement timeout, say) is retried,
+/// shows as the backfill's error while it runs, and fails the backfill on the tenth in a row.
+#[tokio::test(start_paused = true)]
+async fn repeated_server_errors_show_and_fail_after_ten() {
+    let h = start(
+        config(),
+        10,
+        |w| {
+            w.script
+                .extend(std::iter::repeat_n(Script::Database("57014"), 10));
+        },
+        |_| {},
+        None,
+    )
+    .await;
+    until("the first failure noted", || {
+        !h.store.noted.lock().unwrap().is_empty()
+    })
+    .await;
+    let running = h.backfill().await;
+    assert_eq!(running.state, BackfillState::Running);
+    assert!(
+        running
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("statement timeout"),
+        "{running:?}"
+    );
+    let b = h.until_state(BackfillState::Failed).await;
+    assert_eq!(h.fake.reads().len(), 10);
+    let error = b.error.as_deref().unwrap();
+    assert!(
+        error.contains("statement timeout") && error.contains("10 consecutive"),
+        "{error}"
+    );
+    assert!(h.emits.dispatches().is_empty());
+    h.stop().await;
+}
+
+/// Nine failures of one class, then a good chunk: the count starts over, and the last durable
+/// chunk clears the shown error. Failures of different classes do not add up.
+#[tokio::test(start_paused = true)]
+async fn server_error_count_resets_on_success_and_class_change() {
+    let mut script: Vec<Script> = std::iter::repeat_n(Script::Database("57014"), 9).collect();
+    // The first chunk (keys 1..=5) succeeds.
+    script.push(Script::Snapshot("10:20:"));
+    script.extend(std::iter::repeat_n(Script::Database("57014"), 9));
+    script.push(Script::Database("53200"));
+    script.extend(std::iter::repeat_n(Script::Database("57014"), 9));
+    let h = start(config(), 10, |w| w.script.extend(script), |_| {}, None).await;
+    let b = h.until_state(BackfillState::Completed).await;
+    assert_eq!(b.rows, 10);
+    assert_eq!(b.error, None);
+    assert_eq!(h.store.noted.lock().unwrap().len(), 28);
+    h.stop().await;
+}
+
+/// The source being unreachable is not a failure of the backfill: it retries for as long as it
+/// takes (the reader itself waits the outage out), showing the error meanwhile.
+#[tokio::test(start_paused = true)]
+async fn connection_errors_never_fail_the_backfill() {
+    let h = start(
+        config(),
+        5,
+        |w| w.script.extend(std::iter::repeat_n(Script::Source, 15)),
+        |_| {},
+        None,
+    )
+    .await;
+    let b = h.until_state(BackfillState::Completed).await;
+    assert_eq!(b.rows, 5);
+    assert_eq!(h.store.noted.lock().unwrap().len(), 15);
+    h.stop().await;
+}

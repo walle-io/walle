@@ -7,7 +7,7 @@ use etl::{
         ArrayCell, Cell, Date, OldTableRow, PgNumeric, PgTime, PgTimeTz, TableRow, Timestamp,
         UpdatedTableRow,
     },
-    event::{BeginEvent, Event},
+    event::{BeginEvent, Event, UpdateEvent},
     schema::{IdentityType, ReplicatedTableSchema},
 };
 use walle_core::{Change, Op, Origin, Position, Row, SourceId, Txn, Value, schema::Column};
@@ -215,6 +215,53 @@ impl KeyPlan {
     }
 }
 
+/// The key of a full replicated-width row of `schema`, by the same rule as a streamed change's
+/// `key` (so a chunk row and a streamed change of one row share a group key).
+pub(crate) fn key_for(schema: &ReplicatedTableSchema, full_row: &[Cell]) -> Row {
+    pick(full_row, &KeyPlan::of(schema).full)
+}
+
+/// For an update whose old row image shows another key than `new_key` (the converted change's
+/// key), the old key, by the same rule. `None` for every other event, and when the old image is
+/// absent or carries the same key.
+#[cfg(test)]
+fn moved_key(event: &Event, new_key: &Row) -> Option<Row> {
+    let Event::Update(e) = event else {
+        return None;
+    };
+    old_key_if_moved(e, &KeyPlan::of(&e.replicated_table_schema), new_key)
+}
+
+/// The old key of update `e` under `plan` if it differs from `new_key`. pgoutput sends the old key image (`K`) only when the key changed, and the
+/// full old row (`O`) on every update under `REPLICA IDENTITY FULL`; comparing against a full new
+/// row allocates nothing unless the key changed.
+fn old_key_if_moved(e: &UpdateEvent, plan: &KeyPlan, new_key: &Row) -> Option<Row> {
+    let old = e.old_table_row.as_ref()?;
+    let (old_cells, old_positions) = match old {
+        OldTableRow::Full(row) => (row.values(), &plan.full),
+        OldTableRow::Key(row) => (row.values(), &plan.identity),
+    };
+    if let UpdatedTableRow::Full(new) = &e.updated_table_row
+        && old_positions.len() == plan.full.len()
+        && old_positions
+            .iter()
+            .zip(&plan.full)
+            .all(|(&o, &n)| old_cells.get(o) == new.values().get(n))
+    {
+        return None;
+    }
+    let old_key = pick(old_cells, old_positions);
+    (old_key != *new_key).then_some(old_key)
+}
+
+/// The group key `change` would have with `key` instead of its own; `change` is left unchanged.
+pub(crate) fn group_key_with(change: &mut Change, key: Row) -> Bytes {
+    let own = std::mem::replace(&mut change.key, key);
+    let group_key = change.group_key();
+    change.key = own;
+    group_key
+}
+
 fn pick(values: &[Cell], positions: &[usize]) -> Row {
     Row(positions
         .iter()
@@ -286,8 +333,27 @@ pub fn event_to_changes<'a>(
                 (change, schema)
             })
             .collect(),
-        other => row_event_to_change(other, ctx).into_iter().collect(),
+        other => row_event_to_change(other, ctx)
+            .map(|(change, schema, _)| (change, schema))
+            .into_iter()
+            .collect(),
     }
+}
+
+/// Like [`event_to_changes`], appending to `out`; also returns, for an update that moved its row
+/// to another key, the old key (by the same rule as `change.key`).
+pub(crate) fn convert_event<'a>(
+    event: &'a Event,
+    ctx: &ChangeContext,
+    out: &mut Vec<(Change, &'a ReplicatedTableSchema)>,
+) -> Option<Row> {
+    if let Event::Truncate(_) = event {
+        out.extend(event_to_changes(event, ctx));
+        return None;
+    }
+    let (change, schema, moved) = row_event_to_change(event, ctx)?;
+    out.push((change, schema));
+    moved
 }
 
 /// The replicated columns of `schema` (those selected by the `RELATION` mask), in row order, as
@@ -314,10 +380,11 @@ pub fn schema_columns(schema: &ReplicatedTableSchema) -> Vec<Column> {
         .collect()
 }
 
+/// One row event as a change, with the old key if it is an update that moved its row.
 fn row_event_to_change<'a>(
     event: &'a Event,
     ctx: &ChangeContext,
-) -> Option<(Change, &'a ReplicatedTableSchema)> {
+) -> Option<(Change, &'a ReplicatedTableSchema, Option<Row>)> {
     match event {
         Event::Begin(_) | Event::Commit(_) | Event::Relation(_) | Event::Truncate(_) => None,
         Event::Insert(e) => {
@@ -325,20 +392,21 @@ fn row_event_to_change<'a>(
             let mut c = base_change(Op::Insert, schema, e.commit_lsn.into(), e.tx_ordinal, ctx);
             c.key = pick(e.table_row.values(), &KeyPlan::of(schema).full);
             c.after = Some(to_row(&e.table_row));
-            Some((c, schema))
+            Some((c, schema, None))
         }
         Event::Update(e) => {
             let schema = &e.replicated_table_schema;
             let mut c = base_change(Op::Update, schema, e.commit_lsn.into(), e.tx_ordinal, ctx);
+            let plan = KeyPlan::of(schema);
             match &e.updated_table_row {
                 UpdatedTableRow::Full(row) => {
-                    c.key = pick(row.values(), &KeyPlan::of(schema).full);
+                    c.key = pick(row.values(), &plan.full);
                     c.after = Some(to_row(row));
                 }
                 UpdatedTableRow::Partial(partial) => {
                     let missing = partial.missing_column_indexes();
                     let after = expand_partial(partial.total_columns(), partial.values(), missing);
-                    let positions = KeyPlan::of(schema).full;
+                    let positions = &plan.full;
                     c.key = Row(positions
                         .iter()
                         .filter_map(|&i| after.get(i))
@@ -356,7 +424,8 @@ fn row_event_to_change<'a>(
             if let Some(OldTableRow::Full(old)) = &e.old_table_row {
                 c.before = Some(to_row(old));
             }
-            Some((c, schema))
+            let moved = old_key_if_moved(e, &plan, &c.key);
+            Some((c, schema, moved))
         }
         Event::Delete(e) => {
             let schema = &e.replicated_table_schema;
@@ -371,7 +440,7 @@ fn row_event_to_change<'a>(
                 }
                 None => {}
             }
-            Some((c, schema))
+            Some((c, schema, None))
         }
     }
 }
@@ -1005,5 +1074,126 @@ mod tests {
         assert_eq!(one(&event).key, Row(vec![Value::Null, Value::Int(10)]));
         let pairs = event_to_changes(&event, &ctx());
         assert_eq!(schema_columns(pairs[0].1), columns);
+    }
+
+    /// `key_for` over a full row gives the key a streamed change of that row carries, for every
+    /// key rule.
+    #[test]
+    fn key_for_matches_the_streamed_key() {
+        for schema in [
+            identity_schema(true, &["id"]),
+            identity_schema(true, &["email"]),
+            identity_schema(false, &["email"]),
+            identity_schema(true, &["id", "email", "name"]),
+            identity_schema(false, &[]),
+        ] {
+            let insert = one(&Event::Insert(InsertEvent {
+                commit_lsn: PgLsn::from(1),
+                tx_ordinal: 1,
+                replicated_table_schema: schema.clone(),
+                table_row: full_row(),
+            }));
+            assert_eq!(key_for(&schema, full_row().values()), insert.key);
+        }
+    }
+
+    fn update(schema: &ReplicatedTableSchema, new: TableRow, old: Option<OldTableRow>) -> Event {
+        Event::Update(UpdateEvent {
+            commit_lsn: PgLsn::from(2),
+            tx_ordinal: 1,
+            replicated_table_schema: schema.clone(),
+            updated_table_row: UpdatedTableRow::Full(new),
+            old_table_row: old,
+        })
+    }
+
+    fn moved(event: &Event) -> Option<Row> {
+        moved_key(event, &one(event).key)
+    }
+
+    #[test]
+    fn update_with_changed_key_yields_the_old_key() {
+        let pk = identity_schema(true, &["id"]);
+        let new = || {
+            row(vec![
+                Cell::I64(2),
+                Cell::String("a@x".into()),
+                Cell::String("n".into()),
+            ])
+        };
+        // Default identity: pgoutput sends the old key image only when the key changed.
+        let key_image = update(&pk, new(), Some(OldTableRow::Key(row(vec![Cell::I64(1)]))));
+        assert_eq!(moved(&key_image), Some(Row(vec![Value::Int(1)])));
+        // FULL identity: the old image is always sent.
+        let full = identity_schema(true, &["id", "email", "name"]);
+        let changed = update(&full, new(), Some(OldTableRow::Full(full_row())));
+        assert_eq!(moved(&changed), Some(Row(vec![Value::Int(1)])));
+        // Identity columns as the key (no usable primary key).
+        let by_email = identity_schema(false, &["email"]);
+        let renamed = row(vec![
+            Cell::I64(1),
+            Cell::String("b@x".into()),
+            Cell::String("n".into()),
+        ]);
+        let event = update(
+            &by_email,
+            renamed,
+            Some(OldTableRow::Key(row(vec![Cell::String("a@x".into())]))),
+        );
+        assert_eq!(moved(&event), Some(Row(vec![Value::Text("a@x".into())])));
+    }
+
+    #[test]
+    fn update_with_same_key_or_no_old_image_yields_none() {
+        let full = identity_schema(true, &["id", "email", "name"]);
+        let renamed = row(vec![
+            Cell::I64(1),
+            Cell::String("a@x".into()),
+            Cell::String("m".into()),
+        ]);
+        assert_eq!(
+            moved(&update(&full, renamed, Some(OldTableRow::Full(full_row())))),
+            None
+        );
+        let pk = identity_schema(true, &["id"]);
+        assert_eq!(moved(&update(&pk, full_row(), None)), None);
+        assert_eq!(
+            moved(&update(
+                &pk,
+                full_row(),
+                Some(OldTableRow::Key(row(vec![Cell::I64(1)])))
+            )),
+            None
+        );
+        let insert = Event::Insert(InsertEvent {
+            commit_lsn: PgLsn::from(1),
+            tx_ordinal: 1,
+            replicated_table_schema: pk,
+            table_row: full_row(),
+        });
+        assert_eq!(moved(&insert), None);
+    }
+
+    /// The old key's group key is the one a change (a chunk row, say) of that key has.
+    #[test]
+    fn group_key_with_encodes_like_a_change_of_that_key() {
+        let schema = identity_schema(true, &["id"]);
+        let event = update(
+            &schema,
+            row(vec![Cell::I64(2), Cell::Null, Cell::Null]),
+            Some(OldTableRow::Key(row(vec![Cell::I64(1)]))),
+        );
+        let mut change = one(&event);
+        let new_group = change.group_key();
+        let old = moved_key(&event, &change.key).unwrap();
+        let old_group = group_key_with(&mut change, old);
+        assert_eq!(change.group_key(), new_group, "the change keeps its key");
+        let of_old_row = one(&Event::Insert(InsertEvent {
+            commit_lsn: PgLsn::from(1),
+            tx_ordinal: 1,
+            replicated_table_schema: schema,
+            table_row: full_row(),
+        }));
+        assert_eq!(old_group, of_old_row.group_key());
     }
 }

@@ -26,7 +26,8 @@ use tracing_subscriber::registry::LookupSpan;
 
 pub use config::{OtlpConfig, OtlpProtocol, PrometheusConfig, TelemetryConfig, TraceConfig};
 pub use instruments::{
-    BATCH_EVENT_BOUNDARIES, LATENCY_BOUNDARIES, LogMetrics, SourceMetrics, WorkerMetrics,
+    BATCH_EVENT_BOUNDARIES, BackfillMetrics, LATENCY_BOUNDARIES, LogMetrics, SourceMetrics,
+    WorkerMetrics,
 };
 pub use metered_log::MeteredLog;
 

@@ -1,0 +1,648 @@
+//! `walle backfill`: operator commands over a source's table backfills.
+//!
+//! [`run_backfill`] works against any [`BackfillStore`] and writes to any [`Write`], so it is
+//! testable without a database or a terminal. [`connect_and_run_backfill`] is the thin production
+//! wrapper. The commands only record intent in the system DB; the source's reader picks a backfill
+//! up (or stops a cancelled one) within a poll interval. Nothing here connects to the source.
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::io::Write;
+use std::time::{Duration, UNIX_EPOCH};
+
+use walle_core::SourceId;
+use walle_core::backfill::{Backfill, BackfillError, BackfillState, BackfillStore, NewBackfill};
+use walle_log_sql::PgBackfills;
+
+use crate::config::Config;
+
+/// `walle backfill <action>`, as parsed.
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
+pub struct BackfillArgs {
+    #[command(subcommand)]
+    pub action: BackfillAction,
+}
+
+#[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum BackfillAction {
+    /// Copy tables of a source to its pipelines as `read` changes: one backfill per table.
+    Start {
+        /// Id of the source (as in the config).
+        #[arg(long)]
+        source: String,
+        /// Table to copy, as `schema.table`; repeatable. It must be published and have a primary
+        /// key, or its backfill fails with the reason.
+        #[arg(long, num_args = 1.., required = true)]
+        table: Vec<String>,
+        /// SQL boolean expression restricting the copied rows (checked by the reader).
+        #[arg(long)]
+        filter: Option<String>,
+        /// Deliver only to this pipeline (of the source); repeatable. Default: every pipeline.
+        #[arg(long, num_args = 1..)]
+        pipeline: Vec<String>,
+    },
+    /// Show backfills, in id order.
+    List {
+        /// Only this source's.
+        #[arg(long)]
+        source: Option<String>,
+        /// Only backfills in this state; repeatable.
+        #[arg(long, value_enum, num_args = 1..)]
+        state: Vec<StateArg>,
+        /// Print one JSON array.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one backfill with its progress.
+    Status {
+        id: String,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop a pending or running backfill. Rows already copied stay delivered.
+    Cancel { id: String },
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateArg {
+    Pending,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+impl From<StateArg> for BackfillState {
+    fn from(s: StateArg) -> Self {
+        match s {
+            StateArg::Pending => Self::Pending,
+            StateArg::Running => Self::Running,
+            StateArg::Completed => Self::Completed,
+            StateArg::Cancelled => Self::Cancelled,
+            StateArg::Failed => Self::Failed,
+        }
+    }
+}
+
+/// What the commands need to know about a configured source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceInfo {
+    pub id: String,
+    /// Ids of the pipelines reading the source.
+    pub pipelines: Vec<String>,
+}
+
+impl SourceInfo {
+    pub fn from_config(config: &Config) -> Vec<SourceInfo> {
+        config
+            .sources
+            .iter()
+            .map(|s| SourceInfo {
+                id: s.id.clone(),
+                pipelines: config
+                    .pipelines
+                    .iter()
+                    .filter(|p| p.source == s.id)
+                    .map(|p| p.id.clone())
+                    .collect(),
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BackfillCliError {
+    #[error("unknown source {0:?}")]
+    UnknownSource(String),
+    #[error("pipeline {pipeline:?} does not read source {source_id:?}")]
+    UnknownPipeline { pipeline: String, source_id: String },
+    #[error("table {0:?}: expected schema.table")]
+    BadTable(String),
+    #[error("table {0:?} is given more than once")]
+    DuplicateTable(String),
+    #[error(transparent)]
+    Store(#[from] BackfillError),
+    #[error("cannot write output: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("cannot encode output: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Connect to the config's system DB and run `action` against it.
+pub async fn connect_and_run_backfill(
+    config: &Config,
+    action: BackfillAction,
+    out: &mut dyn Write,
+) -> Result<(), BackfillCliError> {
+    let store = PgBackfills::connect(&config.system_db).await?;
+    run_backfill(&store, &SourceInfo::from_config(config), action, out).await
+}
+
+/// Run `action` against `store`; `sources` are the configured sources.
+pub async fn run_backfill(
+    store: &dyn BackfillStore,
+    sources: &[SourceInfo],
+    action: BackfillAction,
+    out: &mut dyn Write,
+) -> Result<(), BackfillCliError> {
+    match action {
+        BackfillAction::Start {
+            source,
+            table,
+            filter,
+            pipeline,
+        } => {
+            let info = sources
+                .iter()
+                .find(|s| s.id == source)
+                .ok_or_else(|| BackfillCliError::UnknownSource(source.clone()))?;
+            for p in &pipeline {
+                if !info.pipelines.contains(p) {
+                    return Err(BackfillCliError::UnknownPipeline {
+                        pipeline: p.clone(),
+                        source_id: source.clone(),
+                    });
+                }
+            }
+            // All inputs are checked before the first backfill is created.
+            let mut seen = HashSet::new();
+            let mut parsed = Vec::with_capacity(table.len());
+            for t in &table {
+                let (namespace, name) = parse_table(t)?;
+                if !seen.insert((namespace, name)) {
+                    return Err(BackfillCliError::DuplicateTable(t.clone()));
+                }
+                parsed.push((namespace, name));
+            }
+            let pipelines = (!pipeline.is_empty()).then_some(pipeline.clone());
+            for (namespace, name) in parsed {
+                let created = store
+                    .create(NewBackfill {
+                        source_id: SourceId(source.clone()),
+                        namespace: namespace.to_owned(),
+                        table: name.to_owned(),
+                        filter: filter.clone(),
+                        pipelines: pipelines.clone(),
+                        initial: None,
+                    })
+                    .await?;
+                writeln!(
+                    out,
+                    "{}\t{}.{}\t{}",
+                    created.id,
+                    created.namespace,
+                    created.table,
+                    state_name(created.state)
+                )?;
+            }
+        }
+        BackfillAction::List {
+            source,
+            state,
+            json,
+        } => {
+            if let Some(source) = &source
+                && !sources.iter().any(|s| s.id == *source)
+            {
+                return Err(BackfillCliError::UnknownSource(source.clone()));
+            }
+            let states: Vec<BackfillState> = state.into_iter().map(Into::into).collect();
+            let source_id = source.map(SourceId);
+            let backfills = store.list(source_id.as_ref(), &states).await?;
+            if json {
+                let items: Vec<_> = backfills.iter().map(to_json).collect();
+                writeln!(out, "{}", serde_json::to_string(&items)?)?;
+            } else {
+                for b in &backfills {
+                    writeln!(
+                        out,
+                        "{}\t{}\t{}.{}\t{}\t{}",
+                        b.id,
+                        b.source_id,
+                        b.namespace,
+                        b.table,
+                        state_name(b.state),
+                        b.rows
+                    )?;
+                }
+            }
+        }
+        BackfillAction::Status { id, json } => {
+            let backfill = store
+                .get(&id)
+                .await?
+                .ok_or(BackfillError::NotFound(id.clone()))?;
+            if json {
+                writeln!(out, "{}", serde_json::to_string(&to_json(&backfill))?)?;
+            } else {
+                out.write_all(describe(&backfill).as_bytes())?;
+            }
+        }
+        BackfillAction::Cancel { id } => {
+            let cancelled = store.cancel(&id).await?;
+            writeln!(out, "{}\t{}", cancelled.id, state_name(cancelled.state))?;
+        }
+    }
+    Ok(())
+}
+
+/// `schema.table`, both parts non-empty and without further dots. Quoted identifiers are not
+/// supported: the names are matched against the catalog as given.
+fn parse_table(text: &str) -> Result<(&str, &str), BackfillCliError> {
+    match text.split_once('.') {
+        Some((namespace, table))
+            if !namespace.is_empty() && !table.is_empty() && !table.contains('.') =>
+        {
+            Ok((namespace, table))
+        }
+        _ => Err(BackfillCliError::BadTable(text.to_owned())),
+    }
+}
+
+fn state_name(state: BackfillState) -> &'static str {
+    match state {
+        BackfillState::Pending => "pending",
+        BackfillState::Running => "running",
+        BackfillState::Completed => "completed",
+        BackfillState::Cancelled => "cancelled",
+        BackfillState::Failed => "failed",
+    }
+}
+
+/// Percent of the estimate copied, once known. The estimate is the planner's (`reltuples`), so a
+/// running backfill is capped at 100.
+fn progress_percent(b: &Backfill) -> Option<f64> {
+    if b.state == BackfillState::Completed {
+        return Some(100.0);
+    }
+    let estimate = b.estimated_rows.filter(|e| *e > 0)?;
+    #[expect(clippy::cast_precision_loss, reason = "a display percentage")]
+    Some((b.rows as f64 * 100.0 / estimate as f64).min(100.0))
+}
+
+fn rfc3339(micros: i64) -> String {
+    let micros = u64::try_from(micros).unwrap_or_default();
+    humantime::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_micros(micros)).to_string()
+}
+
+fn describe(b: &Backfill) -> String {
+    let mut s = String::new();
+    let mut line = |key: &str, value: String| {
+        let _ = writeln!(s, "{key}: {value}");
+    };
+    line("id", b.id.clone());
+    line("source", b.source_id.to_string());
+    line("table", format!("{}.{}", b.namespace, b.table));
+    line("state", state_name(b.state).to_owned());
+    line("filter", b.filter.clone().unwrap_or_else(|| "none".into()));
+    line(
+        "pipelines",
+        b.pipelines
+            .as_ref()
+            .map_or_else(|| "all".to_owned(), |p| p.join(", ")),
+    );
+    line("initial", b.initial.clone().unwrap_or_else(|| "no".into()));
+    line("rows", b.rows.to_string());
+    line("chunks", b.chunks.to_string());
+    line("evicted", b.evicted.to_string());
+    line(
+        "estimated_rows",
+        b.estimated_rows
+            .map_or_else(|| "unknown".to_owned(), |e| e.to_string()),
+    );
+    line(
+        "progress",
+        progress_percent(b).map_or_else(|| "unknown".to_owned(), |p| format!("{p:.1}%")),
+    );
+    line(
+        "cursor",
+        b.cursor
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), |c| serde_json::json!(c).to_string()),
+    );
+    if let Some(error) = &b.error {
+        line("error", error.clone());
+    }
+    line("created", rfc3339(b.created_at));
+    line("updated", rfc3339(b.updated_at));
+    if let Some(finished) = b.finished_at {
+        line("finished", rfc3339(finished));
+    }
+    s
+}
+
+fn to_json(b: &Backfill) -> serde_json::Value {
+    serde_json::json!({
+        "id": b.id,
+        "source": b.source_id.to_string(),
+        "namespace": b.namespace,
+        "table": b.table,
+        "filter": b.filter,
+        "pipelines": b.pipelines,
+        "initial": b.initial,
+        "state": state_name(b.state),
+        "cursor": b.cursor,
+        "rows": b.rows,
+        "chunks": b.chunks,
+        "evicted": b.evicted,
+        "estimated_rows": b.estimated_rows,
+        "progress_percent": progress_percent(b),
+        "error": b.error,
+        "created_at": b.created_at,
+        "updated_at": b.updated_at,
+        "finished_at": b.finished_at,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use walle_core::backfill::ChunkDone;
+    use walle_testkit::MemoryBackfills;
+
+    fn sources() -> Vec<SourceInfo> {
+        vec![
+            SourceInfo {
+                id: "pg".into(),
+                pipelines: vec!["p1".into(), "p2".into()],
+            },
+            SourceInfo {
+                id: "other".into(),
+                pipelines: vec!["q".into()],
+            },
+        ]
+    }
+
+    fn start(tables: &[&str]) -> BackfillAction {
+        BackfillAction::Start {
+            source: "pg".into(),
+            table: tables.iter().map(|t| (*t).to_owned()).collect(),
+            filter: None,
+            pipeline: Vec::new(),
+        }
+    }
+
+    async fn run(store: &MemoryBackfills, action: BackfillAction) -> String {
+        let mut out = Vec::new();
+        run_backfill(store, &sources(), action, &mut out)
+            .await
+            .expect("command succeeds");
+        String::from_utf8(out).unwrap()
+    }
+
+    async fn fails(store: &MemoryBackfills, action: BackfillAction) -> BackfillCliError {
+        let mut out = Vec::new();
+        run_backfill(store, &sources(), action, &mut out)
+            .await
+            .expect_err("command fails")
+    }
+
+    #[tokio::test]
+    async fn start_creates_one_per_table_and_prints_ids() {
+        let store = MemoryBackfills::new();
+        let out = run(
+            &store,
+            BackfillAction::Start {
+                source: "pg".into(),
+                table: vec!["public.orders".into(), "sales.items".into()],
+                filter: Some("id > 5".into()),
+                pipeline: vec!["p2".into()],
+            },
+        )
+        .await;
+        assert_eq!(
+            out,
+            "bf-1\tpublic.orders\tpending\nbf-2\tsales.items\tpending\n"
+        );
+        let all = store.list(None, &[]).await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].namespace, "sales");
+        assert_eq!(all[1].table, "items");
+        assert_eq!(all[1].filter.as_deref(), Some("id > 5"));
+        assert_eq!(all[1].pipelines, Some(vec!["p2".to_owned()]));
+        assert_eq!(all[1].initial, None);
+        assert_eq!(all[1].source_id, SourceId::from("pg"));
+    }
+
+    #[tokio::test]
+    async fn start_without_pipeline_targets_every_pipeline() {
+        let store = MemoryBackfills::new();
+        run(&store, start(&["public.orders"])).await;
+        assert_eq!(store.get("bf-1").await.unwrap().unwrap().pipelines, None);
+    }
+
+    #[tokio::test]
+    async fn start_rejects_unknown_source() {
+        let store = MemoryBackfills::new();
+        let action = BackfillAction::Start {
+            source: "nope".into(),
+            table: vec!["public.t".into()],
+            filter: None,
+            pipeline: Vec::new(),
+        };
+        assert!(matches!(
+            fails(&store, action).await,
+            BackfillCliError::UnknownSource(s) if s == "nope"
+        ));
+        assert!(store.list(None, &[]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_rejects_unknown_pipeline_target() {
+        let store = MemoryBackfills::new();
+        // `q` exists, but reads another source.
+        for bad in ["ghost", "q"] {
+            let action = BackfillAction::Start {
+                source: "pg".into(),
+                table: vec!["public.t".into()],
+                filter: None,
+                pipeline: vec!["p1".into(), bad.into()],
+            };
+            assert!(matches!(
+                fails(&store, action).await,
+                BackfillCliError::UnknownPipeline { pipeline, .. } if pipeline == bad
+            ));
+        }
+        assert!(store.list(None, &[]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_rejects_bad_table_names_before_creating_any() {
+        let store = MemoryBackfills::new();
+        for bad in ["orders", ".orders", "public.", "a.b.c", ""] {
+            let err = fails(&store, start(&["public.ok", bad])).await;
+            assert!(
+                matches!(err, BackfillCliError::BadTable(t) if t == bad),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            fails(&store, start(&["public.a", "public.a"])).await,
+            BackfillCliError::DuplicateTable(_)
+        ));
+        assert!(store.list(None, &[]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn status_prints_progress() {
+        let store = MemoryBackfills::new();
+        run(&store, start(&["public.orders"])).await;
+        store.start("bf-1", Some(200)).await.unwrap();
+        store
+            .chunk_done(
+                "bf-1",
+                ChunkDone {
+                    cursor: vec![Some("50".into())],
+                    rows: 50,
+                    evicted: 3,
+                    last: false,
+                },
+            )
+            .await
+            .unwrap();
+        let out = run(
+            &store,
+            BackfillAction::Status {
+                id: "bf-1".into(),
+                json: false,
+            },
+        )
+        .await;
+        for expected in [
+            "id: bf-1\n",
+            "source: pg\n",
+            "table: public.orders\n",
+            "state: running\n",
+            "rows: 50\n",
+            "chunks: 1\n",
+            "evicted: 3\n",
+            "estimated_rows: 200\n",
+            "progress: 25.0%\n",
+            "cursor: [\"50\"]\n",
+            "pipelines: all\n",
+        ] {
+            assert!(out.contains(expected), "missing {expected:?} in\n{out}");
+        }
+        assert!(!out.contains("error:"), "{out}");
+        assert!(!out.contains("finished:"), "{out}");
+
+        let json = run(
+            &store,
+            BackfillAction::Status {
+                id: "bf-1".into(),
+                json: true,
+            },
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["progress_percent"], 25.0);
+        assert_eq!(v["state"], "running");
+    }
+
+    #[tokio::test]
+    async fn status_of_failed_backfill_shows_the_error_and_unknown_id_is_an_error() {
+        let store = MemoryBackfills::new();
+        run(&store, start(&["public.orders"])).await;
+        store.fail("bf-1", "no primary key").await.unwrap();
+        let out = run(
+            &store,
+            BackfillAction::Status {
+                id: "bf-1".into(),
+                json: false,
+            },
+        )
+        .await;
+        assert!(out.contains("state: failed\n"), "{out}");
+        assert!(out.contains("error: no primary key\n"), "{out}");
+        assert!(out.contains("progress: unknown\n"), "{out}");
+        assert!(out.contains("finished: "), "{out}");
+        assert!(matches!(
+            fails(
+                &store,
+                BackfillAction::Status {
+                    id: "bf-9".into(),
+                    json: false
+                }
+            )
+            .await,
+            BackfillCliError::Store(BackfillError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancel_of_finished_backfill_is_an_error() {
+        let store = MemoryBackfills::new();
+        run(&store, start(&["public.a", "public.b"])).await;
+        let out = run(&store, BackfillAction::Cancel { id: "bf-1".into() }).await;
+        assert_eq!(out, "bf-1\tcancelled\n");
+        // Already terminal: cancelled, and failed.
+        store.fail("bf-2", "boom").await.unwrap();
+        for id in ["bf-1", "bf-2"] {
+            assert!(matches!(
+                fails(&store, BackfillAction::Cancel { id: id.into() }).await,
+                BackfillCliError::Store(BackfillError::InvalidTransition { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn list_filters_and_json_is_an_array() {
+        let store = MemoryBackfills::new();
+        run(&store, start(&["public.a", "public.b"])).await;
+        store.cancel("bf-2").await.unwrap();
+
+        let all = run(
+            &store,
+            BackfillAction::List {
+                source: Some("pg".into()),
+                state: Vec::new(),
+                json: false,
+            },
+        )
+        .await;
+        assert_eq!(
+            all,
+            "bf-1\tpg\tpublic.a\tpending\t0\nbf-2\tpg\tpublic.b\tcancelled\t0\n"
+        );
+
+        let json = run(
+            &store,
+            BackfillAction::List {
+                source: None,
+                state: vec![StateArg::Pending, StateArg::Failed],
+                json: true,
+            },
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let items = v.as_array().expect("an array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "bf-1");
+        assert_eq!(items[0]["state"], "pending");
+
+        let empty = run(
+            &store,
+            BackfillAction::List {
+                source: None,
+                state: vec![StateArg::Completed],
+                json: true,
+            },
+        )
+        .await;
+        assert_eq!(empty, "[]\n");
+
+        assert!(matches!(
+            fails(
+                &store,
+                BackfillAction::List {
+                    source: Some("nope".into()),
+                    state: Vec::new(),
+                    json: false
+                }
+            )
+            .await,
+            BackfillCliError::UnknownSource(_)
+        ));
+    }
+}
