@@ -1116,3 +1116,82 @@ or source load; tables without a primary key; byte-based chunk sizing; the manag
 stream-frontier hook for idle sources (an upstream etl change); re-reading evicted keys in a follow-up
 point chunk (an evicted key now gets only what the stream carries, so under the default replica identity
 an unchanged TOASTed column never reaches the sink from the backfill).
+
+## Kafka sink (plan 5a, 2026-11-27)
+
+Plan: `docs/superpowers/plans/2026-11-27-kafka-sink.md` (research findings, record shape and error classes
+are there; its "Plan 5b: exactly_once" is the protocol the next plan implements, do not re-derive it).
+User-facing: README "Kafka sink" and "Known limitations" → Kafka sink.
+
+**Design.**
+- Crate `walle-sink-kafka` (`crates/sinks/kafka`), registered by the binary behind the default-on `kafka`
+  feature. One `rdkafka` 0.40.0 `FutureProducer` per pipeline (librdkafka 2.16.0, built from source;
+  `libz-static`, `ssl-vendored`, `zstd`). Chosen because the pure-Rust clients (`rskafka`, `kafka`, `samsa`)
+  have no idempotent producer or transactions, which `exactly_once` needs in 5b.
+- `deliver` enqueues the whole batch in log order, awaiting the oldest delivery on a full local queue, then
+  awaits every delivery report and returns per-change outcomes (`per_message_outcome: true`), so the
+  worker's per-key parking applies unchanged. After the first failed change of a key, later changes of that
+  key in the call are reported retryable even if Kafka took them (they can then appear twice).
+- Record: value is the payload-v1 JSON change (a delete is a normal record, no null tombstone); key is the
+  walle group key bytes (equal walle key, equal partition); headers `walle-idempotency-key`,
+  `walle-schema-version`, `walle-op`, `walle-origin`, `walle-backfill-id`, `walle-source`,
+  `walle-payload-version`, and `traceparent` inside a sampled trace.
+- Topic is a template (`{source}`, `{namespace}`, `{table}`); a rendered name that breaks Kafka's rule goes
+  to the DLQ. Errors: fatal ones (too large, invalid topic, authorization, policy) go to the DLQ, the rest
+  are retryable. A fatal producer state makes the call retryable and rebuilds the producer before the next.
+- `acks: all` turns on the idempotent producer; `acks: leader` turns it off and uses one request in flight.
+  `message_timeout_ms` defaults to 30 s (librdkafka's 5 min would hold a partition through an outage).
+- Test support: `walle_testkit::kafka` (`KafkaContainer`, image `apache/kafka-native:4.3.2`, with restart,
+  env overrides and SASL variants).
+
+**5b (its own plan):** `TransactionalSink` in core, the worker's `exactly_once` path, parking-store support
+for exactly-once redelivery, the Kafka transactional implementation. Validation still rejects
+`exactly_once` for every sink. Not supported yet: MSK IAM, GSSAPI, null-value tombstones, other key formats,
+client statistics as metrics.
+
+**Suites** (ignored, Docker). Wall time per test, run alone on PG 17 (container start included; Apple M2
+Pro, Docker Desktop). `crates/sinks/kafka/tests/kafka.rs` (14 tests, 14-17 s in parallel):
+
+| test | time |
+|---|---|
+| `batch_larger_than_local_queue_is_delivered` | 2.7 s |
+| `broker_outage_is_retryable_then_recovers` | 10.8 s |
+| `conformance` | 1.6 s |
+| `delivers_again_after_broker_restart` | 4.3 s |
+| `enqueue_rejected_change_makes_later_change_of_key_retryable` | 6.8 s |
+| `every_codec_round_trips` | 8.0 s |
+| `illegal_topic_change_fails_alone` | 1.7 s |
+| `overlapping_restarts_keep_each_producer_on_its_broker` | 8.7 s |
+| `per_key_order_on_one_partition` | 1.9 s |
+| `record_shape` | 2.3 s |
+| `sasl_plain_authenticates` | 5.8 s |
+| `template_routes_per_table` | 1.4 s |
+| `traceparent_header_inside_sampled_span` | 3.7 s |
+| `unknown_topic_without_auto_create_is_retryable` | 11.2 s |
+
+E2E (`crates/bin/walle/tests/e2e.rs`): `e2e_kafka_at_least_once_keeps_per_key_order` 8.8 s,
+`e2e_kafka_outage_parks_and_recovers_in_order` 11.8 s, `e2e_kafka_at_most_once_smoke` 7.4 s. The e2e
+binary is now 30 tests (51-52 s in parallel).
+
+At `32d3b96`: `just ci` is green and `cargo check -p walle --no-default-features` builds.
+`cargo test --workspace --no-fail-fast -- --ignored` has 169 tests (e2e 30, bench 1, log-sql backfills 10 /
+conformance 42 / parking 28 / schemas 15, sink-kafka 14, source-postgres 5 + 14 + 4 + 6). It passed 169/169 on
+PG 17 and on PG 15. On PG 19 two full runs each passed 168/169. The failing test was different each time
+(`transitions_follow_the_state_machine`, then `e2e_drop_column_with_unacked_changes_survives_restart`), both
+failed with the same harness panic in `walle_testkit::pg` (`mapped postgres port: PortNotExposed` right after
+the Postgres container started), and each passed 3/3 when run alone. That is a Postgres testkit flake under
+parallel container starts, not a Kafka sink failure; it is not fixed yet.
+
+**Restart-test flake (fixed, harness only).** `broker_outage_is_retryable_then_recovers` and
+`delivers_again_after_broker_restart` failed in about 1 of 4-10 runs when they ran together: a record
+`deliver` acknowledged was missing from the topic. Cause: `KafkaContainer::stop/restart` stopped the
+container, which released its bridge IP; the other test's container, restarting meanwhile, took that IP
+(Docker hands out the lowest free one), and Docker Desktop's port forwarding then routed the reconnecting
+producer to the *other* broker. The brokers are indistinguishable (node id 1, same default cluster id,
+auto-create on), so that broker auto-created the topic and acknowledged the records (`docker logs` showed
+`Created log for partition restart-0` on the outage test's broker after the restart). Not a sink bug:
+`deliver` reported what a broker acknowledged. Fix: the container's command is a small supervisor, and
+`stop`/`restart` stop and start the broker process inside a container that keeps running, so the IP and
+port mapping never change. Regression test: `overlapping_restarts_keep_each_producer_on_its_broker`
+(failed 3/3 before the fix). Also, broker host ports now come from an in-process allocator below the
+ephemeral ranges: `bind(:0)` ports were sometimes taken before Docker bound them ("address already in use").

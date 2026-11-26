@@ -313,8 +313,8 @@ A sampled batch is the root span `walle.source.batch` (`source`, `events`), with
 (`partition`, `changes`) as a child. Each change of the batch carries the batch's W3C
 `traceparent` through the log, and the worker continues it: one sink call is a `walle.deliver`
 span (`pipeline`, `changes`) whose parent is the first traced change of the call and which links
-the other traces it carries. The webhook sink forwards the `traceparent` header to the receiver.
-Unsampled batches cost one check each.
+the other traces it carries. The webhook sink forwards the `traceparent` header to the receiver;
+the Kafka sink sets it as a record header. Unsampled batches cost one check each.
 
 ### Prometheus
 
@@ -511,6 +511,15 @@ your own load with `walle-bench`.
   trails further behind the stream. After a crash or a failed append those batches are re-read
   from the slot and replayed (the log drops the ones it already holds). The default `1` has no
   such staleness.
+- **Kafka sink.** See "Kafka sink" below.
+  - No `exactly_once` yet (planned; `delivery: exactly_once` is rejected for every sink).
+  - A later change of a key whose earlier change failed can reach Kafka twice (record-level
+    errors, or a fatal idempotent-producer state): once before and once after the earlier one's
+    redelivery. Consumers drop duplicates by `walle-idempotency-key`.
+  - No AWS MSK IAM and no GSSAPI (Kerberos) authentication.
+  - A change whose rendered topic name breaks Kafka's rule goes to the dead-letter queue.
+  - Values are JSON only (no Avro, Protobuf or schema registry), and keys are walle's opaque
+    binary encoding.
 
 ## Webhook sink
 
@@ -543,11 +552,165 @@ positional names `"1"`, `"2"`, ... and a warning logged once per table.
 
 The stdout sink prints one such change object per line (without the `version`/`changes` wrapper).
 
+## Kafka sink
+
+`kind: kafka` produces one Kafka record per change, through librdkafka (the binary's default
+`kafka` feature):
+
+```yaml
+pipelines:
+  - id: users-to-kafka
+    source: main
+    sink:
+      kind: kafka
+      config:
+        brokers: "kafka-1:9092,kafka-2:9092"
+        topic: "cdc.{source}.{namespace}.{table}"
+        security:
+          sasl: { mechanism: scram_sha_512, username: walle, password: "${KAFKA_PASSWORD}" }
+```
+
+`delivery` is `at_least_once` (default) or `at_most_once`. `exactly_once` (transactional
+produce, read with `isolation.level=read_committed`) is planned and rejected for now. Outcomes are
+per change: one failed record does not fail the rest of the batch.
+
+### Records
+
+- **Value**: the change object (JSON), the same object the stdout sink prints and the webhook
+  sink sends as an element of `changes` (see "Webhook sink" below). A delete is an ordinary record
+  with `op: delete`, not a null-value tombstone.
+- **Key**: the change's walle group key: source, namespace, table and primary key in walle's
+  canonical, versioned binary encoding. Treat it as opaque bytes. Equal walle keys give equal
+  Kafka keys, so every change of a row lands in one Kafka partition. The default partitioner
+  `murmur2_random` is the Java client's, so other producers keyed by the same bytes pick the same
+  partition.
+- **Headers** on every record:
+
+| header | value |
+|---|---|
+| `walle-idempotency-key` | 32 lowercase hex characters, the change's `idempotency_key`; identical on every redelivery |
+| `walle-schema-version` | the change's `schema_version`, in decimal |
+| `walle-op` | the change's `op` (`insert`, `update`, `delete`, `truncate`, `message`, `read`) |
+| `walle-origin` | `stream` or `backfill` |
+| `walle-backfill-id` | the backfill's id; only on backfill rows |
+| `walle-source` | the source id |
+| `walle-payload-version` | `1`; the version of the value's shape |
+| `traceparent` | W3C trace context; only when the delivery is traced (see "Traces") |
+
+### Topics
+
+`topic` is a template. `{source}`, `{namespace}` and `{table}` are replaced by the change's
+source id, schema and table; `{{` and `}}` are literal braces. A template without placeholders is
+one static topic. An unknown placeholder or an unbalanced brace stops walle at startup.
+
+A topic name must be 1 to 249 characters from `[A-Za-z0-9._-]`, and not `.` or `..` (Kafka's
+rule). A static topic that breaks the rule stops walle at startup. A change whose rendered
+topic breaks it (say, a table name with a space) fails as fatal: it goes to the dead-letter queue
+with an error naming the topic, and other changes keep flowing. walle does not create topics: the
+cluster's `auto.create.topics.enable` or the operator does. Until a topic exists, its changes fail
+as retryable and are parked.
+
+### Config
+
+| field | values | default | librdkafka property |
+|---|---|---|---|
+| `brokers` | `"h1:9092,h2:9092"` or a list of strings; not empty | required | `bootstrap.servers` |
+| `topic` | template (see above) | required | |
+| `client_id` | string | `walle` | `client.id` |
+| `acks` | `all` or `leader` | `all` | `acks` (`all` / `1`), `enable.idempotence` |
+| `compression` | `none`, `gzip`, `snappy`, `lz4`, `zstd` | `lz4` | `compression.codec` |
+| `compression_level` | gzip 0-9, lz4 0-12, zstd 1-22; not allowed with `none` or `snappy` | the codec's default | `compression.level` |
+| `linger_ms` | 0-900000 | `5` | `linger.ms` |
+| `batch_size` | bytes, 1-2147483647 | `1000000` | `batch.size` |
+| `batch_num_messages` | 1-1000000 | `10000` | `batch.num.messages` |
+| `message_timeout_ms` | 1-2147483647; greater than `linger_ms` | `30000` | `message.timeout.ms` |
+| `request_timeout_ms` | 1-900000 | `30000` | `request.timeout.ms` |
+| `message_max_bytes` | 1000-1000000000; keep it at or below the topic's `max.message.bytes` (see [Ordering and failures](#ordering-and-failures)) | `1000000` | `message.max.bytes` |
+| `max_in_flight` | 1-5 with `acks: all`; always 1 with `leader` | `5` | `max.in.flight.requests.per.connection` |
+| `queue_max_messages` | 1-2147483647 | `100000` | `queue.buffering.max.messages` |
+| `queue_max_kbytes` | 1-2147483647; must hold one `message_max_bytes` record | `1048576` | `queue.buffering.max.kbytes` |
+| `partitioner` | `murmur2_random`, `murmur2`, `consistent_random`, `consistent`, `fnv1a_random`, `fnv1a` | `murmur2_random` | `partitioner` |
+| `security.protocol` | `plaintext`, `ssl`, `sasl_plaintext`, `sasl_ssl` | `plaintext`; without an explicit `protocol`, `sasl_ssl` whenever `sasl` is set (with or without `tls`), `ssl` when only `tls` is set | `security.protocol` |
+| `security.sasl` | `{ mechanism: plain \| scram_sha_256 \| scram_sha_512, username, password }` | none | `sasl.mechanism`, `sasl.username`, `sasl.password` |
+| `security.tls` | `{ ca_file, cert_file, key_file, key_password, verify_hostname }`, all optional; `verify_hostname` defaults to `true` | none | `ssl.ca.location` (`probe`, the system's CA store, without `ca_file`), `ssl.certificate.location`, `ssl.key.location`, `ssl.key.password`, `ssl.endpoint.identification.algorithm` (`https` / `none`) |
+| `properties` | map of librdkafka property to string, applied last | `{}` | as given |
+
+- `acks: all` turns on the idempotent producer: retries inside librdkafka neither duplicate nor
+  reorder records of a partition. `acks: leader` turns it off and sends one request at a time per
+  connection, so retries cannot reorder a partition either; a leader failover can lose
+  acknowledged records. There is no `acks: none`: use `delivery: at_most_once` for that trade.
+- `message_timeout_ms` is how long a record may wait for the cluster before it fails (retryable):
+  then walle parks it and retries it under `on_failure`. librdkafka's own default of 5 minutes
+  would hold a partition that long in an outage.
+- `properties` cannot set what walle owns: a key that a typed field sets (listed above, plus the
+  aliases `metadata.broker.list`, `queue.buffering.max.ms`, `delivery.timeout.ms`,
+  `max.in.flight`, `compression.type`, `request.required.acks`), `transactional.id`,
+  `queuing.strategy` (`lifo` would reorder a key's records), any `sasl.*` key, any `ssl.*` key
+  when `security.tls` is set, and any other key walle sets for this config (such as
+  `ssl.ca.location` and `ssl.endpoint.identification.algorithm` with protocol `ssl` and no `tls`
+  block). Each of these is also owned in its `topic.` form (`topic.partitioner`, `topic.acks`),
+  which librdkafka applies to the topic config as the bare key. Such a key is rejected with
+  `property "<key>" is set by walle; use the typed field <field>`; for a key no typed field sets
+  (`transactional.id`, `queuing.strategy`) the message ends `; it cannot be overridden` instead.
+- `security.sasl` with protocol `plaintext` or `ssl`, `security.tls` with `plaintext` or
+  `sasl_plaintext`, and a `sasl_*` protocol without `security.sasl` are rejected. `cert_file` and
+  `key_file` go together.
+- Put secrets in the environment: `password: "${KAFKA_PASSWORD}"`. `password` and `key_password`
+  never appear in logs or errors.
+- Config errors name the field and stop walle at startup, before it connects to anything.
+- librdkafka's logs go to walle's log under the target `walle_sink_kafka::librdkafka`.
+
+### Ordering and failures
+
+Within one sink call, walle hands every change to the producer in log order and then waits for
+all of their delivery reports. Records of one key share a partition, and the idempotent producer
+keeps a partition's order. After the first failed change of a key, every later change of that key
+in the call is reported failed (retryable) too, even if Kafka took it. So a key's changes are
+parked and redelivered in order, starting from the first failed one.
+
+- Errors that cannot succeed on retry are fatal and go straight to the dead-letter queue: record
+  too large (`message_max_bytes`), invalid topic, topic or cluster authorization failed, policy
+  violation and other invalid-record errors. Everything else (timeouts, brokers down, unknown
+  topic or partition, not enough replicas, a full local queue) is retryable.
+- Keep `message_max_bytes` at or below the topic's (or broker's) `max.message.bytes`. Otherwise
+  the broker rejects a whole produce batch as too large, librdkafka fails every record in it, and
+  the other changes in that batch, of other keys too, are dead-parked with it. They can be
+  redriven with `walle dlq retry`. A record over `message_max_bytes` is rejected by the client
+  alone and never takes other changes with it.
+- If the producer reaches a fatal state, walle reports that call's changes retryable and builds a
+  new producer before the next call.
+- **Duplicates.** Delivery is at-least-once: a record whose acknowledgement was lost is sent again,
+  and consumers should drop duplicates by `walle-idempotency-key`. Rarely, a later change of a key
+  is already in Kafka when an earlier one failed: with record-level errors, or when the
+  idempotent producer fails fatally. The consumer then sees that later record twice, once before
+  and once after the earlier one's redelivery. The last record of each key is still the source's
+  current state.
+- Once `exactly_once` arrives, consumers should read with `isolation.level=read_committed`.
+
+Not supported yet: AWS MSK IAM authentication, null-value tombstones for log compaction
+(`op: delete` records carry the key and the old row instead), other key formats (such as hex),
+and Kafka client statistics as metrics (walle's delivery metrics cover the sink's latency and
+outcomes).
+
 ## Development
 
 ```bash
 just ci   # fmt + clippy + tests
+just it   # integration tests (Docker)
 ```
+
+The `kafka` cargo feature (on by default) compiles the Kafka sink, which builds librdkafka from
+source (its `configure` script and `make`) with vendored OpenSSL, zlib and zstd: it needs a C
+compiler, `make` and `perl`, all present on `ubuntu-latest` and on macOS with the Xcode command
+line tools. The first build takes a few minutes. Build
+without it, and without the `kafka` sink kind, with `cargo build -p walle --no-default-features`.
+Only `cargo check` and `cargo build` skip librdkafka that way: `cargo test -p walle
+--no-default-features` still builds it, because the e2e dev-dependencies pull in the Kafka sink
+crate and the testkit's `kafka` feature unconditionally.
+
+The integration tests run Postgres (`postgres:${WALLE_TEST_PG:-17}`) and Kafka in Docker. Kafka
+is `apache/kafka-native:${WALLE_TEST_KAFKA:-4.3.2}`; the SASL tests use the JVM image
+`apache/kafka` of the same version, because the native image cannot run a SASL listener.
 
 ## Third-party code
 

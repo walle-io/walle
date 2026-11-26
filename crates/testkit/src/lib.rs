@@ -2,6 +2,8 @@
 //! `SchemaRegistry` and `Sink` backend runs these.
 
 pub mod backfill_conformance;
+#[cfg(feature = "kafka")]
+pub mod kafka;
 pub mod log_conformance;
 mod memory_backfills;
 

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/testkit", "crates/log-sql", "crates/telemetry", "crates/worker", "crates/sinks/stdout", "crates/sinks/webhook", "crates/sources/postgres", "crates/bin/walle", "bench"]
+members = ["crates/core", "crates/testkit", "crates/log-sql", "crates/telemetry", "crates/worker", "crates/sinks/stdout", "crates/sinks/webhook", "crates/sinks/kafka", "crates/sources/postgres", "crates/bin/walle", "bench"]
 
 [workspace.package]
 version = "0.0.1"
@@ -15,6 +15,7 @@ walle-testkit = { path = "crates/testkit" }
 walle-sink-stdout = { path = "crates/sinks/stdout" }
 walle-log-sql = { path = "crates/log-sql" }
 walle-sink-webhook = { path = "crates/sinks/webhook" }
+walle-sink-kafka = { path = "crates/sinks/kafka" }
 walle-source-postgres = { path = "crates/sources/postgres" }
 walle-worker = { path = "crates/worker" }
 walle-telemetry = { path = "crates/telemetry" }
@@ -39,6 +40,7 @@ humantime = "2.3.0"
 hdrhistogram = { version = "7.5.4", default-features = false }
 percent-encoding = "2.3.2"
 proptest = "1.12.0"
+rdkafka = { version = "0.40.0", default-features = false, features = ["tokio", "libz-static", "ssl-vendored", "zstd"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde-saphyr = "2.2.0"

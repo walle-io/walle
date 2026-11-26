@@ -15,6 +15,11 @@ path = "src/lib.rs"
 name = "walle"
 path = "src/main.rs"
 
+[features]
+default = ["kafka"]
+# The `kafka` sink kind (builds librdkafka from source: needs a C compiler, make and perl).
+kafka = ["dep:walle-sink-kafka"]
+
 [dependencies]
 bytesize.workspace = true
 clap.workspace = true
@@ -32,6 +37,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 walle-core.workspace = true
 walle-log-sql.workspace = true
+walle-sink-kafka = { workspace = true, optional = true }
 walle-sink-stdout.workspace = true
 walle-sink-webhook.workspace = true
 walle-source-postgres.workspace = true
@@ -41,8 +47,9 @@ walle-worker.workspace = true
 [dev-dependencies]
 bytes.workspace = true
 reqwest.workspace = true
+walle-sink-kafka = { workspace = true, features = ["testing"] }
 walle-telemetry = { workspace = true, features = ["testing"] }
-walle-testkit = { workspace = true, features = ["pg"] }
+walle-testkit = { workspace = true, features = ["pg", "kafka"] }
 wiremock.workspace = true
 
 [lints]

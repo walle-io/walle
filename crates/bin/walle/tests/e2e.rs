@@ -1,5 +1,5 @@
 //! End to end through `walle::run::run`: a Postgres publication streams through the reader, the
-//! log and a worker into a webhook receiver.
+//! log and a worker into a webhook receiver, or (module `kafka`, feature `kafka`) a Kafka broker.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -412,22 +412,7 @@ pipelines:
     }
 
     async fn wait_for_active_slot(&self, running: &Running) {
-        let deadline = Instant::now() + WAIT;
-        let mut conn = PgConnection::connect(&self.src).await.expect("connect");
-        loop {
-            let active: i64 = sqlx::query_scalar(
-                "select count(*) from pg_replication_slots where database = 'src' and active",
-            )
-            .fetch_one(&mut conn)
-            .await
-            .expect("query slots");
-            if active > 0 {
-                return;
-            }
-            assert!(!running.task.is_finished(), "run exited before streaming");
-            assert!(Instant::now() < deadline, "no active replication slot");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        wait_for_active_slot(&self.src, running).await;
     }
 
     /// Wait until no replication slot of the source DB is in use.
@@ -496,6 +481,26 @@ impl Harness {
             .await
             .expect("walle dlq");
         String::from_utf8(out).expect("utf-8 output")
+    }
+}
+
+/// Wait until a replication slot of the source DB at `src` is streaming.
+async fn wait_for_active_slot(src: &str, running: &Running) {
+    let deadline = Instant::now() + WAIT;
+    let mut conn = PgConnection::connect(src).await.expect("connect");
+    loop {
+        let active: i64 = sqlx::query_scalar(
+            "select count(*) from pg_replication_slots where database = 'src' and active",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .expect("query slots");
+        if active > 0 {
+            return;
+        }
+        assert!(!running.task.is_finished(), "run exited before streaming");
+        assert!(Instant::now() < deadline, "no active replication slot");
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -1240,13 +1245,18 @@ const ITEMS_DDL: &str = "create table items(id int primary key, v int not null);
 /// Insert keys `1..=keys` with `v = 0`, then `rounds` updates `v = v + 1`, each its own
 /// transaction.
 async fn write_rounds(h: &Harness, keys: i64, rounds: i64) {
+    write_rounds_on(&h.src, keys, rounds).await;
+}
+
+/// [`write_rounds`] on the source DB at `src`.
+async fn write_rounds_on(src: &str, keys: i64, rounds: i64) {
     exec(
-        &h.src,
+        src,
         &format!("insert into items select g, 0 from generate_series(1, {keys}) g"),
     )
     .await;
     for _ in 1..=rounds {
-        exec(&h.src, "update items set v = v + 1").await;
+        exec(src, "update items set v = v + 1").await;
     }
 }
 
@@ -2865,4 +2875,473 @@ async fn e2e_source_db_untouched_by_backfill() {
         added.is_empty() && removed.is_empty(),
         "the source catalog changed: added {added:?}, removed {removed:?}"
     );
+}
+
+/// Postgres source → walle → Kafka (`kind: kafka`), read back with a plain consumer.
+#[cfg(feature = "kafka")]
+mod kafka {
+    use super::*;
+    use walle_sink_kafka::testing::{create_topic, read_topic};
+    use walle_sink_kafka::{HEADER_IDEMPOTENCY_KEY, HEADER_OP, HEADER_PAYLOAD_VERSION};
+    use walle_testkit::kafka::KafkaContainer;
+
+    /// The topic `cdc.{table}` renders to for `items`.
+    const TOPIC: &str = "cdc.items";
+    /// Upper bound for every change reaching Kafka, outages included.
+    const KAFKA_WAIT: Duration = Duration::from_secs(120);
+
+    /// Pipeline settings of a [`KafkaHarness`].
+    struct KafkaSetup {
+        /// `log.partitions`.
+        partitions: u32,
+        /// `sink.delivery`; omitted when `None`.
+        delivery: Option<&'static str>,
+        /// The pipeline's `on_failure` value (a YAML flow mapping); omitted when `None`.
+        on_failure: Option<&'static str>,
+        /// Extra entries of `sink.config`'s flow mapping, each starting with `, `.
+        sink_extra: &'static str,
+    }
+
+    impl Default for KafkaSetup {
+        fn default() -> Self {
+            KafkaSetup {
+                partitions: 4,
+                delivery: None,
+                on_failure: None,
+                sink_extra: "",
+            }
+        }
+    }
+
+    /// A Postgres container (source and system DB with [`ITEMS_DDL`]), a Kafka broker and a
+    /// config wiring them with pipeline [`PIPELINE`] and topic template `cdc.{table}`.
+    struct KafkaHarness {
+        _pg: PgContainer,
+        kafka: KafkaContainer,
+        src: String,
+        sys: String,
+        config: Config,
+    }
+
+    /// One record read back: its partition and the change its value decodes to.
+    struct Record {
+        partition: i32,
+        change: Change,
+    }
+
+    impl KafkaHarness {
+        async fn new(setup: KafkaSetup) -> KafkaHarness {
+            let pg = PgContainer::start().await;
+            pg.create_db(SOURCE_DB).await;
+            pg.create_db("sys").await;
+            let src = pg.url(SOURCE_DB);
+            exec(&src, ITEMS_DDL).await;
+            let kafka = KafkaContainer::start().await;
+            create_topic(&kafka.bootstrap(), TOPIC, 8).await;
+            let yaml = format!(
+                r#"
+system_db: "{sys}"
+log: {{ partitions: {partitions} }}
+sources:
+  - {{ id: e2e, kind: postgres, connection: "{src}", publication: e2e_pub }}
+pipelines:
+  - id: {PIPELINE}
+    source: e2e
+    sink: {{ kind: kafka,{delivery} config: {{ brokers: "{brokers}", topic: "cdc.{{table}}"{extra} }} }}
+{on_failure}
+"#,
+                sys = pg.url("sys"),
+                partitions = setup.partitions,
+                brokers = kafka.bootstrap(),
+                extra = setup.sink_extra,
+                delivery = setup
+                    .delivery
+                    .map(|d| format!(" delivery: {d},"))
+                    .unwrap_or_default(),
+                on_failure = setup
+                    .on_failure
+                    .map(|f| format!("    on_failure: {f}"))
+                    .unwrap_or_default(),
+            );
+            let config = Config::parse_with_env(&yaml, |_| None).expect("valid config");
+            KafkaHarness {
+                sys: pg.url("sys"),
+                _pg: pg,
+                kafka,
+                src,
+                config,
+            }
+        }
+
+        async fn start(&self) -> Running {
+            let running = Running::start(self.config.clone()).await;
+            wait_for_active_slot(&self.src, &running).await;
+            running
+        }
+
+        async fn parking(&self) -> PgParking {
+            PgParking::connect(&self.sys)
+                .await
+                .expect("connect parking store")
+        }
+
+        /// Read the topic until it holds `total` distinct changes (it may hold duplicates),
+        /// failing on [`KAFKA_WAIT`] or if `run` exits.
+        async fn wait_for(&self, running: &mut Running, total: usize) -> Vec<Record> {
+            let deadline = Instant::now() + KAFKA_WAIT;
+            let mut want = total;
+            loop {
+                let records = self.read(want, Duration::from_secs(5)).await;
+                let changes: Vec<Change> = records.iter().map(|r| r.change.clone()).collect();
+                let seen = distinct(&changes).len();
+                if seen >= total {
+                    return records;
+                }
+                if running.task.is_finished() {
+                    let result = (&mut running.task).await;
+                    panic!("run exited while waiting for {total} changes: {result:?}");
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {total} changes in {TOPIC}; read {} records ({seen} \
+                     distinct)",
+                    records.len()
+                );
+                // Duplicates count towards `expect`: ask for the missing ones on top.
+                want = records.len() + (total - seen);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+
+        /// Every record of the topic: reads until nothing more arrives within `quiet`.
+        async fn read_all(&self, quiet: Duration) -> Vec<Record> {
+            self.read(usize::MAX, quiet).await
+        }
+
+        async fn read(&self, expect: usize, timeout: Duration) -> Vec<Record> {
+            read_topic(&self.kafka.bootstrap(), TOPIC, expect, timeout)
+                .await
+                .into_iter()
+                .map(decode_record)
+                .collect()
+        }
+    }
+
+    /// Decode a record's value (a payload v1 change object) and check its key and headers
+    /// against the change.
+    ///
+    /// The consumer hands values over as a `serde_json::Value`, whose objects are sorted by
+    /// name, so rows decode in column order only for tables whose columns are in name order
+    /// (`items(id, v)`).
+    fn decode_record(record: walle_sink_kafka::testing::Received) -> Record {
+        let element: Element = serde_json::from_value(record.value.clone())
+            .unwrap_or_else(|e| panic!("record value is not a payload v1 change: {e}"));
+        let op = serde_json::to_value(element.op).expect("op");
+        let change = decode_element(element)
+            .unwrap_or_else(|e| panic!("record value: {e}"))
+            .change;
+        assert_eq!(
+            record.key.as_slice(),
+            change.group_key().as_ref(),
+            "record key"
+        );
+        let idempotency: String = change
+            .idempotency_key()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            record.header(HEADER_IDEMPOTENCY_KEY),
+            Some(idempotency.as_bytes())
+        );
+        assert_eq!(record.header(HEADER_PAYLOAD_VERSION), Some(b"1".as_slice()));
+        assert_eq!(
+            record.header(HEADER_OP),
+            Some(op.as_str().expect("op string").as_bytes())
+        );
+        Record {
+            partition: record.partition,
+            change,
+        }
+    }
+
+    fn changes(records: &[Record]) -> Vec<Change> {
+        records.iter().map(|r| r.change.clone()).collect()
+    }
+
+    /// Every record of one key is in one Kafka partition.
+    fn assert_one_partition_per_key(records: &[Record]) {
+        let mut partitions: HashMap<i64, i32> = HashMap::new();
+        for r in records {
+            let id = int_key(&r.change);
+            let first = *partitions.entry(id).or_insert(r.partition);
+            assert_eq!(first, r.partition, "key {id} in two partitions");
+        }
+    }
+
+    /// Per key, the records are in log order with at-least-once replays: a record is either the
+    /// next change after the latest one seen so far (at a greater source position), or a repeat
+    /// of a change already seen (a redelivery, which restarts from that change and then goes on
+    /// in order). Nothing skips ahead, and no change first appears before an earlier one of its
+    /// key.
+    fn assert_log_order_with_replays(changes: &[Change]) {
+        /// A change's idempotency key and source position.
+        type Seen = ([u8; 16], (u64, u64));
+        // Per key: the changes in first-delivery order, and the index of the previous record in
+        // that order.
+        let mut per_key: HashMap<i64, (Vec<Seen>, usize)> = HashMap::new();
+        for change in changes {
+            let id = int_key(change);
+            let ik = change.idempotency_key();
+            let position = change.position.as_postgres().expect("postgres position");
+            let (order, previous) = per_key.entry(id).or_default();
+            let index = match order.iter().position(|(k, _)| *k == ik) {
+                Some(seen) => seen,
+                None => {
+                    if let Some((_, latest)) = order.last() {
+                        assert!(
+                            position > *latest,
+                            "key {id}: position {position:?} first delivered after {latest:?}"
+                        );
+                        assert_eq!(
+                            *previous + 1,
+                            order.len(),
+                            "key {id}: a new change after a replay of change {previous} \
+                             without the ones between"
+                        );
+                    }
+                    order.push((ik, position));
+                    order.len() - 1
+                }
+            };
+            assert!(
+                index <= *previous + 1,
+                "key {id}: skipped from change {previous} to {index}"
+            );
+            *previous = index;
+        }
+    }
+
+    /// The `items` rows of the source DB, `id → v`.
+    async fn source_rows(src: &str) -> HashMap<i64, i64> {
+        let mut conn = PgConnection::connect(src).await.expect("connect");
+        let rows: Vec<(i32, i32)> = sqlx::query_as("select id, v from items")
+            .fetch_all(&mut conn)
+            .await
+            .expect("read items");
+        rows.into_iter()
+            .map(|(id, v)| (i64::from(id), i64::from(v)))
+            .collect()
+    }
+
+    /// Per key, the last record (in offset order) holds the source's current row.
+    fn assert_last_is_source_row(changes: &[Change], source: &HashMap<i64, i64>) {
+        let mut last: HashMap<i64, &Change> = HashMap::new();
+        for change in changes {
+            last.insert(int_key(change), change);
+        }
+        assert_eq!(last.len(), source.len(), "keys in Kafka vs source");
+        for (id, v) in source {
+            let change = last
+                .get(id)
+                .unwrap_or_else(|| panic!("key {id} not in Kafka"));
+            assert_eq!(
+                change.after,
+                Some(Row(vec![Value::Int(*id), Value::Int(*v)])),
+                "last record of key {id}"
+            );
+        }
+    }
+
+    /// `count` single-row transactions `v = v + 1` on pseudo-random keys of `1..=keys`.
+    fn spawn_updates(src: &str, seed: u64, keys: i64, count: u64) -> JoinHandle<()> {
+        let src = src.to_owned();
+        tokio::spawn(async move {
+            let mut conn = PgConnection::connect(&src).await.expect("connect writer");
+            // xorshift64*, as in `Writers`.
+            let mut state = 0x9E37_79B9_7F4A_7C15_u64 ^ (seed + 1).wrapping_mul(0xA24B_AED4);
+            for _ in 0..count {
+                state ^= state >> 12;
+                state ^= state << 25;
+                state ^= state >> 27;
+                let r = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+                let key = i64::try_from(r % u64::try_from(keys).unwrap()).unwrap() + 1;
+                sqlx::query("update items set v = v + 1 where id = $1")
+                    .bind(i32::try_from(key).unwrap())
+                    .execute(&mut conn)
+                    .await
+                    .expect("writer update");
+            }
+        })
+    }
+
+    /// Per key, the values `v` delivered (duplicates dropped) are `0, 1, 2, ...`: the source's
+    /// commit order for that key, since every update adds 1 under the row lock.
+    fn assert_contiguous_values(changes: &[Change]) {
+        let mut per_key: HashMap<i64, Vec<i64>> = HashMap::new();
+        for change in distinct(changes) {
+            per_key
+                .entry(int_key(change))
+                .or_default()
+                .push(int_value(change).expect("no deletes"));
+        }
+        for (id, values) in per_key {
+            let expected: Vec<i64> = (0..).take(values.len()).collect();
+            assert_eq!(values, expected, "values of key {id}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_kafka_at_least_once_keeps_per_key_order() {
+        const KEYS: i64 = 50;
+        const TOTAL: usize = 2_000;
+        const WRITERS: u64 = 4;
+        let h = KafkaHarness::new(KafkaSetup {
+            partitions: 16,
+            ..KafkaSetup::default()
+        })
+        .await;
+        let mut running = h.start().await;
+
+        exec(
+            &h.src,
+            &format!("insert into items select g, 0 from generate_series(1, {KEYS}) g"),
+        )
+        .await;
+        let updates = u64::try_from(TOTAL).unwrap() - u64::try_from(KEYS).unwrap();
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|n| {
+                let count = updates / WRITERS + u64::from(n < updates % WRITERS);
+                spawn_updates(&h.src, n, KEYS, count)
+            })
+            .collect();
+        for writer in writers {
+            writer.await.expect("writer");
+        }
+        h.wait_for(&mut running, TOTAL).await;
+        running.stop().await;
+
+        let records = h.read_all(Duration::from_secs(3)).await;
+        let delivered = changes(&records);
+        assert_eq!(
+            distinct(&delivered).len(),
+            TOTAL,
+            "unexpected extra changes"
+        );
+        assert_one_partition_per_key(&records);
+        assert_per_key_order(&delivered);
+        assert_contiguous_values(&delivered);
+
+        // Per key, the idempotency keys in Kafka are the log's, in the log's order.
+        let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
+        let per_key = |changes: Vec<&Change>| {
+            let mut out: HashMap<i64, Vec<[u8; 16]>> = HashMap::new();
+            for c in changes {
+                out.entry(int_key(c)).or_default().push(c.idempotency_key());
+            }
+            out
+        };
+        let logged = read_log(&mut sys).await;
+        assert_eq!(logged.len(), TOTAL, "log length");
+        assert_eq!(
+            per_key(distinct(&delivered)),
+            per_key(logged.iter().collect()),
+            "per-key idempotency key sequences: Kafka vs log"
+        );
+        assert_last_is_source_row(&delivered, &source_rows(&h.src).await);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_kafka_outage_parks_and_recovers_in_order() {
+        const KEYS: i64 = 100;
+        let h = KafkaHarness::new(KafkaSetup {
+            on_failure: Some("{ retry: { initial: 200ms, max: 2s } }"),
+            sink_extra: ", message_timeout_ms: 2000",
+            ..KafkaSetup::default()
+        })
+        .await;
+        let store = h.parking().await;
+        let mut running = h.start().await;
+
+        // 500 changes delivered: inserts, then 4 rounds of updates.
+        write_rounds_on(&h.src, KEYS, 4).await;
+        h.wait_for(&mut running, 500).await;
+
+        // The broker goes away; 500 more changes time out and are parked.
+        h.kafka.stop().await;
+        for _ in 0..5 {
+            exec(&h.src, "update items set v = v + 1").await;
+        }
+        let entries = poll(&mut running, "parked entries", async || {
+            let entries = parked(&store).await;
+            (!entries.is_empty()).then_some(entries)
+        })
+        .await;
+        assert!(
+            entries.iter().all(|e| e.status == ParkedStatus::Retrying),
+            "{entries:?}"
+        );
+
+        // The broker comes back: everything is redelivered and nothing stays parked.
+        h.kafka.restart().await;
+        h.wait_for(&mut running, 1_000).await;
+        poll_for(
+            &mut running,
+            "an empty parked store",
+            KAFKA_WAIT,
+            async || parked(&store).await.is_empty().then_some(()),
+        )
+        .await;
+        running.stop().await;
+
+        let records = h.read_all(Duration::from_secs(3)).await;
+        let delivered = changes(&records);
+        assert_eq!(
+            distinct(&delivered).len(),
+            1_000,
+            "unexpected extra changes"
+        );
+        assert_one_partition_per_key(&records);
+        assert_log_order_with_replays(&delivered);
+        assert_histories(&delivered, KEYS, 9);
+        assert_last_is_source_row(&delivered, &source_rows(&h.src).await);
+        assert!(parked(&store).await.is_empty());
+        assert!(tombstones(&store).await.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_kafka_at_most_once_smoke() {
+        const KEYS: i64 = 100;
+        let h = KafkaHarness::new(KafkaSetup {
+            delivery: Some("at_most_once"),
+            ..KafkaSetup::default()
+        })
+        .await;
+        let store = h.parking().await;
+        let mut running = h.start().await;
+        exec(
+            &h.src,
+            &format!("insert into items select g, 0 from generate_series(1, {KEYS}) g"),
+        )
+        .await;
+        h.wait_for(&mut running, 100).await;
+        running.stop().await;
+
+        let records = h.read_all(Duration::from_secs(3)).await;
+        let delivered = changes(&records);
+        assert_eq!(delivered.len(), 100, "duplicates or extra records");
+        assert_eq!(distinct(&delivered).len(), 100);
+        assert_eq!(
+            ids_seen(&delivered),
+            (1..=KEYS).collect::<HashSet<_>>(),
+            "keys"
+        );
+        assert!(delivered.iter().all(|c| c.op == Op::Insert));
+        assert_last_is_source_row(&delivered, &source_rows(&h.src).await);
+        assert!(parked(&store).await.is_empty());
+        assert!(tombstones(&store).await.is_empty());
+    }
 }

@@ -49,5 +49,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Pull postgres:${{ matrix.pg }}
         run: docker pull postgres:${{ matrix.pg }}
+      # The SASL test broker runs the JVM image; see walle_testkit::kafka.
+      - name: Pull Kafka images
+        run: docker pull apache/kafka-native:4.3.2 && docker pull apache/kafka:4.3.2
       - name: integration tests
         run: cargo test --workspace --locked -- --ignored

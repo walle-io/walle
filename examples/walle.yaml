@@ -53,6 +53,41 @@ pipelines:
     #   exhausted: block               # block | skip: what a dead change means for its key
     #   limits: { max_messages: 100000, max_bytes: 256MiB, max_age: null }  # max_age: dead only
     #   discard: block                 # block | old: what to do when the limits are reached
+  # A Kafka pipeline: one record per change (see "Kafka sink" in the README). Fields other than
+  # brokers and topic are optional; the values below are the defaults except where marked.
+  # - id: users-to-kafka
+  #   source: main
+  #   sink:
+  #     kind: kafka
+  #     delivery: at_least_once           # at_most_once | at_least_once
+  #     config:
+  #       brokers: "localhost:9092"       # required: "h1:9092,h2:9092" or a list
+  #       topic: "cdc.{source}.{namespace}.{table}"   # required; {{ and }} are literal braces
+  #       client_id: walle
+  #       acks: all                       # all (idempotent producer) | leader
+  #       compression: lz4                # none | gzip | snappy | lz4 | zstd
+  #       compression_level: null         # null: the codec's default; gzip 0-9, lz4 0-12, zstd 1-22
+  #       linger_ms: 5                    # 0 to 900000
+  #       batch_size: 1000000             # bytes, 1 to 2147483647
+  #       batch_num_messages: 10000       # 1 to 1000000
+  #       message_timeout_ms: 30000       # a record waiting longer fails (retryable) and is parked
+  #       request_timeout_ms: 30000       # 1 to 900000
+  #       message_max_bytes: 1000000      # 1000 to 1000000000; larger records go to the DLQ
+  #       max_in_flight: 5                # 1 to 5 with acks: all; always 1 with acks: leader
+  #       queue_max_messages: 100000      # producer's local queue
+  #       queue_max_kbytes: 1048576
+  #       partitioner: murmur2_random     # murmur2_random | murmur2 | consistent_random |
+  #                                       # consistent | fnv1a_random | fnv1a
+  #       security:                       # omitted: plaintext
+  #         protocol: sasl_ssl            # plaintext | ssl | sasl_plaintext | sasl_ssl; omitted:
+  #                                       # sasl_ssl with sasl, ssl with only tls, else plaintext
+  #         sasl: { mechanism: scram_sha_512, username: walle, password: "${KAFKA_PASSWORD}" }
+  #                                       # mechanism: plain | scram_sha_256 | scram_sha_512
+  #         tls: { ca_file: /etc/walle/ca.pem, verify_hostname: true }
+  #                                       # also cert_file + key_file (together), key_password;
+  #                                       # no ca_file: the system's CA store
+  #       properties: {}                  # other librdkafka properties, applied last; keys walle
+  #                                       # sets (above) are rejected
 # Metrics and traces. Omitted: telemetry is off (nothing is exported, nothing listens). See the
 # "Observability" section of the README for every metric.
 # telemetry:

@@ -1,0 +1,386 @@
+//! Record mapping: topic templates, Kafka key, payload v1 value and headers. Pure functions: no
+//! producer, no broker.
+
+use std::borrow::Cow;
+
+use bytes::Bytes;
+use walle_core::payload::{ChangeV1, hex};
+use walle_core::sink::SinkError;
+use walle_core::{Change, Op, Origin};
+
+pub const HEADER_IDEMPOTENCY_KEY: &str = "walle-idempotency-key";
+pub const HEADER_SCHEMA_VERSION: &str = "walle-schema-version";
+pub const HEADER_OP: &str = "walle-op";
+pub const HEADER_ORIGIN: &str = "walle-origin";
+pub const HEADER_BACKFILL_ID: &str = "walle-backfill-id";
+pub const HEADER_SOURCE: &str = "walle-source";
+pub const HEADER_PAYLOAD_VERSION: &str = "walle-payload-version";
+pub const HEADER_TRACEPARENT: &str = "traceparent";
+
+/// Kafka's topic name rule: 1 to 249 characters from `[A-Za-z0-9._-]`, not `.` or `..`.
+pub fn valid_topic_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 249
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Part {
+    Lit(String),
+    Source,
+    Namespace,
+    Table,
+}
+
+/// A topic template: literal text with `{source}`, `{namespace}` and `{table}` placeholders.
+/// `{{` and `}}` produce literal braces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicTemplate {
+    parts: Vec<Part>,
+    /// The topic when the template has no placeholders (validated at parse).
+    static_name: Option<String>,
+}
+
+fn fatal(message: impl Into<String>) -> SinkError {
+    SinkError::fatal(message)
+}
+
+impl TopicTemplate {
+    /// Parse a template. An unknown placeholder, an unbalanced brace or an illegal static topic
+    /// name is `Fatal`.
+    pub fn parse(s: &str) -> Result<TopicTemplate, SinkError> {
+        let mut parts = Vec::new();
+        let mut lit = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '{' if chars.peek() == Some(&'{') => {
+                    chars.next();
+                    lit.push('{');
+                }
+                '}' if chars.peek() == Some(&'}') => {
+                    chars.next();
+                    lit.push('}');
+                }
+                '}' => {
+                    return Err(fatal(format!(
+                        "kafka topic template {s:?}: unbalanced '}}' (write '}}}}' for a literal brace)"
+                    )));
+                }
+                '{' => {
+                    let mut name = String::new();
+                    let mut closed = false;
+                    for c in chars.by_ref() {
+                        if c == '}' {
+                            closed = true;
+                            break;
+                        }
+                        name.push(c);
+                    }
+                    if !closed {
+                        return Err(fatal(format!(
+                            "kafka topic template {s:?}: unbalanced '{{' (write '{{{{' for a literal brace)"
+                        )));
+                    }
+                    let part = match name.as_str() {
+                        "source" => Part::Source,
+                        "namespace" => Part::Namespace,
+                        "table" => Part::Table,
+                        _ => {
+                            return Err(fatal(format!(
+                                "kafka topic template {s:?}: unknown placeholder {{{name}}} \
+                                 (use {{source}}, {{namespace}} or {{table}})"
+                            )));
+                        }
+                    };
+                    if !lit.is_empty() {
+                        parts.push(Part::Lit(std::mem::take(&mut lit)));
+                    }
+                    parts.push(part);
+                }
+                c => lit.push(c),
+            }
+        }
+        if !lit.is_empty() {
+            parts.push(Part::Lit(lit));
+        }
+        let static_name = if parts.iter().all(|p| matches!(p, Part::Lit(_))) {
+            let name: String = parts
+                .iter()
+                .map(|p| match p {
+                    Part::Lit(l) => l.as_str(),
+                    _ => "",
+                })
+                .collect();
+            if !valid_topic_name(&name) {
+                return Err(illegal_topic(&name));
+            }
+            Some(name)
+        } else {
+            None
+        };
+        Ok(TopicTemplate { parts, static_name })
+    }
+
+    /// The topic for `c`: borrowed for a static topic. An illegal rendered name is `Fatal`.
+    pub fn render(&self, c: &Change) -> Result<Cow<'_, str>, SinkError> {
+        if let Some(name) = &self.static_name {
+            return Ok(Cow::Borrowed(name));
+        }
+        let mut out = String::new();
+        for part in &self.parts {
+            match part {
+                Part::Lit(l) => out.push_str(l),
+                Part::Source => out.push_str(&c.source_id.0),
+                Part::Namespace => out.push_str(&c.namespace),
+                Part::Table => out.push_str(&c.table),
+            }
+        }
+        if !valid_topic_name(&out) {
+            return Err(illegal_topic(&out));
+        }
+        Ok(Cow::Owned(out))
+    }
+}
+
+fn illegal_topic(name: &str) -> SinkError {
+    fatal(format!(
+        "kafka topic {name:?} is not a legal topic name (1-249 characters from [A-Za-z0-9._-], \
+         not \".\" or \"..\")"
+    ))
+}
+
+/// One change as a Kafka record.
+pub(crate) struct Encoded {
+    pub topic: String,
+    pub key: Bytes,
+    pub value: Vec<u8>,
+    pub headers: Vec<(&'static str, Vec<u8>)>,
+}
+
+/// The payload `op` string (serde's snake_case name of `op`), without serializing.
+fn op_name(op: Op) -> &'static str {
+    match op {
+        Op::Insert => "insert",
+        Op::Update => "update",
+        Op::Delete => "delete",
+        Op::Truncate => "truncate",
+        Op::Message => "message",
+        Op::Read => "read",
+    }
+}
+
+/// Map `c` to a record: topic from `template`, key = group key, value = payload v1 object, and
+/// the walle headers (plus `traceparent` when given, last).
+pub(crate) fn encode(
+    template: &TopicTemplate,
+    c: &Change,
+    traceparent: Option<&str>,
+) -> Result<Encoded, SinkError> {
+    let topic = template.render(c)?.into_owned();
+    let value = serde_json::to_vec(&ChangeV1(c))
+        .map_err(|e| fatal(format!("cannot encode change as payload v1: {e}")))?;
+
+    let mut headers: Vec<(&'static str, Vec<u8>)> = vec![
+        (
+            HEADER_IDEMPOTENCY_KEY,
+            hex(&c.idempotency_key()).into_bytes(),
+        ),
+        (
+            HEADER_SCHEMA_VERSION,
+            c.schema_version.to_string().into_bytes(),
+        ),
+        (HEADER_OP, op_name(c.op).as_bytes().to_vec()),
+    ];
+    match &c.origin {
+        Origin::Stream => headers.push((HEADER_ORIGIN, b"stream".to_vec())),
+        Origin::Backfill { backfill_id, .. } => {
+            headers.push((HEADER_ORIGIN, b"backfill".to_vec()));
+            headers.push((HEADER_BACKFILL_ID, backfill_id.clone().into_bytes()));
+        }
+    }
+    headers.push((HEADER_SOURCE, c.source_id.0.clone().into_bytes()));
+    headers.push((HEADER_PAYLOAD_VERSION, b"1".to_vec()));
+    if let Some(tp) = traceparent {
+        headers.push((HEADER_TRACEPARENT, tp.as_bytes().to_vec()));
+    }
+
+    Ok(Encoded {
+        topic,
+        key: c.group_key(),
+        value,
+        headers,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use walle_core::sink::ErrorClass;
+    use walle_testkit::change;
+
+    fn fatal_msg(e: SinkError) -> String {
+        assert_eq!(e.class, ErrorClass::Fatal);
+        e.message
+    }
+
+    #[test]
+    fn static_topic_borrows() {
+        let t = TopicTemplate::parse("cdc").unwrap();
+        let c = change("main", 1, 1);
+        assert!(matches!(t.render(&c).unwrap(), Cow::Borrowed("cdc")));
+    }
+
+    #[test]
+    fn template_renders_placeholders() {
+        let t = TopicTemplate::parse("{source}.{namespace}.{table}").unwrap();
+        let mut c = change("main", 1, 1);
+        c.table = "users".into();
+        assert_eq!(t.render(&c).unwrap(), "main.public.users");
+    }
+
+    #[test]
+    fn escaped_braces_make_an_illegal_static_topic() {
+        // "a{{b}}" is the static name "a{b}", which Kafka rejects; named in the error.
+        let msg = match TopicTemplate::parse("a{{b}}") {
+            Err(e) => fatal_msg(e),
+            Ok(t) => fatal_msg(t.render(&change("main", 1, 1)).unwrap_err()),
+        };
+        assert!(msg.contains("a{b}"), "{msg}");
+    }
+
+    #[test]
+    fn unknown_placeholder_rejected_at_parse() {
+        let msg = fatal_msg(TopicTemplate::parse("cdc.{schema}").unwrap_err());
+        assert!(msg.contains("{schema}"), "{msg}");
+        let msg = fatal_msg(TopicTemplate::parse("cdc.{table").unwrap_err());
+        assert!(msg.contains("unbalanced"), "{msg}");
+        let msg = fatal_msg(TopicTemplate::parse("cdc}").unwrap_err());
+        assert!(msg.contains("unbalanced"), "{msg}");
+    }
+
+    #[test]
+    fn illegal_rendered_topic_is_fatal() {
+        let t = TopicTemplate::parse("cdc.{table}").unwrap();
+        let mut c = change("main", 1, 1);
+        c.table = "my table".into();
+        let msg = fatal_msg(t.render(&c).unwrap_err());
+        assert!(msg.contains("cdc.my table"), "{msg}");
+        // encode propagates it.
+        assert!(encode(&t, &c, None).is_err());
+    }
+
+    #[test]
+    fn topic_name_rules() {
+        for bad in [
+            "".to_owned(),
+            ".".into(),
+            "..".into(),
+            "a".repeat(250),
+            "a/b".into(),
+        ] {
+            assert!(!valid_topic_name(&bad), "{bad:?}");
+        }
+        for good in ["a.b_c-D9".to_owned(), "a".repeat(249)] {
+            assert!(valid_topic_name(&good), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn key_is_group_key() {
+        let t = TopicTemplate::parse("cdc").unwrap();
+        let c = change("main", 1, 7);
+        assert_eq!(encode(&t, &c, None).unwrap().key, c.group_key());
+    }
+
+    #[test]
+    fn value_is_payload_v1_object() {
+        let t = TopicTemplate::parse("cdc").unwrap();
+        let c = change("main", 1, 7);
+        let e = encode(&t, &c, None).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&e.value).unwrap();
+        assert_eq!(v, serde_json::to_value(ChangeV1(&c)).unwrap());
+        assert!(v.is_object());
+    }
+
+    fn h(name: &'static str, v: &str) -> (&'static str, Vec<u8>) {
+        (name, v.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn headers_for_stream_change() {
+        let t = TopicTemplate::parse("cdc").unwrap();
+        let mut c = change("main", 1, 7);
+        c.op = Op::Update;
+        c.schema_version = 3;
+        let e = encode(&t, &c, None).unwrap();
+        assert_eq!(
+            e.headers,
+            vec![
+                h(HEADER_IDEMPOTENCY_KEY, &hex(&c.idempotency_key())),
+                h(HEADER_SCHEMA_VERSION, "3"),
+                h(HEADER_OP, "update"),
+                h(HEADER_ORIGIN, "stream"),
+                h(HEADER_SOURCE, "main"),
+                h(HEADER_PAYLOAD_VERSION, "1"),
+            ]
+        );
+        assert_eq!(e.headers[0].1.len(), 32);
+    }
+
+    #[test]
+    fn headers_for_backfill_row() {
+        let t = TopicTemplate::parse("cdc").unwrap();
+        let mut c = change("main", 1, 7);
+        c.op = Op::Read;
+        c.origin = Origin::Backfill {
+            backfill_id: "bf-1".into(),
+            pipelines: None,
+        };
+        let e = encode(&t, &c, None).unwrap();
+        assert_eq!(
+            e.headers,
+            vec![
+                h(HEADER_IDEMPOTENCY_KEY, &hex(&c.idempotency_key())),
+                h(HEADER_SCHEMA_VERSION, "1"),
+                h(HEADER_OP, "read"),
+                h(HEADER_ORIGIN, "backfill"),
+                h(HEADER_BACKFILL_ID, "bf-1"),
+                h(HEADER_SOURCE, "main"),
+                h(HEADER_PAYLOAD_VERSION, "1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn op_name_matches_serde() {
+        for op in [
+            Op::Insert,
+            Op::Update,
+            Op::Delete,
+            Op::Truncate,
+            Op::Message,
+            Op::Read,
+        ] {
+            assert_eq!(
+                serde_json::to_value(op).unwrap(),
+                serde_json::json!(op_name(op)),
+                "{op:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn traceparent_header_when_given() {
+        let t = TopicTemplate::parse("cdc").unwrap();
+        let c = change("main", 1, 7);
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let e = encode(&t, &c, Some(tp)).unwrap();
+        assert_eq!(e.headers.last().unwrap(), &h(HEADER_TRACEPARENT, tp));
+        assert_eq!(e.headers.len(), 7);
+    }
+}

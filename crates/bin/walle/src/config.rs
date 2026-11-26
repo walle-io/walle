@@ -789,6 +789,110 @@ pipelines:
     }
 
     #[test]
+    #[cfg(feature = "kafka")]
+    fn exactly_once_rejected_for_kafka() {
+        let yaml = MINIMAL.replace(
+            "sink: { kind: stdout }",
+            "sink: { kind: kafka, delivery: exactly_once, \
+             config: { brokers: 'k:9092', topic: cdc } }",
+        );
+        let err = parse(&yaml).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid config: pipeline p1: sink kafka does not support exactly_once"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "kafka")]
+    fn kafka_pipeline_parses() {
+        let yaml = MINIMAL.replace(
+            "    sink: { kind: stdout }\n",
+            r#"    sink:
+      kind: kafka
+      delivery: at_least_once
+      config:
+        brokers: ["k1:9092", "k2:9092"]
+        topic: "cdc.{source}.{table}"
+        client_id: walle-eu
+        acks: all
+        compression: zstd
+        compression_level: 3
+        linger_ms: 10
+        message_timeout_ms: 60000
+        security:
+          sasl: { mechanism: scram_sha_512, username: walle, password: "${KAFKA_PASSWORD}" }
+          tls: { ca_file: /etc/ca.pem }
+        properties: { "socket.keepalive.enable": "true" }
+"#,
+        );
+        let env = |name: &str| (name == "KAFKA_PASSWORD").then(|| "s3cret$".to_owned());
+        let config = Config::parse_with_env(&yaml, env).unwrap();
+        let sink = &config.pipelines[0].sink;
+        assert_eq!(sink.kind, "kafka");
+        assert_eq!(sink.delivery, DeliveryGuarantee::AtLeastOnce);
+        assert_eq!(
+            sink.config,
+            serde_json::json!({
+                "brokers": ["k1:9092", "k2:9092"],
+                "topic": "cdc.{source}.{table}",
+                "client_id": "walle-eu",
+                "acks": "all",
+                "compression": "zstd",
+                "compression_level": 3,
+                "linger_ms": 10,
+                "message_timeout_ms": 60000,
+                "security": {
+                    "sasl": {"mechanism": "scram_sha_512", "username": "walle", "password": "s3cret$"},
+                    "tls": {"ca_file": "/etc/ca.pem"}
+                },
+                "properties": {"socket.keepalive.enable": "true"}
+            })
+        );
+        // The sink accepts what reached it.
+        walle_sink_kafka::KafkaConfig::from_value(sink.config.clone())
+            .unwrap()
+            .client_properties()
+            .unwrap();
+    }
+
+    /// The commented Kafka pipeline in `examples/walle.yaml`, uncommented, is valid and every
+    /// typed field it shows reaches the sink.
+    #[test]
+    #[cfg(feature = "kafka")]
+    fn example_kafka_pipeline_is_valid() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/walle.yaml");
+        let example = std::fs::read_to_string(path).unwrap();
+        let block: String = example
+            .lines()
+            .skip_while(|l| *l != "  # - id: users-to-kafka")
+            .take_while(|l| l.starts_with("  #"))
+            .map(|l| format!("  {}\n", &l[4..]))
+            .collect();
+        assert!(block.contains("kind: kafka"), "{block}");
+        let yaml = MINIMAL.replace(
+            "  - id: p1\n    source: main\n    sink: { kind: stdout }\n",
+            &block,
+        );
+        let env = |name: &str| (name == "KAFKA_PASSWORD").then(|| "pw".to_owned());
+        let config = Config::parse_with_env(&yaml, env).unwrap();
+        let sink = &config.pipelines[0].sink;
+        assert_eq!(sink.kind, "kafka");
+        let fields: Vec<&str> = sink
+            .config
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(fields.len(), 18, "{fields:?}");
+        walle_sink_kafka::KafkaConfig::from_value(sink.config.clone())
+            .unwrap()
+            .client_properties()
+            .unwrap();
+    }
+
+    #[test]
     fn at_most_once_accepted_for_webhook() {
         let yaml = MINIMAL.replace(
             "sink: { kind: stdout }",

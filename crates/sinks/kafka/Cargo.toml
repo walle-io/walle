@@ -1,0 +1,33 @@
+[package]
+name = "walle-sink-kafka"
+description = "walle sink that produces changes to Apache Kafka"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Topic and consumer helpers (`walle_sink_kafka::testing`) for integration tests.
+testing = []
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+rdkafka.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+walle-core.workspace = true
+walle-telemetry.workspace = true
+
+[dev-dependencies]
+# Self dev-dependency: turns the `testing` feature on for this crate's own tests.
+walle-sink-kafka = { workspace = true, features = ["testing"] }
+tracing.workspace = true
+walle-telemetry = { workspace = true, features = ["testing"] }
+walle-testkit = { workspace = true, features = ["kafka"] }
+
+[lints]
+workspace = true
