@@ -114,6 +114,10 @@ pub struct Change {
     /// W3C `traceparent`, set only on sampled changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace: Option<String>,
+    /// What the pipeline's `route` expressions chose for this change, set by the worker's
+    /// transform. Never stored in the log or in parked rows.
+    #[serde(skip)]
+    pub route: Option<Arc<crate::Route>>,
 }
 
 impl Change {
@@ -179,7 +183,21 @@ mod tests {
             }),
             schema: None,
             trace: None,
+            route: None,
         }
+    }
+
+    #[test]
+    fn route_is_not_serialized() {
+        let plain = change("pg", Position::from_bytes(Bytes::from_static(b"\x01")));
+        let mut routed = plain.clone();
+        routed.route = Some(Arc::new(crate::Route(
+            [("topic".to_owned(), crate::RouteValue::Text("t".into()))].into(),
+        )));
+        let json = serde_json::to_string(&routed).unwrap();
+        assert_eq!(json, serde_json::to_string(&plain).unwrap());
+        let back: Change = serde_json::from_str(&json).unwrap();
+        assert!(back.route.is_none());
     }
 
     #[test]

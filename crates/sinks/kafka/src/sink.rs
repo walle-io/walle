@@ -10,11 +10,11 @@ use rdkafka::config::{ClientConfig, RDKafkaLogLevel};
 use rdkafka::consumer::ConsumerContext;
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::producer::{FutureProducer, Producer as _};
-use walle_core::Change;
 use walle_core::sink::{
     BatchOutcome, DeliveryGuarantee, ErrorClass, Sink, SinkCapabilities, SinkError, SinkFactory,
     TransactionalSink,
 };
+use walle_core::{Change, RouteField, RouteKind};
 use walle_telemetry::trace::current_traceparent;
 
 use crate::produce::produce_all;
@@ -291,6 +291,19 @@ impl SinkFactory for KafkaSinkFactory {
             ],
             per_message_outcome: true,
         }
+    }
+
+    fn route_fields(&self) -> &'static [RouteField] {
+        &[
+            RouteField {
+                name: "topic",
+                kind: RouteKind::Text,
+            },
+            RouteField {
+                name: "headers",
+                kind: RouteKind::Map,
+            },
+        ]
     }
 
     fn build(&self, config: serde_json::Value) -> Result<Box<dyn Sink>, SinkError> {

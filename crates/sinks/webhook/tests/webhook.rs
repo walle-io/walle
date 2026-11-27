@@ -328,3 +328,237 @@ async fn forwards_traceparent_header() {
     let requests = plain.received_requests().await.unwrap();
     assert!(!requests[0].headers.contains_key("traceparent"));
 }
+
+fn routed(
+    mut c: walle_core::Change,
+    path: Option<&str>,
+    headers: &[(&str, &str)],
+) -> walle_core::Change {
+    use walle_core::{Route, RouteValue};
+    let mut fields = std::collections::BTreeMap::new();
+    if let Some(p) = path {
+        fields.insert("path".to_owned(), RouteValue::Text(p.to_owned()));
+    }
+    if !headers.is_empty() {
+        fields.insert(
+            "headers".to_owned(),
+            RouteValue::Map(
+                headers
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            ),
+        );
+    }
+    c.route = Some(Arc::new(Route(fields)));
+    c
+}
+
+fn sink_for(url: &str) -> WebhookSink {
+    WebhookSink::new(serde_json::from_value(json!({ "url": url })).unwrap()).unwrap()
+}
+
+fn paths(requests: &[wiremock::Request]) -> Vec<String> {
+    requests.iter().map(|r| r.url.path().to_owned()).collect()
+}
+
+#[tokio::test]
+async fn route_path_appended() {
+    let server = server_with(200).await;
+    let base = sample_changes().remove(0);
+    for (url, expected) in [
+        (format!("{}/hook", server.uri()), "/hook/users"),
+        (format!("{}/hook/", server.uri()), "/hook/users"),
+        (server.uri(), "/users"),
+    ] {
+        let sink = sink_for(&url);
+        let outcome = sink
+            .deliver(&[routed(base.clone(), Some("/users"), &[])])
+            .await;
+        assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(paths(&requests).last().unwrap(), expected, "{url}");
+    }
+    // The base URL's query string is kept.
+    let sink = sink_for(&format!("{}/hook?token=abc", server.uri()));
+    sink.deliver(&[routed(base, Some("/users"), &[])]).await;
+    let requests = server.received_requests().await.unwrap();
+    let last = requests.last().unwrap();
+    assert_eq!(last.url.path(), "/hook/users");
+    assert_eq!(last.url.query(), Some("token=abc"));
+}
+
+#[tokio::test]
+async fn consecutive_equal_routes_share_a_post() {
+    let server = server_with(200).await;
+    let sink = sink_for(&server.uri());
+    let base = sample_changes().remove(0);
+    let batch: Vec<_> = ["/a", "/a", "/b", "/a"]
+        .iter()
+        .map(|p| routed(base.clone(), Some(p), &[]))
+        .collect();
+    let outcome = sink.deliver(&batch).await;
+    assert_eq!(outcome.len(), 4);
+    assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(paths(&requests), ["/a", "/b", "/a"]);
+    let first: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(first["changes"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn unrouted_batch_is_one_post() {
+    let server = server_with(200).await;
+    let sink = sink_for(&format!("{}/hook", server.uri()));
+    let batch = sample_changes();
+    assert!(sink.deliver(&batch).await.iter().all(Result::is_ok));
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(paths(&requests), ["/hook"]);
+}
+
+#[tokio::test]
+async fn failed_run_fails_whole_batch() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::path("/a"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::path("/b"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let sink = sink_for(&server.uri());
+    let base = sample_changes().remove(0);
+    let batch: Vec<_> = ["/a", "/b", "/c"]
+        .iter()
+        .map(|p| routed(base.clone(), Some(p), &[]))
+        .collect();
+    let outcome = sink.deliver(&batch).await;
+    assert_eq!(outcome.len(), 3);
+    for o in &outcome {
+        assert_eq!(o.as_ref().unwrap_err().class, ErrorClass::Retryable);
+    }
+    // The run after the failure is not posted.
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(paths(&requests), ["/a", "/b"]);
+}
+
+#[tokio::test]
+async fn route_headers_override_configured() {
+    let server = server_with(200).await;
+    let cfg: WebhookConfig = serde_json::from_value(
+        json!({ "url": server.uri(), "headers": { "x-env": "test", "x-keep": "k" } }),
+    )
+    .unwrap();
+    let sink = WebhookSink::new(cfg).unwrap();
+    let c = routed(
+        sample_changes().remove(0),
+        None,
+        &[("X-Env", "prod"), ("x-new", "n")],
+    );
+    assert!(sink.deliver(&[c]).await.iter().all(Result::is_ok));
+    let requests = server.received_requests().await.unwrap();
+    let h = &requests[0].headers;
+    assert_eq!(h.get_all("x-env").iter().count(), 1);
+    assert_eq!(h["x-env"], "prod");
+    assert_eq!(h["x-keep"], "k");
+    assert_eq!(h["x-new"], "n");
+}
+
+#[tokio::test]
+async fn bad_route_path_is_fatal() {
+    let server = server_with(200).await;
+    let sink = sink_for(&server.uri());
+    let base = sample_changes().remove(0);
+    let good = routed(base.clone(), Some("/ok"), &[]);
+    for bad in [
+        routed(base.clone(), Some("users"), &[]),
+        routed(base.clone(), Some("/a?x=1"), &[]),
+        routed(base.clone(), Some("/a#f"), &[]),
+        routed(base.clone(), None, &[("bad name", "v")]),
+        routed(base.clone(), None, &[("x-ok", "line\nbreak")]),
+    ] {
+        let outcome = sink.deliver(&[good.clone(), bad]).await;
+        assert_eq!(outcome.len(), 2);
+        for o in &outcome {
+            assert_eq!(o.as_ref().unwrap_err().class, ErrorClass::Fatal);
+        }
+    }
+    // Nothing is posted, not even the valid run before the bad one.
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn walle_set_route_headers_are_fatal() {
+    let server = server_with(200).await;
+    let sink = sink_for(&server.uri());
+    for name in [
+        "idempotency-key",
+        "Traceparent",
+        "Content-Type",
+        "Content-Length",
+        "transfer-encoding",
+        "Host",
+        "connection",
+    ] {
+        let c = routed(sample_changes().remove(0), None, &[(name, "x")]);
+        let outcome = sink.deliver(&[c]).await;
+        let e = outcome[0].as_ref().unwrap_err();
+        assert_eq!(e.class, ErrorClass::Fatal);
+        assert_eq!(e.message, format!("header {name} is set by walle"));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn empty_headers_map_does_not_split_runs() {
+    let server = server_with(200).await;
+    let sink = sink_for(&server.uri());
+    let base = sample_changes().remove(0);
+    let mut plain = base.clone();
+    plain.route = None;
+    let batch = [
+        routed(base.clone(), None, &[]),
+        plain,
+        routed(base, None, &[]),
+    ];
+    assert!(sink.deliver(&batch).await.iter().all(Result::is_ok));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn dot_segments_in_route_path_are_fatal() {
+    let server = server_with(200).await;
+    let sink = sink_for(&format!("{}/hook", server.uri()));
+    let base = sample_changes().remove(0);
+    for p in [
+        "/../x",
+        "/a/./b",
+        "/a/..",
+        "/%2e%2e/x",
+        "/.%2E/x",
+        "/%2E/x",
+        "/%2e./x",
+        "/..\\x",
+        "/a\\..\\..\\x",
+        "/a%2fb",
+        "/a%2Fb",
+        "/a%5cb",
+        "/a%5Cb",
+    ] {
+        let outcome = sink.deliver(&[routed(base.clone(), Some(p), &[])]).await;
+        assert_eq!(
+            outcome[0].as_ref().unwrap_err().class,
+            ErrorClass::Fatal,
+            "{p}"
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    // A legitimate encoded segment still posts.
+    let outcome = sink.deliver(&[routed(base, Some("/a%20b"), &[])]).await;
+    assert!(outcome[0].is_ok(), "{outcome:?}");
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests[0].url.path(), "/hook/a%20b");
+}

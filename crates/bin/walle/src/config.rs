@@ -1,14 +1,18 @@
 //! `walle.yaml`: parsing, `${ENV}` interpolation and validation.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bytesize::ByteSize;
 use serde::{Deserialize, Deserializer};
+use walle_core::Op;
 use walle_core::sink::{DeliveryGuarantee, SinkRegistry};
 use walle_source_postgres::{BackfillConfig, PostgresSourceConfig};
 use walle_telemetry::TelemetryConfig;
+use walle_transform::{
+    ColumnRule, CompileError, OnTransformError, TableSelection, Transform, TransformConfig,
+};
 use walle_worker::{Discard, Exhausted, FailurePolicy, ParkLimits, RetryPolicy};
 
 use crate::registry::default_sink_registry;
@@ -258,6 +262,58 @@ pub struct PipelineConfig {
     /// starts with this set. Later starts copy nothing.
     #[serde(default)]
     pub initial_snapshot: bool,
+    /// Tables whose changes reach the sink (schema-qualified globs). Omitted: every table.
+    #[serde(default)]
+    pub tables: TableSelection,
+    /// Ops that reach the sink. Omitted: every op.
+    #[serde(default)]
+    pub ops: Option<Vec<Op>>,
+    /// CEL expression; a change reaches the sink only when it is `true`. Omitted: every change.
+    #[serde(default)]
+    pub filter: Option<String>,
+    /// Column projection: the first rule whose tables match a change applies.
+    #[serde(default)]
+    pub columns: Vec<ColumnRule>,
+    /// Route field (declared by the sink kind) to CEL expression.
+    #[serde(default)]
+    pub route: BTreeMap<String, String>,
+    /// What a filter, route or column error does to the change. Omitted: `dead`.
+    #[serde(default)]
+    pub on_transform_error: OnTransformError,
+}
+
+impl PipelineConfig {
+    /// The pipeline's transform fields, as the transform crate takes them.
+    pub fn transform_config(&self) -> TransformConfig {
+        TransformConfig {
+            tables: self.tables.clone(),
+            ops: self.ops.clone(),
+            filter: self.filter.clone(),
+            columns: self.columns.clone(),
+            route: self.route.clone(),
+            on_transform_error: self.on_transform_error,
+        }
+    }
+
+    /// Compile the transform against the route fields `registry` declares for the sink kind (a
+    /// kind it does not know declares none). An error on an expression always quotes it.
+    pub fn compile_transform(&self, registry: &SinkRegistry) -> Result<Transform, CompileError> {
+        let route_fields = registry.route_fields(&self.sink.kind).unwrap_or(&[]);
+        Transform::compile(&self.transform_config(), route_fields).map_err(|mut error| {
+            let expression = match error.field.strip_prefix("route.") {
+                Some(name) if route_fields.iter().any(|f| f.name == name) => self.route.get(name),
+                Some(_) => None,
+                None => self.filter.as_ref().filter(|_| error.field == "filter"),
+            };
+            if let Some(src) = expression {
+                let quoted = format!("`{src}`");
+                if !error.message.contains(&quoted) {
+                    error.message = format!("{quoted}: {}", error.message);
+                }
+            }
+            error
+        })
+    }
 }
 
 /// `on_failure`: retry schedule, dead-letter behaviour and parked-store limits. Every default
@@ -577,6 +633,9 @@ impl Config {
             if let Err(why) = pipeline.on_failure.validate() {
                 return invalid(format!("pipeline {}: {why}", pipeline.id));
             }
+            if let Err(why) = pipeline.compile_transform(registry) {
+                return invalid(format!("pipeline {}: {why}", pipeline.id));
+            }
         }
         Ok(())
     }
@@ -876,7 +935,7 @@ pipelines:
             .lines()
             .skip_while(|l| *l != "  # - id: users-to-kafka")
             .take_while(|l| l.starts_with("  #"))
-            .map(|l| format!("  {}\n", &l[4..]))
+            .map(|l| format!("  {}\n", l.get(4..).unwrap_or("")))
             .collect();
         assert!(block.contains("kind: kafka"), "{block}");
         let yaml = MINIMAL.replace(
@@ -912,7 +971,7 @@ pipelines:
             .lines()
             .skip_while(|l| *l != "  # - id: users-to-kafka-eos")
             .take_while(|l| l.starts_with("  #"))
-            .map(|l| format!("  {}\n", &l[4..]))
+            .map(|l| format!("  {}\n", l.get(4..).unwrap_or("")))
             .collect();
         assert!(block.contains("delivery: exactly_once"), "{block}");
         let yaml = MINIMAL.replace(
@@ -1357,5 +1416,185 @@ pipelines:
         assert!(config.pipelines[0].initial_snapshot);
         let err = parse(&yaml("gone")).unwrap_err().to_string();
         assert!(err.contains("p1") && err.contains("gone"), "{err}");
+    }
+
+    fn with_pipeline_fields(fields: &str) -> String {
+        format!("{MINIMAL}{fields}")
+    }
+
+    #[test]
+    fn transform_fields_omitted_are_the_identity() {
+        let config = parse(MINIMAL).unwrap();
+        assert_eq!(
+            config.pipelines[0].transform_config(),
+            TransformConfig::default()
+        );
+    }
+
+    #[test]
+    fn transform_fields_parse() {
+        let config = parse(&with_pipeline_fields(
+            "    tables: { include: [public.users, \"sales.*\"], exclude: [\"public.*_audit\"] }
+    ops: [insert, update, read]
+    filter: \"op == 'read' || after.n > 5\"
+    columns:
+      - { tables: [public.users], exclude: [secret], rename: { email: email_address } }
+    on_transform_error: skip
+",
+        ))
+        .unwrap();
+        let transform = config.pipelines[0].transform_config();
+        assert_eq!(
+            transform.tables.include,
+            Some(vec!["public.users".to_owned(), "sales.*".to_owned()])
+        );
+        assert_eq!(transform.tables.exclude, vec!["public.*_audit".to_owned()]);
+        assert_eq!(transform.ops, Some(vec![Op::Insert, Op::Update, Op::Read]));
+        assert_eq!(
+            transform.filter.as_deref(),
+            Some("op == 'read' || after.n > 5")
+        );
+        assert_eq!(transform.columns.len(), 1);
+        assert_eq!(transform.columns[0].exclude, vec!["secret".to_owned()]);
+        assert_eq!(transform.columns[0].rename["email"], "email_address");
+        assert!(transform.route.is_empty());
+        assert_eq!(transform.on_transform_error, OnTransformError::Skip);
+    }
+
+    #[test]
+    fn bad_filter_stops_startup_naming_pipeline_and_expression() {
+        let err = parse(&with_pipeline_fields("    filter: \"after.n >\"\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("invalid config: pipeline p1: filter: "),
+            "{err}"
+        );
+        assert!(err.contains("after.n >"), "{err}");
+        // An unknown variable is caught at load too (R1).
+        let err = parse(&with_pipeline_fields("    filter: \"nope == 1\"\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("invalid config: pipeline p1: filter: "),
+            "{err}"
+        );
+        assert!(err.contains("nope == 1"), "{err}");
+    }
+
+    #[test]
+    fn route_field_unknown_for_sink() {
+        let err = parse(&with_pipeline_fields("    route: { topic: \"table\" }\n"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "invalid config: pipeline p1: route.topic: this sink takes no route fields"
+        );
+        let yaml = with_pipeline_fields("    route: { topic: \"table\" }\n").replace(
+            "sink: { kind: stdout }",
+            "sink: { kind: webhook, config: { url: 'http://x' } }",
+        );
+        let err = parse(&yaml).unwrap_err().to_string();
+        assert!(
+            err.starts_with("invalid config: pipeline p1: route.topic: "),
+            "{err}"
+        );
+        assert!(err.contains("path, headers"), "{err}");
+    }
+
+    #[test]
+    fn route_field_known_for_sink_accepted() {
+        let yaml = with_pipeline_fields("    route: { path: \"'/' + table\" }\n").replace(
+            "sink: { kind: stdout }",
+            "sink: { kind: webhook, config: { url: 'http://x' } }",
+        );
+        let config = parse(&yaml).unwrap();
+        assert_eq!(
+            config.pipelines[0].transform_config().route["path"],
+            "'/' + table"
+        );
+    }
+
+    #[test]
+    fn unqualified_table_pattern_rejected() {
+        let err = parse(&with_pipeline_fields(
+            "    tables: { include: [public.users, users] }\n",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with("invalid config: pipeline p1: tables.include[1]: "),
+            "{err}"
+        );
+        assert!(err.contains("schema-qualified"), "{err}");
+        let err = parse(&with_pipeline_fields(
+            "    columns: [{ tables: [users], exclude: [x] }]\n",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with("invalid config: pipeline p1: columns[0].tables[0]: "),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn empty_selections_and_unknown_values_rejected() {
+        for (fields, field) in [
+            ("    ops: []\n", "ops"),
+            ("    tables: { include: [] }\n", "tables.include"),
+        ] {
+            let err = parse(&with_pipeline_fields(fields))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with(&format!("invalid config: pipeline p1: {field}: ")),
+                "{err}"
+            );
+        }
+        for fields in [
+            "    ops: [upsert]\n",
+            "    on_transform_error: retry\n",
+            "    tables: { only: [public.x] }\n",
+        ] {
+            assert!(parse(&with_pipeline_fields(fields)).is_err(), "{fields}");
+        }
+    }
+
+    /// The commented filtered pipeline in `examples/walle.yaml`, uncommented, is valid and sets
+    /// every transform field.
+    #[test]
+    fn example_config_is_valid() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/walle.yaml");
+        Config::load(&path).unwrap();
+        let example = std::fs::read_to_string(path).unwrap();
+        let block: String = example
+            .lines()
+            .skip_while(|l| *l != "  # - id: orders-filtered")
+            .take_while(|l| l.starts_with("  #"))
+            .map(|l| format!("  {}\n", l.get(4..).unwrap_or("")))
+            .collect();
+        assert!(block.contains("filter:"), "{block}");
+        let yaml = MINIMAL.replace(
+            "  - id: p1\n    source: main\n    sink: { kind: stdout }\n",
+            &block,
+        );
+        let config = parse(&yaml).unwrap();
+        let transform = config.pipelines[0].transform_config();
+        assert!(transform.tables.include.is_some());
+        assert!(!transform.tables.exclude.is_empty());
+        assert!(transform.ops.is_some());
+        assert!(transform.filter.is_some());
+        assert!(!transform.columns.is_empty());
+        assert!(transform.route.contains_key("path"));
+        assert!(transform.route.contains_key("headers"));
+        assert_eq!(transform.on_transform_error, OnTransformError::Dead);
+        let transform = Transform::compile(&transform, walle_sink_webhook_route_fields()).unwrap();
+        assert!(!transform.is_identity());
+    }
+
+    fn walle_sink_webhook_route_fields() -> &'static [walle_core::RouteField] {
+        default_sink_registry().route_fields("webhook").unwrap()
     }
 }

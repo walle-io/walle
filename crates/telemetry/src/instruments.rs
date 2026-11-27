@@ -237,7 +237,8 @@ impl AppendObserver for LogMetrics {
 
 /// Worker side. Attributes: `pipeline` on all; `phase` on `phase_duration`; `sink` on delivery
 /// metrics and `transactions`; `outcome` on `deliveries`, `retries` and `transactions`; `path`
-/// (`log` | `retry`) on `transactions`; `status` on parked metrics; `reason` on `tombstones`.
+/// (`log` | `retry`) on `transactions`; `status` on parked metrics; `reason` on `tombstones` and `filtered`;
+/// `stage` and `action` (`dead` | `skip`) on `transform_errors`.
 #[derive(Clone, Debug)]
 pub struct WorkerMetrics {
     pub read_latency: Histogram<f64>,
@@ -252,6 +253,10 @@ pub struct WorkerMetrics {
     pub parked_messages: Gauge<i64>,
     pub parked_bytes: Gauge<i64>,
     pub tombstones: Counter<u64>,
+    /// Changes a pipeline's table, op or filter selection left out, by `reason`.
+    pub filtered: Counter<u64>,
+    /// Transform failures, by `stage` and `action`.
+    pub transform_errors: Counter<u64>,
     pub discard_block_stalls: Counter<u64>,
     pub partitions_stalled: UpDownCounter<i64>,
 }
@@ -286,6 +291,16 @@ impl WorkerMetrics {
             parked_messages: gauge(meter, "walle.parked.messages", "Parked messages by status"),
             parked_bytes: bytes_gauge(meter, "walle.parked.bytes", "Parked bytes by status"),
             tombstones: counter(meter, "walle.tombstones", "Changes tombstoned"),
+            filtered: counter(
+                meter,
+                "walle.filtered",
+                "Changes filtered out of a pipeline, by reason",
+            ),
+            transform_errors: counter(
+                meter,
+                "walle.transform.errors",
+                "Transform failures by stage and action",
+            ),
             discard_block_stalls: counter(
                 meter,
                 "walle.discard.block.stalls",

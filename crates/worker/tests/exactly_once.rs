@@ -4,6 +4,7 @@
 //! Every test uses one partition; keys are plain integers and the lsn of a change equals its
 //! offset.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,15 +19,17 @@ use walle_core::parking::{
     Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStats, ParkedStatus,
     ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
 };
+use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
 use walle_core::sink::{
     DeliveryGuarantee, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
 };
-use walle_core::{Change, SourceId};
+use walle_core::{Change, Position, RouteField, RouteKind, Row, SourceId, Value};
 use walle_telemetry::WorkerMetrics;
-use walle_telemetry::testing::MetricsCapture;
+use walle_telemetry::testing::{MetricsCapture, Snapshot};
 use walle_testkit::{
     MemoryLog, MemoryParking, MemorySchemaRegistry, MemoryTxnSink, TxnScript, change,
 };
+use walle_transform::{ColumnRule, OnTransformError, Transform, TransformConfig};
 use walle_worker::{Exhausted, FailurePolicy, RetryPolicy, Worker, WorkerConfig, WorkerError};
 
 const PIPELINE: &str = "p";
@@ -2257,4 +2260,540 @@ async fn eos_unknown_log_write_taken_by_another_writer_stops() {
         other => panic!("expected SinkFenced, got {other:?}"),
     }
     assert_eq!(walle(o.log.as_ref()).await, Some(Offset(1)), "W not moved");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The pipeline transform under exactly_once: filters, routes and columns on the log path and on
+// parked redelivery.
+
+/// The `n` column of a change's `after`, if it has one.
+fn n_of(c: &Change) -> Option<i64> {
+    match c.after.as_ref()?.0.get(1)? {
+        Value::Int(n) => Some(*n),
+        other => panic!("unexpected n {other:?}"),
+    }
+}
+
+/// A `public.t` insert: `after` is `(id, n, secret)`, or only `(id)` when `n` is `None`.
+fn row(lsn: u64, key: i64, n: Option<i64>) -> Change {
+    let after = match n {
+        Some(n) => vec![Value::Int(key), Value::Int(n), Value::Text("s3cret".into())],
+        None => vec![Value::Int(key)],
+    };
+    Change {
+        after: Some(Row(after)),
+        ..change("s", lsn, key)
+    }
+}
+
+/// Registers `public.t (id key, n, secret)` as version 1, the version testkit changes carry.
+async fn registry() -> Arc<MemorySchemaRegistry> {
+    let registry = Arc::new(MemorySchemaRegistry::new());
+    let column = |name: &str, key: Option<u16>| Column {
+        name: name.into(),
+        type_name: "int8".into(),
+        nullable: key.is_none(),
+        key_ordinal: key,
+        source: serde_json::Value::Null,
+    };
+    let version = registry
+        .register(NewSchema {
+            source_id: SourceId::from("s"),
+            namespace: "public".into(),
+            table: "t".into(),
+            columns: vec![
+                column("id", Some(1)),
+                column("n", None),
+                column("secret", None),
+            ],
+            first_position: Position::postgres(0, 0),
+        })
+        .await
+        .unwrap()
+        .version;
+    assert_eq!(version, 1);
+    registry
+}
+
+/// Appends `changes` to partition 0; each change's lsn must equal its offset.
+async fn append(log: &dyn LogStore, changes: Vec<Change>) {
+    let lease = WriterLease {
+        writer: "test".into(),
+        epoch: 1,
+    };
+    let start = log.end(0).await.unwrap().0;
+    for (i, c) in changes.iter().enumerate() {
+        assert_eq!(lsn_of(c), start + i as u64, "lsn == offset");
+    }
+    log.append(&lease, 0, changes).await.unwrap();
+}
+
+fn compile(config: TransformConfig) -> Arc<Transform> {
+    Arc::new(
+        Transform::compile(
+            &config,
+            &[RouteField {
+                name: "topic",
+                kind: RouteKind::Text,
+            }],
+        )
+        .unwrap(),
+    )
+}
+
+fn filter(expr: &str) -> TransformConfig {
+    TransformConfig {
+        filter: Some(expr.into()),
+        ..TransformConfig::default()
+    }
+}
+
+fn transformed(transform: Arc<Transform>) -> WorkerConfig {
+    WorkerConfig {
+        transform,
+        ..config()
+    }
+}
+
+/// An exactly_once worker with `registry()`'s schema and metrics into `capture`.
+async fn transform_worker(
+    log: Arc<dyn LogStore>,
+    parking: Arc<dyn ParkingStore>,
+    sink: Arc<dyn TransactionalSink>,
+    config: WorkerConfig,
+    capture: &MetricsCapture,
+) -> Worker {
+    Worker::exactly_once(log, parking, registry().await, sink, config)
+        .with_metrics(WorkerMetrics::new(&capture.meter()))
+}
+
+fn filtered(snapshot: &Snapshot, reason: &str) -> Option<f64> {
+    snapshot.counter(
+        "walle.filtered",
+        &[("pipeline", PIPELINE), ("reason", reason)],
+    )
+}
+
+fn transform_errors(snapshot: &Snapshot, stage: &str, action: &str) -> Option<f64> {
+    snapshot.counter(
+        "walle.transform.errors",
+        &[("pipeline", PIPELINE), ("stage", stage), ("action", action)],
+    )
+}
+
+async fn tombstones(parking: &MemoryParking) -> Vec<Tombstone> {
+    parking.tombstones(PIPELINE, 100).await.unwrap()
+}
+
+/// Park `change` (key `key`) as `Retrying`, due now, with `attempts` already charged. Returns its
+/// id.
+async fn park_due_change(parking: &MemoryParking, change: Change, attempts: u32) -> ParkedId {
+    let lsn = lsn_of(&change);
+    let entry = NewParked {
+        partition: 0,
+        log_offset: Offset(lsn),
+        group_key: change.group_key(),
+        change,
+        status: ParkedStatus::Retrying,
+        attempts,
+        next_attempt_at: None,
+        last_error: Some("failed before the test".into()),
+    };
+    parking.park(PIPELINE, vec![entry], 0).await.unwrap();
+    id_at(parking, lsn).await
+}
+
+/// Review focus 4: a batch the filter drops entirely still advances *K* (and *W*) through an
+/// offset-only transaction.
+#[tokio::test]
+async fn eos_filtered_batch_is_offset_only_transaction() {
+    let log = Arc::new(MemoryLog::new(1));
+    append(
+        log.as_ref(),
+        (0..4).map(|i| row(i, i as i64, Some(1))).collect(),
+    )
+    .await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    let probe = Probe::new(sink.clone(), log.clone());
+    let capture = MetricsCapture::new();
+    let (shutdown, handle) = spawn(
+        transform_worker(
+            log.clone(),
+            Arc::new(MemoryParking::new()),
+            probe.clone(),
+            transformed(compile(filter("after.n > 100"))),
+            &capture,
+        )
+        .await,
+    );
+    wait_committed(log.as_ref(), &sink, 4).await;
+    stop(shutdown, handle).await;
+
+    assert!(sink.visible(0).is_empty(), "the sink saw no changes");
+    assert_eq!(sink.committed(0), Some(commit(4, 1)));
+    assert_eq!(walle(log.as_ref()).await, Some(Offset(4)));
+    let writes = probe.writes();
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0].lsns.is_empty(), "offset-only");
+    let snapshot = capture.collect().await;
+    assert_eq!(filtered(&snapshot, "filter"), Some(4.0));
+}
+
+#[tokio::test]
+async fn eos_partially_filtered_batch_carries_only_kept() {
+    let log = Arc::new(MemoryLog::new(1));
+    append(
+        log.as_ref(),
+        (0..6)
+            .map(|i| row(i, i as i64 % 2, Some(i as i64)))
+            .collect(),
+    )
+    .await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    let probe = Probe::new(sink.clone(), log.clone());
+    let capture = MetricsCapture::new();
+    let parking = Arc::new(MemoryParking::new());
+    let (shutdown, handle) = spawn(
+        transform_worker(
+            log.clone(),
+            parking.clone(),
+            probe.clone(),
+            transformed(compile(filter("after.n % 3 != 1"))),
+            &capture,
+        )
+        .await,
+    );
+    wait_committed(log.as_ref(), &sink, 6).await;
+    stop(shutdown, handle).await;
+
+    assert_eq!(visible_lsns(&sink), vec![0, 2, 3, 5]);
+    let writes = probe.writes();
+    assert_eq!(writes.len(), 1, "one transaction for the batch");
+    assert_eq!(writes[0].lsns, vec![0, 2, 3, 5]);
+    assert_eq!(writes[0].commit, commit(6, 1));
+    assert!(all_parked(&parking).await.is_empty());
+    let snapshot = capture.collect().await;
+    assert_eq!(filtered(&snapshot, "filter"), Some(2.0));
+}
+
+/// key 1: n=1, (no n), n=2; key 2: n=1, n=2.
+fn eval_error_log() -> Vec<Change> {
+    vec![
+        row(0, 1, Some(1)),
+        row(1, 1, None),
+        row(2, 2, Some(1)),
+        row(3, 1, Some(2)),
+        row(4, 2, Some(2)),
+    ]
+}
+
+/// Review focus 4: an eval-failed change is parked dead before the transaction (a crash in the
+/// transaction finds it parked; the redo parks nothing twice), the transaction commits without
+/// it, and *K* moves past it. Under `exhausted: block` its key's later change parks behind it.
+#[tokio::test]
+async fn eos_eval_error_dead_parked_before_transaction() {
+    let log = Arc::new(MemoryLog::new(1));
+    append(log.as_ref(), eval_error_log()).await;
+    let parking = Arc::new(MemoryParking::new());
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.script([TxnScript::Hang]);
+    let probe = Probe::new(sink.clone(), log.clone());
+    let cfg = || transformed(compile(filter("after.n > 0")));
+    // One capture for both runs: the error is counted by the first, whose park lands.
+    let capture = MetricsCapture::new();
+    let (_shutdown, handle) =
+        spawn(transform_worker(log.clone(), parking.clone(), probe.clone(), cfg(), &capture).await);
+    wait_until("the write started", Duration::from_secs(2), async || {
+        !probe.writes().is_empty()
+    })
+    .await;
+    crash(handle).await;
+    assert_eq!(probe.writes()[0].lsns, vec![0, 2, 4]);
+    let k1 = group_key(1);
+    let expected = vec![
+        (k1.clone(), 1, ParkedStatus::Dead),
+        (k1, 3, ParkedStatus::Retrying),
+    ];
+    assert_eq!(parked(&parking).await, expected, "parked before the write");
+    assert_eq!(sink.committed(0), None);
+
+    let (shutdown, handle) =
+        spawn(transform_worker(log.clone(), parking.clone(), sink.clone(), cfg(), &capture).await);
+    // The redo finds key 1 blocked by its dead change, so offset 0 is parked ahead of it (as
+    // the key's head) and redelivered once K is past it: still once, still in key order.
+    wait_committed(log.as_ref(), &sink, 5).await;
+    wait_until("offset 0 redelivered", Duration::from_secs(3), async || {
+        sink.visible(0).len() == 3 && pending(&parking).await.is_none()
+    })
+    .await;
+    stop(shutdown, handle).await;
+
+    assert_eq!(visible_lsns(&sink), vec![2, 4, 0]);
+    assert_eq!(sink.committed(0), Some(commit(5, 2)));
+    assert_eq!(parked(&parking).await, expected, "nothing parked twice");
+    let dead = &all_parked(&parking).await[0];
+    assert_eq!(dead.attempts, 0);
+    let error = dead.last_error.as_deref().unwrap();
+    assert!(error.starts_with("filter: "), "{error}");
+    assert_eq!(dead.change, row(1, 1, None), "parked as read");
+    let snapshot = capture.collect().await;
+    assert_eq!(transform_errors(&snapshot, "filter", "dead"), Some(1.0));
+    assert_eq!(
+        snapshot.counter(
+            "walle.parked",
+            &[("pipeline", PIPELINE), ("status", "dead")]
+        ),
+        Some(1.0)
+    );
+    assert!(tombstones(&parking).await.is_empty());
+}
+
+#[tokio::test]
+async fn eos_eval_error_skip_tombstones() {
+    let log = Arc::new(MemoryLog::new(1));
+    append(log.as_ref(), eval_error_log()).await;
+    let parking = Arc::new(MemoryParking::new());
+    let sink = Arc::new(MemoryTxnSink::new());
+    let capture = MetricsCapture::new();
+    let transform = compile(TransformConfig {
+        on_transform_error: OnTransformError::Skip,
+        ..filter("after.n > 0")
+    });
+    let (shutdown, handle) = spawn(
+        transform_worker(
+            log.clone(),
+            parking.clone(),
+            sink.clone(),
+            transformed(transform),
+            &capture,
+        )
+        .await,
+    );
+    wait_committed(log.as_ref(), &sink, 5).await;
+    stop(shutdown, handle).await;
+
+    assert_eq!(visible_lsns(&sink), vec![0, 2, 3, 4]);
+    assert!(all_parked(&parking).await.is_empty());
+    let stones = tombstones(&parking).await;
+    assert_eq!(stones.len(), 1);
+    assert_eq!(stones[0].reason, "transform_skipped");
+    assert_eq!(stones[0].log_offset, Offset(1));
+    assert_eq!(stones[0].group_key, group_key(1));
+    let snapshot = capture.collect().await;
+    assert_eq!(transform_errors(&snapshot, "filter", "skip"), Some(1.0));
+    assert_eq!(
+        snapshot.counter(
+            "walle.tombstones",
+            &[("pipeline", PIPELINE), ("reason", "transform_skipped")]
+        ),
+        Some(1.0)
+    );
+}
+
+/// Review focus 3 (R4): a parked entry the current filter drops is removed at redelivery and
+/// counted, with no pending record and no transaction.
+#[tokio::test]
+async fn eos_redelivery_reapplies_filter() {
+    let log = Arc::new(MemoryLog::new(1));
+    append(log.as_ref(), vec![row(0, 7, Some(1))]).await;
+    walle_commit(log.as_ref(), 1).await;
+    let parking = Arc::new(MemoryParking::new());
+    park_due_change(&parking, row(0, 7, Some(1)), 1).await;
+    let probe = ParkingProbe::new(parking.clone());
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.set_committed(0, Some(commit(1, 0)));
+    let txn = Probe::new(sink.clone(), log.clone());
+    let capture = MetricsCapture::new();
+    let (shutdown, handle) = spawn(
+        transform_worker(
+            log.clone(),
+            probe.clone(),
+            txn.clone(),
+            transformed(compile(filter("op == 'delete'"))),
+            &capture,
+        )
+        .await,
+    );
+    wait_drained(&parking).await;
+    stop(shutdown, handle).await;
+
+    assert!(txn.writes().is_empty(), "no transaction");
+    assert!(probe.calls().is_empty(), "no pending record");
+    assert_eq!(sink.committed(0), Some(commit(1, 0)));
+    assert!(tombstones(&parking).await.is_empty());
+    let snapshot = capture.collect().await;
+    assert_eq!(filtered(&snapshot, "filter"), Some(1.0));
+}
+
+/// R4 on a mixed redelivery: key 7's entry is filtered (removed), key 8's head fails the filter
+/// (marked dead, its next entry untouched), key 9's is delivered. The pending record and the
+/// transaction cover key 9's entry only, and the sink gets it projected.
+#[tokio::test]
+async fn eos_redelivery_record_covers_only_delivered() {
+    let log = Arc::new(MemoryLog::new(1));
+    let changes = vec![
+        row(0, 7, Some(0)),
+        row(1, 8, None),
+        row(2, 8, Some(5)),
+        row(3, 9, Some(3)),
+    ];
+    append(log.as_ref(), changes.clone()).await;
+    walle_commit(log.as_ref(), 4).await;
+    let parking = Arc::new(MemoryParking::new());
+    let mut ids = Vec::new();
+    for c in changes {
+        ids.push(park_due_change(&parking, c, 1).await);
+    }
+    let probe = ParkingProbe::new(parking.clone());
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.set_committed(0, Some(commit(4, 0)));
+    let capture = MetricsCapture::new();
+    let transform = compile(TransformConfig {
+        columns: vec![ColumnRule {
+            tables: vec!["public.t".into()],
+            include: None,
+            exclude: vec!["secret".into()],
+            rename: BTreeMap::new(),
+        }],
+        ..filter("after.n > 0")
+    });
+    let (shutdown, handle) = spawn(
+        transform_worker(
+            log.clone(),
+            probe.clone(),
+            sink.clone(),
+            transformed(transform),
+            &capture,
+        )
+        .await,
+    );
+    wait_until("key 9 redelivered", Duration::from_secs(3), async || {
+        !sink.visible(0).is_empty() && pending(&parking).await.is_none()
+    })
+    .await;
+    stop(shutdown, handle).await;
+
+    let visible = sink.visible(0);
+    assert_eq!(visible.iter().map(lsn_of).collect::<Vec<_>>(), vec![3]);
+    assert_eq!(
+        visible[0].after,
+        Some(Row(vec![Value::Int(9), Value::Int(3)]))
+    );
+    assert_eq!(
+        probe.calls(),
+        vec![
+            Call::Failed(ids[1]),
+            Call::Begin(1, vec![ids[3]]),
+            Call::Finish(1)
+        ]
+    );
+    let left: Vec<(u64, ParkedStatus, u32)> = all_parked(&parking)
+        .await
+        .iter()
+        .map(|e| (e.log_offset.0, e.status, e.attempts))
+        .collect();
+    assert_eq!(
+        left,
+        vec![(1, ParkedStatus::Dead, 2), (2, ParkedStatus::Retrying, 1)]
+    );
+    assert_eq!(sink.committed(0), Some(commit(4, 1)), "S moves, K does not");
+    let snapshot = capture.collect().await;
+    assert_eq!(filtered(&snapshot, "filter"), Some(1.0));
+    assert_eq!(transform_errors(&snapshot, "filter", "dead"), Some(1.0));
+}
+
+/// A redelivered run under `skip`: the failing entry is removed with a tombstone before the
+/// pending record; the rest of the run is delivered in order.
+#[tokio::test]
+async fn eos_redelivery_eval_failure_skip_tombstones() {
+    let log = Arc::new(MemoryLog::new(1));
+    let changes = vec![row(0, 7, Some(1)), row(1, 7, None), row(2, 7, Some(2))];
+    append(log.as_ref(), changes.clone()).await;
+    walle_commit(log.as_ref(), 3).await;
+    let parking = Arc::new(MemoryParking::new());
+    let mut ids = Vec::new();
+    for c in changes {
+        ids.push(park_due_change(&parking, c, 1).await);
+    }
+    let probe = ParkingProbe::new(parking.clone());
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.set_committed(0, Some(commit(3, 0)));
+    let transform = compile(TransformConfig {
+        on_transform_error: OnTransformError::Skip,
+        ..filter("after.n > 0")
+    });
+    let (shutdown, handle) = spawn(
+        transform_worker(
+            log.clone(),
+            probe.clone(),
+            sink.clone(),
+            transformed(transform),
+            &MetricsCapture::new(),
+        )
+        .await,
+    );
+    wait_drained(&parking).await;
+    stop(shutdown, handle).await;
+
+    assert_eq!(visible_lsns(&sink), vec![0, 2]);
+    assert_eq!(
+        probe.calls(),
+        vec![Call::Begin(1, vec![ids[0], ids[2]]), Call::Finish(1)]
+    );
+    let stones = tombstones(&parking).await;
+    assert_eq!(stones.len(), 1);
+    assert_eq!(stones[0].reason, "transform_skipped");
+    assert_eq!(stones[0].log_offset, Offset(1));
+}
+
+#[tokio::test]
+async fn eos_projected_record_shape() {
+    let log = Arc::new(MemoryLog::new(1));
+    append(log.as_ref(), vec![row(0, 1, Some(5))]).await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    let transform = compile(TransformConfig {
+        columns: vec![ColumnRule {
+            tables: vec!["public.t".into()],
+            include: None,
+            exclude: vec!["secret".into()],
+            rename: BTreeMap::new(),
+        }],
+        route: [(
+            "topic".to_owned(),
+            "'cdc.' + schema + '.' + table".to_owned(),
+        )]
+        .into(),
+        ..TransformConfig::default()
+    });
+    let (shutdown, handle) = spawn(
+        transform_worker(
+            log.clone(),
+            Arc::new(MemoryParking::new()),
+            sink.clone(),
+            transformed(transform),
+            &MetricsCapture::new(),
+        )
+        .await,
+    );
+    wait_committed(log.as_ref(), &sink, 1).await;
+    stop(shutdown, handle).await;
+
+    let visible = sink.visible(0);
+    assert_eq!(visible.len(), 1);
+    assert_eq!(
+        visible[0].after,
+        Some(Row(vec![Value::Int(1), Value::Int(5)]))
+    );
+    let names: Vec<&str> = visible[0]
+        .schema
+        .as_ref()
+        .unwrap()
+        .columns
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["id", "n"]);
+    assert_eq!(n_of(&visible[0]), Some(5));
+    let route = visible[0].route.as_ref().expect("routed");
+    assert_eq!(route.text("topic"), Some("cdc.public.t"));
 }

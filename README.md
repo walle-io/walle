@@ -93,6 +93,8 @@ Each tombstone records why its change left the pipeline undelivered:
 | `at_most_once_failed` | delivery failed under `sink.delivery: at_most_once` (never retried) |
 | `skipped_by_operator` | removed with `walle dlq skip` |
 | `discarded_by_operator` | removed with `walle dlq discard` |
+| `transform_failed` | the transform failed under `sink.delivery: at_most_once` (see "Filtering and routing") |
+| `transform_skipped` | the transform failed with `on_transform_error: skip` |
 
 `walle dlq retry` makes changes due at the CLI host's clock; if that host's clock runs ahead of
 the walle host's, the retry starts that much later.
@@ -278,7 +280,7 @@ the name (`walle_deliveries_total`, `walle_delivery_latency_seconds_bucket`).
 | `walle.log.commit.duration` | histogram, `s` | `outcome` (`ok`, `error`) |
 | `walle.log.lag` | gauge (changes: log end minus committed offset; a group that never committed lags by the whole partition) | `group` (the pipeline id), `partition` |
 | `walle.worker.read.latency` | histogram, `s` (source commit time to read from the log) | `pipeline` |
-| `walle.worker.phase.duration` | histogram, `s` (time per worker tick phase; `wait` is the idle `wait_for`; while a worker knows its partition has nothing parked it skips the `due` and `blocked_keys` probes and records no `retry` or `blocked` sample for that tick; `retry` then covers the once-per-second `any_parked` check and the due query) | `pipeline`, `phase` (`expire`, `retry`, `read`, `blocked`, `resolve`, `deliver`, `park`, `commit`, `wait`) |
+| `walle.worker.phase.duration` | histogram, `s` (time per worker tick phase; `wait` is the idle `wait_for`; while a worker knows its partition has nothing parked it skips the `due` and `blocked_keys` probes and records no `retry` or `blocked` sample for that tick; `retry` then covers the once-per-second `any_parked` check and the due query) | `pipeline`, `phase` (`expire`, `retry`, `read`, `blocked`, `transform`, `resolve`, `deliver`, `park`, `commit`, `wait`) |
 | `walle.delivery.latency` | histogram, `s` (source commit time to sink acknowledgement) | `pipeline`, `sink` |
 | `walle.delivery.duration` | histogram, `s` (one sink call) | `pipeline`, `sink` |
 | `walle.deliveries` | counter (changes) | `pipeline`, `sink`, `outcome` (`ok`, `retryable`, `fatal`) |
@@ -287,7 +289,9 @@ the name (`walle_deliveries_total`, `walle_delivery_latency_seconds_bucket`).
 | `walle.parked` | counter (changes parked) | `pipeline`, `status` (`retrying`, `dead`) |
 | `walle.parked.messages` | gauge | `pipeline`, `status` |
 | `walle.parked.bytes` | gauge, `By` | `pipeline`, `status` |
-| `walle.tombstones` | counter | `pipeline`, `reason` (`discarded_old`, `expired`, `at_most_once_failed`) |
+| `walle.tombstones` | counter | `pipeline`, `reason` (`discarded_old`, `expired`, `at_most_once_failed`, `transform_failed`, `transform_skipped`) |
+| `walle.filtered` | counter (changes the pipeline's `tables`, `ops` or `filter` kept from the sink, on the log path and on retry; they are not parked or tombstoned) | `pipeline`, `reason` (`table`, `op`, `filter`) |
+| `walle.transform.errors` | counter (changes whose filter, route or column rule failed; handled per `on_transform_error`) | `pipeline`, `stage` (`filter`, `route`, `columns`), `action` (`dead`, `skip`) |
 | `walle.discard.block.stalls` | counter (stall episodes of a discard-blocked partition) | `pipeline` |
 | `walle.partitions.stalled` | up-down counter (partitions currently stalled) | `pipeline` |
 
@@ -482,8 +486,16 @@ your own load with `walle-bench`.
 - **A primary-key-changing UPDATE loses the old key.** The change carries the new key only (the old
   row is in `before` only under `REPLICA IDENTITY FULL`) and is ordered with the new key's changes,
   so a receiver keyed on the primary key does not see the old key go away.
-- **Every pipeline of a source receives all of that source's tables.** Table filters arrive with
-  CEL.
+- **Filtering and routing.** See "Filtering and routing" above.
+  - Table names containing a `.` cannot be matched by `tables` globs (the `.` separates schema
+    and table).
+  - Expressions are not type-checked at startup (a wrong result type or a missing column is found
+    when a change reaches it, and goes through `on_transform_error`).
+  - A misspelled name in a column rule's `exclude` delivers the column it was meant to hide.
+  - A route that depends on row values can send one key's changes to different targets, and their
+    order across targets is not kept.
+  - A webhook batch that routes to several paths is posted as several requests; if one fails, the
+    batch is retried and the requests before it can be delivered again.
 - **A publication must not include walle's own tables** (schemas `walle` and `etl`); walle refuses
   to start if it does, e.g. `FOR ALL TABLES` when the system DB is the source DB.
 - **A source whose positions go backwards loses changes silently.** The log drops replayed
@@ -523,6 +535,175 @@ your own load with `walle-bench`.
   - A change whose rendered topic name breaks Kafka's rule goes to the dead-letter queue.
   - Values are JSON only (no Avro, Protobuf or schema registry), and keys are walle's opaque
     binary encoding.
+
+## Filtering and routing
+
+Per pipeline, optional fields below `sink` choose which changes of the source reach the sink, what
+they look like and where they go. With none set, the pipeline passes every change as is, at no
+added cost. The worker applies them after reading the log, so the log and the source are
+untouched and a changed config applies to the same history (see "Config changes").
+
+```yaml
+pipelines:
+  - id: orders-to-kafka
+    source: main
+    tables:
+      include: [public.orders, "sales.*"]     # schema-qualified globs; omitted: every table
+      exclude: ["public.*_audit"]             # exclude wins over include
+    ops: [insert, update, delete, read]       # omitted: all six
+    filter: "op == 'delete' || after.status != 'draft'"
+    columns:                                  # the first rule whose tables match a change applies
+      - tables: [public.orders]
+        exclude: [internal_note]              # or include: [...], not both
+        rename: { customer_email: email }
+    route:                                    # fields are what the sink declares
+      topic: "'cdc.' + schema + '.' + table"
+      headers: "{'tenant': string(after.tenant_id)}"
+    on_transform_error: dead                  # dead (default) | skip
+    sink: { kind: kafka, config: { brokers: "localhost:9092", topic: "cdc.{table}" } }
+```
+
+Order of evaluation per change: `tables`, `ops`, `filter`, `route`, `columns`. `filter` and
+`route` see the change as read from the source (every column, source names); `columns` shapes only
+what the sink receives. Filtering decisions are made per change, so an expression runs once for
+every change that reaches it.
+
+### Tables and ops
+
+- `tables.include` / `tables.exclude`: globs of the form `schema.table`. `*` matches any run of
+  characters except `.`, `?` one character except `.`; a pattern needs exactly one `.` (`users`
+  or `a.b.c` is a startup error). Matching is case-sensitive on the stored names (unquoted
+  Postgres names are lowercase). `exclude` wins. Omitted `include` means every table.
+- `ops`: any of `insert`, `update`, `delete`, `truncate`, `message`, `read` (`read` is a
+  backfill's row). Omitted means all.
+- An empty `ops: []`, `tables.include: []`, a column rule with `tables: []` or `include: []` is a
+  startup error (it would match nothing; omit the field instead). To pause a pipeline, use
+  `filter: "false"`.
+
+### `filter` and `route` (CEL)
+
+Expressions are [CEL](https://cel.dev). `filter` must return `true` for the change to pass. Standard
+functions plus the strings, math, lists, sets, encoders and bindings extensions are available.
+Variables:
+
+| name | type | value |
+|---|---|---|
+| `op` | string | `insert`, `update`, `delete`, `truncate`, `message`, `read` |
+| `source`, `schema`, `table` | string | `schema` is the namespace (CEL reserves the word `namespace`) |
+| `key` | map | primary-key column name to value |
+| `before`, `after` | map or null | column name to value; `null` when the change carries no such row (`before` needs `REPLICA IDENTITY FULL`) |
+| `changed` | list of string or null | names of the columns an update changed |
+| `schema_version` | int | |
+| `txn` | map or null | `id` int, `commit_time` timestamp, `seq` int, `last` bool |
+| `origin` | map | `kind` (`stream` or `backfill`) and, for backfills, `backfill_id` |
+
+A change whose schema is unknown (`schema_version` 0) has positional column names `"1"`, `"2"`, ...
+as in the webhook payload.
+
+Value mapping from Postgres types: null to null, bool to bool, integers to int, floats to double,
+`numeric` to string (use `double(after.price)`), text and `uuid` (hyphenated lowercase) to string,
+`bytea` to bytes, `json`/`jsonb` to the matching CEL map, list, int, double, string, bool or null,
+`timestamp`/`timestamptz` to timestamp (UTC), `date` to timestamp at 00:00 UTC, `time` to duration
+since midnight, `timetz` to string `HH:MM:SS.ffffff+hh:mm`, arrays to lists. `infinity` and
+`-infinity`, and dates or timestamps outside the range walle can represent, read as the strings
+`"infinity"` and `"-infinity"`, so a timestamp comparison on them fails (see "Errors") instead of
+quietly passing.
+
+**Checking.** At startup walle checks that an expression parses, that every variable it reads is
+one of the names above (or bound by a macro) and that every function exists. It does not
+type-check: a `filter` that returns something other than a bool, a route field of the wrong type,
+or `after.missing_column` on a row without it is found only when it runs, on a change, and goes
+through `on_transform_error`. Try an expression on real data before relying on it.
+
+Null rows are the usual trap. `after.x` fails on a null row: deletes and truncates have no
+`after`, and `before` is null unless the table has `REPLICA IDENTITY FULL`. With the defaults
+(`on_transform_error: dead`, `exhausted: block`) a filter such as `after.status == 'active'` parks
+every delete dead and blocks its key. Guard it: `op == 'delete' || after.status == 'active'`, or
+`after != null && after.status == 'active'`. Likewise `changed` is null for most Postgres changes
+(it is set only when an update has unchanged TOAST columns), so write
+`changed != null && 'x' in changed`; an unchanged TOAST column reads as null in `after`.
+
+`before`, `after` and `changed` are converted only when an expression reads them.
+
+### `columns`
+
+A list of rules; the first whose `tables` match a change applies (a change no rule matches passes
+unchanged). A rule has `include` or `exclude` (not both) and an optional `rename` map, all on the
+source column names, applied to `before`, `after` and `changed`.
+
+- Primary-key columns always stay: `include` without one keeps it, `exclude` naming one keeps it
+  and logs a WARN. `rename` of a key column renames it in `key`, `before` and `after`.
+- **A misspelled name in `exclude` fails open.** A column that does not exist is ignored: the
+  change is delivered with the column you meant to hide, and walle logs one WARN per partition and
+  table version. Check the names against `walle schemas`, and watch for that WARN after a schema
+  change.
+- A change whose schema is unknown cannot be projected safely, so a change a rule matches but whose
+  schema is missing is a transform error (stage `columns`).
+- `message` changes carry no rows and pass unchanged.
+
+### `route`
+
+`route` maps field names to CEL expressions that run per change; the fields are what the sink
+declares, and an undeclared field is a startup error that lists the declared ones. An expression
+that returns `null` leaves its field unset (the sink's default applies).
+
+| sink | field | type | effect |
+|---|---|---|---|
+| `kafka` | `topic` | string | replaces the `topic` template for this record; an illegal name is a fatal delivery error |
+| `kafka` | `headers` | map of string to string | added to the record; a name starting with `walle-` or equal to `traceparent` is rejected |
+| `webhook` | `path` | string starting with `/` | appended to the configured URL's path; must not contain `?`, `#`, `\`, or `.`/`..` segments (also percent-encoded) and must stay under the base path, else a fatal delivery error |
+| `webhook` | `headers` | map of string to string | merged over the configured headers (a route header replaces a configured one of the same name); `idempotency-key`, `traceparent` and `content-type` are rejected |
+| `stdout` | none | | |
+
+The Kafka record key stays walle's group key, and the webhook always POSTs; neither can be routed.
+A webhook batch whose changes route differently is split into consecutive runs of equal route,
+posted in order. A failed run fails the whole batch (the sink takes a batch all or nothing), so
+earlier runs of that batch may be delivered again on retry.
+
+**Ordering.** walle hands one key's changes to the sink in log order. If a route depends on row
+values, one key's changes can go to different topics or paths (an update that moves a row from
+status `a` to status `b`), and no consumer can see an order across them. walle logs a WARN at
+startup for each pipeline whose route reads any variable other than `source`, `schema`, `table`
+and `key` (so `op`, `origin`, `txn`, `schema_version`, `before`, `after` and `changed` all count:
+an insert and a delete of one key can route differently). Only a route built from `source`,
+`schema`, `table` and `key` keeps one key on one target.
+
+### Errors
+
+A filter or route expression that errors, a non-bool filter result, a bad route value, or a
+column rule that cannot be applied is a transform error for that change. It is counted in
+`walle.transform.errors`, logged as a WARN (at most one per minute per partition, with the number
+suppressed) and handled by `on_transform_error`:
+
+- `dead` (default): the change is parked dead with `last_error` `<stage>: <message>`, so
+  `walle dlq list` shows it and later changes of its key follow `on_failure.exhausted`. Under
+  `at_most_once`, which does not park, it leaves a `transform_failed` tombstone instead.
+- `skip`: the change is committed past, with a `transform_skipped` tombstone.
+
+Under `at_most_once`, the tombstones of transform errors are written before the batch commits, so
+a crash re-writes one rather than losing it.
+
+### Config changes
+
+Parked changes keep the change as read. When a parked change is retried, the current transform runs
+again: one the new config filters out is removed from the parked store (counted in `walle.filtered`),
+one that now fails is handled by `on_transform_error`. Changes already delivered are not revisited.
+Changes of the same pipeline already in the log are filtered by the new config from the next read.
+
+### Cost
+
+Measured with `crates/transform/examples/bench.rs`, release build, Apple M2 Pro, 10-column insert,
+each figure includes about 0.5 µs of the benchmark's own clone of the change:
+
+| configuration | per change |
+|---|---|
+| none (identity) | 0.50 µs |
+| `tables` / `ops` only | 0.55 µs |
+| `columns` exclude and rename | 0.76 µs |
+| `route.topic` | 1.1 µs |
+| `filter` on `op` and `after.status` | 1.7 µs |
+| `filter` with `endsWith` and an age check | 2.2 µs |
+| all of them | 3.4 µs |
 
 ## Webhook sink
 

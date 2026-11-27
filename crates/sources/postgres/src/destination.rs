@@ -1698,6 +1698,7 @@ mod tests {
             message: None,
             schema: None,
             trace: None,
+            route: None,
         };
         ChunkRow {
             key: change.group_key(),

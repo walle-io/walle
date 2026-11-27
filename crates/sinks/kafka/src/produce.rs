@@ -91,7 +91,7 @@ pub(crate) async fn produce_all(
             OwnedHeaders::new_with_capacity(encoded.headers.len()),
             |h, (key, value)| {
                 h.insert(Header {
-                    key,
+                    key: key.as_ref(),
                     value: Some(value.as_slice()),
                 })
             },

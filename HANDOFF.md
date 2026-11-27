@@ -1302,3 +1302,116 @@ the 10 s (the failing test ran 18.8 s). The change was reverted. The flake is no
 hit PG 15 and, as an `SSLRequest` error, PG 17) and none of the failures involve Kafka or exactly_once. The
 next candidate is an in-process port allocator like the one in `walle_testkit::kafka`, or fewer parallel
 container starts; not done.
+
+## Filters and routing (plan 6, 2026-11-29)
+
+Plan: `docs/superpowers/plans/2026-11-29-filters.md` (rulings R1 to R10 and the decisions record are there).
+User-facing: README "Filtering and routing", the `walle.filtered` and `walle.transform.errors` metrics, the
+`transform` worker phase, the `transform_failed` / `transform_skipped` tombstone reasons, "Known limitations".
+New pipeline fields `tables`, `ops`, `filter`, `columns`, `route`, `on_transform_error`; none set means the
+identity transform, which short-circuits (`Transform::is_identity()`).
+
+**Design.**
+- New crate `walle-transform` (`crates/transform`): `Transform::compile(config, route_fields)`, `Runner::apply`
+  returning `Verdict` (`Deliver(Change)`, `Filtered(FilterReason)`, `Failed(TransformError)`). Modules: `glob`
+  (schema-qualified globs, no per-call allocation), `columns` (projection, cached per namespace, table and
+  schema version), `cel` (env, value conversion, load checks, evaluation), `lib`. The worker owns one runner per
+  partition; the sinks see only `Change.route` (`#[serde(skip)]`, `Option<Arc<Route>>`).
+- Order per change: tables, ops, filter, route, columns (R2). Filter and route see the change before projection
+  (source names, every column); columns shape only what the sink receives.
+- CEL: the `cel` crate 0.16.1 with the stdlib plus the strings, math, lists, sets, encoders and bindings
+  extensions. The variable for the namespace is `schema` because CEL reserves `namespace` (R10). Variables are
+  converted lazily, once per evaluation, only when read; text is borrowed from the change.
+- Checking without a type checker (R1): syntax, declared variables (or macro-bound), registered functions.
+  Result types are checked at evaluation and fail the change. Deferred: a shallow startup result-type check.
+- Value mapping: `Decimal` to string, `Json` to maps/lists, `Timestamp*`/`Date` to timestamps in UTC, `Time` to a
+  duration. `infinity`, `-infinity` and values outside chrono's range read as the strings `"infinity"` and
+  `"-infinity"` (not null, which would satisfy `!= null` silently; a string fails timestamp comparisons loudly).
+- Columns (R3, R7): key columns always stay (`exclude` naming one WARNs once per table and schema version);
+  `rename` of a key column renames it everywhere; unknown schema with a matching rule fails with stage `columns`.
+  A misspelled `exclude` name fails open (delivered unchanged, one WARN per partition and table version); the
+  README says so.
+- Empty `ops: []`, `tables.include: []`, a rule's `tables: []` and `include: []` are `CompileError`s (they match
+  nothing; a pipeline that delivers nothing is a config mistake under no-silent-loss).
+- Verdicts in the worker (R4, R6): filtered changes are committed past and counted in `walle.filtered` (reason
+  `table`, `op`, `filter`); failed ones follow `on_transform_error`: `dead` parks dead with `last_error`
+  `<stage>: <message>` (tombstone `transform_failed` under `at_most_once`), `skip` tombstones `transform_skipped`.
+  Phase `transform` in `walle.worker.phase.duration`. WARNs are limited to one per minute per partition.
+  The transform re-runs at redelivery of parked rows (a change the current config filters is removed from the
+  parked store). `at_most_once` writes transform tombstones before the commit, so a crash duplicates one rather
+  than losing it. Under `exactly_once` the same verdict helpers run before the pending-redelivery record is
+  written; the redo order interleaves keys but keeps order per key. Park is `ON CONFLICT DO NOTHING`, so a redo
+  parks nothing twice.
+- Sinks (R5, R8): `SinkFactory::route_fields` declares them (kafka `topic`, `headers`; webhook `path`,
+  `headers`; stdout none); an undeclared key is a startup error. Kafka rejects headers starting `walle-` and
+  `traceparent`. Webhook rejects the headers `idempotency-key`, `traceparent`, `content-type`, a path without a
+  leading `/`, or with `?`, `#`, `\`, dot segments (also percent-encoded), and checks the joined path stays under
+  the base path. A webhook batch is split into consecutive runs of equal route, posted in order; a failed run
+  fails the batch, so earlier runs can be delivered twice. The Kafka key stays the walle group key.
+- The binary (`config.rs`, `run.rs`) compiles every pipeline's transform at load, so a bad expression stops
+  startup, and logs one WARN per pipeline whose route reads `before`, `after` or `changed`
+  (`Transform::route_reads_rows`): such a route can split one key across targets, and order across them is not
+  kept.
+- Known and deferred: `%5c`/`%2f` in a route path pass through; no iteration budget for CEL comprehensions;
+  the `after` map build dominates filter cost (lazy row indexing could halve it); the projection cache never
+  evicts old schema versions; table names containing `.` cannot be matched.
+
+**Benchmark** (`cargo run -p walle-transform --release --example bench`; Apple M2 Pro, release build, 10-column
+insert, 1,000,000 changes x 5 runs, median, 10,000 warm-up). Each figure includes the 478.6 ns the benchmark
+spends cloning the change (`Runner::apply` takes it by value); the second column subtracts it.
+
+| case | ns/change | without the clone |
+|---|---|---|
+| clone only | 478.6 | |
+| identity | 501.7 | 23.1 |
+| selects only (tables, ops) | 548.5 | 69.8 |
+| filter on op and status | 1725.0 | 1246.3 |
+| filter with endsWith and age | 2186.5 | 1707.8 |
+| route topic | 1088.7 | 610.1 |
+| exclude + rename | 764.6 | 285.9 |
+| all together | 3434.8 | 2956.2 |
+
+**Suites.**
+- `crates/transform` unit tests (glob, columns, cel, verdicts); `crates/worker` tests for the verdict paths
+  (log path, retry path, `at_most_once`, `exactly_once`); sink unit tests for route topic/headers/path.
+- `crates/bin/walle/src/config.rs`: `example_config_is_valid` covers the filtered pipeline of `examples/walle.yaml`.
+- E2E (`crates/bin/walle/tests/e2e.rs`, ignored, Docker): `e2e_tables_columns_and_filter_on_webhook`,
+  `e2e_filter_error_dead_goes_to_dlq`, `e2e_filter_error_skip_tombstones`, `e2e_backfill_rows_pass_through_filter`,
+  `e2e_kafka_route_topic_per_table_column`, `e2e_kafka_exactly_once_with_filter_delivers_kept_once`.
+
+**Results** (at `daf3552`, after the final review's fix wave; Apple M2 Pro, Docker Desktop). `just ci` is green
+(793 tests passed, 200 ignored) and `cargo check -p walle --no-default-features` builds.
+`cargo test --workspace --no-fail-fast -- --ignored` has 200 tests (e2e 40, bench 1, log-sql backfills 10 /
+conformance 42 / parking 37 / schemas 15, sink-kafka 11 + 15, source-postgres 5 + 14 + 4 + 6); each full run
+takes about 5.3-5.6 minutes. The e2e binary (40 tests in parallel) takes 87-89 s.
+- PG 17: 198/200. `due_run_len_caps_each_run` failed with the known `PortNotExposed` testkit panic, and
+  `e2e_kafka_exactly_once_survives_repeated_kills` failed its chaos check "no aborted transaction" (840 records
+  read uncommitted and read committed: no kill landed inside a transaction on that run), while all its delivery
+  checks passed. This branch does not change that test. Both passed when run alone.
+- PG 15: 198/200. `e2e_initial_snapshot_with_writes_from_before_the_first_start` failed with the known
+  `SSLRequest: 0x48` port race. `e2e_discard_old_tombstones` saw 4 parked changes instead of 5. That was a
+  race in the test, not the worker (fixed in `6696c6d`, details below).
+
+**The `e2e_discard_old_tombstones` race (test-only, also on `main`).** The test waits for each change with a
+poll that sums two separate reads, the parked list and then the tombstones. A `discard: old` purge that lands
+between the two reads counts its victim twice: still parked in the first, tombstoned in the second. The worker
+purges before it parks (`make_room`, then `park`), so that double count can reach `n` while change `n` is not
+parked yet. The poll then returns early and the final read sees 4 parked changes, the newest missing. The
+failure printed only the parked list; the tombstone count was not shown, so it was not 6.
+- Evidence: with a delay between the poll's two reads plus a delay between the purge and the park, the test
+  failed 3/3 with the same signature on this branch and 3/3 on `main` (`3e14227`). With the fix and the same
+  delays it passed 3/3. Unmodified and alone, it passed 20/20 on `main` and 20/20 on the fixed branch.
+- Fix: the poll also requires change `n` (the newest, which is never purged) to be in the parked read. The
+  purge runs before the park, so it is then already visible to the tombstone read. No other test sums the two
+  reads.
+
+**Re-run after the fix** (`6696c6d`): `just ci` is green (793 passed, 200 ignored). `e2e_discard_old_tombstones`
+passed on PG 15, 17 and 19. Full `--ignored` runs: PG 15 192/200 (8 `PortNotExposed` testkit panics), PG 17
+199/200 (Kafka `conformance`: `create topic` admin timeout), PG 19 199/200 (`SSLRequest: 0x48` port race), in
+5.6-6.5 minutes each. All 10 failures passed when run alone, and no containers were left. The parallel-start
+Postgres port flake is getting more frequent; the in-process port allocator noted under plan 5b is the next
+step.
+- PG 19: 200/200.
+- Kafka suites: `crates/sinks/kafka` 11 exactly-once + 15 at-least-once tests (new: `route_topic_per_change`)
+  passed in every run.
+- No containers started by these runs were left (`docker ps -a`).

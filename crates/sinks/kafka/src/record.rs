@@ -159,7 +159,7 @@ pub(crate) struct Encoded {
     pub topic: String,
     pub key: Bytes,
     pub value: Vec<u8>,
-    pub headers: Vec<(&'static str, Vec<u8>)>,
+    pub headers: Vec<(Cow<'static, str>, Vec<u8>)>,
 }
 
 /// The payload `op` string (serde's snake_case name of `op`), without serializing.
@@ -181,32 +181,51 @@ pub(crate) fn encode(
     c: &Change,
     traceparent: Option<&str>,
 ) -> Result<Encoded, SinkError> {
-    let topic = template.render(c)?.into_owned();
+    let topic = match c.route.as_deref().and_then(|r| r.text("topic")) {
+        Some(t) if valid_topic_name(t) => t.to_owned(),
+        Some(t) => return Err(illegal_topic(t)),
+        None => template.render(c)?.into_owned(),
+    };
     let value = serde_json::to_vec(&ChangeV1(c))
         .map_err(|e| fatal(format!("cannot encode change as payload v1: {e}")))?;
 
-    let mut headers: Vec<(&'static str, Vec<u8>)> = vec![
+    let mut headers: Vec<(Cow<'static, str>, Vec<u8>)> = vec![
         (
-            HEADER_IDEMPOTENCY_KEY,
+            Cow::Borrowed(HEADER_IDEMPOTENCY_KEY),
             hex(&c.idempotency_key()).into_bytes(),
         ),
         (
-            HEADER_SCHEMA_VERSION,
+            Cow::Borrowed(HEADER_SCHEMA_VERSION),
             c.schema_version.to_string().into_bytes(),
         ),
-        (HEADER_OP, op_name(c.op).as_bytes().to_vec()),
+        (Cow::Borrowed(HEADER_OP), op_name(c.op).as_bytes().to_vec()),
     ];
     match &c.origin {
-        Origin::Stream => headers.push((HEADER_ORIGIN, b"stream".to_vec())),
+        Origin::Stream => headers.push((Cow::Borrowed(HEADER_ORIGIN), b"stream".to_vec())),
         Origin::Backfill { backfill_id, .. } => {
-            headers.push((HEADER_ORIGIN, b"backfill".to_vec()));
-            headers.push((HEADER_BACKFILL_ID, backfill_id.clone().into_bytes()));
+            headers.push((Cow::Borrowed(HEADER_ORIGIN), b"backfill".to_vec()));
+            headers.push((
+                Cow::Borrowed(HEADER_BACKFILL_ID),
+                backfill_id.clone().into_bytes(),
+            ));
         }
     }
-    headers.push((HEADER_SOURCE, c.source_id.0.clone().into_bytes()));
-    headers.push((HEADER_PAYLOAD_VERSION, b"1".to_vec()));
+    headers.push((
+        Cow::Borrowed(HEADER_SOURCE),
+        c.source_id.0.clone().into_bytes(),
+    ));
+    headers.push((Cow::Borrowed(HEADER_PAYLOAD_VERSION), b"1".to_vec()));
     if let Some(tp) = traceparent {
-        headers.push((HEADER_TRACEPARENT, tp.as_bytes().to_vec()));
+        headers.push((Cow::Borrowed(HEADER_TRACEPARENT), tp.as_bytes().to_vec()));
+    }
+    if let Some(extra) = c.route.as_deref().and_then(|r| r.map("headers")) {
+        for (name, value) in extra {
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("walle-") || lower == HEADER_TRACEPARENT {
+                return Err(fatal(format!("header {name} is set by walle")));
+            }
+            headers.push((Cow::Owned(name.clone()), value.clone().into_bytes()));
+        }
     }
 
     Ok(Encoded {
@@ -220,7 +239,9 @@ pub(crate) fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use walle_core::sink::ErrorClass;
+    use walle_core::{Route, RouteValue};
     use walle_testkit::change;
 
     fn fatal_msg(e: SinkError) -> String {
@@ -307,8 +328,8 @@ mod tests {
         assert!(v.is_object());
     }
 
-    fn h(name: &'static str, v: &str) -> (&'static str, Vec<u8>) {
-        (name, v.as_bytes().to_vec())
+    fn h(name: &'static str, v: &str) -> (Cow<'static, str>, Vec<u8>) {
+        (Cow::Borrowed(name), v.as_bytes().to_vec())
     }
 
     #[test]
@@ -382,5 +403,65 @@ mod tests {
         let e = encode(&t, &c, Some(tp)).unwrap();
         assert_eq!(e.headers.last().unwrap(), &h(HEADER_TRACEPARENT, tp));
         assert_eq!(e.headers.len(), 7);
+    }
+
+    fn routed(fields: &[(&str, RouteValue)]) -> Change {
+        let mut c = change("main", 1, 7);
+        c.route = Some(Arc::new(Route(
+            fields
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect(),
+        )));
+        c
+    }
+
+    fn headers_map(pairs: &[(&str, &str)]) -> RouteValue {
+        RouteValue::Map(
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn route_topic_overrides_template() {
+        let t = TopicTemplate::parse("cdc.{table}").unwrap();
+        let c = routed(&[("topic", RouteValue::Text("r6.a".into()))]);
+        assert_eq!(encode(&t, &c, None).unwrap().topic, "r6.a");
+        // A route without a topic uses the template.
+        let c = routed(&[("headers", headers_map(&[("x", "1")]))]);
+        assert_eq!(encode(&t, &c, None).unwrap().topic, "cdc.t");
+    }
+
+    #[test]
+    fn route_illegal_topic_is_fatal() {
+        let t = TopicTemplate::parse("cdc").unwrap();
+        let c = routed(&[("topic", RouteValue::Text("bad topic".into()))]);
+        let msg = fatal_msg(encode(&t, &c, None).err().unwrap());
+        assert!(msg.contains("bad topic"), "{msg}");
+    }
+
+    #[test]
+    fn route_headers_appended() {
+        let t = TopicTemplate::parse("cdc").unwrap();
+        let c = routed(&[("headers", headers_map(&[("x-a", "1"), ("x-b", "2")]))]);
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let e = encode(&t, &c, Some(tp)).unwrap();
+        let names: Vec<&str> = e.headers.iter().map(|(k, _)| k.as_ref()).collect();
+        assert_eq!(&names[names.len() - 3..], ["traceparent", "x-a", "x-b"]);
+        assert_eq!(e.headers.last().unwrap().1, b"2");
+        assert_eq!(e.headers.len(), 9);
+    }
+
+    #[test]
+    fn reserved_route_header_is_fatal() {
+        let t = TopicTemplate::parse("cdc").unwrap();
+        for name in ["walle-op", "Walle-Custom", "traceparent", "TraceParent"] {
+            let c = routed(&[("headers", headers_map(&[(name, "x")]))]);
+            let msg = fatal_msg(encode(&t, &c, None).err().unwrap());
+            assert_eq!(msg, format!("header {name} is set by walle"));
+        }
     }
 }

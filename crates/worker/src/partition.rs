@@ -3,6 +3,21 @@
 //! retry path first, is what keeps a key's drained parked changes ahead of its newer log changes;
 //! `blocked_keys` is queried after the retry path of the same tick.
 //!
+//! **Transform.** `wanted` drops the changes the table/op selection deselects. On the log path,
+//! [`PartitionWorker::prepare`] resolves every wanted change and runs the transform, giving each
+//! a [`Plan`] before delivery; only `Send` changes (transformed) go to the sink. Then, in log
+//! order with the blocked set: `Filtered` is dropped and counted, even for a blocked key; a
+//! blocked key's change is parked as read behind its head whatever its verdict (the transform
+//! re-runs at redelivery); `Failed` is parked dead as read (`dead`, which blocks the key under
+//! `exhausted: block`, so `prepare` holds the key's later changes of the batch too) or
+//! tombstoned `transform_skipped` (`skip`) before the commit; a sink failure parks the change as
+//! read, not the projected one. On the retry path each due run is walked in order: `Filtered`
+//! and `skip` entries are removed (skip with a tombstone), a `dead` failure marks the entry dead
+//! and leaves the rest of its run untouched this tick, and only `Deliver` entries are sent.
+//! Under `at_most_once` verdicts are taken and transform failures tombstoned before the commit
+//! (a crash in between duplicates a tombstone, never loses one); sink failures are tombstoned
+//! after delivery.
+//!
 //! Under `exactly_once` the tick is [`exactly_once`]'s: same phases, but every advance of the
 //! offset goes through a sink transaction.
 
@@ -23,6 +38,7 @@ use walle_core::parking::{
 use walle_core::schema::SchemaError;
 use walle_core::sink::{BatchOutcome, DeliveryGuarantee, ErrorClass, SinkError};
 use walle_telemetry::trace::deliver_span;
+use walle_transform::{FilterReason, OnTransformError, Runner, TransformError, Verdict};
 
 use crate::policy::{Clock, Discard, INFRA_RETRY, Jitter, backoff, micros};
 use crate::recorder::{Outcome, Reason, Recorder};
@@ -36,9 +52,13 @@ const IDLE_WAIT: Duration = Duration::from_secs(1);
 const EXPIRY_INTERVAL_MICROS: i64 = 30_000_000;
 /// The "parked store full" warning is logged at most this often.
 const LIMIT_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+/// The "transform failed" warning is logged at most this often (per partition).
+const TRANSFORM_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
 const REASON_DISCARDED_OLD: &str = "discarded_old";
 const REASON_AT_MOST_ONCE_FAILED: &str = "at_most_once_failed";
+const REASON_TRANSFORM_FAILED: &str = "transform_failed";
+const REASON_TRANSFORM_SKIPPED: &str = "transform_skipped";
 
 /// What a tick leaves the loop to do next.
 enum Step {
@@ -129,6 +149,57 @@ struct Wanted {
     change: Change,
 }
 
+/// What happens to one change, decided from its transform verdict before delivery.
+enum Plan {
+    /// Sent to the sink; its resolved, transformed change is in [`Prepared::changes`].
+    Send,
+    /// Not sent: its key is blocked (in the parked store, or by an earlier change of the same
+    /// batch). Parked as read behind its key's head; the transform re-runs at redelivery.
+    Hold,
+    /// Filtered out: never delivered, counted in `walle.filtered`.
+    Filtered(FilterReason),
+    /// The transform failed: handled per `on_transform_error` ([`PartitionWorker::transform_failed`]).
+    Failed(TransformError),
+}
+
+/// A batch of wanted changes, resolved and transformed: one [`Plan`] per change in log order, and
+/// the changes to send (in log order, with their group keys and log offsets).
+struct Prepared {
+    plans: Vec<Plan>,
+    changes: Vec<Change>,
+    keys: Vec<Bytes>,
+    offsets: Vec<Offset>,
+}
+
+/// Per-reason counts of filtered changes, recorded once per batch.
+#[derive(Default)]
+struct FilteredCount([u64; FILTER_REASONS.len()]);
+
+/// Every [`FilterReason`], at its [`FilteredCount::index`].
+const FILTER_REASONS: [FilterReason; 3] =
+    [FilterReason::Table, FilterReason::Op, FilterReason::Filter];
+
+impl FilteredCount {
+    /// Exhaustive, so a new reason cannot be added without a slot here.
+    const fn index(reason: FilterReason) -> usize {
+        match reason {
+            FilterReason::Table => 0,
+            FilterReason::Op => 1,
+            FilterReason::Filter => 2,
+        }
+    }
+
+    fn add(&mut self, reason: FilterReason) {
+        self.0[Self::index(reason)] += 1;
+    }
+
+    fn record(&self, recorder: &Recorder) {
+        for reason in FILTER_REASONS {
+            recorder.filtered(reason, self.0[Self::index(reason)]);
+        }
+    }
+}
+
 pub(crate) struct PartitionWorker {
     log: Arc<dyn LogStore>,
     parking: Arc<dyn ParkingStore>,
@@ -170,6 +241,11 @@ pub(crate) struct PartitionWorker {
     recorder: Recorder,
     /// Whether a `discard: block` stall episode is open (counted once, however many ticks).
     stalled: bool,
+    /// The pipeline transform's per-partition state. Never called under the identity transform.
+    runner: Runner,
+    last_transform_warning: Option<Instant>,
+    /// Transform errors not logged since the last "transform failed" warning.
+    suppressed_transform_warnings: u64,
 }
 
 impl Drop for PartitionWorker {
@@ -194,6 +270,7 @@ impl PartitionWorker {
         recorder: Recorder,
     ) -> Self {
         let blocking = config.failure.exhausted.blocking();
+        let runner = config.transform.runner();
         Self {
             log,
             parking,
@@ -215,6 +292,9 @@ impl PartitionWorker {
             stalls: 0,
             recorder,
             stalled: false,
+            runner,
+            last_transform_warning: None,
+            suppressed_transform_warnings: 0,
         }
     }
 
@@ -356,8 +436,10 @@ impl PartitionWorker {
     /// log order, the last one cut short when the budget runs out. Per
     /// key, the delivered entries are removed and only the first failed one is charged an
     /// attempt; the key's entries after it were not delivered (the `BatchOutcome` contract) and
-    /// stay as they were. Returns whether any was delivered, in which case more of the key's
-    /// parked changes may already be due.
+    /// stay as they were. The transform re-runs on each entry first (R4, see the module docs):
+    /// filtered and skipped entries are removed, a dead failure stops its run like a failed
+    /// delivery. Returns whether any entry left its key's head (delivered, removed, or marked dead
+    /// by the transform), in which case more of the key's parked changes may already be due.
     ///
     /// Before delivering, the consumer lease is checked by re-committing `committed` (the
     /// partition's committed offset, a no-op): on an idle log nothing else would notice that
@@ -397,64 +479,200 @@ impl PartitionWorker {
             .await?;
         let due: Vec<&Parked> = runs.iter().flatten().collect();
         let mut changes: Vec<Change> = due.iter().map(|e| e.change.clone()).collect();
-        let keys: Vec<Bytes> = due.iter().map(|e| e.group_key.clone()).collect();
         self.schemas.resolve(&mut changes).await?;
-        let mut outcome = self
-            .deliver(&changes, &keys, first_offset)
-            .await?
-            .into_iter();
+        // R4: parked entries hold the change as read, so the current transform decides now.
+        let (plans, changes, keys) = if self.config.transform.is_identity() {
+            let keys: Vec<Bytes> = due.iter().map(|e| e.group_key.clone()).collect();
+            (None, changes, keys)
+        } else {
+            let (plans, changes, keys) = self.plan_retry(&runs, changes);
+            (Some(plans), changes, keys)
+        };
+        let mut outcome = if changes.is_empty() {
+            Vec::new().into_iter()
+        } else {
+            self.deliver(&changes, &keys, first_offset)
+                .await?
+                .into_iter()
+        };
+        let mut plans = plans.map(Vec::into_iter);
 
         let now = (self.clock)();
-        let mut delivered_any = false;
+        let mut progressed = false;
+        let mut filtered = FilteredCount::default();
         for run in &runs {
-            let attempts: Vec<Attempt> = outcome.by_ref().take(run.len()).collect();
-            for (entry, attempt) in run.iter().zip(attempts) {
-                let (written, stop) = match attempt {
-                    // Never sent: the entry stays exactly as it was.
-                    Attempt::NotAttempted => continue,
-                    Attempt::Delivered => {
-                        delivered_any = true;
-                        self.recorder.retry(Outcome::Ok);
-                        (self.parking.delivered(entry.id).await, false)
-                    }
-                    Attempt::Failed(error) => {
-                        self.recorder.retry(Outcome::failed(&error));
-                        let attempts = entry.attempts.saturating_add(1);
-                        let (status, next) = self.after_failure(&error, attempts, now);
-                        tracing::debug!(
-                            partition = self.partition,
-                            offset = entry.log_offset.0,
-                            attempts,
-                            ?status,
-                            %error,
-                            "redelivery failed"
-                        );
-                        let written = self
-                            .parking
-                            .failed(entry.id, status, attempts, next, error.message, now)
-                            .await;
-                        (written, true)
+            let run_plans: Vec<Plan> = match plans.as_mut() {
+                Some(plans) => plans.by_ref().take(run.len()).collect(),
+                None => run.iter().map(|_| Plan::Send).collect(),
+            };
+            // Taken per run up front: a run that stops early must not shift the next run's.
+            let sent = run_plans.iter().filter(|p| matches!(p, Plan::Send)).count();
+            let mut attempts = outcome
+                .by_ref()
+                .take(sent)
+                .collect::<Vec<Attempt>>()
+                .into_iter();
+            for (entry, plan) in run.iter().zip(run_plans) {
+                let (written, stop) = match plan {
+                    // After a dead entry of this run: untouched this tick.
+                    Plan::Hold => break,
+                    Plan::Send => match attempts.next().expect("one attempt per sent entry") {
+                        // Never sent: the entry stays exactly as it was, and so does the rest of
+                        // its run (like a failure, it stops the run).
+                        Attempt::NotAttempted => break,
+                        Attempt::Delivered => {
+                            progressed = true;
+                            self.recorder.retry(Outcome::Ok);
+                            (self.parking.delivered(entry.id).await, false)
+                        }
+                        Attempt::Failed(error) => {
+                            self.recorder.retry(Outcome::failed(&error));
+                            let attempts = entry.attempts.saturating_add(1);
+                            let (status, next) = self.after_failure(&error, attempts, now);
+                            tracing::debug!(
+                                partition = self.partition,
+                                offset = entry.log_offset.0,
+                                attempts,
+                                ?status,
+                                %error,
+                                "redelivery failed"
+                            );
+                            let written = self
+                                .parking
+                                .failed(entry.id, status, attempts, next, error.message, now)
+                                .await;
+                            (written, true)
+                        }
+                    },
+                    plan => {
+                        progressed = true;
+                        self.retry_unsent(entry, plan, now, &mut filtered).await
                     }
                 };
-                match written {
-                    Ok(()) => {}
-                    // An operator removed (or skipped) the entry meanwhile: nothing left to update.
-                    Err(ParkError::NotFound(id)) => {
-                        tracing::debug!(
-                            partition = self.partition,
-                            id,
-                            "parked entry already gone"
-                        );
-                    }
-                    Err(e) => return Err(e.into()),
-                }
+                self.entry_written(written)?;
                 if stop {
                     // The key is blocked at this entry again; the rest of its run is untouched.
                     break;
                 }
             }
         }
-        Ok(delivered_any)
+        filtered.record(&self.recorder);
+        Ok(progressed)
+    }
+
+    /// Retry path, non-identity transform: the plan of each due entry (`changes`, resolved, one
+    /// per entry of `runs` in order) and the transformed changes to send with their group keys.
+    /// Per run, in order: a `Failed` entry whose pipeline parks it dead stops the run there (its
+    /// later entries are [`Plan::Hold`], untouched this tick), so nothing of the key is sent past
+    /// it.
+    fn plan_retry(
+        &mut self,
+        runs: &[Vec<Parked>],
+        changes: Vec<Change>,
+    ) -> (Vec<Plan>, Vec<Change>, Vec<Bytes>) {
+        let dead = self.config.transform.on_transform_error() == OnTransformError::Dead;
+        let mut verdicts = self.transform(changes).into_iter();
+        let mut plans = Vec::with_capacity(verdicts.len());
+        let (mut send, mut keys) = (Vec::new(), Vec::new());
+        for run in runs {
+            let mut stopped = false;
+            for entry in run {
+                let verdict = verdicts.next().expect("one verdict per due entry");
+                plans.push(match verdict {
+                    _ if stopped => Plan::Hold,
+                    Verdict::Filtered(reason) => Plan::Filtered(reason),
+                    Verdict::Failed(error) => {
+                        stopped = dead;
+                        Plan::Failed(error)
+                    }
+                    Verdict::Deliver(change) => {
+                        send.push(change);
+                        keys.push(entry.group_key.clone());
+                        Plan::Send
+                    }
+                });
+            }
+        }
+        (plans, send, keys)
+    }
+
+    /// Retry path: act on a due entry the transform kept from the sink. `Filtered` is removed
+    /// and counted in `filtered`; `Failed` is handled per `on_transform_error`: removed with a
+    /// `transform_skipped` tombstone (`skip`), or marked dead with one more attempt and
+    /// `last_error` "<stage>: <message>" (`dead`), which stops its run (the `bool`).
+    async fn retry_unsent(
+        &mut self,
+        entry: &Parked,
+        plan: Plan,
+        now: i64,
+        filtered: &mut FilteredCount,
+    ) -> (Result<(), ParkError>, bool) {
+        match plan {
+            Plan::Filtered(reason) => {
+                filtered.add(reason);
+                (self.parking.delivered(entry.id).await, false)
+            }
+            Plan::Failed(error) => match self.transform_failed(entry.log_offset, &error) {
+                OnTransformError::Skip => (self.remove_skipped(entry, now).await, false),
+                OnTransformError::Dead => {
+                    let written = self
+                        .parking
+                        .failed(
+                            entry.id,
+                            ParkedStatus::Dead,
+                            entry.attempts.saturating_add(1),
+                            None,
+                            error.to_string(),
+                            now,
+                        )
+                        .await;
+                    (written, true)
+                }
+            },
+            Plan::Send | Plan::Hold => unreachable!("sent and held entries are not settled here"),
+        }
+    }
+
+    /// The result of updating a parked entry on the retry path: an entry an operator removed (or
+    /// skipped) meanwhile has nothing left to update.
+    fn entry_written(&self, written: Result<(), ParkError>) -> Result<(), Interrupt> {
+        match written {
+            Ok(()) => Ok(()),
+            Err(ParkError::NotFound(id)) => {
+                tracing::debug!(partition = self.partition, id, "parked entry already gone");
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Write the `transform_skipped` tombstones of a log batch, before the commit (or the
+    /// transaction) past it: a crash in between re-reads the batch and writes them again, never
+    /// loses them.
+    async fn write_skipped(&self, skipped: Vec<Tombstone>) -> Result<(), Interrupt> {
+        if skipped.is_empty() {
+            return Ok(());
+        }
+        let count = skipped.len() as u64;
+        self.parking.tombstone(skipped).await?;
+        self.recorder.tombstones(Reason::TransformSkipped, count);
+        Ok(())
+    }
+
+    /// Remove a parked entry whose transform failed under `on_transform_error: skip`, with a
+    /// `transform_skipped` tombstone.
+    async fn remove_skipped(&self, entry: &Parked, now: i64) -> Result<(), ParkError> {
+        let removed = self
+            .parking
+            .remove(
+                &self.config.pipeline,
+                &[entry.id],
+                REASON_TRANSFORM_SKIPPED,
+                now,
+            )
+            .await?;
+        self.recorder.tombstones(Reason::TransformSkipped, removed);
+        Ok(())
     }
 
     /// Read the next batch, deliver what is not blocked, park the rest, commit past it all.
@@ -477,34 +695,59 @@ impl PartitionWorker {
         let wanted = self.wanted(entries);
 
         let mut park = Vec::new();
+        let mut skipped = Vec::new();
         if !wanted.is_empty() {
             let mut blocked = self.blocked(&wanted, may_be_parked).await?;
-
-            let send: Vec<&Wanted> = wanted
-                .iter()
-                .filter(|w| !blocked.contains(&w.key))
-                .collect();
+            let prepared = self.prepare(&wanted, &blocked, true).await?;
             let mut outcome: HashMap<Offset, Attempt> = HashMap::new();
-            if let Some(first) = send.first() {
-                let mut changes: Vec<Change> = send.iter().map(|w| w.change.clone()).collect();
-                let keys: Vec<Bytes> = send.iter().map(|w| w.key.clone()).collect();
+            if let Some(&first) = prepared.offsets.first() {
                 let started = Instant::now();
-                self.schemas.resolve(&mut changes).await?;
-                self.recorder.phase("resolve", started.elapsed());
-                self.recorder.read(&changes);
-                let started = Instant::now();
-                let results = self.deliver(&changes, &keys, first.offset).await?;
+                let results = self
+                    .deliver(&prepared.changes, &prepared.keys, first)
+                    .await?;
                 self.recorder.phase("deliver", started.elapsed());
-                outcome.extend(send.iter().map(|w| w.offset).zip(results));
+                outcome.extend(prepared.offsets.iter().copied().zip(results));
             }
 
-            // In log order: a change of a blocked key is parked behind its key's head; the first
-            // failure of a key parks it as that key's head and blocks the key from there on.
+            // In log order: a change of a blocked key is parked (as read) behind its key's head;
+            // the first failure of a key parks it as that key's head and blocks the key from there
+            // on. What the sink got was the transformed change; what is parked is the change as
+            // read, so the transform re-runs at redelivery (R4).
             let now = (self.clock)();
-            for w in wanted {
-                if blocked.contains(&w.key) {
-                    park.push(self.behind(w));
-                    continue;
+            let mut filtered = FilteredCount::default();
+            for (w, plan) in wanted.into_iter().zip(prepared.plans) {
+                match plan {
+                    Plan::Filtered(reason) => {
+                        filtered.add(reason);
+                        continue;
+                    }
+                    Plan::Hold => {
+                        park.push(self.behind(w));
+                        continue;
+                    }
+                    // Blocked by a failure earlier in this batch.
+                    _ if blocked.contains(&w.key) => {
+                        park.push(self.behind(w));
+                        continue;
+                    }
+                    Plan::Failed(error) => {
+                        match self.transform_failed(w.offset, &error) {
+                            OnTransformError::Dead => {
+                                if self.blocking == Blocking::DeadBlocks {
+                                    blocked.insert(w.key.clone());
+                                }
+                                park.push(self.dead_parked(w, &error));
+                            }
+                            OnTransformError::Skip => skipped.push(self.tombstone(
+                                w.offset,
+                                w.key,
+                                REASON_TRANSFORM_SKIPPED,
+                                now,
+                            )),
+                        }
+                        continue;
+                    }
+                    Plan::Send => {}
                 }
                 let error = match outcome.remove(&w.offset) {
                     Some(Attempt::Failed(error)) => error,
@@ -540,8 +783,10 @@ impl PartitionWorker {
                     last_error: Some(error.message),
                 });
             }
+            filtered.record(&self.recorder);
         }
 
+        self.write_skipped(skipped).await?;
         if !park.is_empty() {
             let started = Instant::now();
             if !self.make_room(&park).await? {
@@ -607,59 +852,106 @@ impl PartitionWorker {
         };
         let read_end = Offset(last.offset.0 + 1);
         let wanted = self.wanted(entries);
-        // Resolved before the commit: an error after it would lose the batch.
-        let mut changes: Vec<Change> = wanted.iter().map(|w| w.change.clone()).collect();
-        let started = Instant::now();
-        self.schemas.resolve(&mut changes).await?;
-        self.recorder.phase("resolve", started.elapsed());
-        self.recorder.read(&changes);
+        // Resolved and transformed before the commit: an error after it would lose the batch.
+        let prepared = self.prepare(&wanted, &HashSet::new(), false).await?;
+
+        // Transform failures are known now: tombstoned before the commit, so a crash in between
+        // writes them again rather than losing them.
+        let now = (self.clock)();
+        let mut filtered = FilteredCount::default();
+        let (mut failed, mut skipped) = (Vec::new(), Vec::new());
+        for (w, plan) in wanted.iter().zip(&prepared.plans) {
+            match plan {
+                Plan::Filtered(reason) => filtered.add(*reason),
+                Plan::Failed(error) => match self.transform_failed(w.offset, error) {
+                    OnTransformError::Dead => failed.push(self.tombstone(
+                        w.offset,
+                        w.key.clone(),
+                        REASON_TRANSFORM_FAILED,
+                        now,
+                    )),
+                    OnTransformError::Skip => skipped.push(self.tombstone(
+                        w.offset,
+                        w.key.clone(),
+                        REASON_TRANSFORM_SKIPPED,
+                        now,
+                    )),
+                },
+                Plan::Send | Plan::Hold => {}
+            }
+        }
+        filtered.record(&self.recorder);
+        let tombstoning = !failed.is_empty() || !skipped.is_empty();
+        if !failed.is_empty() {
+            self.write_tombstones(failed, Reason::TransformFailed)
+                .await?;
+        }
+        if !skipped.is_empty() {
+            self.write_tombstones(skipped, Reason::TransformSkipped)
+                .await?;
+        }
+        if tombstoning && self.shutdown.is_cancelled() {
+            // `write_tombstones` gives up on shutdown: they may be unwritten, so do not commit
+            // past them (the batch is read again on restart).
+            return Ok(Step::Busy);
+        }
+
         let started = Instant::now();
         if !self.commit_before_delivery(*from, read_end).await? {
             return Ok(Step::Busy); // shutdown
         }
         self.recorder.phase("commit", started.elapsed());
         *from = read_end;
-        let Some(first) = wanted.first() else {
+
+        let Prepared {
+            changes,
+            keys,
+            offsets,
+            ..
+        } = prepared;
+        let Some(&first) = offsets.first() else {
             return Ok(Step::Busy);
         };
-
         let started = Instant::now();
         let outcome = self.call_sink(&changes).await;
         self.recorder.phase("deliver", started.elapsed());
         let now = (self.clock)();
-        let stone = |w: &Wanted| Tombstone {
-            pipeline: self.config.pipeline.clone(),
-            partition: self.partition,
-            log_offset: w.offset,
-            group_key: w.key.clone(),
-            reason: REASON_AT_MOST_ONCE_FAILED.into(),
-            at: now,
+        let stones = |failed: &mut dyn Iterator<Item = (&Offset, &Bytes)>| -> Vec<Tombstone> {
+            failed
+                .map(|(offset, key)| {
+                    self.tombstone(*offset, key.clone(), REASON_AT_MOST_ONCE_FAILED, now)
+                })
+                .collect()
         };
         if outcome.len() != changes.len() {
             // Which changes were delivered is unknown: record them all as possibly lost.
-            let stones = wanted.iter().map(stone).collect();
-            self.write_tombstones(stones).await?;
+            let stones = stones(&mut offsets.iter().zip(&keys));
+            self.write_tombstones(stones, Reason::AtMostOnceFailed)
+                .await?;
             return Err(Interrupt::Stop(self.wrong_length(
-                first.offset,
+                first,
                 outcome.len(),
                 changes.len(),
             )));
         }
         self.recorder
             .deliveries(&changes, outcome.iter().map(|r| Some(Outcome::of(r))));
-        let stones: Vec<Tombstone> = wanted
-            .iter()
-            .zip(&outcome)
-            .filter(|(_, r)| r.is_err())
-            .map(|(w, _)| stone(w))
-            .collect();
+        let stones = stones(
+            &mut offsets
+                .iter()
+                .zip(&keys)
+                .zip(&outcome)
+                .filter(|(_, r)| r.is_err())
+                .map(|(sent, _)| sent),
+        );
         if !stones.is_empty() {
             tracing::warn!(
                 partition = self.partition,
                 failed = stones.len(),
                 "at_most_once delivery failed, dropping"
             );
-            self.write_tombstones(stones).await?;
+            self.write_tombstones(stones, Reason::AtMostOnceFailed)
+                .await?;
         }
         Ok(Step::Busy)
     }
@@ -707,14 +999,18 @@ impl PartitionWorker {
         }
     }
 
-    /// Write tombstones, retrying backend errors until they land or shutdown fires.
-    async fn write_tombstones(&mut self, stones: Vec<Tombstone>) -> Result<(), Interrupt> {
+    /// Write tombstones (all for `reason`), retrying backend errors until they land or shutdown
+    /// fires.
+    async fn write_tombstones(
+        &mut self,
+        stones: Vec<Tombstone>,
+        reason: Reason,
+    ) -> Result<(), Interrupt> {
         let mut attempt = 0;
         loop {
             match self.parking.tombstone(stones.clone()).await {
                 Ok(()) => {
-                    self.recorder
-                        .tombstones(Reason::AtMostOnceFailed, stones.len() as u64);
+                    self.recorder.tombstones(reason, stones.len() as u64);
                     return Ok(());
                 }
                 Err(ParkError::Backend(error)) => {
@@ -738,9 +1034,14 @@ impl PartitionWorker {
     }
 
     /// The changes of `entries` for this worker's source that target this pipeline (a backfill
-    /// row may name the pipelines it is for). The rest are committed past with the batch.
+    /// row may name the pipelines it is for) and that the pipeline's table and op selection
+    /// keeps. The rest are committed past with the batch; the deselected ones are counted in
+    /// `walle.filtered`.
     fn wanted(&self, entries: Vec<walle_core::log::LogEntry>) -> Vec<Wanted> {
-        entries
+        let transform = &self.config.transform;
+        let selecting = !transform.is_identity();
+        let mut filtered = FilteredCount::default();
+        let wanted = entries
             .into_iter()
             .filter(|e| {
                 self.config
@@ -749,12 +1050,172 @@ impl PartitionWorker {
                     .is_none_or(|source| *source == e.change.source_id)
                     && e.change.origin.targets(&self.config.pipeline)
             })
+            .filter(|e| {
+                let Err(reason) = (if selecting {
+                    transform.selects(&e.change)
+                } else {
+                    Ok(())
+                }) else {
+                    return true;
+                };
+                filtered.add(reason);
+                false
+            })
             .map(|e| Wanted {
                 offset: e.offset,
                 key: e.change.group_key(),
                 change: e.change,
             })
-            .collect()
+            .collect();
+        filtered.record(&self.recorder);
+        wanted
+    }
+
+    /// Resolve the schemas of `wanted` (their changes as read) and run the transform: one
+    /// [`Plan`] per change, and the changes to send. A change whose key is in `blocked` is
+    /// [`Plan::Hold`] unless it is filtered. With `parks` (the pipeline parks failures) and
+    /// `on_transform_error: dead` under `exhausted: block`, a failed change also holds its key's
+    /// later changes in the batch, since it will be parked dead as the key's head.
+    ///
+    /// Under the identity transform only the changes to send are cloned and resolved, and the
+    /// runner is not called.
+    async fn prepare(
+        &mut self,
+        wanted: &[Wanted],
+        blocked: &HashSet<Bytes>,
+        parks: bool,
+    ) -> Result<Prepared, Interrupt> {
+        let mut plans = Vec::with_capacity(wanted.len());
+        let (mut keys, mut offsets) = (Vec::new(), Vec::new());
+        if self.config.transform.is_identity() {
+            let mut changes = Vec::new();
+            for w in wanted {
+                if blocked.contains(&w.key) {
+                    plans.push(Plan::Hold);
+                    continue;
+                }
+                plans.push(Plan::Send);
+                changes.push(w.change.clone());
+                keys.push(w.key.clone());
+                offsets.push(w.offset);
+            }
+            self.resolve(&mut changes).await?;
+            self.recorder.read(&changes);
+            return Ok(Prepared {
+                plans,
+                changes,
+                keys,
+                offsets,
+            });
+        }
+
+        let mut resolved: Vec<Change> = wanted.iter().map(|w| w.change.clone()).collect();
+        self.resolve(&mut resolved).await?;
+        let verdicts = self.transform(resolved);
+        let dead_blocks = parks
+            && self.config.transform.on_transform_error() == OnTransformError::Dead
+            && self.blocking == Blocking::DeadBlocks;
+        let mut held: HashSet<&Bytes> = HashSet::new();
+        let mut changes = Vec::new();
+        for (w, verdict) in wanted.iter().zip(verdicts) {
+            plans.push(match verdict {
+                Verdict::Filtered(reason) => Plan::Filtered(reason),
+                _ if blocked.contains(&w.key) || held.contains(&w.key) => Plan::Hold,
+                Verdict::Failed(error) => {
+                    if dead_blocks {
+                        held.insert(&w.key);
+                    }
+                    Plan::Failed(error)
+                }
+                Verdict::Deliver(change) => {
+                    changes.push(change);
+                    keys.push(w.key.clone());
+                    offsets.push(w.offset);
+                    Plan::Send
+                }
+            });
+        }
+        self.recorder.read(&changes);
+        Ok(Prepared {
+            plans,
+            changes,
+            keys,
+            offsets,
+        })
+    }
+
+    /// Resolve the schemas of `changes` (phase `resolve`); nothing to do for none.
+    async fn resolve(&self, changes: &mut [Change]) -> Result<(), Interrupt> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        self.schemas.resolve(changes).await?;
+        self.recorder.phase("resolve", started.elapsed());
+        Ok(())
+    }
+
+    /// Run the transform on resolved `changes` (phase `transform`). Never called under the
+    /// identity transform.
+    fn transform(&mut self, changes: Vec<Change>) -> Vec<Verdict> {
+        let started = Instant::now();
+        let verdicts = changes
+            .into_iter()
+            .map(|change| self.runner.apply(change))
+            .collect();
+        self.recorder.phase("transform", started.elapsed());
+        verdicts
+    }
+
+    /// The transform failed on the change at `offset`: count it (`walle.transform.errors`), log
+    /// a WARN (at most one per [`TRANSFORM_WARNING_INTERVAL`] per partition, with the number
+    /// suppressed since the last), and return how the pipeline handles it. The caller acts on
+    /// the answer: `dead` parks the change dead ([`Self::dead_parked`]) or, without parking,
+    /// tombstones it `transform_failed`; `skip` tombstones it `transform_skipped`.
+    fn transform_failed(&mut self, offset: Offset, error: &TransformError) -> OnTransformError {
+        let action = self.config.transform.on_transform_error();
+        self.recorder.transform_error(error.stage, action);
+        let warn = self
+            .last_transform_warning
+            .is_none_or(|t| t.elapsed() >= TRANSFORM_WARNING_INTERVAL);
+        if warn {
+            self.last_transform_warning = Some(Instant::now());
+            tracing::warn!(
+                pipeline = %self.config.pipeline,
+                partition = self.partition,
+                offset = offset.0,
+                stage = error.stage.as_str(),
+                error = %error.message,
+                action = action.as_str(),
+                suppressed = self.suppressed_transform_warnings,
+                "transform failed"
+            );
+            self.suppressed_transform_warnings = 0;
+        } else {
+            self.suppressed_transform_warnings += 1;
+        }
+        action
+    }
+
+    /// A change whose transform failed, parked dead as read (`on_transform_error: dead`).
+    fn dead_parked(&self, w: Wanted, error: &TransformError) -> NewParked {
+        NewParked {
+            status: ParkedStatus::Dead,
+            last_error: Some(error.to_string()),
+            ..self.behind(w)
+        }
+    }
+
+    /// A tombstone of the change at `offset` with group `key`.
+    fn tombstone(&self, offset: Offset, key: Bytes, reason: &str, now: i64) -> Tombstone {
+        Tombstone {
+            pipeline: self.config.pipeline.clone(),
+            partition: self.partition,
+            log_offset: offset,
+            group_key: key,
+            reason: reason.into(),
+            at: now,
+        }
     }
 
     /// A change parked behind its key's head: due as soon as it becomes the head.

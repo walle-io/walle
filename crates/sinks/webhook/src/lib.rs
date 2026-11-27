@@ -6,6 +6,9 @@
 //! every redelivery of that change). The `idempotency-key` header is the hex blake3 digest of the
 //! batch's per-change idempotency keys in order, so redelivering the same batch repeats the key.
 //! The outcome is all-Ok or all-Err with one class; there is no per-change result over HTTP.
+//! A change's route (`path`, `headers`) sends it to `url` + `path` with the route headers added;
+//! consecutive changes with an equal route share a POST, runs go in order and the first failure
+//! fails the batch.
 //! Inside a sampled trace (the worker's delivery span), the W3C `traceparent` header continues
 //! it at the receiver.
 
@@ -16,11 +19,11 @@ use async_trait::async_trait;
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
-use walle_core::Change;
 use walle_core::payload::ChangeV1;
 use walle_core::sink::{
     BatchOutcome, DeliveryGuarantee, Sink, SinkCapabilities, SinkError, SinkFactory,
 };
+use walle_core::{Change, RouteField, RouteKind};
 use walle_telemetry::trace::current_traceparent;
 
 /// Bytes of a failing response body kept in a `Fatal` error message.
@@ -47,6 +50,25 @@ fn default_timeout_ms() -> u64 {
 struct Body<'a> {
     version: u32,
     changes: Vec<ChangeV1<'a>>,
+}
+
+/// Where one run of changes is posted.
+struct Target {
+    url: url::Url,
+    headers: HeaderMap,
+}
+
+/// The route fields of a change, the key that groups consecutive changes into one POST.
+type RouteKey<'a> = (Option<&'a str>, Option<&'a BTreeMap<String, String>>);
+
+fn route_key(change: &Change) -> RouteKey<'_> {
+    match change.route.as_deref() {
+        Some(route) => (
+            route.text("path"),
+            route.map("headers").filter(|m| !m.is_empty()),
+        ),
+        None => (None, None),
+    }
 }
 
 pub struct WebhookSink {
@@ -95,7 +117,78 @@ impl WebhookSink {
         })
     }
 
-    async fn post(&self, batch: &[Change]) -> Result<(), SinkError> {
+    /// The URL and headers for one run of equal routes; `None` fields use the sink's own.
+    fn target(
+        &self,
+        path: Option<&str>,
+        headers: Option<&BTreeMap<String, String>>,
+    ) -> Result<Target, SinkError> {
+        let mut url = self.url.clone();
+        if let Some(path) = path {
+            if !path.starts_with('/') || path.contains(['?', '#', '\\']) {
+                return Err(SinkError::fatal(format!(
+                    "webhook route path {path:?} must start with '/' and contain no '?', '#' or '\\'"
+                )));
+            }
+            let lower_path = path.to_ascii_lowercase();
+            if lower_path.contains("%2f") || lower_path.contains("%5c") {
+                return Err(SinkError::fatal(format!(
+                    "webhook route path {path:?} must not contain an encoded '/' or '\\'"
+                )));
+            }
+            if path.split('/').any(|seg| {
+                // The url crate also reads percent-encoded dots as dot segments.
+                let seg = seg.to_ascii_lowercase().replace("%2e", ".");
+                seg == "." || seg == ".."
+            }) {
+                return Err(SinkError::fatal(format!(
+                    "webhook route path {path:?} must not contain '.' or '..' segments"
+                )));
+            }
+            let base = url.path().trim_end_matches('/').to_owned();
+            url.set_path(&format!("{base}{path}"));
+            // Structural check: whatever the url crate normalised, the result stays under the base.
+            let resolved = url.path();
+            if !resolved.starts_with(&format!("{base}/"))
+                || resolved.split('/').any(|seg| seg == "." || seg == "..")
+            {
+                return Err(SinkError::fatal(format!(
+                    "route path {path:?} leaves the webhook base path"
+                )));
+            }
+        }
+        let mut merged = self.headers.clone();
+        for (name, value) in headers.into_iter().flatten() {
+            let lower = name.to_ascii_lowercase();
+            if [
+                IDEMPOTENCY_KEY_HEADER,
+                TRACEPARENT_HEADER,
+                CONTENT_TYPE.as_str(),
+                "content-length",
+                "transfer-encoding",
+                "host",
+                "connection",
+            ]
+            .contains(&lower.as_str())
+            {
+                return Err(SinkError::fatal(format!("header {name} is set by walle")));
+            }
+            let header_name = HeaderName::try_from(name.as_str()).map_err(|e| {
+                SinkError::fatal(format!("webhook route header name {name:?}: {e}"))
+            })?;
+            let mut header_value = HeaderValue::try_from(value.as_str()).map_err(|e| {
+                SinkError::fatal(format!("webhook route header {name:?} value: {e}"))
+            })?;
+            header_value.set_sensitive(true);
+            merged.insert(header_name, header_value);
+        }
+        Ok(Target {
+            url,
+            headers: merged,
+        })
+    }
+
+    async fn post(&self, target: &Target, batch: &[Change]) -> Result<(), SinkError> {
         let mut hasher = blake3::Hasher::new();
         for change in batch {
             hasher.update(&change.idempotency_key());
@@ -104,8 +197,8 @@ impl WebhookSink {
 
         let mut request = self
             .client
-            .post(self.url.clone())
-            .headers(self.headers.clone())
+            .post(target.url.clone())
+            .headers(target.headers.clone())
             .header(IDEMPOTENCY_KEY_HEADER, key.as_str())
             .header(CONTENT_TYPE, "application/json");
         if let Some(traceparent) = current_traceparent() {
@@ -176,10 +269,29 @@ impl Sink for WebhookSink {
         if batch.is_empty() {
             return Vec::new();
         }
-        match self.post(batch).await {
-            Ok(()) => vec![Ok(()); batch.len()],
-            Err(e) => vec![Err(e); batch.len()],
+        // Consecutive changes with an equal route share one POST; with no route that is the
+        // whole batch.
+        let mut runs: Vec<(&[Change], Target)> = Vec::new();
+        let mut start = 0;
+        while start < batch.len() {
+            let key = route_key(&batch[start]);
+            let len = batch[start..]
+                .iter()
+                .take_while(|c| route_key(c) == key)
+                .count();
+            match self.target(key.0, key.1) {
+                Ok(target) => runs.push((&batch[start..start + len], target)),
+                // A bad route fails the batch before anything is posted.
+                Err(e) => return vec![Err(e); batch.len()],
+            }
+            start += len;
         }
+        for (run, target) in &runs {
+            if let Err(e) = self.post(target, run).await {
+                return vec![Err(e); batch.len()];
+            }
+        }
+        vec![Ok(()); batch.len()]
     }
 }
 
@@ -200,6 +312,19 @@ impl SinkFactory for WebhookSinkFactory {
             // One POST per batch: all messages succeed or fail together.
             per_message_outcome: false,
         }
+    }
+
+    fn route_fields(&self) -> &'static [RouteField] {
+        &[
+            RouteField {
+                name: "path",
+                kind: RouteKind::Text,
+            },
+            RouteField {
+                name: "headers",
+                kind: RouteKind::Map,
+            },
+        ]
     }
 
     fn build(&self, config: serde_json::Value) -> Result<Box<dyn Sink>, SinkError> {

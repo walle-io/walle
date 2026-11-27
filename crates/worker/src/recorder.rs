@@ -8,6 +8,7 @@ use walle_core::Change;
 use walle_core::parking::ParkedStatus;
 use walle_core::sink::{ErrorClass, SinkError};
 use walle_telemetry::WorkerMetrics;
+use walle_transform::{FilterReason, OnTransformError, Stage};
 
 /// The result of one change's delivery, as the `outcome` attribute.
 #[derive(Clone, Copy)]
@@ -49,12 +50,29 @@ pub(crate) enum Reason {
     DiscardedOld,
     Expired,
     AtMostOnceFailed,
+    TransformFailed,
+    TransformSkipped,
 }
 
 /// The tick phases of the `phase` attribute of `walle.worker.phase.duration`.
-const PHASES: [&str; 9] = [
-    "expire", "retry", "read", "blocked", "resolve", "deliver", "park", "commit", "wait",
+const PHASES: [&str; 10] = [
+    "expire",
+    "retry",
+    "read",
+    "blocked",
+    "transform",
+    "resolve",
+    "deliver",
+    "park",
+    "commit",
+    "wait",
 ];
+
+/// The `reason` attribute of `walle.filtered`, in [`FilterReason`] order.
+const FILTER_REASONS: [FilterReason; 3] =
+    [FilterReason::Table, FilterReason::Op, FilterReason::Filter];
+const STAGES: [Stage; 3] = [Stage::Filter, Stage::Route, Stage::Columns];
+const TRANSFORM_ACTIONS: [OnTransformError; 2] = [OnTransformError::Dead, OnTransformError::Skip];
 
 /// The `path` and `outcome` attributes of `walle.transactions`.
 const TXN_PATHS: [&str; 2] = ["log", "retry"];
@@ -62,14 +80,16 @@ const TXN_OUTCOMES: [&str; 5] = ["committed", "retry", "rejected", "fenced", "un
 
 pub(crate) struct Recorder {
     metrics: WorkerMetrics,
-    phases: [[KeyValue; 2]; 9],
+    phases: [[KeyValue; 2]; 10],
     pipeline: [KeyValue; 1],
     sink: [KeyValue; 2],
     deliveries: [[KeyValue; 3]; 3],
     transactions: [[[KeyValue; 4]; 5]; 2],
     retries: [[KeyValue; 2]; 3],
     parked: [[KeyValue; 2]; 2],
-    tombstones: [[KeyValue; 2]; 3],
+    tombstones: [[KeyValue; 2]; 5],
+    filtered: [[KeyValue; 2]; 3],
+    transform_errors: [[[KeyValue; 3]; 2]; 3],
 }
 
 impl Recorder {
@@ -97,8 +117,24 @@ impl Recorder {
             }),
             retries: OUTCOMES.map(|o| with("outcome", o.name())),
             parked: ["retrying", "dead"].map(|s| with("status", s)),
-            tombstones: ["discarded_old", "expired", "at_most_once_failed"]
-                .map(|r| with("reason", r)),
+            tombstones: [
+                "discarded_old",
+                "expired",
+                "at_most_once_failed",
+                "transform_failed",
+                "transform_skipped",
+            ]
+            .map(|r| with("reason", r)),
+            filtered: FILTER_REASONS.map(|r| with("reason", r.as_str())),
+            transform_errors: STAGES.map(|stage| {
+                TRANSFORM_ACTIONS.map(|action| {
+                    [
+                        pipeline_kv(),
+                        KeyValue::new("stage", stage.as_str()),
+                        KeyValue::new("action", action.as_str()),
+                    ]
+                })
+            }),
         }
     }
 
@@ -191,6 +227,22 @@ impl Recorder {
         }
     }
 
+    /// `count` changes were filtered out of the pipeline for `reason`.
+    pub(crate) fn filtered(&self, reason: FilterReason, count: u64) {
+        if count > 0 {
+            self.metrics
+                .filtered
+                .add(count, &self.filtered[reason as usize]);
+        }
+    }
+
+    /// A transform `stage` failed on one change, handled per `action`.
+    pub(crate) fn transform_error(&self, stage: Stage, action: OnTransformError) {
+        self.metrics
+            .transform_errors
+            .add(1, &self.transform_errors[stage as usize][action as usize]);
+    }
+
     /// A partition entered (`true`) or left (`false`) a `discard: block` stall.
     pub(crate) fn stalled(&self, entered: bool) {
         if entered {
@@ -206,4 +258,79 @@ fn unix_micros() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_micros() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use walle_telemetry::testing::MetricsCapture;
+
+    use super::*;
+
+    fn recorder(capture: &MetricsCapture) -> Recorder {
+        Recorder::new(WorkerMetrics::new(&capture.meter()), "p", "s")
+    }
+
+    #[tokio::test]
+    async fn filtered_counter_has_reason() {
+        let capture = MetricsCapture::new();
+        let recorder = recorder(&capture);
+        recorder.filtered(FilterReason::Table, 3);
+        recorder.filtered(FilterReason::Op, 1);
+        recorder.filtered(FilterReason::Filter, 2);
+        recorder.filtered(FilterReason::Filter, 0);
+        let snapshot = capture.collect().await;
+        for (reason, n) in [("table", 3.0), ("op", 1.0), ("filter", 2.0)] {
+            assert_eq!(
+                snapshot.counter("walle.filtered", &[("pipeline", "p"), ("reason", reason)]),
+                Some(n)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn transform_errors_have_stage_and_action() {
+        let capture = MetricsCapture::new();
+        let recorder = recorder(&capture);
+        recorder.transform_error(Stage::Filter, OnTransformError::Dead);
+        recorder.transform_error(Stage::Route, OnTransformError::Skip);
+        recorder.transform_error(Stage::Route, OnTransformError::Skip);
+        recorder.transform_error(Stage::Columns, OnTransformError::Dead);
+        let snapshot = capture.collect().await;
+        for (stage, action, n) in [
+            ("filter", "dead", 1.0),
+            ("route", "skip", 2.0),
+            ("columns", "dead", 1.0),
+        ] {
+            assert_eq!(
+                snapshot.counter(
+                    "walle.transform.errors",
+                    &[("pipeline", "p"), ("stage", stage), ("action", action)]
+                ),
+                Some(n)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn transform_tombstones_and_phase() {
+        let capture = MetricsCapture::new();
+        let recorder = recorder(&capture);
+        recorder.tombstones(Reason::TransformFailed, 2);
+        recorder.tombstones(Reason::TransformSkipped, 1);
+        recorder.phase("transform", Duration::from_millis(1));
+        let snapshot = capture.collect().await;
+        for (reason, n) in [("transform_failed", 2.0), ("transform_skipped", 1.0)] {
+            assert_eq!(
+                snapshot.counter("walle.tombstones", &[("pipeline", "p"), ("reason", reason)]),
+                Some(n)
+            );
+        }
+        assert_eq!(
+            snapshot.histogram_count(
+                "walle.worker.phase.duration",
+                &[("pipeline", "p"), ("phase", "transform")]
+            ),
+            Some(1)
+        );
+    }
 }

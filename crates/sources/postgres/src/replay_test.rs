@@ -272,6 +272,7 @@ async fn replay_after_poison_keeps_chunk_order() {
         message: None,
         schema: None,
         trace: None,
+        route: None,
     };
     let mut rows = vec![ChunkRow {
         key: change.group_key(),

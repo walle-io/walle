@@ -33,6 +33,26 @@
 //!   it is never finished as the newer worker's: a fenced transaction never commits, so such a
 //!   record is abandoned (at settle, or when the newer worker finds it in its way), and a fenced
 //!   worker abandons its own record before it stops.
+//! - **Transform** (filter, route, columns; table/op selection already ran in `wanted`). The sink
+//!   gets the transformed change; the parked store always holds the change as read. *Log path:*
+//!   one verdict pass in log order ([`PartitionWorker::prepare`]) decides every change before
+//!   anything is written. A blocked key's change and a `Failed` change under `dead` (parked
+//!   `Dead` as read, `attempts: 0`, `last_error` `"<stage>: <message>"`; under `exhausted:
+//!   block` it blocks its key, so the key's later changes in the batch park behind it) go into
+//!   the one park that precedes the transaction, after the room and lease checks. A `Failed`
+//!   change under `skip` is tombstoned `transform_skipped` after that park and before the
+//!   transaction (a redo can write the tombstone twice, never lose it). A filtered change is
+//!   counted and simply absent. The transaction carries only the changes to deliver; when none
+//!   remain it is the offset-only transaction, so *K* still moves past filtered, parked and
+//!   skipped changes. Transform errors are counted once the park has room, so a stalled tick
+//!   (redone from *K*) does not count them again. *Retry path* (R4): after the runs are cut at
+//!   *K* and resolved, the transform re-runs on the entries as parked. Before the pending record
+//!   is written, filtered entries are removed (counted), `skip` failures removed with a
+//!   `transform_skipped` tombstone in the same store call, and `dead` failures marked dead with
+//!   one more attempt, which stops their run (the rest of it is untouched this tick). The
+//!   record and the transaction cover only the entries left to deliver; with none left, neither
+//!   is written. The pending-redelivery protocol itself is unchanged. Under the identity
+//!   transform neither path calls the runner or clones anything extra.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -46,7 +66,11 @@ use walle_core::sink::{
     ErrorClass, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
 };
 
-use super::{Interrupt, PartitionWorker, Step, Wanted};
+use walle_transform::OnTransformError;
+
+use super::{
+    FilteredCount, Interrupt, PartitionWorker, Plan, REASON_TRANSFORM_SKIPPED, Step, Wanted,
+};
 use crate::recorder::Outcome;
 use crate::{SinkHandle, WorkerError};
 
@@ -418,8 +442,9 @@ impl PartitionWorker {
     }
 
     /// The retry path under exactly_once: redeliver the due runs below *K* in one transaction
-    /// that moves *S* only. Returns whether anything was redelivered (or is to be retried at the
-    /// next tick). A retryable sink error is `Transient`: the partition backs off as a whole and
+    /// that moves *S* only, after the transform has settled the entries it keeps from the sink
+    /// ([`Self::eos_transform_retry`]). Returns whether anything was redelivered or settled (or
+    /// is to be retried at the next tick). A retryable sink error is `Transient`: the partition backs off as a whole and
     /// no attempt is charged.
     async fn eos_retry_path(&mut self) -> Result<bool, Interrupt> {
         let now = (self.clock)();
@@ -453,15 +478,23 @@ impl PartitionWorker {
         self.eos_lease_check().await?;
         let mut changes: Vec<Change> = runs.iter().flatten().map(|e| e.change.clone()).collect();
         self.schemas.resolve(&mut changes).await?;
-        let mut resolved = changes.into_iter();
-        let mut runs: Vec<Vec<Redelivery>> = runs
-            .into_iter()
-            .map(|run| {
-                run.into_iter()
-                    .map(|e| (e, resolved.next().expect("one change per entry")))
-                    .collect()
-            })
-            .collect();
+        let (mut runs, progressed) = if self.config.transform.is_identity() {
+            let mut resolved = changes.into_iter();
+            let runs = runs
+                .into_iter()
+                .map(|run| {
+                    run.into_iter()
+                        .map(|e| (e, resolved.next().expect("one change per entry")))
+                        .collect()
+                })
+                .collect();
+            (runs, false)
+        } else {
+            self.eos_transform_retry(runs, changes).await?
+        };
+        if runs.is_empty() {
+            return Ok(progressed);
+        }
 
         let max_rejections = runs.iter().map(Vec::len).sum::<usize>() + 1;
         let mut rejections = 0;
@@ -520,7 +553,7 @@ impl PartitionWorker {
                     }
                     runs = self.mark_rejected_dead(runs, rejected).await?;
                     if runs.is_empty() {
-                        return Ok(false);
+                        return Ok(progressed);
                     }
                 }
                 TxnOutcome::Fenced(message) => {
@@ -581,6 +614,52 @@ impl PartitionWorker {
                 }
             }
         }
+    }
+
+    /// R4 on the retry path: run the transform on the due `runs` (`resolved`: their changes,
+    /// resolved, in order) and settle, before any pending record is written, every entry it keeps
+    /// from the sink: filtered and skipped entries are removed, a failed one under `dead` is
+    /// marked dead and stops its run (the rest of the run is untouched this tick). Returns the
+    /// runs left to redeliver, each entry with its transformed change, and whether any entry was
+    /// settled.
+    async fn eos_transform_retry(
+        &mut self,
+        runs: Vec<Vec<Parked>>,
+        resolved: Vec<Change>,
+    ) -> Result<(Vec<Vec<Redelivery>>, bool), Interrupt> {
+        let (plans, sent, _keys) = self.plan_retry(&runs, resolved);
+        let (mut plans, mut sent) = (plans.into_iter(), sent.into_iter());
+        let now = (self.clock)();
+        let mut filtered = FilteredCount::default();
+        let mut progressed = false;
+        let mut kept_runs = Vec::new();
+        for run in runs {
+            // Taken per run up front, so a run that stops early cannot shift the next run's.
+            let run_plans: Vec<Plan> = plans.by_ref().take(run.len()).collect();
+            let mut kept = Vec::new();
+            for (entry, plan) in run.into_iter().zip(run_plans) {
+                match plan {
+                    Plan::Hold => break,
+                    Plan::Send => {
+                        kept.push((entry, sent.next().expect("one change per sent entry")))
+                    }
+                    plan => {
+                        progressed = true;
+                        let (written, stop) =
+                            self.retry_unsent(&entry, plan, now, &mut filtered).await;
+                        self.entry_written(written)?;
+                        if stop {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !kept.is_empty() {
+                kept_runs.push(kept);
+            }
+        }
+        filtered.record(&self.recorder);
+        Ok((kept_runs, progressed))
     }
 
     /// The redelivery transaction `commit` committed: move *S*, then finish the record (deleting
@@ -674,14 +753,7 @@ impl PartitionWorker {
                     now,
                 )
                 .await;
-            match written {
-                Ok(()) => {}
-                // An operator removed (or skipped) the entry meanwhile: nothing left to update.
-                Err(ParkError::NotFound(id)) => {
-                    tracing::debug!(partition = self.partition, id, "parked entry already gone");
-                }
-                Err(e) => return Err(e.into()),
-            }
+            self.entry_written(written)?;
         }
         Ok(kept_runs)
     }
@@ -783,9 +855,10 @@ impl PartitionWorker {
         self.eos_log_path(from, retried, may_be_parked).await
     }
 
-    /// Read `[K, end)`, park the blocked keys' changes behind their heads, and write the rest
-    /// with `SinkCommit { next: end, seq: S + 1 }` (an offset-only transaction when nothing is
-    /// left to send).
+    /// Read `[K, end)` and take each change's transform verdict; park the blocked keys' changes
+    /// behind their heads and the eval-failed ones dead (or tombstone them under `skip`), then
+    /// write the changes to deliver, transformed, with `SinkCommit { next: end, seq: S + 1 }` (an
+    /// offset-only transaction when nothing is left to send).
     async fn eos_log_path(
         &mut self,
         from: &mut Offset,
@@ -806,32 +879,61 @@ impl PartitionWorker {
         let wanted = self.wanted(entries);
 
         let blocked = self.blocked(&wanted, may_be_parked).await?;
-        let (held, send): (Vec<Wanted>, Vec<Wanted>) =
-            wanted.into_iter().partition(|w| blocked.contains(&w.key));
-        if !held.is_empty() {
-            let started = Instant::now();
-            let park: Vec<NewParked> = held.into_iter().map(|w| self.behind(w)).collect();
-            if !self.make_room(&park).await? {
-                return Ok(Step::Stalled);
+        let prepared = self.prepare(&wanted, &blocked, true).await?;
+        // In log order: a blocked key's change (in the store, or behind a dead change earlier in
+        // the batch) is parked as read behind its head; `Failed` is parked dead as read or
+        // tombstoned. Only `Send` changes (`send` holds them as read, for parking) reach the
+        // transaction. The transform errors are acted on once there is room, so a stalled tick,
+        // redone from K, does not count them again.
+        let skip = self.config.transform.on_transform_error() == OnTransformError::Skip;
+        let now = (self.clock)();
+        let (mut park, mut skipped, mut send) = (Vec::new(), Vec::new(), Vec::new());
+        let mut failed = Vec::new();
+        let mut filtered = FilteredCount::default();
+        for (w, plan) in wanted.into_iter().zip(prepared.plans) {
+            match plan {
+                Plan::Send => send.push(w),
+                Plan::Hold => park.push(self.behind(w)),
+                Plan::Filtered(reason) => filtered.add(reason),
+                Plan::Failed(error) => {
+                    let offset = w.offset;
+                    if skip {
+                        skipped.push(self.tombstone(offset, w.key, REASON_TRANSFORM_SKIPPED, now));
+                    } else {
+                        // Under `exhausted: block`, `prepare` held the key's later changes.
+                        park.push(self.dead_parked(w, &error));
+                    }
+                    failed.push((offset, error));
+                }
             }
+        }
+        let started = Instant::now();
+        if !park.is_empty() && !self.make_room(&park).await? {
+            return Ok(Step::Stalled);
+        }
+        for (offset, error) in &failed {
+            self.transform_failed(*offset, error);
+        }
+        filtered.record(&self.recorder);
+        if !park.is_empty() || !skipped.is_empty() {
             // Right before the park: a worker fenced at the sink must not park a change behind a
             // head the newer worker has already delivered.
             self.eos_lease_check().await?;
+        }
+        if !park.is_empty() {
             self.park(park).await?;
             self.recorder.phase("park", started.elapsed());
         }
+        // After the park, before the transaction past them: a redo writes them again (a
+        // duplicate tombstone), never loses them.
+        self.write_skipped(skipped).await?;
 
-        let mut changes: Vec<Change> = send.iter().map(|w| w.change.clone()).collect();
-        let started = Instant::now();
-        self.schemas.resolve(&mut changes).await?;
-        self.recorder.phase("resolve", started.elapsed());
-        self.recorder.read(&changes);
         let commit = SinkCommit {
             next: end,
             seq: committed.seq + 1,
             epoch: self.lease_epoch(),
         };
-        self.eos_write(send, changes, commit, from).await
+        self.eos_write(send, prepared.changes, commit, from).await
     }
 
     /// Write `changes` (resolved; `send` holds them as read, for parking) with `commit` until the

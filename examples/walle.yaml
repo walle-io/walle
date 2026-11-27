@@ -53,6 +53,31 @@ pipelines:
     #   exhausted: block               # block | skip: what a dead change means for its key
     #   limits: { max_messages: 100000, max_bytes: 256MiB, max_age: null }  # max_age: dead only
     #   discard: block                 # block | old: what to do when the limits are reached
+
+  # A filtered and routed pipeline. Every field below the sink is optional; omitted, the pipeline
+  # passes every change of its source as is. Expressions are CEL and see the change as read
+  # (source column names, every column): op, source, schema, table, key, before, after, changed,
+  # schema_version, txn, origin. A bad expression stops startup.
+  # - id: orders-filtered
+  #   source: main
+  #   sink: { kind: webhook, config: { url: http://localhost:9000/orders } }
+  #   tables:                             # schema-qualified globs; * and ? never match a dot
+  #     include: [public.orders, "sales.*"]   # omitted: every published table
+  #     exclude: ["public.*_audit"]       # exclude wins over include
+  #   ops: [insert, update, delete, read] # omitted: insert, update, delete, truncate, message, read
+  #   filter: "op == 'delete' || after.status != 'draft'"   # must be true for the change to pass
+  #   columns:                            # the first rule whose tables match a change applies
+  #     - tables: [public.orders]
+  #       exclude: [internal_note]        # or include: [...], not both; key columns always stay.
+  #                                       # A misspelled name is ignored (delivered unchanged, one WARN).
+  #       rename: { customer_email: email }
+  #   route:                              # webhook: path, headers; kafka: topic, headers
+  #     path: "'/' + schema + '/' + table"   # appended to the url's path
+  #     headers: "{'x-table': table}"
+  #   on_transform_error: dead            # dead (default): park it dead | skip: tombstone it
+  #                                       # (expressions are not type-checked at startup; a wrong
+  #                                       # result type or a missing column fails per change)
+
   # A Kafka pipeline: one record per change (see "Kafka sink" in the README). Fields other than
   # brokers and topic are optional; the values below are the defaults except where marked.
   # - id: users-to-kafka

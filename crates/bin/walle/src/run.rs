@@ -20,6 +20,7 @@ use walle_source_postgres::{
     InitialSnapshot, MemoryBackpressure, PostgresSource, PostgresSourceConfig,
 };
 use walle_telemetry::{LogMetrics, MeteredLog, SourceMetrics, Telemetry, WorkerMetrics};
+use walle_transform::Transform;
 use walle_worker::{FailurePolicy, Worker, WorkerConfig, WorkerError};
 
 use crate::cli::Role;
@@ -55,8 +56,8 @@ pub enum RunError {
 /// Run the requested `roles` until `shutdown` fires, or until a source or worker fails (the rest
 /// is then stopped and that error returned).
 ///
-/// Each pipeline receives the changes of its own source only. Spike limitation: it receives all of
-/// that source's tables.
+/// Each pipeline receives the changes of its own source only, through its own transform (table and
+/// op selection, filter, route, columns).
 ///
 /// `telemetry` supplies the meter every component records into; the gauge sampler runs when the
 /// config has a `telemetry` section. The caller shuts `telemetry` down after this returns.
@@ -78,12 +79,13 @@ pub async fn run(
         return Ok(());
     }
 
-    // Build every sink before touching the network, so bad sink config fails fast.
+    // Build every sink and transform before touching the network, so bad config fails fast.
     let registry = default_sink_registry();
-    let mut sinks: Vec<(&PipelineConfig, PipelineSink)> = Vec::new();
+    let mut sinks: Vec<(&PipelineConfig, PipelineSink, Arc<Transform>)> = Vec::new();
     if run_workers {
         for pipeline in &config.pipelines {
-            sinks.push((pipeline, build_sink(&registry, pipeline)?));
+            let transform = build_transform(&registry, pipeline)?;
+            sinks.push((pipeline, build_sink(&registry, pipeline)?, transform));
         }
     }
 
@@ -195,9 +197,9 @@ pub async fn run(
     let mut sampled_pipelines = Vec::new();
     let sampled_parking = parking.clone();
     if let (Some(parking), Some(schemas)) = (parking, &worker_schemas) {
-        for (pipeline, sink) in sinks {
+        for (pipeline, sink, transform) in sinks {
             let pipeline_id = pipeline.id.clone();
-            let config = worker_config(pipeline, log.partitions(), epoch);
+            let config = worker_config(pipeline, transform, log.partitions(), epoch);
             let (log, parking, schemas) =
                 (Arc::clone(&log), Arc::clone(&parking), Arc::clone(schemas));
             let worker = match sink {
@@ -259,6 +261,25 @@ enum PipelineSink {
     Plain(Arc<dyn Sink>, bool),
     /// `exactly_once`.
     Transactional(Arc<dyn TransactionalSink>),
+}
+
+/// Compile `pipeline`'s transform (validated config compiles; this repeats it for the worker).
+/// Warns once when its route reads row values (R8).
+fn build_transform(
+    registry: &SinkRegistry,
+    pipeline: &PipelineConfig,
+) -> Result<Arc<Transform>, RunError> {
+    let transform = pipeline
+        .compile_transform(registry)
+        .map_err(|e| RunError::Config(format!("pipeline {}: {e}", pipeline.id)))?;
+    if transform.route_may_split_keys() {
+        tracing::warn!(
+            pipeline = %pipeline.id,
+            "route depends on row values: changes of one key can go to different targets, and \
+             their order across targets is not kept"
+        );
+    }
+    Ok(Arc::new(transform))
 }
 
 /// Build `pipeline`'s sink from its config, without network use: the transactional form for
@@ -338,9 +359,15 @@ fn initial_snapshots(config: &Config, id: &str) -> Vec<InitialSnapshot> {
 }
 
 /// `pipeline`'s worker: its own consumer group, every partition, and only its source's changes.
-fn worker_config(pipeline: &PipelineConfig, partitions: u32, epoch: u64) -> WorkerConfig {
+fn worker_config(
+    pipeline: &PipelineConfig,
+    transform: Arc<Transform>,
+    partitions: u32,
+    epoch: u64,
+) -> WorkerConfig {
     WorkerConfig {
         source: Some(SourceId(pipeline.source.clone())),
+        transform,
         delivery: pipeline.sink.delivery,
         sink_kind: pipeline.sink.kind.clone(),
         failure: FailurePolicy::from(&pipeline.on_failure),
@@ -402,8 +429,15 @@ mod tests {
                 ..OnFailureConfig::default()
             },
             initial_snapshot: false,
+            tables: Default::default(),
+            ops: None,
+            filter: None,
+            columns: Vec::new(),
+            route: Default::default(),
+            on_transform_error: Default::default(),
         };
-        let config = worker_config(&pipeline, 3, 7);
+        let transform = Arc::new(Transform::identity());
+        let config = worker_config(&pipeline, Arc::clone(&transform), 3, 7);
         assert_eq!(config.pipeline, "hook");
         assert_eq!(config.source, Some(SourceId::from("orders_db")));
         assert_eq!(config.group, ConsumerGroup("hook".into()));
@@ -413,6 +447,58 @@ mod tests {
         assert_eq!(config.failure, FailurePolicy::from(&pipeline.on_failure));
         assert_eq!(config.failure.exhausted, walle_worker::Exhausted::Skip);
         assert_eq!(config.failure.discard, walle_worker::Discard::Old);
+        assert!(Arc::ptr_eq(&config.transform, &transform));
+    }
+
+    #[test]
+    fn transform_compiles_for_the_worker() {
+        let registry = default_sink_registry();
+        let mut p = pipeline(
+            "stdout",
+            serde_json::Value::Null,
+            DeliveryGuarantee::AtLeastOnce,
+        );
+        assert!(build_transform(&registry, &p).unwrap().is_identity());
+        p.filter = Some("op != 'delete'".into());
+        assert!(!build_transform(&registry, &p).unwrap().is_identity());
+        p.filter = Some("op ==".into());
+        let err = build_transform(&registry, &p).unwrap_err().to_string();
+        assert!(err.starts_with("pipeline p1: filter: `op ==`"), "{err}");
+    }
+
+    #[test]
+    fn route_reading_rows_is_detected() {
+        let registry = default_sink_registry();
+        let mut p = pipeline(
+            "webhook",
+            serde_json::json!({ "url": "http://x" }),
+            DeliveryGuarantee::AtLeastOnce,
+        );
+        p.route.insert("path".into(), "'/' + table".into());
+        assert!(
+            !build_transform(&registry, &p)
+                .unwrap()
+                .route_may_split_keys()
+        );
+        p.route
+            .insert("path".into(), "'/' + string(after.region)".into());
+        assert!(
+            build_transform(&registry, &p)
+                .unwrap()
+                .route_may_split_keys()
+        );
+        p.route.insert("path".into(), "'/' + op".into());
+        assert!(
+            build_transform(&registry, &p)
+                .unwrap()
+                .route_may_split_keys()
+        );
+        p.route.insert("path".into(), "'/' + string(key.id)".into());
+        assert!(
+            !build_transform(&registry, &p)
+                .unwrap()
+                .route_may_split_keys()
+        );
     }
 
     fn pipeline(
@@ -430,6 +516,12 @@ mod tests {
             },
             on_failure: OnFailureConfig::default(),
             initial_snapshot: false,
+            tables: Default::default(),
+            ops: None,
+            filter: None,
+            columns: Vec::new(),
+            route: Default::default(),
+            on_transform_error: Default::default(),
         }
     }
 

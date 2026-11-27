@@ -141,6 +141,7 @@ fn decode_element(element: Element) -> Result<Decoded, String> {
         message: element.message,
         schema: None,
         trace: None,
+        route: None,
     };
     let expected: String = change
         .idempotency_key()
@@ -1604,6 +1605,12 @@ async fn e2e_discard_old_tombstones() {
 
     // One change per log batch: wait for each to be parked (or purged) before the next, so every
     // change goes through the limit check on its own.
+    //
+    // The parked list and the tombstones are two reads, so a purge landing between them counts
+    // its victim twice: once still parked, once tombstoned. The worker purges before it parks,
+    // so that double count can reach `n` while change `n` is not parked yet. Change `n` (value
+    // `n - 1`) is the newest and is never purged, so waiting until the parked read holds it
+    // means its purge, if any, is already visible to the tombstone read that follows.
     for n in 1..=CHANGES {
         let sql = if n == 1 {
             format!("insert into items values ({FAILING}, 0)")
@@ -1611,13 +1618,15 @@ async fn e2e_discard_old_tombstones() {
             format!("update items set v = v + 1 where id = {FAILING}")
         };
         exec(&h.src, &sql).await;
+        let newest = Some(i64::try_from(n - 1).expect("small"));
         poll(
             &mut running,
             &format!("change {n} accounted for"),
             async || {
-                let accounted = parked(&store).await.len() + tombstones(&store).await.len();
-                assert!(accounted <= n, "{accounted} entries for {n} changes");
-                (accounted == n).then_some(())
+                let entries = parked(&store).await;
+                let accounted = entries.len() + tombstones(&store).await.len();
+                let newest_parked = entries.iter().any(|e| int_value(&e.change) == newest);
+                (newest_parked && accounted == n).then_some(())
             },
         )
         .await;
@@ -2888,6 +2897,306 @@ async fn e2e_source_db_untouched_by_backfill() {
     );
 }
 
+/// How many changes the log holds, and how many of them pipeline `group` has not committed past
+/// (its log lag), over every partition.
+async fn log_totals(sys: &str, group: &str) -> (u64, u64) {
+    let mut conn = PgConnection::connect(sys).await.expect("connect sys");
+    let (logged, lag): (i64, i64) = sqlx::query_as(
+        "select coalesce(sum(h.next_offset), 0)::bigint, \
+                coalesce(sum(h.next_offset - coalesce(o.next_offset, 0)), 0)::bigint \
+         from walle.log_heads h \
+         left join walle.consumer_offsets o on o.partition = h.partition and o.grp = $1",
+    )
+    .bind(group)
+    .fetch_one(&mut conn)
+    .await
+    .expect("read log heads and offsets");
+    (u64::try_from(logged).unwrap(), u64::try_from(lag).unwrap())
+}
+
+/// Poll until the log holds at least `logged` changes and [`PIPELINE`] has committed past all
+/// of them: every change was delivered, filtered, parked or tombstoned.
+async fn wait_log_lag_zero(running: &mut Running, sys: &str, logged: u64) {
+    poll(
+        running,
+        &format!("{logged} logged changes and log lag 0"),
+        async || {
+            let (total, lag) = log_totals(sys, PIPELINE).await;
+            (total >= logged && lag == 0).then_some(())
+        },
+    )
+    .await;
+}
+
+/// `items` with an `after.v > 0` filter, so a delete (whose `after` is null) fails the filter.
+const FAILING_FILTER: &str = "    filter: \"after.v > 0\"";
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_tables_columns_and_filter_on_webhook() {
+    let h = Harness::with(
+        "create table orders(id int primary key, status text not null, secret text, email text); \
+         alter table orders replica identity full; \
+         create table audit(id int primary key, note text); \
+         create publication e2e_pub for table orders, audit;",
+        Setup {
+            pipeline_extra: Some(
+                "    tables: { include: [\"public.*\"], exclude: [public.audit] }
+    ops: [insert, update]
+    filter: \"op == 'delete' || after.status != 'draft'\"
+    columns:
+      - { tables: [public.orders], exclude: [secret], rename: { email: email_address } }",
+            ),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let (mut running, capture) = h.start_captured().await;
+    exec(
+        &h.src,
+        "insert into orders values (1, 'paid', 's1', 'a@x'), (2, 'draft', 's2', 'b@x'), \
+                                   (3, 'paid', 's3', 'c@x'); \
+         insert into audit values (1, 'n'); \
+         update orders set status = 'draft' where id = 3; \
+         update orders set status = 'shipped', secret = 's9' where id = 1; \
+         delete from orders where id = 1;",
+    )
+    .await;
+    // 7 logged: 4 inserts, 2 updates, 1 delete. The draft insert of 2 and the update of 3 to
+    // draft (filter), the audit insert (table) and the delete (ops) are filtered.
+    wait_log_lag_zero(&mut running, &h.sys, 7).await;
+    h.wait_until(&mut running, "the kept changes", |c| distinct(c).len() >= 3)
+        .await;
+    let metrics = capture.collect().await;
+    running.stop().await;
+
+    let changes = h.received.snapshot();
+    let kept = distinct(&changes);
+    let text = |s: &str| Value::Text(s.to_owned());
+    let row = |id: i64, status: &str, email: &str| {
+        Some(Row(vec![Value::Int(id), text(status), text(email)]))
+    };
+    /// Key, op, before, after, changed column indexes and the row's column names.
+    type Seen = (
+        i64,
+        Op,
+        Option<Row>,
+        Option<Row>,
+        Option<Vec<u16>>,
+        Vec<String>,
+    );
+    let mut seen: Vec<Seen> = kept
+        .iter()
+        .map(|c| {
+            assert_eq!(
+                (c.namespace.as_str(), c.table.as_str()),
+                ("public", "orders")
+            );
+            (
+                int_key(c),
+                c.op,
+                c.before.clone(),
+                c.after.clone(),
+                c.changed_cols.clone(),
+                h.received.names_of(c),
+            )
+        })
+        .collect();
+    // Per key in log order (a stable sort keeps each key's arrival order).
+    seen.sort_by_key(|s| s.0);
+    let names: Vec<String> = ["id", "status", "email_address"].map(String::from).to_vec();
+    assert_eq!(
+        seen,
+        vec![
+            (
+                1,
+                Op::Insert,
+                None,
+                row(1, "paid", "a@x"),
+                None,
+                names.clone()
+            ),
+            (
+                1,
+                Op::Update,
+                row(1, "paid", "a@x"),
+                row(1, "shipped", "a@x"),
+                None, // `changed` is set only for updates with unchanged TOAST columns
+                names.clone()
+            ),
+            (
+                3,
+                Op::Insert,
+                None,
+                row(3, "paid", "c@x"),
+                None,
+                names.clone()
+            ),
+        ]
+    );
+    assert_per_key_order(&changes);
+    let filtered = |reason| {
+        metrics
+            .counter(
+                "walle.filtered",
+                &[("pipeline", PIPELINE), ("reason", reason)],
+            )
+            .unwrap_or(0.0)
+    };
+    assert_eq!(filtered("table"), 1.0, "filtered by table");
+    assert_eq!(filtered("filter"), 2.0, "filtered by the filter");
+    assert_eq!(filtered("op"), 1.0, "filtered by op (the delete)");
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_filter_error_dead_goes_to_dlq() {
+    let h = Harness::with(
+        ITEMS_DDL,
+        Setup {
+            pipeline_extra: Some(FAILING_FILTER),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let store = h.parking().await;
+    let mut running = h.start().await;
+    exec(
+        &h.src,
+        "insert into items values (1, 5), (2, 0); delete from items where id = 1;",
+    )
+    .await;
+    let entries = poll(&mut running, "the failed delete parked", async || {
+        let entries = parked(&store).await;
+        (!entries.is_empty()).then_some(entries)
+    })
+    .await;
+    wait_log_lag_zero(&mut running, &h.sys, 3).await;
+    h.wait_until(&mut running, "key 1's insert", |c| !c.is_empty())
+        .await;
+    let listed: Vec<serde_json::Value> = serde_json::from_str(
+        &h.dlq(DlqAction::List {
+            status: None,
+            partition: None,
+            limit: 50,
+            json: true,
+        })
+        .await,
+    )
+    .expect("dlq list --json");
+    let table = h
+        .dlq(DlqAction::List {
+            status: None,
+            partition: None,
+            limit: 50,
+            json: false,
+        })
+        .await;
+    running.stop().await;
+
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].status, ParkedStatus::Dead, "{:?}", entries[0]);
+    assert_eq!(entries[0].change.op, Op::Delete);
+    assert_eq!(int_key(&entries[0].change), 1);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["status"], "dead");
+    let error = listed[0]["last_error"].as_str().expect("a last_error");
+    assert!(error.starts_with("filter: "), "{error}");
+    assert!(table.contains("filter: "), "{table}");
+    // Only key 1's insert passed: key 2's insert was filtered (`v > 0` is false).
+    let changes = h.received.snapshot();
+    let kept = distinct(&changes);
+    assert_eq!(kept.len(), 1, "unexpected changes delivered");
+    assert_eq!((int_key(kept[0]), kept[0].op), (1, Op::Insert));
+    assert!(tombstones(&store).await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_filter_error_skip_tombstones() {
+    let h = Harness::with(
+        ITEMS_DDL,
+        Setup {
+            pipeline_extra: Some("    filter: \"after.v > 0\"\n    on_transform_error: skip"),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let store = h.parking().await;
+    let mut running = h.start().await;
+    exec(
+        &h.src,
+        "insert into items values (1, 5), (2, 0); delete from items where id = 1; \
+         insert into items values (3, 7);",
+    )
+    .await;
+    wait_log_lag_zero(&mut running, &h.sys, 4).await;
+    h.wait_until(&mut running, "keys 1 and 3", |c| distinct(c).len() >= 2)
+        .await;
+    let listed: Vec<serde_json::Value> = serde_json::from_str(
+        &h.dlq(DlqAction::Tombstones {
+            limit: 50,
+            json: true,
+        })
+        .await,
+    )
+    .expect("dlq tombstones --json");
+    running.stop().await;
+
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["reason"], "transform_skipped");
+    let stones = tombstones(&store).await;
+    assert_eq!(stones.len(), 1, "{stones:?}");
+    assert_eq!(stones[0].reason, "transform_skipped");
+    assert!(parked(&store).await.is_empty(), "skip parked a change");
+    let changes = h.received.snapshot();
+    let mut kept: Vec<(i64, Op)> = distinct(&changes)
+        .iter()
+        .map(|c| (int_key(c), c.op))
+        .collect();
+    kept.sort_unstable_by_key(|k| k.0);
+    assert_eq!(kept, vec![(1, Op::Insert), (3, Op::Insert)]);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_backfill_rows_pass_through_filter() {
+    const ROWS: i64 = 10;
+    let h = Harness::with(
+        &format!(
+            "create table nums(id int primary key, n int not null); \
+             insert into nums select g, g from generate_series(1, {ROWS}) g; \
+             create publication e2e_pub for table nums;"
+        ),
+        Setup {
+            pipeline_extra: Some("    filter: \"op == 'read' && after.n > 5\""),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let store = h.backfills().await;
+    let mut running = h.start().await;
+    let id = h.start_backfill("nums", None).await;
+    wait_completed(&mut running, &store, &id, Duration::from_secs(60)).await;
+    // A streamed insert is not a `read`: filtered.
+    exec(&h.src, "insert into nums values (11, 11)").await;
+    wait_log_lag_zero(&mut running, &h.sys, u64::try_from(ROWS).unwrap() + 1).await;
+    h.wait_until(&mut running, "rows 6..=10", |c| distinct(c).len() >= 5)
+        .await;
+    running.stop().await;
+
+    let changes = h.received.snapshot();
+    let kept = distinct(&changes);
+    assert!(kept.iter().all(|c| c.op == Op::Read), "a non-read passed");
+    let mut ids: Vec<i64> = kept.iter().map(|c| int_key(c)).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (6..=ROWS).collect::<Vec<_>>());
+    for c in kept {
+        let id = int_key(c);
+        assert_eq!(c.after, Some(Row(vec![Value::Int(id), Value::Int(id)])));
+    }
+}
+
 /// Postgres source → walle → Kafka (`kind: kafka`), read back with a plain consumer.
 #[cfg(feature = "kafka")]
 mod kafka {
@@ -2920,6 +3229,8 @@ mod kafka {
         extra_ddl: Option<&'static str>,
         /// Topics to create besides [`TOPIC`] (8 partitions each).
         extra_topics: &'static [&'static str],
+        /// Extra entries of the pipeline's mapping, as YAML lines indented by four spaces.
+        pipeline_extra: &'static str,
     }
 
     impl Default for KafkaSetup {
@@ -2931,6 +3242,7 @@ mod kafka {
                 sink_extra: "",
                 extra_ddl: None,
                 extra_topics: &[],
+                pipeline_extra: "",
             }
         }
     }
@@ -2976,7 +3288,9 @@ pipelines:
     source: e2e
     sink: {{ kind: kafka,{delivery} config: {{ brokers: "{brokers}", topic: "cdc.{{table}}"{extra} }} }}
 {on_failure}
+{pipeline_extra}
 "#,
+                pipeline_extra = setup.pipeline_extra,
                 sys = pg.url("sys"),
                 partitions = setup.partitions,
                 brokers = kafka.bootstrap(),
@@ -3838,5 +4152,127 @@ pipelines:
             ) => assert!(e.to_string().contains("walle is ahead of the sink"), "{e}"),
             other => panic!("expected SinkDiverged on partition 0, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_kafka_route_topic_per_table_column() {
+        const EU: &str = "cdc.regional.eu";
+        const US: &str = "cdc.regional.us";
+        let h = KafkaHarness::new(KafkaSetup {
+            extra_ddl: Some(
+                "create table regional(id int primary key, region text not null); \
+                 alter publication e2e_pub add table regional;",
+            ),
+            // `cdc.regional` (the template's topic for `regional`) must stay empty.
+            extra_topics: &[EU, US, "cdc.regional"],
+            // `items` has no region: its route is null and the `cdc.{table}` template applies.
+            pipeline_extra: "    route:
+      topic: \"table == 'regional' ? 'cdc.regional.' + after.region : null\"
+      headers: \"{'region': table == 'regional' ? after.region : 'none'}\"",
+            ..KafkaSetup::default()
+        })
+        .await;
+        let mut running = h.start().await;
+        exec(
+            &h.src,
+            "insert into items values (1, 0), (2, 0); \
+             insert into regional values (1, 'eu'), (2, 'us'), (3, 'eu'); \
+             update regional set region = 'us' where id = 3;",
+        )
+        .await;
+        h.wait_for(&mut running, 2).await;
+        let bootstrap = h.kafka.bootstrap();
+        let read = async |topic: &str, expect: usize, wait: Duration| {
+            read_topic(&bootstrap, topic, expect, wait).await
+        };
+        for topic in [EU, US] {
+            let deadline = Instant::now() + KAFKA_WAIT;
+            while read(topic, 2, Duration::from_secs(5)).await.len() < 2 {
+                assert!(!running.task.is_finished(), "run exited");
+                assert!(Instant::now() < deadline, "timed out waiting for {topic}");
+            }
+        }
+        running.stop().await;
+
+        // Per topic: (key, op, region header), in offset order per partition.
+        let regions = async |topic: &str| {
+            let mut out: Vec<(i64, Op, String)> = read(topic, usize::MAX, Duration::from_secs(3))
+                .await
+                .into_iter()
+                .map(|record| {
+                    let header =
+                        String::from_utf8(record.header("region").expect("region").to_vec())
+                            .expect("utf-8 header");
+                    let change = decode_record(record).change;
+                    (int_key(&change), change.op, header)
+                })
+                .collect();
+            out.sort_by_key(|r| r.0);
+            out
+        };
+        let eu = |id| (id, Op::Insert, "eu".to_owned());
+        assert_eq!(regions(EU).await, vec![eu(1), eu(3)]);
+        assert_eq!(
+            regions(US).await,
+            vec![
+                (2, Op::Insert, "us".to_owned()),
+                (3, Op::Update, "us".to_owned())
+            ]
+        );
+        assert_eq!(
+            regions(TOPIC).await,
+            vec![
+                (1, Op::Insert, "none".to_owned()),
+                (2, Op::Insert, "none".to_owned()),
+            ]
+        );
+        assert!(
+            read("cdc.regional", usize::MAX, Duration::from_secs(2))
+                .await
+                .is_empty(),
+            "a regional change went to the template topic"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_kafka_exactly_once_with_filter_delivers_kept_once() {
+        const KEYS: i64 = 30;
+        const ROUNDS: i64 = 3;
+        let h = KafkaHarness::new(KafkaSetup {
+            delivery: Some("exactly_once"),
+            // Inserts (v = 0) and the second update (v = 2) pass; the last round is all filtered,
+            // so K must advance through offset-only transactions.
+            pipeline_extra: "    filter: \"after.v % 2 == 0\"",
+            ..KafkaSetup::default()
+        })
+        .await;
+        let mut running = h.start().await;
+        write_rounds_on(&h.src, KEYS, ROUNDS).await;
+        let kept_total = usize::try_from(KEYS * 2).unwrap();
+        h.wait_for(&mut running, kept_total).await;
+        wait_log_lag_zero(
+            &mut running,
+            &h.sys,
+            u64::try_from(KEYS * (ROUNDS + 1)).unwrap(),
+        )
+        .await;
+        running.stop().await;
+
+        let records = h.read_all(Duration::from_secs(3)).await;
+        let delivered = changes(&records);
+        assert_eq!(delivered.len(), kept_total, "records in {TOPIC}");
+        assert_one_partition_per_key(&records);
+        let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
+        let logged = read_log(&mut sys).await;
+        assert_eq!(logged.len(), usize::try_from(KEYS * (ROUNDS + 1)).unwrap());
+        let kept: Vec<Change> = logged
+            .into_iter()
+            .filter(|c| int_value(c).is_some_and(|v| v % 2 == 0))
+            .collect();
+        assert_eq!(kept.len(), kept_total);
+        assert_exactly_the_log(&delivered, &kept);
+        assert_sink_caught_up(&h).await;
     }
 }

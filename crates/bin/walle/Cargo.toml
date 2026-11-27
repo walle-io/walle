@@ -42,6 +42,7 @@ walle-sink-stdout.workspace = true
 walle-sink-webhook.workspace = true
 walle-source-postgres.workspace = true
 walle-telemetry.workspace = true
+walle-transform.workspace = true
 walle-worker.workspace = true
 
 [dev-dependencies]

@@ -124,6 +124,7 @@ mod tests {
             message: None,
             schema: None,
             trace: None,
+            route: None,
         };
         assert_ne!(
             change(Position::backfill(1, 2)).idempotency_key(),

@@ -160,6 +160,11 @@ pub trait SinkFactory: Send + Sync {
     fn capabilities(&self) -> SinkCapabilities;
     fn build(&self, config: serde_json::Value) -> Result<Box<dyn Sink>, SinkError>;
 
+    /// Route fields this kind can consume; a pipeline's `route` may set only these.
+    fn route_fields(&self) -> &'static [crate::RouteField] {
+        &[]
+    }
+
     /// Builds the exactly_once form of the sink for `pipeline`; `None` if the kind has none.
     fn build_transactional(
         &self,
@@ -214,6 +219,11 @@ impl SinkRegistry {
     /// Capabilities of a registered kind; `None` if the kind is unknown.
     pub fn capabilities(&self, kind: &str) -> Option<SinkCapabilities> {
         self.factories.get(kind).map(|f| f.capabilities())
+    }
+
+    /// Route fields of a registered kind; `None` if the kind is unknown.
+    pub fn route_fields(&self, kind: &str) -> Option<&'static [crate::RouteField]> {
+        self.factories.get(kind).map(|f| f.route_fields())
     }
 
     /// Registered kinds, sorted.
@@ -284,6 +294,14 @@ mod tests {
         let mut r = SinkRegistry::default();
         r.register(Box::new(NullFactory("null")));
         r.register(Box::new(NullFactory("null")));
+    }
+
+    #[test]
+    fn registry_route_fields_default_empty() {
+        let mut r = SinkRegistry::default();
+        r.register(Box::new(NullFactory("null")));
+        assert_eq!(r.route_fields("null"), Some(&[][..]));
+        assert_eq!(r.route_fields("nope"), None);
     }
 
     #[test]

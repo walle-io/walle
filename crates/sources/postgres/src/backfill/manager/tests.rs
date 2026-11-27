@@ -125,6 +125,7 @@ fn stream_change(key: i64, xid: u32) -> Change {
         message: None,
         schema: None,
         trace: None,
+        route: None,
     }
 }
 

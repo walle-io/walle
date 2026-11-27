@@ -154,6 +154,41 @@ async fn template_routes_per_table() {
 
 #[tokio::test]
 #[ignore = "needs Docker"]
+async fn route_topic_per_change() {
+    use std::sync::Arc;
+    use walle_core::{Route, RouteValue};
+    let kafka = KafkaContainer::start().await;
+    let sink = sink(&kafka.bootstrap(), "r6.default", json!({}));
+    let routed = |topic: &str, seq: i64| {
+        let mut c = change("src", seq as u64, seq);
+        c.route = Some(Arc::new(Route(
+            [
+                ("topic".to_owned(), RouteValue::Text(topic.to_owned())),
+                (
+                    "headers".to_owned(),
+                    RouteValue::Map([("x-route".to_owned(), topic.to_owned())].into()),
+                ),
+            ]
+            .into(),
+        )));
+        c
+    };
+    let (a, b) = (routed("r6.a", 1), routed("r6.b", 2));
+    assert_all_ok(&sink.deliver(&[a.clone(), b.clone()]).await);
+
+    for (topic, c) in [("r6.a", &a), ("r6.b", &b)] {
+        let records = read_topic(&kafka.bootstrap(), topic, 1, READ_TIMEOUT).await;
+        assert_eq!(records.len(), 1, "{topic}");
+        assert_eq!(
+            records[0].header(HEADER_IDEMPOTENCY_KEY),
+            Some(idempotency_hex(c).as_slice())
+        );
+        assert_eq!(records[0].header("x-route"), Some(topic.as_bytes()));
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
 async fn illegal_topic_change_fails_alone() {
     let kafka = container_with_topic("cdc.a").await;
     let sink = sink(&kafka.bootstrap(), "cdc.{table}", json!({}));

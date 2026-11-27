@@ -16,6 +16,20 @@
 //!
 //! A worker configured with a source delivers only that source's changes and commits past the
 //! others' (partitions are shared by all sources).
+//!
+//! **Transform.** The pipeline's [`Transform`] (`walle_transform`) runs in two places. Table and
+//! op selection runs when a batch is read, before schema resolution: a deselected change is
+//! committed past with its batch and counted in `walle.filtered`. The CEL filter, the route and
+//! the column projection run right after schema resolution, on every path (log and retry), so
+//! the sink only ever receives transformed changes while the parked store always holds a change
+//! as read from the log: the transform re-runs at redelivery, and a parked change the current
+//! transform filters out is removed (counted), never delivered (ruling R4). A filtered change is
+//! simply absent: per-key order of the delivered changes is unchanged. A transform error follows
+//! `on_transform_error`: `dead` parks the change dead with `last_error` `"<stage>: <message>"`
+//! (under `at_most_once`, which parks nothing, it is tombstoned `transform_failed`); `skip`
+//! tombstones it `transform_skipped`. Both are counted in `walle.transform.errors` and logged at
+//! WARN, at most once a minute per partition. The identity transform (no transform fields set)
+//! is short-circuited: no runner call, no extra clone, no `transform` phase sample.
 
 mod partition;
 mod policy;
@@ -35,6 +49,7 @@ use walle_core::parking::{ParkError, ParkingStore};
 use walle_core::schema::SchemaRegistry;
 use walle_core::sink::{DeliveryGuarantee, Sink, TransactionalSink};
 use walle_telemetry::WorkerMetrics;
+use walle_transform::Transform;
 
 pub use policy::{
     Clock, Discard, Exhausted, FailurePolicy, INFRA_RETRY, ParkLimits, RetryPolicy, backoff,
@@ -66,13 +81,16 @@ pub struct WorkerConfig {
     pub per_message_outcome: bool,
     /// The sink kind, as the `sink` attribute of the delivery metrics.
     pub sink_kind: String,
+    /// The pipeline's transform: table/op selection, CEL filter and route, column projection.
+    /// [`Transform::identity`] (the default) leaves every change untouched at no cost.
+    pub transform: Arc<Transform>,
 }
 
 impl WorkerConfig {
     pub const DEFAULT_MAX_BATCH: usize = 500;
 
     /// All of `partitions`, every source, `at_least_once`, default batch size and failure
-    /// policy, and a sink with per-message outcomes.
+    /// policy, a sink with per-message outcomes, and the identity transform.
     pub fn new(
         pipeline: impl Into<String>,
         group: ConsumerGroup,
@@ -90,6 +108,7 @@ impl WorkerConfig {
             failure: FailurePolicy::default(),
             per_message_outcome: true,
             sink_kind: "unknown".into(),
+            transform: Arc::new(Transform::identity()),
         }
     }
 }

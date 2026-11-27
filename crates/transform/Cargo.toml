@@ -1,0 +1,24 @@
+[package]
+name = "walle-transform"
+description = "walle per-pipeline filtering, projection and routing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+walle-core.workspace = true
+cel.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

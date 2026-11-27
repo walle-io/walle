@@ -738,6 +738,7 @@ mod tests {
             message: None,
             schema: None,
             trace: None,
+            route: None,
         }
     }
 

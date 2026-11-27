@@ -44,5 +44,6 @@ pub fn change(source: &str, lsn: u64, key: i64) -> Change {
         message: None,
         schema: None,
         trace: None,
+        route: None,
     }
 }
