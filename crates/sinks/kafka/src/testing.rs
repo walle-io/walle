@@ -1,11 +1,12 @@
-//! Test helpers (feature `testing`): create topics and read them back. They panic on errors.
+//! Test helpers (feature `testing`): create topics, read them back, inspect open transactions and
+//! plant group offsets. They panic on errors.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{BaseConsumer, Consumer};
+use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer};
 use rdkafka::message::{Headers, Message};
 use rdkafka::{Offset, TopicPartitionList};
 
@@ -66,28 +67,55 @@ pub async fn read_topic(
 ) -> Vec<Received> {
     let bootstrap = bootstrap.to_owned();
     let topic = topic.to_owned();
-    tokio::task::spawn_blocking(move || read_blocking(&bootstrap, &topic, expect, timeout))
-        .await
-        .expect("read_topic task")
+    tokio::task::spawn_blocking(move || {
+        read_blocking(&bootstrap, &topic, expect, timeout, READ_COMMITTED)
+    })
+    .await
+    .expect("read_topic task")
 }
 
-fn read_blocking(bootstrap: &str, topic: &str, expect: usize, timeout: Duration) -> Vec<Received> {
-    let deadline = Instant::now() + timeout;
+/// Like [`read_topic`], with `read_uncommitted`: also returns records of open and aborted
+/// transactions.
+///
+/// # Panics
+/// If the consumer cannot be created or the topic's metadata never appears.
+pub async fn read_topic_uncommitted(
+    bootstrap: &str,
+    topic: &str,
+    expect: usize,
+    timeout: Duration,
+) -> Vec<Received> {
+    let bootstrap = bootstrap.to_owned();
+    let topic = topic.to_owned();
+    tokio::task::spawn_blocking(move || {
+        read_blocking(&bootstrap, &topic, expect, timeout, READ_UNCOMMITTED)
+    })
+    .await
+    .expect("read_topic_uncommitted task")
+}
+
+const READ_COMMITTED: &str = "read_committed";
+const READ_UNCOMMITTED: &str = "read_uncommitted";
+
+/// A consumer of a fresh, unique group with `isolation.level = isolation`.
+fn consumer(bootstrap: &str, isolation: &str) -> BaseConsumer {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
-    let consumer: BaseConsumer = ClientConfig::new()
+    ClientConfig::new()
         .set("bootstrap.servers", bootstrap)
         .set("group.id", format!("walle-test-{nanos}"))
         .set("enable.auto.commit", "false")
         .set("auto.offset.reset", "earliest")
-        .set("isolation.level", "read_committed")
+        .set("isolation.level", isolation)
         .create()
-        .expect("kafka consumer");
+        .expect("kafka consumer")
+}
 
-    // Assign every partition directly: no group rebalance to wait for.
-    let partitions = loop {
+/// The partition ids of `topic`, waiting for its metadata until `deadline`.
+fn partitions(consumer: &BaseConsumer, topic: &str, deadline: Instant) -> Vec<i32> {
+    loop {
         let metadata = consumer.fetch_metadata(Some(topic), Duration::from_secs(5));
         let found = metadata.ok().and_then(|m| {
             m.topics()
@@ -100,7 +128,21 @@ fn read_blocking(bootstrap: &str, topic: &str, expect: usize, timeout: Duration)
             _ if Instant::now() >= deadline => panic!("topic {topic} has no metadata"),
             _ => std::thread::sleep(Duration::from_millis(100)),
         }
-    };
+    }
+}
+
+fn read_blocking(
+    bootstrap: &str,
+    topic: &str,
+    expect: usize,
+    timeout: Duration,
+    isolation: &str,
+) -> Vec<Received> {
+    let deadline = Instant::now() + timeout;
+    let consumer = consumer(bootstrap, isolation);
+
+    // Assign every partition directly: no group rebalance to wait for.
+    let partitions = partitions(&consumer, topic, deadline);
     let mut assignment = TopicPartitionList::new();
     for p in partitions {
         assignment
@@ -138,4 +180,81 @@ fn read_blocking(bootstrap: &str, topic: &str, expect: usize, timeout: Duration)
         }
     }
     out
+}
+
+/// The records of `topic` inside transactions that are still open: the sum over its partitions of
+/// the high watermark minus the last stable offset. The high watermark is the `read_uncommitted`
+/// watermark query's upper bound; the last stable offset is the `read_committed` one's (librdkafka
+/// sends the consumer's isolation level with the `ListOffsets` request).
+///
+/// # Panics
+/// If a consumer cannot be created or a watermark query fails.
+pub async fn open_transaction_records(bootstrap: &str, topic: &str) -> i64 {
+    let bootstrap = bootstrap.to_owned();
+    let topic = topic.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let committed = consumer(&bootstrap, READ_COMMITTED);
+        let uncommitted = consumer(&bootstrap, READ_UNCOMMITTED);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        partitions(&committed, &topic, deadline)
+            .into_iter()
+            .map(|p| {
+                let watermark = |c: &BaseConsumer| {
+                    c.fetch_watermarks(&topic, p, Duration::from_secs(10))
+                        .unwrap_or_else(|e| panic!("watermarks of {topic}/{p}: {e}"))
+                        .1
+                };
+                watermark(&uncommitted) - watermark(&committed)
+            })
+            .sum()
+    })
+    .await
+    .expect("open_transaction_records task")
+}
+
+/// Commit `offset` with `metadata` for partition 0 of `topic` as consumer group `group`, the way a
+/// plain consumer does (used to plant foreign or diverged offsets). The topic must exist. Errors are
+/// retried for up to 30 s.
+///
+/// # Panics
+/// If the consumer cannot be created or the commit fails.
+pub async fn commit_group_offset(
+    bootstrap: &str,
+    group: &str,
+    topic: &str,
+    offset: i64,
+    metadata: &str,
+) {
+    let (bootstrap, group, topic, metadata) = (
+        bootstrap.to_owned(),
+        group.to_owned(),
+        topic.to_owned(),
+        metadata.to_owned(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let consumer: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", &bootstrap)
+            .set("group.id", &group)
+            .set("enable.auto.commit", "false")
+            .create()
+            .expect("kafka consumer");
+        let mut offsets = TopicPartitionList::new();
+        let mut entry = offsets.add_partition(&topic, 0);
+        entry.set_offset(Offset::Offset(offset)).expect("offset");
+        entry.set_metadata(metadata);
+        // A fresh broker answers coordinator errors while it loads the group coordinator.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match consumer.commit(&offsets, CommitMode::Sync) {
+                Ok(()) => break,
+                Err(e) if Instant::now() < deadline => {
+                    eprintln!("commit {group} {topic}/0 = {offset}: {e}; retrying");
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) => panic!("commit {group} {topic}/0 = {offset}: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("commit_group_offset task");
 }

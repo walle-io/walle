@@ -7,7 +7,10 @@
 //! its failures are parked. Parked changes are redelivered per key in log order with backoff; a
 //! fatal error or exhausted retries make a change dead (`exhausted` decides whether a dead change
 //! keeps blocking its key). Under `at_most_once` the offset is committed before delivery and
-//! failures are only tombstoned.
+//! failures are only tombstoned. Under `exactly_once` ([`Worker::exactly_once`]) each partition
+//! opens a fencing session of a transactional sink, reconciles walle's committed offset with the
+//! sink's, and advances the sink's offset only in transactions that carry the batch with it;
+//! walle's committed offset follows the sink's.
 //!
 //! Before delivery every change gets its table schema from the schema registry (`schemas`).
 //!
@@ -30,7 +33,7 @@ use walle_core::SourceId;
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore};
 use walle_core::parking::{ParkError, ParkingStore};
 use walle_core::schema::SchemaRegistry;
-use walle_core::sink::{DeliveryGuarantee, Sink};
+use walle_core::sink::{DeliveryGuarantee, Sink, TransactionalSink};
 use walle_telemetry::WorkerMetrics;
 
 pub use policy::{
@@ -108,13 +111,43 @@ pub enum WorkerError {
     /// A parking-store error that retrying cannot fix.
     #[error("parking store: {0}")]
     Parking(#[from] ParkError),
+    /// exactly_once: the sink's committed offset and walle's cannot both be right. Never resolved
+    /// silently: an operator decides.
+    #[error("partition {partition}: sink and walle disagree: {detail}")]
+    SinkDiverged { partition: u32, detail: String },
+    /// exactly_once: a newer session of the sink owns the partition.
+    #[error("partition {partition}: fenced by a newer sink session: {message}")]
+    SinkFenced { partition: u32, message: String },
+    /// exactly_once: opening the sink session failed with a fatal error.
+    #[error("partition {partition}: opening the sink failed: {message}")]
+    SinkOpen { partition: u32, message: String },
+    /// The delivery guarantee does not match the kind of sink the worker was built with.
+    #[error("worker misconfigured: {0}")]
+    Misconfigured(String),
+}
+
+/// The sink a worker delivers to: a plain sink (`at_least_once`, `at_most_once`) or a
+/// transactional one (`exactly_once`).
+#[derive(Clone)]
+pub(crate) enum SinkHandle {
+    Plain(Arc<dyn Sink>),
+    Transactional(Arc<dyn TransactionalSink>),
+}
+
+impl SinkHandle {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Plain(sink) => sink.kind(),
+            Self::Transactional(sink) => sink.kind(),
+        }
+    }
 }
 
 pub struct Worker {
     log: Arc<dyn LogStore>,
     parking: Arc<dyn ParkingStore>,
     schemas: Arc<SchemaCache>,
-    sink: Arc<dyn Sink>,
+    sink: SinkHandle,
     config: WorkerConfig,
     clock: Clock,
     jitter_seed: u64,
@@ -122,11 +155,39 @@ pub struct Worker {
 }
 
 impl Worker {
+    /// A worker whose pipeline delivers `at_least_once` or `at_most_once` through `sink`.
     pub fn new(
         log: Arc<dyn LogStore>,
         parking: Arc<dyn ParkingStore>,
         schemas: Arc<dyn SchemaRegistry>,
         sink: Arc<dyn Sink>,
+        config: WorkerConfig,
+    ) -> Self {
+        Self::build(log, parking, schemas, SinkHandle::Plain(sink), config)
+    }
+
+    /// A worker whose pipeline delivers exactly once through `sink`.
+    pub fn exactly_once(
+        log: Arc<dyn LogStore>,
+        parking: Arc<dyn ParkingStore>,
+        schemas: Arc<dyn SchemaRegistry>,
+        sink: Arc<dyn TransactionalSink>,
+        config: WorkerConfig,
+    ) -> Self {
+        Self::build(
+            log,
+            parking,
+            schemas,
+            SinkHandle::Transactional(sink),
+            config,
+        )
+    }
+
+    fn build(
+        log: Arc<dyn LogStore>,
+        parking: Arc<dyn ParkingStore>,
+        schemas: Arc<dyn SchemaRegistry>,
+        sink: SinkHandle,
         config: WorkerConfig,
     ) -> Self {
         let jitter_seed = SystemTime::now()
@@ -165,9 +226,32 @@ impl Worker {
     /// One task per partition. A partition that hits an error retrying cannot fix (a fenced or
     /// otherwise invalid log operation, a non-backend parking error, a sink breaking its outcome
     /// contract) stops the whole worker: the remaining partitions are cancelled and that first
-    /// error is returned once they have stopped. Sink errors never stop the run; they park.
-    /// Otherwise returns `Ok` after `shutdown` fires.
+    /// error is returned once they have stopped. Sink errors never stop the run under
+    /// `at_least_once`; they park. Under `exactly_once` a fenced session, a fatal open error and
+    /// a disagreement between the sink's committed offset and walle's stop it too. Otherwise
+    /// returns `Ok` after `shutdown` fires.
+    ///
+    /// Returns [`WorkerError::Misconfigured`] at once, before touching any partition, when the
+    /// delivery guarantee does not match the sink: `exactly_once` needs
+    /// [`Worker::exactly_once`], which accepts nothing else.
     pub async fn run(&self, shutdown: CancellationToken) -> Result<(), WorkerError> {
+        let delivery = self.config.delivery;
+        let exactly_once = delivery == DeliveryGuarantee::ExactlyOnce;
+        match &self.sink {
+            SinkHandle::Plain(_) if exactly_once => {
+                return Err(WorkerError::Misconfigured(format!(
+                    "pipeline {}: exactly_once needs a transactional sink",
+                    self.config.pipeline
+                )));
+            }
+            SinkHandle::Transactional(_) if !exactly_once => {
+                return Err(WorkerError::Misconfigured(format!(
+                    "pipeline {}: a transactional sink delivers exactly_once, not {delivery}",
+                    self.config.pipeline
+                )));
+            }
+            _ => {}
+        }
         let shutdown = shutdown.child_token();
         let mut tasks = JoinSet::new();
         for &partition in &self.config.partitions {
@@ -175,7 +259,7 @@ impl Worker {
                 Arc::clone(&self.log),
                 Arc::clone(&self.parking),
                 Arc::clone(&self.schemas),
-                Arc::clone(&self.sink),
+                self.sink.clone(),
                 self.config.clone(),
                 partition,
                 shutdown.clone(),

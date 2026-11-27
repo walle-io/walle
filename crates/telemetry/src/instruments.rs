@@ -236,8 +236,8 @@ impl AppendObserver for LogMetrics {
 }
 
 /// Worker side. Attributes: `pipeline` on all; `phase` on `phase_duration`; `sink` on delivery
-/// metrics; `outcome` on
-/// `deliveries` and `retries`; `status` on parked metrics; `reason` on `tombstones`.
+/// metrics and `transactions`; `outcome` on `deliveries`, `retries` and `transactions`; `path`
+/// (`log` | `retry`) on `transactions`; `status` on parked metrics; `reason` on `tombstones`.
 #[derive(Clone, Debug)]
 pub struct WorkerMetrics {
     pub read_latency: Histogram<f64>,
@@ -245,6 +245,8 @@ pub struct WorkerMetrics {
     pub delivery_duration: Histogram<f64>,
     pub phase_duration: Histogram<f64>,
     pub deliveries: Counter<u64>,
+    /// exactly_once sink transactions, by path and outcome.
+    pub transactions: Counter<u64>,
     pub retries: Counter<u64>,
     pub parked: Counter<u64>,
     pub parked_messages: Gauge<i64>,
@@ -274,6 +276,11 @@ impl WorkerMetrics {
                 "Time per worker tick phase",
             ),
             deliveries: counter(meter, "walle.deliveries", "Changes by delivery outcome"),
+            transactions: counter(
+                meter,
+                "walle.transactions",
+                "exactly_once sink transactions by path and outcome",
+            ),
             retries: counter(meter, "walle.retries", "Retry-path attempts"),
             parked: counter(meter, "walle.parked", "Changes parked"),
             parked_messages: gauge(meter, "walle.parked.messages", "Parked messages by status"),

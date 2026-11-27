@@ -1,37 +1,34 @@
 //! The producer: one Kafka record per change, per-change delivery outcomes.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use rdkafka::ClientContext;
 use rdkafka::config::{ClientConfig, RDKafkaLogLevel};
+use rdkafka::consumer::ConsumerContext;
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
-use rdkafka::message::{Header, OwnedHeaders};
-use rdkafka::producer::future_producer::OwnedDeliveryResult;
-use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer as _};
+use rdkafka::producer::{FutureProducer, Producer as _};
 use walle_core::Change;
 use walle_core::sink::{
     BatchOutcome, DeliveryGuarantee, ErrorClass, Sink, SinkCapabilities, SinkError, SinkFactory,
+    TransactionalSink,
 };
 use walle_telemetry::trace::current_traceparent;
 
-use crate::KafkaConfig;
-use crate::record::{TopicTemplate, encode};
+use crate::produce::produce_all;
+use crate::record::TopicTemplate;
+use crate::{KafkaConfig, KafkaTransactionalSink};
 
 /// `tracing` target of librdkafka's own logs and errors.
 const LIBRDKAFKA_TARGET: &str = "walle_sink_kafka::librdkafka";
 
-/// Reported for a change after an earlier change of its key failed in the same batch.
-const EARLIER_KEY_FAILED: &str = "not delivered: an earlier change of its key failed";
-
-/// Reported for changes not enqueued because the local queue stayed full past the deadline.
-const QUEUE_FULL: &str = "kafka producer queue full";
-
 /// Routes librdkafka's log and error callbacks to `tracing` (target `walle_sink_kafka::librdkafka`).
 pub(crate) struct WalleContext;
+
+/// The offset-reading consumer and the admin client log the same way; no rebalance hooks.
+impl ConsumerContext for WalleContext {}
 
 impl ClientContext for WalleContext {
     fn log(&self, level: RDKafkaLogLevel, fac: &str, log_message: &str) {
@@ -72,7 +69,7 @@ fn is_transport_error(e: &KafkaError) -> bool {
     )
 }
 
-type Producer = FutureProducer<WalleContext>;
+pub(crate) type Producer = FutureProducer<WalleContext>;
 
 /// The most verbose librdkafka level the current `tracing` subscriber keeps.
 fn log_level() -> RDKafkaLogLevel {
@@ -88,7 +85,7 @@ fn log_level() -> RDKafkaLogLevel {
 }
 
 /// Build a producer from librdkafka properties. Local only: no broker is contacted.
-fn build_producer(props: &BTreeMap<String, String>) -> Result<Producer, SinkError> {
+pub(crate) fn build_producer(props: &BTreeMap<String, String>) -> Result<Producer, SinkError> {
     let mut config = ClientConfig::new();
     for (k, v) in props {
         config.set(k, v);
@@ -126,28 +123,6 @@ pub(crate) fn classify(e: &KafkaError) -> ErrorClass {
     }
 }
 
-fn produce_error(topic: &str, e: &KafkaError) -> SinkError {
-    SinkError {
-        class: classify(e),
-        message: format!("kafka produce to {topic:?}: {e}"),
-    }
-}
-
-/// The outcome of a delivery report. `Err(_)` of the future is oneshot `Canceled`: the producer
-/// was dropped before reporting.
-fn delivery_outcome<Canceled>(
-    result: Result<OwnedDeliveryResult, Canceled>,
-    topic: &str,
-) -> Result<(), SinkError> {
-    match result {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err((e, _))) => Err(produce_error(topic, &e)),
-        Err(_) => Err(SinkError::retryable(format!(
-            "kafka produce to {topic:?}: delivery canceled (producer closed)"
-        ))),
-    }
-}
-
 /// Produces each change as one record (see the crate docs).
 pub struct KafkaSink {
     /// Cloned out per `deliver`; replaced when the client reaches a fatal state.
@@ -169,6 +144,11 @@ impl KafkaSink {
     /// Validate `config`, parse the topic template and build the producer. Invalid config is
     /// `Fatal`. No broker is contacted.
     pub fn new(config: KafkaConfig) -> Result<KafkaSink, SinkError> {
+        if config.transactions.is_some() {
+            return Err(SinkError::fatal(
+                "sink.config.transactions is only valid with delivery: exactly_once",
+            ));
+        }
         let props = config.client_properties()?;
         let template = TopicTemplate::parse(&config.topic)?;
         let producer = build_producer(&props)?;
@@ -244,7 +224,7 @@ impl KafkaSink {
         #[cfg(test)]
         self.rebuilds
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        drop_off_runtime(old, seen);
+        drop_off_runtime((old, seen));
         Err(format!(
             "kafka producer failed fatally ({code}): {reason}; rebuilt"
         ))
@@ -260,29 +240,15 @@ impl KafkaSink {
     }
 }
 
-/// Drop the replaced producer on a blocking thread: dropping the last reference purges and
-/// flushes it (up to 500 ms) and destroys the librdkafka client, which must not stall the async
-/// runtime. A `deliver` still holding a reference drops it when it finishes.
-fn drop_off_runtime(old: Arc<Producer>, seen: Arc<Producer>) {
+/// Drop librdkafka clients on a blocking thread: dropping the last reference to a producer purges
+/// and flushes it (up to 500 ms) and destroys the librdkafka client, which must not stall the
+/// async runtime. A `deliver` still holding a reference drops it when it finishes.
+pub(crate) fn drop_off_runtime<T: Send + 'static>(clients: T) {
     match tokio::runtime::Handle::try_current() {
         Ok(rt) => {
-            rt.spawn_blocking(move || drop((old, seen)));
+            rt.spawn_blocking(move || drop(clients));
         }
-        Err(_) => drop((old, seen)),
-    }
-}
-
-/// An enqueued change waiting for its delivery report.
-struct InFlight {
-    index: usize,
-    topic: String,
-    future: DeliveryFuture,
-}
-
-impl InFlight {
-    async fn outcome(self) -> (usize, Result<(), SinkError>) {
-        let result = self.future.await;
-        (self.index, delivery_outcome(result, &self.topic))
+        Err(_) => drop(clients),
     }
 }
 
@@ -297,121 +263,15 @@ impl Sink for KafkaSink {
             Ok(p) => p,
             Err(message) => return vec![Err(SinkError::retryable(message)); batch.len()],
         };
-        let traceparent = current_traceparent();
-        let mut outcomes: Vec<Option<Result<(), SinkError>>> = vec![None; batch.len()];
-        let mut in_flight: VecDeque<InFlight> = VecDeque::new();
-
-        // Keys whose change failed before reaching Kafka: their later changes are not sent at
-        // all, so Kafka never holds them out of order. Empty on the happy path.
-        let mut failed_at_enqueue: HashSet<Bytes> = HashSet::new();
-
-        'changes: for (index, change) in batch.iter().enumerate() {
-            if !failed_at_enqueue.is_empty() && failed_at_enqueue.contains(&change.group_key()) {
-                outcomes[index] = Some(Err(SinkError::retryable(EARLIER_KEY_FAILED)));
-                continue;
-            }
-            let encoded = match encode(&self.template, change, traceparent.as_deref()) {
-                Ok(e) => e,
-                Err(e) => {
-                    outcomes[index] = Some(Err(e));
-                    failed_at_enqueue.insert(change.group_key());
-                    continue;
-                }
-            };
-            let headers = encoded.headers.iter().fold(
-                OwnedHeaders::new_with_capacity(encoded.headers.len()),
-                |h, (key, value)| {
-                    h.insert(Header {
-                        key,
-                        value: Some(value.as_slice()),
-                    })
-                },
-            );
-            let mut record = FutureRecord::to(&encoded.topic)
-                .key(encoded.key.as_ref())
-                .payload(encoded.value.as_slice())
-                .headers(headers);
-            let mut queue_full_since: Option<Instant> = None;
-            loop {
-                match producer.send_result(record) {
-                    Ok(future) => {
-                        in_flight.push_back(InFlight {
-                            index,
-                            topic: encoded.topic.clone(),
-                            future,
-                        });
-                        break;
-                    }
-                    Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), back)) => {
-                        record = back;
-                        let since = *queue_full_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() >= self.queue_full_timeout {
-                            // Other deliveries keep the queue full: give up on this change and
-                            // the rest of the batch; what is enqueued is still awaited below.
-                            for outcome in &mut outcomes[index..] {
-                                if outcome.is_none() {
-                                    *outcome = Some(Err(SinkError::retryable(QUEUE_FULL)));
-                                }
-                            }
-                            break 'changes;
-                        }
-                        // Make room: wait for the oldest outstanding delivery, then retry.
-                        match in_flight.pop_front() {
-                            Some(oldest) => {
-                                let (i, outcome) = oldest.outcome().await;
-                                outcomes[i] = Some(outcome);
-                            }
-                            None => tokio::time::sleep(Duration::from_millis(1)).await,
-                        }
-                    }
-                    Err((e, _)) => {
-                        outcomes[index] = Some(Err(produce_error(&encoded.topic, &e)));
-                        failed_at_enqueue.insert(change.group_key());
-                        break;
-                    }
-                }
-            }
-        }
-        for pending in in_flight {
-            let (i, outcome) = pending.outcome().await;
-            outcomes[i] = Some(outcome);
-        }
-
-        enforce_key_order(
+        produce_all(
+            &producer,
+            &self.template,
             batch,
-            outcomes
-                .into_iter()
-                .map(|o| o.expect("every change has an outcome"))
-                .collect(),
+            current_traceparent().as_deref(),
+            self.queue_full_timeout,
         )
+        .await
     }
-}
-
-/// The `BatchOutcome` ordering contract: after the first failed change of a group key, later
-/// changes of that key are reported `Retryable` (a later change's own `Fatal` is kept).
-fn enforce_key_order(batch: &[Change], outcomes: BatchOutcome) -> BatchOutcome {
-    let mut failed: HashSet<Bytes> = HashSet::new();
-    batch
-        .iter()
-        .zip(outcomes)
-        .map(|(change, outcome)| {
-            if failed.is_empty() && outcome.is_ok() {
-                return outcome;
-            }
-            let key = change.group_key();
-            if failed.contains(&key) {
-                match outcome {
-                    Err(e) if e.class == ErrorClass::Fatal => Err(e),
-                    _ => Err(SinkError::retryable(EARLIER_KEY_FAILED)),
-                }
-            } else {
-                if outcome.is_err() {
-                    failed.insert(key);
-                }
-                outcome
-            }
-        })
-        .collect()
 }
 
 /// Builds [`KafkaSink`]s from `sink.config` of `kind: kafka`.
@@ -427,6 +287,7 @@ impl SinkFactory for KafkaSinkFactory {
             guarantees: &[
                 DeliveryGuarantee::AtMostOnce,
                 DeliveryGuarantee::AtLeastOnce,
+                DeliveryGuarantee::ExactlyOnce,
             ],
             per_message_outcome: true,
         }
@@ -435,12 +296,27 @@ impl SinkFactory for KafkaSinkFactory {
     fn build(&self, config: serde_json::Value) -> Result<Box<dyn Sink>, SinkError> {
         Ok(Box::new(KafkaSink::new(KafkaConfig::from_value(config)?)?))
     }
+
+    fn build_transactional(
+        &self,
+        pipeline: &str,
+        config: serde_json::Value,
+    ) -> Option<Result<Arc<dyn TransactionalSink>, SinkError>> {
+        Some(
+            KafkaConfig::from_value(config)
+                .and_then(|c| KafkaTransactionalSink::new(pipeline, c))
+                .map(|s| Arc::new(s) as Arc<dyn TransactionalSink>),
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::produce::QUEUE_FULL;
+    use rdkafka::producer::FutureRecord;
     use std::sync::atomic::Ordering;
+    use std::time::Instant;
     use walle_testkit::change;
 
     fn produce(code: RDKafkaErrorCode) -> KafkaError {
@@ -480,51 +356,14 @@ mod tests {
     }
 
     #[test]
-    fn canceled_delivery_is_retryable() {
-        let e = delivery_outcome(Err(()), "t").unwrap_err();
-        assert_eq!(e.class, ErrorClass::Retryable);
-        assert!(e.message.contains("canceled"), "{}", e.message);
-    }
-
-    #[test]
-    fn later_changes_of_a_failed_key_are_retryable() {
-        // Keys: k1, k1, k2, k1, k1, k2.
-        let batch: Vec<Change> = [1, 1, 2, 1, 1, 2]
-            .iter()
-            .enumerate()
-            .map(|(i, k)| change("main", i as u64 + 1, *k))
-            .collect();
-        let outcomes = vec![
-            Ok(()),
-            Err(SinkError::fatal("too large")),
-            Ok(()),
-            Ok(()),
-            Err(SinkError::fatal("own fatal")),
-            Err(SinkError::retryable("timed out")),
-        ];
-        let got = enforce_key_order(&batch, outcomes);
-        assert_eq!(
-            got,
-            vec![
-                Ok(()),
-                Err(SinkError::fatal("too large")),
-                Ok(()),
-                Err(SinkError::retryable(EARLIER_KEY_FAILED)),
-                Err(SinkError::fatal("own fatal")),
-                // The first failure of k2 keeps its own error.
-                Err(SinkError::retryable("timed out")),
-            ]
-        );
-    }
-
-    #[test]
     fn factory_declares_capabilities() {
         let caps = KafkaSinkFactory.capabilities();
         assert_eq!(
             caps.guarantees,
             &[
                 DeliveryGuarantee::AtMostOnce,
-                DeliveryGuarantee::AtLeastOnce
+                DeliveryGuarantee::AtLeastOnce,
+                DeliveryGuarantee::ExactlyOnce
             ]
         );
         assert!(caps.per_message_outcome);
@@ -542,6 +381,20 @@ mod tests {
             .err()
             .expect("bad template");
         assert_eq!(err.class, ErrorClass::Fatal);
+    }
+
+    #[test]
+    fn transactions_block_requires_exactly_once() {
+        let err = KafkaSinkFactory
+            .build(serde_json::json!({
+                "brokers": "127.0.0.1:1", "topic": "cdc", "transactions": {}}))
+            .err()
+            .expect("transactions block under a plain delivery");
+        assert_eq!(err.class, ErrorClass::Fatal);
+        assert_eq!(
+            err.message,
+            "sink.config.transactions is only valid with delivery: exactly_once"
+        );
     }
 
     #[tokio::test]

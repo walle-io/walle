@@ -1,0 +1,1047 @@
+//! The `exactly_once` partition loop. The sink decides, walle follows.
+//!
+//! Vocabulary: *K* is the next log offset the sink has committed for this partition, *S* its
+//! transaction sequence (one more per committed transaction), *W* walle's committed offset.
+//!
+//! - **Start.** Open a session (fencing older ones), read *W*, and reconcile: `K == W` starts at
+//!   *K*; `K > W` (a crash after the sink's commit, before walle's) starts at *K*; `K < W` stops
+//!   with [`WorkerError::SinkDiverged`]; no *K* starts at *W* with `S = 0` and a warning; neither
+//!   starts at 0. Except on a divergence, the start always commits `W :=` the start offset (equal
+//!   is allowed): that records this worker's lease epoch in the log, so the lease check of a
+//!   worker this open fenced at the sink fails from then on.
+//! - **Each tick:** catch *W* up if a commit of it failed, expire, the retry path, then the log
+//!   path. Every advance of *K* is a sink transaction carrying the batch and
+//!   `SinkCommit { next: end, seq: S + 1, epoch }` (`epoch` is this worker's lease epoch), so
+//!   `W <= K` always holds. Every park is preceded by a lease check (a no-op commit of *K*).
+//! - The worker keeps *K* and *S* in memory: `from` is always the open session's *K*. A transient
+//!   error never re-reads *W* (it may be behind), and a failed commit of *W* only marks it
+//!   behind, to be retried at the next tick.
+//! - Nothing of the `at_least_once` `Held` mechanism is used: a tick that cannot park for lack of
+//!   room writes nothing and is redone from *K*. Parking is idempotent on the log offset, so a
+//!   redo (or a crash between parking and the transaction) parks nothing twice.
+//! - **Parked redelivery** (the retry path) takes the due runs, each cut at its first entry at or
+//!   after *K* (an entry parked by a log batch is eligible only once the transaction moving *K*
+//!   past it commits). A durable pending record `(S + 1, epoch, ids)` is written first; the
+//!   transaction carries the entries with `SinkCommit { next: K, seq: S + 1, epoch }`, so *S*
+//!   moves and *K* does not. The record is settled by comparing *S* and the epoch that wrote it:
+//!   the same *S* by the same writer finishes it (the entries are deleted); otherwise it is
+//!   abandoned (they stay parked), except that a record of the sink's own writer behind *S* is a
+//!   divergence. Settling runs at every open and, while a record may be unsettled (a store error
+//!   left it), before any other transaction of the partition.
+//! - **Fenced workers.** A worker fenced at the sink (a newer one opened) may still reach the
+//!   parking store until its lease check fails. Its redelivery record carries its own epoch, so
+//!   it is never finished as the newer worker's: a fenced transaction never commits, so such a
+//!   record is abandoned (at settle, or when the newer worker finds it in its way), and a fenced
+//!   worker abandons its own record before it stops.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use tracing::Instrument as _;
+use walle_core::Change;
+use walle_core::log::Offset;
+use walle_core::parking::{Blocking, NewParked, ParkError, Parked, ParkedId, ParkedStatus};
+use walle_core::sink::{
+    ErrorClass, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
+};
+
+use super::{Interrupt, PartitionWorker, Step, Wanted};
+use crate::recorder::Outcome;
+use crate::{SinkHandle, WorkerError};
+
+/// The open session of a partition and what the sink has committed through it.
+pub(super) struct Eos {
+    /// Never locked: only reached through `get_mut`. The mutex makes the worker `Sync` (a
+    /// session is only `Send`), so its futures stay `Send` while they borrow it.
+    session: Mutex<Box<dyn SinkSession>>,
+    /// *K* and *S*: `{ next: 0, seq: 0 }` when the sink reported nothing.
+    committed: SinkCommit,
+    /// walle's committed offset is behind `committed.next` (its commit failed): retried at the
+    /// start of the next tick.
+    walle_behind: bool,
+    /// A pending redelivery record may exist that this worker has not settled (set before
+    /// `begin_redelivery`, cleared once the record is finished or abandoned). While set, the
+    /// record is settled before any other transaction: a later one would move *S* to the
+    /// record's sequence and make an uncommitted redelivery look committed.
+    pending: bool,
+    /// The session's last write ended `Unknown` and no reopen has replaced it yet (shutdown fired
+    /// during the reopen). Nothing more is written on that session: the next transaction would
+    /// reuse the unresolved one's sequence.
+    unresolved: bool,
+}
+
+/// Where a pending redelivery is settled.
+#[derive(Clone, Copy)]
+enum Settling {
+    /// At open: the record was left by an earlier run. `sink_absent`: the sink reported no
+    /// committed state, so *S* cannot tell whether the record's transaction committed.
+    Open { sink_absent: bool },
+    /// During the run: this worker's own record, whose outcome its in-memory *S* reflects.
+    Run,
+}
+
+/// A parked entry being redelivered, with its change resolved for the sink.
+type Redelivery = (Parked, Change);
+
+/// An opened session and the sink's committed state for the partition.
+type Opened = (Box<dyn SinkSession>, Option<SinkCommit>);
+
+impl PartitionWorker {
+    fn txn_sink(&self) -> Arc<dyn TransactionalSink> {
+        match &self.sink {
+            SinkHandle::Transactional(sink) => Arc::clone(sink),
+            SinkHandle::Plain(_) => {
+                unreachable!("exactly_once runs only with a transactional sink")
+            }
+        }
+    }
+
+    /// This worker's lease epoch: recorded with every sink commit and redelivery record.
+    fn lease_epoch(&self) -> u64 {
+        self.config.lease.epoch
+    }
+
+    fn eos(&mut self) -> &mut Eos {
+        self.eos
+            .as_mut()
+            .expect("the exactly_once session is opened before the first tick")
+    }
+
+    /// Open the session, read *W*, reconcile, and settle a pending redelivery. Returns where the
+    /// log path starts (*K*), or `None` if shutdown fired first.
+    pub(super) async fn eos_start(&mut self) -> Result<Option<Offset>, WorkerError> {
+        let Some((session, sink)) = self.open_session().await? else {
+            return Ok(None);
+        };
+        let Some(walle) = self.read_committed().await? else {
+            return Ok(None);
+        };
+        let sink_absent = sink.is_none();
+        let (committed, walle_behind) = self.reconcile(sink, walle).await?;
+        self.eos = Some(Eos {
+            session: Mutex::new(session),
+            committed,
+            walle_behind,
+            pending: true,
+            unresolved: false,
+        });
+        let mut attempt = 0;
+        loop {
+            match self.settle_redelivery(Settling::Open { sink_absent }).await {
+                Ok(()) => return Ok(Some(committed.next)),
+                Err(Interrupt::Stop(e)) => return Err(e),
+                Err(Interrupt::Transient(error)) => {
+                    tracing::warn!(
+                        partition = self.partition,
+                        %error,
+                        "settling a pending redelivery failed, retrying"
+                    );
+                }
+            }
+            attempt += 1;
+            let delay = self.infra_delay(attempt);
+            self.sleep(delay).await;
+            if self.shutdown.is_cancelled() {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// `sink.open`, retrying retryable errors with the infrastructure backoff until shutdown
+    /// (`None`). A fatal error stops the run.
+    async fn open_session(&mut self) -> Result<Option<Opened>, WorkerError> {
+        let sink = self.txn_sink();
+        let mut attempt = 0;
+        loop {
+            let opened = tokio::select! {
+                () = self.shutdown.cancelled() => return Ok(None),
+                opened = sink.open(self.partition) => opened,
+            };
+            let error = match opened {
+                Ok(opened) => return Ok(Some(opened)),
+                Err(e) if e.class == ErrorClass::Retryable => e,
+                Err(e) => {
+                    return Err(WorkerError::SinkOpen {
+                        partition: self.partition,
+                        message: e.message,
+                    });
+                }
+            };
+            tracing::warn!(partition = self.partition, %error, "opening the sink failed, retrying");
+            attempt += 1;
+            let delay = self.infra_delay(attempt);
+            self.sleep(delay).await;
+        }
+    }
+
+    /// Decide where to start from the sink's committed state and walle's offset, then commit the
+    /// start as walle's offset (recording this worker's lease epoch; `ConsumerFenced` stops: a
+    /// newer worker owns the partition). Returns *K*/*S* and whether walle's offset is still
+    /// behind *K* (that commit failed transiently; retried before anything else at the next
+    /// tick).
+    async fn reconcile(
+        &mut self,
+        sink: Option<SinkCommit>,
+        walle: Option<Offset>,
+    ) -> Result<(SinkCommit, bool), WorkerError> {
+        let Some(k) = sink else {
+            let next = walle.unwrap_or(Offset(0));
+            if let Some(w) = walle {
+                tracing::warn!(
+                    pipeline = %self.config.pipeline,
+                    "sink has no committed offsets for partition {}; starting at walle's offset \
+                     {} (offsets expired, a new offsets topic, or a pipeline switched to \
+                     exactly_once)",
+                    self.partition,
+                    w.0
+                );
+            }
+            let start = SinkCommit {
+                next,
+                seq: 0,
+                epoch: 0,
+            };
+            return Ok((start, self.commit_walle(next).await?));
+        };
+        // Nothing committed by walle is offset 0: a sink with any K is at or past it.
+        let w = walle.unwrap_or(Offset(0));
+        if k.next < w {
+            return Err(WorkerError::SinkDiverged {
+                partition: self.partition,
+                detail: format!(
+                    "the sink has offset {}, walle has committed {}: walle is ahead of the sink \
+                     (a reset consumer group, another cluster, or deleted offsets); resolve it \
+                     before restarting",
+                    k.next.0, w.0
+                ),
+            });
+        }
+        if k.next > w {
+            tracing::info!(
+                partition = self.partition,
+                sink = k.next.0,
+                walle = w.0,
+                "walle's committed offset is behind the sink's, catching up"
+            );
+        }
+        Ok((k, self.commit_walle(k.next).await?))
+    }
+
+    /// Commit `next` as walle's offset. A transient error is logged and returns `true` (walle is
+    /// behind, retried next tick); an error retrying cannot fix stops the run.
+    async fn commit_walle(&self, next: Offset) -> Result<bool, WorkerError> {
+        let committed = self
+            .log
+            .commit(&self.config.group, &self.config.lease, self.partition, next)
+            .await;
+        match committed.map_err(Interrupt::from) {
+            Ok(()) => Ok(false),
+            Err(Interrupt::Transient(error)) => {
+                tracing::warn!(
+                    partition = self.partition,
+                    next = next.0,
+                    %error,
+                    "committing walle's offset failed; retried at the next tick"
+                );
+                Ok(true)
+            }
+            Err(Interrupt::Stop(e)) => Err(e),
+        }
+    }
+
+    /// Settle the partition's pending redelivery record, if any, by *S* and the epoch that wrote
+    /// it. The sink reports `seq` with the epoch of the worker whose transaction took it (`0`:
+    /// unknown, an older commit format, which matches any record):
+    /// - `S == seq` by the record's writer: its transaction committed (finish: delete the record
+    ///   and its entries);
+    /// - `S == seq` by another writer: another worker's transaction took `seq`, so the record's
+    ///   never committed (a fenced worker's) → abandon;
+    /// - `S < seq`: it did not commit (abandon: delete the record, the entries stay parked);
+    /// - `S > seq`: a record of another writer was left by a fenced worker → abandon; of the
+    ///   sink's own writer it is a divergence.
+    async fn settle_redelivery(&mut self, settling: Settling) -> Result<(), Interrupt> {
+        let pending = self
+            .parking
+            .pending_redelivery(&self.config.pipeline, self.partition)
+            .await?;
+        let Some(row) = pending else {
+            self.eos().pending = false;
+            return Ok(());
+        };
+        let SinkCommit {
+            seq: s,
+            epoch: writer,
+            ..
+        } = self.eos().committed;
+        let finish = match s.cmp(&row.seq) {
+            std::cmp::Ordering::Equal if writer == row.epoch || writer == 0 => true,
+            std::cmp::Ordering::Equal => {
+                tracing::warn!(
+                    partition = self.partition,
+                    seq = row.seq,
+                    epoch = row.epoch,
+                    sink_epoch = writer,
+                    "a pending parked redelivery of a fenced worker never committed (another \
+                     worker's transaction took its seq); abandoning it, its changes stay parked"
+                );
+                false
+            }
+            std::cmp::Ordering::Less => {
+                if let Settling::Open { sink_absent: true } = settling {
+                    tracing::warn!(
+                        pipeline = %self.config.pipeline,
+                        partition = self.partition,
+                        "cannot tell whether parked redelivery seq {} committed; its changes \
+                         will be sent again",
+                        row.seq
+                    );
+                }
+                false
+            }
+            std::cmp::Ordering::Greater if writer != row.epoch => {
+                tracing::warn!(
+                    partition = self.partition,
+                    seq = row.seq,
+                    epoch = row.epoch,
+                    sink_seq = s,
+                    sink_epoch = writer,
+                    "a pending parked redelivery of a fenced worker is behind the sink; \
+                     abandoning it, its changes stay parked"
+                );
+                false
+            }
+            std::cmp::Ordering::Greater => {
+                return Err(Interrupt::Stop(WorkerError::SinkDiverged {
+                    partition: self.partition,
+                    detail: format!(
+                        "a parked redelivery with seq {} is pending but the sink is at seq {s}",
+                        row.seq
+                    ),
+                }));
+            }
+        };
+        if finish {
+            let deleted = self
+                .parking
+                .finish_redelivery(&self.config.pipeline, self.partition, row.seq, row.epoch)
+                .await?;
+            if let Settling::Open { .. } = settling {
+                // Delivered by the earlier run, which could not record it.
+                for _ in &row.ids {
+                    self.recorder.retry(Outcome::Ok);
+                }
+                tracing::info!(
+                    partition = self.partition,
+                    seq = row.seq,
+                    deleted,
+                    "a pending parked redelivery committed before the restart; finished it"
+                );
+            }
+        } else {
+            self.parking
+                .abandon_redelivery(&self.config.pipeline, self.partition, row.seq, row.epoch)
+                .await?;
+        }
+        self.eos().pending = false;
+        Ok(())
+    }
+
+    /// Record the redelivery transaction `seq` of `ids` as pending. A record already in the way
+    /// is a fenced worker's if its epoch is below this worker's (that worker's lease check fails
+    /// from this worker's open on, and its transaction cannot commit): it is abandoned and the
+    /// begin tried once more. A record of this worker's own epoch, or of a higher one (a newer
+    /// worker owns the partition), stops the run.
+    async fn begin_redelivery(&mut self, seq: u64, ids: &[ParkedId]) -> Result<(), Interrupt> {
+        let epoch = self.lease_epoch();
+        let mut cleared = false;
+        loop {
+            let begun = self
+                .parking
+                .begin_redelivery(&self.config.pipeline, self.partition, seq, epoch, ids)
+                .await;
+            let error = match begun {
+                Ok(()) => return Ok(()),
+                Err(e @ ParkError::RedeliveryPending { .. }) if !cleared => e,
+                Err(e) => return Err(e.into()),
+            };
+            cleared = true;
+            let pending = self
+                .parking
+                .pending_redelivery(&self.config.pipeline, self.partition)
+                .await?;
+            match pending {
+                // Settled meanwhile: try again.
+                None => {}
+                Some(row) if row.epoch < epoch => {
+                    tracing::warn!(
+                        partition = self.partition,
+                        seq = row.seq,
+                        epoch = row.epoch,
+                        "abandoning a pending parked redelivery left by a fenced worker"
+                    );
+                    self.parking
+                        .abandon_redelivery(
+                            &self.config.pipeline,
+                            self.partition,
+                            row.seq,
+                            row.epoch,
+                        )
+                        .await?;
+                }
+                Some(row) => {
+                    if row.epoch > epoch {
+                        tracing::warn!(
+                            partition = self.partition,
+                            seq = row.seq,
+                            epoch = row.epoch,
+                            "a worker with a newer lease epoch has a pending parked redelivery; \
+                             stopping"
+                        );
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
+    }
+
+    /// The lease check: a no-op commit of *K* with this worker's lease, so a worker another one
+    /// took over from stops (`ConsumerFenced`) before it writes to the parking store. It also
+    /// catches walle's offset up if it was behind.
+    async fn eos_lease_check(&mut self) -> Result<(), Interrupt> {
+        let k = self.eos().committed.next;
+        self.log
+            .commit(&self.config.group, &self.config.lease, self.partition, k)
+            .await?;
+        self.eos().walle_behind = false;
+        Ok(())
+    }
+
+    /// The retry path under exactly_once: redeliver the due runs below *K* in one transaction
+    /// that moves *S* only. Returns whether anything was redelivered (or is to be retried at the
+    /// next tick). A retryable sink error is `Transient`: the partition backs off as a whole and
+    /// no attempt is charged.
+    async fn eos_retry_path(&mut self) -> Result<bool, Interrupt> {
+        let now = (self.clock)();
+        if self.next_due.is_some_and(|t| t <= now) {
+            self.next_due = None;
+        }
+        let k = self.eos().committed.next;
+        let runs = self
+            .parking
+            .due(
+                &self.config.pipeline,
+                self.partition,
+                now,
+                self.blocking,
+                self.config.max_batch,
+                self.config.max_batch,
+                self.config.max_batch,
+            )
+            .await?;
+        // Entries at or after K were parked by a log batch whose transaction has not committed:
+        // redelivering them now could duplicate them when that batch is redone.
+        let runs: Vec<Vec<Parked>> = runs
+            .into_iter()
+            .map(|run| run.into_iter().take_while(|e| e.log_offset < k).collect())
+            .filter(|run: &Vec<Parked>| !run.is_empty())
+            .collect();
+        if runs.is_empty() {
+            return Ok(false);
+        }
+        // The lease check: on an idle log nothing else would notice another worker took over.
+        self.eos_lease_check().await?;
+        let mut changes: Vec<Change> = runs.iter().flatten().map(|e| e.change.clone()).collect();
+        self.schemas.resolve(&mut changes).await?;
+        let mut resolved = changes.into_iter();
+        let mut runs: Vec<Vec<Redelivery>> = runs
+            .into_iter()
+            .map(|run| {
+                run.into_iter()
+                    .map(|e| (e, resolved.next().expect("one change per entry")))
+                    .collect()
+            })
+            .collect();
+
+        let max_rejections = runs.iter().map(Vec::len).sum::<usize>() + 1;
+        let mut rejections = 0;
+        loop {
+            let first_offset = runs[0][0].0.log_offset;
+            let ids: Vec<ParkedId> = runs.iter().flatten().map(|(e, _)| e.id).collect();
+            let changes: Vec<Change> = runs.iter().flatten().map(|(_, c)| c.clone()).collect();
+            let commit = SinkCommit {
+                next: k,
+                seq: self.eos().committed.seq + 1,
+                epoch: self.lease_epoch(),
+            };
+            // Before the call: a store error may still have written the record.
+            self.eos().pending = true;
+            self.begin_redelivery(commit.seq, &ids).await?;
+            let started = Instant::now();
+            let outcome = self.write_txn(&changes, commit).await;
+            self.recorder.phase("deliver", started.elapsed());
+            match outcome {
+                TxnOutcome::Committed => {
+                    self.recorder.transaction("retry", "committed");
+                    self.redelivered(&changes, commit).await?;
+                    return Ok(true);
+                }
+                TxnOutcome::Retry(error) => {
+                    self.recorder.transaction("retry", "retry");
+                    self.retry_failed(&changes, &error);
+                    self.abandon(commit.seq).await?;
+                    return Err(Interrupt::Transient(format!(
+                        "sink transaction of a parked redelivery: {error}"
+                    )));
+                }
+                TxnOutcome::Rejected(rejected) => {
+                    self.recorder.transaction("retry", "rejected");
+                    self.abandon(commit.seq).await?;
+                    rejections += 1;
+                    let rejected = self.rejected_indexes(rejected, changes.len(), first_offset)?;
+                    self.record(&changes, |i| {
+                        rejected.get(&i).map_or(Outcome::Retryable, Outcome::failed)
+                    });
+                    for i in 0..changes.len() {
+                        self.recorder
+                            .retry(rejected.get(&i).map_or(Outcome::Retryable, Outcome::failed));
+                    }
+                    if rejections >= max_rejections {
+                        return Err(Interrupt::Stop(WorkerError::Fatal {
+                            partition: self.partition,
+                            offset: first_offset.0,
+                            message: format!(
+                                "sink kept rejecting: {rejections} rejected writes of a parked \
+                                 redelivery of {} changes (sink {})",
+                                max_rejections - 1,
+                                self.sink.kind()
+                            ),
+                        }));
+                    }
+                    runs = self.mark_rejected_dead(runs, rejected).await?;
+                    if runs.is_empty() {
+                        return Ok(false);
+                    }
+                }
+                TxnOutcome::Fenced(message) => {
+                    self.record(&changes, |_| Outcome::Fatal);
+                    self.retry_outcome(changes.len(), Outcome::Fatal);
+                    self.recorder.transaction("retry", "fenced");
+                    // A fenced transaction never commits: drop this worker's record so the newer
+                    // worker does not find it in its way. Best effort: it settles it otherwise.
+                    let abandoned = self
+                        .parking
+                        .abandon_redelivery(
+                            &self.config.pipeline,
+                            self.partition,
+                            commit.seq,
+                            commit.epoch,
+                        )
+                        .await;
+                    if let Err(error) = abandoned {
+                        tracing::warn!(
+                            partition = self.partition,
+                            seq = commit.seq,
+                            %error,
+                            "abandoning the redelivery record of a fenced session failed"
+                        );
+                    }
+                    return Err(Interrupt::Stop(WorkerError::SinkFenced {
+                        partition: self.partition,
+                        message,
+                    }));
+                }
+                TxnOutcome::Unknown(error) => {
+                    self.recorder.transaction("retry", "unknown");
+                    tracing::warn!(
+                        partition = self.partition,
+                        %error,
+                        "parked redelivery outcome unknown, reopening to find out"
+                    );
+                    return match self.resolve_unknown(commit).await {
+                        Ok(Some(true)) => {
+                            self.redelivered(&changes, commit).await?;
+                            Ok(true)
+                        }
+                        Ok(Some(false)) => {
+                            // Not committed: the runs are still due, retried at the next tick.
+                            self.retry_failed(&changes, &error);
+                            self.abandon(commit.seq).await?;
+                            Ok(true)
+                        }
+                        Ok(None) => {
+                            self.retry_failed(&changes, &error);
+                            Ok(false)
+                        }
+                        Err(e) => {
+                            self.retry_failed(&changes, &error);
+                            Err(e)
+                        }
+                    };
+                }
+            }
+        }
+    }
+
+    /// The redelivery transaction `commit` committed: move *S*, then finish the record (deleting
+    /// its entries). *S* moves first, so a failed finish is settled as committed later.
+    async fn redelivered(
+        &mut self,
+        changes: &[Change],
+        commit: SinkCommit,
+    ) -> Result<(), Interrupt> {
+        self.eos().committed = commit;
+        self.record(changes, |_| Outcome::Ok);
+        self.retry_outcome(changes.len(), Outcome::Ok);
+        self.parking
+            .finish_redelivery(
+                &self.config.pipeline,
+                self.partition,
+                commit.seq,
+                commit.epoch,
+            )
+            .await?;
+        self.eos().pending = false;
+        Ok(())
+    }
+
+    /// This worker's redelivery transaction `seq` did not commit: delete its record.
+    async fn abandon(&mut self, seq: u64) -> Result<(), Interrupt> {
+        let epoch = self.lease_epoch();
+        self.parking
+            .abandon_redelivery(&self.config.pipeline, self.partition, seq, epoch)
+            .await?;
+        self.eos().pending = false;
+        Ok(())
+    }
+
+    /// Record a failed redelivery write of `changes` (deliveries and retries).
+    fn retry_failed(&self, changes: &[Change], error: &SinkError) {
+        self.record(changes, |_| Outcome::failed(error));
+        self.retry_outcome(changes.len(), Outcome::failed(error));
+    }
+
+    fn retry_outcome(&self, n: usize, outcome: Outcome) {
+        for _ in 0..n {
+            self.recorder.retry(outcome);
+        }
+    }
+
+    /// Mark each rejected entry (by batch index) `Dead`, one more attempt charged, and return the
+    /// runs left to redeliver: under `DeadBlocks` each key's run is cut at its rejected entry,
+    /// under `DeadSkips` only the rejected entries leave it.
+    async fn mark_rejected_dead(
+        &mut self,
+        runs: Vec<Vec<Redelivery>>,
+        mut rejected: HashMap<usize, SinkError>,
+    ) -> Result<Vec<Vec<Redelivery>>, Interrupt> {
+        let now = (self.clock)();
+        let mut dead = Vec::new();
+        let mut kept_runs = Vec::new();
+        let mut index = 0;
+        for run in runs {
+            let mut kept = Vec::new();
+            let mut cut = false;
+            for (entry, change) in run {
+                let i = index;
+                index += 1;
+                if let Some(error) = rejected.remove(&i) {
+                    cut |= self.blocking == Blocking::DeadBlocks;
+                    dead.push((entry, error));
+                } else if !cut {
+                    kept.push((entry, change));
+                }
+            }
+            if !kept.is_empty() {
+                kept_runs.push(kept);
+            }
+        }
+        for (entry, error) in dead {
+            tracing::warn!(
+                partition = self.partition,
+                offset = entry.log_offset.0,
+                %error,
+                "sink rejected a parked change, marking it dead"
+            );
+            let written = self
+                .parking
+                .failed(
+                    entry.id,
+                    ParkedStatus::Dead,
+                    entry.attempts.saturating_add(1),
+                    None,
+                    error.message,
+                    now,
+                )
+                .await;
+            match written {
+                Ok(()) => {}
+                // An operator removed (or skipped) the entry meanwhile: nothing left to update.
+                Err(ParkError::NotFound(id)) => {
+                    tracing::debug!(partition = self.partition, id, "parked entry already gone");
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(kept_runs)
+    }
+
+    /// Reopen after `commit`'s outcome was `Unknown` and decide by what the sink reports:
+    /// `Some(true)` it committed, `Some(false)` it did not (the session's state is unchanged),
+    /// `None` shutdown fired first. Anything else is a divergence, and a fatal open stops too.
+    async fn resolve_unknown(&mut self, commit: SinkCommit) -> Result<Option<bool>, Interrupt> {
+        self.eos().unresolved = true;
+        let (session, reported) = match self.open_session().await {
+            Ok(Some(opened)) => opened,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(Interrupt::Stop(e)),
+        };
+        self.eos().session = Mutex::new(session);
+        self.eos().unresolved = false;
+        let before = self.eos().committed;
+        // Committed only if the sink holds this very commit, epoch included: the same position
+        // written by another worker's lease means that worker took the sequence.
+        if reported == Some(commit) {
+            return Ok(Some(true));
+        }
+        if let Some(r) = reported
+            && r.seq > before.seq
+            && r.epoch != 0
+            && r.epoch != commit.epoch
+        {
+            // Another worker committed past this worker's last commit, so this worker was fenced
+            // and its own transaction did not commit. Drop its redelivery record, if any (a no-op
+            // on the log path, which never runs with one), and stop: finishing the record would
+            // delete parked changes that were never delivered.
+            if let Err(error) = self.abandon(commit.seq).await {
+                let error = match error {
+                    Interrupt::Transient(e) => e,
+                    Interrupt::Stop(e) => e.to_string(),
+                };
+                tracing::warn!(
+                    partition = self.partition,
+                    seq = commit.seq,
+                    %error,
+                    "abandoning the redelivery record of a fenced worker failed"
+                );
+            }
+            return Err(Interrupt::Stop(WorkerError::SinkFenced {
+                partition: self.partition,
+                message: format!(
+                    "after an unknown commit outcome the sink reports offset {} seq {} written by \
+                     lease epoch {}, not this worker's ({}): another worker owns the partition",
+                    r.next.0, r.seq, r.epoch, commit.epoch
+                ),
+            }));
+        }
+        let aborted = match reported {
+            Some(reported) => reported.same_position(&before),
+            None => before.seq == 0,
+        };
+        if aborted {
+            return Ok(Some(false));
+        }
+        let reported = reported.map_or("reports no offset".to_owned(), |r| {
+            format!("reports offset {} seq {}", r.next.0, r.seq)
+        });
+        Err(Interrupt::Stop(WorkerError::SinkDiverged {
+            partition: self.partition,
+            detail: format!(
+                "after an unknown commit outcome the sink {reported}; expected offset {} seq {} \
+                 or offset {} seq {}",
+                before.next.0, before.seq, commit.next.0, commit.seq
+            ),
+        }))
+    }
+
+    pub(super) async fn eos_tick(&mut self, from: &mut Offset) -> Result<Step, Interrupt> {
+        if self.eos().unresolved {
+            // Only after shutdown fired during a reopen: the loop is about to stop.
+            return Ok(Step::Busy);
+        }
+        if self.eos().walle_behind {
+            self.eos_lease_check().await?;
+        }
+        if self.eos().pending {
+            self.settle_redelivery(Settling::Run).await?;
+        }
+        let started = Instant::now();
+        self.expire().await?;
+        self.recorder.phase("expire", started.elapsed());
+        let started = Instant::now();
+        let (probing, may_be_parked) = self.parking_may_be_nonempty().await?;
+        let retried = may_be_parked && self.eos_retry_path().await?;
+        if probing {
+            self.recorder.phase("retry", started.elapsed());
+        }
+        if self.eos().pending || self.eos().unresolved {
+            // The retry path left its record unsettled (shutdown during the reopen after an
+            // `Unknown`): a log transaction now would take the record's sequence, and if it
+            // committed while the redelivery had not, the record would be finished as committed.
+            return Ok(Step::Busy);
+        }
+        self.eos_log_path(from, retried, may_be_parked).await
+    }
+
+    /// Read `[K, end)`, park the blocked keys' changes behind their heads, and write the rest
+    /// with `SinkCommit { next: end, seq: S + 1 }` (an offset-only transaction when nothing is
+    /// left to send).
+    async fn eos_log_path(
+        &mut self,
+        from: &mut Offset,
+        retried: bool,
+        may_be_parked: bool,
+    ) -> Result<Step, Interrupt> {
+        let committed = self.eos().committed;
+        let started = Instant::now();
+        let entries = self
+            .log
+            .read(self.partition, committed.next, self.config.max_batch)
+            .await?;
+        self.recorder.phase("read", started.elapsed());
+        let Some(last) = entries.last() else {
+            return Ok(if retried { Step::Busy } else { Step::Idle });
+        };
+        let end = Offset(last.offset.0 + 1);
+        let wanted = self.wanted(entries);
+
+        let blocked = self.blocked(&wanted, may_be_parked).await?;
+        let (held, send): (Vec<Wanted>, Vec<Wanted>) =
+            wanted.into_iter().partition(|w| blocked.contains(&w.key));
+        if !held.is_empty() {
+            let started = Instant::now();
+            let park: Vec<NewParked> = held.into_iter().map(|w| self.behind(w)).collect();
+            if !self.make_room(&park).await? {
+                return Ok(Step::Stalled);
+            }
+            // Right before the park: a worker fenced at the sink must not park a change behind a
+            // head the newer worker has already delivered.
+            self.eos_lease_check().await?;
+            self.park(park).await?;
+            self.recorder.phase("park", started.elapsed());
+        }
+
+        let mut changes: Vec<Change> = send.iter().map(|w| w.change.clone()).collect();
+        let started = Instant::now();
+        self.schemas.resolve(&mut changes).await?;
+        self.recorder.phase("resolve", started.elapsed());
+        self.recorder.read(&changes);
+        let commit = SinkCommit {
+            next: end,
+            seq: committed.seq + 1,
+            epoch: self.lease_epoch(),
+        };
+        self.eos_write(send, changes, commit, from).await
+    }
+
+    /// Write `changes` (resolved; `send` holds them as read, for parking) with `commit` until the
+    /// transaction commits, handling every other outcome as the protocol says.
+    async fn eos_write(
+        &mut self,
+        mut send: Vec<Wanted>,
+        mut changes: Vec<Change>,
+        commit: SinkCommit,
+        from: &mut Offset,
+    ) -> Result<Step, Interrupt> {
+        let first_offset = self.eos().committed.next;
+        let max_rejections = send.len() + 1;
+        let mut rejections = 0;
+        let mut failures = 0;
+        loop {
+            let started = Instant::now();
+            let outcome = self.write_txn(&changes, commit).await;
+            self.recorder.phase("deliver", started.elapsed());
+            match outcome {
+                TxnOutcome::Committed => {
+                    self.record(&changes, |_| Outcome::Ok);
+                    self.recorder.transaction("log", "committed");
+                    return self.eos_committed(commit, from).await;
+                }
+                TxnOutcome::Retry(error) => {
+                    self.record(&changes, |_| Outcome::failed(&error));
+                    self.recorder.transaction("log", "retry");
+                    tracing::warn!(
+                        partition = self.partition,
+                        %error,
+                        "sink transaction failed, retrying the batch"
+                    );
+                }
+                TxnOutcome::Rejected(rejected) => {
+                    self.recorder.transaction("log", "rejected");
+                    rejections += 1;
+                    let rejected = self.rejected_indexes(rejected, changes.len(), first_offset)?;
+                    self.record(&changes, |i| {
+                        rejected.get(&i).map_or(Outcome::Retryable, Outcome::failed)
+                    });
+                    if rejections >= max_rejections {
+                        return Err(Interrupt::Stop(WorkerError::Fatal {
+                            partition: self.partition,
+                            offset: first_offset.0,
+                            message: format!(
+                                "sink kept rejecting: {rejections} rejected writes of a batch of \
+                                 {} changes (sink {})",
+                                max_rejections - 1,
+                                self.sink.kind()
+                            ),
+                        }));
+                    }
+                    let (park, kept) = self.split_rejected(send, changes, rejected);
+                    if !park.is_empty() {
+                        let started = Instant::now();
+                        if !self.make_room(&park).await? {
+                            return Ok(Step::Stalled);
+                        }
+                        self.eos_lease_check().await?;
+                        self.park(park).await?;
+                        self.recorder.phase("park", started.elapsed());
+                    }
+                    (send, changes) = kept.into_iter().unzip();
+                    continue;
+                }
+                TxnOutcome::Fenced(message) => {
+                    self.record(&changes, |_| Outcome::Fatal);
+                    self.recorder.transaction("log", "fenced");
+                    return Err(Interrupt::Stop(WorkerError::SinkFenced {
+                        partition: self.partition,
+                        message,
+                    }));
+                }
+                TxnOutcome::Unknown(error) => {
+                    // The changes are recorded once the reopen says whether they were delivered.
+                    self.recorder.transaction("log", "unknown");
+                    tracing::warn!(
+                        partition = self.partition,
+                        %error,
+                        "sink transaction outcome unknown, reopening to find out"
+                    );
+                    let resolved = self.resolve_unknown(commit).await;
+                    if let Ok(Some(true)) = resolved {
+                        self.record(&changes, |_| Outcome::Ok);
+                        return self.eos_committed(commit, from).await;
+                    }
+                    // Not committed, or still unknown (shutdown, a fatal open, a divergence):
+                    // not counted delivered.
+                    self.record(&changes, |_| Outcome::failed(&error));
+                    match resolved {
+                        Ok(Some(_)) => {}
+                        Ok(None) => return Ok(Step::Busy),
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            // Not committed: back off, then write the same batch again. A sink outage blocks the
+            // partition; nothing is parked or charged an attempt.
+            failures += 1;
+            let delay = self.infra_delay(failures);
+            self.sleep(delay).await;
+            if self.shutdown.is_cancelled() {
+                return Ok(Step::Busy);
+            }
+        }
+    }
+
+    /// One timed `write` of the session, in a `walle.deliver` span.
+    async fn write_txn(&mut self, changes: &[Change], commit: SinkCommit) -> TxnOutcome {
+        debug_assert!(
+            !self.eos().unresolved,
+            "no write on a session whose last outcome is unresolved"
+        );
+        let span = self.deliver_span(changes);
+        let started = Instant::now();
+        let session = self
+            .eos()
+            .session
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let outcome = session.write(changes, commit).instrument(span).await;
+        self.recorder.call(started.elapsed().as_secs_f64());
+        outcome
+    }
+
+    /// Record one write's delivery outcome for each of `changes` (by index).
+    fn record(&self, changes: &[Change], outcome: impl Fn(usize) -> Outcome) {
+        self.recorder
+            .deliveries(changes, (0..changes.len()).map(|i| Some(outcome(i))));
+    }
+
+    /// The rejected batch indexes and their errors. An index outside the batch breaks the
+    /// outcome contract: which changes failed is unknown, so the run stops.
+    fn rejected_indexes(
+        &self,
+        rejected: Vec<(usize, SinkError)>,
+        len: usize,
+        first_offset: Offset,
+    ) -> Result<HashMap<usize, SinkError>, Interrupt> {
+        if let Some((index, _)) = rejected.iter().find(|(i, _)| *i >= len) {
+            return Err(Interrupt::Stop(WorkerError::Fatal {
+                partition: self.partition,
+                offset: first_offset.0,
+                message: format!(
+                    "sink {} rejected index {index} of a batch of {len} changes",
+                    self.sink.kind()
+                ),
+            }));
+        }
+        Ok(rejected.into_iter().collect())
+    }
+
+    /// Split a rejected batch into the entries to park (each rejected change `Dead`, and under
+    /// `DeadBlocks` the later changes of its key behind it) and the `(send, changes)` pairs to
+    /// write again.
+    fn split_rejected(
+        &self,
+        send: Vec<Wanted>,
+        changes: Vec<Change>,
+        mut rejected: HashMap<usize, SinkError>,
+    ) -> (Vec<NewParked>, Vec<(Wanted, Change)>) {
+        let mut park = Vec::new();
+        let mut kept = Vec::new();
+        let mut dead_keys = HashSet::new();
+        for (i, (w, change)) in send.into_iter().zip(changes).enumerate() {
+            if let Some(error) = rejected.remove(&i) {
+                tracing::warn!(
+                    partition = self.partition,
+                    offset = w.offset.0,
+                    %error,
+                    "sink rejected a change, parking it dead"
+                );
+                if self.blocking == Blocking::DeadBlocks {
+                    dead_keys.insert(w.key.clone());
+                }
+                park.push(NewParked {
+                    partition: self.partition,
+                    log_offset: w.offset,
+                    group_key: w.key,
+                    change: w.change,
+                    status: ParkedStatus::Dead,
+                    attempts: 1,
+                    next_attempt_at: None,
+                    last_error: Some(error.message),
+                });
+            } else if dead_keys.contains(&w.key) {
+                park.push(self.behind(w));
+            } else {
+                kept.push((w, change));
+            }
+        }
+        (park, kept)
+    }
+
+    /// The transaction `commit` committed: move *K*/*S* and `from` there, then commit *W*.
+    async fn eos_committed(
+        &mut self,
+        commit: SinkCommit,
+        from: &mut Offset,
+    ) -> Result<Step, Interrupt> {
+        self.eos().committed = commit;
+        *from = commit.next;
+        let started = Instant::now();
+        let behind = self
+            .commit_walle(commit.next)
+            .await
+            .map_err(Interrupt::Stop)?;
+        self.eos().walle_behind = behind;
+        self.recorder.phase("commit", started.elapsed());
+        Ok(Step::Busy)
+    }
+}

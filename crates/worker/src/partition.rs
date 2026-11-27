@@ -2,6 +2,11 @@
 //! runs (retry path), then deliver the next log batch (log path). Running both paths in one task,
 //! retry path first, is what keeps a key's drained parked changes ahead of its newer log changes;
 //! `blocked_keys` is queried after the retry path of the same tick.
+//!
+//! Under `exactly_once` the tick is [`exactly_once`]'s: same phases, but every advance of the
+//! offset goes through a sink transaction.
+
+mod exactly_once;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -16,13 +21,13 @@ use walle_core::parking::{
     Blocking, NewParked, ParkError, Parked, ParkedStatus, ParkingStore, Tombstone, change_bytes,
 };
 use walle_core::schema::SchemaError;
-use walle_core::sink::{BatchOutcome, DeliveryGuarantee, ErrorClass, Sink, SinkError};
+use walle_core::sink::{BatchOutcome, DeliveryGuarantee, ErrorClass, SinkError};
 use walle_telemetry::trace::deliver_span;
 
 use crate::policy::{Clock, Discard, INFRA_RETRY, Jitter, backoff, micros};
 use crate::recorder::{Outcome, Reason, Recorder};
 use crate::schemas::SchemaCache;
-use crate::{WorkerConfig, WorkerError};
+use crate::{SinkHandle, WorkerConfig, WorkerError};
 
 /// Longest an idle (or held-back) partition sleeps before checking the log and the parked store
 /// again; also bounds how late an operator's change to the parked store is noticed.
@@ -128,7 +133,7 @@ pub(crate) struct PartitionWorker {
     log: Arc<dyn LogStore>,
     parking: Arc<dyn ParkingStore>,
     schemas: Arc<SchemaCache>,
-    sink: Arc<dyn Sink>,
+    sink: SinkHandle,
     config: WorkerConfig,
     partition: u32,
     shutdown: CancellationToken,
@@ -136,6 +141,8 @@ pub(crate) struct PartitionWorker {
     jitter: Jitter,
     blocking: Blocking,
     held: Option<Held>,
+    /// The open sink session under `exactly_once` (set at start, `None` otherwise).
+    eos: Option<exactly_once::Eos>,
     /// Earliest `next_attempt_at` this worker scheduled that has not passed yet.
     next_due: Option<i64>,
     /// While in the future, this worker knows its partition has nothing parked, and a tick skips
@@ -178,7 +185,7 @@ impl PartitionWorker {
         log: Arc<dyn LogStore>,
         parking: Arc<dyn ParkingStore>,
         schemas: Arc<SchemaCache>,
-        sink: Arc<dyn Sink>,
+        sink: SinkHandle,
         config: WorkerConfig,
         partition: u32,
         shutdown: CancellationToken,
@@ -199,6 +206,7 @@ impl PartitionWorker {
             jitter,
             blocking,
             held: None,
+            eos: None,
             next_due: None,
             nothing_parked_until: None,
             last_expiry: None,
@@ -211,7 +219,13 @@ impl PartitionWorker {
     }
 
     pub(crate) async fn run(mut self) -> Result<(), WorkerError> {
-        let Some(mut from) = self.load_committed().await? else {
+        let exactly_once = matches!(self.sink, SinkHandle::Transactional(_));
+        let start = if exactly_once {
+            self.eos_start().await?
+        } else {
+            self.load_committed().await?
+        };
+        let Some(mut from) = start else {
             return Ok(());
         };
         while !self.shutdown.is_cancelled() {
@@ -232,6 +246,11 @@ impl PartitionWorker {
                     self.failures = self.failures.saturating_add(1);
                     let delay = self.infra_delay(self.failures);
                     self.sleep(delay).await;
+                    if exactly_once {
+                        // `from` is the open session's K; walle's offset may be behind it, so a
+                        // reload could move it back and redo committed batches.
+                        continue;
+                    }
                     // A failed commit may have landed: resume from what the log says.
                     match self.load_committed().await? {
                         Some(committed) => from = committed,
@@ -244,6 +263,9 @@ impl PartitionWorker {
     }
 
     async fn tick(&mut self, from: &mut Offset) -> Result<Step, Interrupt> {
+        if matches!(self.sink, SinkHandle::Transactional(_)) {
+            return self.eos_tick(from).await;
+        }
         if self.config.delivery == DeliveryGuarantee::AtMostOnce {
             return self.at_most_once_tick(from).await;
         }
@@ -456,34 +478,7 @@ impl PartitionWorker {
 
         let mut park = Vec::new();
         if !wanted.is_empty() {
-            let mut distinct = Vec::new();
-            let mut seen = HashSet::new();
-            for w in &wanted {
-                if seen.insert(&w.key) {
-                    distinct.push(w.key.clone());
-                }
-            }
-            // `may_be_parked` is this tick's answer from `any_parked` (or the open window): a
-            // known-empty partition has no blocked keys. A park by this worker clears the window,
-            // so a key that fails below blocks the next batch.
-            let mut blocked: HashSet<Bytes> = if !may_be_parked {
-                HashSet::new()
-            } else {
-                let started = Instant::now();
-                let blocked = self
-                    .parking
-                    .blocked_keys(
-                        &self.config.pipeline,
-                        self.partition,
-                        &distinct,
-                        self.blocking,
-                    )
-                    .await?
-                    .into_iter()
-                    .collect();
-                self.recorder.phase("blocked", started.elapsed());
-                blocked
-            };
+            let mut blocked = self.blocked(&wanted, may_be_parked).await?;
 
             let send: Vec<&Wanted> = wanted
                 .iter()
@@ -563,6 +558,40 @@ impl PartitionWorker {
         self.commit(from, read_end).await?;
         self.recorder.phase("commit", started.elapsed());
         Ok(Step::Busy)
+    }
+
+    /// The keys of `wanted` blocked in the parked store. `may_be_parked` is this tick's answer
+    /// from `any_parked` (or the open window): a known-empty partition has no blocked keys. A
+    /// park by this worker clears the window, so a key that fails blocks the next batch.
+    async fn blocked(
+        &self,
+        wanted: &[Wanted],
+        may_be_parked: bool,
+    ) -> Result<HashSet<Bytes>, Interrupt> {
+        if !may_be_parked || wanted.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut distinct = Vec::new();
+        let mut seen = HashSet::new();
+        for w in wanted {
+            if seen.insert(&w.key) {
+                distinct.push(w.key.clone());
+            }
+        }
+        let started = Instant::now();
+        let blocked = self
+            .parking
+            .blocked_keys(
+                &self.config.pipeline,
+                self.partition,
+                &distinct,
+                self.blocking,
+            )
+            .await?
+            .into_iter()
+            .collect();
+        self.recorder.phase("blocked", started.elapsed());
+        Ok(blocked)
     }
 
     /// `at_most_once`: commit past the batch, then deliver it once; failures are tombstoned.
@@ -777,7 +806,20 @@ impl PartitionWorker {
 
     /// One timed sink call, in a `walle.deliver` span continuing the batch's sampled traces.
     async fn call_sink(&self, batch: &[Change]) -> BatchOutcome {
+        let SinkHandle::Plain(sink) = &self.sink else {
+            unreachable!("exactly_once delivers through its session, never `deliver`");
+        };
         let started = Instant::now();
+        let outcome = sink
+            .deliver(batch)
+            .instrument(self.deliver_span(batch))
+            .await;
+        self.recorder.call(started.elapsed().as_secs_f64());
+        outcome
+    }
+
+    /// A `walle.deliver` span continuing the sampled traces of `batch`.
+    fn deliver_span(&self, batch: &[Change]) -> tracing::Span {
         // Empty (no allocation) unless some change was sampled.
         let traces: Vec<&str> = batch.iter().filter_map(|c| c.trace.as_deref()).collect();
         let span = deliver_span(&traces);
@@ -785,9 +827,7 @@ impl PartitionWorker {
             span.record("pipeline", self.config.pipeline.as_str());
             span.record("changes", batch.len());
         }
-        let outcome = self.sink.deliver(batch).instrument(span).await;
-        self.recorder.call(started.elapsed().as_secs_f64());
-        outcome
+        span
     }
 
     async fn deliver_split(
@@ -1041,6 +1081,15 @@ impl PartitionWorker {
     /// The committed offset (0 if none), retrying backend errors with backoff. `None` if shutdown
     /// fired first.
     async fn load_committed(&mut self) -> Result<Option<Offset>, WorkerError> {
+        Ok(self
+            .read_committed()
+            .await?
+            .map(|committed| committed.unwrap_or(Offset(0))))
+    }
+
+    /// The committed offset as stored (`Some(None)`: nothing committed yet), retrying backend
+    /// errors with backoff. `None` if shutdown fired first.
+    async fn read_committed(&mut self) -> Result<Option<Option<Offset>>, WorkerError> {
         // A lease (re)load: whatever was known about the parked store is stale.
         self.nothing_parked_until = None;
         let mut attempt = 0;
@@ -1049,7 +1098,7 @@ impl PartitionWorker {
                 return Ok(None);
             }
             match self.log.committed(&self.config.group, self.partition).await {
-                Ok(committed) => return Ok(Some(committed.unwrap_or(Offset(0)))),
+                Ok(committed) => return Ok(Some(committed)),
                 Err(LogError::Backend(error)) => {
                     tracing::warn!(partition = self.partition, %error, "reading committed offset failed, retrying");
                     attempt += 1;

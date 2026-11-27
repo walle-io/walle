@@ -39,8 +39,8 @@ sources:
 pipelines:
   - id: users-to-hook
     source: main
-    # delivery: at_most_once | at_least_once (default). exactly_once is not supported by any
-    # sink yet and is rejected at startup.
+    # delivery: at_most_once | at_least_once (default) | exactly_once. exactly_once is for the
+    # kafka sink only (see the Kafka pipeline below); webhook and stdout reject it at startup.
     sink: { kind: webhook, delivery: at_least_once, config: { url: http://localhost:9000/hook } }
     # Optional: copy every published table of the source to this pipeline only, the first time
     # the reader starts with this set (it seeds just this sink; other pipelines get nothing).
@@ -88,6 +88,26 @@ pipelines:
   #                                       # no ca_file: the system's CA store
   #       properties: {}                  # other librdkafka properties, applied last; keys walle
   #                                       # sets (above) are rejected
+
+  # An exactly_once Kafka pipeline: every batch is one Kafka transaction that also records the
+  # pipeline's progress in the offsets topic. Consumers must read with
+  # isolation.level=read_committed. See "Exactly once" in the README.
+  # - id: users-to-kafka-eos
+  #   source: main
+  #   sink:
+  #     kind: kafka
+  #     delivery: exactly_once
+  #     config:
+  #       brokers: "localhost:9092"
+  #       topic: "cdc.{source}.{namespace}.{table}"
+  #       transactions:                   # optional; the values below are the defaults
+  #         transactional_id_prefix: walle-   # transactional.id = prefix + pipeline + "-" + partition
+  #         group_prefix: walle-          # offsets group = prefix + pipeline + "-" + partition; both
+  #                                       # prefixes must be unique among deployments on one cluster
+  #         offsets_topic: walle-offsets
+  #         create_offsets_topic: true    # false: the topic must already exist
+  #         timeout_ms: 60000             # 1000 to 900000; message_timeout_ms must not exceed it
+  #       # acks: leader is rejected; other Kafka fields work as in the pipeline above
 # Metrics and traces. Omitted: telemetry is off (nothing is exported, nothing listens). See the
 # "Observability" section of the README for every metric.
 # telemetry:

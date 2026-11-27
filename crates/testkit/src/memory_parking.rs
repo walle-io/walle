@@ -5,7 +5,7 @@ use bytes::Bytes;
 use tokio::sync::Mutex;
 use walle_core::parking::{
     Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStats, ParkedStatus,
-    ParkedUsage, ParkingStore, Tombstone, change_bytes,
+    ParkedUsage, ParkingStore, PendingRedelivery, Tombstone, change_bytes,
 };
 
 /// In-memory `ParkingStore` for tests. Not durable.
@@ -19,6 +19,7 @@ struct State {
     entries: BTreeMap<ParkedId, Parked>,
     /// In write order.
     tombstones: Vec<Tombstone>,
+    redeliveries: BTreeMap<(String, u32), PendingRedelivery>,
 }
 
 impl MemoryParking {
@@ -28,6 +29,7 @@ impl MemoryParking {
                 next_id: 1,
                 entries: BTreeMap::new(),
                 tombstones: Vec::new(),
+                redeliveries: BTreeMap::new(),
             }),
         }
     }
@@ -372,5 +374,95 @@ impl ParkingStore for MemoryParking {
             .take(limit)
             .cloned()
             .collect())
+    }
+
+    async fn begin_redelivery(
+        &self,
+        pipeline: &str,
+        partition: u32,
+        seq: u64,
+        epoch: u64,
+        ids: &[ParkedId],
+    ) -> Result<(), ParkError> {
+        let mut state = self.state.lock().await;
+        if let Some(existing) = state.redeliveries.get(&(pipeline.to_owned(), partition)) {
+            return Err(ParkError::RedeliveryPending {
+                pipeline: pipeline.into(),
+                partition,
+                seq: existing.seq,
+            });
+        }
+        state.redeliveries.insert(
+            (pipeline.to_owned(), partition),
+            PendingRedelivery {
+                partition,
+                seq,
+                epoch,
+                ids: ids.to_vec(),
+            },
+        );
+        Ok(())
+    }
+
+    async fn pending_redelivery(
+        &self,
+        pipeline: &str,
+        partition: u32,
+    ) -> Result<Option<PendingRedelivery>, ParkError> {
+        let state = self.state.lock().await;
+        Ok(state
+            .redeliveries
+            .get(&(pipeline.to_owned(), partition))
+            .cloned())
+    }
+
+    async fn finish_redelivery(
+        &self,
+        pipeline: &str,
+        partition: u32,
+        seq: u64,
+        epoch: u64,
+    ) -> Result<u64, ParkError> {
+        let mut state = self.state.lock().await;
+        let key = (pipeline.to_owned(), partition);
+        if state
+            .redeliveries
+            .get(&key)
+            .is_none_or(|r| r.seq != seq || r.epoch != epoch)
+        {
+            return Ok(0);
+        }
+        let record = state.redeliveries.remove(&key).expect("checked above");
+        let mut deleted = 0;
+        for id in record.ids {
+            // Entries of another pipeline or partition are never this record's.
+            let ours = state
+                .entries
+                .get(&id)
+                .is_some_and(|e| e.pipeline == pipeline && e.partition == partition);
+            if ours && state.entries.remove(&id).is_some() {
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+
+    async fn abandon_redelivery(
+        &self,
+        pipeline: &str,
+        partition: u32,
+        seq: u64,
+        epoch: u64,
+    ) -> Result<(), ParkError> {
+        let mut state = self.state.lock().await;
+        let key = (pipeline.to_owned(), partition);
+        if state
+            .redeliveries
+            .get(&key)
+            .is_some_and(|r| r.seq == seq && r.epoch == epoch)
+        {
+            state.redeliveries.remove(&key);
+        }
+        Ok(())
     }
 }

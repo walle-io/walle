@@ -62,6 +62,13 @@ conformance!(
     failed_to_dead_keeps_key_blocked_under_deadblocks,
     retry_now_on_non_head_does_not_make_it_due,
     any_parked_reflects_entries,
+    begin_and_pending_redelivery_round_trip,
+    second_begin_is_rejected,
+    finish_redelivery_deletes_ids_and_record,
+    finish_redelivery_ignores_removed_ids,
+    finish_redelivery_with_other_seq_is_noop,
+    finish_redelivery_with_other_epoch_is_noop,
+    abandon_redelivery_keeps_entries,
 );
 
 #[tokio::test]
@@ -220,4 +227,94 @@ async fn expire_dead_rechecks_rows_revived_meanwhile() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].status, ParkedStatus::Retrying);
     assert!(store.tombstones("p", 10).await.unwrap().is_empty());
+}
+
+/// `finish_redelivery` racing an operator's `remove` of the same ids never errors and always
+/// leaves neither the record nor the ids behind.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn finish_redelivery_is_one_statement_atomic() {
+    let pg = PgContainer::start().await;
+    let store = fresh_store(&pg).await;
+    for round in 0..20u64 {
+        let pipeline = format!("p{round}");
+        let batch = (0..5).map(|o| entry(0, o)).collect();
+        store.park(&pipeline, batch, 0).await.unwrap();
+        let ids: Vec<_> = store
+            .list(&pipeline, everything())
+            .await
+            .unwrap()
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        store
+            .begin_redelivery(&pipeline, 0, 3, 9, &ids)
+            .await
+            .unwrap();
+
+        let (finished, removed) = tokio::join!(
+            store.finish_redelivery(&pipeline, 0, 3, 9),
+            store.remove(&pipeline, &ids, "skipped", 1),
+        );
+        let (finished, removed) = (finished.unwrap(), removed.unwrap());
+        assert_eq!(finished + removed, 5, "round {round}: each id deleted once");
+        assert_eq!(store.pending_redelivery(&pipeline, 0).await.unwrap(), None);
+        assert!(
+            store
+                .list(&pipeline, everything())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.tombstones(&pipeline, 100).await.unwrap().len() as u64,
+            removed,
+            "round {round}: only the operator's deletes are tombstoned"
+        );
+    }
+}
+
+/// Two concurrent `begin_redelivery` of one partition: exactly one wins, the other is told the
+/// winner's seq, and the stored record is the winner's.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn concurrent_begins_record_exactly_one() {
+    use std::sync::Arc;
+
+    use walle_core::parking::{ParkError, PendingRedelivery};
+
+    let pg = PgContainer::start().await;
+    let store = Arc::new(fresh_store(&pg).await);
+    for round in 0..20u32 {
+        let pipeline = format!("p{round}");
+        let begin = |seq: u64| {
+            let store = store.clone();
+            let pipeline = pipeline.clone();
+            tokio::spawn(async move {
+                store
+                    .begin_redelivery(&pipeline, 0, seq, 10 + seq, &[seq as i64])
+                    .await
+            })
+        };
+        let (a, b) = (begin(1), begin(2));
+        let (a, b) = (a.await.unwrap(), b.await.unwrap());
+        let (winner, loser) = match (a, b) {
+            (Ok(()), Err(e)) => (1, e),
+            (Err(e), Ok(())) => (2, e),
+            other => panic!("round {round}: expected one winner, got {other:?}"),
+        };
+        match loser {
+            ParkError::RedeliveryPending { seq, .. } => assert_eq!(seq, winner),
+            other => panic!("round {round}: {other:?}"),
+        }
+        assert_eq!(
+            store.pending_redelivery(&pipeline, 0).await.unwrap(),
+            Some(PendingRedelivery {
+                partition: 0,
+                seq: winner,
+                epoch: 10 + winner,
+                ids: vec![winner as i64]
+            })
+        );
+    }
 }

@@ -1,11 +1,13 @@
 //! Sinks: where processed changes are delivered.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::Change;
+use crate::log::Offset;
 
 /// Whether retrying the same message can succeed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +60,64 @@ pub trait Sink: Send + Sync {
     }
 }
 
+/// What a transactional sink has durably recorded for one partition: the next walle log offset
+/// (*K*), the transaction sequence (*S*), which grows by one per committed transaction, and the
+/// lease epoch of the worker that wrote it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SinkCommit {
+    pub next: Offset,
+    pub seq: u64,
+    /// The writer's `ConsumerLease` epoch. `0` means unknown (a commit written before the sink
+    /// recorded epochs). It identifies which worker's transaction took `seq`; it is not part of
+    /// the position (*K*/*S*), so reconciling compares only `next` and `seq`.
+    pub epoch: u64,
+}
+
+impl SinkCommit {
+    /// The same position (*K* and *S*), whichever worker wrote it.
+    pub fn same_position(&self, other: &Self) -> bool {
+        self.next == other.next && self.seq == other.seq
+    }
+}
+
+/// How one `SinkSession::write` ended, and what is visible at the sink in each case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxnOutcome {
+    /// Every change of the batch is visible and `commit` is recorded.
+    Committed,
+    /// Nothing is visible. The same batch may be written again.
+    Retry(SinkError),
+    /// Nothing is visible. The changes at these batch indexes (ascending, non-empty) fail
+    /// permanently; the caller drops them and writes the rest again.
+    Rejected(Vec<(usize, SinkError)>),
+    /// A newer session owns the partition. Nothing more from this session is visible or will be;
+    /// the caller must stop.
+    Fenced(String),
+    /// Whether the transaction committed is unknown. The caller must reopen the partition and
+    /// compare the reported `seq` to decide.
+    Unknown(SinkError),
+}
+
+/// A sink that commits a batch and the partition's position atomically (exactly_once delivery).
+#[async_trait]
+pub trait TransactionalSink: Send + Sync {
+    fn kind(&self) -> &'static str;
+
+    /// Fence earlier sessions of `partition`, then report what is committed (`None` = nothing).
+    /// `Retryable` errors may be retried; `Fatal` ones need an operator.
+    async fn open(
+        &self,
+        partition: u32,
+    ) -> Result<(Box<dyn SinkSession>, Option<SinkCommit>), SinkError>;
+}
+
+/// An open, fencing session of one partition.
+#[async_trait]
+pub trait SinkSession: Send {
+    /// All of `batch` plus `commit`, atomically. `batch` may be empty (offset-only transaction).
+    async fn write(&mut self, batch: &[Change], commit: SinkCommit) -> TxnOutcome;
+}
+
 /// What a pipeline promises about delivery to its sink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -99,6 +159,15 @@ pub trait SinkFactory: Send + Sync {
     fn kind(&self) -> &'static str;
     fn capabilities(&self) -> SinkCapabilities;
     fn build(&self, config: serde_json::Value) -> Result<Box<dyn Sink>, SinkError>;
+
+    /// Builds the exactly_once form of the sink for `pipeline`; `None` if the kind has none.
+    fn build_transactional(
+        &self,
+        _pipeline: &str,
+        _config: serde_json::Value,
+    ) -> Option<Result<Arc<dyn TransactionalSink>, SinkError>> {
+        None
+    }
 }
 
 /// All sink kinds known to this binary.
@@ -123,6 +192,23 @@ impl SinkRegistry {
             .get(kind)
             .ok_or_else(|| SinkError::fatal(format!("unknown sink kind: {kind}")))?
             .build(config)
+    }
+
+    pub fn build_transactional(
+        &self,
+        kind: &str,
+        pipeline: &str,
+        config: serde_json::Value,
+    ) -> Result<Arc<dyn TransactionalSink>, SinkError> {
+        self.factories
+            .get(kind)
+            .ok_or_else(|| SinkError::fatal(format!("unknown sink kind: {kind}")))?
+            .build_transactional(pipeline, config)
+            .unwrap_or_else(|| {
+                Err(SinkError::fatal(format!(
+                    "sink {kind} does not support exactly_once"
+                )))
+            })
     }
 
     /// Capabilities of a registered kind; `None` if the kind is unknown.
@@ -233,5 +319,120 @@ mod tests {
     #[tokio::test]
     async fn default_flush_is_ok() {
         assert!(Null.flush().await.is_ok());
+    }
+
+    struct NullSession {
+        writes: std::sync::Arc<std::sync::Mutex<Vec<(usize, SinkCommit)>>>,
+    }
+
+    #[async_trait]
+    impl SinkSession for NullSession {
+        async fn write(&mut self, batch: &[Change], commit: SinkCommit) -> TxnOutcome {
+            self.writes.lock().unwrap().push((batch.len(), commit));
+            TxnOutcome::Committed
+        }
+    }
+
+    struct NullTxnSink;
+
+    #[async_trait]
+    impl TransactionalSink for NullTxnSink {
+        fn kind(&self) -> &'static str {
+            "nulltxn"
+        }
+        async fn open(
+            &self,
+            _partition: u32,
+        ) -> Result<(Box<dyn SinkSession>, Option<SinkCommit>), SinkError> {
+            Ok((
+                Box::new(NullSession {
+                    writes: Default::default(),
+                }),
+                None,
+            ))
+        }
+    }
+
+    struct NullTxn;
+
+    impl SinkFactory for NullTxn {
+        fn kind(&self) -> &'static str {
+            "nulltxn"
+        }
+        fn capabilities(&self) -> SinkCapabilities {
+            SinkCapabilities {
+                guarantees: &[DeliveryGuarantee::ExactlyOnce],
+                per_message_outcome: true,
+            }
+        }
+        fn build(&self, _config: serde_json::Value) -> Result<Box<dyn Sink>, SinkError> {
+            Ok(Box::new(Null))
+        }
+        fn build_transactional(
+            &self,
+            _pipeline: &str,
+            _config: serde_json::Value,
+        ) -> Option<Result<Arc<dyn TransactionalSink>, SinkError>> {
+            Some(Ok(Arc::new(NullTxnSink)))
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_builds_transactional_kind() {
+        let mut r = SinkRegistry::default();
+        r.register(Box::new(NullTxn));
+        let sink = r
+            .build_transactional("nulltxn", "p1", serde_json::Value::Null)
+            .unwrap();
+        assert_eq!(sink.kind(), "nulltxn");
+        let (mut session, committed) = sink.open(0).await.unwrap();
+        assert_eq!(committed, None);
+        let commit = SinkCommit {
+            next: Offset(1),
+            seq: 1,
+            epoch: 1,
+        };
+        assert_eq!(session.write(&[], commit).await, TxnOutcome::Committed);
+    }
+
+    #[test]
+    fn registry_transactional_unknown_kind_is_fatal() {
+        let r = SinkRegistry::default();
+        let err = r
+            .build_transactional("nope", "p1", serde_json::Value::Null)
+            .err()
+            .expect("error");
+        assert_eq!(err.class, ErrorClass::Fatal);
+        assert_eq!(err.to_string(), "unknown sink kind: nope");
+    }
+
+    #[test]
+    fn registry_transactional_unsupported_is_fatal() {
+        let mut r = SinkRegistry::default();
+        r.register(Box::new(NullFactory("null")));
+        let err = r
+            .build_transactional("null", "p1", serde_json::Value::Null)
+            .err()
+            .expect("error");
+        assert_eq!(err.class, ErrorClass::Fatal);
+        assert_eq!(err.to_string(), "sink null does not support exactly_once");
+    }
+
+    #[test]
+    fn sink_commit_is_copy_and_ordered_fields() {
+        let a = SinkCommit {
+            next: Offset(5),
+            seq: 2,
+            epoch: 7,
+        };
+        let b = a;
+        assert_eq!(a, b);
+        assert_eq!((a.next, a.seq, a.epoch), (Offset(5), 2, 7));
+        let other_seq = SinkCommit { seq: 3, ..a };
+        assert_ne!(a, other_seq);
+        assert!(!a.same_position(&other_seq));
+        let other_writer = SinkCommit { epoch: 8, ..a };
+        assert_ne!(a, other_writer);
+        assert!(a.same_position(&other_writer));
     }
 }

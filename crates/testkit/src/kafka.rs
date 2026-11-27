@@ -124,18 +124,24 @@ impl KafkaContainer {
             .with_env_var("KAFKA_NODE_ID", "1")
             .with_env_var("KAFKA_PROCESS_ROLES", "broker,controller")
             .with_env_var("KAFKA_CONTROLLER_QUORUM_VOTERS", "1@localhost:9093")
+            // The client listener advertises the host port, which does not exist inside the
+            // container, so the broker talks to itself (transaction coordinator to partition
+            // leader: produce verification, commit markers) on its own `BROKER` listener.
             .with_env_var(
                 "KAFKA_LISTENERS",
-                format!("{listener}://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093"),
+                format!(
+                    "{listener}://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,BROKER://0.0.0.0:9094"
+                ),
             )
             .with_env_var(
                 "KAFKA_ADVERTISED_LISTENERS",
-                format!("{listener}://127.0.0.1:{port}"),
+                format!("{listener}://127.0.0.1:{port},BROKER://localhost:9094"),
             )
             .with_env_var("KAFKA_CONTROLLER_LISTENER_NAMES", "CONTROLLER")
+            .with_env_var("KAFKA_INTER_BROKER_LISTENER_NAME", "BROKER")
             .with_env_var(
                 "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP",
-                format!("CONTROLLER:PLAINTEXT,{listener}:{protocol}"),
+                format!("CONTROLLER:PLAINTEXT,BROKER:PLAINTEXT,{listener}:{protocol}"),
             )
             .with_env_var("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "1")
             .with_env_var("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
@@ -149,9 +155,6 @@ impl KafkaContainer {
         if let Some((user, password)) = sasl {
             request = request
                 .with_env_var("KAFKA_SASL_ENABLED_MECHANISMS", "PLAIN")
-                // The only broker listener is SASL, so the broker authenticates to itself too.
-                .with_env_var("KAFKA_INTER_BROKER_LISTENER_NAME", listener)
-                .with_env_var("KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL", "PLAIN")
                 .with_env_var(
                     "KAFKA_LISTENER_NAME_CLIENT_PLAIN_SASL_JAAS_CONFIG",
                     format!(

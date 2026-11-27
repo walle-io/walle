@@ -1,0 +1,946 @@
+//! The exactly_once sink: one transactional producer per walle partition. Every transaction also
+//! commits the partition's next walle offset (*K*) and transaction sequence (*S*) with
+//! `send_offsets_to_transaction`, as consumer group `{group_prefix}{pipeline}-{partition}` on
+//! partition 0 of the (empty) offsets topic, with metadata `walle:2:<S>:<epoch>` (the writer's
+//! lease epoch; `walle:1:<S>`, written before epochs were recorded, still reads). Kafka records
+//! that offset atomically with the transaction's records, so a `read_committed` consumer sees a
+//! batch exactly when its commit is recorded.
+//!
+//! Every blocking librdkafka call runs on a blocking thread.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+use rdkafka::config::ClientConfig;
+use rdkafka::consumer::{BaseConsumer, Consumer as _, ConsumerGroupMetadata};
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use rdkafka::producer::Producer as _;
+use rdkafka::{Offset as KafkaOffset, TopicPartitionList};
+use tokio::sync::OnceCell;
+use walle_core::Change;
+use walle_core::log::Offset;
+use walle_core::sink::{
+    BatchOutcome, ErrorClass, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
+};
+use walle_telemetry::trace::current_traceparent;
+
+use crate::produce::produce_all;
+use crate::record::TopicTemplate;
+use crate::sink::{Producer, WalleContext, build_producer, drop_off_runtime};
+use crate::{KafkaConfig, Transactions};
+
+/// Set on every transactional producer. librdkafka 2.16's default `rebootstrap` decommissions all
+/// brokers when every one of them is down; a group coordinator it cached keeps pointing at the
+/// decommissioned broker, so the next `send_offsets_to_transaction` waits for it forever, past its
+/// own timeout (seen in `eos_kafka_outage_blocks_then_delivers_exactly_once`).
+const RECOVERY_STRATEGY: (&str, &str) = ("metadata.recovery.strategy", "none");
+
+/// How long past its own timeout a transactional call may block before walle stops waiting for it
+/// and reports the outcome unknown. librdkafka should return by its timeout; this bounds a call
+/// that does not (its blocking thread and producer are then left behind).
+const STUCK_GRACE: Duration = Duration::from_secs(5);
+const STUCK: &str = "kafka transactional call did not return within its timeout; leaving it behind";
+
+/// The commit metadata walle writes: `walle:2:<seq>:<epoch>`.
+const METADATA_PREFIX: &str = "walle:2:";
+/// The earlier commit metadata, `walle:1:<seq>`: read with epoch `0` (unknown).
+const METADATA_PREFIX_V1: &str = "walle:1:";
+
+/// Producer-only properties walle sets, left out of the offset-reading consumer and the admin
+/// client (librdkafka would warn that it ignores them).
+const PRODUCER_ONLY: &[&str] = &[
+    "acks",
+    "batch.num.messages",
+    "batch.size",
+    "compression.codec",
+    "compression.level",
+    "enable.idempotence",
+    "linger.ms",
+    "message.timeout.ms",
+    "partitioner",
+    "queue.buffering.max.kbytes",
+    "queue.buffering.max.messages",
+    "request.timeout.ms",
+    "transaction.timeout.ms",
+    "transactional.id",
+];
+
+/// The exactly_once Kafka sink of one pipeline (see the module docs).
+pub struct KafkaTransactionalSink {
+    pipeline: String,
+    config: KafkaConfig,
+    transactions: Transactions,
+    template: Arc<TopicTemplate>,
+    /// How long one change may wait for room in the local queue (`message_timeout_ms`).
+    queue_full_timeout: Duration,
+    /// `transactions.timeout_ms`: the bound of every transactional call and of one `write`.
+    timeout: Duration,
+    /// Properties of the offset-reading consumer and the admin client.
+    client_props: BTreeMap<String, String>,
+    /// Set once the offsets topic is known to exist; an error leaves it unset for the next open.
+    offsets_topic_ready: OnceCell<()>,
+}
+
+impl KafkaTransactionalSink {
+    /// Validate `config` for `pipeline` and parse the topic template. Invalid config is `Fatal`.
+    /// No broker is contacted.
+    pub fn new(pipeline: &str, config: KafkaConfig) -> Result<KafkaTransactionalSink, SinkError> {
+        let props = config.transactional_properties(pipeline, 0)?;
+        let template = TopicTemplate::parse(&config.topic)?;
+        let transactions = config.transactions();
+        let client_props = props
+            .into_iter()
+            .filter(|(k, _)| !PRODUCER_ONLY.contains(&k.as_str()))
+            .collect();
+        Ok(KafkaTransactionalSink {
+            pipeline: pipeline.to_owned(),
+            queue_full_timeout: Duration::from_millis(config.message_timeout_ms),
+            timeout: Duration::from_millis(transactions.timeout_ms),
+            config,
+            transactions,
+            template: Arc::new(template),
+            client_props,
+            offsets_topic_ready: OnceCell::new(),
+        })
+    }
+
+    /// [`open`](TransactionalSink::open), returning the concrete session.
+    pub async fn open_session(
+        &self,
+        partition: u32,
+    ) -> Result<(KafkaSession, Option<SinkCommit>), SinkError> {
+        self.offsets_topic_ready
+            .get_or_try_init(|| self.ensure_offsets_topic())
+            .await?;
+
+        // Fence every earlier producer of this partition; the broker aborts its open transaction
+        // or completes its prepared commit before `init_transactions` returns.
+        let mut props = self
+            .config
+            .transactional_properties(&self.pipeline, partition)?;
+        props.insert(RECOVERY_STRATEGY.0.into(), RECOVERY_STRATEGY.1.into());
+        let id = props["transactional.id"].clone();
+        let producer = Arc::new(build_producer(&props)?);
+        let timeout = self.timeout;
+        let init = blocking_within(timeout + STUCK_GRACE, {
+            let producer = Arc::clone(&producer);
+            move || producer.init_transactions(timeout)
+        })
+        .await;
+        let Some(init) = init else {
+            tracing::error!(transactional_id = %id, "{STUCK}: init_transactions");
+            drop_off_runtime(producer);
+            return Err(SinkError::retryable(format!(
+                "kafka init_transactions of transactional.id {id:?} did not return within \
+                 {timeout:?}"
+            )));
+        };
+        if let Err(e) = init {
+            drop_off_runtime(producer);
+            return Err(init_error(&id, &e));
+        }
+
+        let group = format!(
+            "{}{}-{partition}",
+            self.transactions.group_prefix, self.pipeline
+        );
+        let (cgm, committed) = match self.read_committed(&group).await {
+            Ok(read) => read,
+            Err(e) => {
+                drop_off_runtime(producer);
+                return Err(e);
+            }
+        };
+        tracing::debug!(
+            pipeline = %self.pipeline,
+            partition,
+            transactional_id = %id,
+            ?committed,
+            "kafka transactional session open"
+        );
+        let session = KafkaSession {
+            id,
+            producer: Some(producer),
+            cgm: Arc::new(cgm),
+            offsets_topic: self.transactions.offsets_topic.clone(),
+            template: Arc::clone(&self.template),
+            queue_full_timeout: self.queue_full_timeout,
+            timeout: self.timeout,
+            dead: false,
+        };
+        Ok((session, committed))
+    }
+
+    fn client_config(&self) -> ClientConfig {
+        let mut config = ClientConfig::new();
+        for (k, v) in &self.client_props {
+            config.set(k, v);
+        }
+        config
+    }
+
+    /// Create the offsets topic if missing (`create_offsets_topic`), or check that it exists.
+    async fn ensure_offsets_topic(&self) -> Result<(), SinkError> {
+        let topic = self.transactions.offsets_topic.clone();
+        let timeout = self.timeout;
+        if !self.transactions.create_offsets_topic {
+            let mut config = self.client_config();
+            config.set("allow.auto.create.topics", "false");
+            return blocking(move || {
+                let consumer: BaseConsumer<WalleContext> = config
+                    .create_with_context(WalleContext)
+                    .map_err(|e| SinkError::fatal(format!("kafka consumer: {e}")))?;
+                let metadata = consumer
+                    .fetch_metadata(Some(&topic), timeout)
+                    .map_err(|e| {
+                        SinkError::retryable(format!("kafka metadata of {topic:?}: {e}"))
+                    })?;
+                let error = metadata
+                    .topics()
+                    .iter()
+                    .find(|t| t.name() == topic)
+                    .map(|t| t.error().map(RDKafkaErrorCode::from));
+                match error {
+                    Some(None) => Ok(()),
+                    None | Some(Some(RDKafkaErrorCode::UnknownTopicOrPartition)) => {
+                        Err(SinkError::fatal(format!(
+                            "offsets topic {topic:?} does not exist and \
+                             transactions.create_offsets_topic is false"
+                        )))
+                    }
+                    Some(Some(code)) => Err(SinkError {
+                        class: admin_class(code),
+                        message: format!("kafka metadata of {topic:?}: {code}"),
+                    }),
+                }
+            })
+            .await;
+        }
+
+        let admin: AdminClient<WalleContext> = self
+            .client_config()
+            .create_with_context(WalleContext)
+            .map_err(|e| SinkError::fatal(format!("kafka admin client: {e}")))?;
+        let options = AdminOptions::new()
+            .request_timeout(Some(timeout))
+            .operation_timeout(Some(timeout));
+        // One partition and the broker's default replication factor.
+        let new = NewTopic::new(&topic, 1, TopicReplication::Fixed(-1));
+        let results = admin.create_topics([&new], &options).await;
+        drop_off_runtime(admin);
+        let results = results.map_err(|e| {
+            SinkError::retryable(format!("kafka create offsets topic {topic:?}: {e}"))
+        })?;
+        for result in results {
+            match result {
+                Ok(_) => tracing::info!(topic = %topic, "created the kafka offsets topic"),
+                Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
+                Err((_, code)) => {
+                    return Err(SinkError {
+                        class: admin_class(code),
+                        message: format!("kafka create offsets topic {topic:?}: {code}"),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The group metadata of `group` (for `send_offsets_to_transaction`) and what it committed on
+    /// the offsets topic.
+    async fn read_committed(
+        &self,
+        group: &str,
+    ) -> Result<(ConsumerGroupMetadata, Option<SinkCommit>), SinkError> {
+        let mut config = self.client_config();
+        config
+            .set("group.id", group)
+            // The offset fetch then requires stable offsets: none pending in a transaction.
+            .set("isolation.level", "read_committed")
+            .set("enable.auto.commit", "false");
+        let topic = self.transactions.offsets_topic.clone();
+        let timeout = self.timeout;
+        let group = group.to_owned();
+        blocking(move || {
+            let consumer: BaseConsumer<WalleContext> = config
+                .create_with_context(WalleContext)
+                .map_err(|e| SinkError::fatal(format!("kafka consumer: {e}")))?;
+            let cgm = consumer.group_metadata().ok_or_else(|| {
+                SinkError::fatal(format!("kafka consumer group {group:?}: no group metadata"))
+            })?;
+            // A fresh broker answers `NotCoordinator` or `CoordinatorLoadInProgress` while it
+            // loads the group coordinator; retryable errors are retried within `timeout`.
+            let deadline = Instant::now() + timeout;
+            let committed = loop {
+                let fetched = fetch_committed(&consumer, &topic, &group, left(deadline));
+                match fetched {
+                    Err(e) if e.class == ErrorClass::Retryable && Instant::now() < deadline => {
+                        tracing::debug!(error = %e.message, "kafka committed offsets: retrying");
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    other => break other?,
+                }
+            };
+            // The consumer is closed here, on the blocking thread.
+            Ok((cgm, committed))
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl TransactionalSink for KafkaTransactionalSink {
+    fn kind(&self) -> &'static str {
+        "kafka"
+    }
+
+    async fn open(
+        &self,
+        partition: u32,
+    ) -> Result<(Box<dyn SinkSession>, Option<SinkCommit>), SinkError> {
+        let (session, committed) = self.open_session(partition).await?;
+        Ok((Box::new(session), committed))
+    }
+}
+
+/// One committed-offset fetch of partition 0 of `topic` for `group` (blocking).
+fn fetch_committed(
+    consumer: &BaseConsumer<WalleContext>,
+    topic: &str,
+    group: &str,
+    timeout: Duration,
+) -> Result<Option<SinkCommit>, SinkError> {
+    let mut wanted = TopicPartitionList::new();
+    wanted.add_partition(topic, 0);
+    let offsets = consumer
+        .committed_offsets(wanted, timeout)
+        .map_err(|e| fetch_error(group, &e))?;
+    match offsets.find_partition(topic, 0) {
+        None => Ok(None),
+        Some(entry) => {
+            entry.error().map_err(|e| fetch_error(group, &e))?;
+            parse_committed(group, entry.offset(), entry.metadata())
+        }
+    }
+}
+
+/// Error class of a failed topic creation or metadata lookup.
+fn admin_class(code: RDKafkaErrorCode) -> ErrorClass {
+    use RDKafkaErrorCode as C;
+    match code {
+        C::TopicAuthorizationFailed
+        | C::ClusterAuthorizationFailed
+        | C::PolicyViolation
+        | C::InvalidTopic
+        | C::InvalidPartitions
+        | C::InvalidReplicationFactor
+        | C::InvalidConfig => ErrorClass::Fatal,
+        _ => ErrorClass::Retryable,
+    }
+}
+
+/// A failed committed-offset fetch: retryable unless the group is not ours to read.
+fn fetch_error(group: &str, e: &KafkaError) -> SinkError {
+    let message = format!("kafka committed offsets of consumer group {group:?}: {e}");
+    match e.rdkafka_error_code() {
+        Some(RDKafkaErrorCode::GroupAuthorizationFailed) => SinkError::fatal(message),
+        // Includes `UnstableOffsetCommit`: a transaction holding offsets is still completing.
+        _ => SinkError::retryable(message),
+    }
+}
+
+/// The commit walle recorded for `group`, `None` if nothing is committed. Metadata
+/// `walle:2:<seq>:<epoch>` carries the writer's lease epoch; `walle:1:<seq>` reads as epoch `0`
+/// (unknown).
+fn parse_committed(
+    group: &str,
+    offset: KafkaOffset,
+    metadata: &str,
+) -> Result<Option<SinkCommit>, SinkError> {
+    if offset == KafkaOffset::Invalid {
+        return Ok(None);
+    }
+    let number = |s: &str| s.parse::<u64>().ok();
+    let written = if let Some(rest) = metadata.strip_prefix(METADATA_PREFIX) {
+        rest.split_once(':')
+            .and_then(|(seq, epoch)| Some((number(seq)?, number(epoch)?)))
+    } else {
+        metadata
+            .strip_prefix(METADATA_PREFIX_V1)
+            .and_then(number)
+            .map(|seq| (seq, 0))
+    };
+    match (offset, written) {
+        (KafkaOffset::Offset(next), Some((seq, epoch))) if next >= 0 => Ok(Some(SinkCommit {
+            next: Offset(next.unsigned_abs()),
+            seq,
+            epoch,
+        })),
+        _ => Err(SinkError::fatal(format!(
+            "consumer group {group:?} holds offsets walle did not write (metadata {metadata:?}); \
+             use another transactions.group_prefix or delete the group"
+        ))),
+    }
+}
+
+/// Run a blocking librdkafka call on a blocking thread. A panic there is resumed here.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(v) => v,
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(e) => panic!("kafka blocking call did not finish: {e}"),
+        },
+    }
+}
+
+/// Run a transactional librdkafka call on its own detached thread and wait at most `limit` for
+/// it; `None` if it did not return by then. An abandoned call keeps running on that thread, which
+/// does not belong to the tokio runtime, so it never holds up runtime shutdown (a `spawn_blocking`
+/// task would: dropping a runtime waits for its blocking tasks). A panic there is resumed here.
+async fn blocking_within<T: Send + 'static>(
+    limit: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("walle-kafka-txn".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            // The receiver is gone if the caller stopped waiting.
+            let _ = tx.send(result);
+        })
+        .expect("spawn a kafka transactional call thread");
+    match tokio::time::timeout(limit, rx).await {
+        Ok(Ok(Ok(v))) => Some(v),
+        Ok(Ok(Err(panic))) => std::panic::resume_unwind(panic),
+        Ok(Err(_)) => unreachable!("the call thread always sends its result"),
+        Err(_) => None,
+    }
+}
+
+/// A failed `init_transactions` of `id`: an authorization failure or another non-retriable error
+/// needs an operator (`Fatal`); anything else is retried.
+fn init_error(id: &str, e: &KafkaError) -> SinkError {
+    if e.rdkafka_error_code() == Some(RDKafkaErrorCode::TransactionalIdAuthorizationFailed) {
+        return SinkError::fatal(format!(
+            "kafka init_transactions: not authorized to use transactional.id {id:?}; grant the \
+             client's principal WRITE and DESCRIBE on that transactional id in the cluster's \
+             ACLs: {e}"
+        ));
+    }
+    let message = format!("kafka init_transactions of transactional.id {id:?}: {e}");
+    match e {
+        KafkaError::Transaction(err) if !err.is_retriable() => SinkError::fatal(message),
+        _ => SinkError::retryable(message),
+    }
+}
+
+/// A transactional call of `id` at `step` was refused as not authorized (the ACLs changed while
+/// the session was open). Its outcome is reported unknown: the session is not used again, and
+/// the reopen then fails `Fatal` at `init_transactions`.
+fn unauthorized(id: &str, step: &str, e: &KafkaError) -> TxnOutcome {
+    TxnOutcome::Unknown(SinkError::retryable(format!(
+        "kafka {step}: not authorized to use transactional.id {id:?} (check the client's ACLs \
+         on that transactional id): {e}; transaction outcome unknown"
+    )))
+}
+
+/// What a failed transactional call means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxnError {
+    /// A newer producer owns the transactional.id.
+    Fenced,
+    /// The client may not use the transactional.id (`TransactionalIdAuthorizationFailed`): an
+    /// ACL problem, not fencing.
+    Unauthorized,
+    /// The call may be repeated.
+    Retriable,
+    /// The transaction must be aborted; the producer stays usable.
+    Abortable,
+    /// The producer is unusable.
+    Fatal,
+    Other,
+}
+
+fn txn_error(e: &KafkaError) -> TxnError {
+    use RDKafkaErrorCode as C;
+    match e.rdkafka_error_code() {
+        Some(C::Fenced | C::ProducerFenced | C::InvalidProducerEpoch) => return TxnError::Fenced,
+        Some(C::TransactionalIdAuthorizationFailed) => return TxnError::Unauthorized,
+        _ => {}
+    }
+    match e {
+        KafkaError::Transaction(err) if err.is_retriable() => TxnError::Retriable,
+        KafkaError::Transaction(err) if err.txn_requires_abort() => TxnError::Abortable,
+        KafkaError::Transaction(err) if err.is_fatal() => TxnError::Fatal,
+        _ => TxnError::Other,
+    }
+}
+
+/// The offsets one transaction commits: `next` (*K*) with metadata `walle:2:<seq>:<epoch>` on
+/// partition 0 of `topic`.
+fn commit_offsets(
+    topic: &str,
+    next: i64,
+    seq: u64,
+    epoch: u64,
+) -> Result<TopicPartitionList, KafkaError> {
+    let mut offsets = TopicPartitionList::new();
+    let mut entry = offsets.add_partition(topic, 0);
+    entry.set_offset(KafkaOffset::Offset(next))?;
+    entry.set_metadata(format!("{METADATA_PREFIX}{seq}:{epoch}"));
+    Ok(offsets)
+}
+
+/// The time left until `deadline`, at least 1 ms (librdkafka reads 0 as "do not wait").
+fn left(deadline: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1))
+}
+
+/// An open session of one walle partition: its transactional producer, fencing every older one.
+pub struct KafkaSession {
+    /// The producer's `transactional.id`.
+    id: String,
+    /// Always `Some` until dropped.
+    producer: Option<Arc<Producer>>,
+    cgm: Arc<ConsumerGroupMetadata>,
+    offsets_topic: String,
+    template: Arc<TopicTemplate>,
+    queue_full_timeout: Duration,
+    timeout: Duration,
+    /// Set after `Fenced` or `Unknown`: the producer's transaction state is not to be trusted, so
+    /// every later write returns `Unknown` without calling Kafka.
+    dead: bool,
+}
+
+impl KafkaSession {
+    fn producer(&self) -> Arc<Producer> {
+        Arc::clone(self.producer.as_ref().expect("producer until drop"))
+    }
+
+    fn fenced(&self, step: &str, e: &KafkaError) -> TxnOutcome {
+        TxnOutcome::Fenced(format!(
+            "kafka {step}: transactional.id {:?} is owned by a newer producer: {e}",
+            self.id
+        ))
+    }
+
+    fn unknown(&self, step: &str, e: &KafkaError) -> TxnOutcome {
+        TxnOutcome::Unknown(SinkError::retryable(format!(
+            "kafka {step} of transactional.id {:?}: {e}; transaction outcome unknown",
+            self.id
+        )))
+    }
+
+    /// A call that did not return: its outcome is unknown and the session must not be used again.
+    fn stuck(&self, step: &str) -> TxnOutcome {
+        tracing::error!(transactional_id = %self.id, "{STUCK}: {step}");
+        TxnOutcome::Unknown(SinkError::retryable(format!(
+            "kafka {step} of transactional.id {:?} did not return within its timeout; \
+             transaction outcome unknown",
+            self.id
+        )))
+    }
+
+    /// Abort the open transaction: `Ok` if aborted, else the outcome to return.
+    async fn abort(&self, deadline: Instant) -> Result<(), TxnOutcome> {
+        let producer = self.producer();
+        let timeout = left(deadline);
+        let aborted = blocking_within(timeout + STUCK_GRACE, move || {
+            producer.abort_transaction(timeout)
+        })
+        .await;
+        match aborted {
+            None => Err(self.stuck("abort_transaction")),
+            Some(Ok(())) => Ok(()),
+            Some(Err(e)) if txn_error(&e) == TxnError::Fenced => {
+                Err(self.fenced("abort_transaction", &e))
+            }
+            Some(Err(e)) if txn_error(&e) == TxnError::Unauthorized => {
+                Err(unauthorized(&self.id, "abort_transaction", &e))
+            }
+            Some(Err(e)) => Err(self.unknown("abort_transaction", &e)),
+        }
+    }
+
+    /// Abort, then `Retry` with `error`; or the abort's own failure.
+    async fn abort_then_retry(&self, deadline: Instant, error: SinkError) -> TxnOutcome {
+        match self.abort(deadline).await {
+            Ok(()) => TxnOutcome::Retry(error),
+            Err(outcome) => outcome,
+        }
+    }
+
+    /// Map a failed `begin_transaction` or `send_offsets_to_transaction`.
+    async fn failed(&self, step: &str, e: KafkaError, deadline: Instant) -> TxnOutcome {
+        let retry = || SinkError::retryable(format!("kafka {step}: {e}; transaction aborted"));
+        match (txn_error(&e), step) {
+            (TxnError::Fenced, _) => self.fenced(step, &e),
+            (TxnError::Unauthorized, _) => unauthorized(&self.id, step, &e),
+            (TxnError::Abortable, _) => self.abort_then_retry(deadline, retry()).await,
+            (TxnError::Fatal, _) => self.unknown(step, &e),
+            (_, SEND_OFFSETS) => self.abort_then_retry(deadline, retry()).await,
+            // `begin_transaction` is local: anything else is a producer state walle does not
+            // expect, and a reopen builds a fresh producer.
+            _ => self.unknown(step, &e),
+        }
+    }
+
+    /// One transaction: `batch` plus `commit` (see the module docs).
+    async fn transaction(&self, batch: &[Change], commit: SinkCommit) -> TxnOutcome {
+        let deadline = Instant::now() + self.timeout;
+        let Ok(next) = i64::try_from(commit.next.0) else {
+            return TxnOutcome::Retry(SinkError::fatal(format!(
+                "walle offset {} does not fit a kafka offset",
+                commit.next.0
+            )));
+        };
+        let producer = self.producer();
+        let p = Arc::clone(&producer);
+        match blocking_within(STUCK_GRACE, move || p.begin_transaction()).await {
+            None => return self.stuck(BEGIN),
+            Some(Err(e)) => return self.failed(BEGIN, e, deadline).await,
+            Some(Ok(())) => {}
+        }
+
+        // Delivery reports are bounded by `message_timeout_ms`, but librdkafka holds back records
+        // of partitions it could not yet add to the transaction (coordinator down) past it; the
+        // transaction deadline bounds the wait. Aborting purges what is still queued.
+        let produced = tokio::time::timeout(
+            left(deadline),
+            produce_all(
+                &producer,
+                &self.template,
+                batch,
+                current_traceparent().as_deref(),
+                self.queue_full_timeout,
+            ),
+        )
+        .await;
+        let Ok(outcomes) = produced else {
+            let error = SinkError::retryable(format!(
+                "kafka produce: delivery reports not received within transactions.timeout_ms \
+                 ({:?})",
+                self.timeout
+            ));
+            return self.abort_then_retry(deadline, error).await;
+        };
+        if let Some(first) = outcomes.iter().find_map(|o| o.as_ref().err()).cloned() {
+            let rejected: Vec<(usize, SinkError)> = outcomes
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, o)| match o {
+                    Err(e) if e.class == ErrorClass::Fatal => Some((i, e)),
+                    _ => None,
+                })
+                .collect();
+            return match self.abort(deadline).await {
+                Err(outcome) => outcome,
+                Ok(()) if rejected.is_empty() => TxnOutcome::Retry(first),
+                Ok(()) => TxnOutcome::Rejected(rejected),
+            };
+        }
+
+        let offsets = match commit_offsets(&self.offsets_topic, next, commit.seq, commit.epoch) {
+            Ok(offsets) => offsets,
+            Err(e) => {
+                let error = SinkError::fatal(format!("kafka commit offsets: {e}"));
+                return self.abort_then_retry(deadline, error).await;
+            }
+        };
+        let (p, cgm, timeout) = (Arc::clone(&producer), Arc::clone(&self.cgm), left(deadline));
+        let sent = blocking_within(timeout + STUCK_GRACE, move || {
+            p.send_offsets_to_transaction(&offsets, &cgm, timeout)
+        })
+        .await;
+        match sent {
+            None => return self.stuck(SEND_OFFSETS),
+            Some(Err(e)) => return self.failed(SEND_OFFSETS, e, deadline).await,
+            Some(Ok(())) => {}
+        }
+
+        loop {
+            let (p, timeout) = (Arc::clone(&producer), left(deadline));
+            let committed =
+                blocking_within(timeout + STUCK_GRACE, move || p.commit_transaction(timeout)).await;
+            let e = match committed {
+                None => return self.stuck(COMMIT),
+                Some(Ok(())) => return TxnOutcome::Committed,
+                Some(Err(e)) => e,
+            };
+            match txn_error(&e) {
+                TxnError::Fenced => return self.fenced(COMMIT, &e),
+                TxnError::Unauthorized => return unauthorized(&self.id, COMMIT, &e),
+                TxnError::Retriable if Instant::now() < deadline => {
+                    tracing::debug!(error = %e, "kafka commit_transaction: retrying");
+                    tokio::time::sleep(Duration::from_millis(100).min(left(deadline))).await;
+                }
+                TxnError::Abortable => {
+                    let error =
+                        SinkError::retryable(format!("kafka {COMMIT}: {e}; transaction aborted"));
+                    return self.abort_then_retry(deadline, error).await;
+                }
+                // Retries exhausted, a fatal producer, or anything else: the commit may or may
+                // not have happened.
+                _ => return self.unknown(COMMIT, &e),
+            }
+        }
+    }
+
+    /// Begin a transaction, produce `batch` and flush it, then return without committing or
+    /// aborting: the records are on the broker inside an open transaction, as after a crash.
+    #[cfg(feature = "testing")]
+    pub async fn produce_without_commit_for_test(&mut self, batch: &[Change]) -> BatchOutcome {
+        let producer = self.producer();
+        let p = Arc::clone(&producer);
+        if let Err(e) = blocking(move || p.begin_transaction()).await {
+            return vec![Err(SinkError::retryable(e.to_string())); batch.len()];
+        }
+        let outcomes = produce_all(
+            &producer,
+            &self.template,
+            batch,
+            None,
+            self.queue_full_timeout,
+        )
+        .await;
+        let timeout = self.timeout;
+        if let Err(e) = blocking(move || producer.flush(timeout)).await {
+            return vec![Err(SinkError::retryable(e.to_string())); batch.len()];
+        }
+        outcomes
+    }
+}
+
+const BEGIN: &str = "begin_transaction";
+const SEND_OFFSETS: &str = "send_offsets_to_transaction";
+const COMMIT: &str = "commit_transaction";
+
+#[async_trait]
+impl SinkSession for KafkaSession {
+    async fn write(&mut self, batch: &[Change], commit: SinkCommit) -> TxnOutcome {
+        if self.dead {
+            return TxnOutcome::Unknown(SinkError::retryable("session closed"));
+        }
+        let outcome = self.transaction(batch, commit).await;
+        if matches!(outcome, TxnOutcome::Fenced(_) | TxnOutcome::Unknown(_)) {
+            self.dead = true;
+        }
+        outcome
+    }
+}
+
+impl Drop for KafkaSession {
+    fn drop(&mut self) {
+        if let Some(producer) = self.producer.take() {
+            drop_off_runtime(producer);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn committed_offset_parses() {
+        assert_eq!(parse_committed("g", KafkaOffset::Invalid, ""), Ok(None));
+        assert_eq!(
+            parse_committed("g", KafkaOffset::Offset(9), "walle:2:2:1700000000123"),
+            Ok(Some(SinkCommit {
+                next: Offset(9),
+                seq: 2,
+                epoch: 1_700_000_000_123,
+            }))
+        );
+        // The earlier format: the epoch is unknown.
+        assert_eq!(
+            parse_committed("g", KafkaOffset::Offset(9), "walle:1:2"),
+            Ok(Some(SinkCommit {
+                next: Offset(9),
+                seq: 2,
+                epoch: 0,
+            }))
+        );
+        for (offset, metadata) in [
+            (KafkaOffset::Offset(5), "x"),
+            (KafkaOffset::Offset(5), ""),
+            (KafkaOffset::Offset(5), "walle:2:1"),
+            (KafkaOffset::Offset(5), "walle:2:1:"),
+            (KafkaOffset::Offset(5), "walle:2::7"),
+            (KafkaOffset::Offset(5), "walle:2:1:7:8"),
+            (KafkaOffset::Offset(5), "walle:2:1:-7"),
+            (KafkaOffset::Offset(5), "walle:1:1:7"),
+            (KafkaOffset::Offset(5), "walle:3:1:7"),
+            (KafkaOffset::Offset(5), "walle:1:-1"),
+            (KafkaOffset::Offset(5), "walle:1:"),
+            (KafkaOffset::Beginning, "walle:1:1"),
+            (KafkaOffset::Beginning, "walle:2:1:7"),
+        ] {
+            let err = parse_committed("walle-p-0", offset, metadata).unwrap_err();
+            assert_eq!(err.class, ErrorClass::Fatal);
+            assert_eq!(
+                err.message,
+                format!(
+                    "consumer group \"walle-p-0\" holds offsets walle did not write (metadata \
+                     {metadata:?}); use another transactions.group_prefix or delete the group"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn fenced_codes_are_fenced() {
+        use RDKafkaErrorCode as C;
+        for code in [C::Fenced, C::ProducerFenced, C::InvalidProducerEpoch] {
+            assert_eq!(txn_error(&KafkaError::Global(code)), TxnError::Fenced);
+        }
+        assert_eq!(
+            txn_error(&KafkaError::Global(C::TransactionalIdAuthorizationFailed)),
+            TxnError::Unauthorized,
+            "an ACL error is not fencing"
+        );
+        assert_eq!(
+            txn_error(&KafkaError::Flush(C::OperationTimedOut)),
+            TxnError::Other
+        );
+    }
+
+    #[test]
+    fn transactional_id_authorization_failure_at_open_is_fatal() {
+        let e = KafkaError::Global(RDKafkaErrorCode::TransactionalIdAuthorizationFailed);
+        let err = init_error("walle-p-0", &e);
+        assert_eq!(err.class, ErrorClass::Fatal);
+        assert!(
+            err.message.starts_with(
+                "kafka init_transactions: not authorized to use transactional.id \"walle-p-0\"; \
+                 grant the client's principal WRITE and DESCRIBE on that transactional id in the \
+                 cluster's ACLs: "
+            ),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains("fenced"), "{}", err.message);
+        // Anything else that is not a transaction error stays retryable.
+        let err = init_error(
+            "walle-p-0",
+            &KafkaError::Global(RDKafkaErrorCode::BrokerNotAvailable),
+        );
+        assert_eq!(err.class, ErrorClass::Retryable);
+    }
+
+    #[test]
+    fn transactional_id_authorization_failure_during_write_is_unknown() {
+        let e = KafkaError::Global(RDKafkaErrorCode::TransactionalIdAuthorizationFailed);
+        match unauthorized("walle-p-0", COMMIT, &e) {
+            TxnOutcome::Unknown(err) => {
+                assert!(
+                    err.message.starts_with(
+                        "kafka commit_transaction: not authorized to use transactional.id \
+                         \"walle-p-0\" (check the client's ACLs on that transactional id): "
+                    ),
+                    "{}",
+                    err.message
+                );
+                assert!(err.message.ends_with("; transaction outcome unknown"));
+                assert!(!err.message.contains("fenced"), "{}", err.message);
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unstable_offsets_are_retryable() {
+        let e = fetch_error(
+            "g",
+            &KafkaError::MetadataFetch(RDKafkaErrorCode::UnstableOffsetCommit),
+        );
+        assert_eq!(e.class, ErrorClass::Retryable);
+        let e = fetch_error(
+            "g",
+            &KafkaError::MetadataFetch(RDKafkaErrorCode::GroupAuthorizationFailed),
+        );
+        assert_eq!(e.class, ErrorClass::Fatal);
+    }
+
+    fn config(extra: serde_json::Value) -> KafkaConfig {
+        let mut c = serde_json::json!({"brokers": "127.0.0.1:1", "topic": "cdc"});
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            c[k] = v;
+        }
+        KafkaConfig::from_value(c).unwrap()
+    }
+
+    #[test]
+    fn new_needs_no_broker_and_validates() {
+        let sink = KafkaTransactionalSink::new("p", config(serde_json::json!({}))).unwrap();
+        assert_eq!(sink.kind(), "kafka");
+        assert_eq!(sink.client_props["bootstrap.servers"], "127.0.0.1:1");
+        for k in PRODUCER_ONLY {
+            assert!(!sink.client_props.contains_key(*k), "{k}");
+        }
+        let err = KafkaTransactionalSink::new("p", config(serde_json::json!({"acks": "leader"})))
+            .err()
+            .unwrap();
+        assert_eq!(err.class, ErrorClass::Fatal);
+        let err = KafkaTransactionalSink::new("p", config(serde_json::json!({"topic": "a{b}"})))
+            .err()
+            .unwrap();
+        assert_eq!(err.class, ErrorClass::Fatal);
+    }
+
+    #[test]
+    fn abandoned_call_does_not_block_runtime_shutdown() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let abandoned = rt.block_on(blocking_within(Duration::from_millis(50), move || {
+            // Blocks far past the watchdog, until released below.
+            let _ = held.recv_timeout(Duration::from_secs(60));
+        }));
+        assert!(abandoned.is_none(), "the watchdog gave up on the call");
+        let started = Instant::now();
+        drop(rt);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "runtime drop took {:?}",
+            started.elapsed()
+        );
+        drop(release);
+    }
+
+    #[tokio::test]
+    async fn watchdogged_call_returns_its_value_and_panic() {
+        assert_eq!(blocking_within(Duration::from_secs(5), || 7).await, Some(7));
+        let panicked = tokio::spawn(blocking_within(Duration::from_secs(5), || -> u8 {
+            panic!("boom")
+        }))
+        .await
+        .unwrap_err();
+        assert!(panicked.is_panic());
+    }
+
+    #[tokio::test]
+    async fn open_without_a_broker_is_retryable() {
+        let sink = KafkaTransactionalSink::new(
+            "p",
+            config(serde_json::json!({
+                "message_timeout_ms": 1000,
+                "transactions": {"timeout_ms": 1000},
+            })),
+        )
+        .unwrap();
+        let started = Instant::now();
+        let err = sink.open(0).await.err().expect("no broker");
+        assert_eq!(err.class, ErrorClass::Retryable, "{}", err.message);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+}

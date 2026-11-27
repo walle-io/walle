@@ -13,7 +13,7 @@ use walle_core::emit::{Emitter, LogEmitter};
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore, WriterLease};
 use walle_core::parking::{ParkError, ParkingStore};
 use walle_core::schema::{SchemaError, SchemaRegistry};
-use walle_core::sink::{Sink, SinkError};
+use walle_core::sink::{DeliveryGuarantee, Sink, SinkError, SinkRegistry, TransactionalSink};
 use walle_core::source::{Source, SourceError};
 use walle_log_sql::{PgBackfills, PgLog, PgLogPools, PgParking, PgSchemaRegistry};
 use walle_source_postgres::{
@@ -80,21 +80,10 @@ pub async fn run(
 
     // Build every sink before touching the network, so bad sink config fails fast.
     let registry = default_sink_registry();
-    let mut sinks: Vec<(&PipelineConfig, Arc<dyn Sink>, bool)> = Vec::new();
+    let mut sinks: Vec<(&PipelineConfig, PipelineSink)> = Vec::new();
     if run_workers {
         for pipeline in &config.pipelines {
-            let sink = registry
-                .build(&pipeline.sink.kind, pipeline.sink.config.clone())
-                .map_err(|source| RunError::Sink {
-                    pipeline: pipeline.id.clone(),
-                    source,
-                })?;
-            // Validated config only names registered kinds; `false` (split failed batches) is the
-            // safe assumption otherwise.
-            let per_message_outcome = registry
-                .capabilities(&pipeline.sink.kind)
-                .is_some_and(|caps| caps.per_message_outcome);
-            sinks.push((pipeline, Arc::from(sink), per_message_outcome));
+            sinks.push((pipeline, build_sink(&registry, pipeline)?));
         }
     }
 
@@ -206,18 +195,26 @@ pub async fn run(
     let mut sampled_pipelines = Vec::new();
     let sampled_parking = parking.clone();
     if let (Some(parking), Some(schemas)) = (parking, &worker_schemas) {
-        for (pipeline, sink, per_message_outcome) in sinks {
+        for (pipeline, sink) in sinks {
             let pipeline_id = pipeline.id.clone();
-            let worker = Worker::new(
-                Arc::clone(&log),
-                Arc::clone(&parking),
-                Arc::clone(schemas),
-                sink,
-                WorkerConfig {
-                    per_message_outcome,
-                    ..worker_config(pipeline, log.partitions(), epoch)
-                },
-            )
+            let config = worker_config(pipeline, log.partitions(), epoch);
+            let (log, parking, schemas) =
+                (Arc::clone(&log), Arc::clone(&parking), Arc::clone(schemas));
+            let worker = match sink {
+                PipelineSink::Plain(sink, per_message_outcome) => Worker::new(
+                    log,
+                    parking,
+                    schemas,
+                    sink,
+                    WorkerConfig {
+                        per_message_outcome,
+                        ..config
+                    },
+                ),
+                PipelineSink::Transactional(sink) => {
+                    Worker::exactly_once(log, parking, schemas, sink, config)
+                }
+            }
             .with_metrics(worker_metrics.clone());
             sampled_pipelines.push(pipeline_id.clone());
             let stop = stop.clone();
@@ -254,6 +251,42 @@ pub async fn run(
         let _ = sampler.await;
     }
     result
+}
+
+/// The sink a pipeline's worker delivers to.
+enum PipelineSink {
+    /// `at_most_once` and `at_least_once`, with whether the kind reports per-message outcomes.
+    Plain(Arc<dyn Sink>, bool),
+    /// `exactly_once`.
+    Transactional(Arc<dyn TransactionalSink>),
+}
+
+/// Build `pipeline`'s sink from its config, without network use: the transactional form for
+/// `exactly_once`, the plain one otherwise.
+fn build_sink(
+    registry: &SinkRegistry,
+    pipeline: &PipelineConfig,
+) -> Result<PipelineSink, RunError> {
+    let sink = &pipeline.sink;
+    let error = |source| RunError::Sink {
+        pipeline: pipeline.id.clone(),
+        source,
+    };
+    if sink.delivery == DeliveryGuarantee::ExactlyOnce {
+        let built = registry
+            .build_transactional(&sink.kind, &pipeline.id, sink.config.clone())
+            .map_err(error)?;
+        return Ok(PipelineSink::Transactional(built));
+    }
+    let built = registry
+        .build(&sink.kind, sink.config.clone())
+        .map_err(error)?;
+    // Validated config only names registered kinds; `false` (split failed batches) is the safe
+    // assumption otherwise.
+    let per_message_outcome = registry
+        .capabilities(&sink.kind)
+        .is_some_and(|caps| caps.per_message_outcome);
+    Ok(PipelineSink::Plain(Arc::from(built), per_message_outcome))
 }
 
 /// Wait for all `tasks`. The first failure cancels `stop` (so the others wind down) and is the
@@ -336,7 +369,6 @@ mod tests {
     use super::*;
     use crate::config::{DiscardConfig, ExhaustedConfig, OnFailureConfig};
     use std::time::Duration;
-    use walle_core::sink::DeliveryGuarantee;
 
     type Tasks = JoinSet<(String, Result<(), RunError>)>;
 
@@ -381,6 +413,84 @@ mod tests {
         assert_eq!(config.failure, FailurePolicy::from(&pipeline.on_failure));
         assert_eq!(config.failure.exhausted, walle_worker::Exhausted::Skip);
         assert_eq!(config.failure.discard, walle_worker::Discard::Old);
+    }
+
+    fn pipeline(
+        kind: &str,
+        config: serde_json::Value,
+        delivery: DeliveryGuarantee,
+    ) -> PipelineConfig {
+        PipelineConfig {
+            id: "p1".into(),
+            source: "main".into(),
+            sink: crate::config::SinkConfig {
+                kind: kind.into(),
+                config,
+                delivery,
+            },
+            on_failure: OnFailureConfig::default(),
+            initial_snapshot: false,
+        }
+    }
+
+    #[test]
+    fn plain_pipelines_get_a_plain_sink() {
+        let registry = default_sink_registry();
+        for delivery in [
+            DeliveryGuarantee::AtMostOnce,
+            DeliveryGuarantee::AtLeastOnce,
+        ] {
+            let built = build_sink(
+                &registry,
+                &pipeline("stdout", serde_json::Value::Null, delivery),
+            );
+            assert!(
+                matches!(built, Ok(PipelineSink::Plain(_, true))),
+                "{delivery}: stdout reports per-message outcomes"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "kafka")]
+    fn exactly_once_pipeline_gets_a_transactional_sink() {
+        let registry = default_sink_registry();
+        let config = serde_json::json!({ "brokers": "127.0.0.1:1", "topic": "t" });
+        let built = build_sink(
+            &registry,
+            &pipeline("kafka", config.clone(), DeliveryGuarantee::ExactlyOnce),
+        );
+        match built {
+            Ok(PipelineSink::Transactional(sink)) => assert_eq!(sink.kind(), "kafka"),
+            Ok(PipelineSink::Plain(..)) => panic!("exactly_once got a plain sink"),
+            Err(e) => panic!("{e}"),
+        }
+        let built = build_sink(
+            &registry,
+            &pipeline("kafka", config, DeliveryGuarantee::AtLeastOnce),
+        );
+        assert!(matches!(built, Ok(PipelineSink::Plain(_, true))));
+    }
+
+    #[test]
+    fn exactly_once_build_error_names_the_pipeline() {
+        let registry = default_sink_registry();
+        let built = build_sink(
+            &registry,
+            &pipeline(
+                "stdout",
+                serde_json::Value::Null,
+                DeliveryGuarantee::ExactlyOnce,
+            ),
+        );
+        match built {
+            Err(e @ RunError::Sink { .. }) => assert_eq!(
+                e.to_string(),
+                "pipeline p1: cannot build sink: sink stdout does not support exactly_once"
+            ),
+            Err(e) => panic!("unexpected error {e}"),
+            Ok(_) => panic!("stdout built for exactly_once"),
+        }
     }
 
     #[test]

@@ -15,7 +15,7 @@ use walle_core::log::{
 };
 use walle_core::parking::{
     Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStats, ParkedStatus,
-    ParkedUsage, ParkingStore, Tombstone,
+    ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
 };
 use walle_core::schema::SchemaRegistry as _;
 use walle_core::sink::{BatchOutcome, DeliveryGuarantee, Sink, SinkError};
@@ -1604,6 +1604,49 @@ impl ParkingStore for FlakyParking {
         self.check()?;
         self.inner.tombstones(p, limit).await
     }
+    async fn begin_redelivery(
+        &self,
+        p: &str,
+        partition: u32,
+        seq: u64,
+        epoch: u64,
+        ids: &[ParkedId],
+    ) -> Result<(), ParkError> {
+        self.check()?;
+        self.inner
+            .begin_redelivery(p, partition, seq, epoch, ids)
+            .await
+    }
+    async fn pending_redelivery(
+        &self,
+        p: &str,
+        partition: u32,
+    ) -> Result<Option<PendingRedelivery>, ParkError> {
+        self.check()?;
+        self.inner.pending_redelivery(p, partition).await
+    }
+    async fn finish_redelivery(
+        &self,
+        p: &str,
+        partition: u32,
+        seq: u64,
+        epoch: u64,
+    ) -> Result<u64, ParkError> {
+        self.check()?;
+        self.inner.finish_redelivery(p, partition, seq, epoch).await
+    }
+    async fn abandon_redelivery(
+        &self,
+        p: &str,
+        partition: u32,
+        seq: u64,
+        epoch: u64,
+    ) -> Result<(), ParkError> {
+        self.check()?;
+        self.inner
+            .abandon_redelivery(p, partition, seq, epoch)
+            .await
+    }
 }
 
 #[tokio::test]
@@ -1845,6 +1888,45 @@ impl ParkingStore for CountingParking {
     }
     async fn tombstones(&self, p: &str, limit: usize) -> Result<Vec<Tombstone>, ParkError> {
         self.inner.tombstones(p, limit).await
+    }
+    async fn begin_redelivery(
+        &self,
+        p: &str,
+        partition: u32,
+        seq: u64,
+        epoch: u64,
+        ids: &[ParkedId],
+    ) -> Result<(), ParkError> {
+        self.inner
+            .begin_redelivery(p, partition, seq, epoch, ids)
+            .await
+    }
+    async fn pending_redelivery(
+        &self,
+        p: &str,
+        partition: u32,
+    ) -> Result<Option<PendingRedelivery>, ParkError> {
+        self.inner.pending_redelivery(p, partition).await
+    }
+    async fn finish_redelivery(
+        &self,
+        p: &str,
+        partition: u32,
+        seq: u64,
+        epoch: u64,
+    ) -> Result<u64, ParkError> {
+        self.inner.finish_redelivery(p, partition, seq, epoch).await
+    }
+    async fn abandon_redelivery(
+        &self,
+        p: &str,
+        partition: u32,
+        seq: u64,
+        epoch: u64,
+    ) -> Result<(), ParkError> {
+        self.inner
+            .abandon_redelivery(p, partition, seq, epoch)
+            .await
     }
 }
 

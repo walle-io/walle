@@ -56,12 +56,17 @@ const PHASES: [&str; 9] = [
     "expire", "retry", "read", "blocked", "resolve", "deliver", "park", "commit", "wait",
 ];
 
+/// The `path` and `outcome` attributes of `walle.transactions`.
+const TXN_PATHS: [&str; 2] = ["log", "retry"];
+const TXN_OUTCOMES: [&str; 5] = ["committed", "retry", "rejected", "fenced", "unknown"];
+
 pub(crate) struct Recorder {
     metrics: WorkerMetrics,
     phases: [[KeyValue; 2]; 9],
     pipeline: [KeyValue; 1],
     sink: [KeyValue; 2],
     deliveries: [[KeyValue; 3]; 3],
+    transactions: [[[KeyValue; 4]; 5]; 2],
     retries: [[KeyValue; 2]; 3],
     parked: [[KeyValue; 2]; 2],
     tombstones: [[KeyValue; 2]; 3],
@@ -80,6 +85,16 @@ impl Recorder {
             sink: [pipeline_kv(), sink_kv()],
             deliveries: OUTCOMES
                 .map(|o| [pipeline_kv(), sink_kv(), KeyValue::new("outcome", o.name())]),
+            transactions: TXN_PATHS.map(|path| {
+                TXN_OUTCOMES.map(|outcome| {
+                    [
+                        pipeline_kv(),
+                        sink_kv(),
+                        KeyValue::new("path", path),
+                        KeyValue::new("outcome", outcome),
+                    ]
+                })
+            }),
             retries: OUTCOMES.map(|o| with("outcome", o.name())),
             parked: ["retrying", "dead"].map(|s| with("status", s)),
             tombstones: ["discarded_old", "expired", "at_most_once_failed"]
@@ -138,6 +153,18 @@ impl Recorder {
             if count > 0 {
                 self.metrics.deliveries.add(count, attributes);
             }
+        }
+    }
+
+    /// One exactly_once sink transaction on `path` (`log` | `retry`) ended with `outcome`
+    /// (`committed` | `retry` | `rejected` | `fenced` | `unknown`).
+    pub(crate) fn transaction(&self, path: &'static str, outcome: &'static str) {
+        let path = TXN_PATHS.iter().position(|p| *p == path);
+        let outcome = TXN_OUTCOMES.iter().position(|o| *o == outcome);
+        if let (Some(path), Some(outcome)) = (path, outcome) {
+            self.metrics
+                .transactions
+                .add(1, &self.transactions[path][outcome]);
         }
     }
 

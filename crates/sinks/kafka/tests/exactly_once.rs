@@ -1,0 +1,570 @@
+//! `KafkaTransactionalSink` against a real broker (Docker). Run with `cargo test -p
+//! walle-sink-kafka --test exactly_once -- --ignored`.
+//!
+//! Each test starts its own broker, so names only need to be unique within a test. Records are
+//! read back with `read_committed` unless a test says otherwise.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde_json::{Value as Json, json};
+use walle_core::log::Offset;
+use walle_core::payload::hex;
+use walle_core::sink::{
+    DeliveryGuarantee, ErrorClass, Sink, SinkCommit, SinkError, SinkFactory, SinkSession,
+    TransactionalSink, TxnOutcome,
+};
+use walle_core::{Change, Position, Row, Value};
+use walle_sink_kafka::testing::{
+    Received, commit_group_offset, create_topic, open_transaction_records, read_topic,
+    read_topic_uncommitted,
+};
+use walle_sink_kafka::{
+    HEADER_IDEMPOTENCY_KEY, KafkaConfig, KafkaSink, KafkaSinkFactory, KafkaTransactionalSink,
+};
+use walle_testkit::change;
+use walle_testkit::kafka::KafkaContainer;
+
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a read waits when the expected count is already reached or nothing more may come.
+const SETTLE: Duration = Duration::from_secs(3);
+
+fn config(bootstrap: &str, topic: &str, extra: Json) -> KafkaConfig {
+    let mut config = json!({ "brokers": bootstrap, "topic": topic });
+    for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+        config[k] = v;
+    }
+    KafkaConfig::from_value(config).unwrap()
+}
+
+/// A transactional sink of `pipeline` writing to `topic`, with extra config fields merged in.
+fn txn_sink(bootstrap: &str, topic: &str, pipeline: &str, extra: Json) -> KafkaTransactionalSink {
+    KafkaTransactionalSink::new(pipeline, config(bootstrap, topic, extra)).unwrap()
+}
+
+/// The writer lease epoch of every commit these tests write.
+const EPOCH: u64 = 1_700_000_000_123;
+
+fn commit(next: u64, seq: u64) -> SinkCommit {
+    SinkCommit {
+        next: Offset(next),
+        seq,
+        epoch: EPOCH,
+    }
+}
+
+fn idempotency_hex(c: &Change) -> Vec<u8> {
+    hex(&c.idempotency_key()).into_bytes()
+}
+
+/// The `walle_testkit::change` a record was produced from: source, Postgres lsn and integer key
+/// decoded from the payload v1 value.
+fn decode(r: &Received) -> Change {
+    let source = r.value["source_id"].as_str().expect("source_id");
+    let position: Position = serde_json::from_value(r.value["position"].clone()).expect("position");
+    let lsn = u64::from_be_bytes(position.as_bytes()[..8].try_into().unwrap());
+    let key = r.value["key"]
+        .as_object()
+        .and_then(|k| k.values().next())
+        .and_then(|v| v["v"].as_i64())
+        .expect("integer key");
+    change(source, lsn, key)
+}
+
+/// A change whose record exceeds `message_max_bytes: 1000`.
+fn too_large(lsn: u64, key: i64) -> Change {
+    let mut c = change("src", lsn, key);
+    c.after = Some(Row(vec![Value::Int(key), Value::Text("x".repeat(2000))]));
+    c
+}
+
+/// Idempotency keys of `records`, grouped by Kafka key, each group in offset order.
+fn idempotency_by_key(records: &[Received]) -> HashMap<Vec<u8>, Vec<Vec<u8>>> {
+    let mut sorted: Vec<&Received> = records.iter().collect();
+    sorted.sort_by_key(|r| (r.partition, r.offset));
+    let mut groups: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+    for r in sorted {
+        groups
+            .entry(r.key.clone())
+            .or_default()
+            .push(r.header(HEADER_IDEMPOTENCY_KEY).unwrap().to_vec());
+    }
+    groups
+}
+
+/// `records` hold every change of `batch` exactly once, each key's changes in batch order.
+fn assert_exactly(records: &[Received], batch: &[Change]) {
+    assert_eq!(records.len(), batch.len(), "{records:?}");
+    let groups = idempotency_by_key(records);
+    let mut sent: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+    for c in batch {
+        sent.entry(c.group_key().to_vec())
+            .or_default()
+            .push(idempotency_hex(c));
+    }
+    assert_eq!(groups, sent, "per-key records");
+}
+
+/// Open partition `p`, retrying `Retryable` errors until `deadline`.
+async fn open_until_ok(
+    sink: &KafkaTransactionalSink,
+    p: u32,
+    deadline: Instant,
+) -> (Box<dyn SinkSession>, Option<SinkCommit>) {
+    loop {
+        match sink.open(p).await {
+            Ok(opened) => return opened,
+            Err(e) if e.class == ErrorClass::Retryable && Instant::now() < deadline => {
+                eprintln!("open: {}", e.message);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => panic!("open: {e:?}"),
+        }
+    }
+}
+
+/// The sink under conformance, with the topic `visible` reads.
+struct Conformance {
+    sink: KafkaTransactionalSink,
+    bootstrap: String,
+    topic: String,
+}
+
+#[async_trait]
+impl TransactionalSink for Conformance {
+    fn kind(&self) -> &'static str {
+        self.sink.kind()
+    }
+
+    async fn open(
+        &self,
+        partition: u32,
+    ) -> Result<(Box<dyn SinkSession>, Option<SinkCommit>), SinkError> {
+        self.sink.open(partition).await
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn eos_conformance() {
+    let kafka = KafkaContainer::start().await;
+    let bootstrap = kafka.bootstrap();
+    let n = AtomicUsize::new(0);
+    let make = async || {
+        let i = n.fetch_add(1, Ordering::SeqCst);
+        let topic = format!("conf-{i}");
+        create_topic(&bootstrap, &topic, 1).await;
+        Conformance {
+            sink: txn_sink(
+                &bootstrap,
+                &topic,
+                &format!("conf{i}"),
+                json!({ "message_max_bytes": 1000 }),
+            ),
+            bootstrap: bootstrap.clone(),
+            topic,
+        }
+    };
+    let visible = async |s: &Conformance, _partition: u32| -> Vec<Change> {
+        read_topic(&s.bootstrap, &s.topic, usize::MAX, SETTLE)
+            .await
+            .iter()
+            .map(decode)
+            .collect()
+    };
+    walle_testkit::txn_sink_conformance::run_all(make, Some(too_large(3, 3)), visible).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn open_transaction_records_sees_an_open_transaction() {
+    let kafka = KafkaContainer::start().await;
+    let bootstrap = kafka.bootstrap();
+    create_topic(&bootstrap, "lso", 1).await;
+    assert_eq!(open_transaction_records(&bootstrap, "lso").await, 0);
+
+    let sink = txn_sink(&bootstrap, "lso", "p", json!({}));
+    let (mut a, _) = sink.open_session(0).await.expect("open");
+    let batch: Vec<Change> = (1..=3).map(|i| change("src", i, i as i64)).collect();
+    let outcome = a.produce_without_commit_for_test(&batch).await;
+    assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
+    // Three records of an open transaction sit between the LSO and the high watermark.
+    assert_eq!(open_transaction_records(&bootstrap, "lso").await, 3);
+    assert_eq!(
+        read_topic_uncommitted(&bootstrap, "lso", 3, READ_TIMEOUT)
+            .await
+            .len(),
+        3
+    );
+    assert!(read_topic(&bootstrap, "lso", 1, SETTLE).await.is_empty());
+
+    // A newer session aborts it: the abort marker moves the LSO up to the high watermark.
+    let (_b, _) = sink.open(0).await.expect("reopen");
+    assert_eq!(open_transaction_records(&bootstrap, "lso").await, 0);
+    drop(a);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn eos_open_creates_offsets_topic() {
+    let kafka = KafkaContainer::start().await;
+    let bootstrap = kafka.bootstrap();
+    let sink = txn_sink(&bootstrap, "created", "p", json!({}));
+    let (_s, committed) = sink.open(0).await.expect("open");
+    assert_eq!(committed, None);
+    assert_eq!(partition_count(&bootstrap, "walle-offsets").await, Some(1));
+
+    // A second sink finds the topic already there.
+    let other = txn_sink(&bootstrap, "created", "q", json!({}));
+    let (_t, committed) = other.open(0).await.expect("second open");
+    assert_eq!(committed, None);
+    assert_eq!(partition_count(&bootstrap, "walle-offsets").await, Some(1));
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn eos_open_requires_offsets_topic_when_creation_off() {
+    let kafka = KafkaContainer::start().await;
+    let bootstrap = kafka.bootstrap();
+    let sink = txn_sink(
+        &bootstrap,
+        "nocreate",
+        "p",
+        json!({ "transactions": { "create_offsets_topic": false } }),
+    );
+    let err = sink.open(0).await.err().expect("open without the topic");
+    assert_eq!(err.class, ErrorClass::Fatal);
+    assert_eq!(
+        err.message,
+        "offsets topic \"walle-offsets\" does not exist and transactions.create_offsets_topic is \
+         false"
+    );
+    // The check did not create it either.
+    assert_eq!(partition_count(&bootstrap, "walle-offsets").await, None);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn eos_commit_records_offset_and_sequence() {
+    let kafka = KafkaContainer::start().await;
+    let bootstrap = kafka.bootstrap();
+    create_topic(&bootstrap, "seq", 1).await;
+    let sink = txn_sink(&bootstrap, "seq", "p", json!({}));
+    let (mut s, committed) = sink.open(0).await.expect("open");
+    assert_eq!(committed, None);
+    let batch = [change("src", 1, 1), change("src", 2, 2)];
+    assert_eq!(s.write(&batch, commit(7, 1)).await, TxnOutcome::Committed);
+    let fresh = txn_sink(&bootstrap, "seq", "p", json!({}));
+    let (mut s, committed) = fresh.open(0).await.expect("reopen");
+    assert_eq!(
+        committed,
+        Some(commit(7, 1)),
+        "the writer's epoch round-trips"
+    );
+    // A later writer's epoch replaces it.
+    let later = SinkCommit {
+        epoch: EPOCH + 5,
+        ..commit(9, 2)
+    };
+    assert_eq!(s.write(&[], later).await, TxnOutcome::Committed);
+    drop(s);
+
+    let fresh = txn_sink(&bootstrap, "seq", "p", json!({}));
+    let (_s, committed) = fresh.open(0).await.expect("reopen");
+    assert_eq!(committed, Some(later));
+    assert_eq!(committed.map(|c| c.epoch), Some(EPOCH + 5));
+    // Partitions are separate.
+    let (_s, committed) = fresh.open(1).await.expect("open partition 1");
+    assert_eq!(committed, None);
+    assert_exactly(
+        &read_topic(&bootstrap, "seq", 2, READ_TIMEOUT).await,
+        &batch,
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn eos_crash_mid_transaction_aborts_and_resumes_exactly() {
+    let kafka = KafkaContainer::start().await;
+    let bootstrap = kafka.bootstrap();
+    create_topic(&bootstrap, "crash", 4).await;
+    let sink = txn_sink(&bootstrap, "crash", "p", json!({}));
+    let batch: Vec<Change> = (0..10u64)
+        .map(|i| change("src", i + 1, (i % 3) as i64))
+        .collect();
+
+    // 1. Session A writes the batch and crashes before committing.
+    let (mut a, committed) = sink.open_session(0).await.expect("open A");
+    assert_eq!(committed, None);
+    let outcome = a.produce_without_commit_for_test(&batch).await;
+    assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
+    assert_eq!(
+        read_topic_uncommitted(&bootstrap, "crash", 10, READ_TIMEOUT)
+            .await
+            .len(),
+        10,
+        "A's records reached the broker"
+    );
+    assert!(read_topic(&bootstrap, "crash", 1, SETTLE).await.is_empty());
+
+    // 2. The crash: A goes away without committing or aborting.
+    drop(a);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Its transaction is still open on the broker.
+    assert_eq!(open_transaction_records(&bootstrap, "crash").await, 10);
+
+    // 3. B fences A; the broker aborts A's transaction.
+    let (mut b, committed) = sink.open(0).await.expect("open B");
+    assert_eq!(committed, None);
+    assert_eq!(open_transaction_records(&bootstrap, "crash").await, 0);
+    assert!(read_topic(&bootstrap, "crash", 1, SETTLE).await.is_empty());
+
+    // 4. B writes the same batch.
+    assert_eq!(b.write(&batch, commit(10, 1)).await, TxnOutcome::Committed);
+
+    // 5. Exactly those ten, once each, in per-key order.
+    let records = read_topic(&bootstrap, "crash", usize::MAX, SETTLE).await;
+    assert_exactly(&records, &batch);
+    assert_eq!(open_transaction_records(&bootstrap, "crash").await, 0);
+    assert_eq!(
+        read_topic_uncommitted(&bootstrap, "crash", usize::MAX, SETTLE)
+            .await
+            .len(),
+        20,
+        "read_uncommitted still sees A's aborted records"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn eos_newer_session_fences_older() {
+    let kafka = KafkaContainer::start().await;
+    let bootstrap = kafka.bootstrap();
+    create_topic(&bootstrap, "fence", 1).await;
+    let sink = txn_sink(&bootstrap, "fence", "p", json!({}));
+    let (mut a, _) = sink.open(0).await.expect("open A");
+    let (mut b, _) = sink.open(0).await.expect("open B");
+
+    let stale = [change("src", 1, 1)];
+    let outcome = a.write(&stale, commit(1, 1)).await;
+    assert!(matches!(outcome, TxnOutcome::Fenced(_)), "{outcome:?}");
+    // A is dead now; it does not touch Kafka again.
+    let again = a.write(&stale, commit(1, 1)).await;
+    assert_eq!(
+        again,
+        TxnOutcome::Unknown(SinkError::retryable("session closed"))
+    );
+
+    let fresh = [change("src", 2, 2)];
+    assert_eq!(b.write(&fresh, commit(1, 1)).await, TxnOutcome::Committed);
+    let records = read_topic(&bootstrap, "fence", usize::MAX, SETTLE).await;
+    assert_exactly(&records, &fresh);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn eos_kafka_outage_blocks_then_delivers_exactly_once() {
+    let kafka = KafkaContainer::start().await;
+    let bootstrap = kafka.bootstrap();
+    create_topic(&bootstrap, "outage", 4).await;
+    let sink = txn_sink(
+        &bootstrap,
+        "outage",
+        "p",
+        json!({ "message_timeout_ms": 5000, "transactions": { "timeout_ms": 10000 } }),
+    );
+    let first = [change("src", 1, 100)];
+    let (mut s, _) = sink.open(0).await.expect("open");
+    assert_eq!(s.write(&first, commit(1, 1)).await, TxnOutcome::Committed);
+    let mut seq = 1;
+
+    // 1. The broker goes down.
+    kafka.stop().await;
+    let batch: Vec<Change> = (0..20u64)
+        .map(|i| change("src", i + 2, (i % 4) as i64))
+        .collect();
+
+    // 2. A write fails within 12 s, never `Committed`.
+    let started = Instant::now();
+    let outcome = s.write(&batch, commit(21, seq + 1)).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(12),
+        "write took {elapsed:?} with timeout_ms 10000"
+    );
+    assert!(
+        matches!(outcome, TxnOutcome::Retry(_) | TxnOutcome::Unknown(_)),
+        "{outcome:?}"
+    );
+    eprintln!("outage: first failed write took {elapsed:?}: {outcome:?}");
+
+    // 3. Down for 15 s, then back.
+    tokio::time::sleep(Duration::from_secs(15).saturating_sub(started.elapsed())).await;
+    kafka.restart().await;
+
+    // 4. The worker rule: on `Unknown` reopen and decide by `seq`; then write until committed.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut last = outcome;
+    let mut attempts = 1;
+    loop {
+        match last {
+            TxnOutcome::Committed => {
+                seq += 1;
+                break;
+            }
+            TxnOutcome::Retry(_) => {}
+            TxnOutcome::Unknown(_) => {
+                let (reopened, committed) = open_until_ok(&sink, 0, deadline).await;
+                s = reopened;
+                let reported = committed.expect("first commit is recorded").seq;
+                if reported == seq + 1 {
+                    seq += 1;
+                    break;
+                }
+                assert_eq!(reported, seq, "seq after reopen");
+            }
+            other => panic!("unexpected outcome {other:?}"),
+        }
+        assert!(Instant::now() < deadline, "not committed: {last:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        attempts += 1;
+        last = s.write(&batch, commit(21, seq + 1)).await;
+    }
+    eprintln!("outage: committed after {attempts} attempt(s)");
+
+    // 5. Every change once.
+    let all: Vec<Change> = first.iter().chain(&batch).cloned().collect();
+    let records = read_topic(&bootstrap, "outage", usize::MAX, SETTLE).await;
+    assert_exactly(&records, &all);
+    let (_s, committed) = open_until_ok(&sink, 0, deadline).await;
+    assert_eq!(committed, Some(commit(21, seq)));
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn eos_rejected_change_is_dead_parked_rest_committed() {
+    let kafka = KafkaContainer::start().await;
+    let bootstrap = kafka.bootstrap();
+    create_topic(&bootstrap, "reject", 1).await;
+    let sink = txn_sink(
+        &bootstrap,
+        "reject",
+        "p",
+        json!({ "message_max_bytes": 1000 }),
+    );
+    let (mut s, _) = sink.open(0).await.expect("open");
+    let small = [change("src", 1, 1), change("src", 3, 2)];
+    let batch = [small[0].clone(), too_large(2, 3), small[1].clone()];
+    match s.write(&batch, commit(3, 1)).await {
+        TxnOutcome::Rejected(rejected) => {
+            assert_eq!(rejected.len(), 1, "{rejected:?}");
+            assert_eq!(rejected[0].0, 1);
+            assert_eq!(rejected[0].1.class, ErrorClass::Fatal, "{rejected:?}");
+        }
+        other => panic!("expected Rejected, got {other:?}"),
+    }
+    assert!(read_topic(&bootstrap, "reject", 1, SETTLE).await.is_empty());
+
+    assert_eq!(s.write(&small, commit(3, 1)).await, TxnOutcome::Committed);
+    let records = read_topic(&bootstrap, "reject", usize::MAX, SETTLE).await;
+    assert_exactly(&records, &small);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn eos_foreign_group_metadata_is_fatal() {
+    let kafka = KafkaContainer::start().await;
+    let bootstrap = kafka.bootstrap();
+    create_topic(&bootstrap, "walle-offsets", 1).await;
+    commit_group_offset(&bootstrap, "walle-p-0", "walle-offsets", 5, "x").await;
+    let sink = txn_sink(&bootstrap, "foreign", "p", json!({}));
+    let err = sink.open(0).await.err().expect("foreign offsets");
+    assert_eq!(err.class, ErrorClass::Fatal);
+    assert_eq!(
+        err.message,
+        "consumer group \"walle-p-0\" holds offsets walle did not write (metadata \"x\"); use \
+         another transactions.group_prefix or delete the group"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn eos_record_shape_matches_at_least_once() {
+    let kafka = KafkaContainer::start().await;
+    let bootstrap = kafka.bootstrap();
+    create_topic(&bootstrap, "shape-alo", 1).await;
+    create_topic(&bootstrap, "shape-eos", 1).await;
+    let c = change("src", 1, 1);
+
+    let plain = KafkaSink::new(config(&bootstrap, "shape-alo", json!({}))).unwrap();
+    let outcome = plain.deliver(std::slice::from_ref(&c)).await;
+    assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
+    let txn = txn_sink(&bootstrap, "shape-eos", "p", json!({}));
+    let (mut s, _) = txn.open(0).await.expect("open");
+    assert_eq!(
+        s.write(std::slice::from_ref(&c), commit(1, 1)).await,
+        TxnOutcome::Committed
+    );
+
+    let alo = read_topic(&bootstrap, "shape-alo", 1, READ_TIMEOUT).await;
+    let eos = read_topic(&bootstrap, "shape-eos", 1, READ_TIMEOUT).await;
+    assert_eq!((alo.len(), eos.len()), (1, 1));
+    assert_eq!(alo[0].key, eos[0].key);
+    assert_eq!(alo[0].value, eos[0].value);
+    let names = |r: &Received| r.headers.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&alo[0]), names(&eos[0]));
+    assert_eq!(alo[0].headers, eos[0].headers);
+}
+
+#[test]
+fn factory_builds_transactional_sinks() {
+    let caps = KafkaSinkFactory.capabilities();
+    assert_eq!(
+        caps.guarantees,
+        &[
+            DeliveryGuarantee::AtMostOnce,
+            DeliveryGuarantee::AtLeastOnce,
+            DeliveryGuarantee::ExactlyOnce,
+        ]
+    );
+    let sink = KafkaSinkFactory
+        .build_transactional("p", json!({"brokers": "127.0.0.1:1", "topic": "cdc"}))
+        .expect("kafka has a transactional form")
+        .expect("built without a broker");
+    assert_eq!(sink.kind(), "kafka");
+    let err = KafkaSinkFactory
+        .build_transactional(
+            "p",
+            json!({"brokers": "127.0.0.1:1", "topic": "cdc", "acks": "leader"}),
+        )
+        .expect("kafka has a transactional form")
+        .err()
+        .expect("acks leader");
+    assert_eq!(err.class, ErrorClass::Fatal);
+}
+
+/// The partition count of `topic`, or `None` if the broker does not know it. Never creates it.
+async fn partition_count(bootstrap: &str, topic: &str) -> Option<usize> {
+    use rdkafka::consumer::{BaseConsumer, Consumer as _};
+    let bootstrap = bootstrap.to_owned();
+    let topic = topic.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let consumer: BaseConsumer = rdkafka::ClientConfig::new()
+            .set("bootstrap.servers", &bootstrap)
+            .set("allow.auto.create.topics", "false")
+            .create()
+            .expect("kafka consumer");
+        let metadata = consumer
+            .fetch_metadata(Some(&topic), Duration::from_secs(10))
+            .expect("kafka metadata");
+        metadata
+            .topics()
+            .iter()
+            .find(|t| t.name() == topic && t.error().is_none())
+            .map(|t| t.partitions().len())
+    })
+    .await
+    .expect("metadata task")
+}

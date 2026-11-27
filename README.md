@@ -31,8 +31,9 @@ pipelines:
       discard: block
 ```
 
-- `sink.delivery`: `at_least_once` (default) or `at_most_once`. `exactly_once` is rejected: no
-  sink supports it yet. Under `at_most_once` a failed change is dropped (tombstoned), never
+- `sink.delivery`: `at_least_once` (default), `at_most_once` or `exactly_once`. `exactly_once`
+  needs a sink that supports transactions: only the Kafka sink does (see "Exactly once" under
+  "Kafka sink"); `stdout` and `webhook` reject it at startup. Under `at_most_once` a failed change is dropped (tombstoned), never
   retried; with a sink that takes a batch all or nothing (the webhook sink), any failure drops the
   whole batch.
 - `retry`: a failed change is parked and retried with exponential backoff from `initial` up to
@@ -281,6 +282,7 @@ the name (`walle_deliveries_total`, `walle_delivery_latency_seconds_bucket`).
 | `walle.delivery.latency` | histogram, `s` (source commit time to sink acknowledgement) | `pipeline`, `sink` |
 | `walle.delivery.duration` | histogram, `s` (one sink call) | `pipeline`, `sink` |
 | `walle.deliveries` | counter (changes) | `pipeline`, `sink`, `outcome` (`ok`, `retryable`, `fatal`) |
+| `walle.transactions` | counter (`exactly_once` sink transactions; `path` `log` is a batch from the log, `retry` a redelivery of parked changes) | `pipeline`, `sink`, `path` (`log`, `retry`), `outcome` (`committed`, `retry`, `rejected`, `fenced`, `unknown`) |
 | `walle.retries` | counter (retry-path attempts) | `pipeline`, `outcome` |
 | `walle.parked` | counter (changes parked) | `pipeline`, `status` (`retrying`, `dead`) |
 | `walle.parked.messages` | gauge | `pipeline`, `status` |
@@ -512,7 +514,8 @@ your own load with `walle-bench`.
   from the slot and replayed (the log drops the ones it already holds). The default `1` has no
   such staleness.
 - **Kafka sink.** See "Kafka sink" below.
-  - No `exactly_once` yet (planned; `delivery: exactly_once` is rejected for every sink).
+  - `exactly_once` is Kafka only, and sink outages block a partition instead of being parked per
+    key (see "Exactly once" below).
   - A later change of a key whose earlier change failed can reach Kafka twice (record-level
     errors, or a fatal idempotent-producer state): once before and once after the earlier one's
     redelivery. Consumers drop duplicates by `walle-idempotency-key`.
@@ -570,9 +573,10 @@ pipelines:
           sasl: { mechanism: scram_sha_512, username: walle, password: "${KAFKA_PASSWORD}" }
 ```
 
-`delivery` is `at_least_once` (default) or `at_most_once`. `exactly_once` (transactional
-produce, read with `isolation.level=read_committed`) is planned and rejected for now. Outcomes are
-per change: one failed record does not fail the rest of the batch.
+`delivery` is `at_least_once` (default), `at_most_once` or `exactly_once` (transactional produce;
+consumers must read with `isolation.level=read_committed`, see [Exactly once](#exactly-once)).
+Under the first two, outcomes are per change: one failed record does not fail the rest of the
+batch.
 
 ### Records
 
@@ -633,6 +637,7 @@ as retryable and are parked.
 | `security.protocol` | `plaintext`, `ssl`, `sasl_plaintext`, `sasl_ssl` | `plaintext`; without an explicit `protocol`, `sasl_ssl` whenever `sasl` is set (with or without `tls`), `ssl` when only `tls` is set | `security.protocol` |
 | `security.sasl` | `{ mechanism: plain \| scram_sha_256 \| scram_sha_512, username, password }` | none | `sasl.mechanism`, `sasl.username`, `sasl.password` |
 | `security.tls` | `{ ca_file, cert_file, key_file, key_password, verify_hostname }`, all optional; `verify_hostname` defaults to `true` | none | `ssl.ca.location` (`probe`, the system's CA store, without `ca_file`), `ssl.certificate.location`, `ssl.key.location`, `ssl.key.password`, `ssl.endpoint.identification.algorithm` (`https` / `none`) |
+| `transactions` | only with `delivery: exactly_once`; see [Exactly once](#exactly-once) | defaults below | `transactional.id`, `transaction.timeout.ms` |
 | `properties` | map of librdkafka property to string, applied last | `{}` | as given |
 
 - `acks: all` turns on the idempotent producer: retries inside librdkafka neither duplicate nor
@@ -645,13 +650,13 @@ as retryable and are parked.
 - `properties` cannot set what walle owns: a key that a typed field sets (listed above, plus the
   aliases `metadata.broker.list`, `queue.buffering.max.ms`, `delivery.timeout.ms`,
   `max.in.flight`, `compression.type`, `request.required.acks`), `transactional.id`,
-  `queuing.strategy` (`lifo` would reorder a key's records), any `sasl.*` key, any `ssl.*` key
+  `transaction.timeout.ms`, `isolation.level`, `queuing.strategy` (`lifo` would reorder a key's records), any `sasl.*` key, any `ssl.*` key
   when `security.tls` is set, and any other key walle sets for this config (such as
   `ssl.ca.location` and `ssl.endpoint.identification.algorithm` with protocol `ssl` and no `tls`
   block). Each of these is also owned in its `topic.` form (`topic.partitioner`, `topic.acks`),
   which librdkafka applies to the topic config as the bare key. Such a key is rejected with
   `property "<key>" is set by walle; use the typed field <field>`; for a key no typed field sets
-  (`transactional.id`, `queuing.strategy`) the message ends `; it cannot be overridden` instead.
+  (`transactional.id`, `isolation.level`, `queuing.strategy`) the message ends `; it cannot be overridden` instead.
 - `security.sasl` with protocol `plaintext` or `ssl`, `security.tls` with `plaintext` or
   `sasl_plaintext`, and a `sasl_*` protocol without `security.sasl` are rejected. `cert_file` and
   `key_file` go together.
@@ -661,6 +666,9 @@ as retryable and are parked.
 - librdkafka's logs go to walle's log under the target `walle_sink_kafka::librdkafka`.
 
 ### Ordering and failures
+
+This section describes `at_least_once` and `at_most_once`; for `exactly_once` see
+[Exactly once](#exactly-once).
 
 Within one sink call, walle hands every change to the producer in log order and then waits for
 all of their delivery reports. Records of one key share a partition, and the idempotent producer
@@ -685,12 +693,191 @@ parked and redelivered in order, starting from the first failed one.
   idempotent producer fails fatally. The consumer then sees that later record twice, once before
   and once after the earlier one's redelivery. The last record of each key is still the source's
   current state.
-- Once `exactly_once` arrives, consumers should read with `isolation.level=read_committed`.
+- To avoid duplicates altogether use `delivery: exactly_once`.
 
 Not supported yet: AWS MSK IAM authentication, null-value tombstones for log compaction
 (`op: delete` records carry the key and the old row instead), other key formats (such as hex),
 and Kafka client statistics as metrics (walle's delivery metrics cover the sink's latency and
 outcomes).
+
+### Exactly once
+
+With `delivery: exactly_once` every change reaches Kafka in a transaction, and the pipeline's
+progress is committed in the same transaction.
+
+**Consumers must read with `isolation.level=read_committed`.** Kafka's default,
+`read_uncommitted`, also shows the records of aborted transactions, which look like duplicates.
+A `read_committed` consumer sees each change at most once, in log order per key.
+
+**What it guarantees.** Per walle partition (a partition of walle's internal log), walle keeps
+the sink's offset *K* (the next log offset the sink has committed), a transaction sequence *S*,
+and its own committed offset *W*, with `W <= K`:
+
+1. walle opens a transactional producer for the partition. Its `transactional.id` fences any
+   older producer of the same partition, and the transactions it left open are aborted.
+2. It asks the sink for *K* and *S*, read from the `walle-offsets` topic (the consumer group
+   `{group_prefix}{pipeline}-{partition}`, metadata `walle:2:<seq>:<epoch>`, where *epoch*
+   identifies the walle worker that wrote it), and reconciles with *W*. It then commits *W*
+   (even when unchanged), which fences any older walle worker of the pipeline in walle's own log.
+3. It begins a transaction, produces the batch, and sends *K* := the batch's end and *S* + 1 to
+   the offsets topic as the transaction's consumer offsets.
+4. It commits the transaction. Records and offsets become visible together, or not at all.
+5. Only then does walle commit *W* := *K* in its own log. A crash between 4 and 5 is repaired at
+   the next start by `W := K`.
+
+Records are the same as under `at_least_once` (see "Records"), with the same
+`walle-idempotency-key` header.
+
+**The `transactions` block** (inside `sink.config`; allowed only with `delivery: exactly_once`):
+
+| field | values | default | meaning |
+|---|---|---|---|
+| `transactional_id_prefix` | string; not empty | `walle-` | `transactional.id` is `{transactional_id_prefix}{pipeline}-{partition}` |
+| `group_prefix` | string; not empty | `walle-` | the offsets' consumer group is `{group_prefix}{pipeline}-{partition}` |
+| `offsets_topic` | a valid topic name | `walle-offsets` | where the committed offsets live |
+| `create_offsets_topic` | `true` or `false` | `true` | create the offsets topic at start if it is missing (one partition, the broker's default replication); `false` stops walle at start when it is missing |
+| `timeout_ms` | 1000-900000 | `60000` | `transaction.timeout.ms`: how long the broker keeps a transaction open |
+
+Rules, all checked at startup: `acks: leader` is rejected (transactions need `acks: all`);
+`message_timeout_ms` must not exceed `transactions.timeout_ms`; a `transactions` block with
+`at_least_once` or `at_most_once` is rejected; `transaction.timeout.ms`, `isolation.level` and
+`transactional.id` cannot be set in `properties`.
+
+`transactional_id_prefix` and `group_prefix` must be unique per deployment among deployments that
+share a Kafka cluster. Two walle deployments with the same prefixes and a pipeline of the same id
+would fence each other's producers and share offsets.
+
+**Cost.** One transactional producer, with its own connections to the brokers, per walle
+partition per `exactly_once` pipeline. Each transaction carries one batch, so throughput depends
+on batch size more than at_least_once does.
+
+**Sink outages block the partition.** Under `exactly_once` a failed transaction is never parked
+per key: the partition stops and retries until the sink answers, so changes behind it wait.
+`on_failure.retry.max_attempts` does not apply. Only rejected changes (too large, invalid topic,
+authorization) go to the dead-letter queue (see "Operating the dead-letter queue"); `exhausted`
+decides what a rejected change means for its key, as under `at_least_once`. Changes parked for
+those reasons are redelivered in exactly-once transactions too.
+
+**Metrics.** `walle.transactions` counts transactions (see "Metrics").
+
+**Sink and walle disagree (`SinkDiverged`).** walle stops the worker with a non-zero exit and
+`partition N: sink and walle disagree: ...` when the sink's state and walle's cannot both be
+right. It never resolves this silently. Stop every walle instance of the pipeline before
+changing anything below. walle's own state lives in its system DB (schema `walle`): its committed
+offset *W* per partition in `walle.consumer_offsets` (`grp` is the pipeline id), the pending
+parked-change redelivery per partition, if any, in `walle.parked_redelivery`.
+
+```sql
+-- W of each partition of pipeline p1
+SELECT partition, next_offset FROM walle.consumer_offsets WHERE grp = 'p1' ORDER BY partition;
+-- the pending redelivery of each partition: the sink transaction seq that carries the
+-- walle.parked ids, and the worker epoch that wrote it
+SELECT partition, seq, epoch, ids FROM walle.parked_redelivery WHERE pipeline = 'p1';
+```
+
+The sink's state is the group `{group_prefix}{pipeline}-{partition}` on the offsets topic: its
+offset is *K*, and its commit metadata `walle:2:<seq>:<epoch>` (or `walle:1:<seq>`, from before
+epochs were recorded) holds *S*.
+
+*`the sink has offset {K}, walle has committed {W}: walle is ahead of the sink (a reset consumer
+group, another cluster, or deleted offsets); resolve it before restarting`.* At start *K* is below
+*W*: the changes between them were acknowledged to the source but may not be in the sink. Decide
+which side is right:
+
+- *walle is wrong* (it was reset or restored from an old backup): set walle's committed offset
+  for that partition back to *K*. The pipeline then continues from the sink's offset, with no
+  duplicates. walle refuses to move its offset back itself (`walle dlq` handles parked changes,
+  not offsets), so do it in the system DB:
+
+  ```sql
+  UPDATE walle.consumer_offsets SET next_offset = 1042   -- K, from the sink's group
+   WHERE grp = 'p1' AND partition = 3;
+  ```
+
+- *the sink is wrong* (the offsets topic or its group was deleted, or points at another
+  cluster): delete the group. With no offsets, walle starts at *W* with *S* = 0. Two risks:
+  any change between the real sink position and *W* that is not in the topic is not sent again
+  (a loss), and because *S* restarts at 0, a parked-change redelivery that had already committed
+  in Kafka but whose pending record walle still holds is judged not committed and sent again (a
+  duplicate). Alternatively, commit the group's offset to *W* yourself, with the commit
+  metadata set to exactly `walle:1:<seq>`: walle accepts only its own metadata, so tools that
+  write empty metadata (such as `kafka-consumer-groups --reset-offsets`) are rejected with an
+  error naming the group ("offsets walle did not write"), and then deleting the group is the only
+  way. Pick *seq* against the partition's pending redelivery record, if it has one (record seq
+  *r*): `seq = r` treats that redelivery as committed (it is not sent again; a loss if it did not
+  commit); any other `seq` treats it as not committed (it is sent again; a duplicate if it did
+  commit). With no pending record any `seq` works; the next transaction uses `seq + 1`.
+
+Check the topic first (read it with `read_committed` and compare) before picking.
+
+*`a parked redelivery with seq {r} is pending but the sink is at seq {S}`.* The partition's
+pending redelivery record was written by the same worker as the sink's last commit,
+yet the sink is past it. walle's own transactions never do that (it settles the record before
+any further transaction), so one side was changed by hand or restored. Look for the record's
+changes in the topic (`walle dlq list --pipeline p1 --partition N --json` shows them, by the ids
+of the record), then settle the record yourself:
+
+```sql
+-- not delivered: drop the record only; its changes stay parked and are sent again
+DELETE FROM walle.parked_redelivery WHERE pipeline = 'p1' AND partition = 3;
+-- delivered: also delete its changes (no tombstone, as walle does when the redelivery commits)
+DELETE FROM walle.parked
+ WHERE pipeline = 'p1' AND partition = 3 AND id = ANY ('{17,18}');   -- the record's ids
+```
+
+*`after an unknown commit outcome the sink reports {...}; expected offset {K} seq {S} or offset
+{K'} seq {S + 1}`.* A transaction's outcome was unknown (a timeout, a lost connection), and the
+sink reopened with neither the state before the transaction nor the state after it: something
+else committed to the partition's group meanwhile, typically another walle deployment with the
+same `group_prefix` and pipeline id, or a tool. Nothing was re-sent or assumed. Find and stop the
+other writer (give each deployment its own prefixes), then restart: walle reconciles with what
+the sink then reports as at any start, and stops with the first message above if the sink is
+now behind walle.
+
+**Offsets retention fallback.** When the sink has no offsets for a partition, walle starts at *W*
+and logs a warning. That happens when the group has been idle longer than the broker's
+`offsets.retention.minutes` (7 days by default), or when the offsets topic is new or on another
+cluster. Changes in the one window between a Kafka commit and walle's commit (the crash case in
+step 5, when the offsets are also gone) can then be sent again, and so can a parked-change
+redelivery that committed just before (the sequence restarts at 0): this fallback and the
+deleted-group case above are the cases where a `read_committed` consumer can see a duplicate
+(besides overlapping instances, see "Known limitation" below). Raise the broker's
+`offsets.retention.minutes`, or keep pipelines from sitting idle that long.
+
+**Switching an existing pipeline to `exactly_once`.** The sink has no offsets, so it takes the
+fallback above: it starts at walle's committed offset *W*. There are no duplicates, because *W*
+is exact when nothing was in flight.
+
+**After an outage.** walle's transactional producers set `metadata.recovery.strategy=none`
+(overriding any value in `properties`): librdkafka 2.16's default, `rebootstrap`, can make
+`send_offsets_to_transaction` block past its timeout after every broker was down. walle also
+watches each transactional call and, if one blocks past its timeout, reports the transaction's
+outcome as unknown. The worker then reopens the session with a fresh producer (which
+re-bootstraps), asks the sink what committed, and carries on.
+
+A newer producer with the same `transactional.id` fences the older one: the older worker stops
+with `partition N: fenced by a newer sink session`. If the sink session cannot be opened with a
+fatal error, the worker stops with `partition N: opening the sink failed`; that includes a
+principal not authorized to use the `transactional.id` (the message names it and the ACL to
+grant: WRITE and DESCRIBE on that transactional id). An authorization failure in the middle of a
+transaction reports the transaction's outcome unknown; the reopen then fails the same way.
+
+**Known limitation: overlapping instances of one pipeline.** Run at most one walle instance per
+pipeline at a time: deploy with stop-before-start (on Kubernetes, a Deployment with
+`strategy: Recreate` or `maxSurge: 0`, or a StatefulSet). Overlap is safe for the log path: the
+newer instance fences the older one at the sink, and its start fences it in walle's log. A
+parked-change redelivery record the fenced instance leaves behind is told apart by the
+instance's epoch and abandoned (its changes stay parked and are delivered once). An instance
+whose transaction outcome is unknown, and whose reopen finds a commit written by another
+instance, stops with `partition N: fenced by a newer sink session: after an unknown commit
+outcome ... another worker owns the partition` and drops its own redelivery record; its changes
+stay parked. Its reopen may in turn fence the newer instance, which then stops too: restart one
+instance. One narrow window remains: an older instance that passes its lease check (a no-op
+commit in walle's log, made right before every park and before every redelivery) and then
+stalls before its parking-store write, while the newer instance works on the same key, can park
+a change the newer instance has already delivered, or have its redelivery record abandoned by
+it; that change is then delivered again. That is at most a duplicate of the changes of one
+batch per stall, never a loss.
 
 ## Development
 

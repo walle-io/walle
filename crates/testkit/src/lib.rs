@@ -10,16 +10,19 @@ mod memory_backfills;
 mod memory_log;
 mod memory_parking;
 mod memory_schemas;
+mod memory_txn_sink;
 pub mod parking_conformance;
 #[cfg(feature = "pg")]
 pub mod pg;
 pub mod schema_conformance;
 pub mod sink_conformance;
+pub mod txn_sink_conformance;
 
 pub use memory_backfills::MemoryBackfills;
 pub use memory_log::MemoryLog;
 pub use memory_parking::MemoryParking;
 pub use memory_schemas::MemorySchemaRegistry;
+pub use memory_txn_sink::{MemoryTxnSink, TxnScript};
 
 use walle_core::{Change, Op, Origin, Position, Row, SourceId, Value};
 

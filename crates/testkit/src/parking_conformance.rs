@@ -9,7 +9,7 @@ use bytes::Bytes;
 use walle_core::log::Offset;
 use walle_core::parking::{
     Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStats, ParkedStatus,
-    ParkedUsage, ParkingStore, Tombstone, change_bytes,
+    ParkedUsage, ParkingStore, PendingRedelivery, Tombstone, change_bytes,
 };
 
 use crate::change;
@@ -1056,6 +1056,161 @@ pub async fn any_parked_reflects_entries<S: ParkingStore>(make: impl AsyncFn() -
     assert!(!store.any_parked(P, 0).await.unwrap(), "all discarded");
 }
 
+/// Park three entries in partition 0 and return the ids of the first two (a, b) and the third (c).
+async fn park_abc<S: ParkingStore>(store: &S) -> (ParkedId, ParkedId, ParkedId) {
+    store
+        .park(
+            P,
+            vec![
+                retrying(0, 1, "a"),
+                retrying(0, 2, "b"),
+                retrying(0, 3, "c"),
+            ],
+            0,
+        )
+        .await
+        .unwrap();
+    let ids: Vec<ParkedId> = list_all(store, P).await.iter().map(|e| e.id).collect();
+    (ids[0], ids[1], ids[2])
+}
+
+/// The lease epoch every redelivery check below begins its records with.
+const E: u64 = 3;
+
+/// A recorded redelivery reads back as written (its epoch included), per pipeline and partition.
+pub async fn begin_and_pending_redelivery_round_trip<S: ParkingStore>(make: impl AsyncFn() -> S) {
+    let store = make().await;
+    let (a, b, _) = park_abc(&store).await;
+    assert_eq!(store.pending_redelivery(P, 0).await.unwrap(), None);
+    store.begin_redelivery(P, 0, 7, E, &[a, b]).await.unwrap();
+    assert_eq!(
+        store.pending_redelivery(P, 0).await.unwrap(),
+        Some(PendingRedelivery {
+            partition: 0,
+            seq: 7,
+            epoch: E,
+            ids: vec![a, b]
+        })
+    );
+    assert_eq!(store.pending_redelivery(P, 1).await.unwrap(), None);
+    assert_eq!(store.pending_redelivery(Q, 0).await.unwrap(), None);
+    // Nothing else changed.
+    assert_eq!(list_all(&store, P).await.len(), 3);
+}
+
+/// At most one record per (pipeline, partition); a second begin changes nothing.
+pub async fn second_begin_is_rejected<S: ParkingStore>(make: impl AsyncFn() -> S) {
+    let store = make().await;
+    let (a, b, c) = park_abc(&store).await;
+    store.begin_redelivery(P, 0, 7, E, &[a, b]).await.unwrap();
+    let err = store.begin_redelivery(P, 0, 8, E, &[c]).await.unwrap_err();
+    match err {
+        ParkError::RedeliveryPending {
+            pipeline,
+            partition,
+            seq,
+        } => assert_eq!((pipeline.as_str(), partition, seq), (P, 0, 7)),
+        other => panic!("expected RedeliveryPending, got {other:?}"),
+    }
+    assert_eq!(
+        store.pending_redelivery(P, 0).await.unwrap(),
+        Some(PendingRedelivery {
+            partition: 0,
+            seq: 7,
+            epoch: E,
+            ids: vec![a, b]
+        })
+    );
+    // Other partitions and pipelines take their own record.
+    store.begin_redelivery(P, 1, 8, E, &[c]).await.unwrap();
+    store.begin_redelivery(Q, 0, 8, E, &[]).await.unwrap();
+}
+
+/// Finish deletes the carried entries (no tombstones) and the record.
+pub async fn finish_redelivery_deletes_ids_and_record<S: ParkingStore>(make: impl AsyncFn() -> S) {
+    let store = make().await;
+    let (a, b, c) = park_abc(&store).await;
+    store.begin_redelivery(P, 0, 7, E, &[a, b]).await.unwrap();
+    // Another pipeline's finish touches nothing here.
+    assert_eq!(store.finish_redelivery(Q, 0, 7, E).await.unwrap(), 0);
+    assert_eq!(store.finish_redelivery(P, 0, 7, E).await.unwrap(), 2);
+    let left = list_all(&store, P).await;
+    assert_eq!(left.iter().map(|e| e.id).collect::<Vec<_>>(), vec![c]);
+    assert_eq!(store.pending_redelivery(P, 0).await.unwrap(), None);
+    assert!(store.tombstones(P, 10).await.unwrap().is_empty());
+    // A second finish finds no record.
+    assert_eq!(store.finish_redelivery(P, 0, 7, E).await.unwrap(), 0);
+}
+
+/// Ids an operator removed meanwhile are not an error and are not counted.
+pub async fn finish_redelivery_ignores_removed_ids<S: ParkingStore>(make: impl AsyncFn() -> S) {
+    let store = make().await;
+    let (a, b, _) = park_abc(&store).await;
+    store.begin_redelivery(P, 0, 7, E, &[a, b]).await.unwrap();
+    assert_eq!(store.remove(P, &[a], "skipped", 5).await.unwrap(), 1);
+    assert_eq!(store.finish_redelivery(P, 0, 7, E).await.unwrap(), 1);
+    assert_eq!(store.pending_redelivery(P, 0).await.unwrap(), None);
+    assert_eq!(list_all(&store, P).await.len(), 1);
+    // Only the operator's removal left a tombstone.
+    assert_eq!(store.tombstones(P, 10).await.unwrap().len(), 1);
+}
+
+/// Finish with a seq other than the record's changes nothing.
+pub async fn finish_redelivery_with_other_seq_is_noop<S: ParkingStore>(make: impl AsyncFn() -> S) {
+    let store = make().await;
+    let (a, b, _) = park_abc(&store).await;
+    store.begin_redelivery(P, 0, 7, E, &[a, b]).await.unwrap();
+    assert_eq!(store.finish_redelivery(P, 0, 6, E).await.unwrap(), 0);
+    assert_eq!(
+        store.pending_redelivery(P, 0).await.unwrap(),
+        Some(PendingRedelivery {
+            partition: 0,
+            seq: 7,
+            epoch: E,
+            ids: vec![a, b]
+        })
+    );
+    assert_eq!(list_all(&store, P).await.len(), 3);
+}
+
+/// Abandon drops the record and keeps the entries; another seq or epoch, or no record, is a
+/// no-op.
+pub async fn abandon_redelivery_keeps_entries<S: ParkingStore>(make: impl AsyncFn() -> S) {
+    let store = make().await;
+    let (a, b, _) = park_abc(&store).await;
+    let before = list_all(&store, P).await;
+    store.abandon_redelivery(P, 0, 7, E).await.unwrap(); // no record
+    store.begin_redelivery(P, 0, 7, E, &[a, b]).await.unwrap();
+    store.abandon_redelivery(P, 0, 6, E).await.unwrap(); // other seq
+    store.abandon_redelivery(P, 0, 7, E + 1).await.unwrap(); // other epoch
+    assert!(store.pending_redelivery(P, 0).await.unwrap().is_some());
+    store.abandon_redelivery(P, 0, 7, E).await.unwrap();
+    assert_eq!(store.pending_redelivery(P, 0).await.unwrap(), None);
+    assert_eq!(list_all(&store, P).await, before);
+    // The slot is free again.
+    store.begin_redelivery(P, 0, 8, E, &[a]).await.unwrap();
+}
+
+/// Finish with the record's seq but another epoch (another worker's record) changes nothing.
+pub async fn finish_redelivery_with_other_epoch_is_noop<S: ParkingStore>(
+    make: impl AsyncFn() -> S,
+) {
+    let store = make().await;
+    let (a, b, _) = park_abc(&store).await;
+    store.begin_redelivery(P, 0, 7, E, &[a, b]).await.unwrap();
+    assert_eq!(store.finish_redelivery(P, 0, 7, E + 1).await.unwrap(), 0);
+    assert_eq!(
+        store.pending_redelivery(P, 0).await.unwrap(),
+        Some(PendingRedelivery {
+            partition: 0,
+            seq: 7,
+            epoch: E,
+            ids: vec![a, b]
+        })
+    );
+    assert_eq!(list_all(&store, P).await.len(), 3);
+}
+
 pub async fn run_all<S: ParkingStore>(make: impl AsyncFn() -> S) {
     park_is_idempotent_on_offset(&make).await;
     blocked_keys_reflects_retrying_entries(&make).await;
@@ -1080,4 +1235,11 @@ pub async fn run_all<S: ParkingStore>(make: impl AsyncFn() -> S) {
     failed_to_dead_keeps_key_blocked_under_deadblocks(&make).await;
     retry_now_on_non_head_does_not_make_it_due(&make).await;
     any_parked_reflects_entries(&make).await;
+    begin_and_pending_redelivery_round_trip(&make).await;
+    second_begin_is_rejected(&make).await;
+    finish_redelivery_deletes_ids_and_record(&make).await;
+    finish_redelivery_ignores_removed_ids(&make).await;
+    finish_redelivery_with_other_seq_is_noop(&make).await;
+    finish_redelivery_with_other_epoch_is_noop(&make).await;
+    abandon_redelivery_keeps_entries(&make).await;
 }

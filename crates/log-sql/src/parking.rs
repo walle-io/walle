@@ -26,7 +26,7 @@ use sqlx::{Connection, Row};
 use walle_core::log::Offset;
 use walle_core::parking::{
     Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStats, ParkedStatus,
-    ParkedUsage, ParkingStore, Tombstone, change_bytes,
+    ParkedUsage, ParkingStore, PendingRedelivery, Tombstone, change_bytes,
 };
 
 use crate::postgres::migrate;
@@ -99,6 +99,11 @@ fn backend(e: impl std::error::Error + Send + Sync + 'static) -> ParkError {
 fn offset_param(offset: Offset) -> Result<i64, ParkError> {
     i64::try_from(offset.0)
         .map_err(|_| ParkError::Backend(format!("log offset {} exceeds i64", offset.0).into()))
+}
+
+fn epoch_param(epoch: u64) -> Result<i64, ParkError> {
+    i64::try_from(epoch)
+        .map_err(|_| ParkError::Backend(format!("lease epoch {epoch} exceeds i64").into()))
 }
 
 /// Counts and limits beyond `i64::MAX` are beyond anything stored; clamping keeps them correct.
@@ -631,5 +636,123 @@ impl ParkingStore for PgParking {
         .await
         .map_err(backend)?;
         rows.iter().map(tombstone_row).collect()
+    }
+
+    async fn begin_redelivery(
+        &self,
+        pipeline: &str,
+        partition: u32,
+        seq: u64,
+        epoch: u64,
+        ids: &[ParkedId],
+    ) -> Result<(), ParkError> {
+        let seq = offset_param(Offset(seq))?;
+        let epoch = epoch_param(epoch)?;
+        // One statement. On conflict the existing row is locked by DO UPDATE (a no-op write) and
+        // returned, so a concurrent begin that commits meanwhile is reported reliably;
+        // `xmax = 0` tells a fresh insert from a conflict.
+        let (stored, inserted): (i64, bool) = sqlx::query_as(
+            "INSERT INTO walle.parked_redelivery (pipeline, partition, seq, epoch, ids) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (pipeline, partition) \
+             DO UPDATE SET seq = walle.parked_redelivery.seq \
+             RETURNING seq, (xmax = 0) AS inserted",
+        )
+        .bind(pipeline)
+        .bind(i64::from(partition))
+        .bind(seq)
+        .bind(epoch)
+        .bind(ids)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(backend)?;
+        let existing = (!inserted).then_some(stored);
+        match existing {
+            None => Ok(()),
+            Some(seq) => Err(ParkError::RedeliveryPending {
+                pipeline: pipeline.into(),
+                partition,
+                seq: seq as u64,
+            }),
+        }
+    }
+
+    async fn pending_redelivery(
+        &self,
+        pipeline: &str,
+        partition: u32,
+    ) -> Result<Option<PendingRedelivery>, ParkError> {
+        let row: Option<(i64, i64, Vec<i64>)> = sqlx::query_as(
+            "SELECT seq, epoch, ids FROM walle.parked_redelivery \
+             WHERE pipeline = $1 AND partition = $2",
+        )
+        .bind(pipeline)
+        .bind(i64::from(partition))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(row.map(|(seq, epoch, ids)| PendingRedelivery {
+            partition,
+            seq: seq as u64,
+            epoch: epoch as u64,
+            ids,
+        }))
+    }
+
+    async fn finish_redelivery(
+        &self,
+        pipeline: &str,
+        partition: u32,
+        seq: u64,
+        epoch: u64,
+    ) -> Result<u64, ParkError> {
+        let seq = offset_param(Offset(seq))?;
+        let epoch = epoch_param(epoch)?;
+        // The deletes are in the DELETE's own WHERE, so an id an operator removes concurrently
+        // is simply not counted (see `delete_with_tombstones!`).
+        let deleted: i64 = sqlx::query_scalar(
+            "WITH rec AS ( \
+                 DELETE FROM walle.parked_redelivery \
+                 WHERE pipeline = $1 AND partition = $2 AND seq = $3 AND epoch = $4 \
+                 RETURNING ids \
+             ), gone AS ( \
+                 DELETE FROM walle.parked \
+                 WHERE pipeline = $1 AND partition = $2 \
+                   AND id = ANY (SELECT unnest(ids) FROM rec) \
+                 RETURNING 1 \
+             ) \
+             SELECT count(*) FROM gone",
+        )
+        .bind(pipeline)
+        .bind(i64::from(partition))
+        .bind(seq)
+        .bind(epoch)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(deleted as u64)
+    }
+
+    async fn abandon_redelivery(
+        &self,
+        pipeline: &str,
+        partition: u32,
+        seq: u64,
+        epoch: u64,
+    ) -> Result<(), ParkError> {
+        let seq = offset_param(Offset(seq))?;
+        let epoch = epoch_param(epoch)?;
+        sqlx::query(
+            "DELETE FROM walle.parked_redelivery \
+             WHERE pipeline = $1 AND partition = $2 AND seq = $3 AND epoch = $4",
+        )
+        .bind(pipeline)
+        .bind(i64::from(partition))
+        .bind(seq)
+        .bind(epoch)
+        .execute(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(())
     }
 }

@@ -789,18 +789,27 @@ pipelines:
     }
 
     #[test]
+    fn exactly_once_rejected_for_stdout() {
+        let yaml = MINIMAL.replace(
+            "sink: { kind: stdout }",
+            "sink: { kind: stdout, delivery: exactly_once }",
+        );
+        let err = parse(&yaml).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid config: pipeline p1: sink stdout does not support exactly_once"
+        );
+    }
+
+    #[test]
     #[cfg(feature = "kafka")]
-    fn exactly_once_rejected_for_kafka() {
+    fn exactly_once_accepted_for_kafka() {
         let yaml = MINIMAL.replace(
             "sink: { kind: stdout }",
             "sink: { kind: kafka, delivery: exactly_once, \
              config: { brokers: 'k:9092', topic: cdc } }",
         );
-        let err = parse(&yaml).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "invalid config: pipeline p1: sink kafka does not support exactly_once"
-        );
+        parse(&yaml).expect("kafka lists exactly_once");
     }
 
     #[test]
@@ -890,6 +899,34 @@ pipelines:
             .unwrap()
             .client_properties()
             .unwrap();
+    }
+
+    /// The commented exactly_once block of `examples/walle.yaml` parses, is accepted for the
+    /// kafka sink, and passes the Kafka sink's own exactly_once validation.
+    #[test]
+    #[cfg(feature = "kafka")]
+    fn example_exactly_once_pipeline_is_valid() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/walle.yaml");
+        let example = std::fs::read_to_string(path).unwrap();
+        let block: String = example
+            .lines()
+            .skip_while(|l| *l != "  # - id: users-to-kafka-eos")
+            .take_while(|l| l.starts_with("  #"))
+            .map(|l| format!("  {}\n", &l[4..]))
+            .collect();
+        assert!(block.contains("delivery: exactly_once"), "{block}");
+        let yaml = MINIMAL.replace(
+            "  - id: p1\n    source: main\n    sink: { kind: stdout }\n",
+            &block,
+        );
+        let config = parse(&yaml).unwrap();
+        let sink = &config.pipelines[0].sink;
+        assert_eq!(sink.kind, "kafka");
+        assert_eq!(sink.delivery, DeliveryGuarantee::ExactlyOnce);
+        let kafka = walle_sink_kafka::KafkaConfig::from_value(sink.config.clone()).unwrap();
+        assert_eq!(kafka.transactions().offsets_topic, "walle-offsets");
+        let props = kafka.transactional_properties("p", 0).unwrap();
+        assert_eq!(props["transactional.id"], "walle-p-0");
     }
 
     #[test]

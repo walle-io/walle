@@ -1144,9 +1144,9 @@ User-facing: README "Kafka sink" and "Known limitations" → Kafka sink.
 - Test support: `walle_testkit::kafka` (`KafkaContainer`, image `apache/kafka-native:4.3.2`, with restart,
   env overrides and SASL variants).
 
-**5b (its own plan):** `TransactionalSink` in core, the worker's `exactly_once` path, parking-store support
-for exactly-once redelivery, the Kafka transactional implementation. Validation still rejects
-`exactly_once` for every sink. Not supported yet: MSK IAM, GSSAPI, null-value tombstones, other key formats,
+**5b (done, see "Exactly once (plan 5b)" below):** `TransactionalSink` in core, the worker's `exactly_once`
+path, parking-store support for exactly-once redelivery, the Kafka transactional implementation. Not supported
+yet: MSK IAM, GSSAPI, null-value tombstones, other key formats,
 client statistics as metrics.
 
 **Suites** (ignored, Docker). Wall time per test, run alone on PG 17 (container start included; Apple M2
@@ -1195,3 +1195,110 @@ auto-create on), so that broker auto-created the topic and acknowledged the reco
 port mapping never change. Regression test: `overlapping_restarts_keep_each_producer_on_its_broker`
 (failed 3/3 before the fix). Also, broker host ports now come from an in-process allocator below the
 ephemeral ranges: `bind(:0)` ports were sometimes taken before Docker bound them ("address already in use").
+
+## Exactly once (plan 5b, 2026-11-27 to 2026-11-28)
+
+Plan: `docs/superpowers/plans/2026-11-28-exactly-once.md` (rulings R1 to R4 and the decisions record are
+there; the protocol itself is "Plan 5b: exactly_once" in `docs/superpowers/plans/2026-11-27-kafka-sink.md`).
+User-facing: README "Kafka sink" → "Exactly once", the `walle.transactions` metric, "Known limitations".
+`delivery: exactly_once` is accepted for kinds whose capabilities list it (only `kafka`); `stdout` and
+`webhook` still reject it.
+
+**Design.**
+- Core: `TransactionalSink` (opens a `SinkSession` per walle partition), `SinkSession` (`write` of a batch
+  plus a `SinkCommit { next, seq, epoch }`, returning `TxnOutcome`; `epoch` is the writer's lease epoch, `0` unknown), and `SinkCommit`. The registry builds one with
+  `build_transactional(pipeline, config)` (R1). Memory implementation and conformance suite in the testkit
+  (`MemoryTxnSink`, `txn_sink_conformance`).
+- Vocabulary: *K* the sink's next log offset, *S* its transaction sequence, *W* walle's committed offset;
+  `W <= K` always. The worker (`crates/worker/src/partition/exactly_once.rs`, module docs are the reference)
+  keeps *K* and *S* in memory (R4); reconcile runs only at open and reopen: `K == W` start at *K*; `K > W`
+  commit `W := K`; `K < W` stops with `WorkerError::SinkDiverged`; no *K* starts at *W* (warning, `S = 0`).
+- Kafka (`crates/sinks/kafka/src/txn.rs`): one transactional producer per walle partition,
+  `transactional.id = {transactional_id_prefix}{pipeline}-{partition}`, which fences older sessions. Every
+  transaction carries the batch and `send_offsets_to_transaction` for group `{group_prefix}{pipeline}-{partition}`
+  on partition 0 of the offsets topic (`walle-offsets`, default), metadata `walle:2:<seq>:<epoch>`
+  (`walle:1:<seq>` still reads, as epoch 0). Config:
+  `sink.config.transactions` (README table). Blocking librdkafka calls run on detached threads behind a
+  watchdog; a call past its timeout reports `Unknown`, and the worker resolves it by reading *S* from a
+  reopened session.
+- Parking (R2, R3): a rejected change is dead-parked (later changes of its key follow `exhausted`). The
+  retry path redelivers parked entries in exactly-once transactions, cut at the first entry at or after *K*;
+  a durable pending-redelivery record `(S + 1, epoch, ids)` is settled by comparing *S* and the epoch of
+  the sink's last commit (same *S* by the same writer finishes it; below, or another writer's, abandons it;
+  the same writer's behind *S* is `SinkDiverged`).
+- Overlapping workers (fix wave F-a): the open always commits *W* (recording the lease epoch) before
+  settling; a fenced redelivery abandons its own record; a record of a lower epoch found in the run phase is
+  abandoned and the begin retried once (higher or own epoch stops); every park is preceded by a lease check.
+  Residual: a fenced worker that passes the lease check and stalls before its park can duplicate one change
+  (README, "Known limitation: overlapping instances").
+- Errors: `SinkDiverged` (message in the README), `SinkFenced` (a newer session owns the partition),
+  `SinkOpen` (fatal open error). Sink outages block the partition and retry; `retry.max_attempts` does not
+  apply.
+- Metric `walle.transactions` {pipeline, sink, path (`log`, `retry`), outcome (`committed`, `retry`,
+  `rejected`, `fenced`, `unknown`)}.
+- **T7-a, the librdkafka workaround.** Transactional producers set `metadata.recovery.strategy=none`,
+  overriding any `properties` value. librdkafka 2.16's default `rebootstrap` decommissions all brokers when
+  every one is down, and a group coordinator it had cached then points at a decommissioned broker, so
+  `send_offsets_to_transaction` blocks past its own timeout. Found by
+  `eos_kafka_outage_blocks_then_delivers_exactly_once`. With `none` plus the watchdog, the worker reopens the
+  session (a fresh producer, which bootstraps again). Revisit on a librdkafka upgrade.
+- Known costs: one producer and its connections per partition per pipeline; after the offsets-retention
+  fallback (idle past `offsets.retention.minutes`, a new offsets topic or cluster) the one window between a
+  Kafka commit and walle's commit can be re-sent.
+
+**Suites.**
+- `crates/worker/tests/exactly_once.rs`: worker behaviour against `MemoryTxnSink` (about 39 tests).
+- `crates/testkit` (`txn_sink_conformance`, run for the memory sink and the Kafka sink) and
+  `crates/sinks/kafka/src/config.rs`, `txn.rs` unit tests.
+- `crates/sinks/kafka/tests/exactly_once.rs` (ignored, Docker): `eos_conformance`,
+  `open_transaction_records_sees_an_open_transaction`, `eos_open_creates_offsets_topic`,
+  `eos_open_requires_offsets_topic_when_creation_off`, `eos_commit_records_offset_and_sequence`,
+  `eos_crash_mid_transaction_aborts_and_resumes_exactly`, `eos_newer_session_fences_older`,
+  `eos_kafka_outage_blocks_then_delivers_exactly_once`, `eos_rejected_change_is_dead_parked_rest_committed`,
+  `eos_foreign_group_metadata_is_fatal`, `eos_record_shape_matches_at_least_once`.
+- E2E (`crates/bin/walle/tests/e2e.rs`, ignored, Docker): `e2e_kafka_exactly_once_delivers_each_change_once`,
+  `e2e_kafka_exactly_once_survives_repeated_kills`, `e2e_kafka_exactly_once_rejected_change_goes_to_dlq`,
+  `e2e_kafka_exactly_once_diverged_stops_with_error`.
+- Config example: `example_exactly_once_pipeline_is_valid` (`crates/bin/walle/src/config.rs`).
+
+Wall time per test, run alone on PG 17 (Kafka 4.3.2, container start included; Apple M2 Pro, Docker
+Desktop). `crates/worker/tests/exactly_once.rs` (39 tests, no Docker) takes 1.1 s as a binary.
+`crates/sinks/kafka/tests/exactly_once.rs` (11 ignored tests, 24-25 s in parallel):
+
+| test | time |
+|---|---|
+| `eos_commit_records_offset_and_sequence` | 3.5 s |
+| `eos_conformance` | 21.2 s |
+| `eos_crash_mid_transaction_aborts_and_resumes_exactly` | 17.9 s |
+| `eos_foreign_group_metadata_is_fatal` | 2.3 s |
+| `eos_kafka_outage_blocks_then_delivers_exactly_once` | 29.9 s |
+| `eos_newer_session_fences_older` | 6.4 s |
+| `eos_open_creates_offsets_topic` | 3.0 s |
+| `eos_open_requires_offsets_topic_when_creation_off` | 2.6 s |
+| `eos_record_shape_matches_at_least_once` | 3.9 s |
+| `eos_rejected_change_is_dead_parked_rest_committed` | 8.4 s |
+| `open_transaction_records_sees_an_open_transaction` | 7.1 s |
+| `e2e_kafka_exactly_once_delivers_each_change_once` | 11.8 s |
+| `e2e_kafka_exactly_once_survives_repeated_kills` | 56.6 s |
+| `e2e_kafka_exactly_once_rejected_change_goes_to_dlq` | 15.5 s |
+| `e2e_kafka_exactly_once_diverged_stops_with_error` | 7.4 s |
+
+The e2e binary is now 34 tests (84-87 s in parallel).
+
+At the end of plan 5b: `just ci` is green and `cargo check -p walle --no-default-features` builds.
+`cargo test --workspace --no-fail-fast -- --ignored` has 192 tests (e2e 34, bench 1, log-sql backfills 10 /
+conformance 42 / parking 36 / schemas 15, sink-kafka 11 + 14, source-postgres 5 + 14 + 4 + 6). Results per
+version: PG 17 passed 191/192 on its one full run, PG 15 passed 191/192 on its one full run, PG 19 passed
+191/192 and then 192/192. Each failure was a harness panic that passed when run alone (once):
+- PG 17: `chunk_uses_the_backfill_statement_timeout`, `connect: Protocol("unexpected response from SSLRequest:
+  0x48")` (a connection to a freshly mapped port reached something that was not Postgres; a new symptom of the
+  same parallel-start port race).
+- PG 15: `zero_partitions_errors`, `mapped postgres port: PortNotExposed`.
+- PG 19 (first run): `whole_table_backfill_lands_once_in_order`, `PortNotExposed`.
+
+**Postgres testkit flake (still open).** Retrying `get_host_port_ipv4(5432)` on error every 100 ms for 10 s
+in `PgContainer::start` did not help: the PG 19 run with the retry still panicked with `PortNotExposed` after
+the 10 s (the failing test ran 18.8 s). The change was reverted. The flake is not specific to PG 19 (it also
+hit PG 15 and, as an `SSLRequest` error, PG 17) and none of the failures involve Kafka or exactly_once. The
+next candidate is an in-process port allocator like the one in `walle_testkit::kafka`, or fewer parallel
+container starts; not done.

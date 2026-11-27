@@ -6,6 +6,8 @@ use std::fmt;
 use serde::Deserialize;
 use walle_core::sink::SinkError;
 
+use crate::record::valid_topic_name;
+
 /// `sink.config` of a `kind: kafka` sink.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +44,9 @@ pub struct KafkaConfig {
     pub partitioner: Partitioner,
     #[serde(default)]
     pub security: Security,
+    /// Settings of the transactional (exactly_once) sink; valid only with that delivery.
+    #[serde(default)]
+    pub transactions: Option<Transactions>,
     /// Free librdkafka properties, applied last.
     #[serde(default)]
     pub properties: BTreeMap<String, String>,
@@ -76,6 +81,46 @@ fn default_queue_max_messages() -> u64 {
 }
 fn default_queue_max_kbytes() -> u64 {
     1_048_576
+}
+
+/// `sink.config.transactions`: the exactly_once settings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Transactions {
+    /// `transactional.id` is `{transactional_id_prefix}{pipeline}-{partition}`.
+    #[serde(default = "default_prefix")]
+    pub transactional_id_prefix: String,
+    /// Consumer group name prefix for the committed offsets.
+    #[serde(default = "default_prefix")]
+    pub group_prefix: String,
+    #[serde(default = "default_offsets_topic")]
+    pub offsets_topic: String,
+    #[serde(default = "default_true")]
+    pub create_offsets_topic: bool,
+    #[serde(default = "default_transaction_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+impl Default for Transactions {
+    fn default() -> Self {
+        Self {
+            transactional_id_prefix: default_prefix(),
+            group_prefix: default_prefix(),
+            offsets_topic: default_offsets_topic(),
+            create_offsets_topic: true,
+            timeout_ms: default_transaction_timeout_ms(),
+        }
+    }
+}
+
+fn default_prefix() -> String {
+    "walle-".into()
+}
+fn default_offsets_topic() -> String {
+    "walle-offsets".into()
+}
+fn default_transaction_timeout_ms() -> u64 {
+    60_000
 }
 
 /// `"h1:9092,h2:9092"` or `["h1:9092", "h2:9092"]`.
@@ -266,6 +311,9 @@ const OWNED: &[(&str, &str)] = &[
     ("request.required.acks", "acks"),
     ("enable.idempotence", "acks"),
     ("transactional.id", ""),
+    ("transaction.timeout.ms", "transactions.timeout_ms"),
+    // A consumer property: walle sets it on its own offset-reading consumer.
+    ("isolation.level", ""),
     ("compression.codec", "compression"),
     ("compression.type", "compression"),
     ("compression.level", "compression_level"),
@@ -313,6 +361,55 @@ impl KafkaConfig {
     pub fn from_value(v: serde_json::Value) -> Result<KafkaConfig, SinkError> {
         serde_json::from_value(v)
             .map_err(|e| SinkError::fatal(format!("invalid kafka config: {e}")))
+    }
+
+    /// The resolved `transactions` block, or its defaults when absent.
+    pub fn transactions(&self) -> Transactions {
+        self.transactions.clone().unwrap_or_default()
+    }
+
+    /// `client_properties` plus `transactional.id = {prefix}{pipeline}-{partition}` and
+    /// `transaction.timeout.ms`; checks the exactly_once constraints.
+    pub fn transactional_properties(
+        &self,
+        pipeline: &str,
+        partition: u32,
+    ) -> Result<BTreeMap<String, String>, SinkError> {
+        if self.acks == Acks::Leader {
+            return Err(fatal(
+                "acks leader cannot be used with delivery exactly_once (transactions need acks all)",
+            ));
+        }
+        let t = self.transactions();
+        if t.transactional_id_prefix.is_empty() {
+            return Err(fatal(
+                "transactions.transactional_id_prefix must not be empty",
+            ));
+        }
+        if t.group_prefix.is_empty() {
+            return Err(fatal("transactions.group_prefix must not be empty"));
+        }
+        if !valid_topic_name(&t.offsets_topic) {
+            return Err(fatal(format!(
+                "transactions.offsets_topic {:?} is not a valid topic name",
+                t.offsets_topic
+            )));
+        }
+        check_range("transactions.timeout_ms", t.timeout_ms, 1000, 900_000)?;
+        let mut p = self.client_properties()?;
+        if self.message_timeout_ms > t.timeout_ms {
+            return Err(fatal(format!(
+                "message_timeout_ms ({}) must not exceed transactions.timeout_ms ({}) under \
+                 exactly_once",
+                self.message_timeout_ms, t.timeout_ms
+            )));
+        }
+        p.insert(
+            "transactional.id".into(),
+            format!("{}{pipeline}-{partition}", t.transactional_id_prefix),
+        );
+        p.insert("transaction.timeout.ms".into(), t.timeout_ms.to_string());
+        Ok(p)
     }
 
     /// The full librdkafka property map, validated.
@@ -801,6 +898,139 @@ mod tests {
     #[test]
     fn unknown_field_rejected() {
         assert!(fatal(with(json!({"lingr_ms": 5}))).contains("lingr_ms"));
+    }
+
+    fn txn_props(v: Value, pipeline: &str, partition: u32) -> BTreeMap<String, String> {
+        KafkaConfig::from_value(v)
+            .unwrap()
+            .transactional_properties(pipeline, partition)
+            .unwrap()
+    }
+
+    fn txn_fatal(v: Value) -> String {
+        let err = match KafkaConfig::from_value(v) {
+            Err(e) => e,
+            Ok(c) => c.transactional_properties("p1", 0).unwrap_err(),
+        };
+        assert_eq!(err.class, ErrorClass::Fatal);
+        err.message
+    }
+
+    #[test]
+    fn transactions_defaults() {
+        let p = txn_props(base(), "p1", 3);
+        eq(&p, "transactional.id", "walle-p1-3");
+        eq(&p, "transaction.timeout.ms", "60000");
+        eq(&p, "enable.idempotence", "true");
+        eq(&p, "acks", "all");
+        let t = KafkaConfig::from_value(base()).unwrap().transactions();
+        assert_eq!(t.group_prefix, "walle-");
+        assert_eq!(t.offsets_topic, "walle-offsets");
+        assert!(t.create_offsets_topic);
+    }
+
+    #[test]
+    fn transactions_prefixes_apply() {
+        let p = txn_props(
+            with(json!({"transactions": {
+                "transactional_id_prefix": "acme-", "group_prefix": "g-",
+                "timeout_ms": 120000}})),
+            "orders",
+            7,
+        );
+        eq(&p, "transactional.id", "acme-orders-7");
+        eq(&p, "transaction.timeout.ms", "120000");
+        let c =
+            KafkaConfig::from_value(with(json!({"transactions": {"group_prefix": "g-"}}))).unwrap();
+        assert_eq!(c.transactions().group_prefix, "g-");
+        assert_eq!(c.transactions().transactional_id_prefix, "walle-");
+        for f in ["transactional_id_prefix", "group_prefix"] {
+            let m = txn_fatal(with(json!({"transactions": {f: ""}})));
+            assert!(m.contains(f), "{m}");
+        }
+    }
+
+    #[test]
+    fn acks_leader_rejected_for_exactly_once() {
+        let m = txn_fatal(with(json!({"acks": "leader"})));
+        assert_eq!(
+            m,
+            "acks leader cannot be used with delivery exactly_once (transactions need acks all)"
+        );
+    }
+
+    #[test]
+    fn message_timeout_over_transaction_timeout_rejected() {
+        let m = txn_fatal(with(json!({
+            "message_timeout_ms": 5000, "transactions": {"timeout_ms": 4000}})));
+        assert_eq!(
+            m,
+            "message_timeout_ms (5000) must not exceed transactions.timeout_ms (4000) under \
+             exactly_once"
+        );
+        txn_props(
+            with(json!({"message_timeout_ms": 4000, "transactions": {"timeout_ms": 4000}})),
+            "p",
+            0,
+        );
+    }
+
+    #[test]
+    fn transaction_timeout_range_checked() {
+        for t in [999, 900_001] {
+            let m = txn_fatal(with(json!({"transactions": {"timeout_ms": t}})));
+            assert!(m.contains("transactions.timeout_ms"), "{m}");
+        }
+        txn_props(
+            with(json!({"message_timeout_ms": 1000, "linger_ms": 5,
+                "transactions": {"timeout_ms": 1000}})),
+            "p",
+            0,
+        );
+        txn_props(
+            with(json!({"transactions": {"timeout_ms": 900_000}})),
+            "p",
+            0,
+        );
+    }
+
+    #[test]
+    fn illegal_offsets_topic_rejected() {
+        let m = txn_fatal(with(json!({"transactions": {"offsets_topic": "a b"}})));
+        assert!(m.contains("offsets_topic"), "{m}");
+    }
+
+    #[test]
+    fn transactional_properties_include_plain_validation() {
+        let m = txn_fatal(with(json!({"properties": {"acks": "1"}})));
+        assert!(m.contains("is set by walle"), "{m}");
+        let m = txn_fatal(with(json!({"linger_ms": 0, "message_timeout_ms": 0})));
+        assert!(m.contains("message_timeout_ms"), "{m}");
+    }
+
+    #[test]
+    fn transaction_properties_are_owned() {
+        for k in [
+            "transaction.timeout.ms",
+            "isolation.level",
+            "transactional.id",
+        ] {
+            let m = fatal(with(json!({"properties": {k: "x"}})));
+            assert!(
+                m.contains(&format!("property \"{k}\" is set by walle")),
+                "{m}"
+            );
+            let m = txn_fatal(with(json!({"properties": {k: "x"}})));
+            assert!(
+                m.contains(&format!("property \"{k}\" is set by walle")),
+                "{m}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_transactions_field_rejected() {
+        assert!(fatal(with(json!({"transactions": {"bogus": 1}}))).contains("bogus"));
     }
 
     #[test]

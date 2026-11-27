@@ -417,21 +417,7 @@ pipelines:
 
     /// Wait until no replication slot of the source DB is in use.
     async fn wait_for_inactive_slot(&self) {
-        let deadline = Instant::now() + WAIT;
-        let mut conn = PgConnection::connect(&self.src).await.expect("connect");
-        loop {
-            let active: i64 = sqlx::query_scalar(
-                "select count(*) from pg_replication_slots where database = 'src' and active",
-            )
-            .fetch_one(&mut conn)
-            .await
-            .expect("query slots");
-            if active == 0 {
-                return;
-            }
-            assert!(Instant::now() < deadline, "replication slot still active");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        wait_for_inactive_slot(&self.src).await;
     }
 
     /// Poll the receiver until `done` holds for what it has seen (in arrival order).
@@ -472,16 +458,21 @@ impl Harness {
 
     /// Run `walle dlq <action> --pipeline hook` against the system DB; returns its output.
     async fn dlq(&self, action: DlqAction) -> String {
-        let cmd = DlqCommand {
-            pipeline: PIPELINE.into(),
-            action,
-        };
-        let mut out = Vec::new();
-        connect_and_run_dlq(&self.config, cmd, &mut out)
-            .await
-            .expect("walle dlq");
-        String::from_utf8(out).expect("utf-8 output")
+        dlq(&self.config, action).await
     }
+}
+
+/// Run `walle dlq <action> --pipeline hook` with `config`; returns its output.
+async fn dlq(config: &Config, action: DlqAction) -> String {
+    let cmd = DlqCommand {
+        pipeline: PIPELINE.into(),
+        action,
+    };
+    let mut out = Vec::new();
+    connect_and_run_dlq(config, cmd, &mut out)
+        .await
+        .expect("walle dlq");
+    String::from_utf8(out).expect("utf-8 output")
 }
 
 /// Wait until a replication slot of the source DB at `src` is streaming.
@@ -500,6 +491,26 @@ async fn wait_for_active_slot(src: &str, running: &Running) {
         }
         assert!(!running.task.is_finished(), "run exited before streaming");
         assert!(Instant::now() < deadline, "no active replication slot");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Wait until no replication slot of the source DB at `src` is in use (a killed reader's
+/// walsender lingers until Postgres notices the closed connection).
+async fn wait_for_inactive_slot(src: &str) {
+    let deadline = Instant::now() + WAIT;
+    let mut conn = PgConnection::connect(src).await.expect("connect");
+    loop {
+        let active: i64 = sqlx::query_scalar(
+            "select count(*) from pg_replication_slots where database = 'src' and active",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .expect("query slots");
+        if active == 0 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "replication slot still active");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -2881,9 +2892,14 @@ async fn e2e_source_db_untouched_by_backfill() {
 #[cfg(feature = "kafka")]
 mod kafka {
     use super::*;
-    use walle_sink_kafka::testing::{create_topic, read_topic};
+    use walle_core::sink::ErrorClass;
+    use walle_sink_kafka::testing::{
+        commit_group_offset, create_topic, open_transaction_records, read_topic,
+        read_topic_uncommitted,
+    };
     use walle_sink_kafka::{HEADER_IDEMPOTENCY_KEY, HEADER_OP, HEADER_PAYLOAD_VERSION};
     use walle_testkit::kafka::KafkaContainer;
+    use walle_worker::WorkerError;
 
     /// The topic `cdc.{table}` renders to for `items`.
     const TOPIC: &str = "cdc.items";
@@ -2900,6 +2916,10 @@ mod kafka {
         on_failure: Option<&'static str>,
         /// Extra entries of `sink.config`'s flow mapping, each starting with `, `.
         sink_extra: &'static str,
+        /// SQL run in the source DB after [`ITEMS_DDL`].
+        extra_ddl: Option<&'static str>,
+        /// Topics to create besides [`TOPIC`] (8 partitions each).
+        extra_topics: &'static [&'static str],
     }
 
     impl Default for KafkaSetup {
@@ -2909,6 +2929,8 @@ mod kafka {
                 delivery: None,
                 on_failure: None,
                 sink_extra: "",
+                extra_ddl: None,
+                extra_topics: &[],
             }
         }
     }
@@ -2936,8 +2958,13 @@ mod kafka {
             pg.create_db("sys").await;
             let src = pg.url(SOURCE_DB);
             exec(&src, ITEMS_DDL).await;
+            if let Some(ddl) = setup.extra_ddl {
+                exec(&src, ddl).await;
+            }
             let kafka = KafkaContainer::start().await;
-            create_topic(&kafka.bootstrap(), TOPIC, 8).await;
+            for topic in std::iter::once(&TOPIC).chain(setup.extra_topics) {
+                create_topic(&kafka.bootstrap(), topic, 8).await;
+            }
             let yaml = format!(
                 r#"
 system_db: "{sys}"
@@ -3343,5 +3370,473 @@ pipelines:
         assert_last_is_source_row(&delivered, &source_rows(&h.src).await);
         assert!(parked(&store).await.is_empty());
         assert!(tombstones(&store).await.is_empty());
+    }
+
+    /// The `next_offset` walle committed for [`PIPELINE`] on log partition `p` (0 if none).
+    async fn walle_committed(sys: &str, p: u32) -> u64 {
+        let mut conn = PgConnection::connect(sys).await.expect("connect sys");
+        let next: Option<i64> = sqlx::query_scalar(
+            "select next_offset from walle.consumer_offsets where grp = $1 and partition = $2",
+        )
+        .bind(PIPELINE)
+        .bind(i32::try_from(p).unwrap())
+        .fetch_optional(&mut conn)
+        .await
+        .expect("read walle's committed offset");
+        next.map_or(0, |n| u64::try_from(n).unwrap())
+    }
+
+    /// The end of log partition `p`: the offset its next change gets.
+    async fn log_end(sys: &str, p: u32) -> u64 {
+        let mut conn = PgConnection::connect(sys).await.expect("connect sys");
+        let end: i64 =
+            sqlx::query_scalar("select next_offset from walle.log_heads where partition = $1")
+                .bind(i32::try_from(p).unwrap())
+                .fetch_one(&mut conn)
+                .await
+                .expect("read log head");
+        u64::try_from(end).unwrap()
+    }
+
+    /// The sink's committed offset *K* of log partition `p` (0 if none), read by opening a
+    /// session of the pipeline's transactional sink. Opening fences walle's session: call it only
+    /// while `run` is stopped.
+    async fn sink_committed(config: &Config, p: u32) -> u64 {
+        let sink = walle::registry::default_sink_registry()
+            .build_transactional("kafka", PIPELINE, config.pipelines[0].sink.config.clone())
+            .expect("build the transactional sink");
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match sink.open(p).await {
+                Ok((_, committed)) => return committed.map_or(0, |c| c.next.0),
+                Err(e) if e.class == ErrorClass::Retryable && Instant::now() < deadline => {
+                    eprintln!("open partition {p}: {}", e.message);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(e) => panic!("open partition {p}: {e:?}"),
+            }
+        }
+    }
+
+    /// `delivered` holds each change of `logged` exactly once (by idempotency key, which
+    /// [`decode_record`] checked against the `walle-idempotency-key` header), and per key in
+    /// `logged`'s order.
+    fn assert_exactly_the_log(delivered: &[Change], logged: &[Change]) {
+        let keys: Vec<[u8; 16]> = delivered.iter().map(Change::idempotency_key).collect();
+        let unique: HashSet<[u8; 16]> = keys.iter().copied().collect();
+        assert_eq!(unique.len(), keys.len(), "an idempotency key repeats");
+        let expected: HashSet<[u8; 16]> = logged.iter().map(Change::idempotency_key).collect();
+        assert_eq!(unique, expected, "delivered vs logged changes");
+        let per_key = |changes: &[Change]| {
+            let mut out: HashMap<_, Vec<[u8; 16]>> = HashMap::new();
+            for c in changes {
+                out.entry(c.group_key())
+                    .or_default()
+                    .push(c.idempotency_key());
+            }
+            out
+        };
+        assert_eq!(
+            per_key(delivered),
+            per_key(logged),
+            "per-key idempotency key sequences: Kafka vs log"
+        );
+        assert_per_key_order(delivered);
+    }
+
+    /// *K* (read after `run` stopped) equals walle's committed offset and the log end on every
+    /// log partition.
+    async fn assert_sink_caught_up(h: &KafkaHarness) {
+        for p in 0..h.config.log.partitions {
+            let end = log_end(&h.sys, p).await;
+            assert_eq!(
+                walle_committed(&h.sys, p).await,
+                end,
+                "walle on partition {p}"
+            );
+            assert_eq!(
+                sink_committed(&h.config, p).await,
+                end,
+                "K on partition {p}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_kafka_exactly_once_delivers_each_change_once() {
+        const KEYS: i64 = 30;
+        const ROUNDS: i64 = 3;
+        const TOTAL: usize = 270;
+        let h = KafkaHarness::new(KafkaSetup {
+            delivery: Some("exactly_once"),
+            ..KafkaSetup::default()
+        })
+        .await;
+        let mut running = h.start().await;
+        for round in 0..ROUNDS {
+            exec(
+                &h.src,
+                &format!(
+                    "insert into items select g, {round} from generate_series(1, {KEYS}) g; \
+                     update items set v = v + 1000; \
+                     delete from items;"
+                ),
+            )
+            .await;
+        }
+        h.wait_for(&mut running, TOTAL).await;
+        running.stop().await;
+
+        let records = h.read_all(Duration::from_secs(3)).await;
+        let delivered = changes(&records);
+        assert_eq!(delivered.len(), TOTAL, "records in {TOPIC}");
+        assert_one_partition_per_key(&records);
+        let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
+        let logged = read_log(&mut sys).await;
+        assert_eq!(logged.len(), TOTAL, "log length");
+        assert_exactly_the_log(&delivered, &logged);
+        assert_sink_caught_up(&h).await;
+    }
+
+    /// Concurrent probes of [`observe_open_transaction`]: one probe takes a few hundred ms (two
+    /// fresh consumers and their watermark queries), longer than most transactions stay open.
+    const PROBES: u64 = 8;
+
+    /// Wait until a transaction of this run holds records of [`TOPIC`] on the broker, polling
+    /// every 5 ms; `false` if `timeout` passes first.
+    ///
+    /// First waits until none is open: transactions a killed run left open stay open until this
+    /// run fences them. Then [`PROBES`] staggered probes poll concurrently, all started after that,
+    /// so whatever they see open belongs to this run.
+    async fn observe_open_transaction(
+        h: &KafkaHarness,
+        running: &mut Running,
+        timeout: Duration,
+    ) -> bool {
+        let bootstrap = h.kafka.bootstrap();
+        let begun = Instant::now();
+        let deadline = begun + timeout;
+        let check_run = async |running: &mut Running| {
+            if running.task.is_finished() {
+                let result = (&mut running.task).await;
+                panic!("run exited while waiting for an open transaction: {result:?}");
+            }
+        };
+        loop {
+            check_run(running).await;
+            if open_transaction_records(&bootstrap, TOPIC).await == 0 {
+                break;
+            }
+            if Instant::now() >= deadline {
+                println!("earlier transactions still open after {timeout:?}");
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let fenced = begun.elapsed();
+
+        let seen = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut probes = tokio::task::JoinSet::new();
+        for n in 0..PROBES {
+            let (bootstrap, seen, polls) =
+                (bootstrap.clone(), Arc::clone(&seen), Arc::clone(&polls));
+            probes.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(35 * n)).await;
+                while !seen.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    polls.fetch_add(1, Ordering::SeqCst);
+                    let open = open_transaction_records(&bootstrap, TOPIC).await;
+                    if open > 0 {
+                        seen.store(true, Ordering::SeqCst);
+                        return Some(open);
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                None
+            });
+        }
+        let mut open = None;
+        while !seen.load(Ordering::SeqCst) && Instant::now() < deadline {
+            check_run(running).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        while let Some(joined) = probes.join_next().await {
+            open = open.or(joined.expect("probe"));
+        }
+        let polls = polls.load(Ordering::SeqCst);
+        match open {
+            Some(records) => println!(
+                "open transaction: {records} records, earlier ones fenced after {fenced:.1?}, \
+                 seen after {polls} probes in {:.1?}",
+                begun.elapsed()
+            ),
+            None => println!(
+                "no open transaction: earlier ones fenced after {fenced:.1?}, {polls} probes"
+            ),
+        }
+        open.is_some()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_kafka_exactly_once_survives_repeated_kills() {
+        const KEYS: i64 = 40;
+        const ROUNDS: i64 = 20;
+        const KILLS: usize = 6;
+        const TOTAL: usize = 840;
+        /// Pause between the writer's single-row transactions: a steady stream of small
+        /// transactions for walle, spanning the kills (40 keys x 20 rounds x 50 ms = 40 s).
+        const ROW_PAUSE: Duration = Duration::from_millis(50);
+        let started = Instant::now();
+        let h = KafkaHarness::new(KafkaSetup {
+            partitions: 2,
+            delivery: Some("exactly_once"),
+            sink_extra: ", linger_ms: 100",
+            ..KafkaSetup::default()
+        })
+        .await;
+
+        // Every key: an insert, then one update per round, each update its own transaction. The
+        // writer starts once the first run streams (the slot exists), and runs across the kills.
+        let mut writer = None;
+        let mut observed = Vec::new();
+        for round in 1..=KILLS {
+            // The killed reader's walsender lingers until Postgres notices the closed connection,
+            // and the next run's epochs come from the clock and must be greater.
+            wait_for_inactive_slot(&h.src).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let mut running = h.start().await;
+            let src = h.src.clone();
+            writer.get_or_insert_with(|| {
+                tokio::spawn(async move {
+                    exec(
+                        &src,
+                        &format!("insert into items select g, 0 from generate_series(1, {KEYS}) g"),
+                    )
+                    .await;
+                    let mut conn = PgConnection::connect(&src).await.expect("connect writer");
+                    for _ in 1..=ROUNDS {
+                        for id in 1..=KEYS {
+                            tokio::time::sleep(ROW_PAUSE).await;
+                            sqlx::query("update items set v = v + 1 where id = $1")
+                                .bind(i32::try_from(id).unwrap())
+                                .execute(&mut conn)
+                                .await
+                                .expect("writer update");
+                        }
+                    }
+                })
+            });
+            let open = observe_open_transaction(&h, &mut running, Duration::from_secs(10)).await;
+            // Hard kill: drop `run` mid-flight, without shutdown or drain.
+            running.task.abort();
+            let killed = (&mut running.task).await;
+            assert!(
+                killed.as_ref().is_err_and(|e| e.is_cancelled()),
+                "{killed:?}"
+            );
+            let mut offsets = Vec::new();
+            for p in 0..2 {
+                offsets.push((walle_committed(&h.sys, p).await, log_end(&h.sys, p).await));
+            }
+            println!(
+                "kill round {round}: open transaction observed: {open} (at {:.1?}; walle \
+                 committed and log end per partition: {offsets:?})",
+                started.elapsed()
+            );
+            observed.push(open);
+        }
+
+        wait_for_inactive_slot(&h.src).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut running = h.start().await;
+        writer.expect("writer started").await.expect("writer");
+        h.wait_for(&mut running, TOTAL).await;
+        poll_for(&mut running, "K at the log end", KAFKA_WAIT, async || {
+            for p in 0..2 {
+                if walle_committed(&h.sys, p).await != log_end(&h.sys, p).await {
+                    return None;
+                }
+            }
+            Some(())
+        })
+        .await;
+        running.stop().await;
+
+        let records = h.read_all(Duration::from_secs(3)).await;
+        let delivered = changes(&records);
+        let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
+        let logged = read_log(&mut sys).await;
+        assert_eq!(logged.len(), TOTAL, "log length");
+        assert_eq!(delivered.len(), TOTAL, "records in {TOPIC}");
+        assert_exactly_the_log(&delivered, &logged);
+        assert_histories(&delivered, KEYS, ROUNDS);
+        assert_sink_caught_up(&h).await;
+        let uncommitted = read_topic_uncommitted(
+            &h.kafka.bootstrap(),
+            TOPIC,
+            usize::MAX,
+            Duration::from_secs(3),
+        )
+        .await
+        .len();
+        assert!(
+            uncommitted > records.len(),
+            "no aborted transaction: {uncommitted} records read_uncommitted, {} read_committed",
+            records.len()
+        );
+        let misses = observed.iter().filter(|open| !**open).count();
+        println!(
+            "chaos: {misses} of {KILLS} kill rounds missed an open transaction; {uncommitted} \
+             records read_uncommitted, {} read_committed; {:.1?}",
+            records.len(),
+            started.elapsed()
+        );
+        assert!(
+            misses <= 1,
+            "kill rounds that missed an open transaction: {observed:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_kafka_exactly_once_rejected_change_goes_to_dlq() {
+        const KEYS: i64 = 20;
+        const BLOBS: &str = "cdc.blobs";
+        let h = KafkaHarness::new(KafkaSetup {
+            delivery: Some("exactly_once"),
+            sink_extra: ", message_max_bytes: 1000",
+            extra_ddl: Some(
+                "create table blobs(id int primary key, w text not null); \
+                 alter publication e2e_pub add table blobs;",
+            ),
+            extra_topics: &[BLOBS],
+            ..KafkaSetup::default()
+        })
+        .await;
+        let store = h.parking().await;
+        let mut running = h.start().await;
+
+        // Blob 1's insert is over `message_max_bytes`; its two updates are small, as is all of
+        // blob 2.
+        write_rounds_on(&h.src, KEYS, 2).await;
+        exec(
+            &h.src,
+            "insert into blobs values (1, repeat('x', 2000)), (2, 'small'); \
+             update blobs set w = 'a' where id = 1; \
+             update blobs set w = 'b' where id = 1; \
+             update blobs set w = 'c' where id = 2;",
+        )
+        .await;
+        h.wait_for(&mut running, 60).await;
+        let bootstrap = h.kafka.bootstrap();
+        let blob_ids = async || -> Vec<i64> {
+            read_topic(&bootstrap, BLOBS, usize::MAX, Duration::from_secs(2))
+                .await
+                .into_iter()
+                .map(|r| int_key(&decode_record(r).change))
+                .collect()
+        };
+        poll_for(&mut running, "blob 2's changes", KAFKA_WAIT, async || {
+            (blob_ids().await.len() >= 2).then_some(())
+        })
+        .await;
+        // The rejected change is dead, and under `exhausted: block` blob 1's later changes are
+        // parked behind it.
+        let entries = poll(&mut running, "blob 1 parked", async || {
+            let entries = parked(&store).await;
+            (entries.len() == 3).then_some(entries)
+        })
+        .await;
+        assert_eq!(entries[0].status, ParkedStatus::Dead, "{:?}", entries[0]);
+        assert_eq!(entries[0].change.op, Op::Insert, "{:?}", entries[0]);
+        for e in &entries {
+            assert_eq!(e.change.table, "blobs", "{e:?}");
+            assert_eq!(int_key(&e.change), 1, "{e:?}");
+        }
+        let listed: Vec<serde_json::Value> = serde_json::from_str(
+            &dlq(
+                &h.config,
+                DlqAction::List {
+                    status: None,
+                    partition: None,
+                    limit: 50,
+                    json: true,
+                },
+            )
+            .await,
+        )
+        .expect("dlq list --json");
+        assert_eq!(
+            listed
+                .iter()
+                .map(|e| e["id"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+            "dlq list"
+        );
+        assert_eq!(listed[0]["status"], "dead");
+
+        // Dead entries wait for the operator: two seconds later nothing of blob 1 is visible and
+        // nothing moved.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(parked(&store).await, entries, "parked entries changed");
+        running.stop().await;
+        assert_eq!(blob_ids().await, vec![2, 2], "{BLOBS}");
+
+        let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
+        let logged = read_log(&mut sys).await;
+        let items: Vec<Change> = logged
+            .iter()
+            .filter(|c| c.table == "items")
+            .cloned()
+            .collect();
+        let delivered = changes(&h.read_all(Duration::from_secs(3)).await);
+        assert_exactly_the_log(&delivered, &items);
+        assert_histories(&delivered, KEYS, 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_kafka_exactly_once_diverged_stops_with_error() {
+        const KEYS: i64 = 30;
+        let h = KafkaHarness::new(KafkaSetup {
+            delivery: Some("exactly_once"),
+            ..KafkaSetup::default()
+        })
+        .await;
+        let mut running = h.start().await;
+        write_rounds_on(&h.src, KEYS, 2).await;
+        h.wait_for(&mut running, 90).await;
+        running.stop().await;
+
+        // The sink's offset of partition 0 moves back behind walle's.
+        let k = sink_committed(&h.config, 0).await;
+        assert!(k >= 2, "partition 0 holds too few changes: K = {k}");
+        assert_eq!(walle_committed(&h.sys, 0).await, k);
+        commit_group_offset(
+            &h.kafka.bootstrap(),
+            &format!("walle-{PIPELINE}-0"),
+            "walle-offsets",
+            i64::try_from(k - 1).unwrap(),
+            "walle:1:1",
+        )
+        .await;
+
+        let running = Running::start(h.config.clone()).await;
+        let result = tokio::time::timeout(KAFKA_WAIT, running.task)
+            .await
+            .expect("run stops on its own")
+            .expect("run task");
+        match result {
+            Err(
+                e @ RunError::Worker {
+                    source: WorkerError::SinkDiverged { partition: 0, .. },
+                    ..
+                },
+            ) => assert!(e.to_string().contains("walle is ahead of the sink"), "{e}"),
+            other => panic!("expected SinkDiverged on partition 0, got {other:?}"),
+        }
     }
 }

@@ -1,10 +1,12 @@
 //! Kafka sink: produces each change as one record to Apache Kafka.
 
 mod config;
+mod produce;
 mod record;
 mod sink;
 #[cfg(feature = "testing")]
 pub mod testing;
+mod txn;
 
 pub use config::*;
 pub use record::{
@@ -12,3 +14,4 @@ pub use record::{
     HEADER_SCHEMA_VERSION, HEADER_SOURCE, HEADER_TRACEPARENT, TopicTemplate, valid_topic_name,
 };
 pub use sink::{KafkaSink, KafkaSinkFactory};
+pub use txn::{KafkaSession, KafkaTransactionalSink};

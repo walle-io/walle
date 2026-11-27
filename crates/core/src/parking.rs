@@ -113,10 +113,28 @@ pub struct ParkedFilter {
     pub limit: usize,
 }
 
+/// A redelivery transaction that was started but not yet settled: it carries the parked entries
+/// `ids` of one partition under sink transaction sequence `seq`, written by the worker holding
+/// lease `epoch` (its `ConsumerLease::epoch`), so a record a fenced worker left behind is told
+/// apart from the current worker's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRedelivery {
+    pub partition: u32,
+    pub seq: u64,
+    pub epoch: u64,
+    pub ids: Vec<ParkedId>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ParkError {
     #[error("parked entry {0} not found")]
     NotFound(ParkedId),
+    #[error("a redelivery is already pending for {pipeline}/{partition} (seq {seq})")]
+    RedeliveryPending {
+        pipeline: String,
+        partition: u32,
+        seq: u64,
+    },
     #[error(transparent)]
     Backend(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -254,4 +272,47 @@ pub trait ParkingStore: Send + Sync {
 
     /// The pipeline's tombstones, most recently written first, at most `limit`.
     async fn tombstones(&self, pipeline: &str, limit: usize) -> Result<Vec<Tombstone>, ParkError>;
+
+    /// Record that a transaction with sequence `seq`, written by the worker with lease `epoch`,
+    /// carries `ids`. At most one per `(pipeline, partition)`: an existing record →
+    /// `RedeliveryPending` (nothing written). The record keeps no reference to the entries, so
+    /// removing one never fails.
+    async fn begin_redelivery(
+        &self,
+        pipeline: &str,
+        partition: u32,
+        seq: u64,
+        epoch: u64,
+        ids: &[ParkedId],
+    ) -> Result<(), ParkError>;
+
+    /// The record [`ParkingStore::begin_redelivery`] wrote for `partition`, if still unsettled.
+    async fn pending_redelivery(
+        &self,
+        pipeline: &str,
+        partition: u32,
+    ) -> Result<Option<PendingRedelivery>, ParkError>;
+
+    /// The transaction `seq` of the worker with lease `epoch` committed: delete the record and its
+    /// ids that still exist (ids an operator removed meanwhile are ignored), without tombstones.
+    /// Returns the number of entries deleted. No record, or a record with another `seq` or
+    /// `epoch` → `Ok(0)` and nothing changes: a record is only ever settled by the pair it was
+    /// begun with, so one worker never settles another's record by mistake.
+    async fn finish_redelivery(
+        &self,
+        pipeline: &str,
+        partition: u32,
+        seq: u64,
+        epoch: u64,
+    ) -> Result<u64, ParkError>;
+
+    /// The transaction `seq` of the worker with lease `epoch` did not commit: delete the record
+    /// only. Another `seq` or `epoch`, or no record, is a no-op.
+    async fn abandon_redelivery(
+        &self,
+        pipeline: &str,
+        partition: u32,
+        seq: u64,
+        epoch: u64,
+    ) -> Result<(), ParkError>;
 }
