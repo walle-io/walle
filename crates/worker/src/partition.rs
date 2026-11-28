@@ -43,7 +43,7 @@ use walle_transform::{FilterReason, OnTransformError, Runner, TransformError, Ve
 use crate::policy::{Clock, Discard, INFRA_RETRY, Jitter, backoff, micros};
 use crate::recorder::{Outcome, Reason, Recorder};
 use crate::schemas::SchemaCache;
-use crate::{SinkHandle, WorkerConfig, WorkerError};
+use crate::{SinkHandle, StartGate, WorkerConfig, WorkerError};
 
 /// Longest an idle (or held-back) partition sleeps before checking the log and the parked store
 /// again; also bounds how late an operator's change to the parked store is noticed.
@@ -246,6 +246,8 @@ pub(crate) struct PartitionWorker {
     last_transform_warning: Option<Instant>,
     /// Transform errors not logged since the last "transform failed" warning.
     suppressed_transform_warnings: u64,
+    /// Told once when this partition has its start offset.
+    gate: Arc<StartGate>,
 }
 
 impl Drop for PartitionWorker {
@@ -268,6 +270,7 @@ impl PartitionWorker {
         clock: Clock,
         jitter: Jitter,
         recorder: Recorder,
+        gate: Arc<StartGate>,
     ) -> Self {
         let blocking = config.failure.exhausted.blocking();
         let runner = config.transform.runner();
@@ -295,6 +298,7 @@ impl PartitionWorker {
             runner,
             last_transform_warning: None,
             suppressed_transform_warnings: 0,
+            gate,
         }
     }
 
@@ -308,6 +312,7 @@ impl PartitionWorker {
         let Some(mut from) = start else {
             return Ok(());
         };
+        self.gate.started();
         while !self.shutdown.is_cancelled() {
             let result = match self.tick(&mut from).await {
                 Ok(Step::Busy) => Ok(()),

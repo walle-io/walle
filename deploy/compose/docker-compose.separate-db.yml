@@ -1,0 +1,20 @@
+# Keeps walle's own state in a dedicated Postgres, away from the source:
+#   docker compose -f docker-compose.yml -f docker-compose.separate-db.yml up -d --wait
+services:
+  walle-db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: walle
+      POSTGRES_PASSWORD: walle
+      POSTGRES_DB: walle
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U walle -d walle"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  walle:
+    environment:
+      WALLE_SYSTEM_DB: postgres://walle:walle@walle-db:5432/walle
+    depends_on:
+      walle-db: { condition: service_healthy }

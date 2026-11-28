@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use crate::backfill::BackfillArgs;
 use crate::dlq::DlqArgs;
+use crate::health::HealthArgs;
 use crate::schemas::SchemasArgs;
 
 /// What a walle process does. One binary, any combination of roles.
@@ -34,6 +35,15 @@ impl Role {
     ];
 }
 
+/// How log lines are written.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogFormat {
+    /// Human-readable lines.
+    Text,
+    /// One JSON object per line.
+    Json,
+}
+
 #[derive(clap::Parser, Debug)]
 #[command(name = "walle", version, about = "Scalable change data capture")]
 pub struct Cli {
@@ -48,12 +58,27 @@ pub struct Cli {
     pub roles: Vec<Role>,
 
     /// Path to the YAML config file.
-    #[arg(long, global = true, default_value = "walle.yaml")]
+    #[arg(
+        long,
+        global = true,
+        env = "WALLE_CONFIG",
+        default_value = "walle.yaml"
+    )]
     pub config: PathBuf,
 
     /// Log filter (tracing EnvFilter syntax).
     #[arg(long, global = true, env = "WALLE_LOG", default_value = "info")]
     pub log: String,
+
+    /// Log line format on stdout (stderr for operator commands).
+    #[arg(
+        long,
+        global = true,
+        env = "WALLE_LOG_FORMAT",
+        value_enum,
+        default_value = "text"
+    )]
+    pub log_format: LogFormat,
 
     /// Without a subcommand walle runs its roles.
     #[command(subcommand)]
@@ -68,6 +93,37 @@ pub enum Command {
     Schemas(SchemasArgs),
     /// Copy tables of a source to its pipelines, and watch or cancel those copies.
     Backfill(BackfillArgs),
+    /// Probe the admin listener's `/readyz` (or `/livez`) and exit 0 or 1; for images without curl.
+    Health(HealthArgs),
+    /// Apply pending system DB migrations (walle's and etl's) and exit 0 when both are current.
+    Migrate {
+        /// Only report what is applied and pending; change nothing (exit 1 with anything
+        /// pending).
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the migration status as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate the config, every pipeline's transform and sink; exit 1 on any failure.
+    Check {
+        /// Also look read-only at the system DB (and its migrations) and every source.
+        #[arg(long)]
+        connect: bool,
+        /// Print the findings as a JSON array.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what the config would run: sources, pipelines and, with `--connect`, the published
+    /// tables each pipeline selects. Passwords and sink configs are never printed.
+    Describe {
+        /// Also read each source's published tables (read-only).
+        #[arg(long)]
+        connect: bool,
+        /// Print the description as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 impl Cli {
@@ -136,6 +192,45 @@ mod tests {
     fn config_defaults_to_walle_yaml() {
         let cli = Cli::try_parse_from(["walle"]).unwrap();
         assert_eq!(cli.config, std::path::PathBuf::from("walle.yaml"));
+    }
+
+    #[test]
+    fn config_from_env() {
+        let command = Cli::command();
+        let arg = command
+            .get_arguments()
+            .find(|a| a.get_id() == "config")
+            .expect("config arg");
+        assert_eq!(arg.get_env().and_then(|e| e.to_str()), Some("WALLE_CONFIG"));
+        let arg = command
+            .get_arguments()
+            .find(|a| a.get_id() == "log_format")
+            .expect("log_format arg");
+        assert_eq!(
+            arg.get_env().and_then(|e| e.to_str()),
+            Some("WALLE_LOG_FORMAT")
+        );
+    }
+
+    #[test]
+    fn log_format_json_parses() {
+        assert_eq!(
+            Cli::try_parse_from(["walle"]).unwrap().log_format,
+            LogFormat::Text
+        );
+        let cli = Cli::try_parse_from(["walle", "--log-format", "json"]).unwrap();
+        assert_eq!(cli.log_format, LogFormat::Json);
+        let cli = Cli::try_parse_from([
+            "walle",
+            "dlq",
+            "--log-format=json",
+            "tombstones",
+            "--pipeline",
+            "p",
+        ])
+        .unwrap();
+        assert_eq!(cli.log_format, LogFormat::Json);
+        assert!(Cli::try_parse_from(["walle", "--log-format", "xml"]).is_err());
     }
 
     #[test]
@@ -353,6 +448,63 @@ mod tests {
             }
         );
         assert!(Cli::try_parse_from(["walle", "schemas", "forget", "--source", "pg"]).is_err());
+    }
+
+    #[test]
+    fn health_parses() {
+        let cli = Cli::try_parse_from(["walle", "health"]).unwrap();
+        let Some(Command::Health(args)) = cli.command else {
+            panic!("not a health command");
+        };
+        assert_eq!(
+            (args.url, args.live, args.timeout),
+            (None, false, std::time::Duration::from_secs(2))
+        );
+        let cli = Cli::try_parse_from([
+            "walle",
+            "health",
+            "--url",
+            "http://h:1/x",
+            "--live",
+            "--timeout",
+            "500ms",
+        ])
+        .unwrap();
+        let Some(Command::Health(args)) = cli.command else {
+            panic!("not a health command");
+        };
+        assert_eq!(args.url.as_deref(), Some("http://h:1/x"));
+        assert!(args.live);
+        assert_eq!(args.timeout, std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn check_parses() {
+        let cli = Cli::try_parse_from(["walle", "check"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Check {
+                connect: false,
+                json: false
+            })
+        ));
+        let cli = Cli::try_parse_from([
+            "walle",
+            "check",
+            "--connect",
+            "--json",
+            "--config",
+            "c.yaml",
+        ])
+        .unwrap();
+        assert_eq!(cli.config, std::path::PathBuf::from("c.yaml"));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Check {
+                connect: true,
+                json: true
+            })
+        ));
     }
 
     #[test]

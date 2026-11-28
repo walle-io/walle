@@ -105,6 +105,8 @@ deploy/ (docker, compose, helm) · docs/ · bench/ (reproducible throughput harn
 Cargo workspace + pnpm workspace; just or moon as the task runner.
 
 ## Phasing
+The version labels below are roadmap milestones, not release numbers: every release is `0.1.0-alpha.N`
+(tags `v0.1.0-alpha.N`) until the owner decides otherwise, whichever milestones it contains (owner, 2026-11-28).
 v0.1 single binary, PG reader, embedded log, webhook/Kafka/NATS sinks, CEL, PyO3 transforms, YAML plan/apply, basic UI + metrics
 v0.2 DBLog backfills, distributed mode on JetStream, role split, Helm
 v0.3 Python sidecar, enrichment, pull stream, more sinks
@@ -1471,3 +1473,82 @@ containers left. The ignored count went from 200 to 202: new `pg_ports` (testkit
 `restart_reports_a_broker_that_cannot_start` (sink-kafka).
 
 **Open:** the Kafka restart flake. Read the diagnostics from the next CI failure and fix the cause.
+
+## Packaging (plan 7, 2026-11-28)
+
+Plan: `docs/superpowers/plans/2026-11-30-packaging.md`; the decisions and the execution record (rulings, deferred
+minors) are in `2026-11-30-packaging-decisions.md`. User-facing: README "Deployment", "Admin listener and
+Prometheus", "Stopping and exit codes". No push, tag, image or release was made; the GHCR package stays private.
+
+**Design.**
+- Readiness: `walle_core::health::Readiness` is a registry the readers and workers report to (`starting` until
+  `run::run` has registered every component, then ready when all are; `set_shutting_down` on the first signal).
+  A reader is ready once its pipeline started and its apply slot exists, is active and has a
+  `confirmed_flush_lsn` (polled read-only on `pg_replication_slots`), a worker when every partition's committed
+  offset is readable.
+- Admin listener (`crates/bin/walle/src/admin.rs`, axum): `admin.enabled` (default on) and `admin.listen` (default
+  `0.0.0.0:9464`); `/livez`, `/readyz` (JSON body, `503` while starting or shutting down) and `/metrics`
+  (`telemetry.prometheus`). Bound before telemetry starts, stopped before the telemetry flush. Not authenticated: internal only. The
+  key `api` is reserved and rejected.
+- Shutdown: first SIGTERM/SIGINT cancels and arms `shutdown_timeout` (top-level, default 25s, 1s to 10min); past it
+  one ERROR and exit 1; a second signal exits 130. `WALLE_CONFIG` supplies `--config`; `--log-format json`.
+- Operator commands: `walle check [--connect] [--json]` (read-only: `pg_catalog`, `pg_settings`,
+  `pg_replication_slots`, `pg_publication_tables`, `_sqlx_migrations`; creates nothing, scrubs passwords and sink
+  config strings), `walle describe [--connect] [--json]`, `walle health [--url] [--live] [--timeout]` (ignores
+  proxy variables; `0`/`1`), `walle migrate [--dry-run] [--json]`.
+- System-DB migrations: `system_db_migrations: auto|verify` (default `auto`), overridden by
+  `WALLE_SYSTEM_DB_MIGRATIONS`. Both sets (`walle`, and etl's `etl`, 13 versions tracked by a hand-copied list with
+  a Docker test that fails when the pin changes them) apply under one walle-owned advisory lock with a 120 s wait.
+  Downgrade guard in both modes: unknown versions (migrated by a newer walle) or an edited checksum refuse to
+  start. Forward-only; the upgrade procedure (stop all, back up after the stop, migrate or start with `auto`,
+  start; rollback = roll forward or restore) is in README "Deployment".
+- Image (`Dockerfile`): all Wolfi/Chainguard, every `FROM` pinned by digest, builder `wolfi-base` with `rustup`
+  installing the pinned toolchain, runtime `glibc-dynamic`, user 65532, `WALLE_CONFIG=/etc/walle/walle.yaml`,
+  `EXPOSE 9464`, no shell. A separate `tarball` stage builds the release binary on Debian bookworm (glibc 2.36), so
+  tarballs run on Debian 12+/Ubuntu 22.04+; shipped binaries use `[profile.dist]` (thin LTO, stripped).
+- Compose (`deploy/compose/`): Postgres + walle + webhook receiver; override file for a separate system DB; a
+  `kafka` profile; a commented `migrate` one-shot; `smoke.sh` is `just compose-smoke`.
+- Workflows: `ci.yml` (adds `deny`), `docker.yml` (image build, grype, weekly), `release.yml` (tag `v*`: version
+  check, tarballs per arch, image by digest then manifest, draft GitHub release with `SHA256SUMS`). Per-job
+  least-privilege permissions; pushing needs a tag ref or `main`; `WALLE_ARM64_RUNNER=emulated` is the owner's
+  switch if hosted arm64 runners are unavailable. Third-party licenses via `cargo about` (`about.toml`, `about.hbs`,
+  `licenses/C-LIBRARIES.md`); `deny.toml` allow-list equals `about.toml`'s.
+
+**Helm design note (the chart is a later plan).** A `pre-install,pre-upgrade` hook Job runs `walle migrate`, and the
+pods run with `WALLE_SYSTEM_DB_MIGRATIONS=verify`; an initContainer running `walle migrate` is the alternative; a
+single-container (`--roles=all`) release keeps `auto`. One replica, `Recreate`, `terminationGracePeriodSeconds`
+at least `shutdown_timeout` + 10 s, probes on the admin port.
+
+**cargo-deny (owner decision, 2026-11-28).** `deny.toml` ignores RUSTSEC-2026-0543 (`chrono`) and RUSTSEC-2026-0542
+(`humantime`), both "unmaintained, not a vulnerability; pulled in by etl and cel (and humantime used directly for
+config durations), revisit when they move", and allows the git source `supabase/rust-postgres` (pinned by the etl
+rev). `cargo deny check advisories licenses sources` passes (advisories, licenses, sources ok). The first release
+still needs the owner's go-ahead for the first tag, and the `WALLE_ARM64_RUNNER` decision if hosted arm64 runners
+are not available to this private repo.
+
+**Behavior change: operator commands refuse pending migrations.** `walle dlq`, `walle backfill` and `walle schemas`
+run a check-only migration gate (bounded at 10 s) and exit 1 with "run `walle migrate`" while the system DB has
+pending migrations, instead of migrating it through their store's connect. On a fresh system DB, run `walle migrate`
+(or start walle once with `auto`) first.
+
+**Release guard.** The release `version` job refuses to publish when a release for the tag already exists, draft
+included (a dispatch's draft release creates no git tag), and a dispatch also refuses a version whose tag exists.
+
+**Measured.** Image 72.6 MB (72,574,142 B; 20.7 MB compressed; gate 80,000,000 B); Docker build arm64 about 3 m 15 s
+partly warm, 1 m 00 s with one source line changed; portable tarball stage about 3 m cold; `dist` build 2 m 42 s
+(+30 % over `release`) and 34,967,184 B (+2.6 %); grype `--only-fixed --fail-on high` found nothing.
+
+**Results** (Apple M2 Pro, Docker Desktop, 2026-11-28). First verification (before the final-review fixes): PG 19
+238/238, PG 17 236/238, PG 15 237/238; every failure was `e2e_sigterm_exits_cleanly` or
+`e2e_sigterm_with_hung_sink_exits_by_deadline` ("receiver saw 0 of N changes"). Cause, found by the final review and
+fixed: the reader set ready right after etl's `Pipeline::start`, which only spawns the apply worker, so a change
+committed after `/readyz` turned 200 but before the slot existed was never streamed (the same window existed for
+users on a first start); and the binary test harness named its temp config files by a clock that macOS reads in
+microseconds, so parallel spawns collided. Readiness now waits until the apply slot is active with a
+`confirmed_flush_lsn`, and the harness binds the admin port 0, reads the bound address from the child's log, names
+files by a counter and prints the child's output on failure. After the fixes: `just ci` green twice (866 passed,
+0 failed, 241 ignored); `--ignored` (241 tests) PG 17 241/241 twice, PG 15 241/241 and 240/241 (the known testkit
+`PortNotExposed` flake in `e2e_kafka_exactly_once_with_filter_delivers_kept_once`, passed alone); the three
+`e2e_sigterm_*` tests passed in every run; `just compose-smoke` passed (an insert right after ready reached the
+webhook). `just docker` 4 m 18 s (image 72,574,142 B, user 65532); `just docker-smoke`, `just docker-scan` (no
+findings), `just lint-actions`, `just licenses` and `just deny` pass.

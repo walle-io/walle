@@ -10,7 +10,9 @@ use tokio_util::sync::CancellationToken;
 use walle_core::SourceId;
 use walle_core::backfill::{BackfillError, BackfillStore};
 use walle_core::emit::{Emitter, LogEmitter};
+use walle_core::health::Readiness;
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore, WriterLease};
+use walle_core::migrations::MigrationError;
 use walle_core::parking::{ParkError, ParkingStore};
 use walle_core::schema::{SchemaError, SchemaRegistry};
 use walle_core::sink::{DeliveryGuarantee, Sink, SinkError, SinkRegistry, TransactionalSink};
@@ -51,6 +53,8 @@ pub enum RunError {
     Exited { task: String },
     #[error("{0}")]
     Config(String),
+    #[error("{0}")]
+    Migrations(MigrationError),
 }
 
 /// Run the requested `roles` until `shutdown` fires, or until a source or worker fails (the rest
@@ -61,11 +65,15 @@ pub enum RunError {
 ///
 /// `telemetry` supplies the meter every component records into; the gauge sampler runs when the
 /// config has a `telemetry` section. The caller shuts `telemetry` down after this returns.
+///
+/// Every reader (`reader:<source id>`) and worker (`worker:<pipeline id>`) is registered in
+/// `readiness` before it starts, and reports into it.
 pub async fn run(
     config: Config,
     roles: BTreeSet<Role>,
     shutdown: CancellationToken,
     telemetry: &Telemetry,
+    readiness: &Readiness,
 ) -> Result<(), RunError> {
     for role in &roles {
         if !matches!(role, Role::Reader | Role::Worker) {
@@ -75,6 +83,7 @@ pub async fn run(
     let run_readers = roles.contains(&Role::Reader);
     let run_workers = roles.contains(&Role::Worker);
     if !run_readers && !run_workers {
+        readiness.set_started();
         shutdown.cancelled().await;
         return Ok(());
     }
@@ -88,6 +97,9 @@ pub async fn run(
             sinks.push((pipeline, build_sink(&registry, pipeline)?, transform));
         }
     }
+
+    // Refuse a system DB this binary must not run on, and apply or verify its migrations.
+    crate::migrate::prepare(&config).await?;
 
     // Readers and workers get pools of their own, sized from the config. Lazy pools open
     // connections on first use, so a process running one role never opens the other's.
@@ -173,7 +185,8 @@ pub async fn run(
             )
             .with_metrics(source_metrics.clone())
             .with_backfills(Arc::clone(backfills), source.backfill_config())
-            .with_initial_snapshots(initial_snapshots(&config, &source.id));
+            .with_initial_snapshots(initial_snapshots(&config, &source.id))
+            .with_readiness(readiness.register(format!("reader:{id}")));
             slot_targets.push(SlotTarget {
                 source: id.clone(),
                 slot: reader.slot_name(),
@@ -217,7 +230,8 @@ pub async fn run(
                     Worker::exactly_once(log, parking, schemas, sink, config)
                 }
             }
-            .with_metrics(worker_metrics.clone());
+            .with_metrics(worker_metrics.clone())
+            .with_readiness(readiness.register(format!("worker:{pipeline_id}")));
             sampled_pipelines.push(pipeline_id.clone());
             let stop = stop.clone();
             tasks.spawn(async move {
@@ -230,6 +244,9 @@ pub async fn run(
             });
         }
     }
+
+    // Every reader and worker flag is registered: probes may now report on them.
+    readiness.set_started();
 
     // The sampler is best effort: it is not supervised, and stops with the rest.
     let sampler = config.telemetry.is_some().then(|| {
@@ -256,16 +273,20 @@ pub async fn run(
 }
 
 /// The sink a pipeline's worker delivers to.
-enum PipelineSink {
+pub(crate) enum PipelineSink {
     /// `at_most_once` and `at_least_once`, with whether the kind reports per-message outcomes.
     Plain(Arc<dyn Sink>, bool),
     /// `exactly_once`.
     Transactional(Arc<dyn TransactionalSink>),
 }
 
+/// Why a route that reads row values is worth a warning (R8).
+pub(crate) const ROUTE_SPLITS_KEYS: &str = "route depends on row values: changes of one key can go \
+     to different targets, and their order across targets is not kept";
+
 /// Compile `pipeline`'s transform (validated config compiles; this repeats it for the worker).
 /// Warns once when its route reads row values (R8).
-fn build_transform(
+pub(crate) fn build_transform(
     registry: &SinkRegistry,
     pipeline: &PipelineConfig,
 ) -> Result<Arc<Transform>, RunError> {
@@ -273,18 +294,14 @@ fn build_transform(
         .compile_transform(registry)
         .map_err(|e| RunError::Config(format!("pipeline {}: {e}", pipeline.id)))?;
     if transform.route_may_split_keys() {
-        tracing::warn!(
-            pipeline = %pipeline.id,
-            "route depends on row values: changes of one key can go to different targets, and \
-             their order across targets is not kept"
-        );
+        tracing::warn!(pipeline = %pipeline.id, "{ROUTE_SPLITS_KEYS}");
     }
     Ok(Arc::new(transform))
 }
 
 /// Build `pipeline`'s sink from its config, without network use: the transactional form for
 /// `exactly_once`, the plain one otherwise.
-fn build_sink(
+pub(crate) fn build_sink(
     registry: &SinkRegistry,
     pipeline: &PipelineConfig,
 ) -> Result<PipelineSink, RunError> {

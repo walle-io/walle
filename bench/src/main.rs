@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use walle::cli::Role;
 use walle::config::Config;
 use walle::run::run;
+use walle_core::health::Readiness;
 use walle_core::log::AppendPhase;
 use walle_telemetry::Telemetry;
 use walle_telemetry::testing::{MetricsCapture, Snapshot};
@@ -621,7 +622,7 @@ sources:
             },
             None => Telemetry::start(None).await.expect("no-op telemetry"),
         };
-        run(config, roles, token, &telemetry).await
+        run(config, roles, token, &telemetry, &Readiness::new()).await
     });
 
     wait_for_active_slot(&src_url, &mut walle).await;

@@ -205,14 +205,19 @@ impl Transform {
         self.on_transform_error
     }
 
-    /// Table and op selection only: needs no schema. `Err(reason)` means filtered.
-    pub fn selects(&self, change: &Change) -> Result<(), FilterReason> {
-        let (ns, table) = (change.namespace.as_str(), change.table.as_str());
+    /// Whether changes of `namespace.table` pass the pipeline's table selection (the include and
+    /// exclude globs); op selection is not looked at.
+    pub fn selects_table(&self, namespace: &str, table: &str) -> bool {
         let included = self
             .include
             .as_ref()
-            .is_none_or(|globs| globs.iter().any(|g| g.matches(ns, table)));
-        if !included || self.exclude.iter().any(|g| g.matches(ns, table)) {
+            .is_none_or(|globs| globs.iter().any(|g| g.matches(namespace, table)));
+        included && !self.exclude.iter().any(|g| g.matches(namespace, table))
+    }
+
+    /// Table and op selection only: needs no schema. `Err(reason)` means filtered.
+    pub fn selects(&self, change: &Change) -> Result<(), FilterReason> {
+        if !self.selects_table(&change.namespace, &change.table) {
             return Err(FilterReason::Table);
         }
         if self
@@ -275,6 +280,16 @@ mod tests {
             t.selects(&change("sales", "x", Op::Insert)),
             Err(FilterReason::Table)
         );
+    }
+
+    #[test]
+    fn selects_table_matches_globs() {
+        let t = Transform::compile(&tables(Some(&["public.*"]), &["public.*_audit"]), &[]).unwrap();
+        assert!(t.selects_table("public", "users"));
+        assert!(!t.selects_table("public", "users_audit"));
+        assert!(!t.selects_table("sales", "x"));
+        let all = Transform::compile(&tables(None, &[]), &[]).unwrap();
+        assert!(all.selects_table("any", "thing"));
     }
 
     #[test]

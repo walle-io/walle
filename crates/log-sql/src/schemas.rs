@@ -47,7 +47,7 @@ impl PgSchemaRegistry {
     pub async fn from_pool(pool: PgPool) -> Result<PgSchemaRegistry, SchemaError> {
         // Migrating changes the connection's search_path, so it must not go back to the pool.
         let mut conn = pool.acquire().await.map_err(backend)?.detach();
-        migrate(&mut conn).await.map_err(backend)?;
+        migrate(&mut conn, None).await.map_err(backend)?;
         conn.close().await.map_err(backend)?;
         Ok(PgSchemaRegistry { pool })
     }

@@ -53,7 +53,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "signal", "time"] }
 tokio-util = "0.7.20"
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 url = "2.5.9"
 wiremock = "0.6.5"
 uuid = { version = "1.17.0", default-features = false }
@@ -70,3 +70,9 @@ all = { level = "warn", priority = -1 }
 [patch.crates-io]
 sqlx-core = { git = "https://github.com/supabase/sqlx", rev = "ce568ad9091114be909747a2d906d93dfee2f098" }
 sqlx-postgres = { git = "https://github.com/supabase/sqlx", rev = "ce568ad9091114be909747a2d906d93dfee2f098" }
+
+# Release artifacts (image, tarball): release plus thin LTO, stripped.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+strip = "symbols"

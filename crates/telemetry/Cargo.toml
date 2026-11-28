@@ -13,7 +13,6 @@ testing = ["opentelemetry_sdk/testing"]
 
 [dependencies]
 async-trait.workspace = true
-axum.workspace = true
 humantime.workspace = true
 opentelemetry.workspace = true
 opentelemetry-otlp.workspace = true

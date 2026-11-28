@@ -15,6 +15,31 @@ Source and system DB URLs accept only the `sslmode` (`disable`, `prefer`, `requi
 `sslrootcert` (a PEM file) is mandatory: the replication connection verifies the server against
 those roots, hostname included. `prefer` streams without TLS.
 
+walle keeps its state in the system DB under two migration sets, its own (schema `walle`) and
+etl's state store (schema `etl`); nothing ever migrates a source. With `system_db_migrations: auto`
+(the default) a start applies pending migrations; with `verify` it refuses to start while any are
+pending, and `walle migrate` (same config file and environment; `--dry-run` only reports,
+`--json` prints the status) applies them as a separate step. `WALLE_SYSTEM_DB_MIGRATIONS=auto` or
+`verify`, when set and non-empty, wins over the YAML, which wins over the default `auto`. Every
+start and `walle migrate` refuse a system DB holding migrations this walle does not know (it was
+migrated by a newer walle) or whose applied migrations were edited. The operator commands `dlq`,
+`backfill` and `schemas` never migrate: they refuse a system DB with pending migrations (run
+`walle migrate` first). walle processes applying
+migrations take turns on one lock in the system DB and wait at most 120s for it, so concurrent
+starts are safe.
+
+### Stopping and exit codes
+
+SIGTERM or SIGINT starts a graceful stop: `/readyz` turns `503`, readers and workers finish their
+current batch and the process exits `0`. A stop gets `shutdown_timeout` (top-level, default `25s`,
+`1s` to `10min`), counted from the signal; if it is not done by then walle logs one error and
+exits `1`. Nothing is lost either way: unacknowledged changes are redelivered on the next start.
+A second SIGTERM or SIGINT exits at once with `130`. Keep the orchestrator's grace period (for
+example Kubernetes `terminationGracePeriodSeconds`) above `shutdown_timeout`.
+
+`--config` can also come from `WALLE_CONFIG`. `--log-format json` (or `WALLE_LOG_FORMAT=json`)
+writes one JSON object per log line; the default is `text`.
+
 ### Delivery and failure handling
 
 Per pipeline, `sink.delivery` and an optional `on_failure` block:
@@ -127,6 +152,172 @@ into the wrong ones.
 (several DDL statements in one unacknowledged window, see
 [Known limitations](#known-limitations-spike)): it only removes column sets the reader still needs.
 
+## Deployment
+
+walle is one process (`walle --roles=all`, the default) that needs two Postgres databases: the
+source it reads and its own system DB. Nothing else runs next to it.
+
+### What the databases need
+
+The source (nothing in it is created except walle's replication slot):
+
+- `wal_level = logical`, with a free replication slot and a free WAL sender.
+- A role with the `REPLICATION` attribute (on managed Postgres, membership in `rds_replication`
+  also counts) and `SELECT` on the published tables.
+- A publication (`publication:` in the source config) that holds the tables to stream.
+
+The system DB:
+
+- Postgres 15 or later, and a database the walle role can `CREATE` schemas in (`walle` and `etl`).
+- Put it on its own cluster when you can. On the source's cluster its writes become WAL that the
+  source's slot then has to read past: every change walle logs generates more WAL for walle.
+
+`walle check --connect` verifies all of this without writing anything.
+
+### Install
+
+Versions are prereleases (`0.1.0-alpha.N`).
+
+- Tarball: `walle-<version>-<target>.tar.gz` plus `SHA256SUMS` on the GitHub release. Check with
+  `sha256sum -c SHA256SUMS`. Linux tarballs run on glibc 2.36 or later (Debian 12, Ubuntu 22.04);
+  there is also an Apple Silicon macOS build. Each tarball holds the binary, `LICENSE`,
+  `README.md`, the third-party license page and the C library notes.
+- Image: `ghcr.io/omer9564/walle:0.1.0-alpha.N` (linux/amd64 and linux/arm64). The package is
+  private: `docker login ghcr.io` with a token that can read packages. The image has no shell,
+  runs as user `65532` with `WALLE_CONFIG=/etc/walle/walle.yaml`, and exposes the admin port 9464;
+  mount the config file at that path.
+- From source: `cargo install --path crates/bin/walle`.
+
+### Configuration in a container
+
+Mount the config read-only at `/etc/walle/walle.yaml` (`WALLE_CONFIG` is already set) and feed
+secrets through the environment with `${ENV}` references, for example `system_db: ${WALLE_SYSTEM_DB}`.
+`--log-format json` (or `WALLE_LOG_FORMAT=json`) gives one JSON object per log line. Operator
+commands run in the same image and find the same config:
+
+```bash
+docker run --rm -v $PWD/walle.yaml:/etc/walle/walle.yaml:ro -e WALLE_SYSTEM_DB -e WALLE_SOURCE_DB \
+  ghcr.io/omer9564/walle:0.1.0-alpha.1 check --connect
+```
+
+Before the first start:
+
+- `walle check [--connect] [--json]` validates the config and, with `--connect`, the sources (WAL
+  level, role, publication, slot room, primary keys), the system DB (version, `CREATE` right) and
+  its migrations. It prints `ok`, `warn` or `fail` per finding and exits `1` on any `fail`.
+  Passwords are never printed.
+- `walle describe [--connect] [--json]` shows what the config does: sources, pipelines, sinks
+  (kind and delivery only), and with `--connect` the tables each pipeline selects.
+- `walle health [--url URL] [--live] [--timeout D]` probes `/readyz` (or `/livez`) and exits `0` or
+  `1`. Without `--url` it reads the admin address from the config, which it loads and validates
+  in full (every `${ENV}` the config references must be set); with `--url` it needs no config. It
+  is the container's health command because the image has no shell or `curl`.
+
+### Ports and probes
+
+The admin listener (`admin.listen`, default `0.0.0.0:9464`: `/livez`, `/readyz`, `/metrics`, see
+[Admin listener and Prometheus](#admin-listener-and-prometheus)) has no authentication. Keep it on
+the cluster network: do not put it behind an Ingress or a public Service. The `api` key is
+reserved for a future public listener.
+
+Kubernetes sketch. Run one replica and replace, never overlap: two processes for the same source
+must not run at the same time (see Running).
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: walle }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: walle } }
+  template:
+    metadata: { labels: { app: walle } }
+    spec:
+      terminationGracePeriodSeconds: 40   # at least shutdown_timeout (25s) + 10s
+      containers:
+        - name: walle
+          image: ghcr.io/omer9564/walle:0.1.0-alpha.1
+          env:
+            - { name: WALLE_SYSTEM_DB_MIGRATIONS, value: verify }   # a migrate Job applies them
+            - name: WALLE_SYSTEM_DB
+              valueFrom: { secretKeyRef: { name: walle, key: system-db } }
+            - name: WALLE_SOURCE_DB
+              valueFrom: { secretKeyRef: { name: walle, key: source-db } }
+          ports: [{ name: admin, containerPort: 9464 }]
+          livenessProbe: { httpGet: { path: /livez, port: admin } }
+          readinessProbe: { httpGet: { path: /readyz, port: admin } }
+          securityContext: { readOnlyRootFilesystem: true, runAsNonRoot: true }
+          volumeMounts: [{ name: config, mountPath: /etc/walle, readOnly: true }]
+      volumes:
+        - { name: config, configMap: { name: walle } }
+```
+
+`/readyz` is `503` while starting and once a stop begins; `/livez` stays `200` while the process runs.
+A reader is ready once its replication slot exists, is consistent and streaming, so a change
+committed after `/readyz` turns `200` is captured.
+
+Under `verify` a first install has no schemas yet, so it needs `walle migrate` once before the
+first start (a Kubernetes Job, or the compose `migrate` one-shot).
+
+### Upgrades and system-DB migrations
+
+walle's state lives in the system DB (schemas `walle` and `etl`). Migrations are forward-only and
+each runs in one transaction. Concurrent starts are safe: walle processes take turns on one
+advisory lock in the database and wait at most 120 s for it. Nothing ever migrates a source.
+
+Procedure for a new version:
+
+1. Read the release notes. Run the new version's `walle migrate --dry-run` (same config and
+   environment) to see what is pending. It exits `1` while anything is pending, `0` when current.
+2. Stop every walle process of the deployment.
+3. Back up the system DB now, after the stop. Taken then, the backup is consistent with the slots'
+   confirmed positions. A backup taken while walle runs can miss log entries whose source changes
+   the slot has already released, and those changes would be lost on a restore.
+4. Apply the migrations, in one of two ways:
+   - start the new version with `system_db_migrations: auto` (the default), which migrates on
+     start; or
+   - run `walle migrate` with the new version as a Kubernetes Job, an init container or
+     `docker compose run --rm walle migrate`, and keep the long-running pods on `verify`, so they
+     refuse to start until it has run.
+5. Start the new version.
+
+Rollback: an older walle refuses a system DB that a newer one migrated, and names the versions
+(it will not run on a schema it does not know). Roll forward, or restore the backup from step 3
+and start the old version.
+
+Mode precedence is `WALLE_SYSTEM_DB_MIGRATIONS` (`auto` or `verify`, when set and non-empty), then
+`system_db_migrations` in the YAML, then `auto`. A single container keeps `auto` and migrates when
+it starts. A split deployment runs `walle migrate` as an init job or init container and sets
+`WALLE_SYSTEM_DB_MIGRATIONS=verify` on the long-running pods. `walle check --connect` reports
+pending migrations: a warning under `auto`, a failure under `verify`.
+
+Design note for a future Helm chart (not built yet): a `pre-install,pre-upgrade` hook Job runs
+`walle migrate` and the pods run with `WALLE_SYSTEM_DB_MIGRATIONS=verify`; an init container that
+runs `walle migrate` is the alternative; a single-container (`--roles=all`) release keeps `auto`.
+
+### Docker Compose
+
+`deploy/compose/` runs Postgres (as source and system DB), walle and a webhook receiver:
+
+```bash
+cd deploy/compose
+docker compose up -d --wait            # builds walle:dev from this repo unless WALLE_IMAGE is set
+docker compose exec postgres psql -U postgres -d app -c "insert into orders values (1, 'new', 9.5)"
+docker compose logs receiver
+docker compose down -v
+```
+
+`docker-compose.separate-db.yml` moves the system DB to its own Postgres, and the `kafka` profile
+(`WALLE_CONFIG_FILE=walle.kafka.yaml docker compose --profile kafka up -d --wait`) adds a Kafka
+sink. The file also holds a commented `migrate` one-shot for the `verify` pattern above.
+
+### Stopping
+
+See [Stopping and exit codes](#stopping-and-exit-codes): SIGTERM drains and exits `0`, the
+deadline `shutdown_timeout` (default 25 s) exits `1`, a second signal exits `130`. Compose and
+Kubernetes grace periods must stay above the deadline.
+
 ## Backfills
 
 A backfill copies a table's current rows to the pipelines of its source, through the same log and
@@ -221,8 +412,8 @@ proceeds as soon as the position moves.
 
 ## Observability
 
-Telemetry is off unless the config has a `telemetry:` section: no exporter, no listener, no
-traces. It never blocks or fails delivery; exporter errors are logged, never propagated, and an
+Telemetry is off unless the config has a `telemetry:` section: no exporter and no
+traces (the admin listener below is separate and on by default). It never blocks or fails delivery; exporter errors are logged, never propagated, and an
 unreachable collector does not delay startup.
 
 ```yaml
@@ -234,8 +425,7 @@ telemetry:
     export_interval: 10s                  # metrics push period
   traces:
     sample_ratio: 0.0                     # fraction of source batches traced, 0..1; above 0 needs otlp
-  prometheus:
-    listen: 127.0.0.1:9464                # GET /metrics; omitted: no endpoint
+  prometheus: true                        # serve GET /metrics on the admin listener; default false
   sample_interval: 5s                     # period of the gauge sampler
 ```
 
@@ -322,11 +512,33 @@ span (`pipeline`, `changes`) whose parent is the first traced change of the call
 the other traces it carries. The webhook sink forwards the `traceparent` header to the receiver;
 the Kafka sink sets it as a record header. Unsampled batches cost one check each.
 
-### Prometheus
+### Admin listener and Prometheus
+
+walle serves an internal admin listener on `admin.listen` (default `0.0.0.0:9464`, on unless
+`admin.enabled: false`). Only the long-running process binds it; operator commands never do. Two
+walle processes on one host need distinct ports. Keep the admin port internal: it is not
+authenticated. The key `api` is reserved for a future public listener and is rejected for now.
 
 ```yaml
+admin:
+  enabled: true                 # default
+  listen: 0.0.0.0:9464          # default
 telemetry:
-  prometheus: { listen: 0.0.0.0:9464 }
+  prometheus: true              # adds GET /metrics; needs admin.enabled
+```
+
+| Route | Answer |
+| --- | --- |
+| `GET /livez` | `200` with `ok` while the process runs |
+| `GET /readyz` | `200` when every reader and worker is ready, `503` before that and once shutdown begins; the JSON body lists the components |
+| `GET /metrics` | Prometheus text (format 0.0.4); `404` unless `telemetry.prometheus: true` |
+
+`/readyz` is also `503` while the process is starting, before every reader and worker has
+registered (`"starting": true`). A reader is ready once its replication slot exists with a
+consistent point and is streaming; a worker once every partition's committed offset is readable.
+
+```json
+{"ready":false,"starting":false,"shutting_down":false,"components":[{"name":"reader:main","ready":true},{"name":"worker:orders","ready":false}]}
 ```
 
 ```yaml
@@ -1065,7 +1277,19 @@ batch per stall, never a loss.
 ```bash
 just ci   # fmt + clippy + tests
 just it   # integration tests (Docker)
+just docker          # build the runtime image as walle:dev
+just docker-smoke    # image checks: user, size, check, health, tarball on Debian
+just docker-scan     # grype: fails on fixable High or Critical findings
+just compose-smoke   # brings deploy/compose up, sends a change through, tears it down
+just lint-actions    # actionlint on the workflows (Docker)
+just licenses        # third-party license page (cargo-about)
+just deny            # cargo-deny advisories, licenses and sources
 ```
+
+`deny.toml` ignores two advisories, each with its reason: RUSTSEC-2026-0543 (`chrono`) and
+RUSTSEC-2026-0542 (`humantime`) are unmaintained notices, not vulnerabilities, pulled in by etl and
+cel (humantime is also used directly for config durations); revisit them when those move. It also
+allows the git source `supabase/rust-postgres`, which the etl rev pins. Any new advisory fails CI.
 
 The `kafka` cargo feature (on by default) compiles the Kafka sink, which builds librdkafka from
 source (its `configure` script and `make`) with vendored OpenSSL, zlib and zstd: it needs a C

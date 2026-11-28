@@ -1,0 +1,343 @@
+name: release
+
+# Alpha releases: binary tarballs (linux amd64/arm64, macOS arm64) and a multi-arch GHCR image.
+# The GitHub release stays a draft and the GHCR package stays private; the owner publishes both.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Push the image and create the draft release (otherwise build and scan only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  GHCR_IMAGE: ghcr.io/omer9564/walle
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      base: ${{ steps.v.outputs.base }}
+      minor: ${{ steps.v.outputs.minor }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      tag: ${{ steps.v.outputs.tag }}
+      publish: ${{ steps.v.outputs.publish }}
+      newest_alpha: ${{ steps.v.outputs.newest_alpha }}
+    # Write only so `gh release view` sees draft releases, which are listed to writers alone.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - name: Check the tag against the workspace version
+        id: v
+        env:
+          EVENT: ${{ github.event_name }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+          ARM64_RUNNER: ${{ vars.WALLE_ARM64_RUNNER }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "walle") | .version')
+          if [ "$EVENT" = push ]; then
+            tag="$GITHUB_REF_NAME"
+            if [ "$tag" != "v$version" ]; then
+              echo "::error::tag $tag does not match the workspace version $version"
+              exit 1
+            fi
+            publish=true
+          else
+            tag="v$version"
+            publish="$PUBLISH_INPUT"
+          fi
+          if [ "$publish" = true ]; then
+            case "$GITHUB_REF" in
+              refs/tags/*|refs/heads/main) ;;
+              *)
+                echo "::error::publishing is only allowed from a tag or main, not $GITHUB_REF"
+                exit 1
+                ;;
+            esac
+            if [ "$EVENT" != push ] && [ "$ARM64_RUNNER" = emulated ]; then
+              echo "::error::publishing from a dispatch needs the arm64 leg, but WALLE_ARM64_RUNNER is emulated; use a tag push or a native arm64 runner"
+              exit 1
+            fi
+            # Never overwrite a released version's image: no publish when a release (draft
+            # included: a dispatch's draft release creates no git tag) already exists, and a
+            # dispatch publishes only a version that also has no tag yet.
+            if out=$(gh release view "$tag" --json tagName 2>&1); then
+              echo "::error::a release for $tag already exists (possibly a draft); bump the version"
+              exit 1
+            elif ! grep -q 'release not found' <<< "$out"; then
+              echo "::error::cannot check for an existing release of $tag: $out"
+              exit 1
+            fi
+            if [ "$EVENT" != push ]; then
+              rc=0
+              git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null || rc=$?
+              case "$rc" in
+                0) echo "::error::tag $tag already exists; publish it by its tag push, or bump the version"; exit 1 ;;
+                2) ;;
+                *) echo "::error::cannot list the remote tags (git ls-remote exited $rc)"; exit 1 ;;
+              esac
+            fi
+          fi
+          base="${version%%-*}"
+          prerelease=false
+          case "$version" in *-*) prerelease=true ;; esac
+          # The floating <base>-alpha tag moves only to the newest v<base>-alpha.* version.
+          alphas=$(git ls-remote --tags origin "refs/tags/v$base-alpha.*")
+          newest=$({
+            sed -e 's|.*refs/tags/||' -e 's|\^{}$||' <<< "$alphas"
+            echo "$tag"
+          } | sed '/^$/d' | sort -uV | tail -n 1)
+          newest_alpha=false
+          case "$version" in
+            *-alpha.*) if [ "$newest" = "$tag" ]; then newest_alpha=true; fi ;;
+          esac
+          {
+            echo "version=$version"
+            echo "base=$base"
+            echo "minor=${base%.*}"
+            echo "prerelease=$prerelease"
+            echo "tag=$tag"
+            echo "publish=$publish"
+            echo "newest_alpha=$newest_alpha"
+          } >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            triple: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            emulated: 'false'
+            enabled: 'true'
+          # Native Arm runner unless the repository variable WALLE_ARM64_RUNNER is `emulated`;
+          # the emulated leg is slow, so it only runs for tag pushes.
+          - arch: arm64
+            triple: aarch64-unknown-linux-gnu
+            runner: ${{ vars.WALLE_ARM64_RUNNER == 'emulated' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+            emulated: ${{ vars.WALLE_ARM64_RUNNER == 'emulated' && 'true' || 'false' }}
+            enabled: ${{ (vars.WALLE_ARM64_RUNNER != 'emulated' || github.event_name == 'push') && 'true' || 'false' }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PUBLISH: ${{ needs.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        if: matrix.enabled == 'true'
+      - uses: docker/setup-qemu-action@v3
+        if: matrix.enabled == 'true' && matrix.emulated == 'true'
+      - uses: docker/setup-buildx-action@v3
+        if: matrix.enabled == 'true'
+      - name: Build the bookworm binary
+        if: matrix.enabled == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: tarball
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=local,dest=out
+          cache-from: type=gha,scope=release-${{ matrix.arch }}
+          cache-to: type=gha,scope=release-${{ matrix.arch }},mode=max
+      - name: Package the tarball
+        if: matrix.enabled == 'true'
+        run: |
+          name="walle-${VERSION}-${{ matrix.triple }}"
+          mkdir -p "stage/$name/licenses"
+          cp out/walle out/THIRD-PARTY-LICENSES.html LICENSE README.md "stage/$name/"
+          cp licenses/C-LIBRARIES.md "stage/$name/licenses/"
+          tar -C stage -czf "$name.tar.gz" "$name"
+          tar -tzf "$name.tar.gz"
+      - uses: actions/upload-artifact@v4
+        if: matrix.enabled == 'true'
+        with:
+          name: tarball-${{ matrix.arch }}
+          path: walle-*.tar.gz
+          if-no-files-found: error
+      - name: Build the image
+        if: matrix.enabled == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: walle:release
+          cache-from: type=gha,scope=release-${{ matrix.arch }}
+          cache-to: type=gha,scope=release-${{ matrix.arch }},mode=max
+      # Same policy as docker.yml: fixable High or Critical vulnerabilities stop the release.
+      - name: grype scan
+        id: scan
+        if: matrix.enabled == 'true'
+        uses: anchore/scan-action@v6
+        with:
+          image: walle:release
+          only-fixed: true
+          severity-cutoff: high
+          fail-build: true
+          output-format: sarif
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.enabled == 'true' && steps.scan.outputs.sarif != ''
+        with:
+          name: grype-report-${{ matrix.arch }}
+          path: ${{ steps.scan.outputs.sarif }}
+      - uses: docker/login-action@v3
+        if: matrix.enabled == 'true' && env.PUBLISH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # The layer cache makes this a re-tag of the image that was just scanned.
+      - name: Push the image by digest
+        id: push
+        if: matrix.enabled == 'true' && env.PUBLISH == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/${{ matrix.arch }}
+          provenance: mode=max
+          sbom: true
+          outputs: type=image,name=${{ env.GHCR_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=release-${{ matrix.arch }}
+      - name: Record the digest
+        if: matrix.enabled == 'true' && env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p digests
+          touch "digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v4
+        if: matrix.enabled == 'true' && env.PUBLISH == 'true'
+        with:
+          name: digests-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+
+  macos:
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-about
+        run: cargo install --locked cargo-about@0.9.3 --features cli
+      - name: Build
+        run: |
+          cargo build --locked --profile dist -p walle
+          cargo about generate --locked -m crates/bin/walle/Cargo.toml about.hbs -o THIRD-PARTY-LICENSES.html
+      - name: Package the tarball
+        run: |
+          name="walle-${VERSION}-aarch64-apple-darwin"
+          mkdir -p "stage/$name/licenses"
+          cp target/dist/walle THIRD-PARTY-LICENSES.html LICENSE README.md "stage/$name/"
+          cp licenses/C-LIBRARIES.md "stage/$name/licenses/"
+          tar -C stage -czf "$name.tar.gz" "$name"
+          tar -tzf "$name.tar.gz"
+          "stage/$name/walle" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tarball-macos
+          path: walle-*.tar.gz
+          if-no-files-found: error
+
+  image:
+    needs: [version, linux]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: digests
+          pattern: digests-*
+          merge-multiple: true
+      - name: Require both architectures
+        run: |
+          n=$(find digests -type f | wc -l)
+          if [ "$n" -ne 2 ]; then
+            echo "::error::expected 2 image digests (amd64, arm64), found $n"
+            exit 1
+          fi
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      # Every alpha is a prerelease: <version> plus, when it is the newest alpha of its base, the
+      # floating <major>.<minor>.<patch>-alpha. latest and <major>.<minor> only for a
+      # non-prerelease.
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.GHCR_IMAGE }}
+          tags: |
+            type=raw,value=${{ needs.version.outputs.version }}
+            type=raw,value=${{ needs.version.outputs.base }}-alpha,enable=${{ needs.version.outputs.prerelease == 'true' && needs.version.outputs.newest_alpha == 'true' }}
+            type=raw,value=${{ needs.version.outputs.minor }},enable=${{ needs.version.outputs.prerelease != 'true' }}
+            type=raw,value=latest,enable=${{ needs.version.outputs.prerelease != 'true' }}
+      - name: Create the multi-arch manifest
+        working-directory: digests
+        run: |
+          # shellcheck disable=SC2046
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "$GHCR_IMAGE@sha256:%s " *)
+      - name: Inspect
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: docker buildx imagetools inspect "$GHCR_IMAGE:$VERSION"
+
+  release:
+    needs: [version, linux, macos, image]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.version.outputs.tag }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: tarball-*
+          merge-multiple: true
+      - name: Draft release
+        working-directory: dist
+        run: |
+          for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            ls walle-*-"$t".tar.gz >/dev/null || { echo "::error::missing tarball for $t"; exit 1; }
+          done
+          sha256sum walle-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          flags=(--draft --generate-notes --target "$GITHUB_SHA")
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
+          gh release create "$TAG" "${flags[@]}" walle-*.tar.gz SHA256SUMS

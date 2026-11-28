@@ -3,6 +3,8 @@
 pub(crate) mod backfill;
 pub mod convert;
 mod destination;
+pub mod etl_store;
+pub mod preflight;
 #[cfg(test)]
 mod replay_test;
 mod seed;
@@ -14,6 +16,12 @@ mod union;
 pub use backfill::manager::BackfillConfig;
 pub use slot_stats::{SlotStats, slot_stats};
 pub use source::{InitialSnapshot, MemoryBackpressure, PostgresSource, PostgresSourceConfig};
+
+/// The name of the apply-worker replication slot etl creates for the pipeline `pipeline_id` (a
+/// source id), as [`PostgresSource::slot_name`] reports it.
+pub fn apply_slot_name(pipeline_id: &str) -> String {
+    seed::apply_slot_name_lossy(pipeline_id)
+}
 
 /// The chunk reader for the crate's integration tests; not a stable API.
 #[cfg(feature = "testing")]

@@ -2,11 +2,17 @@
 # a missing variable is an error.
 system_db: postgres://walle:walle@localhost:5432/walle   # walle's own Postgres (etl state + log)
 log: { partitions: 16 }
+# Optional: how long a stop (SIGTERM or SIGINT) may take before the process exits with status 1,
+# 1s to 10min. Default 25s. A second signal exits at once with status 130.
+# shutdown_timeout: 25s
 # Connections per walle process to the system DB, one pool per role; a role the process does not
 # run opens none. Omitted: reader = log.partitions + 4, worker = log.partitions + 8. 1 to 1024.
 # system_db_pool:
 #   reader: 20     # appends and schema registration
 #   worker: 24     # reads, commits, parking, schema lookups, sampler
+# Optional: auto applies pending system DB migrations at start; verify refuses to start with any
+# pending (run `walle migrate` first).
+# system_db_migrations: auto  # auto | verify; WALLE_SYSTEM_DB_MIGRATIONS overrides
 sources:
   - id: main
     kind: postgres
@@ -133,11 +139,16 @@ pipelines:
   #         create_offsets_topic: true    # false: the topic must already exist
   #         timeout_ms: 60000             # 1000 to 900000; message_timeout_ms must not exceed it
   #       # acks: leader is rejected; other Kafka fields work as in the pipeline above
-# Metrics and traces. Omitted: telemetry is off (nothing is exported, nothing listens). See the
-# "Observability" section of the README for every metric.
+# The internal admin listener: GET /livez, GET /readyz and, with telemetry.prometheus, GET /metrics.
+# On by default; keep this port internal. Two walle processes on one host need distinct ports.
+# The key "api" is reserved for a future public listener and is rejected until then.
+# admin: { enabled: true, listen: "0.0.0.0:9464" }
+
+# Metrics and traces. Omitted: nothing is exported. See the "Observability" section of the
+# README for every metric.
 # telemetry:
 #   service_name: walle
 #   otlp: { endpoint: "http://localhost:4317", protocol: grpc, export_interval: 10s }  # grpc | http
 #   traces: { sample_ratio: 0.0 }       # 0..1; above 0 needs otlp
-#   prometheus: { listen: "127.0.0.1:9464" }   # GET /metrics
+#   prometheus: true                    # GET /metrics on the admin listener (needs admin.enabled)
 #   sample_interval: 5s                 # gauge sampler: slot and log lag, parked usage

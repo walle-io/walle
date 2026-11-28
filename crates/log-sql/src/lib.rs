@@ -3,8 +3,10 @@
 //! (`walle_core::schema::SchemaRegistry`) and backfill store (`walle_core::backfill::BackfillStore`).
 
 mod backfills;
+pub mod migrations;
 mod parking;
 mod postgres;
+pub mod preflight;
 mod schemas;
 
 pub use backfills::PgBackfills;

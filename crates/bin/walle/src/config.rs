@@ -1,6 +1,7 @@
 //! `walle.yaml`: parsing, `${ENV}` interpolation and validation.
 
 use std::collections::{BTreeMap, HashSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -31,9 +32,69 @@ pub struct Config {
     /// Metrics and trace export. Omitted: telemetry is off.
     #[serde(default)]
     pub telemetry: Option<TelemetryConfig>,
+    /// The internal admin listener: `/livez`, `/readyz` and, with `telemetry.prometheus`,
+    /// `/metrics`. The key `api` is reserved for a future public listener.
+    #[serde(default)]
+    pub admin: AdminConfig,
+    /// How long a stop (SIGTERM or SIGINT) may take before the process exits with status 1.
+    /// 1s to 10min.
+    #[serde(default = "default_shutdown_timeout", deserialize_with = "duration")]
+    pub shutdown_timeout: Duration,
     /// Connection pool sizes for the system DB. Omitted: sized from `log.partitions`.
     #[serde(default)]
     pub system_db_pool: SystemDbPoolConfig,
+    /// Whether a start applies pending system DB migrations (`auto`) or refuses to start with
+    /// any pending (`verify`, for `walle migrate` run as a separate step). The environment
+    /// variable `WALLE_SYSTEM_DB_MIGRATIONS` (set and non-empty) overrides it.
+    #[serde(default)]
+    pub system_db_migrations: SystemDbMigrations,
+}
+
+/// `system_db_migrations`: see [`Config::system_db_migrations`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SystemDbMigrations {
+    /// A start applies pending migrations.
+    #[default]
+    Auto,
+    /// A start with pending migrations fails; `walle migrate` applies them.
+    Verify,
+}
+
+impl SystemDbMigrations {
+    /// Overrides `system_db_migrations`; an empty value is ignored.
+    const ENV: &str = "WALLE_SYSTEM_DB_MIGRATIONS";
+}
+
+/// The internal admin listener. Keep its port off public networks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminConfig {
+    #[serde(default = "default_admin_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_admin_listen")]
+    pub listen: SocketAddr,
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_admin_enabled(),
+            listen: default_admin_listen(),
+        }
+    }
+}
+
+fn default_shutdown_timeout() -> Duration {
+    Duration::from_secs(25)
+}
+
+fn default_admin_enabled() -> bool {
+    true
+}
+
+fn default_admin_listen() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], 9464))
 }
 
 /// Connections per walle process to the system DB, one pool per role. A role a process does not
@@ -522,6 +583,9 @@ pub enum ConfigError {
 }
 
 impl Config {
+    const MIN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+    const MAX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(600);
+
     /// Read, interpolate (`${VAR}` from the process environment) and validate a config file.
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
@@ -539,8 +603,20 @@ impl Config {
         let mut tree: serde_json::Value =
             serde_saphyr::from_str(yaml).map_err(|e| ConfigError::Parse(e.to_string()))?;
         interpolate_tree(&mut tree, &env)?;
-        let config: Config =
+        let mut config: Config =
             serde_json::from_value(tree).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        if let Some(value) = env(SystemDbMigrations::ENV).filter(|v| !v.is_empty()) {
+            config.system_db_migrations = match value.as_str() {
+                "auto" => SystemDbMigrations::Auto,
+                "verify" => SystemDbMigrations::Verify,
+                _ => {
+                    return Err(ConfigError::Invalid(format!(
+                        "{} must be auto or verify, got {value}",
+                        SystemDbMigrations::ENV
+                    )));
+                }
+            };
+        }
         config.validate(&default_sink_registry())?;
         Ok(config)
     }
@@ -557,6 +633,16 @@ impl Config {
             && let Err(why) = telemetry.validate()
         {
             return invalid(why.to_string());
+        }
+        if !(Self::MIN_SHUTDOWN_TIMEOUT..=Self::MAX_SHUTDOWN_TIMEOUT)
+            .contains(&self.shutdown_timeout)
+        {
+            return invalid("shutdown_timeout must be within 1s and 10min".into());
+        }
+        if !self.admin.enabled && self.telemetry.as_ref().is_some_and(|t| t.prometheus) {
+            return invalid(
+                "telemetry.prometheus needs the admin listener (admin.enabled: true)".into(),
+            );
         }
         let mut source_ids = HashSet::new();
         for (index, source) in self.sources.iter().enumerate() {
@@ -771,7 +857,7 @@ pipelines:
   service_name: walle-eu
   otlp: {{ endpoint: \"http://collector:4317\", protocol: http, export_interval: 5s }}
   traces: {{ sample_ratio: 0.25 }}
-  prometheus: {{ listen: \"127.0.0.1:9464\" }}
+  prometheus: true
   sample_interval: 2s
 "
         );
@@ -782,7 +868,80 @@ pipelines:
         let otlp = telemetry.otlp.expect("otlp");
         assert_eq!(otlp.endpoint, "http://collector:4317");
         assert_eq!(otlp.export_interval, Duration::from_secs(5));
-        assert_eq!(telemetry.prometheus.unwrap().listen.port(), 9464);
+        assert!(telemetry.prometheus);
+    }
+
+    #[test]
+    fn shutdown_timeout_default_and_bounds() {
+        assert_eq!(
+            parse(MINIMAL).unwrap().shutdown_timeout,
+            Duration::from_secs(25)
+        );
+        for ok in ["1s", "10min", "90s"] {
+            let config = parse(&format!("{MINIMAL}shutdown_timeout: {ok}\n")).unwrap();
+            assert_eq!(
+                config.shutdown_timeout,
+                humantime::parse_duration(ok).unwrap()
+            );
+        }
+        for bad in ["999ms", "0s", "601s", "11min"] {
+            let error = parse(&format!("{MINIMAL}shutdown_timeout: {bad}\n")).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "invalid config: shutdown_timeout must be within 1s and 10min",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn admin_defaults() {
+        let admin = parse(MINIMAL).unwrap().admin;
+        assert!(admin.enabled);
+        assert_eq!(admin.listen, "0.0.0.0:9464".parse().unwrap());
+    }
+
+    #[test]
+    fn admin_listen_parses() {
+        let config = parse(&format!(
+            "{MINIMAL}admin: {{ listen: \"127.0.0.1:9000\" }}\n"
+        ))
+        .unwrap();
+        assert!(config.admin.enabled);
+        assert_eq!(config.admin.listen, "127.0.0.1:9000".parse().unwrap());
+    }
+
+    #[test]
+    fn admin_disabled() {
+        let config = parse(&format!("{MINIMAL}admin: {{ enabled: false }}\n")).unwrap();
+        assert!(!config.admin.enabled);
+    }
+
+    #[test]
+    fn prometheus_needs_admin() {
+        let yaml =
+            format!("{MINIMAL}admin: {{ enabled: false }}\ntelemetry: {{ prometheus: true }}\n");
+        let error = parse(&yaml).unwrap_err();
+        assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "invalid config: telemetry.prometheus needs the admin listener (admin.enabled: true)"
+        );
+        let yaml = format!("{MINIMAL}telemetry: {{ prometheus: true }}\n");
+        assert!(parse(&yaml).unwrap().telemetry.unwrap().prometheus);
+    }
+
+    #[test]
+    fn api_key_is_rejected_for_now() {
+        let error = parse(&format!("{MINIMAL}api: {{ listen: \"0.0.0.0:8080\" }}\n")).unwrap_err();
+        assert!(error.to_string().contains("api"), "{error}");
+    }
+
+    #[test]
+    fn old_prometheus_map_is_rejected() {
+        let yaml =
+            format!("{MINIMAL}telemetry: {{ prometheus: {{ listen: \"0.0.0.0:9464\" }} }}\n");
+        assert!(matches!(parse(&yaml).unwrap_err(), ConfigError::Parse(_)));
     }
 
     #[test]
@@ -1592,6 +1751,54 @@ pipelines:
         assert_eq!(transform.on_transform_error, OnTransformError::Dead);
         let transform = Transform::compile(&transform, walle_sink_webhook_route_fields()).unwrap();
         assert!(!transform.is_identity());
+    }
+
+    fn parse_env(yaml: &str, var: Option<&str>) -> Result<Config, ConfigError> {
+        Config::parse_with_env(yaml, |name| {
+            (name == "WALLE_SYSTEM_DB_MIGRATIONS")
+                .then(|| var.map(str::to_owned))
+                .flatten()
+        })
+    }
+
+    #[test]
+    fn migrations_default_auto() {
+        let config = parse(MINIMAL).unwrap();
+        assert_eq!(config.system_db_migrations, SystemDbMigrations::Auto);
+    }
+
+    #[test]
+    fn migrations_yaml_verify() {
+        let config = parse(&format!("{MINIMAL}system_db_migrations: verify\n")).unwrap();
+        assert_eq!(config.system_db_migrations, SystemDbMigrations::Verify);
+    }
+
+    #[test]
+    fn migrations_env_overrides_yaml() {
+        let verify = format!("{MINIMAL}system_db_migrations: verify\n");
+        let config = parse_env(&verify, Some("auto")).unwrap();
+        assert_eq!(config.system_db_migrations, SystemDbMigrations::Auto);
+        let auto = format!("{MINIMAL}system_db_migrations: auto\n");
+        let config = parse_env(&auto, Some("verify")).unwrap();
+        assert_eq!(config.system_db_migrations, SystemDbMigrations::Verify);
+    }
+
+    #[test]
+    fn migrations_env_empty_is_ignored() {
+        let verify = format!("{MINIMAL}system_db_migrations: verify\n");
+        let config = parse_env(&verify, Some("")).unwrap();
+        assert_eq!(config.system_db_migrations, SystemDbMigrations::Verify);
+    }
+
+    #[test]
+    fn migrations_env_invalid() {
+        let error = parse_env(MINIMAL, Some("always")).unwrap_err();
+        assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "invalid config: WALLE_SYSTEM_DB_MIGRATIONS must be auto or verify, got always"
+        );
+        assert!(parse(&format!("{MINIMAL}system_db_migrations: always\n")).is_err());
     }
 
     fn walle_sink_webhook_route_fields() -> &'static [walle_core::RouteField] {

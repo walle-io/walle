@@ -11,19 +11,22 @@ use serde_json::json;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use walle::admin::{self, AdminServer, AdminState};
 use walle::backfill::{BackfillAction, SourceInfo, run_backfill};
 use walle::cli::Role;
-use walle::config::Config;
+use walle::config::{Config, SystemDbMigrations};
 use walle::dlq::{DlqAction, DlqCommand, connect_and_run_dlq};
+use walle::migrate::{run_migrate, status_all};
 use walle::run::{RunError, run};
 use walle::schemas::{SchemasAction, connect_and_run_schemas};
 use walle_core::backfill::{Backfill, BackfillState, BackfillStore};
+use walle_core::health::Readiness;
 use walle_core::parking::{Parked, ParkedFilter, ParkedStatus, ParkingStore, Tombstone};
 use walle_core::schema::SchemaRegistry;
 use walle_core::{Change, Op, Origin, Row, Value};
 use walle_log_sql::{PgBackfills, PgParking, PgSchemaRegistry};
-use walle_telemetry::Telemetry;
 use walle_telemetry::testing::{MetricsCapture, Snapshot};
+use walle_telemetry::{MetricsEncoder, Telemetry};
 use walle_testkit::pg::PgContainer;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -212,6 +215,8 @@ struct Recorder {
     received: Arc<Received>,
     outage: Option<Duration>,
     verdict: Option<Verdict>,
+    /// Hold every accepted answer this long (after recording the request).
+    delay: Option<Duration>,
 }
 
 impl Respond for Recorder {
@@ -255,7 +260,10 @@ impl Respond for Recorder {
                     return ResponseTemplate::new(status);
                 }
                 self.received.changes.lock().unwrap().extend(changes);
-                ResponseTemplate::new(200)
+                match self.delay {
+                    Some(delay) => ResponseTemplate::new(200).set_delay(delay),
+                    None => ResponseTemplate::new(200),
+                }
             }
             // A 4xx is fatal to the sink: the worker parks the change as dead, so the test never
             // sees it and fails waiting for it.
@@ -287,6 +295,10 @@ struct Setup {
     pipeline_extra: Option<&'static str>,
     /// A second pipeline `hook2` on the same source, with its own receiver; its extra entries.
     second_pipeline: Option<&'static str>,
+    /// The receiver holds each accepted answer this long.
+    delay: Option<Duration>,
+    /// The webhook's `timeout_ms`; omitted when `None`.
+    webhook_timeout_ms: Option<u64>,
 }
 
 /// Fast retries, so parked changes are redelivered within a test's time budget.
@@ -298,6 +310,10 @@ struct Harness {
     src: String,
     sys: String,
     config: Config,
+    /// The config text `config` was parsed from, for the binary tests.
+    yaml: String,
+    /// The receiver's base URL.
+    url: String,
     received: Arc<Received>,
     /// What pipeline `hook2` received (empty without [`Setup::second_pipeline`]).
     received2: Arc<Received>,
@@ -331,6 +347,7 @@ impl Harness {
                 received: Arc::clone(&received),
                 outage: setup.outage,
                 verdict: setup.verdict,
+                delay: setup.delay,
             })
             .mount(&server)
             .await;
@@ -344,6 +361,7 @@ impl Harness {
                         received: Arc::clone(&received2),
                         outage: None,
                         verdict: None,
+                        delay: None,
                     })
                     .mount(&server2)
                     .await;
@@ -366,7 +384,7 @@ sources:
 pipelines:
   - id: {PIPELINE}
     source: e2e
-    sink: {{ kind: webhook,{delivery} config: {{ url: "{url}/hook" }} }}
+    sink: {{ kind: webhook,{delivery} config: {{ url: "{url}/hook"{timeout} }} }}
 {on_failure}
 {pipeline_extra}
 {second}
@@ -379,6 +397,10 @@ pipelines:
             pipeline_extra = setup.pipeline_extra.unwrap_or_default(),
             sys = pg.url("sys"),
             url = server.uri(),
+            timeout = setup
+                .webhook_timeout_ms
+                .map(|t| format!(", timeout_ms: {t}"))
+                .unwrap_or_default(),
             delivery = setup
                 .delivery
                 .map(|d| format!(" delivery: {d},"))
@@ -391,6 +413,8 @@ pipelines:
         );
         let config = Config::parse_with_env(&yaml, |_| None).expect("valid config");
         Harness {
+            yaml,
+            url: server.uri(),
             sys: pg.url("sys"),
             _pg: pg,
             src,
@@ -574,6 +598,8 @@ fn int_value(change: &Change) -> Option<i64> {
 struct Running {
     task: JoinHandle<Result<(), RunError>>,
     shutdown: CancellationToken,
+    /// The registry `run` reports into.
+    readiness: Readiness,
 }
 
 impl Running {
@@ -589,12 +615,18 @@ impl Running {
         let shutdown = CancellationToken::new();
         let roles = BTreeSet::from([Role::Reader, Role::Worker]);
         let token = shutdown.clone();
+        let readiness = Readiness::new();
+        let reported = readiness.clone();
         let task = tokio::spawn(async move {
-            let result = run(config, roles, token, &telemetry).await;
+            let result = run(config, roles, token, &telemetry, &reported).await;
             telemetry.shutdown().await;
             result
         });
-        Running { task, shutdown }
+        Running {
+            task,
+            shutdown,
+            readiness,
+        }
     }
 
     async fn stop(self) {
@@ -721,6 +753,111 @@ async fn e2e_insert_update_delete_in_order() {
             .collect();
         assert_eq!(history, expected, "history of key {id}");
     }
+}
+
+/// The schemas `walle` and `etl` in the system DB at `sys` (sorted).
+async fn system_schemas(sys: &str) -> Vec<String> {
+    let mut conn = PgConnection::connect(sys).await.expect("connect");
+    sqlx::query_scalar(
+        "select nspname::text from pg_namespace where nspname in ('walle', 'etl') order by 1",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .expect("query schemas")
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_verify_refuses_then_starts_after_migrate() {
+    let mut h = Harness::new(
+        "create table items(id int primary key, v int not null); \
+         create publication e2e_pub for table items;",
+        None,
+    )
+    .await;
+    h.config.system_db_migrations = SystemDbMigrations::Verify;
+
+    let refused = Running::start(h.config.clone()).await;
+    let result = tokio::time::timeout(WAIT, refused.task)
+        .await
+        .expect("run returns")
+        .expect("run task");
+    match result {
+        Err(RunError::Config(message)) => {
+            assert!(
+                message.starts_with("system DB has pending migrations: walle 0001 log, "),
+                "{message}"
+            );
+            assert!(message.contains(", etl 20250827000000 base, "), "{message}");
+            assert!(
+                message.ends_with(
+                    "; run `walle migrate` with this version, or set system_db_migrations: auto"
+                ),
+                "{message}"
+            );
+        }
+        other => panic!("verify started on a fresh system DB: {other:?}"),
+    }
+    assert!(system_schemas(&h.sys).await.is_empty(), "verify migrated");
+
+    let mut out = Vec::new();
+    let current = run_migrate(&h.config, false, false, &mut out)
+        .await
+        .expect("walle migrate");
+    let out = String::from_utf8(out).expect("utf-8 output");
+    assert!(current, "{out}");
+    assert!(out.starts_with("walle: applied 0001 log, 0002 "), "{out}");
+    assert!(
+        out.contains("\netl: applied 20250827000000 base, "),
+        "{out}"
+    );
+
+    let mut running = h.start().await;
+    exec(&h.src, "insert into items values (1, 1)").await;
+    h.wait_until(&mut running, "the insert", |c| !c.is_empty())
+        .await;
+    running.stop().await;
+    assert_eq!(h.received.snapshot()[0].op, Op::Insert);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_auto_migrates_on_start() {
+    let h = Harness::new(
+        "create table items(id int primary key, v int not null); \
+         create publication e2e_pub for table items;",
+        None,
+    )
+    .await;
+    assert_eq!(h.config.system_db_migrations, SystemDbMigrations::Auto);
+    let before = status_all(&h.sys).await.expect("status");
+    assert!(
+        before
+            .iter()
+            .all(|s| s.applied == 0 && !s.pending.is_empty())
+    );
+
+    let running = h.start().await;
+    let after = status_all(&h.sys).await.expect("status");
+    assert_eq!(
+        after.iter().map(|s| s.set).collect::<Vec<_>>(),
+        ["walle", "etl"]
+    );
+    assert!(after.iter().all(|s| s.is_current()), "{after:?}");
+    running.stop().await;
+
+    // `walle migrate` then finds nothing to do.
+    let mut out = Vec::new();
+    assert!(
+        run_migrate(&h.config, true, false, &mut out)
+            .await
+            .expect("walle migrate --dry-run")
+    );
+    let out = String::from_utf8(out).expect("utf-8 output");
+    assert!(
+        out.starts_with("walle: up to date (9)\netl: up to date ("),
+        "{out}"
+    );
 }
 
 #[tokio::test]
@@ -1748,10 +1885,7 @@ async fn e2e_prometheus_exposes_pipeline_metrics() {
         "create table items(id int primary key, v int not null); \
          create publication e2e_pub for table items;",
         Setup {
-            telemetry: Some(
-                "telemetry:\n  prometheus: { listen: \"127.0.0.1:0\" }\n  sample_interval: 200ms\n"
-                    .into(),
-            ),
+            telemetry: Some("telemetry:\n  prometheus: true\n  sample_interval: 200ms\n".into()),
             ..Setup::default()
         },
     )
@@ -1759,8 +1893,10 @@ async fn e2e_prometheus_exposes_pipeline_metrics() {
     let telemetry = Telemetry::start(h.config.telemetry.as_ref())
         .await
         .expect("telemetry starts");
-    let address = telemetry.prometheus_addr().expect("prometheus is bound");
+    let encoder = telemetry.metrics_encoder().expect("prometheus is on");
     let mut running = Running::start_with(h.config.clone(), telemetry);
+    let admin = serve_admin(&running, Some(encoder)).await;
+    let address = admin.addr();
     h.wait_for_active_slot(&running).await;
 
     exec(
@@ -1801,6 +1937,80 @@ async fn e2e_prometheus_exposes_pipeline_metrics() {
         "{body}"
     );
     running.stop().await;
+    admin.stop().await;
+}
+
+/// The admin listener on an ephemeral loopback port, over `running`'s readiness registry.
+async fn serve_admin(running: &Running, metrics: Option<MetricsEncoder>) -> AdminServer {
+    let bound = admin::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .expect("admin binds");
+    admin::serve(
+        bound,
+        AdminState {
+            readiness: running.readiness.clone(),
+            metrics,
+        },
+    )
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_admin_endpoints() {
+    let h = Harness::with(
+        "create table items(id int primary key, v int not null); \
+         create publication e2e_pub for table items;",
+        Setup::default(),
+    )
+    .await;
+    let running = Running::start(h.config.clone()).await;
+    let admin = serve_admin(&running, None).await;
+    let base = format!("http://{}", admin.addr());
+
+    let live = reqwest::get(format!("{base}/livez")).await.expect("livez");
+    assert_eq!(live.status(), 200);
+
+    // Ready once the reader streams and the worker polls, with both components reported.
+    let deadline = Instant::now() + WAIT;
+    let report = loop {
+        let response = reqwest::get(format!("{base}/readyz"))
+            .await
+            .expect("readyz");
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.expect("readyz json");
+        if status == 200 {
+            break body;
+        }
+        // While `run` is still starting the answer is 503 and not ready, never an early 200.
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["ready"], false, "{body}");
+        assert!(Instant::now() < deadline, "never became ready: {body}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(report["ready"], true, "{report}");
+    assert_eq!(report["starting"], false, "{report}");
+    let names: Vec<&str> = report["components"]
+        .as_array()
+        .expect("components")
+        .iter()
+        .map(|c| c["name"].as_str().expect("name"))
+        .collect();
+    assert!(names.contains(&"reader:e2e"), "{names:?}");
+    assert!(
+        names.contains(&format!("worker:{PIPELINE}").as_str()),
+        "{names:?}"
+    );
+
+    running.readiness.set_shutting_down();
+    let response = reqwest::get(format!("{base}/readyz"))
+        .await
+        .expect("readyz");
+    assert_eq!(response.status(), 503);
+    let body: serde_json::Value = response.json().await.expect("readyz json");
+    assert_eq!(body["shutting_down"], true, "{body}");
+
+    running.stop().await;
+    admin.stop().await;
 }
 
 #[tokio::test]
@@ -4316,4 +4526,299 @@ pipelines:
         assert_exactly_the_log(&delivered, &kept);
         assert_sink_caught_up(&h).await;
     }
+}
+
+// ---- The real binary: signals, the shutdown deadline, exit codes ----
+
+/// A spawned `walle` process; killed on drop so a failing test leaves nothing behind, and its
+/// output (kept in a file) is printed when the test fails.
+struct Proc {
+    child: std::process::Child,
+    /// The admin listener's bound address, read from the process's log once known.
+    admin: Option<String>,
+    config_path: std::path::PathBuf,
+    log_path: std::path::PathBuf,
+}
+
+impl Proc {
+    /// Spawn the binary on `yaml` plus an admin listener on loopback port 0 and
+    /// `shutdown_timeout`, logging JSON so the bound address can be read back.
+    fn spawn(yaml: &str, shutdown_timeout: &str) -> Proc {
+        // Unique per spawn: parallel tests may read the clock within its resolution.
+        static SPAWNED: AtomicUsize = AtomicUsize::new(0);
+        let n = SPAWNED.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("walle-e2e-{}-{n}", std::process::id()));
+        let config_path = base.with_extension("yaml");
+        let log_path = base.with_extension("log");
+        std::fs::write(
+            &config_path,
+            format!(
+                "{yaml}\nadmin: {{ listen: \"127.0.0.1:0\" }}\nshutdown_timeout: {shutdown_timeout}\n"
+            ),
+        )
+        .expect("write config");
+        let log = std::fs::File::create(&log_path).expect("create log file");
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_walle"))
+            .arg("--config")
+            .arg(&config_path)
+            .args(["--log-format", "json"])
+            .stdout(log.try_clone().expect("clone log file"))
+            .stderr(log)
+            .spawn()
+            .expect("spawn walle");
+        Proc {
+            child,
+            admin: None,
+            config_path,
+            log_path,
+        }
+    }
+
+    fn signal(&self, name: &str) {
+        let status = std::process::Command::new("kill")
+            .args([format!("-{name}"), self.child.id().to_string()])
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill -{name} failed");
+    }
+
+    /// The address from this process's "admin listener up" log line, once it is written.
+    fn admin_from_log(&self) -> Option<String> {
+        let log = std::fs::read_to_string(&self.log_path).ok()?;
+        log.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|entry| entry["fields"]["message"] == "admin listener up")
+            .and_then(|entry| entry["fields"]["addr"].as_str().map(str::to_owned))
+    }
+
+    /// `/readyz` status and body, or `None` when the address is not known yet or the
+    /// connection fails.
+    async fn readyz_report(&self) -> Option<(u16, serde_json::Value)> {
+        let admin = self.admin.as_ref()?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .no_proxy()
+            .build()
+            .expect("client");
+        let response = client
+            .get(format!("http://{admin}/readyz"))
+            .send()
+            .await
+            .ok()?;
+        let status = response.status().as_u16();
+        let body = response.json().await.unwrap_or(serde_json::Value::Null);
+        Some((status, body))
+    }
+
+    /// `/readyz` status, or `None` when the connection fails.
+    async fn readyz(&self) -> Option<u16> {
+        self.readyz_report().await.map(|(status, _)| status)
+    }
+
+    /// Wait for this process's `/readyz` to answer 200 with a report naming `reader:<source>`.
+    async fn wait_ready(&mut self, source: &str) {
+        let reader = format!("reader:{source}");
+        let deadline = Instant::now() + WAIT;
+        loop {
+            assert!(
+                self.child.try_wait().expect("try_wait").is_none(),
+                "walle exited before it was ready"
+            );
+            if self.admin.is_none() {
+                self.admin = self.admin_from_log();
+            }
+            if let Some((200, report)) = self.readyz_report().await {
+                let names: Vec<&str> = report["components"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c["name"].as_str())
+                    .collect();
+                assert!(
+                    names.contains(&reader.as_str()),
+                    "a ready /readyz without {reader}: {report}"
+                );
+                return;
+            }
+            assert!(Instant::now() < deadline, "walle never became ready");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The exit code, once the process has exited within `within`.
+    async fn exit_code(&mut self, within: Duration) -> Option<i32> {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("try_wait") {
+                return status.code();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "walle still running after {within:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if std::thread::panicking() {
+            let log = std::fs::read_to_string(&self.log_path).unwrap_or_default();
+            eprintln!(
+                "---- walle output ({}) ----\n{log}",
+                self.log_path.display()
+            );
+        }
+        let _ = std::fs::remove_file(&self.config_path);
+        let _ = std::fs::remove_file(&self.log_path);
+    }
+}
+
+/// Wait until the receiver holds `n` accepted or attempted changes.
+async fn wait_received(received: &Received, n: usize, attempted: bool) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let seen = if attempted {
+            received.attempted().len()
+        } else {
+            received.snapshot().len()
+        };
+        if seen >= n {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "receiver saw {seen} of {n} changes"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_sigterm_exits_cleanly() {
+    let h = Harness::new(ITEMS_DDL, None).await;
+    let mut walle = Proc::spawn(&h.yaml, "25s");
+    walle.wait_ready("e2e").await;
+    exec(
+        &h.src,
+        "insert into items select g, 0 from generate_series(1, 5) g",
+    )
+    .await;
+    wait_received(&h.received, 5, false).await;
+
+    walle.signal("TERM");
+    let sent = Instant::now();
+    // 503, or the listener already gone.
+    while walle.readyz().await == Some(200) {
+        assert!(
+            sent.elapsed() < Duration::from_secs(1),
+            "/readyz stayed 200"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(walle.exit_code(WAIT).await, Some(0));
+    h.wait_for_inactive_slot().await;
+}
+
+/// A webhook holding every answer for 60 s, a walle with a 2 s deadline: the deadline, not the
+/// sink, ends the process, and nothing acknowledged is lost.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_sigterm_with_hung_sink_exits_by_deadline() {
+    let h = Harness::with(
+        ITEMS_DDL,
+        Setup {
+            delay: Some(Duration::from_secs(60)),
+            webhook_timeout_ms: Some(120_000),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let mut walle = Proc::spawn(&h.yaml, "2s");
+    walle.wait_ready("e2e").await;
+    exec(&h.src, "insert into items values (1, 0)").await;
+    wait_received(&h.received, 1, true).await;
+
+    walle.signal("TERM");
+    assert_eq!(walle.exit_code(Duration::from_secs(10)).await, Some(1));
+    h.wait_for_inactive_slot().await;
+
+    // The row was never acknowledged: a restart on a working receiver delivers it.
+    let fast = MockServer::start().await;
+    let received = Arc::new(Received::default());
+    Mock::given(method("POST"))
+        .respond_with(Recorder {
+            received: Arc::clone(&received),
+            outage: None,
+            verdict: None,
+            delay: None,
+        })
+        .mount(&fast)
+        .await;
+    let mut again = Proc::spawn(&h.yaml.replace(&h.url, &fast.uri()), "25s");
+    again.wait_ready("e2e").await;
+    wait_received(&received, 1, false).await;
+    again.signal("TERM");
+    assert_eq!(again.exit_code(WAIT).await, Some(0));
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_second_sigterm_forces_exit() {
+    let h = Harness::with(
+        ITEMS_DDL,
+        Setup {
+            delay: Some(Duration::from_secs(60)),
+            webhook_timeout_ms: Some(120_000),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let mut walle = Proc::spawn(&h.yaml, "60s");
+    walle.wait_ready("e2e").await;
+    exec(&h.src, "insert into items values (1, 0)").await;
+    wait_received(&h.received, 1, true).await;
+
+    walle.signal("TERM");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    walle.signal("TERM");
+    assert_eq!(walle.exit_code(Duration::from_secs(2)).await, Some(130));
+}
+
+/// Operator commands never migrate: on an unmigrated system DB `walle dlq list` exits 1 naming
+/// the pending migrations, and walle's and etl's schemas are still absent.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_operator_command_refuses_pending_migrations() {
+    let h = Harness::new(ITEMS_DDL, None).await;
+    let config_path = std::env::temp_dir().join(format!(
+        "walle-e2e-{}-operator-gate.yaml",
+        std::process::id()
+    ));
+    std::fs::write(&config_path, &h.yaml).expect("write config");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_walle"))
+        .arg("--config")
+        .arg(&config_path)
+        .args(["dlq", "list", "--pipeline", PIPELINE])
+        .output()
+        .expect("run walle dlq list");
+    let _ = std::fs::remove_file(&config_path);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("system DB has pending migrations: walle 0001")
+            && stderr.contains("run `walle migrate`"),
+        "{stderr}"
+    );
+    let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
+    let schemas: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pg_namespace WHERE nspname IN ('walle', 'etl')")
+            .fetch_one(&mut sys)
+            .await
+            .expect("query");
+    assert_eq!(schemas, 0, "an operator command migrated the system DB");
 }

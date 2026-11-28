@@ -16,7 +16,9 @@ use etl::{
     schema::{TableId, TableSchema},
     store::PostgresStore,
 };
+use sqlx::{Connection, PgConnection};
 use tokio_util::sync::CancellationToken;
+use walle_core::health::ReadyFlag;
 use walle_core::{
     SourceId,
     backfill::BackfillStore,
@@ -100,6 +102,8 @@ pub struct PostgresSource {
     /// The next backfill position, kept across runs: a later run on an emitter of the same epoch
     /// must not assign a position at or below one already appended (the log's dedupe drops it).
     backfill_positions: Arc<AtomicU64>,
+    /// Set while a pipeline is streaming.
+    readiness: ReadyFlag,
 }
 
 /// What one run of the reader shares with the backfill manager. Created once per `run`, after the
@@ -113,6 +117,22 @@ pub(crate) struct ReaderLink {
     pub seeded: Arc<SeededSchemas>,
     /// Recovers the run's emitter after a failed chunk emit while the stream is idle.
     pub recovery: Arc<IdleRecovery>,
+}
+
+/// Clears the flag when dropped, on every exit path of `run_pipeline`.
+struct ReadyGuard<'a>(&'a ReadyFlag);
+
+impl<'a> ReadyGuard<'a> {
+    fn set(flag: &'a ReadyFlag) -> Self {
+        flag.set(true);
+        Self(flag)
+    }
+}
+
+impl Drop for ReadyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 /// What every pipeline of one `run` shares.
@@ -136,6 +156,7 @@ impl PostgresSource {
             initial_snapshots: Vec::new(),
             link: Mutex::new(None),
             backfill_positions: Arc::default(),
+            readiness: ReadyFlag::detached(),
         }
     }
 
@@ -168,6 +189,14 @@ impl PostgresSource {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Report whether the reader is streaming through `flag`: set once a pipeline has started
+    /// and its replication slot is active with a consistent point, cleared when it ends for any
+    /// reason (so it is false while an in-process restart re-seeds).
+    pub fn with_readiness(mut self, flag: ReadyFlag) -> Self {
+        self.readiness = flag;
+        self
     }
 
     /// Record into `metrics` instead of the default no-op meter.
@@ -359,6 +388,52 @@ fn unreconstructable_schema(err: &EtlError, slot: &str) -> SourceError {
     ))
 }
 
+/// How often [`slot_streaming`] looks at the source.
+const SLOT_POLL: Duration = Duration::from_millis(200);
+/// Upper bound for one connection attempt of [`slot_streaming`].
+const SLOT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Resolve once `slot` exists on the source with a consistent point (`confirmed_flush_lsn` set)
+/// and a walsender attached (`active`). Reads `pg_replication_slots` only, over one short-lived
+/// connection (reopened after an error); never resolves otherwise, so the caller races it.
+async fn slot_streaming(connection_url: &str, slot: &str) {
+    let mut conn: Option<PgConnection> = None;
+    loop {
+        if conn.is_none() {
+            match tokio::time::timeout(SLOT_CONNECT_TIMEOUT, PgConnection::connect(connection_url))
+                .await
+            {
+                Ok(Ok(c)) => conn = Some(c),
+                Ok(Err(error)) => tracing::debug!(%error, slot, "slot poll cannot connect"),
+                Err(_) => tracing::debug!(slot, "slot poll connect timed out"),
+            }
+        }
+        if let Some(c) = conn.as_mut() {
+            let streaming = sqlx::query_scalar::<_, bool>(
+                "select exists(select 1 from pg_replication_slots \
+                 where slot_name = $1 and active and confirmed_flush_lsn is not null)",
+            )
+            .bind(slot)
+            .fetch_one(&mut *c)
+            .await;
+            match streaming {
+                Ok(true) => {
+                    if let Some(c) = conn.take() {
+                        let _ = c.close().await;
+                    }
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::debug!(%error, slot, "slot poll failed");
+                    conn = None;
+                }
+            }
+        }
+        tokio::time::sleep(SLOT_POLL).await;
+    }
+}
+
 impl PostgresSource {
     /// Seed etl's store for one pipeline.
     async fn seed(
@@ -421,6 +496,18 @@ impl PostgresSource {
         // one future alive across a shutdown request.
         let wait = pipeline.wait();
         tokio::pin!(wait);
+        // `start` only spawns the apply worker, which creates the slot afterwards; a change
+        // committed before the slot exists is never streamed, so ready waits for the slot.
+        let slot = self.slot_name();
+        tokio::select! {
+            result = &mut wait => return result,
+            () = shutdown.cancelled() => {
+                pipeline.shutdown();
+                return wait.await;
+            }
+            () = slot_streaming(&self.config.connection_url, &slot) => {}
+        }
+        let _ready = ReadyGuard::set(&self.readiness);
         tokio::select! {
             result = &mut wait => result,
             () = shutdown.cancelled() => {

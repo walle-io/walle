@@ -1,6 +1,5 @@
 //! Telemetry configuration: the `telemetry:` block of `walle.yaml`.
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer};
@@ -18,9 +17,9 @@ pub struct TelemetryConfig {
     pub otlp: Option<OtlpConfig>,
     #[serde(default)]
     pub traces: TraceConfig,
-    /// Omitted: no Prometheus endpoint.
+    /// Feeds `GET /metrics` on the admin listener. Default: off.
     #[serde(default)]
-    pub prometheus: Option<PrometheusConfig>,
+    pub prometheus: bool,
     /// Period of the gauge sampler (slot and log lag).
     #[serde(default = "default_sample_interval", deserialize_with = "duration")]
     pub sample_interval: Duration,
@@ -32,7 +31,7 @@ impl Default for TelemetryConfig {
             service_name: default_service_name(),
             otlp: None,
             traces: TraceConfig::default(),
-            prometheus: None,
+            prometheus: false,
             sample_interval: default_sample_interval(),
         }
     }
@@ -107,13 +106,6 @@ impl Default for TraceConfig {
     fn default() -> Self {
         Self { sample_ratio: 0.0 }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PrometheusConfig {
-    /// Address of the `GET /metrics` listener; port 0 binds an ephemeral port.
-    pub listen: SocketAddr,
 }
 
 fn default_service_name() -> String {

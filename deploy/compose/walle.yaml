@@ -1,0 +1,12 @@
+# walle config for the compose example. ${NAME} reads an environment variable (set in docker-compose.yml).
+system_db: ${WALLE_SYSTEM_DB}
+system_db_migrations: auto   # use verify with the migrate one-shot service in docker-compose.yml
+sources:
+  - id: main
+    kind: postgres
+    connection: ${WALLE_SOURCE_DB}
+    publication: walle_pub
+pipelines:
+  - id: orders-to-hook
+    source: main
+    sink: { kind: webhook, delivery: at_least_once, config: { url: "http://receiver:8080/hook" } }

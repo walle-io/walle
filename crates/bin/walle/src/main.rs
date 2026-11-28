@@ -6,12 +6,16 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{EnvFilter, Layer as _};
 use walle::{
-    backfill,
-    cli::{Cli, Command},
+    admin, backfill, check,
+    cli::{Cli, Command, LogFormat},
     config::Config,
-    dlq, run, schemas,
+    describe, dlq, health, migrate, run, schemas, shutdown as stop,
 };
+use walle_core::health::Readiness;
 use walle_telemetry::Telemetry;
+
+/// Longest the admin listener's stop waits for in-flight requests, on every exit path.
+const ADMIN_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
@@ -28,12 +32,43 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     // Fail on a bad filter before anything starts.
     EnvFilter::try_new(&cli.log)?;
+    // A probe with an explicit URL needs no config; without one it loads and validates the whole
+    // config (every `${ENV}` it references must be set) to find `admin`.
+    if let Some(Command::Health(args)) = &cli.command {
+        let admin = match &args.url {
+            Some(_) => Default::default(),
+            None => Config::load(&cli.config)?.admin,
+        };
+        let healthy = health::run_health(&admin, args, &mut std::io::stdout().lock()).await?;
+        return match healthy {
+            true => Ok(()),
+            false => std::process::exit(1),
+        };
+    }
+    // `check` reports a config that does not load as a finding, so it runs before the load.
+    if let Some(Command::Check { connect, json }) = cli.command {
+        let ok = check::run_check(&cli.config, connect, json, &mut std::io::stdout().lock()).await;
+        return match ok {
+            true => Ok(()),
+            false => std::process::exit(1),
+        };
+    }
     let config = Config::load(&cli.config)?;
 
     // Operator commands print their result on stdout; logs stay out of it, and they have no
     // use for telemetry.
     if cli.command.is_some() {
-        init_logging(&cli.log, true, None)?;
+        init_logging(&cli.log, cli.log_format, true, None)?;
+    }
+    // Their stores would migrate on connect: only `walle migrate` and a start with `auto` write
+    // the system DB's schemas, so these refuse a system DB that is not current.
+    if matches!(
+        cli.command,
+        Some(Command::Dlq(_) | Command::Backfill(_) | Command::Schemas(_))
+    ) && let Err(e) = migrate::require_current(&config).await
+    {
+        tracing::error!(error = %e, "system DB check failed");
+        return Err(e.into());
     }
     if let Some(Command::Dlq(args)) = cli.command {
         let cmd = args.into_command()?;
@@ -43,6 +78,25 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(e.into());
         }
         return Ok(());
+    }
+    if let Some(Command::Describe { connect, json }) = cli.command {
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = describe::run_describe(&config, connect, json, &mut out).await {
+            tracing::error!(error = %e, "describe command failed");
+            return Err(e.into());
+        }
+        return Ok(());
+    }
+    if let Some(Command::Migrate { dry_run, json }) = cli.command {
+        let mut out = std::io::stdout().lock();
+        return match migrate::run_migrate(&config, dry_run, json, &mut out).await {
+            Ok(true) => Ok(()),
+            Ok(false) => std::process::exit(1),
+            Err(e) => {
+                tracing::error!(error = %e, "migrate command failed");
+                Err(e.into())
+            }
+        };
     }
     if let Some(Command::Backfill(args)) = cli.command {
         let mut out = std::io::stdout().lock();
@@ -61,16 +115,58 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Telemetry comes up before anything else, and goes down after `run` returns either way.
+    // The admin port is bound first so a busy port fails before anything connects. Telemetry
+    // comes up next and goes down after `run` returns either way.
+    let admin_bound = match config.admin.enabled {
+        true => Some(admin::bind(config.admin.listen).await?),
+        false => None,
+    };
     let telemetry = Telemetry::start(config.telemetry.as_ref()).await?;
-    init_logging(&cli.log, false, Some(&telemetry))?;
+    init_logging(&cli.log, cli.log_format, false, Some(&telemetry))?;
     let roles = cli.effective_roles();
     tracing::info!(?roles, config = %cli.config.display(), "starting walle");
 
     let shutdown = CancellationToken::new();
-    tokio::spawn(cancel_on_signal(shutdown.clone()));
-    let result = run::run(config, roles, shutdown, &telemetry).await;
+    let readiness = Readiness::new();
+    tokio::spawn(stop::signals(shutdown.clone(), readiness.clone()));
+    let server = admin_bound.map(|bound| {
+        tracing::info!(addr = %bound.addr(), "admin listener up");
+        admin::serve(
+            bound,
+            admin::AdminState {
+                readiness: readiness.clone(),
+                metrics: telemetry.metrics_encoder(),
+            },
+        )
+    });
+    let timeout = config.shutdown_timeout;
+    let outcome = stop::run_until_deadline(
+        run::run(config, roles, shutdown.clone(), &telemetry, &readiness),
+        &shutdown,
+        timeout,
+    )
+    .await;
+    if outcome.is_err() {
+        tracing::error!(
+            shutdown_timeout = %humantime::format_duration(timeout),
+            "shutdown deadline exceeded, exiting"
+        );
+    }
+    if let Some(server) = server
+        && tokio::time::timeout(ADMIN_STOP_TIMEOUT, server.stop())
+            .await
+            .is_err()
+    {
+        tracing::warn!(
+            timeout = %humantime::format_duration(ADMIN_STOP_TIMEOUT),
+            "admin listener did not stop in time"
+        );
+    }
     telemetry.shutdown().await;
+    let Ok(result) = outcome else {
+        // Returning would drop the runtime, which waits for blocking tasks.
+        std::process::exit(1);
+    };
     if let Err(e) = result {
         tracing::error!(error = %e, "walle stopped on error");
         return Err(e.into());
@@ -90,6 +186,7 @@ fn trace_targets() -> Targets {
 /// enabled, the span exporter (unfiltered, so the log level does not thin out traces).
 fn init_logging(
     filter: &str,
+    format: LogFormat,
     to_stderr: bool,
     telemetry: Option<&Telemetry>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -99,12 +196,13 @@ fn init_logging(
     } else {
         BoxMakeWriter::new(std::io::stdout)
     };
+    let fmt = tracing_subscriber::fmt::layer().with_writer(writer);
+    let fmt = match format {
+        LogFormat::Text => fmt.with_filter(filter).boxed(),
+        LogFormat::Json => fmt.json().with_filter(filter).boxed(),
+    };
     tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(writer)
-                .with_filter(filter),
-        )
+        .with(fmt)
         .with(
             telemetry
                 .and_then(Telemetry::tracing_layer)
@@ -112,31 +210,6 @@ fn init_logging(
         )
         .try_init()?;
     Ok(())
-}
-
-/// Cancel `shutdown` on SIGINT or SIGTERM.
-async fn cancel_on_signal(shutdown: CancellationToken) {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let (Ok(mut term), Ok(mut int)) = (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::interrupt()),
-        ) else {
-            tracing::error!("cannot install signal handlers");
-            return;
-        };
-        tokio::select! {
-            _ = term.recv() => tracing::info!("SIGTERM received, shutting down"),
-            _ = int.recv() => tracing::info!("SIGINT received, shutting down"),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("interrupt received, shutting down");
-    }
-    shutdown.cancel();
 }
 
 #[cfg(test)]

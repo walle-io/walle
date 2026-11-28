@@ -1,0 +1,10 @@
+target
+.git
+.claude
+.github
+.superpowers
+docs
+bench/results*
+**/*.md
+!README.md
+!licenses/*.md

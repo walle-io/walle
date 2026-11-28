@@ -37,6 +37,7 @@ mod recorder;
 pub mod schemas;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use opentelemetry::metrics::MeterProvider as _;
@@ -44,6 +45,7 @@ use opentelemetry::metrics::noop::NoopMeterProvider;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use walle_core::SourceId;
+use walle_core::health::ReadyFlag;
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore};
 use walle_core::parking::{ParkError, ParkingStore};
 use walle_core::schema::SchemaRegistry;
@@ -162,6 +164,31 @@ impl SinkHandle {
     }
 }
 
+/// Counts the partitions that have not started yet; sets the flag when the last one does.
+pub(crate) struct StartGate {
+    remaining: AtomicUsize,
+    flag: ReadyFlag,
+}
+
+impl StartGate {
+    fn new(partitions: usize, flag: ReadyFlag) -> Self {
+        if partitions == 0 {
+            flag.set(true);
+        }
+        Self {
+            remaining: AtomicUsize::new(partitions),
+            flag,
+        }
+    }
+
+    /// One partition started.
+    pub(crate) fn started(&self) {
+        if self.remaining.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.flag.set(true);
+        }
+    }
+}
+
 pub struct Worker {
     log: Arc<dyn LogStore>,
     parking: Arc<dyn ParkingStore>,
@@ -171,6 +198,7 @@ pub struct Worker {
     clock: Clock,
     jitter_seed: u64,
     metrics: WorkerMetrics,
+    readiness: ReadyFlag,
 }
 
 impl Worker {
@@ -221,12 +249,20 @@ impl Worker {
             clock: system_clock(),
             jitter_seed,
             metrics: WorkerMetrics::new(&NoopMeterProvider::new().meter("walle")),
+            readiness: ReadyFlag::detached(),
         }
     }
 
     /// Record into `metrics` instead of the default no-op meter.
     pub fn with_metrics(mut self, metrics: WorkerMetrics) -> Self {
         self.metrics = metrics;
+        self
+    }
+
+    /// Set `flag` once every partition has started (read its start offset, or opened its sink
+    /// session under `exactly_once`). It is never cleared: a partition error stops the run.
+    pub fn with_readiness(mut self, flag: ReadyFlag) -> Self {
+        self.readiness = flag;
         self
     }
 
@@ -272,6 +308,10 @@ impl Worker {
             _ => {}
         }
         let shutdown = shutdown.child_token();
+        let gate = Arc::new(StartGate::new(
+            self.config.partitions.len(),
+            self.readiness.clone(),
+        ));
         let mut tasks = JoinSet::new();
         for &partition in &self.config.partitions {
             let partition_worker = PartitionWorker::new(
@@ -289,6 +329,7 @@ impl Worker {
                     &self.config.pipeline,
                     &self.config.sink_kind,
                 ),
+                Arc::clone(&gate),
             );
             tasks.spawn(partition_worker.run());
         }

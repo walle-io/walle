@@ -93,9 +93,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use sqlx::migrate::Migrator;
+use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPool, PgPoolOptions};
-use sqlx::{Connection, PgConnection};
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -103,7 +103,10 @@ use walle_core::log::{
     AppendObserver, AppendPhase, ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore,
     Offset, OffsetRange, ReplayWarnings, WriterLease,
 };
+use walle_core::migrations::MigrationError;
 use walle_core::{Change, Position};
+
+use crate::migrations::WALLE_SET;
 
 /// `LISTEN`/`NOTIFY` channel; the payload is a comma-separated list of partition numbers (older
 /// walle binaries send a single one).
@@ -191,7 +194,7 @@ impl PgLog {
             .map_err(|_| LogError::Backend(format!("too many partitions: {partitions}").into()))?;
 
         let mut conn = PgConnection::connect(url).await.map_err(backend)?;
-        migrate(&mut conn).await.map_err(backend)?;
+        migrate(&mut conn, None).await.map_err(backend)?;
         init_meta(&mut conn, count).await?;
         conn.close().await.map_err(backend)?;
 
@@ -474,29 +477,80 @@ fn offset(value: i64) -> Offset {
     Offset(value as u64)
 }
 
-/// Apply walle's embedded migrations (the log's and the parking store's) on `conn` with
-/// `search_path = walle`, which also keeps sqlx's `_sqlx_migrations` table in `walle`, away from
-/// other migration sets in the same database. Idempotent; leaves `conn`'s `search_path` changed,
-/// so `conn` must not be returned to a pool afterwards.
-pub(crate) async fn migrate(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+/// walle's embedded migrations (the log's, the parking store's, the schema registry's and the
+/// backfill store's).
+pub(crate) fn migrator() -> Migrator {
+    sqlx::migrate!("./migrations")
+}
+
+/// Apply walle's embedded migrations on `conn` with `search_path = walle`, which also keeps
+/// sqlx's `_sqlx_migrations` table in `walle`, away from other migration sets in the same
+/// database. Idempotent; leaves `conn`'s `search_path` changed, so `conn` must not be returned to
+/// a pool afterwards.
+///
+/// With `lock_wait`, every lock wait on `conn` (sqlx's migration lock included) is bounded by it
+/// (`lock_timeout`), and a lock wait that runs out outside a migration's own statements is
+/// [`MigrationError::LockTimeout`]. A database holding versions this binary does not know, or
+/// whose checksums differ, fails with [`MigrationError::NewerThanBinary`] or
+/// [`MigrationError::Modified`].
+pub(crate) async fn migrate(
+    conn: &mut PgConnection,
+    lock_wait: Option<Duration>,
+) -> Result<(), MigrationError> {
+    let timed_out = |e: sqlx::Error| match lock_wait {
+        Some(wait) if is_lock_timeout(&e) => MigrationError::LockTimeout(wait),
+        _ => MigrationError::Backend(e.to_string()),
+    };
     sqlx::query("SET client_min_messages = warning")
         .execute(&mut *conn)
-        .await?;
-    let mut tx = conn.begin().await?;
+        .await
+        .map_err(timed_out)?;
+    if let Some(wait) = lock_wait {
+        sqlx::query(AssertSqlSafe(format!(
+            "SET lock_timeout = '{}ms'",
+            wait.as_millis().max(1)
+        )))
+        .execute(&mut *conn)
+        .await
+        .map_err(timed_out)?;
+    }
+    let mut tx = conn.begin().await.map_err(timed_out)?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(INIT_LOCK_KEY)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(timed_out)?;
     sqlx::query("CREATE SCHEMA IF NOT EXISTS walle")
         .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
+        .await
+        .map_err(timed_out)?;
+    tx.commit().await.map_err(timed_out)?;
     sqlx::query("SET search_path = walle")
         .execute(&mut *conn)
-        .await?;
-    let migrator: Migrator = sqlx::migrate!("./migrations");
-    migrator.run_direct(None, conn, false).await?;
-    Ok(())
+        .await
+        .map_err(timed_out)?;
+    migrator()
+        .run_direct(None, conn, false)
+        .await
+        .map_err(|e| match e {
+            MigrateError::VersionMissing(version) => MigrationError::NewerThanBinary {
+                set: WALLE_SET,
+                versions: vec![version],
+            },
+            MigrateError::VersionMismatch(version) => MigrationError::Modified {
+                set: WALLE_SET,
+                versions: vec![version],
+            },
+            MigrateError::Execute(e) => timed_out(e),
+            other => MigrationError::Backend(other.to_string()),
+        })
+}
+
+/// Postgres's `lock_not_available`, raised when `lock_timeout` runs out.
+fn is_lock_timeout(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|e| e.code())
+        .is_some_and(|code| code == "55P03")
 }
 
 /// Record the partition count and create the head rows, or check them against an existing log.

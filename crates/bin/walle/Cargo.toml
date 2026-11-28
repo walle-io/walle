@@ -21,11 +21,13 @@ default = ["kafka"]
 kafka = ["dep:walle-sink-kafka"]
 
 [dependencies]
+axum.workspace = true
 bytesize.workspace = true
 clap.workspace = true
 etl-postgres.workspace = true
 humantime.workspace = true
 opentelemetry.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
@@ -35,6 +37,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
 walle-core.workspace = true
 walle-log-sql.workspace = true
 walle-sink-kafka = { workspace = true, optional = true }
@@ -47,7 +50,7 @@ walle-worker.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
-reqwest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 walle-sink-kafka = { workspace = true, features = ["testing"] }
 walle-telemetry = { workspace = true, features = ["testing"] }
 walle-testkit = { workspace = true, features = ["pg", "kafka"] }

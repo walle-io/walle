@@ -1,0 +1,75 @@
+name: docker
+
+# Builds the image locally on the runner (never pushes), smoke-tests it, scans it with grype and
+# runs the compose example against it. The weekly schedule catches new CVEs in the pinned base digests.
+on:
+  pull_request:
+    paths: &image-paths
+      - Dockerfile
+      - .dockerignore
+      - Cargo.lock
+      - 'deploy/**'
+      - 'about.*'
+      - 'licenses/**'
+      - .github/workflows/docker.yml
+  push:
+    branches: [main]
+    paths: *image-paths
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: walle:dev
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build linux/amd64
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}
+          cache-from: type=gha,scope=docker-amd64
+          cache-to: type=gha,scope=docker-amd64,mode=max
+      - name: Smoke
+        run: |
+          docker run --rm "$IMAGE" --version
+          docker run --rm -v "$PWD/examples:/etc/walle:ro" "$IMAGE" check
+          if docker run --rm "$IMAGE" health --url http://127.0.0.1:1/readyz; then exit 1; fi
+          docker image inspect "$IMAGE" --format '{{.Config.User}} {{.Size}}' \
+            | awk '$1 == "65532" && $2 < 80000000 { ok = 1; print } END { exit !ok }'
+      - name: Bookworm tarball binary runs on Debian
+        run: |
+          docker buildx build --target tarball --output type=local,dest=target/tarball .
+          docker run --rm -v "$PWD/target/tarball:/t:ro" \
+            debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e \
+            /t/walle --version
+      # Fails on fixable High or Critical vulnerabilities; the report keeps every severity.
+      - name: grype scan
+        id: scan
+        uses: anchore/scan-action@v6
+        with:
+          image: ${{ env.IMAGE }}
+          only-fixed: true
+          severity-cutoff: high
+          fail-build: true
+          output-format: sarif
+      - name: Upload the scan report
+        if: always() && steps.scan.outputs.sarif != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: grype-report
+          path: ${{ steps.scan.outputs.sarif }}
+      - name: Compose smoke
+        run: WALLE_IMAGE="$IMAGE" deploy/compose/smoke.sh

@@ -1,0 +1,41 @@
+# cargo-deny policy: `cargo deny check advisories licenses sources` (just deny; the `deny` job in ci.yml).
+# `bans` is not checked: duplicate versions are expected with etl's pins.
+
+[graph]
+all-features = true
+
+[licenses]
+# Exactly the accepted list in about.toml; keep the two files in sync.
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+
+[advisories]
+yanked = "deny"
+unmaintained = "workspace"
+# Every ignore needs an advisory id and a reason comment (owner decision, 2026-11-28).
+ignore = [
+    # chrono: unmaintained, not a vulnerability; pulled in by etl and cel (and humantime used
+    # directly for config durations), revisit when they move.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, not a vulnerability; pulled in by etl and cel (and humantime used directly for config durations), revisit when they move" },
+    # humantime: same reason.
+    { id = "RUSTSEC-2026-0542", reason = "unmaintained, not a vulnerability; pulled in by etl and cel (and humantime used directly for config durations), revisit when they move" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = [
+    "https://github.com/supabase/etl",
+    "https://github.com/supabase/sqlx",
+    # Pinned by the etl rev (transitive through etl and the sqlx fork); not pinned in Cargo.toml.
+    "https://github.com/supabase/rust-postgres",
+]

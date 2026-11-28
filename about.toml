@@ -1,0 +1,13 @@
+# Licenses accepted for third-party crates in the walle binary. `cargo about generate` fails on
+# any crate whose license is not covered, which is the gate.
+# deny.toml ([licenses] allow) MUST keep exactly this allow-list; keep the two files in sync.
+accepted = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]

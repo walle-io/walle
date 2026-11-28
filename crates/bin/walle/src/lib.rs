@@ -1,10 +1,17 @@
 //! walle process: CLI, config and the single-process `run`.
 
+pub mod admin;
 pub mod backfill;
+pub mod check;
 pub mod cli;
 pub mod config;
+pub mod describe;
 pub mod dlq;
+pub mod health;
+pub mod migrate;
+pub mod redact;
 pub mod registry;
 pub mod run;
 pub mod sampler;
 pub mod schemas;
+pub mod shutdown;

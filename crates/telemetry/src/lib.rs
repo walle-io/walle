@@ -5,14 +5,13 @@
 //! never returned to the recording call sites.
 
 mod config;
+mod encoder;
 mod instruments;
 mod metered_log;
-mod prometheus;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod trace;
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use opentelemetry::metrics::{Meter, MeterProvider as _};
@@ -24,7 +23,8 @@ use opentelemetry_sdk::trace::{Sampler, SdkTracer, SdkTracerProvider};
 use tracing_subscriber::Layer;
 use tracing_subscriber::registry::LookupSpan;
 
-pub use config::{OtlpConfig, OtlpProtocol, PrometheusConfig, TelemetryConfig, TraceConfig};
+pub use config::{OtlpConfig, OtlpProtocol, TelemetryConfig, TraceConfig};
+pub use encoder::MetricsEncoder;
 pub use instruments::{
     BATCH_EVENT_BOUNDARIES, BackfillMetrics, LATENCY_BOUNDARIES, LogMetrics, SourceMetrics,
     WorkerMetrics,
@@ -38,11 +38,6 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum TelemetryError {
     #[error("invalid telemetry config: {0}")]
     Config(String),
-    #[error("cannot bind the prometheus listener on {addr}: {source}")]
-    PrometheusBind {
-        addr: SocketAddr,
-        source: std::io::Error,
-    },
     #[error("cannot build the OTLP {signal} exporter for {endpoint}: {message}")]
     Exporter {
         signal: &'static str,
@@ -51,33 +46,28 @@ pub enum TelemetryError {
     },
 }
 
-/// Running telemetry: the providers, the optional Prometheus endpoint and the meter.
+/// Running telemetry: the providers, the Prometheus registry and the meter.
 #[derive(Debug)]
 pub struct Telemetry {
     meter: Meter,
     meter_provider: Option<SdkMeterProvider>,
     tracer_provider: Option<SdkTracerProvider>,
     tracer: Option<SdkTracer>,
-    prometheus_addr: Option<SocketAddr>,
-    server: Option<prometheus::Server>,
+    encoder: Option<MetricsEncoder>,
     sample_interval: Duration,
 }
 
 impl Telemetry {
     /// Starts the configured exporters. `None` yields a no-op meter and nothing listens.
     ///
-    /// The Prometheus listener is bound before this returns. OTLP exporters connect lazily, so
-    /// an unreachable collector never delays startup. Must run inside a tokio runtime.
+    /// Nothing listens: the Prometheus text is served by the caller's listener through
+    /// [`Telemetry::metrics_encoder`]. OTLP exporters connect lazily, so an unreachable
+    /// collector never delays startup. Must run inside a tokio runtime.
     pub async fn start(config: Option<&TelemetryConfig>) -> Result<Self, TelemetryError> {
         let Some(config) = config else {
             return Ok(Self::noop());
         };
         config.validate()?;
-
-        let bound = match &config.prometheus {
-            Some(prometheus) => Some(prometheus::bind(prometheus.listen).await?),
-            None => None,
-        };
 
         let resource = Resource::builder()
             .with_service_name(config.service_name.clone())
@@ -90,15 +80,15 @@ impl Telemetry {
                 .build();
             meters = meters.with_reader(reader);
         }
-        let mut registry = None;
-        if bound.is_some() {
+        let mut encoder = None;
+        if config.prometheus {
             let created = ::prometheus::Registry::new();
             let exporter = opentelemetry_prometheus::exporter()
                 .with_registry(created.clone())
                 .build()
                 .map_err(|error| TelemetryError::Config(format!("prometheus exporter: {error}")))?;
             meters = meters.with_reader(exporter);
-            registry = Some(created);
+            encoder = Some(MetricsEncoder::new(created));
         }
         let meter_provider = meters.build();
         let meter = meter_provider.meter(METER_NAME);
@@ -116,20 +106,12 @@ impl Telemetry {
             _ => (None, None),
         };
 
-        let (prometheus_addr, server) = match (bound, registry) {
-            (Some(bound), Some(registry)) => {
-                (Some(bound.addr), Some(prometheus::serve(bound, registry)))
-            }
-            _ => (None, None),
-        };
-
         Ok(Self {
             meter,
             meter_provider: Some(meter_provider),
             tracer_provider,
             tracer,
-            prometheus_addr,
-            server,
+            encoder,
             sample_interval: config.sample_interval,
         })
     }
@@ -146,8 +128,7 @@ impl Telemetry {
             meter_provider: None,
             tracer_provider: None,
             tracer: None,
-            prometheus_addr: None,
-            server: None,
+            encoder: None,
             sample_interval: Duration::from_secs(5),
         }
     }
@@ -166,9 +147,9 @@ impl Telemetry {
             .map(|tracer| tracing_opentelemetry::layer().with_tracer(tracer))
     }
 
-    /// The bound address of the Prometheus endpoint (resolves a port 0 `listen`).
-    pub fn prometheus_addr(&self) -> Option<SocketAddr> {
-        self.prometheus_addr
+    /// Renders the Prometheus text exposition; `Some` when `telemetry.prometheus` is on.
+    pub fn metrics_encoder(&self) -> Option<MetricsEncoder> {
+        self.encoder.clone()
     }
 
     /// Period of the gauge sampler.
@@ -176,11 +157,8 @@ impl Telemetry {
         self.sample_interval
     }
 
-    /// Stops the endpoint and flushes the exporters, waiting at most five seconds.
+    /// Flushes the exporters, waiting at most five seconds.
     pub async fn shutdown(self) {
-        if let Some(server) = self.server {
-            server.stop().await;
-        }
         // One deadline for both flushes, each on its own blocking task, so a slow metrics
         // flush cannot starve the trace flush.
         let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;

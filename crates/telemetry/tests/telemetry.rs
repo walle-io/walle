@@ -5,7 +5,7 @@ use walle_core::log::{AppendObserver, AppendPhase};
 use walle_telemetry::testing::MetricsCapture;
 use walle_telemetry::{
     LATENCY_BOUNDARIES, LogMetrics, OtlpProtocol, SourceMetrics, Telemetry, TelemetryConfig,
-    TelemetryError, WorkerMetrics,
+    WorkerMetrics,
 };
 
 fn parse(yaml: &str) -> Result<TelemetryConfig, serde_saphyr::Error> {
@@ -18,7 +18,7 @@ fn config_defaults_are_off() {
     assert_eq!(config, TelemetryConfig::default());
     assert_eq!(config.service_name, "walle");
     assert!(config.otlp.is_none());
-    assert!(config.prometheus.is_none());
+    assert!(!config.prometheus);
     assert_eq!(config.traces.sample_ratio, 0.0);
     assert_eq!(config.sample_interval, Duration::from_secs(5));
     config.validate().unwrap();
@@ -30,7 +30,7 @@ fn config_full_block_parses() {
         "service_name: walle-eu\n\
          otlp: { endpoint: 'http://localhost:4318', protocol: http, export_interval: 30s }\n\
          traces: { sample_ratio: 0.01 }\n\
-         prometheus: { listen: '0.0.0.0:9464' }\n\
+         prometheus: true\n\
          sample_interval: 2s\n",
     )
     .unwrap();
@@ -41,7 +41,7 @@ fn config_full_block_parses() {
     assert_eq!(otlp.protocol, OtlpProtocol::Http);
     assert_eq!(otlp.export_interval, Duration::from_secs(30));
     assert_eq!(config.traces.sample_ratio, 0.01);
-    assert_eq!(config.prometheus.unwrap().listen.port(), 9464);
+    assert!(config.prometheus);
     assert_eq!(config.sample_interval, Duration::from_secs(2));
 
     let minimal = parse("otlp: { endpoint: 'http://localhost:4317' }").unwrap();
@@ -78,7 +78,7 @@ fn unknown_protocol_rejected() {
 #[tokio::test]
 async fn none_config_gives_noop_meter() {
     let telemetry = Telemetry::start(None).await.unwrap();
-    assert!(telemetry.prometheus_addr().is_none());
+    assert!(telemetry.metrics_encoder().is_none());
     let worker = WorkerMetrics::new(&telemetry.meter());
     worker.deliveries.add(1, &[KeyValue::new("pipeline", "p")]);
     worker.delivery_latency.record(0.5, &[]);
@@ -91,17 +91,14 @@ async fn none_config_gives_noop_meter() {
     telemetry.shutdown().await;
 }
 
-fn prometheus_config(listen: &str) -> TelemetryConfig {
-    parse(&format!("prometheus: {{ listen: '{listen}' }}")).unwrap()
+fn prometheus_config() -> TelemetryConfig {
+    parse("prometheus: true").unwrap()
 }
 
 #[tokio::test]
-async fn prometheus_serves_recorded_metrics() {
-    let telemetry = Telemetry::start(Some(&prometheus_config("127.0.0.1:0")))
-        .await
-        .unwrap();
-    let addr = telemetry.prometheus_addr().expect("bound address");
-    assert_ne!(addr.port(), 0);
+async fn encoder_renders_recorded_metrics() {
+    let telemetry = Telemetry::start(Some(&prometheus_config())).await.unwrap();
+    let encoder = telemetry.metrics_encoder().expect("prometheus is on");
 
     let worker = WorkerMetrics::new(&telemetry.meter());
     worker.deliveries.add(
@@ -113,29 +110,23 @@ async fn prometheus_serves_recorded_metrics() {
         ],
     );
 
-    let response = reqwest::get(format!("http://{addr}/metrics"))
-        .await
-        .unwrap();
-    assert!(response.status().is_success());
-    let body = response.text().await.unwrap();
+    let body = encoder.encode().unwrap();
     assert!(body.contains("walle_deliveries_total"), "{body}");
     assert!(body.contains("outcome=\"ok\""), "{body}");
     telemetry.shutdown().await;
 }
 
 #[tokio::test]
-async fn prometheus_port_in_use_is_a_startup_error() {
-    let first = Telemetry::start(Some(&prometheus_config("127.0.0.1:0")))
-        .await
-        .unwrap();
-    let addr = first.prometheus_addr().unwrap();
+async fn no_encoder_when_prometheus_is_off() {
+    let config = parse("{}").unwrap();
+    let telemetry = Telemetry::start(Some(&config)).await.unwrap();
+    assert!(telemetry.metrics_encoder().is_none());
+    telemetry.shutdown().await;
+}
 
-    let error = Telemetry::start(Some(&prometheus_config(&addr.to_string())))
-        .await
-        .unwrap_err();
-    assert!(matches!(error, TelemetryError::PrometheusBind { .. }));
-    assert!(error.to_string().contains(&addr.to_string()), "{error}");
-    first.shutdown().await;
+#[test]
+fn old_prometheus_map_is_a_parse_error() {
+    assert!(parse("prometheus: { listen: '0.0.0.0:9464' }").is_err());
 }
 
 #[tokio::test]
