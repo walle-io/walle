@@ -381,6 +381,64 @@ async fn delivers_again_after_broker_restart() {
     assert_eq!(records.len(), 2);
 }
 
+/// Run `script` with `bash -c` in the container that publishes `kafka`'s port.
+fn exec_in(kafka: &KafkaContainer, script: &str) {
+    let port = kafka.bootstrap().rsplit(':').next().unwrap().to_owned();
+    let ps = std::process::Command::new("docker")
+        .args(["ps", "-q", "--filter", &format!("publish={port}")])
+        .output()
+        .expect("docker ps");
+    let id = String::from_utf8_lossy(&ps.stdout).trim().to_owned();
+    assert!(
+        !id.is_empty() && !id.contains('\n'),
+        "container for port {port}: {id:?}"
+    );
+    let out = std::process::Command::new("docker")
+        .args(["exec", &id, "bash", "-c", script])
+        .output()
+        .expect("docker exec");
+    assert!(
+        out.status.success(),
+        "{script:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn restart_reports_a_broker_that_cannot_start() {
+    use futures::FutureExt;
+    let kafka = KafkaContainer::start().await;
+    kafka.stop().await;
+    // The image's setup step rewrites this file on every launch; read-only, it fails with
+    // "error while preparing configs" and the launch exits non-zero.
+    exec_in(
+        &kafka,
+        "echo broken > /opt/kafka/config/server.properties \
+         && chmod 0444 /opt/kafka/config/server.properties",
+    );
+    let started = Instant::now();
+    let outcome = std::panic::AssertUnwindSafe(kafka.restart())
+        .catch_unwind()
+        .await;
+    let elapsed = started.elapsed();
+    let payload = outcome.expect_err("restart of a broker that cannot start returned");
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default();
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "restart panicked after {elapsed:?}: {message}"
+    );
+    assert!(message.contains("broker exited"), "{message}");
+    assert!(
+        message.contains("error while preparing configs"),
+        "no broker output in: {message}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn broker_outage_is_retryable_then_recovers() {

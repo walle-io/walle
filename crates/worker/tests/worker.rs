@@ -239,10 +239,26 @@ async fn retryable_failure_retries_in_order() {
     let sink = TestSink::new(move |c, attempt| {
         (key_of(c) == k7 && lsn_of(c) == 0 && attempt == 0).then(|| SinkError::retryable("boom"))
     });
-    let (shutdown, handle) = spawn_worker(&log, &sink, config());
-    wait_until("committed", Duration::from_secs(2), async || {
-        committed(&log, 0).await == Some(Offset(seq.len() as u64))
-    })
+    // A slow retry, so the commit always comes before redelivery.
+    let mut cfg = config();
+    cfg.failure.retry.initial = Duration::from_millis(300);
+    cfg.failure.retry.max = Duration::from_millis(300);
+    let (shutdown, handle) = spawn_worker(&log, &sink, cfg);
+    // The worker parks the failed change and commits past it (at_least_once), so the commit alone
+    // does not mean the retry has redelivered: also wait for every change to be delivered.
+    wait_until(
+        "committed and every change delivered",
+        Duration::from_secs(5),
+        async || {
+            if committed(&log, 0).await != Some(Offset(seq.len() as u64)) {
+                return false;
+            }
+            let delivered = sink.delivered();
+            seq.iter()
+                .enumerate()
+                .all(|(i, k)| delivered.contains(&(*k, i as u64)))
+        },
+    )
     .await;
     stop(shutdown, handle).await.unwrap();
 

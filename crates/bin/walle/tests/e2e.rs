@@ -3818,11 +3818,14 @@ pipelines:
     const PROBES: u64 = 8;
 
     /// Wait until a transaction of this run holds records of [`TOPIC`] on the broker, polling
-    /// every 5 ms; `false` if `timeout` passes first.
+    /// every 5 ms, and abort the run the moment one is seen; `false` if `timeout` passes first
+    /// (the run is then left running).
     ///
     /// First waits until none is open: transactions a killed run left open stay open until this
     /// run fences them. Then [`PROBES`] staggered probes poll concurrently, all started after that,
-    /// so whatever they see open belongs to this run.
+    /// so whatever they see open belongs to this run. The probe that sees it aborts the run itself,
+    /// before anything else, to keep the gap between seeing and killing short; the caller still
+    /// awaits the cancelled task (aborting again is harmless).
     async fn observe_open_transaction(
         h: &KafkaHarness,
         running: &mut Running,
@@ -3852,16 +3855,22 @@ pipelines:
 
         let seen = Arc::new(AtomicBool::new(false));
         let polls = Arc::new(AtomicUsize::new(0));
+        let kill = Arc::new(running.task.abort_handle());
         let mut probes = tokio::task::JoinSet::new();
         for n in 0..PROBES {
-            let (bootstrap, seen, polls) =
-                (bootstrap.clone(), Arc::clone(&seen), Arc::clone(&polls));
+            let (bootstrap, seen, polls, kill) = (
+                bootstrap.clone(),
+                Arc::clone(&seen),
+                Arc::clone(&polls),
+                Arc::clone(&kill),
+            );
             probes.spawn(async move {
                 tokio::time::sleep(Duration::from_millis(35 * n)).await;
                 while !seen.load(Ordering::SeqCst) && Instant::now() < deadline {
                     polls.fetch_add(1, Ordering::SeqCst);
                     let open = open_transaction_records(&bootstrap, TOPIC).await;
                     if open > 0 {
+                        kill.abort();
                         seen.store(true, Ordering::SeqCst);
                         return Some(open);
                     }
@@ -3870,13 +3879,23 @@ pipelines:
                 None
             });
         }
-        let mut open = None;
+        // A probe aborts the run before it sets `seen`, so a finished run is only an early exit
+        // once no probe reports what it saw.
+        let mut finished = false;
         while !seen.load(Ordering::SeqCst) && Instant::now() < deadline {
-            check_run(running).await;
+            if running.task.is_finished() {
+                finished = true;
+                seen.store(true, Ordering::SeqCst);
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        let mut open = None;
         while let Some(joined) = probes.join_next().await {
             open = open.or(joined.expect("probe"));
+        }
+        if finished && open.is_none() {
+            check_run(running).await;
         }
         let polls = polls.load(Ordering::SeqCst);
         match open {
@@ -3897,11 +3916,15 @@ pipelines:
     async fn e2e_kafka_exactly_once_survives_repeated_kills() {
         const KEYS: i64 = 40;
         const ROUNDS: i64 = 20;
+        /// Kill rounds always run; more follow, up to [`MAX_KILLS`], until one kill lands inside
+        /// an open transaction or the writer is done.
         const KILLS: usize = 6;
+        const MAX_KILLS: usize = 12;
         const TOTAL: usize = 840;
         /// Pause between the writer's single-row transactions: a steady stream of small
-        /// transactions for walle, spanning the kills (40 keys x 20 rounds x 50 ms = 40 s).
-        const ROW_PAUSE: Duration = Duration::from_millis(50);
+        /// transactions for walle, spanning all [`MAX_KILLS`] kill rounds (40 keys x 20 rounds x
+        /// 100 ms = 80 s; a kill round takes about 3 s locally and up to 6 s on a slow runner).
+        const ROW_PAUSE: Duration = Duration::from_millis(100);
         let started = Instant::now();
         let h = KafkaHarness::new(KafkaSetup {
             partitions: 2,
@@ -3913,9 +3936,15 @@ pipelines:
 
         // Every key: an insert, then one update per round, each update its own transaction. The
         // writer starts once the first run streams (the slot exists), and runs across the kills.
-        let mut writer = None;
-        let mut observed = Vec::new();
-        for round in 1..=KILLS {
+        let mut writer: Option<tokio::task::JoinHandle<()>> = None;
+        // Per kill round: (an open transaction observed, the kill left one open).
+        let mut rounds: Vec<(bool, bool)> = Vec::new();
+        for round in 1..=MAX_KILLS {
+            let landed_any = rounds.iter().any(|(_, landed)| *landed);
+            let writing = writer.as_ref().is_some_and(|w| !w.is_finished());
+            if round > KILLS && (landed_any || !writing) {
+                break;
+            }
             // The killed reader's walsender lingers until Postgres notices the closed connection,
             // and the next run's epochs come from the clock and must be greater.
             wait_for_inactive_slot(&h.src).await;
@@ -3940,26 +3969,36 @@ pipelines:
                                 .expect("writer update");
                         }
                     }
+                    println!("writer done at {:.1?}", started.elapsed());
                 })
             });
             let open = observe_open_transaction(&h, &mut running, Duration::from_secs(10)).await;
-            // Hard kill: drop `run` mid-flight, without shutdown or drain.
+            // Hard kill: drop `run` mid-flight, without shutdown or drain (the probe that saw an
+            // open transaction has already aborted it; aborting again is harmless).
             running.task.abort();
             let killed = (&mut running.task).await;
             assert!(
                 killed.as_ref().is_err_and(|e| e.is_cancelled()),
                 "{killed:?}"
             );
+            // Whether the kill itself landed inside a transaction: one the killed run left open
+            // stays open until the next run's producer fences it.
+            let left_open = open_transaction_records(&h.kafka.bootstrap(), TOPIC).await;
+            let landed = left_open > 0;
+            // Heuristic: a commit whose markers are still being written can read as left open, so
+            // this can count a kill that landed after a commit; `uncommitted > records.len()`
+            // below is the independent check that some transaction was really aborted.
             let mut offsets = Vec::new();
             for p in 0..2 {
                 offsets.push((walle_committed(&h.sys, p).await, log_end(&h.sys, p).await));
             }
             println!(
-                "kill round {round}: open transaction observed: {open} (at {:.1?}; walle \
-                 committed and log end per partition: {offsets:?})",
+                "kill round {round}: open transaction observed: {open}, kill landed: {landed} \
+                 ({left_open} records left open; at {:.1?}; walle committed and log end per \
+                 partition: {offsets:?})",
                 started.elapsed()
             );
-            observed.push(open);
+            rounds.push((open, landed));
         }
 
         wait_for_inactive_slot(&h.src).await;
@@ -4000,16 +4039,18 @@ pipelines:
             "no aborted transaction: {uncommitted} records read_uncommitted, {} read_committed",
             records.len()
         );
-        let misses = observed.iter().filter(|open| !**open).count();
+        let observed = rounds.iter().filter(|(open, _)| *open).count();
+        let landed = rounds.iter().filter(|(_, landed)| *landed).count();
         println!(
-            "chaos: {misses} of {KILLS} kill rounds missed an open transaction; {uncommitted} \
-             records read_uncommitted, {} read_committed; {:.1?}",
+            "chaos: {} kill rounds, {observed} observed an open transaction, {landed} landed inside \
+             one; {uncommitted} records read_uncommitted, {} read_committed; {:.1?}",
+            rounds.len(),
             records.len(),
             started.elapsed()
         );
         assert!(
-            misses <= 1,
-            "kill rounds that missed an open transaction: {observed:?}"
+            landed >= 1,
+            "no kill landed inside a transaction: {rounds:?}"
         );
     }
 

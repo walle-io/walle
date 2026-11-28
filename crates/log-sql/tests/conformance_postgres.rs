@@ -20,9 +20,15 @@ use walle_testkit::pg::PgContainer;
 static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
 
 async fn fresh_db(pg: &PgContainer) -> String {
+    fresh_db_named(pg).await.1
+}
+
+/// A fresh database: its name (to drop it later) and its URL.
+async fn fresh_db_named(pg: &PgContainer) -> (String, String) {
     let name = format!("log_{}", NEXT_DB.fetch_add(1, Ordering::Relaxed));
     pg.create_db(&name).await;
-    pg.url(&name)
+    let url = pg.url(&name);
+    (name, url)
 }
 
 async fn fresh_log(pg: &PgContainer, partitions: u32) -> PgLog {
@@ -684,7 +690,7 @@ async fn old_and_new_epoch_appends_race_without_interleaving() {
     // finished after a new-epoch append had started.
     let mut overlapping = 0;
     for iteration in 0..ITERATIONS {
-        let url = fresh_db(&pg).await;
+        let (name, url) = fresh_db_named(&pg).await;
         let admin = admin(&url).await;
         let old = Arc::new(PgLog::connect(&url, PARTITIONS).await.unwrap());
         let new = Arc::new(PgLog::connect(&url, PARTITIONS).await.unwrap());
@@ -907,6 +913,11 @@ async fn old_and_new_epoch_appends_race_without_interleaving() {
         {
             overlapping += 1;
         }
+        // Each iteration's database is dropped (after its pools are closed), or the container's
+        // data directory grows by tens of MB per iteration.
+        admin.close().await;
+        drop((old, new));
+        pg.drop_db(&name).await;
         old_ok_in_race += attempts
             .iter()
             .filter(|a| a.epoch == 1 && a.lsn >= 100 && a.result.is_ok())

@@ -4,9 +4,10 @@
 pub mod backfill_conformance;
 #[cfg(feature = "kafka")]
 pub mod kafka;
+#[cfg(any(feature = "pg", feature = "kafka"))]
+pub(crate) mod labelled;
 pub mod log_conformance;
 mod memory_backfills;
-
 mod memory_log;
 mod memory_parking;
 mod memory_schemas;
@@ -14,6 +15,8 @@ mod memory_txn_sink;
 pub mod parking_conformance;
 #[cfg(feature = "pg")]
 pub mod pg;
+#[cfg(any(feature = "pg", feature = "kafka"))]
+pub(crate) mod ports;
 pub mod schema_conformance;
 pub mod sink_conformance;
 pub mod txn_sink_conformance;

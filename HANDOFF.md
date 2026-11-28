@@ -1296,12 +1296,7 @@ version: PG 17 passed 191/192 on its one full run, PG 15 passed 191/192 on its o
 - PG 15: `zero_partitions_errors`, `mapped postgres port: PortNotExposed`.
 - PG 19 (first run): `whole_table_backfill_lands_once_in_order`, `PortNotExposed`.
 
-**Postgres testkit flake (still open).** Retrying `get_host_port_ipv4(5432)` on error every 100 ms for 10 s
-in `PgContainer::start` did not help: the PG 19 run with the retry still panicked with `PortNotExposed` after
-the 10 s (the failing test ran 18.8 s). The change was reverted. The flake is not specific to PG 19 (it also
-hit PG 15 and, as an `SSLRequest` error, PG 17) and none of the failures involve Kafka or exactly_once. The
-next candidate is an in-process port allocator like the one in `walle_testkit::kafka`, or fewer parallel
-container starts; not done.
+**Postgres testkit flake.** Fixed later; see "Flaky tests (2026-11-30)".
 
 ## Filters and routing (plan 6, 2026-11-29)
 
@@ -1408,10 +1403,71 @@ failure printed only the parked list; the tombstone count was not shown, so it w
 **Re-run after the fix** (`6696c6d`): `just ci` is green (793 passed, 200 ignored). `e2e_discard_old_tombstones`
 passed on PG 15, 17 and 19. Full `--ignored` runs: PG 15 192/200 (8 `PortNotExposed` testkit panics), PG 17
 199/200 (Kafka `conformance`: `create topic` admin timeout), PG 19 199/200 (`SSLRequest: 0x48` port race), in
-5.6-6.5 minutes each. All 10 failures passed when run alone, and no containers were left. The parallel-start
-Postgres port flake is getting more frequent; the in-process port allocator noted under plan 5b is the next
-step.
+5.6-6.5 minutes each. All 10 failures passed when run alone, and no containers were left. The flakes seen here are
+fixed or diagnosed in "Flaky tests (2026-11-30)".
 - PG 19: 200/200.
 - Kafka suites: `crates/sinks/kafka` 11 exactly-once + 15 at-least-once tests (new: `route_topic_per_change`)
   passed in every run.
 - No containers started by these runs were left (`docker ps -a`).
+
+## Flaky tests (2026-11-30)
+
+Plan: `docs/superpowers/plans/2026-11-30-flaky-tests.md` (root causes, owner rulings). Five flakes; four fixed,
+one still open.
+
+**Postgres start `PortNotExposed` / `SSLRequest: 0x48`.** Docker Desktop picks publish-all host ports inside
+its VM from a range that overlaps the macOS ephemeral ports. If a host process holds the port on `0.0.0.0`, the
+container runs with `"5432/tcp":[]` (24/24 in the repro); if it holds it on `127.0.0.1`, the host listener
+answers (72/72; `0x48` is the `H` of HTTP). Not parallel load (96/96 clean without held ports), not the PG
+version.
+- Fix: shared allocator `crates/testkit/src/ports.rs` (20000..32000, one static across Postgres and Kafka).
+  `PgContainer` uses `with_mapped_port`, checks that the mapping equals the chosen port and that an `SSLRequest`
+  to the URL's host:port answers `N` or `S`, and retries up to 3 times on a fresh port with a log line. Failed
+  starts are removed by label `walle.test.pg` (`crates/testkit/src/labelled.rs`, shared with Kafka). Startup
+  timeout 120 s.
+- Evidence: regression test `pg_ports` holds the ports Docker would pick next. The retry path is checked by
+  code reading only: the allocator never hands out a held port, so no test forces it.
+
+**Kafka restart "never answered: Connection reset by peer"** (Linux CI only; runs 46072628846 on PG 16 and
+46084473659 on PG 15). Root cause not confirmed; candidates are a full disk (the first run predates the
+free-disk step), a relaunch crash loop, and a slow restart. Owner ruling: diagnostics only, wait for the next
+natural CI failure, no `ci.yml` changes.
+- Shipped: the supervisor records `<epoch> exit <code>` in `/tmp/walle-broker.exits` and backs off 1 s after a
+  run under 5 s (not after a requested stop). `restart()` fails within seconds after 2 exits since the restart
+  ("broker exited N times since restart"). Every wait panic carries the elapsed time, stop duration, exits
+  baseline (or "unreadable", with no crash-loop check), the exits file, `ls /tmp/walle-broker*`, `df`, and
+  `docker logs --timestamps --tail 150` (stdout and stderr labelled).
+- Evidence: `restart_reports_a_broker_that_cannot_start` (sink-kafka) was RED after 61 s with the CI message and
+  is GREEN in about 1.2 s.
+
+**Worker `retryable_failure_retries_in_order`** (1 in 60 binary runs locally). Test bug: the worker parks the
+failed change and commits past it (documented `at_least_once`), and the test stopped at that commit, before the
+retry redelivered. Fix: wait for the commit and for every change to be delivered. This test's retry is 300 ms.
+Evidence: deterministic RED 3/3 before, 100/100 binary runs after.
+
+**E2E `e2e_kafka_exactly_once_survives_repeated_kills` "no aborted transaction".** Test design: seeing an open
+transaction did not mean the kill landed in one.
+- Fix: the probe aborts the run as soon as it sees open records. After each kill, `open_transaction_records > 0`
+  counts as landed. The test runs at least 6 rounds and up to 12 (owner ruling) while none landed and the writer
+  is running, then asserts `landed >= 1`. All delivery assertions and `uncommitted > read_committed` are
+  unchanged. `ROW_PAUSE` 50 to 100 ms so the writer (about 80-87 s) outlasts 12 rounds (2.8-6 s each); the test
+  takes about 96 s instead of about 55 s.
+- Evidence: 8 runs, each landed in round 6 or earlier. Landed per 6 rounds: 4, 3, 3, 4, 4 (50 ms) and 6, 5, 4
+  (100 ms). About 40% of observed-open rounds still do not land (the abort takes effect at the next await).
+  Rounds 7-12 never ran in practice.
+
+**log-sql disk growth.** Each conformance test has its own container, removed with its volume on drop;
+`log_154` is a process-wide counter. The outlier `old_and_new_epoch_appends_race_without_interleaving` grew to
+about 720 MB (12 MB per iteration base plus 16 MB per iteration WAL).
+- Fix: `PgContainer::drop_db` (`DROP DATABASE .. WITH (FORCE)`) after each iteration.
+- Evidence: the data dir is flat at 55-58 MB, `base/` 23-25 MB. The `ENOSPC` seen on PG 18 in run 46072628846
+  predates the free-disk step (the runner now has 40 G free at the start, 33 G at the end).
+
+**Results** (at `01d103e`; Apple M2 Pro, Docker Desktop 29.9.3). `just ci` is green (794 passed, 0 failed, 202
+ignored). `cargo test --workspace --no-fail-fast -- --ignored`: PG 15 202/202 (422 s), PG 17 202/202 (448 s),
+PG 19 202/202 (685 s). Each version ran once (the plan said twice). No `PortNotExposed`, no `SSLRequest`
+errors, no worker or EOS chaos failures, and `docker ps -a` shows no `walle.test.pg` or `walle.test.kafka`
+containers left. The ignored count went from 200 to 202: new `pg_ports` (testkit) and
+`restart_reports_a_broker_that_cannot_start` (sink-kafka).
+
+**Open:** the Kafka restart flake. Read the diagnostics from the next CI failure and fix the cause.

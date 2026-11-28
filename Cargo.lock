@@ -4438,6 +4438,7 @@ version = "0.0.1"
 dependencies = [
  "async-trait",
  "bytes",
+ "futures",
  "rdkafka",
  "serde",
  "serde_json",
@@ -4537,6 +4538,7 @@ version = "0.0.1"
 dependencies = [
  "async-trait",
  "bytes",
+ "futures",
  "serde_json",
  "testcontainers",
  "tokio",
