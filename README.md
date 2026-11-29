@@ -262,7 +262,8 @@ spec:
 
 `/readyz` is `503` while starting and once a stop begins; `/livez` stays `200` while the process runs.
 A reader is ready once its replication slot exists, is consistent and streaming, so a change
-committed after `/readyz` turns `200` is captured.
+committed after `/readyz` turns `200` is captured. It turns not ready again within about half a
+second if the stream drops (the reader reconnects after 10 s), and ready once it streams again.
 
 Under `verify` a first install has no schemas yet, so it needs `walle migrate` once before the
 first start (a Kubernetes Job, or the compose `migrate` one-shot).
@@ -918,7 +919,7 @@ telemetry:
 | `GET /metrics` | Prometheus text (format 0.0.4); `404` unless `telemetry.prometheus: true` |
 
 `/readyz` is also `503` while the process is starting, before every reader and worker has
-registered (`"starting": true`). A reader is ready once its replication slot exists with a
+registered (`"starting": true`). A reader is ready while its replication slot exists with a
 consistent point and is streaming; a worker once every partition's committed offset is readable.
 
 ```json

@@ -1,6 +1,7 @@
 //! `PostgresSource`: an etl pipeline streaming one publication into walle's log.
 
 use std::collections::{BTreeSet, HashMap};
+use std::convert::Infallible;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -122,13 +123,6 @@ pub(crate) struct ReaderLink {
 /// Clears the flag when dropped, on every exit path of `run_pipeline`.
 struct ReadyGuard<'a>(&'a ReadyFlag);
 
-impl<'a> ReadyGuard<'a> {
-    fn set(flag: &'a ReadyFlag) -> Self {
-        flag.set(true);
-        Self(flag)
-    }
-}
-
 impl Drop for ReadyGuard<'_> {
     fn drop(&mut self) {
         self.0.set(false);
@@ -191,9 +185,10 @@ impl PostgresSource {
             .clone()
     }
 
-    /// Report whether the reader is streaming through `flag`: set once a pipeline has started
-    /// and its replication slot is active with a consistent point, cleared when it ends for any
-    /// reason (so it is false while an in-process restart re-seeds).
+    /// Report whether the reader is streaming through `flag`: set while a pipeline runs and its
+    /// replication slot is active with a consistent point (debounced, see [`SLOT_SAMPLES`]),
+    /// cleared when the slot stops streaming (etl reconnecting) and when the pipeline ends for
+    /// any reason (so it is false while an in-process restart re-seeds).
     pub fn with_readiness(mut self, flag: ReadyFlag) -> Self {
         self.readiness = flag;
         self
@@ -388,16 +383,114 @@ fn unreconstructable_schema(err: &EtlError, slot: &str) -> SourceError {
     ))
 }
 
-/// How often [`slot_streaming`] looks at the source.
+/// How often [`track_slot`] looks at the source.
 const SLOT_POLL: Duration = Duration::from_millis(200);
-/// Upper bound for one connection attempt of [`slot_streaming`].
+/// Upper bound for one connection attempt or query of [`track_slot`].
 const SLOT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Consecutive samples that must agree before [`track_slot`] changes the flag.
+///
+/// Clearing: one failed or slow monitor query does not clear readiness; a real outage does within
+/// about two polls, as etl's apply worker waits its retry delay (10 s by default) before
+/// reconnecting and nothing streams meanwhile. Setting: a backstop for [`SLOT_STREAMING`] when
+/// the walsender's command is not visible (see there).
+const SLOT_SAMPLES: u8 = 2;
 
-/// Resolve once `slot` exists on the source with a consistent point (`confirmed_flush_lsn` set)
-/// and a walsender attached (`active`). Reads `pg_replication_slots` only, over one short-lived
-/// connection (reopened after an error); never resolves otherwise, so the caller races it.
-async fn slot_streaming(connection_url: &str, slot: &str) {
+/// Debounces slot samples into a readiness value: it changes only after [`SLOT_SAMPLES`]
+/// consecutive samples disagree with it.
+#[derive(Debug, Default)]
+struct SlotHysteresis {
+    ready: bool,
+    disagreeing: u8,
+}
+
+impl SlotHysteresis {
+    /// Record one sample (`true`: streaming); returns the readiness after it.
+    fn observe(&mut self, streaming: bool) -> bool {
+        if streaming == self.ready {
+            self.disagreeing = 0;
+        } else {
+            self.disagreeing += 1;
+            if self.disagreeing >= SLOT_SAMPLES {
+                self.ready = streaming;
+                self.disagreeing = 0;
+            }
+        }
+        self.ready
+    }
+}
+
+/// One sample of [`track_slot`]: the slot exists with a consistent point (`confirmed_flush_lsn`
+/// set) and a walsender attached (`active`) that is not still creating it.
+///
+/// The walsender that runs `CREATE_REPLICATION_SLOT` holds the slot, with its consistent point
+/// set, until the command returns, then releases it until etl's `START_REPLICATION` on the same
+/// connection: milliseconds unloaded, tens to hundreds under load, so no poll interval rules it
+/// out. Its `pg_stat_activity.query` is the command it runs, visible to the same role (the reader
+/// polls as etl's user) or `pg_read_all_stats`. When it is not visible (another role, or
+/// `track_activities` off) the query is `<insufficient privilege>` or empty, and only
+/// [`SLOT_SAMPLES`] guards that moment.
+const SLOT_STREAMING: &str = "select exists(select 1 from pg_replication_slots s \
+     left join pg_stat_activity a on a.pid = s.active_pid \
+     where s.slot_name = $1 and s.active and s.confirmed_flush_lsn is not null \
+     and coalesce(a.query, '') not ilike 'create\\_replication\\_slot%')";
+
+/// Whether `slot` is streaming, per [`SLOT_STREAMING`]. Opens `conn` when unset; drops it after an error, which counts
+/// as not streaming.
+async fn sample_slot(conn: &mut Option<PgConnection>, connection_url: &str, slot: &str) -> bool {
+    if conn.is_none() {
+        match tokio::time::timeout(SLOT_CONNECT_TIMEOUT, PgConnection::connect(connection_url))
+            .await
+        {
+            Ok(Ok(c)) => *conn = Some(c),
+            Ok(Err(error)) => {
+                tracing::debug!(%error, slot, "slot poll cannot connect");
+                return false;
+            }
+            Err(_) => {
+                tracing::debug!(slot, "slot poll connect timed out");
+                return false;
+            }
+        }
+    }
+    let Some(c) = conn.as_mut() else {
+        return false;
+    };
+    let streaming = tokio::time::timeout(
+        SLOT_CONNECT_TIMEOUT,
+        sqlx::query_scalar::<_, bool>(SLOT_STREAMING)
+            .bind(slot)
+            .fetch_one(&mut *c),
+    )
+    .await;
+    match streaming {
+        Ok(Ok(streaming)) => streaming,
+        Ok(Err(error)) => {
+            tracing::debug!(%error, slot, "slot poll failed");
+            *conn = None;
+            false
+        }
+        Err(_) => {
+            tracing::debug!(slot, "slot poll timed out");
+            *conn = None;
+            false
+        }
+    }
+}
+
+/// How long [`slot_released`] waits for another walsender to let go of the slot.
+///
+/// After an in-process restart the previous pipeline's walsender holds the slot until it notices
+/// its client is gone (milliseconds, longer under load); after a process restart, one whose client
+/// vanished without closing holds it until the server's `wal_sender_timeout` (60 s by default).
+/// etl fails a start on a slot in use without retrying, which would end the run.
+const SLOT_RELEASE_WAIT: Duration = Duration::from_secs(60);
+
+/// Resolve once `slot` has no walsender attached (or does not exist yet), or after
+/// [`SLOT_RELEASE_WAIT`] with a warning: then etl's start fails as before, naming the holder.
+async fn slot_released(connection_url: &str, slot: &str) {
+    let deadline = tokio::time::Instant::now() + SLOT_RELEASE_WAIT;
     let mut conn: Option<PgConnection> = None;
+    let mut waited = false;
     loop {
         if conn.is_none() {
             match tokio::time::timeout(SLOT_CONNECT_TIMEOUT, PgConnection::connect(connection_url))
@@ -409,26 +502,74 @@ async fn slot_streaming(connection_url: &str, slot: &str) {
             }
         }
         if let Some(c) = conn.as_mut() {
-            let streaming = sqlx::query_scalar::<_, bool>(
-                "select exists(select 1 from pg_replication_slots \
-                 where slot_name = $1 and active and confirmed_flush_lsn is not null)",
+            let held = tokio::time::timeout(
+                SLOT_CONNECT_TIMEOUT,
+                sqlx::query_scalar::<_, Option<i32>>(
+                    "select max(active_pid) from pg_replication_slots \
+                     where slot_name = $1 and active",
+                )
+                .bind(slot)
+                .fetch_one(&mut *c),
             )
-            .bind(slot)
-            .fetch_one(&mut *c)
             .await;
-            match streaming {
-                Ok(true) => {
+            match held {
+                Ok(Ok(None)) => {
+                    if waited {
+                        tracing::info!(slot, "replication slot released");
+                    }
                     if let Some(c) = conn.take() {
                         let _ = c.close().await;
                     }
                     return;
                 }
-                Ok(false) => {}
-                Err(error) => {
+                Ok(Ok(Some(pid))) if !waited => {
+                    tracing::info!(
+                        slot,
+                        pid,
+                        "replication slot in use; waiting for its release"
+                    );
+                    waited = true;
+                }
+                Ok(Ok(Some(_))) => {}
+                Ok(Err(error)) => {
                     tracing::debug!(%error, slot, "slot poll failed");
                     conn = None;
                 }
+                Err(_) => {
+                    tracing::debug!(slot, "slot poll timed out");
+                    conn = None;
+                }
             }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(
+                slot,
+                wait = ?SLOT_RELEASE_WAIT,
+                "replication slot still in use; starting anyway"
+            );
+            return;
+        }
+        tokio::time::sleep(SLOT_POLL).await;
+    }
+}
+
+/// Keep `flag` following whether `slot` is streaming, debounced by [`SlotHysteresis`]. Reads
+/// `pg_replication_slots` only, over one connection (reopened after an error); never returns, so
+/// the caller races it with the pipeline. A change committed before the slot has its consistent
+/// point is never streamed, and while no walsender is attached (etl reconnecting in-process
+/// after an error) nothing streams, so the flag is down in both.
+async fn track_slot(connection_url: &str, slot: &str, flag: &ReadyFlag) -> Infallible {
+    let mut conn: Option<PgConnection> = None;
+    let mut hysteresis = SlotHysteresis::default();
+    loop {
+        let streaming = sample_slot(&mut conn, connection_url, slot).await;
+        let ready = hysteresis.observe(streaming);
+        if ready != flag.is_ready() {
+            match ready {
+                true => tracing::info!(slot, "replication slot streaming: reader ready"),
+                false => tracing::warn!(slot, "replication slot not streaming: reader not ready"),
+            }
+            flag.set(ready);
         }
         tokio::time::sleep(SLOT_POLL).await;
     }
@@ -489,6 +630,13 @@ impl PostgresSource {
         .with_drain_timeout(Duration::from_millis(config.shutdown_drain_timeout_ms))
         .with_reconciler(Arc::clone(&run.link.reconciler))
         .with_stream_schemas(Arc::clone(&run.link.stream_schemas));
+        // etl does not retry a start on a slot another walsender holds (the last pipeline's, until
+        // it notices its client is gone), so wait for its release first.
+        let slot = self.slot_name();
+        tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            () = slot_released(&self.config.connection_url, &slot) => {}
+        }
         let mut pipeline = Pipeline::new(config, store, destination);
         pipeline.start().await?;
 
@@ -496,24 +644,17 @@ impl PostgresSource {
         // one future alive across a shutdown request.
         let wait = pipeline.wait();
         tokio::pin!(wait);
-        // `start` only spawns the apply worker, which creates the slot afterwards; a change
-        // committed before the slot exists is never streamed, so ready waits for the slot.
-        let slot = self.slot_name();
-        tokio::select! {
-            result = &mut wait => return result,
-            () = shutdown.cancelled() => {
-                pipeline.shutdown();
-                return wait.await;
-            }
-            () = slot_streaming(&self.config.connection_url, &slot) => {}
-        }
-        let _ready = ReadyGuard::set(&self.readiness);
+        // `start` only spawns the apply worker, which creates the slot afterwards, and etl
+        // reconnects that worker in-process after an error, so readiness follows the slot for
+        // the pipeline's whole life rather than being set once.
+        let _ready = ReadyGuard(&self.readiness);
         tokio::select! {
             result = &mut wait => result,
             () = shutdown.cancelled() => {
                 pipeline.shutdown();
                 wait.await
             }
+            never = track_slot(&self.config.connection_url, &slot, &self.readiness) => match never {},
         }
     }
 }
@@ -711,6 +852,25 @@ impl PostgresSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_hysteresis_needs_two_agreeing_samples() {
+        let mut h = SlotHysteresis::default();
+        // One streaming sample is not enough (a backstop for the creating walsender's last
+        // moment holding the slot); nor is one that a release interrupts.
+        assert!(!h.observe(true));
+        assert!(!h.observe(false));
+        assert!(!h.observe(true));
+        assert!(h.observe(true));
+        // One missed sample (a failed poll, a millisecond release) keeps it ready.
+        assert!(h.observe(false));
+        assert!(h.observe(true));
+        assert!(h.observe(false));
+        // Two in a row (etl waiting to reconnect) clear it, and two streaming set it again.
+        assert!(!h.observe(false));
+        assert!(!h.observe(true));
+        assert!(h.observe(true));
+    }
 
     fn config() -> PostgresSourceConfig {
         PostgresSourceConfig {

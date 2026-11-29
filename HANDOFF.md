@@ -1483,9 +1483,17 @@ Prometheus", "Stopping and exit codes". No push, tag, image or release was made;
 **Design.**
 - Readiness: `walle_core::health::Readiness` is a registry the readers and workers report to (`starting` until
   `run::run` has registered every component, then ready when all are; `set_shutting_down` on the first signal).
-  A reader is ready once its pipeline started and its apply slot exists, is active and has a
-  `confirmed_flush_lsn` (polled read-only on `pg_replication_slots`), a worker when every partition's committed
-  offset is readable.
+  A reader is ready while its pipeline runs and its apply slot exists, is active, has a `confirmed_flush_lsn` and
+  its walsender is not still running `CREATE_REPLICATION_SLOT` (`pg_replication_slots` joined to
+  `pg_stat_activity.query`, read-only, polled every 200 ms for the pipeline's whole life, changing only after two
+  agreeing samples), a worker when every partition's committed offset is readable. The creating walsender shows the
+  slot active and consistent until the command returns, then releases it until etl's `START_REPLICATION` (ms
+  unloaded, 60+ ms under load): a sample there made `reader_not_ready_until_slot_is_consistent` flaky. Continuous,
+  because etl retries a failed apply worker in-process after `table_error_retry_delay_ms` (10 s) without ending the
+  pipeline, and nothing streams meanwhile. Each pipeline also waits (up to 60 s) for the slot to have no walsender
+  before starting: etl fails a start on a slot in use (`InvalidState`, not retried), and after an in-process restart
+  the previous pipeline's walsender can still hold it, which ended the run (a rare `reader_readiness_follows_restart`
+  failure once readiness stopped being taken from that walsender).
 - Admin listener (`crates/bin/walle/src/admin.rs`, axum): `admin.enabled` (default on) and `admin.listen` (default
   `0.0.0.0:9464`); `/livez`, `/readyz` (JSON body, `503` while starting or shutting down) and `/metrics`
   (`telemetry.prometheus`). Bound before telemetry starts, stopped before the telemetry flush. Not authenticated: internal only. The

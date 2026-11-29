@@ -214,6 +214,47 @@ impl PgContainer {
             .await;
     }
 
+    /// Attach a `pg_recvlogical` walsender to logical slot `slot` (in database `db`, streaming
+    /// `publication` over pgoutput) for `hold`, then stop it. Returns once started; the slot shows
+    /// `active` shortly after, and inactive again once `hold` has passed.
+    ///
+    /// # Panics
+    /// If `db`, `slot` or `publication` is not a lowercase identifier or the command cannot start.
+    pub async fn hold_slot(&self, db: &str, slot: &str, publication: &str, hold: Duration) {
+        for name in [db, slot, publication] {
+            assert_db_name(name);
+        }
+        // `timeout` signals only the child it waits on: a shell `kill $!` after `sleep` once hit a
+        // server process instead (the postmaster then restarted every backend).
+        let secs = format!("{}", hold.as_secs_f64());
+        let publications = format!("publication_names={publication}");
+        let command = [
+            "timeout",
+            "-s",
+            "INT",
+            &secs,
+            "pg_recvlogical",
+            "--no-loop",
+            "-U",
+            USER,
+            "-d",
+            db,
+            "-S",
+            slot,
+            "--start",
+            "-o",
+            "proto_version=1",
+            "-o",
+            &publications,
+            "-f",
+            "/dev/null",
+        ];
+        self.container
+            .exec(ExecCommand::new(command).with_cmd_ready_condition(CmdWaitFor::Nothing))
+            .await
+            .unwrap_or_else(|e| panic!("hold slot {slot}: {e}"));
+    }
+
     async fn run_sql(&self, sql: &str, verb: &str, name: &str) {
         self.container
             .exec(
