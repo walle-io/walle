@@ -76,7 +76,7 @@ fn unknown_protocol_rejected() {
 }
 
 #[tokio::test]
-async fn none_config_gives_noop_meter() {
+async fn none_config_has_no_exporters() {
     let telemetry = Telemetry::start(None).await.unwrap();
     assert!(telemetry.metrics_encoder().is_none());
     let worker = WorkerMetrics::new(&telemetry.meter());

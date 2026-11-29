@@ -10,6 +10,7 @@ log: { partitions: 16 }
 # system_db_pool:
 #   reader: 20     # appends and schema registration
 #   worker: 24     # reads, commits, parking, schema lookups, sampler
+#   api: 4         # the management API: audit, status, DLQ, backfills, controls
 # Optional: auto applies pending system DB migrations at start; verify refuses to start with any
 # pending (run `walle migrate` first).
 # system_db_migrations: auto  # auto | verify; WALLE_SYSTEM_DB_MIGRATIONS overrides
@@ -141,8 +142,42 @@ pipelines:
   #       # acks: leader is rejected; other Kafka fields work as in the pipeline above
 # The internal admin listener: GET /livez, GET /readyz and, with telemetry.prometheus, GET /metrics.
 # On by default; keep this port internal. Two walle processes on one host need distinct ports.
-# The key "api" is reserved for a future public listener and is rejected until then.
 # admin: { enabled: true, listen: "0.0.0.0:9464" }
+
+# The management API (README "Management API"): status and operations under /api/v1. Off unless
+# this section is present and the process runs the api role (--roles=all, the default, or api).
+# `api: {}` is a complete section: loopback only, auth none (every caller is admin with data:read).
+# The values below are the defaults except where marked.
+# api:
+#   listen: "127.0.0.1:8464"            # auth none needs a loopback address
+#   auth:
+#     methods: [none]                   # none (alone) | tokens | proxy, tried in order;
+#                                       # WALLE_API_AUTH=tokens,proxy overrides
+#     tokens:                           # `walle token create --id ci-bot --role operator` prints
+#                                       # the token once and this entry
+#       - { id: ci-bot, hash: "${WALLE_API_TOKEN_CI_BOT}", role: operator, permissions: [] }
+#     proxy:                            # identity headers from a trusted reverse proxy
+#       trusted_cidrs: ["10.0.0.0/8"]   # required: the proxy's addresses (the direct TCP peer)
+#       user_header: x-forwarded-user
+#       groups_header: x-forwarded-groups   # null: no groups
+#       groups_separator: ","
+#       allow_any_peer: false           # true allows 0.0.0.0/0 and ::/0 (list both for every peer)
+#     group_roles: { walle-admins: admin, walle-ops: operator, walle-view: viewer }  # example
+#     group_permissions: { walle-admins: ["data:read"] }    # example; no role implies data:read
+#   cors:
+#     allowed_origins: []               # e.g. ["https://console.example"]; "*" is refused
+#   rate_limit:
+#     mutations_per_minute: 60          # per principal
+#     mutation_burst: 10
+#     auth_failures_per_minute: 10      # per peer IP
+#   tail:
+#     max_streams: 8                    # live tail streams per process; more get 429
+#     max_duration: 1h                  # a stream closes after this long
+#     buffer: 1024                      # changes queued per stream before a slow client lags
+#   audit:
+#     retention: 90d                    # at least 1d; pruned hourly
+#   tls: { cert_file: /etc/walle/api.crt, key_file: /etc/walle/api.key }   # omitted: plain HTTP
+# Its system DB connections (default 4) are set by system_db_pool.api.
 
 # Metrics and traces. Omitted: nothing is exported. See the "Observability" section of the
 # README for every metric.

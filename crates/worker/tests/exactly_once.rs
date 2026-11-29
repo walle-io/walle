@@ -16,8 +16,8 @@ use walle_core::log::{
     ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore, Offset, OffsetRange, WriterLease,
 };
 use walle_core::parking::{
-    Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStats, ParkedStatus,
-    ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
+    Blocking, ErrorInfo, ErrorKind, NewParked, ParkError, Parked, ParkedFilter, ParkedId,
+    ParkedStats, ParkedStatus, ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
 };
 use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
 use walle_core::sink::{
@@ -259,6 +259,7 @@ async fn all_parked(parking: &MemoryParking) -> Vec<Parked> {
             ParkedFilter {
                 status: None,
                 partition: None,
+                after: None,
                 limit: 1000,
             },
         )
@@ -288,6 +289,7 @@ async fn park_dead(parking: &MemoryParking, lsn: u64, key: i64) {
         attempts: 1,
         next_attempt_at: None,
         last_error: Some("dead before the test".into()),
+        error_info: Default::default(),
     };
     parking.park(PIPELINE, vec![entry], 0).await.unwrap();
 }
@@ -654,6 +656,7 @@ async fn eos_rejected_change_is_dead_parked_rest_committed() {
     let entry = &all_parked(&parking).await[0];
     assert_eq!(entry.attempts, 1);
     assert_eq!(entry.last_error.as_deref(), Some("rejected by the sink"));
+    assert_eq!(entry.error_info.kind, ErrorKind::Fatal);
     assert_eq!(visible_lsns(&sink), vec![0, 1, 2, 4]);
     assert_eq!(sink.committed(0).unwrap().next, Offset(5));
 }
@@ -1198,11 +1201,12 @@ impl ParkingStore for ParkingProbe {
         attempts: u32,
         next_attempt_at: Option<i64>,
         error: String,
+        info: ErrorInfo,
         now: i64,
     ) -> Result<(), ParkError> {
         self.call("failed", Call::Failed(id))?;
         self.inner
-            .failed(id, status, attempts, next_attempt_at, error, now)
+            .failed(id, status, attempts, next_attempt_at, error, info, now)
             .await
     }
     async fn usage(&self, pipeline: &str) -> Result<ParkedUsage, ParkError> {
@@ -1229,6 +1233,9 @@ impl ParkingStore for ParkingProbe {
     async fn list(&self, pipeline: &str, filter: ParkedFilter) -> Result<Vec<Parked>, ParkError> {
         self.inner.list(pipeline, filter).await
     }
+    async fn get(&self, pipeline: &str, id: ParkedId) -> Result<Option<Parked>, ParkError> {
+        self.inner.get(pipeline, id).await
+    }
     async fn retry_now(
         &self,
         pipeline: &str,
@@ -1245,6 +1252,15 @@ impl ParkingStore for ParkingProbe {
         now: i64,
     ) -> Result<u64, ParkError> {
         self.inner.remove(pipeline, ids, reason, now).await
+    }
+    async fn remove_where(
+        &self,
+        pipeline: &str,
+        status: Option<ParkedStatus>,
+        reason: &str,
+        now: i64,
+    ) -> Result<u64, ParkError> {
+        self.inner.remove_where(pipeline, status, reason, now).await
     }
     async fn tombstone(&self, entries: Vec<Tombstone>) -> Result<(), ParkError> {
         self.inner.tombstone(entries).await
@@ -1310,6 +1326,7 @@ async fn park_due(parking: &MemoryParking, lsn: u64, key: i64, attempts: u32) ->
         attempts,
         next_attempt_at: None,
         last_error: Some("failed before the test".into()),
+        error_info: Default::default(),
     };
     parking.park(PIPELINE, vec![entry], 0).await.unwrap();
     id_at(parking, lsn).await
@@ -1458,6 +1475,7 @@ async fn eos_parked_redelivery_rejected_marks_dead_and_retries_rest() {
     let dead = &all_parked(&parking).await[0];
     assert_eq!(dead.attempts, 1);
     assert_eq!(dead.last_error.as_deref(), Some("rejected by the sink"));
+    assert_eq!(dead.error_info.kind, ErrorKind::Fatal);
     assert_eq!(visible_lsns(&sink), vec![2]);
     assert_eq!(pending(&parking).await, None);
     assert_eq!(sink.committed(0), Some(commit(3, 2)));
@@ -1871,6 +1889,7 @@ async fn eos_unknown_redelivery_then_shutdown_during_reopen_writes_nothing_more(
         attempts: 0,
         next_attempt_at: Some(100),
         last_error: None,
+        error_info: Default::default(),
     };
     parking.park(PIPELINE, vec![entry], 0).await.unwrap();
     let sink = Arc::new(MemoryTxnSink::new());
@@ -1955,6 +1974,7 @@ impl Overlap {
             attempts: 1,
             next_attempt_at: Some(100),
             last_error: Some("failed before the test".into()),
+            error_info: Default::default(),
         };
         parking.park(PIPELINE, vec![entry], 0).await.unwrap();
         let x = id_at(&parking, 0).await;
@@ -2398,6 +2418,7 @@ async fn park_due_change(parking: &MemoryParking, change: Change, attempts: u32)
         attempts,
         next_attempt_at: None,
         last_error: Some("failed before the test".into()),
+        error_info: Default::default(),
     };
     parking.park(PIPELINE, vec![entry], 0).await.unwrap();
     id_at(parking, lsn).await
@@ -2535,6 +2556,7 @@ async fn eos_eval_error_dead_parked_before_transaction() {
     assert_eq!(dead.attempts, 0);
     let error = dead.last_error.as_deref().unwrap();
     assert!(error.starts_with("filter: "), "{error}");
+    assert_eq!(dead.error_info, ErrorInfo::transform());
     assert_eq!(dead.change, row(1, 1, None), "parked as read");
     let snapshot = capture.collect().await;
     assert_eq!(transform_errors(&snapshot, "filter", "dead"), Some(1.0));

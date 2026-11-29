@@ -1,6 +1,9 @@
-//! Gauge sampler: log lag, parked usage and replication slot statistics, recorded on a timer.
+//! Samplers recorded on a timer: the gauge sampler (log lag and parked usage, when the config has
+//! a `telemetry` section) and the slot sampler (replication slot statistics, whenever readers
+//! run: its latest sample goes into the heartbeat through a [`SlotStatsHandle`], and into the
+//! slot gauges).
 //!
-//! The sampler only reads, never fails `run`: every error is logged (at most once a minute per
+//! The samplers only read, never fail `run`: every error is logged (at most once a minute per
 //! subject) and the next tick tries again.
 
 use std::collections::HashMap;
@@ -12,7 +15,7 @@ use sqlx::{Connection, PgConnection};
 use tokio_util::sync::CancellationToken;
 use walle_core::log::{ConsumerGroup, LogStore};
 use walle_core::parking::{ParkedUsage, ParkingStore};
-use walle_source_postgres::slot_stats;
+use walle_source_postgres::{SlotStatsHandle, slot_stats};
 use walle_telemetry::{LogMetrics, SourceMetrics, WorkerMetrics};
 
 /// Upper bound for connecting to a source and for one slot statistics query.
@@ -42,58 +45,64 @@ impl std::fmt::Debug for SlotTarget {
     }
 }
 
-/// What the sampler reads and records into.
+/// Awaits `$sample` at once and then every `$interval`, until `$shutdown` fires (also
+/// mid-sample). A macro rather than a function taking a closure, so the spawned futures stay
+/// `Send`.
+macro_rules! every {
+    ($interval:expr, $shutdown:expr, $sample:expr) => {{
+        let mut ticker = tokio::time::interval($interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = $shutdown.cancelled() => return,
+                _ = ticker.tick() => {}
+            }
+            tokio::select! {
+                () = $shutdown.cancelled() => return,
+                () = $sample => {}
+            }
+        }
+    }};
+}
+
+/// What the gauge sampler reads and records into.
 pub struct SamplerContext {
     pub log: Arc<dyn LogStore>,
     /// Pipelines (each its own consumer group) whose log lag and parked usage are sampled.
     pub pipelines: Vec<String>,
     /// `None` when this process runs no workers.
     pub parking: Option<Arc<dyn ParkingStore>>,
-    pub sources: Vec<SlotTarget>,
     pub log_metrics: LogMetrics,
     pub worker_metrics: WorkerMetrics,
-    pub source_metrics: SourceMetrics,
 }
 
-/// Samples every `interval` until `shutdown` fires.
+/// Samples gauges every `interval` until `shutdown` fires.
 pub async fn run(ctx: SamplerContext, interval: Duration, shutdown: CancellationToken) {
     let mut sampler = Sampler::new(ctx);
-    let mut ticker = tokio::time::interval(interval);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => return,
-            _ = ticker.tick() => {}
-        }
-        tokio::select! {
-            () = shutdown.cancelled() => return,
-            () = sampler.sample() => {}
-        }
-    }
+    every!(interval, shutdown, sampler.sample());
 }
 
-struct Sampler {
-    ctx: SamplerContext,
-    /// One read-only connection per source, opened lazily and dropped on error.
-    connections: HashMap<String, PgConnection>,
+/// What the slot sampler reads and records into.
+pub struct SlotSamplerContext {
+    pub sources: Vec<SlotTarget>,
+    pub source_metrics: SourceMetrics,
+    /// Where each source's latest sample is kept for the heartbeat.
+    pub slots: SlotStatsHandle,
+}
+
+/// Samples every source's replication slot every `interval` until `shutdown` fires.
+pub async fn run_slots(ctx: SlotSamplerContext, interval: Duration, shutdown: CancellationToken) {
+    let mut sampler = SlotSampler::new(ctx);
+    every!(interval, shutdown, sampler.sample());
+}
+
+/// Logs a sampling error at most once every [`WARN_EVERY`] per subject.
+#[derive(Default)]
+struct Warner {
     last_warned: HashMap<String, Instant>,
 }
 
-impl Sampler {
-    fn new(ctx: SamplerContext) -> Self {
-        Self {
-            ctx,
-            connections: HashMap::new(),
-            last_warned: HashMap::new(),
-        }
-    }
-
-    async fn sample(&mut self) {
-        self.sample_log_lag().await;
-        self.sample_parked().await;
-        self.sample_slots().await;
-    }
-
+impl Warner {
     fn warn(&mut self, subject: String, message: &str, error: &dyn std::fmt::Display) {
         let now = Instant::now();
         let due = self
@@ -104,6 +113,25 @@ impl Sampler {
             tracing::warn!(%subject, %error, "{message}");
             self.last_warned.insert(subject, now);
         }
+    }
+}
+
+struct Sampler {
+    ctx: SamplerContext,
+    warner: Warner,
+}
+
+impl Sampler {
+    fn new(ctx: SamplerContext) -> Self {
+        Self {
+            ctx,
+            warner: Warner::default(),
+        }
+    }
+
+    async fn sample(&mut self) {
+        self.sample_log_lag().await;
+        self.sample_parked().await;
     }
 
     /// `end - committed` per pipeline group and partition; a group that never committed lags by
@@ -129,7 +157,7 @@ impl Sampler {
                             ],
                         );
                     }
-                    Err(error) => self.warn(
+                    Err(error) => self.warner.warn(
                         format!("log lag {pipeline}"),
                         "cannot sample log lag",
                         &error,
@@ -150,7 +178,7 @@ impl Sampler {
                         self.record_parked(&pipeline, status, usage);
                     }
                 }
-                Err(error) => self.warn(
+                Err(error) => self.warner.warn(
                     format!("parked {pipeline}"),
                     "cannot sample parked usage",
                     &error,
@@ -173,13 +201,31 @@ impl Sampler {
             .parked_bytes
             .record(i64::try_from(usage.bytes).unwrap_or(i64::MAX), &attributes);
     }
+}
 
-    async fn sample_slots(&mut self) {
+struct SlotSampler {
+    ctx: SlotSamplerContext,
+    /// One read-only connection per source, opened lazily and dropped on error.
+    connections: HashMap<String, PgConnection>,
+    warner: Warner,
+}
+
+impl SlotSampler {
+    fn new(ctx: SlotSamplerContext) -> Self {
+        Self {
+            ctx,
+            connections: HashMap::new(),
+            warner: Warner::default(),
+        }
+    }
+
+    async fn sample(&mut self) {
         for target in self.ctx.sources.clone() {
             if let Err(error) = self.sample_slot(&target).await {
+                self.ctx.slots.record(&target.source, &target.slot, None);
                 // Reconnect on the next tick.
                 self.connections.remove(&target.source);
-                self.warn(
+                self.warner.warn(
                     format!("slot {}", target.source),
                     "cannot sample replication slot statistics",
                     &error,
@@ -207,7 +253,10 @@ impl Sampler {
             .await
             .map_err(|_| "slot statistics query timed out".to_owned())?
             .map_err(|error| error.to_string())?;
-        // No slot row (first start, slot dropped): nothing to record this tick.
+        self.ctx
+            .slots
+            .record(&target.source, &target.slot, stats.as_ref());
+        // No slot row (first start, slot dropped): no gauge to record this tick.
         let Some(stats) = stats else {
             return Ok(());
         };
@@ -280,6 +329,7 @@ mod tests {
             attempts: 1,
             next_attempt_at: None,
             last_error: None,
+            error_info: Default::default(),
         };
         parking
             .park(
@@ -298,10 +348,8 @@ mod tests {
             log: log.clone(),
             pipelines: vec!["p1".into()],
             parking: Some(parking),
-            sources: Vec::new(),
             log_metrics: LogMetrics::new(&meter),
             worker_metrics: WorkerMetrics::new(&meter),
-            source_metrics: SourceMetrics::new(&meter),
         });
         sampler.sample().await;
 
@@ -321,5 +369,32 @@ mod tests {
         assert_eq!(parked("walle.parked.messages", "retrying"), Some(1.0));
         assert_eq!(parked("walle.parked.messages", "dead"), Some(2.0));
         assert!(parked("walle.parked.bytes", "dead").unwrap() > 0.0);
+    }
+
+    #[tokio::test]
+    async fn unreachable_source_reports_no_lag() {
+        let slots = SlotStatsHandle::new();
+        let mut sampler = SlotSampler::new(SlotSamplerContext {
+            sources: vec![SlotTarget {
+                source: "main".into(),
+                slot: "walle_apply_main".into(),
+                // Nothing listens on port 1.
+                connection_url: "postgres://walle@127.0.0.1:1/src".into(),
+            }],
+            source_metrics: SourceMetrics::new(&MetricsCapture::new().meter()),
+            slots: slots.clone(),
+        });
+        sampler.sample().await;
+        assert_eq!(
+            slots.reports(),
+            vec![walle_core::instances::SlotReport {
+                source: "main".into(),
+                slot: "walle_apply_main".into(),
+                lag_bytes: None,
+                wal_status: None,
+                active: false,
+            }]
+        );
+        assert!(sampler.connections.is_empty());
     }
 }

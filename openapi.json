@@ -1,0 +1,3800 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "walle management API",
+    "description": "Status and operations of a walle deployment. Errors are application/problem+json (RFC 9457).",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "0.0.1"
+  },
+  "paths": {
+    "/api/v1/audit": {
+      "get": {
+        "tags": [
+          "audit"
+        ],
+        "summary": "The audit log of mutations, newest first (admin only).",
+        "operationId": "list_audit",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Only events older than this id: the `next` of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Events per page, 1 to 1000. Default 100.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "actor",
+            "in": "query",
+            "description": "Only this principal subject.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "description": "Only this action, e.g. `pause_pipeline`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of audit entries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter is not valid",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/backfills": {
+      "get": {
+        "tags": [
+          "backfills"
+        ],
+        "summary": "Backfills in id order, optionally of one source or some states.",
+        "operationId": "list_backfills",
+        "parameters": [
+          {
+            "name": "source",
+            "in": "query",
+            "description": "Only this source's backfills.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "Only backfills in one of these states: `pending`, `running`, `completed`, `cancelled` or\n`failed`.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "style": "form",
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The backfills, in id order",
+            "headers": {
+              "x-walle-redacted": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Without data:read: `filter`, the field left out"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BackfillView"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter is not valid",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No source has the id in `source`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "backfills"
+        ],
+        "summary": "Start a backfill of each table (operator). Only records intent: the source's reader copies\nthe tables within its poll interval.",
+        "operationId": "start_backfills",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartBackfillRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The backfills created, one per table, in request order",
+            "headers": {
+              "x-walle-redacted": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Without data:read: `filter`, the field left out"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BackfillView"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No table, a table that is not `schema.table` or is given twice, or a pipeline that does not read the source",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No source has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Over the caller's mutation rate limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/backfills/{id}": {
+      "get": {
+        "tags": [
+          "backfills"
+        ],
+        "summary": "One backfill with its progress.",
+        "operationId": "get_backfill",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The backfill id, `bf-<n>`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The backfill",
+            "headers": {
+              "x-walle-redacted": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Without data:read: `filter`, the field left out"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackfillView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No backfill has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/backfills/{id}/cancel": {
+      "post": {
+        "tags": [
+          "backfills"
+        ],
+        "summary": "Stop a pending or running backfill (operator). Rows already copied stay delivered.",
+        "operationId": "cancel_backfill",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The backfill id, `bf-<n>`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The cancelled backfill",
+            "headers": {
+              "x-walle-redacted": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Without data:read: `filter`, the field left out"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackfillView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No backfill has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The backfill already completed, failed or was cancelled",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Over the caller's mutation rate limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instances": {
+      "get": {
+        "tags": [
+          "status"
+        ],
+        "summary": "Every running walle process that shares this system DB, this one included.",
+        "operationId": "list_instances",
+        "responses": {
+          "200": {
+            "description": "The instances, oldest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/InstanceEntry"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/me": {
+      "get": {
+        "tags": [
+          "meta"
+        ],
+        "summary": "The caller's identity: subject, role, permissions and groups.",
+        "operationId": "me",
+        "responses": {
+          "200": {
+            "description": "The caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Principal"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "tags": [
+          "meta"
+        ],
+        "summary": "This document.",
+        "operationId": "openapi_json",
+        "responses": {
+          "200": {
+            "description": "The OpenAPI 3.1 document",
+            "content": {
+              "application/json": {}
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pipelines": {
+      "get": {
+        "tags": [
+          "status"
+        ],
+        "summary": "Every configured pipeline, in config order.",
+        "operationId": "list_pipelines",
+        "responses": {
+          "200": {
+            "description": "The pipelines, in config order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PipelineStatus"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pipelines/{pipeline}": {
+      "get": {
+        "tags": [
+          "status"
+        ],
+        "summary": "One configured pipeline.",
+        "operationId": "get_pipeline",
+        "parameters": [
+          {
+            "name": "pipeline",
+            "in": "path",
+            "description": "The pipeline id from the config",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The pipeline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PipelineStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No pipeline has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pipelines/{pipeline}/dlq": {
+      "get": {
+        "tags": [
+          "dlq"
+        ],
+        "summary": "A pipeline's parked changes, in id order.",
+        "operationId": "list_dlq",
+        "parameters": [
+          {
+            "name": "pipeline",
+            "in": "path",
+            "description": "The pipeline id from the config",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Only entries with this status.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ParkedStatus"
+            }
+          },
+          {
+            "name": "partition",
+            "in": "query",
+            "description": "Only entries of this partition.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Entries per page, 1 to 1000. Default 50.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Only entries with a greater id: the `next_after` of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of parked changes",
+            "headers": {
+              "x-walle-redacted": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Without data:read: `last_error,key,change`, the fields left out"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DlqPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter is not valid",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No pipeline has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pipelines/{pipeline}/dlq/discard": {
+      "post": {
+        "tags": [
+          "dlq"
+        ],
+        "summary": "Delete parked changes, leaving tombstones (operator).",
+        "operationId": "discard_dlq",
+        "parameters": [
+          {
+            "name": "pipeline",
+            "in": "path",
+            "description": "The pipeline id from the config",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiscardRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The entries discarded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscardResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not exactly one target, or `all` without `confirm: true`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No pipeline has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Over the caller's mutation rate limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pipelines/{pipeline}/dlq/retry": {
+      "post": {
+        "tags": [
+          "dlq"
+        ],
+        "summary": "Make parked changes due now, with their attempts reset (operator).",
+        "operationId": "retry_dlq",
+        "parameters": [
+          {
+            "name": "pipeline",
+            "in": "path",
+            "description": "The pipeline id from the config",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The entries retried",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetryResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not exactly one of `ids` and `all_dead`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No pipeline has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Over the caller's mutation rate limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pipelines/{pipeline}/dlq/skip": {
+      "post": {
+        "tags": [
+          "dlq"
+        ],
+        "summary": "Drop parked changes without delivering them, leaving tombstones (operator).",
+        "operationId": "skip_dlq",
+        "parameters": [
+          {
+            "name": "pipeline",
+            "in": "path",
+            "description": "The pipeline id from the config",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SkipRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The entries skipped; ids of no entry count nothing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkipResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not valid",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No pipeline has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Over the caller's mutation rate limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pipelines/{pipeline}/dlq/tombstones": {
+      "get": {
+        "tags": [
+          "dlq"
+        ],
+        "summary": "What left the pipeline undelivered, most recent first.",
+        "operationId": "list_dlq_tombstones",
+        "parameters": [
+          {
+            "name": "pipeline",
+            "in": "path",
+            "description": "The pipeline id from the config",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Tombstones to return, 1 to 1000. Default 50.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The most recent tombstones",
+            "headers": {
+              "x-walle-redacted": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Without data:read: `key`, the field left out"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TombstoneView"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter is not valid",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No pipeline has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pipelines/{pipeline}/dlq/{id}": {
+      "get": {
+        "tags": [
+          "dlq"
+        ],
+        "summary": "One parked change.",
+        "operationId": "get_dlq_entry",
+        "parameters": [
+          {
+            "name": "pipeline",
+            "in": "path",
+            "description": "The pipeline id from the config",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The parked entry's id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The parked change",
+            "headers": {
+              "x-walle-redacted": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Without data:read: `last_error,key,change`, the fields left out"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ParkedView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The id is not a number",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such pipeline, or no such entry in it",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pipelines/{pipeline}/pause": {
+      "post": {
+        "tags": [
+          "controls"
+        ],
+        "summary": "Pause a pipeline's workers (operator). Its reader keeps streaming into the log.",
+        "operationId": "pause_pipeline",
+        "parameters": [
+          {
+            "name": "pipeline",
+            "in": "path",
+            "description": "The pipeline id from the config",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PauseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Paused; `observed` shows which workers have applied it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PauseView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not valid, or `reason` is over 512 characters",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No pipeline has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Over the caller's mutation rate limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pipelines/{pipeline}/resume": {
+      "post": {
+        "tags": [
+          "controls"
+        ],
+        "summary": "Resume a paused pipeline (operator): its workers deliver the backlog.",
+        "operationId": "resume_pipeline",
+        "parameters": [
+          {
+            "name": "pipeline",
+            "in": "path",
+            "description": "The pipeline id from the config",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResumeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Resumed; `observed` shows which workers have applied it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PauseView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not valid",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No pipeline has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Over the caller's mutation rate limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pipelines/{pipeline}/tail": {
+      "get": {
+        "tags": [
+          "tail"
+        ],
+        "summary": "Stream a pipeline's changes live, after its transform, as Server-Sent Events (viewer and\n`data:read`).",
+        "description": "The stream starts at the log's end when it opens: there is no history and no resume\n(`Last-Event-ID` is ignored). It shows what the pipeline's sink receives: the pipeline's\nsource only, after its table and op selection, filter and columns, in payload v1. Changes the\nfilter drops are not shown. Events:\n\n- `change`: `id` is `<partition>-<offset>` in the internal log; `data` is the change in\n  payload v1 (the webhook sink's JSON form).\n- `lagged`: the client fell behind and `data.dropped` log entries were skipped for it, e.g.\n  `{\"dropped\": 120}`. They are counted before the pipeline's source and transform are\n  applied, so this is an upper bound on the pipeline's changes the client missed. Other\n  streams and the pipeline's delivery are not affected.\n- `end`: the last event, with `data.reason` `limit` (`limit` changes sent), `max_duration`\n  (`api.tail.max_duration`, default 1 h) or `shutdown`.\n\nA comment line (`:`) is sent every 15 s while nothing else is. At most `api.tail.max_streams`\nstreams (default 8) are open per process; another is refused with `429`.",
+        "operationId": "tail_pipeline",
+        "parameters": [
+          {
+            "name": "pipeline",
+            "in": "path",
+            "description": "The pipeline id from the config",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "table",
+            "in": "query",
+            "description": "Only changes of this table, as `schema.table`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "op",
+            "in": "query",
+            "description": "Only changes with this op: `insert`, `update`, `delete`, `truncate`, `message` or\n`read`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Close the stream after this many `change` events, 1 to 10000. Without it the stream runs\nuntil `api.tail.max_duration`.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 10000,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The event stream: `change`, `lagged` and `end` events",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`table` is not `schema.table`, `op` is not an op name, or `limit` is not 1 to 10000",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No pipeline has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`api.tail.max_streams` streams are open",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable: the log cannot be read, authentication took longer than 30 s, or the api is shutting down",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sources": {
+      "get": {
+        "tags": [
+          "status"
+        ],
+        "summary": "Every configured source, in config order.",
+        "operationId": "list_sources",
+        "responses": {
+          "200": {
+            "description": "The sources, in config order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SourceStatus"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sources/{source}": {
+      "get": {
+        "tags": [
+          "status"
+        ],
+        "summary": "One configured source.",
+        "operationId": "get_source",
+        "parameters": [
+          {
+            "name": "source",
+            "in": "path",
+            "description": "The source id from the config",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The source",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No source has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sources/{source}/schemas": {
+      "get": {
+        "tags": [
+          "schemas"
+        ],
+        "summary": "Every schema version of the source's tables, ordered by schema, table and version.",
+        "operationId": "list_schemas",
+        "parameters": [
+          {
+            "name": "source",
+            "in": "path",
+            "description": "The source id from the config",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "table",
+            "in": "query",
+            "description": "Only this table's versions, as `schema.table`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The schema versions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SchemaVersionView"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`table` is not `schema.table`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No source has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AuditEntry": {
+        "type": "object",
+        "description": "One audited mutation.",
+        "required": [
+          "id",
+          "at",
+          "finished_at",
+          "actor",
+          "actor_kind",
+          "action",
+          "resource",
+          "request_id",
+          "source_addr",
+          "params",
+          "result",
+          "status",
+          "detail"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "at": {
+            "type": "string",
+            "description": "When the mutation was received (RFC 3339, UTC)."
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When its outcome was recorded; `null` while `started`, and for `denied`."
+          },
+          "actor": {
+            "type": "string",
+            "description": "The principal's subject."
+          },
+          "actor_kind": {
+            "type": "string",
+            "description": "`anonymous`, `token` or `proxy`."
+          },
+          "action": {
+            "type": "string"
+          },
+          "resource": {
+            "type": "string",
+            "description": "`global`, `source:<id>`, `pipeline:<id>` or `backfill:<id>`."
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "source_addr": {
+            "type": "string",
+            "description": "The direct TCP peer."
+          },
+          "params": {
+            "description": "The request parameters, without payloads."
+          },
+          "result": {
+            "$ref": "#/components/schemas/AuditResult",
+            "description": "`started` (outcome unknown: still running, or the process stopped), `ok`, `error` or\n`denied`."
+          },
+          "status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The response status; `null` while `started`.",
+            "minimum": 0
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The error or the refusal, for `error` and `denied`."
+          }
+        }
+      },
+      "AuditPage": {
+        "type": "object",
+        "description": "A page of the audit log, newest first.",
+        "required": [
+          "events",
+          "next"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditEntry"
+            }
+          },
+          "next": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The `after` of the next page; `null` on the last page."
+          }
+        }
+      },
+      "AuditResult": {
+        "type": "string",
+        "description": "What an audit entry says about its mutation.",
+        "enum": [
+          "started",
+          "ok",
+          "error",
+          "denied"
+        ]
+      },
+      "BackfillState": {
+        "type": "string",
+        "description": "Where a backfill is in its life.",
+        "enum": [
+          "pending",
+          "running",
+          "completed",
+          "cancelled",
+          "failed"
+        ]
+      },
+      "BackfillView": {
+        "type": "object",
+        "description": "One table backfill. The resume cursor, which holds key values, is not shown.",
+        "required": [
+          "id",
+          "source",
+          "namespace",
+          "table",
+          "pipelines",
+          "initial",
+          "state",
+          "rows",
+          "chunks",
+          "evicted",
+          "estimated_rows",
+          "error",
+          "created_at",
+          "updated_at",
+          "finished_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "`bf-<n>`."
+          },
+          "source": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "table": {
+            "type": "string"
+          },
+          "filter": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The SQL expression restricting the copied rows, which can hold row values; `null` for\nevery row. Only with `data:read`."
+          },
+          "pipelines": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The pipelines that receive the rows; `null` for every pipeline of the source."
+          },
+          "initial": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The initial-snapshot key (`source` or `pipeline:<id>`) of a backfill walle created itself;\n`null` for an operator's."
+          },
+          "state": {
+            "$ref": "#/components/schemas/BackfillState"
+          },
+          "rows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rows copied so far.",
+            "minimum": 0
+          },
+          "chunks": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "evicted": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rows dropped because a pipeline's filter or table selection excluded them.",
+            "minimum": 0
+          },
+          "estimated_rows": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The planner's row estimate, once the reader started; `null` before.",
+            "minimum": 0
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it failed; while pending or running, the last failure the reader retried."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "RFC 3339, UTC."
+          },
+          "updated_at": {
+            "type": "string",
+            "description": "RFC 3339, UTC."
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it completed, was cancelled or failed (RFC 3339, UTC); `null` while it runs."
+          }
+        }
+      },
+      "Backlog": {
+        "type": "object",
+        "description": "A pipeline's undelivered changes and the rate new ones arrive.",
+        "required": [
+          "changes",
+          "ingest_per_sec"
+        ],
+        "properties": {
+          "changes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The pipeline's log lag: changes in the log it has not committed yet.",
+            "minimum": 0
+          },
+          "ingest_per_sec": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The pipeline source's change rate (`rates.changes_per_sec` of the source), which is how\nfast the backlog grows while paused; `null` while unknown."
+          }
+        }
+      },
+      "ColumnView": {
+        "type": "object",
+        "description": "One column of a schema version.",
+        "required": [
+          "name",
+          "type_name",
+          "nullable",
+          "primary_key"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "type_name": {
+            "type": "string",
+            "description": "The source's type name, e.g. `int4`, `text`, `timestamptz`, `_int4`."
+          },
+          "nullable": {
+            "type": "boolean"
+          },
+          "primary_key": {
+            "type": "boolean",
+            "description": "Whether the column is part of the table's key."
+          }
+        }
+      },
+      "Component": {
+        "type": "object",
+        "description": "One reader (`reader:<source>`) or worker (`worker:<pipeline>`).",
+        "required": [
+          "name",
+          "ready"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "ready": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ComponentState": {
+        "type": "object",
+        "description": "One reader or worker in one instance.",
+        "required": [
+          "instance",
+          "hostname",
+          "ready"
+        ],
+        "properties": {
+          "instance": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "ready": {
+            "type": "boolean"
+          }
+        }
+      },
+      "DiscardRequest": {
+        "type": "object",
+        "description": "Exactly one of `ids`, `all_dead: true` and `all: true`; `all` also needs `confirm: true`.",
+        "properties": {
+          "ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "These entries."
+          },
+          "all_dead": {
+            "type": "boolean",
+            "description": "Every dead entry."
+          },
+          "all": {
+            "type": "boolean",
+            "description": "Every entry, retrying ones included."
+          },
+          "confirm": {
+            "type": "boolean",
+            "description": "Confirms `all`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DiscardResponse": {
+        "type": "object",
+        "required": [
+          "discarded"
+        ],
+        "properties": {
+          "discarded": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Entries deleted, each leaving a `discarded_by_operator` tombstone.",
+            "minimum": 0
+          }
+        }
+      },
+      "DlqPage": {
+        "type": "object",
+        "description": "A page of parked changes, in id order.",
+        "required": [
+          "items",
+          "next_after"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ParkedView"
+            }
+          },
+          "next_after": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The `after` of the next page; `null` on the last page."
+          }
+        }
+      },
+      "ErrorKind": {
+        "type": "string",
+        "description": "What kind of failure an entry's last error was.",
+        "enum": [
+          "retryable",
+          "fatal",
+          "transform",
+          "unknown"
+        ]
+      },
+      "InstanceEntry": {
+        "type": "object",
+        "description": "One running walle process, as its last heartbeat reported it.",
+        "required": [
+          "id",
+          "hostname",
+          "version",
+          "roles",
+          "started_at",
+          "last_seen",
+          "stale",
+          "config_digest",
+          "config_matches",
+          "readiness"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "A uuid v7 chosen at start; a restart is a new instance."
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`reader`, `worker`, `api`."
+          },
+          "started_at": {
+            "type": "string",
+            "description": "RFC 3339, UTC."
+          },
+          "last_seen": {
+            "type": "string",
+            "description": "The last heartbeat (RFC 3339, UTC)."
+          },
+          "stale": {
+            "type": "boolean",
+            "description": "No heartbeat for over 30 s: the process stopped without a clean shutdown, or cannot\nreach the system DB."
+          },
+          "config_digest": {
+            "type": "string",
+            "description": "The blake3 hex digest of its `walle describe --json` output."
+          },
+          "config_matches": {
+            "type": "boolean",
+            "description": "Its config digest equals this instance's: both run the same config."
+          },
+          "readiness": {
+            "$ref": "#/components/schemas/Readiness"
+          }
+        }
+      },
+      "LogLag": {
+        "type": "object",
+        "description": "Changes in the log the pipeline has not committed yet (D15), cached for 2 s.",
+        "required": [
+          "changes",
+          "partitions"
+        ],
+        "properties": {
+          "changes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The sum over partitions of `end - committed`.",
+            "minimum": 0
+          },
+          "partitions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PartitionLag"
+            }
+          }
+        }
+      },
+      "ManagedBy": {
+        "type": "string",
+        "description": "Who manages a resource. Sources and pipelines come from the YAML config, so the API only\nreads them.",
+        "enum": [
+          "yaml"
+        ]
+      },
+      "ObservedPause": {
+        "type": "object",
+        "description": "The pause state one instance's worker observes.",
+        "required": [
+          "instance",
+          "hostname",
+          "paused"
+        ],
+        "properties": {
+          "instance": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "paused": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ParkedStatus": {
+        "type": "string",
+        "description": "Whether a parked change is still retried.",
+        "enum": [
+          "retrying",
+          "dead"
+        ]
+      },
+      "ParkedSummary": {
+        "type": "object",
+        "description": "The pipeline's parked changes, by status.",
+        "required": [
+          "retrying",
+          "dead"
+        ],
+        "properties": {
+          "retrying": {
+            "$ref": "#/components/schemas/Usage",
+            "description": "Waiting for a redelivery."
+          },
+          "dead": {
+            "$ref": "#/components/schemas/Usage",
+            "description": "In the dead-letter queue."
+          }
+        }
+      },
+      "ParkedView": {
+        "type": "object",
+        "description": "One parked change.",
+        "required": [
+          "id",
+          "partition",
+          "offset",
+          "status",
+          "attempts",
+          "next_attempt_at",
+          "error_kind",
+          "error_status",
+          "created_at",
+          "bytes"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "partition": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its offset in the partition's log.",
+            "minimum": 0
+          },
+          "status": {
+            "$ref": "#/components/schemas/ParkedStatus"
+          },
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Delivery attempts so far.",
+            "minimum": 0
+          },
+          "next_attempt_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it is next due (RFC 3339, UTC); `null` when due now or dead."
+          },
+          "error_kind": {
+            "$ref": "#/components/schemas/ErrorKind"
+          },
+          "error_status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The sink's protocol status of the last error, e.g. the webhook's HTTP status.",
+            "minimum": 0
+          },
+          "created_at": {
+            "type": "string",
+            "description": "When it was parked (RFC 3339, UTC)."
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The size of the change.",
+            "minimum": 0
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The full last error, which can hold row values; `null` when it never failed. Only with\n`data:read`."
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The group key, hex. Only with `data:read`."
+          },
+          "change": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The change as payload v1. Only with `data:read`."
+          }
+        }
+      },
+      "PartitionLag": {
+        "type": "object",
+        "description": "One log partition.",
+        "required": [
+          "partition",
+          "end",
+          "committed"
+        ],
+        "properties": {
+          "partition": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "end": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The next offset to be written.",
+            "minimum": 0
+          },
+          "committed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The next offset the pipeline will process; 0 before its first commit.",
+            "minimum": 0
+          }
+        }
+      },
+      "PauseRequest": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why, shown in the status and the audit log. At most 512 characters.",
+            "maxLength": 512
+          }
+        },
+        "additionalProperties": false
+      },
+      "PauseView": {
+        "type": "object",
+        "description": "Whether the pipeline is paused: what was asked, and what each worker observes (D19).\n\nA pause stops the pipeline's workers only: its reader keeps streaming into the log, so the\nreplication slot keeps advancing and the source is unaffected. The log has no size limit and\n`on_failure.limits` bounds parked changes only, which a paused worker never creates, so what\na long pause costs is log growth in the system DB and a backlog to deliver on resume.",
+        "required": [
+          "requested",
+          "reason",
+          "changed_by",
+          "changed_at",
+          "observed",
+          "backlog",
+          "warnings"
+        ],
+        "properties": {
+          "requested": {
+            "type": "boolean",
+            "description": "An operator asked for a pause."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why, as the operator gave it; `null` when none was given or the pipeline is not paused."
+          },
+          "changed_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who last paused or resumed it; `null` if nobody ever did."
+          },
+          "changed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When (RFC 3339, UTC); `null` if nobody ever did."
+          },
+          "observed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ObservedPause"
+            },
+            "description": "Every non-stale instance whose worker reports a pause state for this pipeline."
+          },
+          "backlog": {
+            "$ref": "#/components/schemas/Backlog",
+            "description": "What is waiting to be delivered, and how fast it grows."
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "While paused: that the log grows without a limit until the resume."
+          }
+        }
+      },
+      "Permission": {
+        "type": "string",
+        "description": "A permission no role implies; it is granted explicitly.",
+        "enum": [
+          "data:read"
+        ]
+      },
+      "PipelineRates": {
+        "type": "object",
+        "description": "Per-second rates over the last 60 s, summed across non-stale instances; `null` until every\ninstance has two heartbeats in that window.",
+        "required": [
+          "delivered_per_sec",
+          "failed_per_sec",
+          "filtered_per_sec",
+          "parked_per_sec"
+        ],
+        "properties": {
+          "delivered_per_sec": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Changes the sink took."
+          },
+          "failed_per_sec": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Failed delivery attempts."
+          },
+          "filtered_per_sec": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Changes the transform dropped."
+          },
+          "parked_per_sec": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Changes parked for a retry or as dead."
+          }
+        }
+      },
+      "PipelineState": {
+        "type": "string",
+        "description": "What a pipeline is doing, from its workers' readiness and pause state.",
+        "enum": [
+          "running",
+          "paused",
+          "degraded",
+          "stopped"
+        ]
+      },
+      "PipelineStatus": {
+        "type": "object",
+        "description": "One configured pipeline and its state.",
+        "required": [
+          "id",
+          "managed_by",
+          "source",
+          "sink",
+          "tables",
+          "ops",
+          "filter",
+          "route",
+          "columns",
+          "on_failure",
+          "state",
+          "workers",
+          "lag",
+          "parked",
+          "rates",
+          "paused"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "managed_by": {
+            "$ref": "#/components/schemas/ManagedBy"
+          },
+          "source": {
+            "type": "string",
+            "description": "The source id."
+          },
+          "sink": {
+            "$ref": "#/components/schemas/SinkView"
+          },
+          "tables": {
+            "$ref": "#/components/schemas/TablesView"
+          },
+          "ops": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The ops that pass."
+          },
+          "filter": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "route": {
+            "type": "object",
+            "description": "The route rules, by target.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "columns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "One human line per column rule."
+          },
+          "on_failure": {
+            "type": "string",
+            "description": "The failure policy, in one line."
+          },
+          "state": {
+            "$ref": "#/components/schemas/PipelineState"
+          },
+          "workers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComponentState"
+            },
+            "description": "Every non-stale instance's worker of this pipeline."
+          },
+          "lag": {
+            "$ref": "#/components/schemas/LogLag"
+          },
+          "parked": {
+            "$ref": "#/components/schemas/ParkedSummary"
+          },
+          "rates": {
+            "$ref": "#/components/schemas/PipelineRates"
+          },
+          "paused": {
+            "$ref": "#/components/schemas/PauseView"
+          }
+        }
+      },
+      "Principal": {
+        "type": "object",
+        "description": "An authenticated caller.",
+        "required": [
+          "subject",
+          "kind",
+          "role",
+          "permissions",
+          "groups"
+        ],
+        "properties": {
+          "subject": {
+            "type": "string",
+            "description": "Who the caller is: a token id, a proxy user, or `anonymous`."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/PrincipalKind",
+            "description": "How the caller authenticated."
+          },
+          "role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Role",
+                "description": "The highest role granted; `null` means every route answers `403`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Permission"
+            },
+            "description": "Permissions granted on top of the role.",
+            "uniqueItems": true
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The caller's groups, when the method reports them."
+          }
+        }
+      },
+      "PrincipalKind": {
+        "type": "string",
+        "description": "How a principal authenticated.",
+        "enum": [
+          "anonymous",
+          "token",
+          "proxy"
+        ]
+      },
+      "Problem": {
+        "type": "object",
+        "description": "An RFC 9457 problem.",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "request_id"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "Always `about:blank`: `title` and `status` say what happened."
+          },
+          "title": {
+            "type": "string",
+            "description": "The status code's reason phrase."
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The HTTP status code.",
+            "minimum": 0
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What went wrong, for a human."
+          },
+          "request_id": {
+            "type": "string",
+            "description": "The request's `x-request-id`, for finding it in the logs."
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "On a `404`: what kind of thing was not found, e.g. `pipeline` or `parked entry`."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "On a `404`: the id that was not found."
+          }
+        }
+      },
+      "Readiness": {
+        "type": "object",
+        "description": "A process's readiness, as its `/readyz` reports it.",
+        "required": [
+          "ready",
+          "starting",
+          "shutting_down",
+          "components"
+        ],
+        "properties": {
+          "ready": {
+            "type": "boolean"
+          },
+          "starting": {
+            "type": "boolean",
+            "description": "Its components are not all registered yet."
+          },
+          "shutting_down": {
+            "type": "boolean"
+          },
+          "components": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Component"
+            }
+          }
+        }
+      },
+      "ResumeRequest": {
+        "type": "object",
+        "description": "No members.",
+        "additionalProperties": false
+      },
+      "RetryRequest": {
+        "type": "object",
+        "description": "`ids` or `all_dead: true`, not both.",
+        "properties": {
+          "ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "These entries."
+          },
+          "all_dead": {
+            "type": "boolean",
+            "description": "Every dead entry."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RetryResponse": {
+        "type": "object",
+        "required": [
+          "retried",
+          "warnings"
+        ],
+        "properties": {
+          "retried": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Entries made due now, with their attempts reset.",
+            "minimum": 0
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the operator should know, e.g. that the pipeline delivers retried dead changes\nout of order."
+          }
+        }
+      },
+      "Role": {
+        "type": "string",
+        "description": "A caller's role. Each includes the ones below it: `viewer` < `operator` < `admin`.",
+        "enum": [
+          "viewer",
+          "operator",
+          "admin"
+        ]
+      },
+      "SchemaVersionView": {
+        "type": "object",
+        "description": "One distinct column set a source has shown for a table.\n\nFrom [`TableSchema`]: `namespace`, `table` and `version` as they are; `columns` from\n`columns` (`primary_key` is `key_ordinal` being set; the reader's own `source` facts are left\nout); `first_position` and `last_position` from the fields of the same names. The registry\nkeeps no timestamp, so the positions say when: the first change seen with this version, and\nthe greatest position the stream switched to it.",
+        "required": [
+          "namespace",
+          "table",
+          "version",
+          "columns",
+          "first_position",
+          "last_position"
+        ],
+        "properties": {
+          "namespace": {
+            "type": "string"
+          },
+          "table": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "From 1, per table.",
+            "minimum": 0
+          },
+          "columns": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ColumnView"
+            }
+          },
+          "first_position": {
+            "type": "string",
+            "description": "The source position of the first change seen with this version, e.g. `0/16B3748:0` for\nPostgres."
+          },
+          "last_position": {
+            "type": "string",
+            "description": "The greatest position at which the stream switched to this version; equal to\n`first_position` until the version is seen again."
+          }
+        }
+      },
+      "SinkView": {
+        "type": "object",
+        "description": "A pipeline's sink (D16): its kind and delivery, never its config.",
+        "required": [
+          "kind",
+          "delivery"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "delivery": {
+            "type": "string",
+            "description": "`at_most_once`, `at_least_once` or `exactly_once`."
+          }
+        }
+      },
+      "SkipRequest": {
+        "type": "object",
+        "required": [
+          "ids"
+        ],
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "The entries to drop without delivering them."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SkipResponse": {
+        "type": "object",
+        "required": [
+          "skipped"
+        ],
+        "properties": {
+          "skipped": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Entries dropped, each leaving a `skipped_by_operator` tombstone.",
+            "minimum": 0
+          }
+        }
+      },
+      "SlotStats": {
+        "type": "object",
+        "description": "A replication slot, as its reader sampled it (D15). The API never connects to a source.",
+        "required": [
+          "instance",
+          "lag_bytes",
+          "wal_status",
+          "active"
+        ],
+        "properties": {
+          "instance": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The instance whose reader sampled it."
+          },
+          "lag_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "WAL bytes behind the current position; `null` when the last sample failed or the slot\ndoes not exist yet.",
+            "minimum": 0
+          },
+          "wal_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`reserved`, `extended`, `unreserved` or `lost`."
+          },
+          "active": {
+            "type": "boolean",
+            "description": "A walsender holds the slot."
+          }
+        }
+      },
+      "SourceRates": {
+        "type": "object",
+        "description": "Per-second rates over the last 60 s, summed across non-stale instances; `null` until every\ninstance has two heartbeats in that window.",
+        "required": [
+          "changes_per_sec"
+        ],
+        "properties": {
+          "changes_per_sec": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Changes read from the source."
+          }
+        }
+      },
+      "SourceStatus": {
+        "type": "object",
+        "description": "One configured source and what its readers report.",
+        "required": [
+          "id",
+          "managed_by",
+          "publication",
+          "slot",
+          "connection",
+          "initial_snapshot",
+          "readers",
+          "slot_stats",
+          "rates"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "managed_by": {
+            "$ref": "#/components/schemas/ManagedBy"
+          },
+          "publication": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "string",
+            "description": "The replication slot's name."
+          },
+          "connection": {
+            "type": "string",
+            "description": "The connection URL without its password."
+          },
+          "initial_snapshot": {
+            "type": "boolean"
+          },
+          "readers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComponentState"
+            },
+            "description": "Every non-stale instance's reader of this source."
+          },
+          "slot_stats": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SlotStats",
+                "description": "The replication slot as the freshest non-stale reader last sampled it; `null` while no\nreader runs."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rates": {
+            "$ref": "#/components/schemas/SourceRates"
+          }
+        }
+      },
+      "StartBackfillRequest": {
+        "type": "object",
+        "description": "Starts one backfill per table.",
+        "required": [
+          "source",
+          "tables"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "The source id from the config."
+          },
+          "tables": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tables to copy, as `schema.table`, at least one. A table must be published and have a\nprimary key, or its backfill fails with the reason."
+          },
+          "filter": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A SQL boolean expression restricting the copied rows (checked by the reader)."
+          },
+          "pipelines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Deliver only to these pipelines of the source; empty or absent is every pipeline."
+          }
+        },
+        "additionalProperties": false
+      },
+      "TablesView": {
+        "type": "object",
+        "description": "The tables a pipeline selects.",
+        "required": [
+          "include",
+          "exclude"
+        ],
+        "properties": {
+          "include": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "`schema.table` patterns; `null` selects every published table."
+          },
+          "exclude": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "TombstoneView": {
+        "type": "object",
+        "description": "A change that left the pipeline undelivered.",
+        "required": [
+          "partition",
+          "offset",
+          "reason",
+          "at"
+        ],
+        "properties": {
+          "partition": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why it left, e.g. `skipped_by_operator`, `expired`."
+          },
+          "at": {
+            "type": "string",
+            "description": "When (RFC 3339, UTC)."
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The group key, hex. Only with `data:read`."
+          }
+        }
+      },
+      "Usage": {
+        "type": "object",
+        "description": "A count of parked changes and their size.",
+        "required": [
+          "messages",
+          "bytes"
+        ],
+        "properties": {
+          "messages": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The changes encoded as JSON.",
+            "minimum": 0
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "meta",
+      "description": "The caller and this document"
+    },
+    {
+      "name": "status",
+      "description": "Instances, sources and pipelines"
+    },
+    {
+      "name": "dlq",
+      "description": "A pipeline's parked changes"
+    },
+    {
+      "name": "controls",
+      "description": "Pausing and resuming pipelines"
+    },
+    {
+      "name": "backfills",
+      "description": "Table backfills"
+    },
+    {
+      "name": "schemas",
+      "description": "Table schema history"
+    },
+    {
+      "name": "tail",
+      "description": "A pipeline's changes, live"
+    },
+    {
+      "name": "audit",
+      "description": "The audit log of mutations"
+    }
+  ]
+}

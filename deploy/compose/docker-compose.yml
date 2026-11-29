@@ -8,6 +8,11 @@
 x-walle-env: &walle-env
   WALLE_SYSTEM_DB: postgres://walle:walle@postgres:5432/walle
   WALLE_SOURCE_DB: postgres://walle_replicator:${WALLE_REPLICATOR_PASSWORD:-walle}@postgres:5432/app
+  # The management API's one token (operator role). The default is the hash of the demo token
+  # walle.demo.IWtyXh4SvBHwnR30IMlx7XLTHglNqbkFr2MzmNYmyeQ, which is public: outside this demo,
+  # make your own with `walle token create --id demo --role operator` and set this variable to
+  # its hash (`$$` is compose's escape for `$`).
+  WALLE_API_TOKEN_DEMO: ${WALLE_API_TOKEN_DEMO:-$$argon2id$$v=19$$m=19456,t=2,p=1$$GH1XAJRPpzV+VM3tYgJcjw$$GKZ68ojfnbxCkpxlL57iYeYiROLMDoa3FqMW40POzxU}
 
 services:
   postgres:
@@ -79,6 +84,7 @@ services:
       - ./${WALLE_CONFIG_FILE:-walle.yaml}:/etc/walle/walle.yaml:ro
     ports:
       - "127.0.0.1:9464:9464"   # admin (/livez, /readyz); internal by intent, loopback only
+      - "127.0.0.1:8464:8464"   # management API (/api/v1), bearer token required
     healthcheck:
       test: ["CMD", "/usr/local/bin/walle", "health"]
       interval: 5s

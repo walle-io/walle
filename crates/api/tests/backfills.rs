@@ -1,0 +1,385 @@
+//! `/api/v1/backfills` through the shipped router, on memory stores, with a token per role.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::{DATA_VIEWER, OPERATOR, VIEWER, app, app_failing_create};
+use walle_core::audit::AuditResult;
+use walle_core::backfill::BackfillStore as _;
+
+const START: &str = "/api/v1/backfills";
+
+#[tokio::test]
+async fn start_creates_one_per_table_201() {
+    let app = app().await;
+    let reply = app
+        .post(
+            OPERATOR,
+            START,
+            r#"{"source":"main","tables":["public.orders","sales.items"],"filter":"id > 5","pipelines":["audit"]}"#,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    let items = reply.body.as_array().unwrap();
+    assert_eq!(items.len(), 2, "{}", reply.body);
+    assert_eq!(items[0]["id"], "bf-1");
+    assert_eq!(items[1]["table"], "items");
+    assert_eq!(items[1]["namespace"], "sales");
+    assert_eq!(items[1]["state"], "pending");
+    // The filter can hold row values: without data:read it is left out.
+    assert!(items[1].get("filter").is_none(), "{}", reply.body);
+    assert_eq!(reply.headers["x-walle-redacted"], "filter");
+    assert_eq!(items[1]["pipelines"], serde_json::json!(["audit"]));
+    assert!(items[1].get("cursor").is_none(), "{}", reply.body);
+    assert!(items[1]["created_at"].as_str().unwrap().ends_with('Z'));
+    assert!(items[1]["finished_at"].is_null());
+
+    let stored = app.backfills.list(None, &[]).await.unwrap();
+    assert_eq!(stored.len(), 2);
+
+    // The audit row records 201, the source, and the request's ids and filter text.
+    let rows = app.audit_rows().await;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.action, "start_backfill");
+    assert_eq!(row.resource, "source:main");
+    assert_eq!(row.result, AuditResult::Ok);
+    assert_eq!(row.status, Some(201));
+    assert_eq!(
+        row.params,
+        serde_json::json!({
+            "source": "main",
+            "tables": ["public.orders", "sales.items"],
+            "filter": "id > 5",
+            "pipelines": ["audit"],
+        })
+    );
+}
+
+#[tokio::test]
+async fn start_without_pipelines_targets_every_pipeline() {
+    let app = app().await;
+    let reply = app
+        .post(
+            OPERATOR,
+            START,
+            r#"{"source":"main","tables":["public.t"]}"#,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    assert!(reply.body[0]["pipelines"].is_null());
+    assert!(reply.body[0]["filter"].is_null());
+}
+
+#[tokio::test]
+async fn start_rejects_unqualified_table_400() {
+    let app = app().await;
+    for tables in [
+        r#"["orders"]"#,
+        r#"["public.ok","a.b.c"]"#,
+        r#"["public.a","public.a"]"#,
+        "[]",
+    ] {
+        let body = format!(r#"{{"source":"main","tables":{tables}}}"#);
+        let reply = app.post(OPERATOR, START, &body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{tables}: {}",
+            reply.body
+        );
+    }
+    let reply = app
+        .post(OPERATOR, START, r#"{"source":"main","tables":["orders"]}"#)
+        .await;
+    assert!(
+        reply.body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("expected schema.table"),
+        "{}",
+        reply.body
+    );
+    assert!(app.backfills.list(None, &[]).await.unwrap().is_empty());
+    // Each refusal is audited as an error.
+    let rows = app.audit_rows().await;
+    assert_eq!(rows.len(), 5);
+    assert!(
+        rows.iter()
+            .all(|r| r.result == AuditResult::Error && r.status == Some(400))
+    );
+}
+
+#[tokio::test]
+async fn start_rejects_pipeline_of_other_source_400() {
+    let app = app().await;
+    for pipeline in ["elsewhere", "ghost"] {
+        let body = format!(
+            r#"{{"source":"main","tables":["public.t"],"pipelines":["orders","{pipeline}"]}}"#
+        );
+        let reply = app.post(OPERATOR, START, &body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{pipeline}: {}",
+            reply.body
+        );
+    }
+    assert!(app.backfills.list(None, &[]).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn start_unknown_source_404() {
+    let app = app().await;
+    let reply = app
+        .post(
+            OPERATOR,
+            START,
+            r#"{"source":"nope","tables":["public.t"]}"#,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    assert!(app.backfills.list(None, &[]).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn viewer_cannot_start_403() {
+    let app = app().await;
+    // Authorization comes before the body is looked at, so even an invalid body is a 403.
+    for body in [
+        r#"{"source":"main","tables":["public.t"]}"#,
+        r#"{"source":"nope","tables":["orders"]}"#,
+        r#"{"source":"main","tables":[]}"#,
+    ] {
+        let reply = app.post(VIEWER, START, body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::FORBIDDEN,
+            "{body}: {}",
+            reply.body
+        );
+    }
+    assert!(app.backfills.list(None, &[]).await.unwrap().is_empty());
+    let rows = app.audit_rows().await;
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .all(|r| r.result == AuditResult::Denied && r.status == Some(403))
+    );
+    let reply = app
+        .post(VIEWER, "/api/v1/backfills/bf-1/cancel", "{}")
+        .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn cancel_running_ok_and_audited() {
+    let app = app().await;
+    app.post(
+        OPERATOR,
+        START,
+        r#"{"source":"main","tables":["public.a"]}"#,
+    )
+    .await;
+    app.backfills.start("bf-1", Some(10)).await.unwrap();
+    let reply = app
+        .post(OPERATOR, "/api/v1/backfills/bf-1/cancel", "{}")
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["state"], "cancelled");
+    assert!(reply.body["finished_at"].is_string());
+    let rows = app.audit_rows().await;
+    let row = &rows[0];
+    assert_eq!(row.action, "cancel_backfill");
+    assert_eq!(row.resource, "backfill:bf-1");
+    assert_eq!(row.result, AuditResult::Ok);
+    assert_eq!(row.status, Some(200));
+    assert_eq!(row.params, serde_json::json!({ "id": "bf-1" }));
+}
+
+#[tokio::test]
+async fn cancel_completed_409() {
+    let app = app().await;
+    app.post(
+        OPERATOR,
+        START,
+        r#"{"source":"main","tables":["public.a","public.b"]}"#,
+    )
+    .await;
+    app.backfills.cancel("bf-1").await.unwrap();
+    app.backfills.fail("bf-2", "boom").await.unwrap();
+    for id in ["bf-1", "bf-2"] {
+        let reply = app
+            .post(OPERATOR, &format!("/api/v1/backfills/{id}/cancel"), "{}")
+            .await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{id}: {}", reply.body);
+        assert!(
+            reply.body["detail"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("backfill {id} cannot go")),
+            "{}",
+            reply.body
+        );
+    }
+    let reply = app
+        .post(OPERATOR, "/api/v1/backfills/bf-9/cancel", "{}")
+        .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    assert_eq!(reply.body["kind"], "backfill");
+    assert_eq!(reply.body["id"], "bf-9");
+}
+
+#[tokio::test]
+async fn list_filters_source_and_state() {
+    let app = app().await;
+    app.post(
+        OPERATOR,
+        START,
+        r#"{"source":"main","tables":["public.a","public.b"]}"#,
+    )
+    .await;
+    app.post(
+        OPERATOR,
+        START,
+        r#"{"source":"other","tables":["public.c"]}"#,
+    )
+    .await;
+    app.backfills.cancel("bf-2").await.unwrap();
+    app.backfills.start("bf-3", None).await.unwrap();
+
+    let ids = |reply: &common::Reply| -> Vec<String> {
+        reply
+            .body
+            .as_array()
+            .unwrap_or_else(|| panic!("{}", reply.body))
+            .iter()
+            .map(|b| b["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let all = app.get(VIEWER, START).await;
+    assert_eq!(ids(&all), ["bf-1", "bf-2", "bf-3"]);
+    let main = app.get(VIEWER, "/api/v1/backfills?source=main").await;
+    assert_eq!(ids(&main), ["bf-1", "bf-2"]);
+    let some = app
+        .get(VIEWER, "/api/v1/backfills?state=pending&state=running")
+        .await;
+    assert_eq!(ids(&some), ["bf-1", "bf-3"]);
+    let both = app
+        .get(VIEWER, "/api/v1/backfills?source=main&state=cancelled")
+        .await;
+    assert_eq!(ids(&both), ["bf-2"]);
+    let none = app.get(VIEWER, "/api/v1/backfills?state=failed").await;
+    assert_eq!(ids(&none), Vec::<String>::new());
+
+    for bad in ["?state=done", "?sources=main", "?source=nope"] {
+        let reply = app.get(VIEWER, &format!("{START}{bad}")).await;
+        let expected = match bad {
+            "?source=nope" => StatusCode::NOT_FOUND,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        assert_eq!(reply.status, expected, "{bad}: {}", reply.body);
+    }
+
+    let one = app.get(VIEWER, "/api/v1/backfills/bf-3").await;
+    assert_eq!(one.status, StatusCode::OK);
+    assert_eq!(one.body["state"], "running");
+    assert_eq!(one.body["source"], "other");
+    let missing = app.get(VIEWER, "/api/v1/backfills/bf-9").await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    // Reading is not audited.
+    assert_eq!(app.audit_rows().await.len(), 2);
+}
+
+#[tokio::test]
+async fn store_failure_part_way_names_the_created_ids_in_503_and_audit() {
+    let app = app_failing_create(2).await;
+    let reply = app
+        .post(
+            OPERATOR,
+            START,
+            r#"{"source":"main","tables":["public.a","public.b","public.c"]}"#,
+        )
+        .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    let detail = reply.body["detail"].as_str().unwrap();
+    assert!(detail.contains("bf-1"), "{detail}");
+    assert!(!detail.contains("db.internal"), "{detail}");
+    assert_eq!(app.backfills.list(None, &[]).await.unwrap().len(), 1);
+    let rows = app.audit_rows().await;
+    assert_eq!(rows[0].result, AuditResult::Error);
+    assert_eq!(rows[0].status, Some(503));
+    let audit_detail = rows[0].detail.as_deref().unwrap();
+    assert!(audit_detail.contains("bf-1"), "{audit_detail}");
+    // The ids are not in the params.
+    assert!(!rows[0].params.to_string().contains("bf-1"));
+}
+
+/// A backfill's SQL filter can hold row values: it is shown only with `data:read`, and the
+/// `x-walle-redacted` header names it otherwise. The audit log keeps it.
+#[tokio::test]
+async fn filter_shown_only_with_data_read() {
+    let app = app().await;
+    let started = app
+        .post(
+            OPERATOR,
+            START,
+            r#"{"source":"main","tables":["public.orders"],"filter":"email = 'ada@example.com'"}"#,
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::CREATED, "{}", started.body);
+    assert!(!started.body.to_string().contains("ada@example.com"));
+
+    for path in [START, "/api/v1/backfills/bf-1"] {
+        let redacted = app.get(VIEWER, path).await;
+        assert_eq!(redacted.status, StatusCode::OK, "{}", redacted.body);
+        assert!(
+            !redacted.body.to_string().contains("ada@example.com"),
+            "{path}: {}",
+            redacted.body
+        );
+        assert_eq!(redacted.headers["x-walle-redacted"], "filter", "{path}");
+
+        let shown = app.get(DATA_VIEWER, path).await;
+        assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+        let view = if shown.body.is_array() {
+            &shown.body[0]
+        } else {
+            &shown.body
+        };
+        assert_eq!(view["filter"], "email = 'ada@example.com'", "{path}");
+        assert!(shown.headers.get("x-walle-redacted").is_none(), "{path}");
+    }
+
+    // Without a filter, a data reader sees `null`; others see no field.
+    app.post(
+        OPERATOR,
+        START,
+        r#"{"source":"main","tables":["public.items"]}"#,
+    )
+    .await;
+    let shown = app.get(DATA_VIEWER, "/api/v1/backfills/bf-2").await;
+    assert_eq!(shown.body["filter"], serde_json::Value::Null);
+    assert!(shown.body.as_object().unwrap().contains_key("filter"));
+
+    let cancelled = app
+        .post(OPERATOR, "/api/v1/backfills/bf-1/cancel", "{}")
+        .await;
+    assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.body);
+    assert!(cancelled.body.get("filter").is_none(), "{}", cancelled.body);
+    assert_eq!(cancelled.headers["x-walle-redacted"], "filter");
+
+    let row = app
+        .audit_rows()
+        .await
+        .into_iter()
+        .rfind(|r| r.action == "start_backfill")
+        .unwrap();
+    assert_eq!(row.params["tables"], serde_json::json!(["public.orders"]));
+    assert_eq!(row.params["filter"], "email = 'ada@example.com'");
+}

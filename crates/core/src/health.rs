@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 type Components = Vec<(String, Arc<AtomicBool>)>;
 
@@ -83,7 +83,7 @@ impl ReadyFlag {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadinessReport {
     pub ready: bool,
     /// `run` has not registered every component yet.
@@ -92,7 +92,7 @@ pub struct ReadinessReport {
     pub components: Vec<ComponentStatus>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComponentStatus {
     pub name: String,
     pub ready: bool,

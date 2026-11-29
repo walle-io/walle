@@ -1,14 +1,16 @@
 //! `walle describe`: what a config would run (sources, pipelines and, with `--connect`, the
 //! published tables each pipeline selects).
 //!
-//! Nothing printed holds a secret: connection URLs lose their password and a sink's config is
-//! never shown (kind and delivery only). `--connect` reads `pg_publication_tables` and nothing
+//! Nothing printed holds a secret: connection URLs lose their password, a sink's config is
+//! never shown (kind and delivery only), and `filter` and `route` are shown as written, with
+//! their `${NAME}` references uninterpolated. `--connect` reads `pg_publication_tables` and nothing
 //! else.
 
-use std::collections::BTreeMap;
 use std::io::Write;
 
 use serde::Serialize;
+use walle_api::catalog::{Catalog, PipelineEntry, SourceEntry};
+pub use walle_api::catalog::{PipelineDescription, SourceDescription};
 use walle_core::Op;
 
 use crate::config::{
@@ -41,40 +43,6 @@ pub struct Description {
     pub pipelines: Vec<PipelineDescription>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct SourceDescription {
-    pub id: String,
-    /// Without its password.
-    pub connection: String,
-    pub publication: String,
-    pub slot: String,
-    pub initial_snapshot: bool,
-    /// `schema.table`, sorted; only with `--connect`.
-    pub published_tables: Option<Vec<String>>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PipelineDescription {
-    pub id: String,
-    pub source: String,
-    pub sink_kind: String,
-    pub delivery: String,
-    pub tables_include: Option<Vec<String>>,
-    pub tables_exclude: Vec<String>,
-    /// The ops that pass, the default set when `ops` is omitted.
-    pub ops: Vec<String>,
-    pub filter: Option<String>,
-    pub route: BTreeMap<String, String>,
-    /// One human line per column rule.
-    pub columns: Vec<String>,
-    /// One line.
-    pub on_failure: String,
-    pub on_transform_error: String,
-    pub initial_snapshot: bool,
-    /// The published tables of the source this pipeline selects; only with `--connect`.
-    pub selected_tables: Option<Vec<String>>,
-}
-
 /// Describe `config` and print it to `out`: text, or with `json` one JSON object. With `connect`,
 /// each source's published tables are read (read-only) and each pipeline's selection is
 /// computed from them.
@@ -89,9 +57,9 @@ pub async fn run_describe(
         add_tables(config, &mut description).await?;
     }
     let printed = if json {
-        serde_json::to_string_pretty(&description)
+        json_text(&description)
             .map_err(std::io::Error::other)
-            .and_then(|text| writeln!(out, "{text}"))
+            .and_then(|text| write!(out, "{text}"))
     } else {
         write!(out, "{}", render(&description))
     };
@@ -128,6 +96,51 @@ pub fn describe(config: &Config) -> Description {
     }
 }
 
+/// What `walle describe --json` prints for `description`: pretty JSON and a newline.
+fn json_text(description: &Description) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(description).map(|text| text + "\n")
+}
+
+/// The config digest of `config`: the blake3 hex hash of what offline `walle describe --json`
+/// prints for it (see [`walle_api::catalog::digest`]).
+pub fn digest(config: &Config) -> Result<String, String> {
+    let json =
+        json_text(&describe(config)).map_err(|e| format!("cannot encode the description: {e}"))?;
+    Ok(walle_api::catalog::digest(json.as_bytes()))
+}
+
+/// The API's view of `config`: the offline description, each pipeline's compiled transform, and
+/// the digest of what offline `walle describe --json` prints.
+pub fn catalog(config: &Config) -> Result<Catalog, String> {
+    let description = describe(config);
+    let json =
+        json_text(&description).map_err(|e| format!("cannot encode the description: {e}"))?;
+    let registry = default_sink_registry();
+    let sources = description
+        .sources
+        .into_iter()
+        .map(|description| SourceEntry { description })
+        .collect();
+    let pipelines = config
+        .pipelines
+        .iter()
+        .zip(description.pipelines)
+        .map(|(pipeline, description)| {
+            let transform = pipeline.compile_transform(&registry).map_err(|e| {
+                pipeline
+                    .interpolated
+                    .mask(format!("pipeline {}: {e}", pipeline.id))
+            })?;
+            Ok(PipelineEntry {
+                description,
+                exhausted_skip: pipeline.on_failure.exhausted == ExhaustedConfig::Skip,
+                transform: std::sync::Arc::new(transform),
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(Catalog::new(sources, pipelines, json.as_bytes()))
+}
+
 fn describe_pipeline(pipeline: &PipelineConfig) -> PipelineDescription {
     let ops = pipeline.ops.as_deref().unwrap_or(&DEFAULT_OPS);
     PipelineDescription {
@@ -138,8 +151,9 @@ fn describe_pipeline(pipeline: &PipelineConfig) -> PipelineDescription {
         tables_include: pipeline.tables.include.clone(),
         tables_exclude: pipeline.tables.exclude.clone(),
         ops: ops.iter().map(|op| op_name(*op).to_owned()).collect(),
-        filter: pipeline.filter.clone(),
-        route: pipeline.route.clone(),
+        // As written: a `${NAME}` interpolated into an expression may be a secret.
+        filter: pipeline.shown_filter().map(str::to_owned),
+        route: pipeline.shown_route().clone(),
         columns: pipeline
             .columns
             .iter()
@@ -437,5 +451,160 @@ pipelines:
         assert_eq!(pipeline["tables_include"], serde_json::Value::Null);
         assert_eq!(pipeline["ops"].as_array().unwrap().len(), 6);
         assert_eq!(pipeline["selected_tables"], serde_json::Value::Null);
+    }
+
+    /// A pipeline whose filter and route header interpolate `${SECRET_X}`.
+    const INTERPOLATED_YAML: &str = "\
+system_db: postgres://u@db:5432/walle
+sources:
+  - { id: s, kind: postgres, connection: 'postgres://r@src:5432/app', publication: p }
+pipelines:
+  - id: p1
+    source: s
+    sink: { kind: webhook, config: { url: 'http://x' } }
+    filter: \"op != '${SECRET_X}'\"
+    route: { headers: \"{'authorization': 'Bearer ${SECRET_X}'}\" }
+";
+
+    const SECRET_VALUE: &str = "s3cr3t-value";
+
+    fn load_interpolated(yaml: &str) -> Config {
+        Config::parse_with_env(yaml, |name| {
+            (name == "SECRET_X").then(|| SECRET_VALUE.to_owned())
+        })
+        .unwrap()
+    }
+
+    /// A transform that no longer compiles when the catalog is built (here: the filter text
+    /// replaced after load): the error shows the reference, never the value.
+    #[test]
+    fn catalog_error_never_quotes_an_interpolated_value() {
+        let mut config = load_interpolated(INTERPOLATED_YAML);
+        let broken = format!("op != '{SECRET_VALUE}' &&");
+        config.pipelines[0].filter = Some(broken.clone());
+        config.pipelines[0].written.as_mut().unwrap().filter = Some(broken);
+        let Err(err) = catalog(&config) else {
+            panic!("expected a compile error");
+        };
+        assert!(!err.contains(SECRET_VALUE), "{err}");
+        assert!(err.contains("${SECRET_X}"), "{err}");
+    }
+
+    /// `filter` and `route` are shown as written: `walle describe` (text and JSON) and the
+    /// digest's input keep `${SECRET_X}` and never hold its value.
+    #[tokio::test]
+    async fn describe_shows_expressions_uninterpolated() {
+        let config = load_interpolated(INTERPOLATED_YAML);
+        let digest_input = json_text(&describe(&config)).unwrap();
+        for out in [
+            text(&config, false).await,
+            text(&config, true).await,
+            digest_input,
+        ] {
+            assert!(!out.contains(SECRET_VALUE), "{out}");
+            assert!(out.contains("op != '${SECRET_X}'"), "{out}");
+            assert!(out.contains("Bearer ${SECRET_X}"), "{out}");
+        }
+        assert_eq!(
+            catalog(&config).unwrap().digest,
+            blake3::hash(text(&config, true).await.as_bytes())
+                .to_hex()
+                .to_string()
+        );
+    }
+
+    /// The worker's transform is compiled from the interpolated text: the change carries the
+    /// real header value.
+    #[test]
+    fn compiled_transform_uses_interpolated_value() {
+        let config = load_interpolated(INTERPOLATED_YAML);
+        let transform = std::sync::Arc::new(
+            config.pipelines[0]
+                .compile_transform(&default_sink_registry())
+                .unwrap(),
+        );
+        let out = match transform.runner().apply(walle_testkit::change("s", 1, 1)) {
+            walle_transform::Verdict::Deliver(change) => change,
+            other => panic!("{other:?}"),
+        };
+        let route = &out.route.as_deref().expect("routed").0;
+        assert_eq!(
+            route["headers"],
+            walle_core::RouteValue::Map(
+                [("authorization".to_owned(), format!("Bearer {SECRET_VALUE}"))].into()
+            )
+        );
+    }
+
+    /// The API's status routes serve the catalog built from a config with secrets in it, some
+    /// interpolated into CEL text.
+    #[tokio::test]
+    async fn responses_never_contain_secrets() {
+        use opentelemetry::metrics::MeterProvider as _;
+        let config = load_interpolated(
+            "\
+system_db: postgres://u@db:5432/walle
+sources:
+  - { id: s, kind: postgres, connection: 'postgres://r:pw-456@src:5432/app', publication: p }
+pipelines:
+  - id: p1
+    source: s
+    sink: { kind: webhook, config: { url: 'http://hook.example/x', headers: { authorization: 'Bearer secret-token-123' } } }
+    route: { headers: \"{'authorization': 'Bearer ${SECRET_X}'}\" }
+",
+        );
+        let state = walle_api::state::ApiState::new(
+            &walle_api::config::ApiConfig::default(),
+            catalog(&config).unwrap(),
+            walle_api::state::InstanceInfo::new("test", vec!["api".into()]),
+            opentelemetry::metrics::noop::NoopMeterProvider::new().meter("walle"),
+            walle_api::state::Stores {
+                audit: std::sync::Arc::new(walle_testkit::MemoryAudit::new()),
+                instances: std::sync::Arc::new(walle_testkit::MemoryInstances::new()),
+                log: std::sync::Arc::new(walle_testkit::MemoryLog::new(1)),
+                parking: std::sync::Arc::new(walle_testkit::MemoryParking::new()),
+                backfills: std::sync::Arc::new(walle_testkit::MemoryBackfills::new()),
+                schemas: std::sync::Arc::new(walle_testkit::MemorySchemaRegistry::new()),
+                controls: std::sync::Arc::new(walle_testkit::MemoryControls::new()),
+            },
+        )
+        .unwrap();
+        let bound = walle_api::server::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let server = walle_api::server::serve(bound, state);
+        for path in [
+            "/api/v1/sources",
+            "/api/v1/sources/s",
+            "/api/v1/pipelines",
+            "/api/v1/pipelines/p1",
+        ] {
+            let response = reqwest::get(format!("http://{}{path}", server.addr()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{path}");
+            let body = response.text().await.unwrap();
+            for secret in ["secret-token-123", "pw-456", "hook.example", SECRET_VALUE] {
+                assert!(!body.contains(secret), "{secret} in {path}: {body}");
+            }
+            // What is served: the connection without its password, the sink's kind.
+            if path.contains("sources") {
+                assert!(body.contains("postgres://r@src:5432/app"), "{path}: {body}");
+            } else {
+                assert!(body.contains("\"kind\":\"webhook\""), "{path}: {body}");
+                assert!(body.contains("Bearer ${SECRET_X}"), "{path}: {body}");
+            }
+        }
+        server.stop().await;
+    }
+
+    /// An operator reproduces the digest with `walle describe --json | b3sum`.
+    #[tokio::test]
+    async fn catalog_digest_hashes_describe_json_output() {
+        let config = load(SECRET_YAML);
+        let printed = text(&config, true).await;
+        assert!(printed.ends_with("}\n"), "{printed}");
+        let expected = blake3::hash(printed.as_bytes()).to_hex().to_string();
+        assert_eq!(catalog(&config).unwrap().digest, expected);
     }
 }

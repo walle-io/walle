@@ -439,6 +439,7 @@ async fn slot_stats_reports_lag_and_status() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert_eq!(stats.wal_status.as_deref(), Some("reserved"), "{stats:?}");
+    assert!(stats.active, "the reader holds its slot: {stats:?}");
 
     gate.add_permits(1_000_000);
     shutdown.cancel();

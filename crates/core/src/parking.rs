@@ -36,6 +36,64 @@ pub enum ParkedStatus {
     Dead,
 }
 
+/// What kind of failure parked an entry, or last failed its delivery (D9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    /// The sink said retrying could succeed.
+    Retryable,
+    /// The sink said retrying cannot succeed.
+    Fatal,
+    /// The pipeline's transform failed on the change.
+    Transform,
+    /// Not known: the entry never failed (parked behind its key's head, or never sent), or it
+    /// was stored before error kinds were recorded.
+    #[default]
+    Unknown,
+}
+
+impl ErrorKind {
+    /// The snake_case name, as stored and served.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Retryable => "retryable",
+            Self::Fatal => "fatal",
+            Self::Transform => "transform",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// The structured part of a parked entry's last error, kept beside its message so the kind and
+/// the sink's protocol status can be shown without the message, which may hold row values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ErrorInfo {
+    pub kind: ErrorKind,
+    /// The sink's protocol status, e.g. the webhook's HTTP status.
+    pub status: Option<u16>,
+}
+
+impl ErrorInfo {
+    /// The kind and status of a sink's error.
+    pub fn sink(error: &crate::sink::SinkError) -> Self {
+        Self {
+            kind: match error.class {
+                crate::sink::ErrorClass::Retryable => ErrorKind::Retryable,
+                crate::sink::ErrorClass::Fatal => ErrorKind::Fatal,
+            },
+            status: error.status,
+        }
+    }
+
+    /// A transform failure.
+    pub fn transform() -> Self {
+        Self {
+            kind: ErrorKind::Transform,
+            status: None,
+        }
+    }
+}
+
 /// An entry to park, as handed to [`ParkingStore::park`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewParked {
@@ -48,6 +106,9 @@ pub struct NewParked {
     /// Unix microseconds; `None` means due immediately.
     pub next_attempt_at: Option<i64>,
     pub last_error: Option<String>,
+    /// The kind and status of `last_error`; [`ErrorInfo::default`] (kind `unknown`) when there is
+    /// none.
+    pub error_info: ErrorInfo,
 }
 
 /// A stored entry.
@@ -63,6 +124,9 @@ pub struct Parked {
     pub attempts: u32,
     pub next_attempt_at: Option<i64>,
     pub last_error: Option<String>,
+    /// The kind and status of `last_error`. Kind `unknown` when the entry never failed, or was
+    /// stored before kinds were recorded.
+    pub error_info: ErrorInfo,
     /// The `now` passed to the `park` call that stored this entry.
     pub created_at: i64,
     /// When the entry became `Dead` (the `now` of the `park` that stored it dead, or of the
@@ -110,6 +174,9 @@ pub struct ParkedStats {
 pub struct ParkedFilter {
     pub status: Option<ParkedStatus>,
     pub partition: Option<u32>,
+    /// Only entries with an id greater than this (a page cursor: the last id of the previous
+    /// page).
+    pub after: Option<ParkedId>,
     pub limit: usize,
 }
 
@@ -202,10 +269,11 @@ pub trait ParkingStore: Send + Sync {
     /// The entry was delivered: remove it without a tombstone. Unknown `id` → `NotFound`.
     async fn delivered(&self, id: ParkedId) -> Result<(), ParkError>;
 
-    /// A delivery attempt failed at `now`: set `status`, `attempts`, `next_attempt_at` and
-    /// `last_error = Some(error)`. `dead_since` becomes `now` when the entry turns `Dead` (an
+    /// A delivery attempt failed at `now`: set `status`, `attempts`, `next_attempt_at`,
+    /// `last_error = Some(error)` and `error_info = info`. `dead_since` becomes `now` when the entry turns `Dead` (an
     /// entry already `Dead` keeps its `dead_since`) and `None` when `status` is `Retrying`.
     /// Unknown `id` → `NotFound`.
+    #[allow(clippy::too_many_arguments)]
     async fn failed(
         &self,
         id: ParkedId,
@@ -213,6 +281,7 @@ pub trait ParkingStore: Send + Sync {
         attempts: u32,
         next_attempt_at: Option<i64>,
         error: String,
+        info: ErrorInfo,
         now: i64,
     ) -> Result<(), ParkError>;
 
@@ -245,6 +314,10 @@ pub trait ParkingStore: Send + Sync {
     /// The pipeline's entries matching `filter`, in ascending `id` order, at most `filter.limit`.
     async fn list(&self, pipeline: &str, filter: ParkedFilter) -> Result<Vec<Parked>, ParkError>;
 
+    /// The entry `id` if it belongs to `pipeline`; `None` when it does not exist or belongs to
+    /// another pipeline.
+    async fn get(&self, pipeline: &str, id: ParkedId) -> Result<Option<Parked>, ParkError>;
+
     /// Make entries due now: set `status = Retrying`, `attempts = 0`, `next_attempt_at = now`,
     /// `dead_since = None`.
     /// `Some(ids)` targets those entries of the pipeline (any status; ids not in the pipeline are
@@ -262,6 +335,17 @@ pub trait ParkingStore: Send + Sync {
         &self,
         pipeline: &str,
         ids: &[ParkedId],
+        reason: &str,
+        now: i64,
+    ) -> Result<u64, ParkError>;
+
+    /// Delete every entry of the pipeline with `status` (any status when `None`) and tombstone
+    /// each with `reason` at `now`, as [`ParkingStore::remove`] does, without reading the
+    /// entries' payloads. Atomic. Returns the number deleted.
+    async fn remove_where(
+        &self,
+        pipeline: &str,
+        status: Option<ParkedStatus>,
         reason: &str,
         now: i64,
     ) -> Result<u64, ParkError>;

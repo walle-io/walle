@@ -71,6 +71,11 @@ async fn remove_tombstones_with_reason() {
 }
 
 #[tokio::test]
+async fn remove_where_tombstones_by_status() {
+    c::remove_where_tombstones_by_status(async || MemoryParking::new()).await;
+}
+
+#[tokio::test]
 async fn tombstone_is_listed() {
     c::tombstone_is_listed(async || MemoryParking::new()).await;
 }
@@ -113,4 +118,19 @@ async fn any_parked_reflects_entries() {
 #[tokio::test]
 async fn run_all() {
     c::run_all(async || MemoryParking::new()).await;
+}
+
+#[tokio::test]
+async fn get_returns_entry_of_pipeline_only() {
+    c::get_returns_entry_of_pipeline_only(async || MemoryParking::new()).await;
+}
+
+#[tokio::test]
+async fn list_after_cursor() {
+    c::list_after_cursor(async || MemoryParking::new()).await;
+}
+
+#[tokio::test]
+async fn error_kind_and_status_round_trip() {
+    c::error_kind_and_status_round_trip(async || MemoryParking::new()).await;
 }

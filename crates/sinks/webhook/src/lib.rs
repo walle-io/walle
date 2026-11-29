@@ -230,12 +230,14 @@ impl WebhookSink {
         if status.is_success() {
             Ok(())
         } else if is_retryable_status(status) {
-            Err(SinkError::retryable(format!("webhook returned {status}")))
+            Err(SinkError::retryable(format!("webhook returned {status}"))
+                .with_status(status.as_u16()))
         } else {
             let body = read_body_prefix(response).await;
-            Err(SinkError::fatal(format!(
-                "webhook returned {status}: {body}"
-            )))
+            Err(
+                SinkError::fatal(format!("webhook returned {status}: {body}"))
+                    .with_status(status.as_u16()),
+            )
         }
     }
 }

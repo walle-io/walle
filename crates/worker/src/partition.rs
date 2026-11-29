@@ -3,6 +3,13 @@
 //! retry path first, is what keeps a key's drained parked changes ahead of its newer log changes;
 //! `blocked_keys` is queried after the retry path of the same tick.
 //!
+//! **Pause.** The pipeline's [`PauseGate`] is checked at the top of every loop iteration, before
+//! the tick: between ticks no sink call, sink transaction or uncommitted batch is open, so every
+//! step of a tick (expiry, redelivery, the log read) waits for the resume. Under
+//! `at_least_once` the tick checks it again between the retry path and the log path, where
+//! nothing is open either, so a pause that arrives during a redelivery reads no log batch. A
+//! `discard: block` stall that holds a delivered batch waits with it.
+//!
 //! **Transform.** `wanted` drops the changes the table/op selection deselects. On the log path,
 //! [`PartitionWorker::prepare`] resolves every wanted change and runs the transform, giving each
 //! a [`Plan`] before delivery; only `Send` changes (transformed) go to the sink. Then, in log
@@ -31,9 +38,11 @@ use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 use walle_core::Change;
+use walle_core::control::PauseGate;
 use walle_core::log::{LogError, LogStore, Offset};
 use walle_core::parking::{
-    Blocking, NewParked, ParkError, Parked, ParkedStatus, ParkingStore, Tombstone, change_bytes,
+    Blocking, ErrorInfo, NewParked, ParkError, Parked, ParkedStatus, ParkingStore, Tombstone,
+    change_bytes,
 };
 use walle_core::schema::SchemaError;
 use walle_core::sink::{BatchOutcome, DeliveryGuarantee, ErrorClass, SinkError};
@@ -248,6 +257,8 @@ pub(crate) struct PartitionWorker {
     suppressed_transform_warnings: u64,
     /// Told once when this partition has its start offset.
     gate: Arc<StartGate>,
+    /// The pipeline's pause (D19), checked at the top of every loop iteration.
+    pause: PauseGate,
 }
 
 impl Drop for PartitionWorker {
@@ -271,6 +282,7 @@ impl PartitionWorker {
         jitter: Jitter,
         recorder: Recorder,
         gate: Arc<StartGate>,
+        pause: PauseGate,
     ) -> Self {
         let blocking = config.failure.exhausted.blocking();
         let runner = config.transform.runner();
@@ -299,6 +311,7 @@ impl PartitionWorker {
             last_transform_warning: None,
             suppressed_transform_warnings: 0,
             gate,
+            pause,
         }
     }
 
@@ -314,6 +327,11 @@ impl PartitionWorker {
         };
         self.gate.started();
         while !self.shutdown.is_cancelled() {
+            // The pause gate: between ticks, where nothing is in flight (see `Worker::with_pause`).
+            if self.pause.is_paused() {
+                self.paused().await;
+                continue;
+            }
             let result = match self.tick(&mut from).await {
                 Ok(Step::Busy) => Ok(()),
                 Ok(Step::Idle) => self.idle(from).await,
@@ -365,6 +383,11 @@ impl PartitionWorker {
         let retried = may_be_parked && self.retry_path(*from).await?;
         if probing {
             self.recorder.phase("retry", started.elapsed());
+        }
+        // A pause that arrived during the retry path: read nothing more this tick. Nothing is
+        // open here; the gate at the top of the loop waits for the resume.
+        if self.pause.is_paused() {
+            return Ok(Step::Busy);
         }
 
         if let Some(held) = self.held.take() {
@@ -544,7 +567,15 @@ impl PartitionWorker {
                             );
                             let written = self
                                 .parking
-                                .failed(entry.id, status, attempts, next, error.message, now)
+                                .failed(
+                                    entry.id,
+                                    status,
+                                    attempts,
+                                    next,
+                                    error.message.clone(),
+                                    ErrorInfo::sink(&error),
+                                    now,
+                                )
                                 .await;
                             (written, true)
                         }
@@ -628,6 +659,7 @@ impl PartitionWorker {
                             entry.attempts.saturating_add(1),
                             None,
                             error.to_string(),
+                            ErrorInfo::transform(),
                             now,
                         )
                         .await;
@@ -785,6 +817,7 @@ impl PartitionWorker {
                     status,
                     attempts: 1,
                     next_attempt_at: next,
+                    error_info: ErrorInfo::sink(&error),
                     last_error: Some(error.message),
                 });
             }
@@ -1207,6 +1240,7 @@ impl PartitionWorker {
         NewParked {
             status: ParkedStatus::Dead,
             last_error: Some(error.to_string()),
+            error_info: ErrorInfo::transform(),
             ..self.behind(w)
         }
     }
@@ -1234,6 +1268,7 @@ impl PartitionWorker {
             attempts: 0,
             next_attempt_at: None,
             last_error: None,
+            error_info: ErrorInfo::default(),
         }
     }
 
@@ -1499,6 +1534,17 @@ impl PartitionWorker {
         };
         self.recorder.phase("wait", started.elapsed());
         result
+    }
+
+    /// Wait out a pause: until the resume or shutdown. Nothing is read, delivered or parked, and
+    /// no transaction is open meanwhile.
+    async fn paused(&mut self) {
+        tracing::debug!(partition = self.partition, "paused");
+        let started = Instant::now();
+        self.pause.wait_resumed(&self.shutdown).await;
+        if !self.shutdown.is_cancelled() {
+            tracing::debug!(partition = self.partition, paused_for = ?started.elapsed(), "resumed");
+        }
     }
 
     /// Sleep while held back by `discard: block`: backoff, at most [`IDLE_WAIT`] and at most

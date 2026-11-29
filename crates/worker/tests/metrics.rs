@@ -378,6 +378,7 @@ async fn retries_counted() {
                 ParkedFilter {
                     status: None,
                     partition: None,
+                    after: None,
                     limit: 10,
                 },
             )
@@ -560,6 +561,7 @@ async fn discard_block_stall_counted_once_per_episode() {
             ParkedFilter {
                 status: None,
                 partition: None,
+                after: None,
                 limit: 10,
             },
         )

@@ -1,11 +1,14 @@
 #![doc = "walle core types and traits"]
 
+pub mod audit;
 mod b64;
 pub mod backfill;
 pub mod change;
+pub mod control;
 pub mod emit;
 mod group_key;
 pub mod health;
+pub mod instances;
 pub mod log;
 pub mod migrations;
 pub mod parking;

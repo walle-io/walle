@@ -214,6 +214,7 @@ impl KafkaTransactionalSink {
                     Some(Some(code)) => Err(SinkError {
                         class: admin_class(code),
                         message: format!("kafka metadata of {topic:?}: {code}"),
+                        status: None,
                     }),
                 }
             })
@@ -242,6 +243,7 @@ impl KafkaTransactionalSink {
                     return Err(SinkError {
                         class: admin_class(code),
                         message: format!("kafka create offsets topic {topic:?}: {code}"),
+                        status: None,
                     });
                 }
             }

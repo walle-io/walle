@@ -5,13 +5,13 @@
 //! wrapper. The commands only record intent in the system DB; the source's reader picks a backfill
 //! up (or stops a cancelled one) within a poll interval. Nothing here connects to the source.
 
-use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::Write;
 use std::time::{Duration, UNIX_EPOCH};
 
+use walle_api::ops::backfill as ops;
 use walle_core::SourceId;
-use walle_core::backfill::{Backfill, BackfillError, BackfillState, BackfillStore, NewBackfill};
+use walle_core::backfill::{Backfill, BackfillError, BackfillState, BackfillStore};
 use walle_log_sql::PgBackfills;
 
 use crate::config::Config;
@@ -85,42 +85,29 @@ impl From<StateArg> for BackfillState {
     }
 }
 
-/// What the commands need to know about a configured source.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SourceInfo {
-    pub id: String,
-    /// Ids of the pipelines reading the source.
-    pub pipelines: Vec<String>,
-}
+pub use ops::SourceInfo;
 
-impl SourceInfo {
-    pub fn from_config(config: &Config) -> Vec<SourceInfo> {
-        config
-            .sources
-            .iter()
-            .map(|s| SourceInfo {
-                id: s.id.clone(),
-                pipelines: config
-                    .pipelines
-                    .iter()
-                    .filter(|p| p.source == s.id)
-                    .map(|p| p.id.clone())
-                    .collect(),
-            })
-            .collect()
-    }
+/// The configured sources, each with the pipelines that read it.
+pub fn source_infos(config: &Config) -> Vec<SourceInfo> {
+    config
+        .sources
+        .iter()
+        .map(|s| SourceInfo {
+            id: s.id.clone(),
+            pipelines: config
+                .pipelines
+                .iter()
+                .filter(|p| p.source == s.id)
+                .map(|p| p.id.clone())
+                .collect(),
+        })
+        .collect()
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum BackfillCliError {
-    #[error("unknown source {0:?}")]
-    UnknownSource(String),
-    #[error("pipeline {pipeline:?} does not read source {source_id:?}")]
-    UnknownPipeline { pipeline: String, source_id: String },
-    #[error("table {0:?}: expected schema.table")]
-    BadTable(String),
-    #[error("table {0:?} is given more than once")]
-    DuplicateTable(String),
+    #[error(transparent)]
+    Op(#[from] ops::OpError),
     #[error(transparent)]
     Store(#[from] BackfillError),
     #[error("cannot write output: {0}")]
@@ -136,7 +123,7 @@ pub async fn connect_and_run_backfill(
     out: &mut dyn Write,
 ) -> Result<(), BackfillCliError> {
     let store = PgBackfills::connect(&config.system_db).await?;
-    run_backfill(&store, &SourceInfo::from_config(config), action, out).await
+    run_backfill(&store, &source_infos(config), action, out).await
 }
 
 /// Run `action` against `store`; `sources` are the configured sources.
@@ -153,40 +140,22 @@ pub async fn run_backfill(
             filter,
             pipeline,
         } => {
-            let info = sources
-                .iter()
-                .find(|s| s.id == source)
-                .ok_or_else(|| BackfillCliError::UnknownSource(source.clone()))?;
-            for p in &pipeline {
-                if !info.pipelines.contains(p) {
-                    return Err(BackfillCliError::UnknownPipeline {
-                        pipeline: p.clone(),
-                        source_id: source.clone(),
-                    });
-                }
-            }
             // All inputs are checked before the first backfill is created.
-            let mut seen = HashSet::new();
-            let mut parsed = Vec::with_capacity(table.len());
-            for t in &table {
-                let (namespace, name) = parse_table(t)?;
-                if !seen.insert((namespace, name)) {
-                    return Err(BackfillCliError::DuplicateTable(t.clone()));
-                }
-                parsed.push((namespace, name));
-            }
-            let pipelines = (!pipeline.is_empty()).then_some(pipeline.clone());
-            for (namespace, name) in parsed {
-                let created = store
-                    .create(NewBackfill {
-                        source_id: SourceId(source.clone()),
-                        namespace: namespace.to_owned(),
-                        table: name.to_owned(),
-                        filter: filter.clone(),
-                        pipelines: pipelines.clone(),
-                        initial: None,
-                    })
-                    .await?;
+            let plan = ops::plan_start(
+                sources,
+                &ops::StartRequest {
+                    source,
+                    tables: table,
+                    filter,
+                    pipelines: pipeline,
+                },
+            )?;
+            let (created, failure) = match ops::start(store, plan).await {
+                Ok(created) => (created, None),
+                Err(failed) => (failed.created, Some(failed.error)),
+            };
+            // The backfills created before a store failure are printed, then the error returned.
+            for created in created {
                 writeln!(
                     out,
                     "{}\t{}.{}\t{}",
@@ -195,6 +164,9 @@ pub async fn run_backfill(
                     created.table,
                     state_name(created.state)
                 )?;
+            }
+            if let Some(error) = failure {
+                return Err(error.into());
             }
         }
         BackfillAction::List {
@@ -205,7 +177,7 @@ pub async fn run_backfill(
             if let Some(source) = &source
                 && !sources.iter().any(|s| s.id == *source)
             {
-                return Err(BackfillCliError::UnknownSource(source.clone()));
+                return Err(ops::OpError::UnknownSource(source.clone()).into());
             }
             let states: Vec<BackfillState> = state.into_iter().map(Into::into).collect();
             let source_id = source.map(SourceId);
@@ -245,19 +217,6 @@ pub async fn run_backfill(
         }
     }
     Ok(())
-}
-
-/// `schema.table`, both parts non-empty and without further dots. Quoted identifiers are not
-/// supported: the names are matched against the catalog as given.
-fn parse_table(text: &str) -> Result<(&str, &str), BackfillCliError> {
-    match text.split_once('.') {
-        Some((namespace, table))
-            if !namespace.is_empty() && !table.is_empty() && !table.contains('.') =>
-        {
-            Ok((namespace, table))
-        }
-        _ => Err(BackfillCliError::BadTable(text.to_owned())),
-    }
 }
 
 fn state_name(state: BackfillState) -> &'static str {
@@ -358,7 +317,7 @@ fn to_json(b: &Backfill) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use walle_core::backfill::ChunkDone;
+    use walle_core::backfill::{self as ops_new, ChunkDone};
     use walle_testkit::MemoryBackfills;
 
     fn sources() -> Vec<SourceInfo> {
@@ -443,7 +402,7 @@ mod tests {
         };
         assert!(matches!(
             fails(&store, action).await,
-            BackfillCliError::UnknownSource(s) if s == "nope"
+            BackfillCliError::Op(ops::OpError::UnknownSource(s)) if s == "nope"
         ));
         assert!(store.list(None, &[]).await.unwrap().is_empty());
     }
@@ -461,7 +420,7 @@ mod tests {
             };
             assert!(matches!(
                 fails(&store, action).await,
-                BackfillCliError::UnknownPipeline { pipeline, .. } if pipeline == bad
+                BackfillCliError::Op(ops::OpError::UnknownPipeline { pipeline, .. }) if pipeline == bad
             ));
         }
         assert!(store.list(None, &[]).await.unwrap().is_empty());
@@ -473,13 +432,13 @@ mod tests {
         for bad in ["orders", ".orders", "public.", "a.b.c", ""] {
             let err = fails(&store, start(&["public.ok", bad])).await;
             assert!(
-                matches!(err, BackfillCliError::BadTable(t) if t == bad),
+                matches!(err, BackfillCliError::Op(ops::OpError::BadTable(t)) if t == bad),
                 "{bad}"
             );
         }
         assert!(matches!(
             fails(&store, start(&["public.a", "public.a"])).await,
-            BackfillCliError::DuplicateTable(_)
+            BackfillCliError::Op(ops::OpError::DuplicateTable(_))
         ));
         assert!(store.list(None, &[]).await.unwrap().is_empty());
     }
@@ -642,7 +601,84 @@ mod tests {
                 }
             )
             .await,
-            BackfillCliError::UnknownSource(_)
+            BackfillCliError::Op(ops::OpError::UnknownSource(_))
         ));
+    }
+
+    /// Fails the `n`th `create` (from 1) and delegates everything else.
+    struct FailingCreate {
+        inner: MemoryBackfills,
+        fail_on: usize,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl BackfillStore for FailingCreate {
+        async fn create(&self, new: ops_new::NewBackfill) -> Result<Backfill, BackfillError> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if n == self.fail_on {
+                return Err(BackfillError::Backend("boom".into()));
+            }
+            self.inner.create(new).await
+        }
+        async fn create_initial(
+            &self,
+            source: &SourceId,
+            initial: &str,
+            pipelines: Option<Vec<String>>,
+            tables: Vec<(String, String)>,
+        ) -> Result<Vec<Backfill>, BackfillError> {
+            self.inner
+                .create_initial(source, initial, pipelines, tables)
+                .await
+        }
+        async fn get(&self, id: &str) -> Result<Option<Backfill>, BackfillError> {
+            self.inner.get(id).await
+        }
+        async fn list(
+            &self,
+            source: Option<&SourceId>,
+            states: &[BackfillState],
+        ) -> Result<Vec<Backfill>, BackfillError> {
+            self.inner.list(source, states).await
+        }
+        async fn start(&self, id: &str, e: Option<u64>) -> Result<Backfill, BackfillError> {
+            self.inner.start(id, e).await
+        }
+        async fn chunk_done(&self, id: &str, d: ChunkDone) -> Result<Backfill, BackfillError> {
+            self.inner.chunk_done(id, d).await
+        }
+        async fn note_error(&self, id: &str, e: &str) -> Result<Backfill, BackfillError> {
+            self.inner.note_error(id, e).await
+        }
+        async fn fail(&self, id: &str, e: &str) -> Result<Backfill, BackfillError> {
+            self.inner.fail(id, e).await
+        }
+        async fn cancel(&self, id: &str) -> Result<Backfill, BackfillError> {
+            self.inner.cancel(id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn store_failure_part_way_prints_the_created_ones_then_errors() {
+        let store = FailingCreate {
+            inner: MemoryBackfills::new(),
+            fail_on: 2,
+            calls: 0.into(),
+        };
+        let mut out = Vec::new();
+        let err = run_backfill(
+            &store,
+            &sources(),
+            start(&["public.a", "public.b", "public.c"]),
+            &mut out,
+        )
+        .await
+        .expect_err("the second create fails");
+        assert!(matches!(
+            err,
+            BackfillCliError::Store(BackfillError::Backend(_))
+        ));
+        assert_eq!(String::from_utf8(out).unwrap(), "bf-1\tpublic.a\tpending\n");
     }
 }

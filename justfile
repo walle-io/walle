@@ -16,6 +16,10 @@ it:
 
 ci: fmt clippy test
 
+# Regenerates the committed openapi.json from the walle-api routes.
+openapi:
+    WALLE_BLESS_OPENAPI=1 cargo test -p walle-api openapi_json_is_current
+
 # Third-party license page for the binary (installs cargo-about if missing).
 licenses:
     command -v cargo-about >/dev/null || cargo install --locked cargo-about@0.9.3 --features cli
@@ -34,7 +38,7 @@ deny:
 docker:
     docker buildx build --load -t walle:dev .
 
-# Checks the image from `just docker`: runs as 65532, under 80 MB (measured 72.6 MB; the gate catches accidental bloat), config check, health exit code, and
+# Checks the image from `just docker`: runs as 65532, under 80 MB (measured 69.1 MB with the dist profile's one codegen unit; the gate catches accidental bloat), config check, health exit code, and
 # that the bookworm tarball binary runs on Debian.
 docker-smoke:
     docker run --rm walle:dev --version

@@ -61,7 +61,9 @@ use std::time::Instant;
 use tracing::Instrument as _;
 use walle_core::Change;
 use walle_core::log::Offset;
-use walle_core::parking::{Blocking, NewParked, ParkError, Parked, ParkedId, ParkedStatus};
+use walle_core::parking::{
+    Blocking, ErrorInfo, NewParked, ParkError, Parked, ParkedId, ParkedStatus,
+};
 use walle_core::sink::{
     ErrorClass, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
 };
@@ -749,7 +751,8 @@ impl PartitionWorker {
                     ParkedStatus::Dead,
                     entry.attempts.saturating_add(1),
                     None,
-                    error.message,
+                    error.message.clone(),
+                    ErrorInfo::sink(&error),
                     now,
                 )
                 .await;
@@ -1118,6 +1121,7 @@ impl PartitionWorker {
                     status: ParkedStatus::Dead,
                     attempts: 1,
                     next_attempt_at: None,
+                    error_info: ErrorInfo::sink(&error),
                     last_error: Some(error.message),
                 });
             } else if dead_keys.contains(&w.key) {

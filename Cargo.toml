@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/testkit", "crates/log-sql", "crates/telemetry", "crates/transform", "crates/worker", "crates/sinks/stdout", "crates/sinks/webhook", "crates/sinks/kafka", "crates/sources/postgres", "crates/bin/walle", "bench"]
+members = ["crates/core", "crates/testkit", "crates/log-sql", "crates/telemetry", "crates/transform", "crates/worker", "crates/sinks/stdout", "crates/sinks/webhook", "crates/sinks/kafka", "crates/sources/postgres", "crates/api", "crates/bin/walle", "bench"]
 
 [workspace.package]
 version = "0.0.1"
@@ -20,14 +20,17 @@ walle-source-postgres = { path = "crates/sources/postgres" }
 walle-worker = { path = "crates/worker" }
 walle-telemetry = { path = "crates/telemetry" }
 walle-transform = { path = "crates/transform" }
+walle-api = { path = "crates/api" }
 async-trait = "0.1.92"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-no-provider"] }
 opentelemetry = "0.33.1"
 opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio", "metrics", "trace"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "http-proto", "reqwest-blocking-client", "reqwest-rustls", "tls-aws-lc", "tls-webpki-roots", "metrics", "trace"] }
 opentelemetry-prometheus = "0.33.1"
 prometheus = { version = "0.14.0", default-features = false }
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
+argon2 = "0.6.0"
 base64 = "0.23.1"
 blake3 = "1.8.7"
 bytes = "1.12.2"
@@ -38,12 +41,17 @@ clap = { version = "4.6.9", features = ["derive", "env"] }
 etl = { git = "https://github.com/supabase/etl", rev = "bb1eec6342d4a7437c74d5fe26c0f994b7ab6a0d" }
 etl-postgres = { git = "https://github.com/supabase/etl", rev = "bb1eec6342d4a7437c74d5fe26c0f994b7ab6a0d", default-features = false }
 futures = "0.3.34"
+getrandom = "0.4.3"
+governor = "0.10.4"
 humantime = "2.3.0"
+ipnet = { version = "2.12.2", features = ["serde"] }
 hdrhistogram = { version = "7.5.4", default-features = false }
 percent-encoding = "2.3.2"
 proptest = "1.12.0"
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
 rdkafka = { version = "0.40.0", default-features = false, features = ["tokio", "libz-static", "ssl-vendored", "zstd"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde-saphyr = "2.2.0"
 serde_json = "1.0.154"
@@ -51,12 +59,17 @@ sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "r
 testcontainers = "0.28.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "signal", "time"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
 tokio-util = "0.7.20"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 url = "2.5.9"
 wiremock = "0.6.5"
-uuid = { version = "1.17.0", default-features = false }
+uuid = { version = "1.17.0", default-features = false, features = ["v7"] }
+utoipa = { version = "6.0.0", features = ["macros", "preserve_order"] }
+utoipa-axum = "0.3.0"
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
+tower-http = { version = "0.7.1", features = ["trace", "request-id", "sensitive-headers", "limit", "timeout", "cors"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -76,3 +89,6 @@ sqlx-postgres = { git = "https://github.com/supabase/sqlx", rev = "ce568ad909111
 inherits = "release"
 lto = "thin"
 strip = "symbols"
+# One codegen unit: a 20 % smaller binary (Linux image build: 45.5 to 36.0 MB) for about 10 % more
+# build time (macOS arm64 cold build: 120 to 132 s). Not `panic = "abort"`: unwinding is relied on.
+codegen-units = 1

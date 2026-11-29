@@ -13,6 +13,15 @@ dc "$@" up -d --wait --wait-timeout 120
 curl -fsS 127.0.0.1:9464/readyz >/dev/null
 echo "smoke: readyz ok"
 
+# The management API: the demo token from docker-compose.yml lists the pipelines; no token is 401.
+token="${WALLE_API_TOKEN:-walle.demo.IWtyXh4SvBHwnR30IMlx7XLTHglNqbkFr2MzmNYmyeQ}"
+pipelines=$(curl -fsS -H "authorization: Bearer $token" 127.0.0.1:8464/api/v1/pipelines)
+grep -q '"id":"orders-to-hook"' <<<"$pipelines" \
+  || { echo "smoke: GET /api/v1/pipelines lacks orders-to-hook: $pipelines" >&2; exit 1; }
+status=$(curl -sS -o /dev/null -w '%{http_code}' 127.0.0.1:8464/api/v1/pipelines)
+[ "$status" = 401 ] || { echo "smoke: GET /api/v1/pipelines without a token gave $status" >&2; exit 1; }
+echo "smoke: api ok"
+
 id=$(date +%s)
 dc "$@" exec -T postgres psql -U postgres -d app -v ON_ERROR_STOP=1 \
   -c "insert into public.orders values ($id, 'new', 9.5)"

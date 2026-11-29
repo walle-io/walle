@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
+use std::ops::Bound;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::sync::Mutex;
 use walle_core::parking::{
-    Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStats, ParkedStatus,
-    ParkedUsage, ParkingStore, PendingRedelivery, Tombstone, change_bytes,
+    Blocking, ErrorInfo, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStats,
+    ParkedStatus, ParkedUsage, ParkingStore, PendingRedelivery, Tombstone, change_bytes,
 };
 
 /// In-memory `ParkingStore` for tests. Not durable.
@@ -147,6 +148,7 @@ impl ParkingStore for MemoryParking {
                     attempts: n.attempts,
                     next_attempt_at: n.next_attempt_at,
                     last_error: n.last_error,
+                    error_info: n.error_info,
                     created_at: now,
                     dead_since: (n.status == ParkedStatus::Dead).then_some(now),
                     bytes,
@@ -239,6 +241,7 @@ impl ParkingStore for MemoryParking {
         attempts: u32,
         next_attempt_at: Option<i64>,
         error: String,
+        info: ErrorInfo,
         now: i64,
     ) -> Result<(), ParkError> {
         let mut state = self.state.lock().await;
@@ -254,6 +257,7 @@ impl ParkingStore for MemoryParking {
         e.attempts = attempts;
         e.next_attempt_at = next_attempt_at;
         e.last_error = Some(error);
+        e.error_info = info;
         Ok(())
     }
 
@@ -306,7 +310,11 @@ impl ParkingStore for MemoryParking {
         let state = self.state.lock().await;
         Ok(state
             .entries
-            .values()
+            .range((
+                filter.after.map_or(Bound::Unbounded, Bound::Excluded),
+                Bound::Unbounded,
+            ))
+            .map(|(_, e)| e)
             .filter(|e| {
                 e.pipeline == pipeline
                     && filter.status.is_none_or(|s| e.status == s)
@@ -315,6 +323,15 @@ impl ParkingStore for MemoryParking {
             .take(filter.limit)
             .cloned()
             .collect())
+    }
+
+    async fn get(&self, pipeline: &str, id: ParkedId) -> Result<Option<Parked>, ParkError> {
+        let state = self.state.lock().await;
+        Ok(state
+            .entries
+            .get(&id)
+            .filter(|e| e.pipeline == pipeline)
+            .cloned())
     }
 
     async fn retry_now(
@@ -354,6 +371,23 @@ impl ParkingStore for MemoryParking {
             .entries
             .values()
             .filter(|e| e.pipeline == pipeline && ids.contains(&e.id))
+            .map(|e| e.id)
+            .collect();
+        Ok(state.delete(victims, reason, now))
+    }
+
+    async fn remove_where(
+        &self,
+        pipeline: &str,
+        status: Option<ParkedStatus>,
+        reason: &str,
+        now: i64,
+    ) -> Result<u64, ParkError> {
+        let mut state = self.state.lock().await;
+        let victims = state
+            .entries
+            .values()
+            .filter(|e| e.pipeline == pipeline && status.is_none_or(|s| e.status == s))
             .map(|e| e.id)
             .collect();
         Ok(state.delete(victims, reason, now))

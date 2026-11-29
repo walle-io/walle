@@ -3,12 +3,14 @@
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytesize::ByteSize;
 use serde::{Deserialize, Deserializer};
-use walle_core::Op;
+use walle_api::config::ApiConfig;
 use walle_core::sink::{DeliveryGuarantee, SinkRegistry};
+use walle_core::{Op, RouteField};
 use walle_source_postgres::{BackfillConfig, PostgresSourceConfig};
 use walle_telemetry::TelemetryConfig;
 use walle_transform::{
@@ -16,9 +18,11 @@ use walle_transform::{
 };
 use walle_worker::{Discard, Exhausted, FailurePolicy, ParkLimits, RetryPolicy};
 
+use crate::redact::redact_url;
 use crate::registry::default_sink_registry;
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// `Debug` is redacting: see the impl.
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// walle's own Postgres: etl state and the log.
@@ -33,9 +37,12 @@ pub struct Config {
     #[serde(default)]
     pub telemetry: Option<TelemetryConfig>,
     /// The internal admin listener: `/livez`, `/readyz` and, with `telemetry.prometheus`,
-    /// `/metrics`. The key `api` is reserved for a future public listener.
+    /// `/metrics`.
     #[serde(default)]
     pub admin: AdminConfig,
+    /// The management API. Omitted: no API listener, whatever the roles.
+    #[serde(default)]
+    pub api: Option<ApiConfig>,
     /// How long a stop (SIGTERM or SIGINT) may take before the process exits with status 1.
     /// 1s to 10min.
     #[serde(default = "default_shutdown_timeout", deserialize_with = "duration")]
@@ -48,6 +55,9 @@ pub struct Config {
     /// variable `WALLE_SYSTEM_DB_MIGRATIONS` (set and non-empty) overrides it.
     #[serde(default)]
     pub system_db_migrations: SystemDbMigrations,
+    /// The `${NAME}` values interpolated into this config, masked in its errors.
+    #[serde(skip)]
+    pub interpolated: Arc<Interpolated>,
 }
 
 /// `system_db_migrations`: see [`Config::system_db_migrations`].
@@ -110,6 +120,10 @@ pub struct SystemDbPoolConfig {
     /// `log.partitions + 8` (measured, see `reader`).
     #[serde(default)]
     pub worker: Option<u32>,
+    /// The management API's queries, its heartbeat, rate sampler and audit writes, and one tail
+    /// reader per partition. Omitted: `log.partitions + 4`.
+    #[serde(default)]
+    pub api: Option<u32>,
 }
 
 impl SystemDbPoolConfig {
@@ -125,8 +139,17 @@ impl SystemDbPoolConfig {
         self.worker.unwrap_or_else(|| partitions.saturating_add(8))
     }
 
+    /// The API pool's `max_connections` for a log with `partitions` partitions.
+    pub fn api_size(&self, partitions: u32) -> u32 {
+        self.api.unwrap_or_else(|| partitions.saturating_add(4))
+    }
+
     fn validate(&self) -> Result<(), String> {
-        for (name, size) in [("reader", self.reader), ("worker", self.worker)] {
+        for (name, size) in [
+            ("reader", self.reader),
+            ("worker", self.worker),
+            ("api", self.api),
+        ] {
             if let Some(size) = size
                 && !(1..=Self::MAX_SIZE).contains(&size)
             {
@@ -161,7 +184,8 @@ impl Default for LogConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// `Debug` is redacting: see the impl.
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceConfig {
     /// Also names the etl pipeline (and so the replication slot); keep it stable.
@@ -309,7 +333,8 @@ impl MemoryBackpressureConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// `Debug` is redacting: see the impl.
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PipelineConfig {
     pub id: String,
@@ -341,9 +366,115 @@ pub struct PipelineConfig {
     /// What a filter, route or column error does to the change. Omitted: `dead`.
     #[serde(default)]
     pub on_transform_error: OnTransformError,
+    /// `filter` and `route` as written in the file, before `${NAME}` interpolation; `None` for a
+    /// pipeline not loaded from YAML (nothing was interpolated). See [`Written`].
+    #[serde(skip)]
+    pub written: Option<Written>,
+    /// The config's interpolated values (see [`Config::interpolated`]), so an error building
+    /// this pipeline's sink or transform can be masked.
+    #[serde(skip)]
+    pub interpolated: Arc<Interpolated>,
+}
+
+/// A pipeline's CEL text as written, before `${NAME}` interpolation. `filter` and `route` are
+/// compiled interpolated, but shown (by `walle describe`, the API's catalog and the config
+/// digest) and quoted in compile errors as written, so a secret interpolated into an expression
+/// (e.g. a `route.headers` bearer token) is never shown.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Written {
+    pub filter: Option<String>,
+    pub route: BTreeMap<String, String>,
+}
+
+impl Written {
+    /// The written `filter` and `route` of every pipeline in the uninterpolated config `tree`,
+    /// in order.
+    fn of_pipelines(tree: &serde_json::Value) -> Vec<Self> {
+        let Some(pipelines) = tree.get("pipelines").and_then(|p| p.as_array()) else {
+            return Vec::new();
+        };
+        pipelines
+            .iter()
+            .map(|pipeline| Written {
+                filter: pipeline
+                    .get("filter")
+                    .and_then(|f| f.as_str())
+                    .map(str::to_owned),
+                route: pipeline
+                    .get("route")
+                    .and_then(|r| r.as_object())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(name, src)| Some((name.clone(), src.as_str()?.to_owned())))
+                    .collect(),
+            })
+            .collect()
+    }
 }
 
 impl PipelineConfig {
+    /// `filter` as shown: as written, `${NAME}` references intact.
+    pub fn shown_filter(&self) -> Option<&str> {
+        match &self.written {
+            Some(written) => written.filter.as_deref(),
+            None => self.filter.as_deref(),
+        }
+    }
+
+    /// `route` as shown: as written, `${NAME}` references intact.
+    pub fn shown_route(&self) -> &BTreeMap<String, String> {
+        match &self.written {
+            Some(written) => &written.route,
+            None => &self.route,
+        }
+    }
+
+    /// The message of `error` that is safe to show. When the failing expression had a
+    /// `${NAME}` interpolated, the compiler's message can quote the value (the whole text, or a
+    /// token of it), so the message is that of compiling the expression as written instead or,
+    /// when that compiles, one naming the references.
+    fn shown_message(&self, error: &CompileError, route_fields: &[RouteField]) -> String {
+        let Some(written) = &self.written else {
+            return error.message.clone();
+        };
+        let mut single = TransformConfig::default();
+        let (used, shown) = match error.field.strip_prefix("route.") {
+            Some(name) => {
+                let shown = written.route.get(name);
+                if let Some(shown) = shown {
+                    single.route.insert(name.to_owned(), shown.clone());
+                }
+                (self.route.get(name), shown)
+            }
+            None if error.field == "filter" => {
+                single.filter = written.filter.clone();
+                (self.filter.as_ref(), written.filter.as_ref())
+            }
+            None => return error.message.clone(),
+        };
+        let (Some(used), Some(shown)) = (used, shown) else {
+            return error.message.clone();
+        };
+        if used == shown {
+            return error.message.clone();
+        }
+        match Transform::compile(&single, route_fields) {
+            Err(as_written) if as_written.field == error.field => as_written.message,
+            _ => {
+                let names = std::cell::RefCell::new(Vec::new());
+                let _ = interpolate(shown, &|name: &str| {
+                    names.borrow_mut().push(format!("${{{name}}}"));
+                    Some(String::new())
+                });
+                format!(
+                    "does not compile once {} is interpolated (the compiler's message is not \
+                     shown: it would quote the value)",
+                    names.into_inner().join(", ")
+                )
+            }
+        }
+    }
+
     /// The pipeline's transform fields, as the transform crate takes them.
     pub fn transform_config(&self) -> TransformConfig {
         TransformConfig {
@@ -357,14 +488,18 @@ impl PipelineConfig {
     }
 
     /// Compile the transform against the route fields `registry` declares for the sink kind (a
-    /// kind it does not know declares none). An error on an expression always quotes it.
+    /// kind it does not know declares none). An error on an expression always quotes it, as
+    /// written: never an interpolated value.
     pub fn compile_transform(&self, registry: &SinkRegistry) -> Result<Transform, CompileError> {
         let route_fields = registry.route_fields(&self.sink.kind).unwrap_or(&[]);
         Transform::compile(&self.transform_config(), route_fields).map_err(|mut error| {
+            error.message = self.shown_message(&error, route_fields);
             let expression = match error.field.strip_prefix("route.") {
-                Some(name) if route_fields.iter().any(|f| f.name == name) => self.route.get(name),
+                Some(name) if route_fields.iter().any(|f| f.name == name) => {
+                    self.shown_route().get(name).map(String::as_str)
+                }
                 Some(_) => None,
-                None => self.filter.as_ref().filter(|_| error.field == "filter"),
+                None => self.shown_filter().filter(|_| error.field == "filter"),
             };
             if let Some(src) = expression {
                 let quoted = format!("`{src}`");
@@ -549,7 +684,8 @@ fn optional_duration<'de, D: Deserializer<'de>>(
         .transpose()
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// `Debug` is redacting: see the impl.
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SinkConfig {
     pub kind: String,
@@ -602,20 +738,53 @@ impl Config {
     ) -> Result<Config, ConfigError> {
         let mut tree: serde_json::Value =
             serde_saphyr::from_str(yaml).map_err(|e| ConfigError::Parse(e.to_string()))?;
-        interpolate_tree(&mut tree, &env)?;
+        let written = Written::of_pipelines(&tree);
+        let interpolated = std::cell::RefCell::new(Vec::new());
+        interpolate_tree(&mut tree, &|name: &str| {
+            let value = env(name);
+            if let Some(value) = &value {
+                interpolated
+                    .borrow_mut()
+                    .push((name.to_owned(), value.clone()));
+            }
+            value
+        })?;
+        let interpolated = Arc::new(Interpolated(interpolated.into_inner()));
+        Self::from_interpolated(tree, written, &env, &interpolated)
+            .map_err(|e| interpolated.mask_error(e))
+    }
+
+    /// The rest of [`Self::parse_with_env`], on the interpolated `tree`: every error it returns
+    /// is masked by the caller, since any of them can quote an interpolated value.
+    fn from_interpolated(
+        tree: serde_json::Value,
+        written: Vec<Written>,
+        env: &impl Fn(&str) -> Option<String>,
+        interpolated: &Arc<Interpolated>,
+    ) -> Result<Config, ConfigError> {
         let mut config: Config =
             serde_json::from_value(tree).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        config.interpolated = Arc::clone(interpolated);
+        for (pipeline, written) in config.pipelines.iter_mut().zip(written) {
+            pipeline.written = Some(written);
+            pipeline.interpolated = Arc::clone(interpolated);
+        }
         if let Some(value) = env(SystemDbMigrations::ENV).filter(|v| !v.is_empty()) {
             config.system_db_migrations = match value.as_str() {
                 "auto" => SystemDbMigrations::Auto,
                 "verify" => SystemDbMigrations::Verify,
                 _ => {
+                    // The variable is named, its value not echoed.
                     return Err(ConfigError::Invalid(format!(
-                        "{} must be auto or verify, got {value}",
+                        "{} must be auto or verify",
                         SystemDbMigrations::ENV
                     )));
                 }
             };
+        }
+        if let Some(api) = &mut config.api {
+            api.apply_env(env)
+                .map_err(|e| ConfigError::Invalid(e.to_string()))?;
         }
         config.validate(&default_sink_registry())?;
         Ok(config)
@@ -628,6 +797,11 @@ impl Config {
         }
         if let Err(why) = self.system_db_pool.validate() {
             return invalid(why);
+        }
+        if let Some(api) = &self.api
+            && let Err(why) = api.validate()
+        {
+            return invalid(why.to_string());
         }
         if let Some(telemetry) = &self.telemetry
             && let Err(why) = telemetry.validate()
@@ -748,6 +922,178 @@ fn interpolate_tree(
     Ok(())
 }
 
+// `Debug` of the config never holds a secret: connection strings without their password
+// (`redact_url`), no sink config (it holds URLs, headers and passwords), `filter` and `route` as
+// written. An interpolated value elsewhere (an id, a path) is not a secret by convention.
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("system_db", &redact_url(&self.system_db))
+            .field("log", &self.log)
+            .field("sources", &self.sources)
+            .field("pipelines", &self.pipelines)
+            .field("telemetry", &self.telemetry)
+            .field("admin", &self.admin)
+            .field("api", &self.api)
+            .field("shutdown_timeout", &self.shutdown_timeout)
+            .field("system_db_pool", &self.system_db_pool)
+            .field("system_db_migrations", &self.system_db_migrations)
+            .field("interpolated", &self.interpolated)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for SourceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceConfig")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("connection", &redact_url(&self.connection))
+            .field("publication", &self.publication)
+            .field("memory_backpressure", &self.memory_backpressure)
+            .field("batch_max_fill", &self.batch_max_fill)
+            .field("max_in_flight_batches", &self.max_in_flight_batches)
+            .field("initial_snapshot", &self.initial_snapshot)
+            .field("backfill", &self.backfill)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for PipelineConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipelineConfig")
+            .field("id", &self.id)
+            .field("source", &self.source)
+            .field("sink", &self.sink)
+            .field("on_failure", &self.on_failure)
+            .field("initial_snapshot", &self.initial_snapshot)
+            .field("tables", &self.tables)
+            .field("ops", &self.ops)
+            .field("filter", &self.shown_filter())
+            .field("columns", &self.columns)
+            .field("route", self.shown_route())
+            .field("on_transform_error", &self.on_transform_error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for SinkConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SinkConfig")
+            .field("kind", &self.kind)
+            .field("config", &format_args!("<redacted>"))
+            .field("delivery", &self.delivery)
+            .finish()
+    }
+}
+
+/// The `${NAME}` values interpolated into a config, as `(name, value)`. An error raised once
+/// they are interpolated (parsing a field, validating it, building a sink or transform from it)
+/// can quote a value, which can be a secret: [`Interpolated::mask`] shows the reference instead.
+/// `Debug` names the references only.
+#[derive(Clone, Default, PartialEq)]
+pub struct Interpolated(Vec<(String, String)>);
+
+impl std::fmt::Debug for Interpolated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(name, _)| name))
+            .finish()
+    }
+}
+
+impl Interpolated {
+    /// A value at least this long (in characters) is masked wherever it occurs; a shorter one
+    /// wherever it is a whole token (see [`Self::mask`]).
+    const MASK_ANYWHERE: usize = 8;
+
+    /// `message` with every interpolated value replaced by its `${NAME}` reference, in one pass
+    /// (a reference put in is never matched again; of values matching at one place, the longest
+    /// wins). Each value is matched as written, `{:?}`-escaped and percent-encoded (`%20` and
+    /// form `+` for a space), since a parser, a `{:?}` or a URL library may echo any of these.
+    ///
+    /// A value of [`Self::MASK_ANYWHERE`] characters or more is masked wherever it occurs. A
+    /// shorter one is masked wherever it is a whole token: not preceded or followed by
+    /// `[A-Za-z0-9_]` (a value that starts or ends with another character needs no boundary on
+    /// that side), so `abc123` in `http://u:abc123@h` and `5432` in `:5432/` are masked, while
+    /// `5432` in `x5432y` is not. Even a 1 to 3 character value is masked this way: a short
+    /// secret is still a secret, so this can garble a message (`expected ${ON}`), which is
+    /// preferred to showing the value.
+    pub fn mask(&self, message: impl Into<String>) -> String {
+        let message = message.into();
+        let patterns = self.patterns();
+        if patterns.is_empty() {
+            return message;
+        }
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let mut out = String::with_capacity(message.len());
+        let mut i = 0;
+        'scan: while i < message.len() {
+            let rest = &message[i..];
+            for (form, reference, anywhere) in &patterns {
+                if !rest.starts_with(form.as_str()) {
+                    continue;
+                }
+                let end = i + form.len();
+                if !anywhere {
+                    let before = message[..i].chars().next_back();
+                    let after = message[end..].chars().next();
+                    let starts_word = form.chars().next().is_some_and(word);
+                    let ends_word = form.chars().next_back().is_some_and(word);
+                    if (starts_word && before.is_some_and(word))
+                        || (ends_word && after.is_some_and(word))
+                    {
+                        continue;
+                    }
+                }
+                out.push_str(reference);
+                i = end;
+                continue 'scan;
+            }
+            let c = rest.chars().next().expect("i is on a char boundary");
+            out.push(c);
+            i += c.len_utf8();
+        }
+        out
+    }
+
+    /// Every form of every value, `(form, reference, masked anywhere)`, longest form first.
+    fn patterns(&self) -> Vec<(String, String, bool)> {
+        use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+        let mut patterns = Vec::new();
+        for (name, value) in self.0.iter().filter(|(_, value)| !value.is_empty()) {
+            let reference = format!("${{{name}}}");
+            let anywhere = value.chars().count() >= Self::MASK_ANYWHERE;
+            let quoted = format!("{value:?}");
+            let mut forms = vec![
+                value.clone(),
+                quoted[1..quoted.len() - 1].to_owned(),
+                utf8_percent_encode(value, NON_ALPHANUMERIC).to_string(),
+                url::form_urlencoded::byte_serialize(value.as_bytes()).collect(),
+            ];
+            forms.sort();
+            forms.dedup();
+            patterns.extend(
+                forms
+                    .into_iter()
+                    .map(|form| (form, reference.clone(), anywhere)),
+            );
+        }
+        patterns.sort_by_key(|(form, _, _)| std::cmp::Reverse(form.len()));
+        patterns
+    }
+
+    /// `error` with its message masked; [`ConfigError::MissingEnv`] names no value.
+    fn mask_error(&self, error: ConfigError) -> ConfigError {
+        match error {
+            ConfigError::Parse(message) => ConfigError::Parse(self.mask(message)),
+            ConfigError::Invalid(message) => ConfigError::Invalid(self.mask(message)),
+            other => other,
+        }
+    }
+}
+
 /// Replace every `${NAME}` (`NAME` = `[A-Za-z_][A-Za-z0-9_]*`) with its value. Any other `$`,
 /// including a `${` that is not a well-formed reference, is kept as is.
 fn interpolate(s: &str, env: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigError> {
@@ -843,6 +1189,144 @@ pipelines:
         assert_eq!(config.pipelines[0].sink.config["cost"], "$5 and $$ and ${");
     }
 
+    /// A field that does not parse once `${NAME}` is interpolated: the parser's message quotes
+    /// the value as the reference instead (`route` given a string, an unknown variant).
+    #[test]
+    fn parse_error_never_quotes_an_interpolated_value() {
+        for (fields, want) in [
+            (
+                "    route: \"Bearer ${TOKEN}\"\n",
+                "invalid type: string \"Bearer ${TOKEN}\"",
+            ),
+            (
+                "    on_transform_error: \"${TOKEN}\"\n",
+                "unknown variant `${TOKEN}`",
+            ),
+        ] {
+            let err = Config::parse_with_env(&with_pipeline_fields(fields), |name| {
+                (name == "TOKEN").then(|| "tok-SECRET-\"123".to_owned())
+            })
+            .unwrap_err();
+            assert!(matches!(err, ConfigError::Parse(_)), "{err}");
+            let err = err.to_string();
+            assert!(!err.contains("SECRET"), "{err}");
+            assert!(err.contains(want), "{err}");
+        }
+    }
+
+    /// A validation error on an interpolated value shows the reference; `Debug` of the config
+    /// names the references only.
+    #[test]
+    fn validate_error_and_debug_never_show_an_interpolated_value() {
+        let yaml = MINIMAL.replace("id: main,", "id: \"${TOKEN}\",");
+        let err = Config::parse_with_env(&yaml, |name| {
+            (name == "TOKEN").then(|| "tok-SECRET-123".to_owned())
+        })
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err}");
+        let err = err.to_string();
+        assert!(!err.contains("SECRET"), "{err}");
+        assert!(err.contains("\"${TOKEN}\""), "{err}");
+
+        let yaml = with_pipeline_fields("    filter: \"op != '${TOKEN}'\"\n");
+        let config = Config::parse_with_env(&yaml, |name| {
+            (name == "TOKEN").then(|| "tok-SECRET-123".to_owned())
+        })
+        .unwrap();
+        assert_eq!(format!("{:?}", config.interpolated), "[\"TOKEN\"]");
+        let transform = config.pipelines[0]
+            .compile_transform(&default_sink_registry())
+            .unwrap();
+        let debug = format!("{transform:?}");
+        assert!(!debug.contains("SECRET"), "{debug}");
+    }
+
+    /// A value of 8 characters or more is masked wherever it occurs; a shorter one wherever it
+    /// is a whole token (not inside a longer word), quoted or not.
+    #[test]
+    fn mask_short_values_as_whole_tokens() {
+        let interpolated = Interpolated(vec![
+            ("PORT".into(), "5432".into()),
+            ("ON".into(), "true".into()),
+            ("PW".into(), "abc123".into()),
+            ("LONG".into(), "longer-secret".into()),
+        ]);
+        for (message, want) in [
+            ("http://u:abc123@h", "http://u:${PW}@h"),
+            ("?k=abc123", "?k=${PW}"),
+            ("abc123", "${PW}"),
+            ("x5432y and xabc123", "x5432y and xabc123"),
+            ("host:5432/db", "host:${PORT}/db"),
+            (
+                "unknown variant `true`, port \"5432\"",
+                "unknown variant `${ON}`, port \"${PORT}\"",
+            ),
+            ("url x:longer-secretly@h", "url x:${LONG}ly@h"),
+        ] {
+            assert_eq!(interpolated.mask(message), want, "{message}");
+        }
+    }
+
+    /// One pass: a reference already put in is never matched again by a later value, and of
+    /// overlapping values the longest wins.
+    #[test]
+    fn mask_is_one_pass() {
+        let interpolated = Interpolated(vec![
+            ("TOKEN".into(), "abcdefgh12".into()),
+            ("X".into(), "TOKEN".into()),
+            ("T".into(), "tok-SECRET-123".into()),
+            ("S".into(), "SECRET".into()),
+        ]);
+        assert_eq!(interpolated.mask("abcdefgh12"), "${TOKEN}");
+        assert_eq!(
+            interpolated.mask("x tok-SECRET-123 y SECRET, TOKEN"),
+            "x ${T} y ${S}, ${X}"
+        );
+    }
+
+    /// The percent-encoded and `{:?}`-escaped forms of a value are masked too.
+    #[test]
+    fn mask_encoded_forms() {
+        let interpolated = Interpolated(vec![("PW".into(), "p@ss/w\"rd x".into())]);
+        for message in [
+            "p@ss/w\"rd x",
+            "\"p@ss/w\\\"rd x\"",
+            "postgres://u:p%40ss%2Fw%22rd%20x@h",
+            "q=p%40ss%2Fw%22rd+x",
+        ] {
+            let masked = interpolated.mask(message);
+            assert!(!masked.contains("ss"), "{message}: {masked}");
+            assert!(masked.contains("${PW}"), "{message}: {masked}");
+        }
+    }
+
+    /// `Debug` of a config holds no secret: connection strings without passwords, no sink
+    /// config, expressions as written.
+    #[test]
+    fn debug_redacts_secrets() {
+        let yaml = "
+system_db: postgres://u:${PW}@db/sys
+sources:
+  - { id: main, kind: postgres, connection: 'postgres://r:${PW}@src/app', publication: pub }
+pipelines:
+  - id: p1
+    source: main
+    sink: { kind: webhook, config: { url: 'http://x/?k=${PW}', headers: { a: 'literal-SECRET' } } }
+    filter: \"op != '${PW}'\"
+";
+        let config = Config::parse_with_env(yaml, |name| {
+            (name == "PW").then(|| "tok-SECRET-123".to_owned())
+        })
+        .unwrap();
+        for debug in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(!debug.contains("SECRET"), "{debug}");
+            assert!(debug.contains("postgres://u@db/sys"), "{debug}");
+            assert!(debug.contains("postgres://r@src/app"), "{debug}");
+            assert!(debug.contains("${PW}"), "{debug}");
+            assert!(debug.contains("webhook"), "{debug}");
+        }
+    }
+
     #[test]
     fn missing_env_var_errors() {
         let err = parse("system_db: ${WALLE_NOPE}\n").unwrap_err();
@@ -932,9 +1416,48 @@ pipelines:
     }
 
     #[test]
-    fn api_key_is_rejected_for_now() {
-        let error = parse(&format!("{MINIMAL}api: {{ listen: \"0.0.0.0:8080\" }}\n")).unwrap_err();
-        assert!(error.to_string().contains("api"), "{error}");
+    fn api_section_parses() {
+        let config = parse(&format!(
+            "{MINIMAL}api: {{ listen: \"127.0.0.1:9000\" }}\nsystem_db_pool: {{ api: 2 }}\n"
+        ))
+        .unwrap();
+        let api = config.api.unwrap();
+        assert_eq!(api.listen, "127.0.0.1:9000".parse().unwrap());
+        assert_eq!(api.auth.methods, [walle_api::config::AuthMethod::None]);
+        assert_eq!(config.system_db_pool.api_size(16), 2);
+        // `walle check` reports a section that does not validate.
+        let error = parse(&format!("{MINIMAL}api: {{ listen: \"0.0.0.0:8464\" }}\n")).unwrap_err();
+        assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+        assert!(error.to_string().contains("api.listen"), "{error}");
+        let env = |name: &str| (name == "WALLE_API_AUTH").then(|| "tokens".to_owned());
+        let error = Config::parse_with_env(
+            &format!("{MINIMAL}api: {{ listen: \"0.0.0.0:8464\" }}\n"),
+            env,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("api.auth.tokens"), "{error}");
+        let (_, hash) = walle_api::auth::tokens::generate("ci").unwrap();
+        let config = Config::parse_with_env(
+            &format!(
+                "{MINIMAL}api: {{ listen: \"0.0.0.0:8464\", auth: {{ tokens: [{{ id: ci, hash: \
+                 \"{hash}\", role: viewer }}] }} }}\n"
+            ),
+            env,
+        )
+        .unwrap();
+        assert_eq!(
+            config.api.unwrap().auth.methods,
+            [walle_api::config::AuthMethod::Tokens]
+        );
+    }
+
+    #[test]
+    fn api_section_absent_is_none() {
+        let config = parse(MINIMAL).unwrap();
+        assert_eq!(config.api, None);
+        assert_eq!(config.system_db_pool.api_size(1), 5);
+        assert_eq!(config.system_db_pool.api_size(16), 20);
+        assert!(parse(&format!("{MINIMAL}system_db_pool: {{ api: 0 }}\n")).is_err());
     }
 
     #[test]
@@ -1641,6 +2164,82 @@ pipelines:
         assert!(err.contains("nope == 1"), "{err}");
     }
 
+    /// A compile error quotes the expression as written: `${NAME}` intact, never its value, even
+    /// when the value is what breaks the expression.
+    #[test]
+    fn compile_error_never_quotes_an_interpolated_value() {
+        let webhook = |fields: &str| {
+            with_pipeline_fields(fields).replace(
+                "sink: { kind: stdout }",
+                "sink: { kind: webhook, config: { url: 'http://x' } }",
+            )
+        };
+        for (value, fields, field) in [
+            (
+                "tok-secret-1",
+                "    filter: \"op == '${TOKEN}' &&\"\n",
+                "filter",
+            ),
+            (
+                "tok-secret-1",
+                "    route: { headers: \"{'authorization': 'Bearer ${TOKEN}'} +\" }\n",
+                "route.headers",
+            ),
+            // The value itself breaks the expression.
+            (
+                "tok'secret-1",
+                "    route: { headers: \"{'authorization': 'Bearer ${TOKEN}'}\" }\n",
+                "route.headers",
+            ),
+            ("nope_secret_1", "    filter: \"${TOKEN} == 1\"\n", "filter"),
+        ] {
+            let err = Config::parse_with_env(&webhook(fields), |name| {
+                (name == "TOKEN").then(|| value.to_owned())
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.starts_with(&format!("invalid config: pipeline p1: {field}: ")),
+                "{err}"
+            );
+            assert!(err.contains("${TOKEN}"), "{err}");
+            // Every value holds "secret"; no CEL message does.
+            assert!(!err.contains("secret"), "{err}");
+        }
+    }
+
+    /// An expression that compiles once `${TOKEN}` is interpolated but fails on every change:
+    /// the evaluation error names types only, never the value.
+    #[test]
+    fn eval_error_never_quotes_an_interpolated_value() {
+        let yaml = with_pipeline_fields(
+            "    route: { headers: \"{'authorization': 'Bearer ${TOKEN}' + schema_version}\" }\n",
+        )
+        .replace(
+            "sink: { kind: stdout }",
+            "sink: { kind: webhook, config: { url: 'http://x' } }",
+        );
+        let config = Config::parse_with_env(&yaml, |name| {
+            (name == "TOKEN").then(|| "tok-SECRET-123".to_owned())
+        })
+        .unwrap();
+        let transform = config.pipelines[0]
+            .compile_transform(&default_sink_registry())
+            .unwrap();
+        let verdict = std::sync::Arc::new(transform)
+            .runner()
+            .apply(walle_testkit::change("main", 0, 1));
+        let walle_transform::Verdict::Failed(error) = verdict else {
+            panic!("expected Failed, got {verdict:?}");
+        };
+        let error = error.to_string();
+        assert!(!error.contains("SECRET"), "{error}");
+        assert_eq!(
+            error,
+            "route: headers: cel: unsupported operator add (string, int)"
+        );
+    }
+
     #[test]
     fn route_field_unknown_for_sink() {
         let err = parse(&with_pipeline_fields("    route: { topic: \"table\" }\n"))
@@ -1721,6 +2320,39 @@ pipelines:
         }
     }
 
+    /// The commented `api` section in `examples/walle.yaml`, uncommented, is valid and sets every
+    /// subsection.
+    #[test]
+    fn example_api_section_is_valid() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/walle.yaml");
+        let example = std::fs::read_to_string(path).unwrap();
+        let mut lines = example.lines().skip_while(|l| *l != "# api:");
+        let block: String = lines
+            .next()
+            .into_iter()
+            .chain(lines.take_while(|l| l.starts_with("#   ")))
+            .map(|l| format!("{}\n", &l[2..]))
+            .collect();
+        assert!(block.starts_with("api:\n"), "{block}");
+        let (_, hash) = walle_api::auth::tokens::generate("ci-bot").unwrap();
+        let env = move |name: &str| (name == "WALLE_API_TOKEN_CI_BOT").then(|| hash.clone());
+        let config = Config::parse_with_env(&format!("{MINIMAL}{block}"), env).unwrap();
+        let api = config.api.unwrap();
+        // Apart from the example entries, the values shown are the defaults.
+        let mut rest = api.clone();
+        rest.auth.tokens.clear();
+        rest.auth.proxy = None;
+        rest.auth.group_roles.clear();
+        rest.auth.group_permissions.clear();
+        rest.tls = None;
+        assert_eq!(rest, walle_api::config::ApiConfig::default(), "{block}");
+        assert_eq!(api.auth.tokens.len(), 1);
+        assert!(api.auth.proxy.is_some());
+        assert!(!api.auth.group_roles.is_empty());
+        assert!(!api.auth.group_permissions.is_empty());
+        assert!(api.tls.is_some());
+    }
+
     /// The commented filtered pipeline in `examples/walle.yaml`, uncommented, is valid and sets
     /// every transform field.
     #[test]
@@ -1796,7 +2428,7 @@ pipelines:
         assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
         assert_eq!(
             error.to_string(),
-            "invalid config: WALLE_SYSTEM_DB_MIGRATIONS must be auto or verify, got always"
+            "invalid config: WALLE_SYSTEM_DB_MIGRATIONS must be auto or verify"
         );
         assert!(parse(&format!("{MINIMAL}system_db_migrations: always\n")).is_err());
     }

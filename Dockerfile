@@ -71,5 +71,6 @@ COPY licenses/C-LIBRARIES.md /usr/share/doc/walle/licenses/C-LIBRARIES.md
 # `--config` reads WALLE_CONFIG, so `walle health` and the operator commands find the mounted file too.
 ENV WALLE_CONFIG=/etc/walle/walle.yaml
 USER 65532
-EXPOSE 9464
+# 9464 is the admin listener, 8464 the management API (when the config has an `api` section).
+EXPOSE 9464 8464
 ENTRYPOINT ["/usr/local/bin/walle"]

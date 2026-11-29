@@ -27,6 +27,7 @@ clap.workspace = true
 etl-postgres.workspace = true
 humantime.workspace = true
 opentelemetry.workspace = true
+percent-encoding.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
@@ -38,6 +39,8 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
+uuid = { workspace = true, features = ["std"] }
+walle-api.workspace = true
 walle-core.workspace = true
 walle-log-sql.workspace = true
 walle-sink-kafka = { workspace = true, optional = true }
@@ -49,6 +52,8 @@ walle-transform.workspace = true
 walle-worker.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+blake3.workspace = true
 bytes.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 walle-sink-kafka = { workspace = true, features = ["testing"] }

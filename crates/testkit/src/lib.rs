@@ -1,13 +1,19 @@
 //! Shared test fixtures and conformance suites. Every `LogStore`, `ParkingStore`, `BackfillStore`,
-//! `SchemaRegistry` and `Sink` backend runs these.
+//! `AuditStore`, `InstanceRegistry`, `ControlStore`, `SchemaRegistry` and `Sink` backend runs these.
 
+pub mod audit_conformance;
 pub mod backfill_conformance;
+pub mod controls_conformance;
+pub mod instances_conformance;
 #[cfg(feature = "kafka")]
 pub mod kafka;
 #[cfg(any(feature = "pg", feature = "kafka"))]
 pub(crate) mod labelled;
 pub mod log_conformance;
+mod memory_audit;
 mod memory_backfills;
+mod memory_controls;
+mod memory_instances;
 mod memory_log;
 mod memory_parking;
 mod memory_schemas;
@@ -21,7 +27,10 @@ pub mod schema_conformance;
 pub mod sink_conformance;
 pub mod txn_sink_conformance;
 
+pub use memory_audit::MemoryAudit;
 pub use memory_backfills::MemoryBackfills;
+pub use memory_controls::MemoryControls;
+pub use memory_instances::MemoryInstances;
 pub use memory_log::MemoryLog;
 pub use memory_parking::MemoryParking;
 pub use memory_schemas::MemorySchemaRegistry;

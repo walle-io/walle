@@ -14,8 +14,8 @@ use walle_core::log::{
     ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore, Offset, OffsetRange, WriterLease,
 };
 use walle_core::parking::{
-    Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStats, ParkedStatus,
-    ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
+    Blocking, ErrorInfo, ErrorKind, NewParked, ParkError, Parked, ParkedFilter, ParkedId,
+    ParkedStats, ParkedStatus, ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
 };
 use walle_core::schema::SchemaRegistry as _;
 use walle_core::sink::{BatchOutcome, DeliveryGuarantee, Sink, SinkError};
@@ -262,6 +262,7 @@ async fn all_parked(parking: &MemoryParking) -> Vec<Parked> {
             ParkedFilter {
                 status: None,
                 partition: None,
+                after: None,
                 limit: 1000,
             },
         )
@@ -344,6 +345,7 @@ async fn failing_key_parks_others_flow() {
     assert!(parked.iter().all(|e| e.status == ParkedStatus::Retrying));
     assert_eq!(parked[0].attempts, 1);
     assert_eq!(parked[0].last_error.as_deref(), Some("down"));
+    assert_eq!(parked[0].error_info.kind, ErrorKind::Retryable);
 }
 
 #[tokio::test]
@@ -488,6 +490,7 @@ async fn fatal_parks_dead_and_blocks_by_default() {
     assert_eq!(parked[0].status, ParkedStatus::Dead);
     assert_eq!(parked[0].attempts, 1);
     assert_eq!(parked[0].last_error.as_deref(), Some("poison"));
+    assert_eq!(parked[0].error_info.kind, ErrorKind::Fatal);
     assert_eq!(parked[1].log_offset, Offset(2));
     assert_eq!(parked[1].status, ParkedStatus::Retrying);
     assert_eq!(sink.attempts(7, 0), 1, "a dead entry is never retried");
@@ -704,6 +707,7 @@ async fn fenced_worker_with_idle_log_does_not_redeliver_parked() {
         attempts: 1,
         next_attempt_at: None,
         last_error: Some("down".into()),
+        error_info: Default::default(),
     };
     parking.park(PIPELINE, vec![head], 0).await.unwrap();
     // A newer owner (epoch 2) has committed for the partition.
@@ -968,6 +972,7 @@ async fn retry_tick_delivers_at_most_max_batch_changes() {
                 attempts: 1,
                 next_attempt_at: None,
                 last_error: Some("down".into()),
+                error_info: Default::default(),
             }
         })
         .collect();
@@ -1020,6 +1025,7 @@ async fn retry_run_charges_only_the_first_failure() {
                 attempts: 2,
                 next_attempt_at: None,
                 last_error: Some("earlier".into()),
+                error_info: Default::default(),
             })
             .collect();
         parking.park(PIPELINE, run, 0).await.unwrap();
@@ -1064,6 +1070,7 @@ async fn retry_run_charges_only_the_first_failure() {
         assert_eq!(failed.log_offset, Offset(first));
         assert_eq!(failed.attempts, 3);
         assert_eq!(failed.last_error.as_deref(), Some("down"));
+        assert_eq!(failed.error_info.kind, ErrorKind::Retryable);
         assert!(failed.next_attempt_at.is_some_and(|t| t > 1_000));
         assert_eq!(
             after[1..],
@@ -1090,6 +1097,7 @@ async fn shutdown_during_retry_split_leaves_unsent_heads_untouched() {
             attempts: 2,
             next_attempt_at: None,
             last_error: Some("earlier".into()),
+            error_info: Default::default(),
         })
         .collect();
     parking.park(PIPELINE, heads, 0).await.unwrap();
@@ -1545,10 +1553,13 @@ impl ParkingStore for FlakyParking {
         attempts: u32,
         next: Option<i64>,
         error: String,
+        info: ErrorInfo,
         now: i64,
     ) -> Result<(), ParkError> {
         self.check()?;
-        self.inner.failed(id, s, attempts, next, error, now).await
+        self.inner
+            .failed(id, s, attempts, next, error, info, now)
+            .await
     }
     async fn usage(&self, p: &str) -> Result<ParkedUsage, ParkError> {
         self.check()?;
@@ -1577,6 +1588,10 @@ impl ParkingStore for FlakyParking {
         self.check()?;
         self.inner.list(p, f).await
     }
+    async fn get(&self, p: &str, id: ParkedId) -> Result<Option<Parked>, ParkError> {
+        self.check()?;
+        self.inner.get(p, id).await
+    }
     async fn retry_now(
         &self,
         p: &str,
@@ -1595,6 +1610,16 @@ impl ParkingStore for FlakyParking {
     ) -> Result<u64, ParkError> {
         self.check()?;
         self.inner.remove(p, ids, reason, now).await
+    }
+    async fn remove_where(
+        &self,
+        p: &str,
+        status: Option<ParkedStatus>,
+        reason: &str,
+        now: i64,
+    ) -> Result<u64, ParkError> {
+        self.check()?;
+        self.inner.remove_where(p, status, reason, now).await
     }
     async fn tombstone(&self, e: Vec<Tombstone>) -> Result<(), ParkError> {
         self.check()?;
@@ -1840,9 +1865,12 @@ impl ParkingStore for CountingParking {
         attempts: u32,
         next: Option<i64>,
         error: String,
+        info: ErrorInfo,
         now: i64,
     ) -> Result<(), ParkError> {
-        self.inner.failed(id, s, attempts, next, error, now).await
+        self.inner
+            .failed(id, s, attempts, next, error, info, now)
+            .await
     }
     async fn usage(&self, p: &str) -> Result<ParkedUsage, ParkError> {
         self.inner.usage(p).await
@@ -1866,6 +1894,9 @@ impl ParkingStore for CountingParking {
     async fn list(&self, p: &str, f: ParkedFilter) -> Result<Vec<Parked>, ParkError> {
         self.inner.list(p, f).await
     }
+    async fn get(&self, p: &str, id: ParkedId) -> Result<Option<Parked>, ParkError> {
+        self.inner.get(p, id).await
+    }
     async fn retry_now(
         &self,
         p: &str,
@@ -1882,6 +1913,15 @@ impl ParkingStore for CountingParking {
         now: i64,
     ) -> Result<u64, ParkError> {
         self.inner.remove(p, ids, reason, now).await
+    }
+    async fn remove_where(
+        &self,
+        p: &str,
+        status: Option<ParkedStatus>,
+        reason: &str,
+        now: i64,
+    ) -> Result<u64, ParkError> {
+        self.inner.remove_where(p, status, reason, now).await
     }
     async fn tombstone(&self, e: Vec<Tombstone>) -> Result<(), ParkError> {
         self.inner.tombstone(e).await

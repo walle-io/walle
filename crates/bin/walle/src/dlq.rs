@@ -6,15 +6,15 @@
 use std::fmt::Write as _;
 use std::io::Write;
 
+use walle_api::ops::dlq::{self as ops, OpError, Target};
 use walle_core::parking::{
     ParkError, Parked, ParkedFilter, ParkedId, ParkedStatus, ParkingStore, Tombstone,
 };
 use walle_log_sql::PgParking;
 
-use crate::config::{Config, ExhaustedConfig};
+pub use walle_api::ops::dlq::PipelineInfo;
 
-const SKIPPED_REASON: &str = "skipped_by_operator";
-const DISCARDED_REASON: &str = "discarded_by_operator";
+use crate::config::{Config, ExhaustedConfig};
 
 /// `walle dlq <action> --pipeline <id>`, as parsed: `--pipeline` may follow the action, which clap
 /// only allows for a global argument, and a global argument cannot be required, so it is checked
@@ -116,25 +116,16 @@ impl From<StatusArg> for ParkedStatus {
     }
 }
 
-/// What the commands need to know about a configured pipeline.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PipelineInfo {
-    pub id: String,
-    /// The pipeline's `on_failure.exhausted` is `skip`.
-    pub exhausted_skip: bool,
-}
-
-impl PipelineInfo {
-    pub fn from_config(config: &Config) -> Vec<PipelineInfo> {
-        config
-            .pipelines
-            .iter()
-            .map(|p| PipelineInfo {
-                id: p.id.clone(),
-                exhausted_skip: p.on_failure.exhausted == ExhaustedConfig::Skip,
-            })
-            .collect()
-    }
+/// What the commands need to know about each configured pipeline.
+pub fn pipeline_infos(config: &Config) -> Vec<PipelineInfo> {
+    config
+        .pipelines
+        .iter()
+        .map(|p| PipelineInfo {
+            id: p.id.clone(),
+            exhausted_skip: p.on_failure.exhausted == ExhaustedConfig::Skip,
+        })
+        .collect()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -147,6 +138,8 @@ pub enum DlqError {
     ConfirmationRequired,
     #[error(transparent)]
     Park(#[from] ParkError),
+    #[error(transparent)]
+    Op(#[from] OpError),
     #[error("cannot write output: {0}")]
     Io(#[from] std::io::Error),
     #[error("cannot encode output: {0}")]
@@ -165,7 +158,7 @@ pub async fn connect_and_run_dlq(
         .ok()
         .and_then(|d| i64::try_from(d.as_micros()).ok())
         .unwrap_or_default();
-    run_dlq(&store, &PipelineInfo::from_config(config), cmd, now, out).await
+    run_dlq(&store, &pipeline_infos(config), cmd, now, out).await
 }
 
 /// Run `cmd` against `store`. `now` is unix microseconds.
@@ -192,6 +185,7 @@ pub async fn run_dlq(
             let filter = ParkedFilter {
                 status: status.map(Into::into),
                 partition,
+                after: None,
                 limit,
             };
             let entries = store.list(id, filter).await?;
@@ -202,22 +196,18 @@ pub async fn run_dlq(
             }
         }
         DlqAction::Retry { id: ids, all_dead } => {
-            if pipeline.exhausted_skip {
-                writeln!(
-                    out,
-                    "warning: pipeline {id} uses exhausted: skip \u{2014} retried dead changes \
-                     will be delivered after later changes of the same key (out of order)"
-                )?;
-            }
-            let n = if all_dead {
-                store.retry_now(id, None, now).await?
-            } else {
-                store.retry_now(id, Some(&ids), now).await?
+            let target = match all_dead {
+                true => Target::AllDead,
+                false => Target::Ids(ids),
             };
-            writeln!(out, "retried {n}")?;
+            let outcome = ops::retry(store, pipeline, target, now).await?;
+            for warning in &outcome.warnings {
+                writeln!(out, "warning: {warning}")?;
+            }
+            writeln!(out, "retried {}", outcome.retried)?;
         }
         DlqAction::Skip { id: ids } => {
-            let n = store.remove(id, &ids, SKIPPED_REASON, now).await?;
+            let n = ops::skip(store, pipeline, &ids, now).await?;
             writeln!(out, "skipped {n}")?;
         }
         DlqAction::Discard {
@@ -226,17 +216,17 @@ pub async fn run_dlq(
             all,
             yes,
         } => {
-            let ids = if all {
+            let target = if all {
                 if !yes {
                     return Err(DlqError::ConfirmationRequired);
                 }
-                entry_ids(store, id, None).await?
+                Target::All
             } else if all_dead {
-                entry_ids(store, id, Some(ParkedStatus::Dead)).await?
+                Target::AllDead
             } else {
-                ids
+                Target::Ids(ids)
             };
-            let n = store.remove(id, &ids, DISCARDED_REASON, now).await?;
+            let n = ops::discard(store, pipeline, target, now).await?;
             writeln!(out, "discarded {n}")?;
         }
         DlqAction::Tombstones { limit, json } => {
@@ -249,25 +239,6 @@ pub async fn run_dlq(
         }
     }
     Ok(())
-}
-
-/// Ids of every entry of `pipeline` with `status` (any status when `None`).
-async fn entry_ids(
-    store: &dyn ParkingStore,
-    pipeline: &str,
-    status: Option<ParkedStatus>,
-) -> Result<Vec<ParkedId>, ParkError> {
-    let filter = ParkedFilter {
-        status,
-        partition: None,
-        limit: usize::MAX,
-    };
-    Ok(store
-        .list(pipeline, filter)
-        .await?
-        .into_iter()
-        .map(|e| e.id)
-        .collect())
 }
 
 fn write_json(
@@ -297,6 +268,8 @@ fn parked_json(e: &Parked) -> serde_json::Value {
         "attempts": e.attempts,
         "next_attempt_at": e.next_attempt_at.map(format_ts),
         "last_error": e.last_error,
+        "error_kind": e.error_info.kind.as_str(),
+        "error_status": e.error_info.status,
         "created_at": format_ts(e.created_at),
         "bytes": e.bytes,
         "change": e.change,
@@ -456,6 +429,7 @@ mod tests {
             attempts: 3,
             next_attempt_at: (status == ParkedStatus::Retrying).then_some(NOW + 5_000_000),
             last_error: Some("sink said no".into()),
+            error_info: Default::default(),
         }
     }
 
@@ -505,6 +479,7 @@ mod tests {
         let filter = ParkedFilter {
             status: None,
             partition: None,
+            after: None,
             limit: 100,
         };
         store

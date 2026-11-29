@@ -7,13 +7,14 @@ use crate::backfill::BackfillArgs;
 use crate::dlq::DlqArgs;
 use crate::health::HealthArgs;
 use crate::schemas::SchemasArgs;
+use crate::token::TokenArgs;
 
 /// What a walle process does. One binary, any combination of roles.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Role {
     /// Every role below in one process.
     All,
-    /// Management API.
+    /// Management API (served when the config has an `api` section).
     Api,
     /// Web console.
     Ui,
@@ -95,6 +96,8 @@ pub enum Command {
     Backfill(BackfillArgs),
     /// Probe the admin listener's `/readyz` (or `/livez`) and exit 0 or 1; for images without curl.
     Health(HealthArgs),
+    /// Make API tokens; needs no config.
+    Token(TokenArgs),
     /// Apply pending system DB migrations (walle's and etl's) and exit 0 when both are current.
     Migrate {
         /// Only report what is applied and pending; change nothing (exit 1 with anything
@@ -476,6 +479,36 @@ mod tests {
         assert_eq!(args.url.as_deref(), Some("http://h:1/x"));
         assert!(args.live);
         assert_eq!(args.timeout, std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn token_create_parses() {
+        use crate::token::{RoleArg, TokenAction};
+        let action = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["walle", "token", "create"].iter().chain(args))?;
+            let Some(Command::Token(args)) = cli.command else {
+                panic!("not a token command");
+            };
+            Ok::<_, clap::Error>(args.action)
+        };
+        assert_eq!(
+            action(&["--id", "ci"]).unwrap(),
+            TokenAction::Create {
+                id: "ci".into(),
+                role: RoleArg::Viewer,
+                data_read: false,
+            }
+        );
+        assert_eq!(
+            action(&["--id", "ci", "--role", "operator", "--data-read"]).unwrap(),
+            TokenAction::Create {
+                id: "ci".into(),
+                role: RoleArg::Operator,
+                data_read: true,
+            }
+        );
+        assert!(action(&[]).is_err());
+        assert!(action(&["--id", "ci", "--role", "root"]).is_err());
     }
 
     #[test]

@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogStore, Offset, WriterLease};
-use walle_core::parking::{Parked, ParkedFilter, ParkedStatus, ParkingStore, Tombstone};
+use walle_core::parking::{ErrorInfo, Parked, ParkedFilter, ParkedStatus, ParkingStore, Tombstone};
 use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
 use walle_core::sink::{BatchOutcome, DeliveryGuarantee, Sink, SinkError};
 use walle_core::{Change, Op, Position, RouteField, RouteKind, Row, SourceId, Value};
@@ -299,6 +299,7 @@ async fn all_parked(parking: &MemoryParking) -> Vec<Parked> {
             ParkedFilter {
                 status: None,
                 partition: None,
+                after: None,
                 limit: 1000,
             },
         )
@@ -560,6 +561,7 @@ async fn eval_error_dead_parks_and_blocks_key() {
     );
     let error = parked[0].last_error.as_deref().unwrap();
     assert!(error.starts_with("filter: "), "{error}");
+    assert_eq!(parked[0].error_info, ErrorInfo::transform());
     assert_eq!(parked[0].change, row(1, 1, None), "parked as read");
     let snapshot = capture.collect().await;
     assert_eq!(transform_errors(&snapshot, "filter", "dead"), Some(1.0));
@@ -633,6 +635,95 @@ async fn eval_error_skip_tombstones_and_counts() {
         snapshot.counter("walle.tombstones", &[P, ("reason", "transform_skipped")]),
         Some(1.0)
     );
+}
+
+/// Collects formatted `tracing` output.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// The process-wide `tracing` output of this test binary. Global rather than per test
+/// (`set_default`): a thread-local subscriber can miss an event whose callsite another test's
+/// thread registers concurrently.
+fn global_logs() -> Logs {
+    static LOGS: std::sync::OnceLock<Logs> = std::sync::OnceLock::new();
+    LOGS.get_or_init(|| {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .init();
+        logs
+    })
+    .clone()
+}
+
+/// A route that fails at evaluation on a value it holds (as a `${TOKEN}` interpolated into it
+/// at config load would): neither the WARN log nor the parked change's `last_error` quotes it.
+#[tokio::test]
+async fn eval_error_never_logs_or_parks_a_value() {
+    const SECRET: &str = "tok-SECRET-123";
+    let logs = global_logs();
+
+    let log = Arc::new(MemoryLog::new(1));
+    let parking = Arc::new(MemoryParking::new());
+    let registry = registry().await;
+    append(log.as_ref(), vec![row(0, 1, Some(5)), row(1, 2, Some(6))]).await;
+    let sink = RecordingSink::ok();
+    let capture = MetricsCapture::new();
+    let transform = compile(TransformConfig {
+        route: [("topic".to_string(), format!("'Bearer {SECRET}' + after.n"))].into(),
+        ..TransformConfig::default()
+    });
+    let running = spawn(worker(
+        &log,
+        &parking,
+        &registry,
+        &sink,
+        config(transform),
+        &capture,
+    ));
+    wait_committed(log.as_ref(), 2).await;
+    running.stop().await;
+
+    let text = logs.text();
+    assert!(text.contains("transform failed"), "{text}");
+    assert!(!text.contains(SECRET), "{text}");
+    assert!(
+        text.contains("error=topic: cel: unsupported operator add (string, int)"),
+        "{text}"
+    );
+    assert!(sink.delivered().is_empty());
+    let parked = all_parked(&parking).await;
+    assert_eq!(parked.len(), 2);
+    for entry in &parked {
+        assert_eq!(entry.status, ParkedStatus::Dead);
+        assert_eq!(entry.error_info, ErrorInfo::transform());
+        let error = entry.last_error.as_deref().unwrap();
+        assert_eq!(
+            error,
+            "route: topic: cel: unsupported operator add (string, int)"
+        );
+    }
+    let snapshot = capture.collect().await;
+    assert_eq!(transform_errors(&snapshot, "route", "dead"), Some(2.0));
 }
 
 /// Parks `changes` dead with an identity worker whose sink rejects key 7, then makes the parked
@@ -733,6 +824,7 @@ async fn redelivery_eval_failure_marks_dead() {
     assert_eq!(parked[0].attempts, 1);
     let error = parked[0].last_error.as_deref().unwrap();
     assert!(error.starts_with("filter: "), "{error}");
+    assert_eq!(parked[0].error_info, ErrorInfo::transform());
     assert_eq!(
         parked[0].change,
         row(0, 7, None),

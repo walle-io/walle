@@ -12,16 +12,19 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use walle::admin::{self, AdminServer, AdminState};
-use walle::backfill::{BackfillAction, SourceInfo, run_backfill};
+use walle::backfill::{BackfillAction, run_backfill};
 use walle::cli::Role;
 use walle::config::{Config, SystemDbMigrations};
 use walle::dlq::{DlqAction, DlqCommand, connect_and_run_dlq};
 use walle::migrate::{run_migrate, status_all};
 use walle::run::{RunError, run};
 use walle::schemas::{SchemasAction, connect_and_run_schemas};
+use walle_api::server::ApiBound;
 use walle_core::backfill::{Backfill, BackfillState, BackfillStore};
 use walle_core::health::Readiness;
-use walle_core::parking::{Parked, ParkedFilter, ParkedStatus, ParkingStore, Tombstone};
+use walle_core::parking::{
+    ErrorInfo, ErrorKind, Parked, ParkedFilter, ParkedStatus, ParkingStore, Tombstone,
+};
 use walle_core::schema::SchemaRegistry;
 use walle_core::{Change, Op, Origin, Row, Value};
 use walle_log_sql::{PgBackfills, PgParking, PgSchemaRegistry};
@@ -299,6 +302,10 @@ struct Setup {
     delay: Option<Duration>,
     /// The webhook's `timeout_ms`; omitted when `None`.
     webhook_timeout_ms: Option<u64>,
+    /// An `api` section listening on a free loopback port (auth `none`, unless `api_auth`).
+    api: bool,
+    /// The `api` section's `auth` value (a YAML flow mapping); auth `none` when `None`.
+    api_auth: Option<String>,
 }
 
 /// Fast retries, so parked changes are redelivered within a test's time budget.
@@ -389,6 +396,7 @@ pipelines:
 {pipeline_extra}
 {second}
 {telemetry}
+{api}
 "#,
             source_extra = setup
                 .source_extra
@@ -410,6 +418,11 @@ pipelines:
                 .map(|f| format!("    on_failure: {f}"))
                 .unwrap_or_default(),
             telemetry = setup.telemetry.unwrap_or_default(),
+            api = match (setup.api, setup.api_auth) {
+                (true, Some(auth)) => format!("api: {{ listen: \"127.0.0.1:0\", auth: {auth} }}"),
+                (true, None) => "api: { listen: \"127.0.0.1:0\" }".to_owned(),
+                (false, _) => String::new(),
+            },
         );
         let config = Config::parse_with_env(&yaml, |_| None).expect("valid config");
         Harness {
@@ -474,6 +487,19 @@ pipelines:
 }
 
 impl Harness {
+    /// Like [`Harness::start`] with the `api` role too (the config needs [`Setup::api`]); the
+    /// API's base URL, which answers once the system DB is prepared.
+    async fn start_with_api(&self) -> (Running, String) {
+        let listen = self.config.api.as_ref().expect("an api section").listen;
+        let bound = walle_api::server::bind(listen).await.expect("bind the api");
+        let base = format!("http://{}", bound.addr());
+        let telemetry = Telemetry::start(None).await.expect("no-op telemetry");
+        let roles = BTreeSet::from([Role::Reader, Role::Worker, Role::Api]);
+        let running = Running::start_roles(self.config.clone(), telemetry, roles, Some(bound));
+        self.wait_for_active_slot(&running).await;
+        (running, base)
+    }
+
     /// The pipeline's parking store in the system DB, as `walle dlq` opens it.
     async fn parking(&self) -> PgParking {
         PgParking::connect(&self.sys)
@@ -545,6 +571,7 @@ async fn parked(store: &PgParking) -> Vec<Parked> {
     let filter = ParkedFilter {
         status: None,
         partition: None,
+        after: None,
         limit: usize::MAX,
     };
     store.list(PIPELINE, filter).await.expect("list parked")
@@ -611,14 +638,24 @@ impl Running {
     /// Like [`Running::start`] with the telemetry `run` records into; shut down when `run`
     /// returns, as the binary does.
     fn start_with(config: Config, telemetry: Telemetry) -> Running {
+        let roles = BTreeSet::from([Role::Reader, Role::Worker]);
+        Running::start_roles(config, telemetry, roles, None)
+    }
+
+    /// `run` with `roles`, serving the API on `api` when given.
+    fn start_roles(
+        config: Config,
+        telemetry: Telemetry,
+        roles: BTreeSet<Role>,
+        api: Option<ApiBound>,
+    ) -> Running {
         init_tracing();
         let shutdown = CancellationToken::new();
-        let roles = BTreeSet::from([Role::Reader, Role::Worker]);
         let token = shutdown.clone();
         let readiness = Readiness::new();
         let reported = readiness.clone();
         let task = tokio::spawn(async move {
-            let result = run(config, roles, token, &telemetry, &reported).await;
+            let result = run(config, roles, api, token, &telemetry, &reported).await;
             telemetry.shutdown().await;
             result
         });
@@ -721,7 +758,34 @@ async fn e2e_insert_update_delete_in_order() {
     let total = usize::try_from(KEYS * ROUNDS * 3).unwrap();
     h.wait_until(&mut running, "every change", |c| distinct(c).len() >= total)
         .await;
+
+    // The heartbeat reports the delivered total and the reader's active slot, without a
+    // telemetry section (D14, D15).
+    let mut sys = PgConnection::connect(&h.sys).await.expect("connect");
+    let report: serde_json::Value = poll(&mut running, "the heartbeat totals", async || {
+        let report: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT report FROM walle.instances")
+                .fetch_optional(&mut sys)
+                .await
+                .expect("read instances");
+        report.filter(|r| {
+            r["totals"]["pipelines"][PIPELINE]["delivered"].as_u64() >= Some(total as u64)
+                && r["slots"][0]["active"] == true
+        })
+    })
+    .await;
+    assert_eq!(report["slots"][0]["source"], "e2e", "{report}");
+    assert!(report["slots"][0]["lag_bytes"].is_u64(), "{report}");
+    assert!(
+        report["totals"]["sources"]["e2e"].as_u64() >= Some(total as u64),
+        "{report}"
+    );
     running.stop().await;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM walle.instances")
+        .fetch_one(&mut sys)
+        .await
+        .expect("count instances");
+    assert_eq!(rows, 0, "a clean stop removes the row");
 
     let changes = h.received.snapshot();
     let distinct = distinct(&changes);
@@ -855,7 +919,7 @@ async fn e2e_auto_migrates_on_start() {
     );
     let out = String::from_utf8(out).expect("utf-8 output");
     assert!(
-        out.starts_with("walle: up to date (9)\netl: up to date ("),
+        out.starts_with("walle: up to date (13)\netl: up to date ("),
         "{out}"
     );
 }
@@ -1540,6 +1604,14 @@ async fn e2e_fatal_goes_to_dlq_and_operator_retry_delivers() {
         "{:?}",
         entries[0].last_error
     );
+    // The kind and HTTP status are stored beside the message (D9).
+    assert_eq!(
+        entries[0].error_info,
+        ErrorInfo {
+            kind: ErrorKind::Fatal,
+            status: Some(400)
+        }
+    );
 
     // Fixing the receiver alone delivers nothing: dead entries wait for the operator. Several
     // retry periods (max 200ms) pass without key 3 moving.
@@ -1954,6 +2026,268 @@ async fn serve_admin(running: &Running, metrics: Option<MetricsEncoder>) -> Admi
     )
 }
 
+/// `POST` `body` to the API at `url`; the status and the JSON body.
+async fn api_post(url: &str, body: &str) -> (u16, serde_json::Value) {
+    let response = reqwest::Client::new()
+        .post(url)
+        .header("content-type", "application/json")
+        .body(body.to_owned())
+        .send()
+        .await
+        .expect("api request");
+    let status = response.status().as_u16();
+    (status, response.json().await.expect("a json body"))
+}
+
+async fn api_get(url: &str) -> serde_json::Value {
+    let response = reqwest::get(url).await.expect("api request");
+    assert_eq!(response.status(), 200, "GET {url}");
+    response.json().await.expect("a json body")
+}
+
+/// The source slot's confirmed flush position and the source's current WAL position.
+async fn slot_positions(src: &mut PgConnection) -> (i64, i64) {
+    sqlx::query_as(
+        "select (confirmed_flush_lsn - '0/0'::pg_lsn)::bigint, \
+                (pg_current_wal_lsn() - '0/0'::pg_lsn)::bigint \
+         from pg_replication_slots where database = 'src'",
+    )
+    .fetch_one(src)
+    .await
+    .expect("read the slot")
+}
+
+/// D19 and Review Focus 5: a pause stops delivery while the reader keeps the slot advancing and
+/// the log fills; the resume delivers the backlog once, in per-key order.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_pause_resume_delivers_backlog_once() {
+    const WARNING: &str = "the log has no size limit: while paused it grows in the system DB \
+                           by the source's change rate, and the backlog is delivered on resume";
+    let h = Harness::with(
+        ITEMS_DDL,
+        Setup {
+            api: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let (mut running, api) = h.start_with_api().await;
+    let pipeline_url = format!("{api}/api/v1/pipelines/{PIPELINE}");
+
+    exec(
+        &h.src,
+        "insert into items select g, 0 from generate_series(1, 100) g",
+    )
+    .await;
+    h.wait_until(&mut running, "the first 100 rows", |c| {
+        distinct(c).len() >= 100
+    })
+    .await;
+
+    let paused_at = Instant::now();
+    let (status, body) = api_post(&format!("{pipeline_url}/pause"), r#"{"reason":"e2e"}"#).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["requested"], true, "{body}");
+    assert_eq!(body["reason"], "e2e");
+    assert_eq!(body["warnings"], json!([WARNING]));
+    // Every worker applies it and the heartbeat reports it within 5 s.
+    loop {
+        let status = api_get(&pipeline_url).await;
+        if status["state"] == "paused" {
+            assert_eq!(status["paused"]["observed"][0]["paused"], true, "{status}");
+            break;
+        }
+        assert!(
+            paused_at.elapsed() < Duration::from_secs(5),
+            "not paused after 5 s: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let delivered = h.received.snapshot().len();
+    assert_eq!(delivered, 100, "nothing beyond the first 100 was sent");
+
+    let mut src = PgConnection::connect(&h.src).await.expect("connect");
+    let (_, wal_before) = slot_positions(&mut src).await;
+    for chunk in 0..10 {
+        let from = 101 + chunk * 100;
+        exec(
+            &h.src,
+            &format!(
+                "insert into items select g, 1 from generate_series({from}, {}) g",
+                from + 99
+            ),
+        )
+        .await;
+    }
+    let inserted_at = Instant::now();
+    let (_, wal_after) = slot_positions(&mut src).await;
+    let written = wal_after - wal_before;
+
+    // While paused: nothing is delivered for 3 s and more, the log lag reaches 1,000, the
+    // reader confirms the slot past the inserts, and the reported slot lag stays under the WAL
+    // the inserts wrote.
+    let (mut lagged, mut confirmed, mut slot_ok) = (false, false, false);
+    while !(lagged && confirmed && slot_ok && inserted_at.elapsed() >= Duration::from_secs(3)) {
+        assert_eq!(
+            h.received.snapshot().len(),
+            delivered,
+            "delivered while paused"
+        );
+        assert!(!running.task.is_finished(), "run exited while paused");
+        assert!(
+            inserted_at.elapsed() < WAIT,
+            "lagged {lagged}, slot confirmed {confirmed}, slot lag under {written}: {slot_ok}"
+        );
+        let status = api_get(&pipeline_url).await;
+        assert_eq!(status["state"], "paused", "{status}");
+        lagged = status["lag"]["changes"] == 1_000;
+        if lagged {
+            assert_eq!(status["paused"]["backlog"]["changes"], 1_000, "{status}");
+            assert_eq!(status["paused"]["warnings"], json!([WARNING]));
+        }
+        let (flushed, _) = slot_positions(&mut src).await;
+        confirmed = confirmed || flushed >= wal_after;
+        let source = api_get(&format!("{api}/api/v1/sources/e2e")).await;
+        slot_ok = confirmed
+            && source["slot_stats"]["lag_bytes"]
+                .as_i64()
+                .is_some_and(|lag| lag < written);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let (status, body) = api_post(&format!("{pipeline_url}/resume"), "{}").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["requested"], false, "{body}");
+    assert_eq!(body["warnings"], json!([]));
+    h.wait_until(&mut running, "the backlog", |c| distinct(c).len() >= 1_100)
+        .await;
+    // A moment for any duplicate to arrive.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let changes = h.received.snapshot();
+    assert_eq!(changes.len(), 1_100, "exactly 1,000 more, no duplicates");
+    assert_eq!(ids_seen(&changes), (1..=1_100).collect::<HashSet<i64>>());
+    assert_per_key_order(&changes);
+    loop {
+        let status = api_get(&pipeline_url).await;
+        if status["state"] == "running" && status["lag"]["changes"] == 0 {
+            break;
+        }
+        assert!(paused_at.elapsed() < WAIT * 2, "not running: {status}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    running.stop().await;
+}
+
+/// The next `change` event of the live tail `response`, skipping comments, or `None` once
+/// `deadline` has passed.
+async fn next_tail_change(
+    response: &mut reqwest::Response,
+    buffer: &mut String,
+    deadline: Instant,
+) -> Option<(String, serde_json::Value)> {
+    loop {
+        while let Some(end) = buffer.find("\n\n") {
+            let block: String = buffer.drain(..end + 2).collect();
+            let (mut event, mut id, mut data) = (None, None, String::new());
+            for line in block.lines() {
+                if let Some(v) = line.strip_prefix("event: ") {
+                    event = Some(v.to_owned());
+                } else if let Some(v) = line.strip_prefix("id: ") {
+                    id = Some(v.to_owned());
+                } else if let Some(v) = line.strip_prefix("data: ") {
+                    data.push_str(v);
+                }
+            }
+            if event.as_deref() == Some("change") {
+                let id = id.expect("a change event has an id");
+                return Some((id, serde_json::from_str(&data).expect("payload v1")));
+            }
+            assert!(event.is_none(), "unexpected event {event:?}: {data}");
+        }
+        let left = deadline.checked_duration_since(Instant::now())?;
+        let chunk = tokio::time::timeout(left, response.chunk()).await.ok()?;
+        let bytes = chunk
+            .expect("the stream reads")
+            .expect("the stream stays open");
+        buffer.push_str(std::str::from_utf8(&bytes).expect("utf-8"));
+    }
+}
+
+/// D20: a token with `data:read` tails the pipeline, and sees exactly what its filter lets
+/// through, as the sink gets it.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_tail_streams_transformed_changes() {
+    let (token, hash) = walle_api::auth::tokens::generate("e2e").expect("a token");
+    let h = Harness::with(
+        ITEMS_DDL,
+        Setup {
+            api: true,
+            api_auth: Some(format!(
+                "{{ methods: [tokens], tokens: [{{ id: e2e, hash: \"{hash}\", role: viewer, \
+                 permissions: [\"data:read\"] }}] }}"
+            )),
+            pipeline_extra: Some("    filter: \"after.v == 1\""),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let (mut running, api) = h.start_with_api().await;
+    let mut response = reqwest::Client::new()
+        .get(format!("{api}/api/v1/pipelines/{PIPELINE}/tail"))
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("open the tail");
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+
+    // Odd ids match the filter. The keys can land on different log partitions, so the order
+    // they arrive in across keys is not checked.
+    for id in 1..=10 {
+        exec(
+            &h.src,
+            &format!("insert into items values ({id}, {})", id % 2),
+        )
+        .await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut buffer = String::new();
+    let mut seen = Vec::new();
+    while seen.len() < 5 {
+        let Some((id, change)) = next_tail_change(&mut response, &mut buffer, deadline).await
+        else {
+            panic!("{} of 5 changes within 5 s: {seen:?}", seen.len());
+        };
+        let (partition, offset) = id.split_once('-').expect("<partition>-<offset>");
+        partition.parse::<u32>().expect("a partition");
+        offset.parse::<u64>().expect("an offset");
+        assert_eq!(change["op"], "insert", "{change}");
+        assert_eq!(change["table"], "items", "{change}");
+        assert_eq!(change["after"]["v"]["v"], 1, "{change}");
+        seen.push(change["after"]["id"]["v"].as_i64().expect("an int id"));
+    }
+    // Every matching row once, and nothing else arrives.
+    let mut ids = seen.clone();
+    ids.sort_unstable();
+    assert_eq!(ids, [1, 3, 5, 7, 9], "{seen:?}");
+    let quiet = Instant::now() + Duration::from_secs(1);
+    let extra = next_tail_change(&mut response, &mut buffer, quiet).await;
+    assert!(extra.is_none(), "a sixth change: {extra:?}");
+    // The sink got the same five.
+    h.wait_until(&mut running, "the delivered changes", |c| {
+        distinct(c).len() >= 5
+    })
+    .await;
+    assert_eq!(
+        ids_seen(&h.received.snapshot()),
+        HashSet::from([1, 3, 5, 7, 9])
+    );
+    drop(response);
+    running.stop().await;
+}
+
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_admin_endpoints() {
@@ -2215,7 +2549,7 @@ impl Harness {
         let mut out = Vec::new();
         run_backfill(
             &store,
-            &SourceInfo::from_config(&self.config),
+            &walle::backfill::source_infos(&self.config),
             BackfillAction::Start {
                 source: "e2e".into(),
                 table: vec![format!("public.{table}")],
@@ -3312,6 +3646,8 @@ async fn e2e_filter_error_dead_goes_to_dlq() {
     assert_eq!(listed[0]["status"], "dead");
     let error = listed[0]["last_error"].as_str().expect("a last_error");
     assert!(error.starts_with("filter: "), "{error}");
+    assert_eq!(listed[0]["error_kind"], "transform", "{listed:?}");
+    assert_eq!(listed[0]["error_status"], serde_json::Value::Null);
     assert!(table.contains("filter: "), "{table}");
     // Only key 1's insert passed: key 2's insert was filtered (`v > 0` is false).
     let changes = h.received.snapshot();

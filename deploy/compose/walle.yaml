@@ -6,6 +6,14 @@ sources:
     kind: postgres
     connection: ${WALLE_SOURCE_DB}
     publication: walle_pub
+# The management API on every interface of the container (published on the host's loopback by
+# docker-compose.yml), with one bearer token whose hash comes from the environment.
+api:
+  listen: "0.0.0.0:8464"
+  auth:
+    methods: [tokens]
+    tokens:
+      - { id: demo, hash: "${WALLE_API_TOKEN_DEMO}", role: operator }
 pipelines:
   - id: orders-to-hook
     source: main

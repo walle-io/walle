@@ -17,7 +17,8 @@ humantime.workspace = true
 opentelemetry.workspace = true
 opentelemetry-otlp.workspace = true
 opentelemetry-prometheus.workspace = true
-opentelemetry_sdk.workspace = true
+# `ManualReader`, behind `Telemetry::totals`.
+opentelemetry_sdk = { workspace = true, features = ["experimental_metrics_custom_reader"] }
 prometheus.workspace = true
 serde.workspace = true
 thiserror.workspace = true

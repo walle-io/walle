@@ -14,7 +14,7 @@ use walle_log_sql::{PgLog, PgLogPools};
 use walle_testkit::pg::PgContainer;
 
 const WAIT: Duration = Duration::from_secs(60);
-const KNOWN: usize = 9;
+const KNOWN: usize = 13;
 const FUTURE: i64 = 99_991_231_000_000;
 
 static NEXT_DB: AtomicUsize = AtomicUsize::new(0);

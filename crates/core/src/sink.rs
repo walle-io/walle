@@ -21,6 +21,9 @@ pub enum ErrorClass {
 pub struct SinkError {
     pub class: ErrorClass,
     pub message: String,
+    /// The sink's protocol status, when it has one (the webhook's HTTP status). Stored with a
+    /// parked entry so its kind can be shown without the message.
+    pub status: Option<u16>,
 }
 
 impl SinkError {
@@ -28,6 +31,7 @@ impl SinkError {
         Self {
             class: ErrorClass::Retryable,
             message: message.into(),
+            status: None,
         }
     }
 
@@ -35,7 +39,14 @@ impl SinkError {
         Self {
             class: ErrorClass::Fatal,
             message: message.into(),
+            status: None,
         }
+    }
+
+    /// This error with the sink's protocol `status`.
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status = Some(status);
+        self
     }
 }
 

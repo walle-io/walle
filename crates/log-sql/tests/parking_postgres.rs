@@ -54,6 +54,7 @@ conformance!(
     expire_dead_counts_from_death_not_park,
     retry_now_revives_dead,
     remove_tombstones_with_reason,
+    remove_where_tombstones_by_status,
     tombstone_is_listed,
     pipelines_are_isolated,
     partitions_are_isolated,
@@ -69,6 +70,9 @@ conformance!(
     finish_redelivery_with_other_seq_is_noop,
     finish_redelivery_with_other_epoch_is_noop,
     abandon_redelivery_keeps_entries,
+    get_returns_entry_of_pipeline_only,
+    list_after_cursor,
+    error_kind_and_status_round_trip,
 );
 
 #[tokio::test]
@@ -88,6 +92,7 @@ fn entry(partition: u32, offset: u64) -> NewParked {
         attempts: 1,
         next_attempt_at: None,
         last_error: None,
+        error_info: Default::default(),
     }
 }
 
@@ -95,6 +100,7 @@ fn everything() -> ParkedFilter {
     ParkedFilter {
         status: None,
         partition: None,
+        after: None,
         limit: usize::MAX,
     }
 }

@@ -25,6 +25,7 @@ fn produce_error(topic: &str, e: &KafkaError) -> SinkError {
     SinkError {
         class: classify(e),
         message: format!("kafka produce to {topic:?}: {e}"),
+        status: None,
     }
 }
 

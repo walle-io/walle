@@ -8,8 +8,9 @@
 use bytes::Bytes;
 use walle_core::log::Offset;
 use walle_core::parking::{
-    Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStats, ParkedStatus,
-    ParkedUsage, ParkingStore, PendingRedelivery, Tombstone, change_bytes,
+    Blocking, ErrorInfo, ErrorKind, NewParked, ParkError, Parked, ParkedFilter, ParkedId,
+    ParkedStats, ParkedStatus, ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
+    change_bytes,
 };
 
 use crate::change;
@@ -33,6 +34,10 @@ fn retrying(partition: u32, offset: u64, k: &str) -> NewParked {
         attempts: 1,
         next_attempt_at: None,
         last_error: Some("sink unavailable".into()),
+        error_info: ErrorInfo {
+            kind: ErrorKind::Retryable,
+            status: None,
+        },
     }
 }
 
@@ -54,6 +59,7 @@ fn all() -> ParkedFilter {
     ParkedFilter {
         status: None,
         partition: None,
+        after: None,
         limit: usize::MAX,
     }
 }
@@ -430,6 +436,10 @@ pub async fn failed_updates_attempts_and_schedule<S: ParkingStore>(make: impl As
             2,
             Some(2000),
             "boom".into(),
+            ErrorInfo {
+                kind: ErrorKind::Retryable,
+                status: Some(503),
+            },
             20,
         )
         .await
@@ -441,6 +451,10 @@ pub async fn failed_updates_attempts_and_schedule<S: ParkingStore>(make: impl As
             attempts: 2,
             next_attempt_at: Some(2000),
             last_error: Some("boom".into()),
+            error_info: ErrorInfo {
+                kind: ErrorKind::Retryable,
+                status: Some(503),
+            },
             ..before.clone()
         }
     );
@@ -455,7 +469,18 @@ pub async fn failed_updates_attempts_and_schedule<S: ParkingStore>(make: impl As
     );
 
     store
-        .failed(before.id, ParkedStatus::Dead, 3, None, "fatal".into(), 30)
+        .failed(
+            before.id,
+            ParkedStatus::Dead,
+            3,
+            None,
+            "fatal".into(),
+            ErrorInfo {
+                kind: ErrorKind::Fatal,
+                status: Some(400),
+            },
+            30,
+        )
         .await
         .unwrap();
     let after = find(&store, P, 0, 1).await;
@@ -466,6 +491,10 @@ pub async fn failed_updates_attempts_and_schedule<S: ParkingStore>(make: impl As
             attempts: 3,
             next_attempt_at: None,
             last_error: Some("fatal".into()),
+            error_info: ErrorInfo {
+                kind: ErrorKind::Fatal,
+                status: Some(400),
+            },
             dead_since: Some(30),
             ..before.clone()
         }
@@ -474,7 +503,7 @@ pub async fn failed_updates_attempts_and_schedule<S: ParkingStore>(make: impl As
     let missing: ParkedId = MISSING;
     assert!(matches!(
         store
-            .failed(missing, ParkedStatus::Dead, 1, None, "x".into(), 0)
+            .failed(missing, ParkedStatus::Dead, 1, None, "x".into(), ErrorInfo::default(), 0)
             .await,
         Err(ParkError::NotFound(id)) if id == missing
     ));
@@ -541,7 +570,15 @@ pub async fn stats_split_by_status<S: ParkingStore>(make: impl AsyncFn() -> S) {
     // Failing an entry past its retries moves it between the two counts.
     let id = find(&store, P, 1, 2).await.id;
     store
-        .failed(id, ParkedStatus::Dead, 5, None, "boom".into(), 10)
+        .failed(
+            id,
+            ParkedStatus::Dead,
+            5,
+            None,
+            "boom".into(),
+            ErrorInfo::default(),
+            10,
+        )
         .await
         .unwrap();
     let stats = store.stats(P).await.unwrap();
@@ -664,13 +701,29 @@ pub async fn expire_dead_counts_from_death_not_park<S: ParkingStore>(make: impl 
     // a was parked at 100 and dies at 5000.
     let a = find(&store, P, 0, 1).await.id;
     store
-        .failed(a, ParkedStatus::Dead, 2, None, "fatal".into(), 5000)
+        .failed(
+            a,
+            ParkedStatus::Dead,
+            2,
+            None,
+            "fatal".into(),
+            ErrorInfo::default(),
+            5000,
+        )
         .await
         .unwrap();
     assert_eq!(find(&store, P, 0, 1).await.dead_since, Some(5000));
     // Failing an entry that is already dead keeps when it died.
     store
-        .failed(a, ParkedStatus::Dead, 3, None, "again".into(), 6000)
+        .failed(
+            a,
+            ParkedStatus::Dead,
+            3,
+            None,
+            "again".into(),
+            ErrorInfo::default(),
+            6000,
+        )
         .await
         .unwrap();
     assert_eq!(find(&store, P, 0, 1).await.dead_since, Some(5000));
@@ -690,13 +743,22 @@ pub async fn expire_dead_counts_from_death_not_park<S: ParkingStore>(make: impl 
             1,
             Some(9000),
             "down".into(),
+            ErrorInfo::default(),
             8500,
         )
         .await
         .unwrap();
     assert_eq!(find(&store, P, 0, 1).await.dead_since, None);
     store
-        .failed(a, ParkedStatus::Dead, 2, None, "fatal".into(), 9000)
+        .failed(
+            a,
+            ParkedStatus::Dead,
+            2,
+            None,
+            "fatal".into(),
+            ErrorInfo::default(),
+            9000,
+        )
         .await
         .unwrap();
     assert_eq!(store.expire_dead(P, 9000, 9500).await.unwrap(), 0);
@@ -741,7 +803,15 @@ pub async fn retry_now_revives_dead<S: ParkingStore>(make: impl AsyncFn() -> S) 
     // Explicit ids: any status, unknown ids ignored.
     let a = find(&store, P, 0, 1).await.id;
     store
-        .failed(a, ParkedStatus::Dead, 7, None, "again".into(), 55)
+        .failed(
+            a,
+            ParkedStatus::Dead,
+            7,
+            None,
+            "again".into(),
+            ErrorInfo::default(),
+            55,
+        )
         .await
         .unwrap();
     let missing = MISSING;
@@ -794,6 +864,52 @@ pub async fn remove_tombstones_with_reason<S: ParkingStore>(make: impl AsyncFn()
     );
     assert_eq!(store.remove(P, &[ids[0]], "skipped", 78).await.unwrap(), 0);
     assert_eq!(store.tombstones(P, 10).await.unwrap().len(), 2);
+}
+
+pub async fn remove_where_tombstones_by_status<S: ParkingStore>(make: impl AsyncFn() -> S) {
+    let store = make().await;
+    store
+        .park(
+            P,
+            vec![retrying(0, 1, "a"), dead(0, 2, "b"), dead(3, 3, "c")],
+            0,
+        )
+        .await
+        .unwrap();
+    store.park(Q, vec![dead(0, 9, "q")], 0).await.unwrap();
+
+    let dead = Some(ParkedStatus::Dead);
+    assert_eq!(
+        store.remove_where(P, dead, "discarded", 77).await.unwrap(),
+        2
+    );
+    assert_eq!(offsets(&list_all(&store, P).await), vec![1]);
+    assert_eq!(
+        tombstone_summary(&store.tombstones(P, 10).await.unwrap()),
+        vec![
+            (0, 2, key("b"), "discarded".into(), 77),
+            (3, 3, key("c"), "discarded".into(), 77),
+        ]
+    );
+    assert_eq!(
+        store.remove_where(P, dead, "discarded", 78).await.unwrap(),
+        0
+    );
+
+    assert_eq!(store.remove_where(P, None, "all", 79).await.unwrap(), 1);
+    assert!(list_all(&store, P).await.is_empty());
+    let ts = store.tombstones(P, 10).await.unwrap();
+    assert_eq!(ts.len(), 3);
+    assert_eq!(
+        (ts[0].partition, ts[0].log_offset.0, ts[0].group_key.clone()),
+        (0, 1, key("a"))
+    );
+    assert_eq!((ts[0].reason.as_str(), ts[0].at), ("all", 79));
+    assert_eq!(store.usage(P).await.unwrap(), ParkedUsage::default());
+
+    // Other pipelines are untouched.
+    assert_eq!(offsets(&list_all(&store, Q).await), vec![9]);
+    assert!(store.tombstones(Q, 10).await.unwrap().is_empty());
 }
 
 pub async fn tombstone_is_listed<S: ParkingStore>(make: impl AsyncFn() -> S) {
@@ -990,7 +1106,15 @@ pub async fn failed_to_dead_keeps_key_blocked_under_deadblocks<S: ParkingStore>(
         .unwrap();
     let head = find(&store, P, 0, 1).await.id;
     store
-        .failed(head, ParkedStatus::Dead, 2, None, "fatal".into(), 0)
+        .failed(
+            head,
+            ParkedStatus::Dead,
+            2,
+            None,
+            "fatal".into(),
+            ErrorInfo::default(),
+            0,
+        )
         .await
         .unwrap();
 
@@ -1211,6 +1335,176 @@ pub async fn finish_redelivery_with_other_epoch_is_noop<S: ParkingStore>(
     assert_eq!(list_all(&store, P).await.len(), 3);
 }
 
+/// `get` finds an entry by id within its pipeline only.
+pub async fn get_returns_entry_of_pipeline_only<S: ParkingStore>(make: impl AsyncFn() -> S) {
+    let store = make().await;
+    store
+        .park(P, vec![retrying(0, 1, "a"), dead(1, 2, "b")], 10)
+        .await
+        .unwrap();
+    store.park(Q, vec![retrying(0, 1, "a")], 10).await.unwrap();
+    let in_p = list_all(&store, P).await;
+    let in_q = list_all(&store, Q).await;
+
+    for entry in &in_p {
+        assert_eq!(store.get(P, entry.id).await.unwrap().as_ref(), Some(entry));
+        assert_eq!(store.get(Q, entry.id).await.unwrap(), None);
+    }
+    assert_eq!(
+        store.get(Q, in_q[0].id).await.unwrap().as_ref(),
+        Some(&in_q[0])
+    );
+    assert_eq!(store.get(P, in_q[0].id).await.unwrap(), None);
+    assert_eq!(store.get(P, MISSING).await.unwrap(), None);
+
+    store.delivered(in_p[0].id).await.unwrap();
+    assert_eq!(store.get(P, in_p[0].id).await.unwrap(), None);
+}
+
+/// `list` with `after` returns only ids above it, still in id order and within the limit, so
+/// pages chain by the last id of the previous page.
+pub async fn list_after_cursor<S: ParkingStore>(make: impl AsyncFn() -> S) {
+    let store = make().await;
+    store
+        .park(
+            P,
+            (0..5).map(|o| retrying(o as u32 % 2, o, "k")).collect(),
+            0,
+        )
+        .await
+        .unwrap();
+    store.park(Q, vec![retrying(0, 0, "k")], 0).await.unwrap();
+    let ids: Vec<ParkedId> = list_all(&store, P).await.iter().map(|e| e.id).collect();
+    assert_eq!(ids.len(), 5);
+
+    let page = |after, limit| ParkedFilter {
+        after,
+        limit,
+        ..all()
+    };
+    let listed = |entries: Vec<Parked>| entries.iter().map(|e| e.id).collect::<Vec<_>>();
+    assert_eq!(
+        listed(store.list(P, page(None, 2)).await.unwrap()),
+        ids[..2]
+    );
+    assert_eq!(
+        listed(store.list(P, page(Some(ids[1]), 2)).await.unwrap()),
+        ids[2..4]
+    );
+    assert_eq!(
+        listed(store.list(P, page(Some(ids[3]), 2)).await.unwrap()),
+        ids[4..]
+    );
+    assert!(
+        store
+            .list(P, page(Some(ids[4]), 2))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // An id below every entry is no filter at all.
+    assert_eq!(listed(store.list(P, page(Some(0), 10)).await.unwrap()), ids);
+
+    // `after` combines with the other filters.
+    let in_one = ParkedFilter {
+        partition: Some(0),
+        after: Some(ids[0]),
+        ..all()
+    };
+    assert_eq!(
+        listed(store.list(P, in_one).await.unwrap()),
+        [ids[2], ids[4]]
+    );
+}
+
+/// The error kind and status are stored by `park` and `failed` and read back; an entry parked
+/// without them reads as kind `unknown`.
+pub async fn error_kind_and_status_round_trip<S: ParkingStore>(make: impl AsyncFn() -> S) {
+    let store = make().await;
+    let with = |offset, kind, status| NewParked {
+        error_info: ErrorInfo { kind, status },
+        ..dead(0, offset, "k")
+    };
+    store
+        .park(
+            P,
+            vec![
+                with(1, ErrorKind::Retryable, Some(503)),
+                with(2, ErrorKind::Fatal, Some(400)),
+                with(3, ErrorKind::Transform, None),
+                with(4, ErrorKind::Unknown, None),
+                NewParked {
+                    last_error: None,
+                    error_info: ErrorInfo::default(),
+                    ..retrying(0, 5, "k")
+                },
+            ],
+            0,
+        )
+        .await
+        .unwrap();
+    let stored: Vec<ErrorInfo> = list_all(&store, P)
+        .await
+        .iter()
+        .map(|e| e.error_info)
+        .collect();
+    assert_eq!(
+        stored,
+        [
+            ErrorInfo {
+                kind: ErrorKind::Retryable,
+                status: Some(503)
+            },
+            ErrorInfo {
+                kind: ErrorKind::Fatal,
+                status: Some(400)
+            },
+            ErrorInfo {
+                kind: ErrorKind::Transform,
+                status: None
+            },
+            ErrorInfo::default(),
+            ErrorInfo::default(),
+        ]
+    );
+
+    let fifth = find(&store, P, 0, 5).await;
+    let info = ErrorInfo {
+        kind: ErrorKind::Fatal,
+        status: Some(410),
+    };
+    store
+        .failed(
+            fifth.id,
+            ParkedStatus::Dead,
+            1,
+            None,
+            "gone".into(),
+            info,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(find(&store, P, 0, 5).await.error_info, info);
+    // A later failure without a status clears it.
+    store
+        .failed(
+            fifth.id,
+            ParkedStatus::Dead,
+            2,
+            None,
+            "bad".into(),
+            ErrorInfo::transform(),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get(P, fifth.id).await.unwrap().unwrap().error_info,
+        ErrorInfo::transform()
+    );
+}
+
 pub async fn run_all<S: ParkingStore>(make: impl AsyncFn() -> S) {
     park_is_idempotent_on_offset(&make).await;
     blocked_keys_reflects_retrying_entries(&make).await;
@@ -1227,6 +1521,7 @@ pub async fn run_all<S: ParkingStore>(make: impl AsyncFn() -> S) {
     expire_dead_counts_from_death_not_park(&make).await;
     retry_now_revives_dead(&make).await;
     remove_tombstones_with_reason(&make).await;
+    remove_where_tombstones_by_status(&make).await;
     tombstone_is_listed(&make).await;
     pipelines_are_isolated(&make).await;
     partitions_are_isolated(&make).await;
@@ -1242,4 +1537,7 @@ pub async fn run_all<S: ParkingStore>(make: impl AsyncFn() -> S) {
     finish_redelivery_with_other_seq_is_noop(&make).await;
     finish_redelivery_with_other_epoch_is_noop(&make).await;
     abandon_redelivery_keeps_entries(&make).await;
+    get_returns_entry_of_pipeline_only(&make).await;
+    list_after_cursor(&make).await;
+    error_kind_and_status_round_trip(&make).await;
 }

@@ -72,15 +72,13 @@ const OPERATORS: [&str; 22] = [
     "cel.@block",
 ];
 
-/// One compiled expression.
-#[derive(Debug)]
+/// One compiled expression. No `Debug`: the program's literals can hold an interpolated value.
 struct Expression {
     program: Program,
     /// Which of [`VARIABLES`] it reads.
     reads: [bool; VARIABLES.len()],
 }
 
-#[derive(Debug)]
 struct RouteExpr {
     name: String,
     kind: RouteKind,
@@ -94,11 +92,15 @@ pub(crate) struct Cel {
     route: Vec<RouteExpr>,
 }
 
+/// Names the expressions, never their compiled programs: a program's literals can hold a value
+/// interpolated into the expression at config load.
 impl std::fmt::Debug for Cel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let compiled = format_args!("<compiled>");
+        let route: Vec<&str> = self.route.iter().map(|r| r.name.as_str()).collect();
         f.debug_struct("Cel")
-            .field("filter", &self.filter)
-            .field("route", &self.route)
+            .field("filter", &self.filter.as_ref().map(|_| compiled))
+            .field("route", &route)
             .finish_non_exhaustive()
     }
 }
@@ -210,7 +212,7 @@ impl Cel {
                         type_name(&other)
                     )));
                 }
-                Err(err) => return Err(fail(err.to_string())),
+                Err(err) => return Err(fail(eval_message(&self.env, &err))),
             }
         }
         let mut fields = BTreeMap::new();
@@ -222,7 +224,7 @@ impl Cel {
             let name = &r.name;
             let value = match r.expr.program.execute(&ctx) {
                 Ok(value) => value,
-                Err(err) => return Err(fail(format!("{name}: {err}"))),
+                Err(err) => return Err(fail(format!("{name}: {}", eval_message(&self.env, &err)))),
             };
             let value = match (r.kind, value) {
                 (_, ::cel::Value::Null) => continue,
@@ -268,9 +270,9 @@ fn string_map(
             };
             match v {
                 ::cel::Value::String(v) => Ok((k.to_string(), v.to_string())),
+                // Not the key: it may be a value interpolated into the expression, or data.
                 other => Err(format!(
-                    "{name}[{:?}] is {}, not string",
-                    k.as_str(),
+                    "{name}: a value is {}, not string",
                     type_name(other)
                 )),
             }
@@ -296,6 +298,131 @@ fn type_name(value: &::cel::Value) -> &'static str {
         C::Opaque(_) => "opaque",
         C::Struct(_) => "struct",
         C::Null => "null",
+    }
+}
+
+/// An evaluation error, by kind and the types involved only (`cel: no such key`,
+/// `cel: unsupported operator add (string, int)`).
+///
+/// `cel`'s own message quotes values (`String("Bearer …")`), keys and function messages, any of
+/// which can be data or a `${NAME}` value interpolated into the expression at config load; this
+/// message reaches the WARN log, the parked change's `last_error`, `walle dlq` and the API. So it
+/// never holds a value, a key or field name, a function's message or the expression: only the
+/// variant, CEL type names, static operator names, registered function names and counts.
+#[allow(deprecated)] // The deprecated variants are still raised by some paths; name them too.
+fn eval_message(env: &Env, err: &::cel::ExecutionError) -> String {
+    use ::cel::ExecutionError as E;
+    let t = type_name;
+    let message = match err {
+        E::InvalidArgumentCount { expected, actual } => {
+            format!("invalid argument count (expected {expected}, got {actual})")
+        }
+        E::UnsupportedTargetType { target } => format!("invalid argument type ({})", t(target)),
+        E::NotSupportedAsMethod { method, target } => match function_name(env, method) {
+            Some(method) => format!("method {method} not supported on {}", t(target)),
+            None => format!("method not supported on {}", t(target)),
+        },
+        E::UnsupportedKeyType(key) => format!("unsupported map key type ({})", t(key)),
+        E::UnexpectedType { got, want } => format!(
+            "type mismatch (got {}, want {})",
+            known_type(got),
+            known_type(want)
+        ),
+        E::NoSuchKey(_) => "no such key".to_owned(),
+        E::NoSuchOverload(overload) => {
+            let types: Vec<_> = overload
+                .argument_types()
+                .iter()
+                .map(|a| known_type(a))
+                .collect();
+            match function_name(env, overload.function()) {
+                Some(f) => format!("no matching overload for {f} ({})", types.join(", ")),
+                None => format!("no matching overload ({})", types.join(", ")),
+            }
+        }
+        E::UndeclaredReference(_) => "undeclared reference".to_owned(),
+        E::MissingArgumentOrTarget => "missing argument or target".to_owned(),
+        E::ValuesNotComparable(a, b) => {
+            format!("values not comparable ({} vs {})", t(a), t(b))
+        }
+        E::UnsupportedUnaryOperator(op, v) => format!("unsupported operator {op} ({})", t(v)),
+        E::UnsupportedBinaryOperator(op, a, b) => {
+            format!("unsupported operator {op} ({}, {})", t(a), t(b))
+        }
+        E::UnsupportedMapIndex(index) => format!("unsupported map index ({})", t(index)),
+        E::UnsupportedListIndex(index) => format!("unsupported list index ({})", t(index)),
+        E::UnsupportedIndex(index, target) => {
+            format!("cannot index {} with {}", t(target), t(index))
+        }
+        E::UnsupportedFunctionCallIdentifierType(_) => "unsupported function call".to_owned(),
+        E::UnsupportedFieldsConstruction(_) => "unsupported fields construction".to_owned(),
+        E::FunctionError { function, .. } => match function_name(env, function) {
+            Some(f) => format!("function {f} failed"),
+            None => "function failed".to_owned(),
+        },
+        E::DivisionByZero(_) => "division by zero".to_owned(),
+        E::RemainderByZero(_) => "remainder by zero".to_owned(),
+        E::Overflow(op, a, b) => format!("overflow in {op} ({}, {})", t(a), t(b)),
+        E::IndexOutOfBounds(_) => "index out of bounds".to_owned(),
+        E::DuplicateKey(_) => "duplicate map key".to_owned(),
+        E::InternalError(_) => "internal error".to_owned(),
+        E::Interrupted => "evaluation interrupted".to_owned(),
+        E::IterationBudgetExceeded { limit } => format!("iteration budget of {limit} exceeded"),
+        _ => "evaluation error".to_owned(),
+    };
+    format!("cel: {message}")
+}
+
+/// A function or operator name `cel` reports, when it is a fixed one: an operator (by a
+/// readable name) or a function the environment registers. `None` for any other text, which
+/// could have come from the expression.
+fn function_name<'a>(env: &Env, name: &'a str) -> Option<&'a str> {
+    let operator = match name {
+        operators::ADD => "add",
+        operators::SUBSTRACT => "sub",
+        operators::MULTIPLY => "mul",
+        operators::DIVIDE => "div",
+        operators::MODULO => "rem",
+        operators::EQUALS => "eq",
+        operators::NOT_EQUALS => "ne",
+        operators::LESS => "lt",
+        operators::LESS_EQUALS => "le",
+        operators::GREATER => "gt",
+        operators::GREATER_EQUALS => "ge",
+        operators::NEGATE => "neg",
+        operators::LOGICAL_NOT => "not",
+        operators::LOGICAL_AND => "and",
+        operators::LOGICAL_OR => "or",
+        operators::CONDITIONAL => "conditional",
+        operators::INDEX => "index",
+        operators::OPT_INDEX => "optional index",
+        operators::OPT_SELECT => "optional select",
+        operators::IN => "in",
+        _ => return env.function(name).is_some().then_some(name),
+    };
+    Some(operator)
+}
+
+/// A type name `cel` reports as text, when it is a CEL type name; `other` for any other text,
+/// which can be a value's debug form.
+fn known_type(name: &str) -> &'static str {
+    match name {
+        "bool" => "bool",
+        "bytes" => "bytes",
+        "double" => "double",
+        "int" => "int",
+        "uint" => "uint",
+        "string" => "string",
+        "list" => "list",
+        "map" => "map",
+        "null" | "null_type" => "null",
+        "type" => "type",
+        "dyn" => "dyn",
+        "optional_type" => "optional",
+        "timestamp" | "google.protobuf.Timestamp" => "timestamp",
+        "duration" | "google.protobuf.Duration" => "duration",
+        "google.protobuf.Any" => "any",
+        _ => "other",
     }
 }
 
@@ -750,7 +877,7 @@ mod tests {
         Value,
     };
 
-    use super::to_cel;
+    use super::{env, eval_message, to_cel};
     use crate::{
         ColumnRule, CompileError, FilterReason, Stage, Transform, TransformConfig, TransformError,
         Verdict,
@@ -1264,7 +1391,7 @@ mod tests {
         assert_eq!(err.stage, Stage::Route);
         assert_eq!(err.message, "headers returned string, not map");
         let err = failed(run(route(&[("headers", "{'a': 1}")]).unwrap(), insert("x")));
-        assert_eq!(err.message, "headers[\"a\"] is int, not string");
+        assert_eq!(err.message, "headers: a value is int, not string");
         let err = failed(run(route(&[("headers", "{1: 'a'}")]).unwrap(), insert("x")));
         assert_eq!(err.message, "headers has a int key, not string");
         let err = failed(run(route(&[("topic", "after.nope")]).unwrap(), insert("x")));
@@ -1372,5 +1499,212 @@ mod tests {
                 .unwrap()
                 .route_may_split_keys()
         );
+    }
+
+    /// A `${NAME}` is interpolated into the expression text before it is compiled, so a value
+    /// the expression holds may be a secret: an evaluation error names types only, never a
+    /// value, a key or the expression (data values are kept out the same way).
+    #[test]
+    fn eval_errors_never_quote_a_value() {
+        const SECRET: &str = "tok-SECRET-123";
+        let route_cases = [
+            (
+                ("topic", "'Bearer tok-SECRET-123' + after.age"),
+                "topic: cel: unsupported operator add (string, int)",
+            ),
+            (
+                (
+                    "headers",
+                    "{'authorization': 'Bearer tok-SECRET-123' + after.age}",
+                ),
+                "headers: cel: unsupported operator add (string, int)",
+            ),
+            (
+                ("headers", "{'tok-SECRET-123': after.age}"),
+                "headers: a value is int, not string",
+            ),
+            (
+                ("topic", "{'a': 'b'}['tok-SECRET-123']"),
+                "topic: cel: no such key",
+            ),
+        ];
+        for ((field, expr), want) in route_cases {
+            let err = failed(run(route(&[(field, expr)]).unwrap(), insert("x")));
+            assert_eq!(err.stage, Stage::Route, "{expr}");
+            assert!(!err.message.contains(SECRET), "{expr}: {}", err.message);
+            assert!(!err.to_string().contains(SECRET), "{expr}: {err}");
+            assert_eq!(err.message, want, "{expr}");
+        }
+        let filter_cases = [
+            (
+                "'tok-SECRET-123' + after.age == 'x'",
+                "cel: unsupported operator add (string, int)",
+            ),
+            ("after.age / 0 == 1", "cel: division by zero"),
+            ("int('tok-SECRET-123') == 1", "cel: function int failed"),
+            ("after.tok_SECRET_123 == 1", "cel: no such key"),
+            // A data value (`email`) is kept out the same way.
+            (
+                "after.email - 1 == 0",
+                "cel: unsupported operator sub (string, int)",
+            ),
+        ];
+        for (expr, want) in filter_cases {
+            let err = failed(run(filter(expr).unwrap(), insert("x")));
+            assert_eq!(err.stage, Stage::Filter, "{expr}");
+            for leak in [SECRET, "tok_SECRET_123", "a@example.com"] {
+                assert!(!err.message.contains(leak), "{expr}: {}", err.message);
+            }
+            assert_eq!(err.message, want, "{expr}");
+        }
+    }
+
+    /// Each `cel` evaluation error maps to a fixed message naming types only; every value, key,
+    /// function message and unregistered name below holds "SECRET".
+    #[test]
+    #[allow(deprecated)]
+    fn eval_messages_name_types_only() {
+        use ::cel::ExecutionError as E;
+        use ::cel::Value as C;
+        let s = || C::String(Arc::new("tok-SECRET-123".to_owned()));
+        let key = || Arc::new("tok-SECRET-123".to_owned());
+        let cases = [
+            (
+                E::UnsupportedBinaryOperator("add", s(), C::Int(5)),
+                "cel: unsupported operator add (string, int)",
+            ),
+            (E::NoSuchKey(key()), "cel: no such key"),
+            (E::UndeclaredReference(key()), "cel: undeclared reference"),
+            (
+                E::UnexpectedType {
+                    got: "String(\"tok-SECRET-123\")".into(),
+                    want: "int".into(),
+                },
+                "cel: type mismatch (got other, want int)",
+            ),
+            (
+                E::UnexpectedType {
+                    got: "string".into(),
+                    want: "int for field SECRET in x".into(),
+                },
+                "cel: type mismatch (got string, want other)",
+            ),
+            (
+                E::ValuesNotComparable(s(), C::Int(1)),
+                "cel: values not comparable (string vs int)",
+            ),
+            (E::DivisionByZero(C::Int(7)), "cel: division by zero"),
+            (E::RemainderByZero(C::Int(7)), "cel: remainder by zero"),
+            (
+                E::Overflow("mul", C::Int(i64::MAX), C::Int(2)),
+                "cel: overflow in mul (int, int)",
+            ),
+            (E::IndexOutOfBounds(C::Int(9)), "cel: index out of bounds"),
+            (E::DuplicateKey(s()), "cel: duplicate map key"),
+            (
+                E::UnsupportedIndex(s(), C::List(Arc::new(vec![]))),
+                "cel: cannot index list with string",
+            ),
+            (
+                E::UnsupportedKeyType(C::Float(1.5)),
+                "cel: unsupported map key type (double)",
+            ),
+            (
+                E::UnsupportedTargetType { target: s() },
+                "cel: invalid argument type (string)",
+            ),
+            (
+                E::NotSupportedAsMethod {
+                    method: "SECRET".into(),
+                    target: s(),
+                },
+                "cel: method not supported on string",
+            ),
+            (
+                E::NotSupportedAsMethod {
+                    method: "size".into(),
+                    target: C::Int(1),
+                },
+                "cel: method size not supported on int",
+            ),
+            (
+                E::FunctionError {
+                    function: "int".into(),
+                    message: "cannot parse tok-SECRET-123".into(),
+                },
+                "cel: function int failed",
+            ),
+            (
+                E::FunctionError {
+                    function: "SECRET".into(),
+                    message: "SECRET".into(),
+                },
+                "cel: function failed",
+            ),
+            (
+                E::no_such_overload("_+_", vec!["string".into(), "int".into()]),
+                "cel: no matching overload for add (string, int)",
+            ),
+            (
+                E::no_such_member_overload("SECRET", vec!["SECRET".into()]),
+                "cel: no matching overload (other)",
+            ),
+            (
+                E::InvalidArgumentCount {
+                    expected: 1,
+                    actual: 2,
+                },
+                "cel: invalid argument count (expected 1, got 2)",
+            ),
+            (
+                E::UnsupportedUnaryOperator("neg", s()),
+                "cel: unsupported operator neg (string)",
+            ),
+            (
+                E::UnsupportedMapIndex(s()),
+                "cel: unsupported map index (string)",
+            ),
+            (
+                E::UnsupportedListIndex(s()),
+                "cel: unsupported list index (string)",
+            ),
+            (
+                E::MissingArgumentOrTarget,
+                "cel: missing argument or target",
+            ),
+            (E::InternalError("SECRET".into()), "cel: internal error"),
+            (E::Interrupted, "cel: evaluation interrupted"),
+            (
+                E::IterationBudgetExceeded { limit: 100 },
+                "cel: iteration budget of 100 exceeded",
+            ),
+        ];
+        let env = env();
+        for (err, want) in cases {
+            let got = eval_message(&env, &err);
+            assert!(!got.contains("SECRET"), "{err:?}: {got}");
+            assert_eq!(got, want, "{err:?}");
+        }
+    }
+
+    /// `Debug` of a compiled transform names its parts, never the compiled programs: their
+    /// literals can hold a value interpolated into the expression.
+    #[test]
+    fn debug_never_shows_the_compiled_program() {
+        let cfg = TransformConfig {
+            filter: Some("op != 'tok-SECRET-1'".into()),
+            route: [(
+                "headers".to_string(),
+                "{'authorization': 'Bearer tok-SECRET-2'}".to_string(),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let transform = Transform::compile(&cfg, KAFKA).unwrap();
+        let debug = format!("{transform:?}");
+        assert!(!debug.contains("SECRET"), "{debug}");
+        assert!(debug.contains("headers"), "{debug}");
+        let pretty = format!("{transform:#?}");
+        assert!(!pretty.contains("SECRET"), "{pretty}");
     }
 }

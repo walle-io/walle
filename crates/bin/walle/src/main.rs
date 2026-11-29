@@ -7,9 +7,9 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{EnvFilter, Layer as _};
 use walle::{
     admin, backfill, check,
-    cli::{Cli, Command, LogFormat},
+    cli::{Cli, Command, LogFormat, Role},
     config::Config,
-    describe, dlq, health, migrate, run, schemas, shutdown as stop,
+    describe, dlq, health, migrate, run, schemas, shutdown as stop, token,
 };
 use walle_core::health::Readiness;
 use walle_telemetry::Telemetry;
@@ -45,6 +45,11 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
             false => std::process::exit(1),
         };
     }
+    // A token is made without a config: it goes into one.
+    if let Some(Command::Token(args)) = &cli.command {
+        token::run_token(&args.action, &mut std::io::stdout().lock())?;
+        return Ok(());
+    }
     // `check` reports a config that does not load as a finding, so it runs before the load.
     if let Some(Command::Check { connect, json }) = cli.command {
         let ok = check::run_check(&cli.config, connect, json, &mut std::io::stdout().lock()).await;
@@ -67,6 +72,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Command::Dlq(_) | Command::Backfill(_) | Command::Schemas(_))
     ) && let Err(e) = migrate::require_current(&config).await
     {
+        let e = config.interpolated.mask(e.to_string());
         tracing::error!(error = %e, "system DB check failed");
         return Err(e.into());
     }
@@ -74,6 +80,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         let cmd = args.into_command()?;
         let mut out = std::io::stdout().lock();
         if let Err(e) = dlq::connect_and_run_dlq(&config, cmd, &mut out).await {
+            let e = config.interpolated.mask(e.to_string());
             tracing::error!(error = %e, "dlq command failed");
             return Err(e.into());
         }
@@ -82,6 +89,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(Command::Describe { connect, json }) = cli.command {
         let mut out = std::io::stdout().lock();
         if let Err(e) = describe::run_describe(&config, connect, json, &mut out).await {
+            let e = config.interpolated.mask(e.to_string());
             tracing::error!(error = %e, "describe command failed");
             return Err(e.into());
         }
@@ -93,6 +101,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(true) => Ok(()),
             Ok(false) => std::process::exit(1),
             Err(e) => {
+                let e = config.interpolated.mask(e.to_string());
                 tracing::error!(error = %e, "migrate command failed");
                 Err(e.into())
             }
@@ -101,6 +110,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(Command::Backfill(args)) = cli.command {
         let mut out = std::io::stdout().lock();
         if let Err(e) = backfill::connect_and_run_backfill(&config, args.action, &mut out).await {
+            let e = config.interpolated.mask(e.to_string());
             tracing::error!(error = %e, "backfill command failed");
             return Err(e.into());
         }
@@ -109,21 +119,40 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(Command::Schemas(args)) = cli.command {
         let mut out = std::io::stdout().lock();
         if let Err(e) = schemas::connect_and_run_schemas(&config, args.action, &mut out).await {
+            let e = config.interpolated.mask(e.to_string());
             tracing::error!(error = %e, "schemas command failed");
             return Err(e.into());
         }
         return Ok(());
     }
 
-    // The admin port is bound first so a busy port fails before anything connects. Telemetry
-    // comes up next and goes down after `run` returns either way.
+    // The admin and api ports are bound first so a busy port fails before anything connects.
+    // Telemetry comes up next and goes down after `run` returns either way.
+    // Their errors can quote config values (an OTLP endpoint, a TLS path): masked.
+    let mask = |e: &dyn std::fmt::Display| -> Box<dyn std::error::Error> {
+        config.interpolated.mask(e.to_string()).into()
+    };
+    let roles = cli.effective_roles();
     let admin_bound = match config.admin.enabled {
-        true => Some(admin::bind(config.admin.listen).await?),
+        true => Some(
+            admin::bind(config.admin.listen)
+                .await
+                .map_err(|e| mask(&e))?,
+        ),
         false => None,
     };
-    let telemetry = Telemetry::start(config.telemetry.as_ref()).await?;
+    let api_bound = match &config.api {
+        Some(api) if roles.contains(&Role::Api) => Some(
+            walle_api::server::bind_config(api)
+                .await
+                .map_err(|e| mask(&e))?,
+        ),
+        _ => None,
+    };
+    let telemetry = Telemetry::start(config.telemetry.as_ref())
+        .await
+        .map_err(|e| mask(&e))?;
     init_logging(&cli.log, cli.log_format, false, Some(&telemetry))?;
-    let roles = cli.effective_roles();
     tracing::info!(?roles, config = %cli.config.display(), "starting walle");
 
     let shutdown = CancellationToken::new();
@@ -141,7 +170,14 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let timeout = config.shutdown_timeout;
     let outcome = stop::run_until_deadline(
-        run::run(config, roles, shutdown.clone(), &telemetry, &readiness),
+        run::run(
+            config,
+            roles,
+            api_bound,
+            shutdown.clone(),
+            &telemetry,
+            &readiness,
+        ),
         &shutdown,
         timeout,
     )
@@ -168,6 +204,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     };
     if let Err(e) = result {
+        // `run` masks its errors.
         tracing::error!(error = %e, "walle stopped on error");
         return Err(e.into());
     }

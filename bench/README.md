@@ -46,7 +46,7 @@ slot lag.
 
 ## Stage breakdown (`--stages`)
 
-`--stages` runs walle with an in-memory metrics capture instead of the no-op telemetry and, after
+`--stages` runs walle with an in-memory metrics capture instead of the default telemetry and, after
 the run, prints one line per histogram next to the receiver-side commit-to-deliver figures:
 `walle.source.receive.latency`, `walle.source.batch.duration`, `walle.log.append.duration`,
 `walle.worker.read.latency`, `walle.delivery.duration`, `walle.delivery.latency`. All attribute

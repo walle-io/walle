@@ -622,7 +622,7 @@ sources:
             },
             None => Telemetry::start(None).await.expect("no-op telemetry"),
         };
-        run(config, roles, token, &telemetry, &Readiness::new()).await
+        run(config, roles, None, token, &telemetry, &Readiness::new()).await
     });
 
     wait_for_active_slot(&src_url, &mut walle).await;

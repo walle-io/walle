@@ -324,6 +324,7 @@ async fn failure_does_not_block_other_partitions() {
             ParkedFilter {
                 status: None,
                 partition: None,
+                after: None,
                 limit: 100,
             },
         )
@@ -916,6 +917,7 @@ async fn unknown_version_uses_positional_names() {
             ParkedFilter {
                 status: None,
                 partition: None,
+                after: None,
                 limit: 100,
             },
         )

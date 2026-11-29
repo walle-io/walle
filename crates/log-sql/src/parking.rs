@@ -1,5 +1,6 @@
 //! `ParkingStore` on Postgres, in schema `walle` of walle's system DB (tables `walle.parked` and
-//! `walle.discarded`, migrations `0003_parking.sql` and `0004_parked_dead_since.sql`).
+//! `walle.discarded`, migrations `0003_parking.sql`, `0004_parked_dead_since.sql` and
+//! `0012_parked_error_kind.sql`).
 //!
 //! Every write is a single statement, so each call is atomic without an explicit transaction:
 //! `park` inserts its whole batch with one `INSERT … SELECT FROM unnest(…)`, and every deleting
@@ -25,8 +26,9 @@ use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::{Connection, Row};
 use walle_core::log::Offset;
 use walle_core::parking::{
-    Blocking, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStats, ParkedStatus,
-    ParkedUsage, ParkingStore, PendingRedelivery, Tombstone, change_bytes,
+    Blocking, ErrorInfo, ErrorKind, NewParked, ParkError, Parked, ParkedFilter, ParkedId,
+    ParkedStats, ParkedStatus, ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
+    change_bytes,
 };
 
 use crate::postgres::migrate;
@@ -36,7 +38,7 @@ use crate::postgres::migrate;
 macro_rules! columns {
     () => {
         "id, pipeline, partition, log_offset, group_key, change, status, attempts, \
-         next_attempt_at, last_error, created_at, dead_since, bytes"
+         next_attempt_at, last_error, error_kind, error_status, created_at, dead_since, bytes"
     };
 }
 
@@ -128,6 +130,44 @@ fn status(text: &str) -> Result<ParkedStatus, ParkError> {
     }
 }
 
+/// The stored `error_kind`: `NULL` for [`ErrorKind::Unknown`].
+fn kind_text(kind: ErrorKind) -> Option<&'static str> {
+    match kind {
+        ErrorKind::Unknown => None,
+        kind => Some(kind.as_str()),
+    }
+}
+
+/// `error_kind` and `error_status` as stored. A status beyond `smallint` (no protocol status
+/// walle knows of) is not stored.
+fn error_params(info: ErrorInfo) -> (Option<&'static str>, Option<i16>) {
+    (
+        kind_text(info.kind),
+        info.status.and_then(|s| i16::try_from(s).ok()),
+    )
+}
+
+fn error_info(row: &PgRow) -> Result<ErrorInfo, ParkError> {
+    let kind: Option<String> = row.try_get("error_kind").map_err(backend)?;
+    let kind = match kind.as_deref() {
+        None => ErrorKind::Unknown,
+        Some("retryable") => ErrorKind::Retryable,
+        Some("fatal") => ErrorKind::Fatal,
+        Some("transform") => ErrorKind::Transform,
+        Some(other) => {
+            return Err(ParkError::Backend(
+                format!("unknown parked error kind {other:?}").into(),
+            ));
+        }
+    };
+    let status: Option<i16> = row.try_get("error_status").map_err(backend)?;
+    Ok(ErrorInfo {
+        kind,
+        // Only non-negative statuses are written.
+        status: status.map(|s| s as u16),
+    })
+}
+
 fn parked_row(row: &PgRow) -> Result<Parked, ParkError> {
     let change: Vec<u8> = row.try_get("change").map_err(backend)?;
     let group_key: Vec<u8> = row.try_get("group_key").map_err(backend)?;
@@ -144,6 +184,7 @@ fn parked_row(row: &PgRow) -> Result<Parked, ParkError> {
         attempts: row.try_get::<i32, _>("attempts").map_err(backend)? as u32,
         next_attempt_at: row.try_get("next_attempt_at").map_err(backend)?,
         last_error: row.try_get("last_error").map_err(backend)?,
+        error_info: error_info(row)?,
         created_at: row.try_get("created_at").map_err(backend)?,
         dead_since: row.try_get("dead_since").map_err(backend)?,
         bytes: row.try_get::<i32, _>("bytes").map_err(backend)? as u64,
@@ -211,6 +252,8 @@ impl ParkingStore for PgParking {
         let mut attempts = Vec::with_capacity(n);
         let mut next_attempts = Vec::with_capacity(n);
         let mut errors = Vec::with_capacity(n);
+        let mut kinds = Vec::with_capacity(n);
+        let mut error_statuses = Vec::with_capacity(n);
         let mut sizes = Vec::with_capacity(n);
         for e in entries {
             // Partitions and attempts are bound as bigint: values that do not fit the int
@@ -224,19 +267,24 @@ impl ParkingStore for PgParking {
             attempts.push(i64::from(e.attempts));
             next_attempts.push(e.next_attempt_at);
             errors.push(e.last_error);
+            let (kind, status) = error_params(e.error_info);
+            kinds.push(kind);
+            error_statuses.push(status);
         }
 
         sqlx::query(
             "INSERT INTO walle.parked (pipeline, partition, log_offset, group_key, change, status, \
-                                       attempts, next_attempt_at, last_error, created_at, \
-                                       dead_since, bytes) \
+                                       attempts, next_attempt_at, last_error, error_kind, \
+                                       error_status, created_at, dead_since, bytes) \
              SELECT $1, e.partition, e.log_offset, e.group_key, e.change, e.status, e.attempts, \
-                    e.next_attempt_at, e.last_error, $2, \
+                    e.next_attempt_at, e.last_error, e.error_kind, e.error_status, $2, \
                     CASE WHEN e.status = 'dead' THEN $2 END, e.bytes \
              FROM unnest($3::bigint[], $4::bigint[], $5::bytea[], $6::bytea[], $7::text[], \
-                         $8::bigint[], $9::bigint[], $10::text[], $11::bigint[]) \
+                         $8::bigint[], $9::bigint[], $10::text[], $11::text[], $12::smallint[], \
+                         $13::bigint[]) \
                   WITH ORDINALITY AS e(partition, log_offset, group_key, change, status, attempts, \
-                                       next_attempt_at, last_error, bytes, ord) \
+                                       next_attempt_at, last_error, error_kind, error_status, \
+                                       bytes, ord) \
              ORDER BY e.ord \
              ON CONFLICT (pipeline, partition, log_offset) DO NOTHING",
         )
@@ -250,6 +298,8 @@ impl ParkingStore for PgParking {
         .bind(attempts)
         .bind(next_attempts)
         .bind(errors)
+        .bind(kinds)
+        .bind(error_statuses)
         .bind(sizes)
         .execute(&self.pool)
         .await
@@ -409,13 +459,16 @@ impl ParkingStore for PgParking {
         attempts: u32,
         next_attempt_at: Option<i64>,
         error: String,
+        info: ErrorInfo,
         now: i64,
     ) -> Result<(), ParkError> {
+        let (kind, error_status) = error_params(info);
         // The right-hand sides see the row as it was, so an entry already dead keeps its
         // `dead_since`.
         let done = sqlx::query(
             "UPDATE walle.parked \
              SET status = $2, attempts = $3, next_attempt_at = $4, last_error = $5, \
+                 error_kind = $7, error_status = $8, \
                  dead_since = CASE WHEN $2 = 'retrying' THEN NULL \
                                    WHEN status = 'dead' THEN dead_since \
                                    ELSE $6 END \
@@ -427,6 +480,8 @@ impl ParkingStore for PgParking {
         .bind(next_attempt_at)
         .bind(error)
         .bind(now)
+        .bind(kind)
+        .bind(error_status)
         .execute(&self.pool)
         .await
         .map_err(backend)?;
@@ -531,6 +586,7 @@ impl ParkingStore for PgParking {
              WHERE pipeline = $1 \
                AND ($2::text IS NULL OR status = $2) \
                AND ($3::bigint IS NULL OR partition = $3) \
+               AND ($5::bigint IS NULL OR id > $5) \
              ORDER BY id \
              LIMIT $4"
         );
@@ -539,10 +595,26 @@ impl ParkingStore for PgParking {
             .bind(filter.status.map(status_text))
             .bind(filter.partition.map(i64::from))
             .bind(clamp(filter.limit))
+            .bind(filter.after)
             .fetch_all(&self.pool)
             .await
             .map_err(backend)?;
         rows.iter().map(parked_row).collect()
+    }
+
+    async fn get(&self, pipeline: &str, id: ParkedId) -> Result<Option<Parked>, ParkError> {
+        const SQL: &str = concat!(
+            "SELECT ",
+            columns!(),
+            " FROM walle.parked WHERE id = $1 AND pipeline = $2"
+        );
+        let row = sqlx::query(SQL)
+            .bind(id)
+            .bind(pipeline)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(backend)?;
+        row.as_ref().map(parked_row).transpose()
     }
 
     async fn retry_now(
@@ -580,6 +652,24 @@ impl ParkingStore for PgParking {
             .bind(now)
             .bind(pipeline)
             .bind(ids);
+        let deleted: i64 = query.fetch_one(&self.pool).await.map_err(backend)?;
+        Ok(deleted as u64)
+    }
+
+    async fn remove_where(
+        &self,
+        pipeline: &str,
+        status: Option<ParkedStatus>,
+        reason: &str,
+        now: i64,
+    ) -> Result<u64, ParkError> {
+        const SQL: &str =
+            delete_with_tombstones!("pipeline = $3 AND ($4::text IS NULL OR status = $4)");
+        let query = sqlx::query_scalar::<_, i64>(SQL)
+            .bind(reason)
+            .bind(now)
+            .bind(pipeline)
+            .bind(status.map(status_text));
         let deleted: i64 = query.fetch_one(&self.pool).await.map_err(backend)?;
         Ok(deleted as u64)
     }

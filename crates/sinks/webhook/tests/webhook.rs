@@ -132,6 +132,7 @@ async fn status_classification() {
                 (None, Ok(())) => {}
                 (Some(class), Err(e)) => {
                     assert_eq!(e.class, class, "status {status}");
+                    assert_eq!(e.status, Some(status), "the HTTP status is kept");
                     assert!(e.message.contains(&status.to_string()), "{}", e.message);
                 }
                 other => panic!("status {status}: unexpected {other:?}"),
@@ -186,6 +187,7 @@ async fn connect_error_is_retryable() {
     let outcome = sink.deliver(&sample_changes()[..1]).await;
     let e = outcome[0].as_ref().unwrap_err();
     assert_eq!(e.class, ErrorClass::Retryable, "{}", e.message);
+    assert_eq!(e.status, None, "no response, no HTTP status");
 }
 
 #[tokio::test]

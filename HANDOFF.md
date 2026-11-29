@@ -1552,3 +1552,89 @@ files by a counter and prints the child's output on failure. After the fixes: `j
 `e2e_sigterm_*` tests passed in every run; `just compose-smoke` passed (an insert right after ready reached the
 webhook). `just docker` 4 m 18 s (image 72,574,142 B, user 65532); `just docker-smoke`, `just docker-scan` (no
 findings), `just lint-actions`, `just licenses` and `just deny` pass.
+
+## Management API (plan 8a, 2026-12-01)
+
+Plan: `docs/superpowers/plans/2026-12-01-management-api.md`; the decisions (D1 to D25, revision 2 holds the owner's
+answers) are in `2026-12-01-management-api-decisions.md`, and the execution record (rulings, deviations, deferred
+minors) in `.superpowers/sdd/2026-12-01-management-api/progress.md`. User-facing: README "Management API" and its
+"Known limitations" entry. No push, tag, image or release was made.
+
+**Design.**
+- Crate `crates/api` (`walle-api`): the HTTP layer (axum, `utoipa` 6 with `utoipa-axum`), authentication,
+  authorization, audit, rate limits, its own DTOs, the OpenAPI document and an `ops` module that `walle dlq` and
+  `walle backfill` now share with the API. The binary depends on it, never the reverse; `walle-core` has no
+  `utoipa`. New store traits (`AuditStore`, `InstanceRegistry`, `ControlStore`) follow the existing pattern (trait in
+  `walle-core`, Postgres in `walle-log-sql`, in-memory plus conformance suite in `walle-testkit`).
+- Listener: opt-in (`api` section and the `api` role), default `127.0.0.1:8464`, its own pool
+  `system_db_pool.api` (`log.partitions + 4`; it holds one tail reader per partition). `--roles=api` alone runs the migration gate and the heartbeat. Stop: one bound,
+  `walle_api::server::STOP_TIMEOUT` (2 s), for plain HTTP (the binary's timeout) and TLS (axum-server's graceful
+  drain) alike; tail streams are cancelled first.
+- Request path, outermost first: request id, sensitive headers, trace span and `http.server.request.duration`,
+  problem errors, 64 KiB body limit, CORS (when on), the browser guard (loopback `Host` under `none`; JSON content
+  type and own-or-allowed `Origin` for unsafe methods), authentication (the chain `none` | `tokens` | `proxy`,
+  inside the 30 s timeout, with the per-peer auth-failure limiter), then the handler, which authorizes once through
+  `ApiContext` (the `Authorizer` trait, `RoleAuthorizer` by default). `every_route_has_an_action` walks the
+  generated document against `authz::ROUTES`. Unknown paths answer `401` before `404` to unauthenticated callers.
+- Mutations go through `ApiContext::mutate`: authorize, rate limit, audit `started` row (a failed insert refuses
+  with `503`), then the operation and the audit result in a spawned task in the request span, so a disconnect or
+  timeout cannot leave a committed change audited as `started`.
+- Tokens: `walle.<id>.<secret>`, Argon2id at the crate defaults, a dummy verify for unknown ids, a 5-minute cache of
+  1,024 entries keyed by blake3, verifications capped at one per CPU; `walle token create`. Proxy: headers trusted
+  only from `trusted_cidrs` (IPv4-mapped peers normalized; mapped CIDR entries refused; catch-alls need
+  `allow_any_peer`), a forged user header from elsewhere is `401` even with a valid token (`Authenticator::veto`),
+  colliding header names refused.
+- `data:read` is never implied by a role. Without it DLQ reads omit `last_error`, `key` and `change`
+  (`x-walle-redacted`); `error_kind` and `error_status` (migration 0012) are always shown.
+- Status: every process heartbeats into `walle.instances` (5 s; stale 30 s; deleted on clean stop or after 1 h stale)
+  with readiness, the config digest (blake3 of `describe --json`), slot stats from its readers, counter totals from
+  an internal SDK `ManualReader` (built even without telemetry) and the pauses its workers observe. Rates are 60 s
+  differences of the totals; log lag is read on request with a 2 s cache.
+- Pause: `walle.pipeline_controls` plus `NOTIFY walle_control` in one transaction; each worker process holds one
+  `LISTEN` (replaced on a reconnect error) and polls every 4 s (`CONTROL_POLL`). Workers gate before the log read and
+  at the top of the tick; an in-flight batch finishes. The response and status carry `backlog` and the growth
+  warning (D19 revision 2: the log has no size limit, `on_failure.limits` does not bound a paused pipeline).
+- Tail: one hub per process (a reader per partition while a stream is open, stopping 30 s after the last), a bounded
+  broadcast of `api.tail.buffer` (1,024), `event: lagged` with an upper-bound `dropped`, `max_streams` 8 and
+  `max_duration` 1 h, no resume.
+- CORS off by default (exact origins, GET/POST, no credentials, `*` refused). TLS through axum-server with the
+  aws-lc-rs provider, read once at startup. JSON body rejections map to `400` problems.
+- Migrations `0010_audit`, `0011_instances`, `0012_parked_error_kind`, `0013_pipeline_controls` (forward-only; the
+  plan text had 0012 and 0013 the other way round).
+
+**Owner decisions (revision 2).** `data:read` not implied by admin; the full `last_error` behind `data:read`
+(viewers get kind and status); no `/sinks` collection (sink nested in each pipeline); the reader is not paused;
+the long-pause cost surfaced in the response, status and docs; the remote CLI later (8c, generated from
+`openapi.json`).
+
+**Rulings worth remembering.** `info.version` is the crate version, so a version bump needs `just openapi` (the
+release step regenerates it). A non-walle `Authorization` header stays rejected under `[tokens, proxy]`. The
+per-peer auth-failure budget is shared by every client behind a proxy. The own-origin check is a literal
+`scheme://Host` match; `cors.allowed_origins` is the escape hatch behind a Host-rewriting proxy. `::/0` with
+`allow_any_peer` does not match IPv4 peers (documented: list `0.0.0.0/0` too). The TLS drain equals the binary's
+2 s bound.
+
+**Notes for 8b (D11).** OIDC through `openidconnect` 4.1 with a small adapter on walle's reqwest 0.13 (not its
+`reqwest` feature, which would add reqwest 0.12); sessions with `tower-sessions` 0.15 and
+`tower-sessions-sqlx-store` 0.16, the store's table created by a walle migration so the downgrade guard covers it;
+`cookie` at least 0.18.3 (RUSTSEC-2026-0594); not `axum-login`. Cookie CSRF: the D4 guard plus a per-session token
+header. OIDC is one more `Authenticator`; the chain, `Principal` and `Authorizer` stay. Re-check maintenance of
+these crates when 8b starts.
+
+**Measured.** Telemetry-off overhead of the always-on SDK meter (Task 6 gate, 2 %): bench median 81,450 rows/s
+before and 92,996 after (`--rows 1000000 --writers 8 --batch 1000 --partitions 16 --repeat 3`), at load 5 to 20, so
+read as "no measurable overhead"; a quiet-machine re-run is still open for the final review.
+**Results** (Apple M2 Pro, Docker Desktop, 2026-11-29, Task 13). `just ci` green twice (1,075 passed, 0 failed, 270
+ignored; 67 s, then 42 s warm). `cargo test --workspace -- --ignored` on PG 17: 270/270 in 7 m 40 s. PG 15 and 19
+are run by the controller after the final review. `just deny` (advisories, licenses, sources ok), `just licenses`
+and `just lint-actions` pass. `just docker` 1 m 24 s (warm cache); `just compose-smoke` passes in the default, the
+`kafka` profile and the separate-DB variants, and now also lists the pipelines with the demo token and checks a
+tokenless request gets `401`.
+**Image size (final fix wave).** The image had gone over its 80,000,000 B gate: 80,419,599 B (plan 7:
+72,574,142 B), with the `dist` binary at 45,469,808 B (plan 7: 34,967,184 B). `codegen-units = 1` in
+`[profile.dist]` brought the Linux `dist` binary to 36,033,168 B (-20.8 %) and the image to 69,145,943 B, so
+`just docker-smoke` passes and the gate stays at 80 MB. Cost: a cold `cargo build --profile dist -p walle --locked`
+on the M2 Pro took 132 s instead of 120 s (+10 %); the macOS binary went from 40,366,512 to 32,257,072 B.
+`panic = "abort"` was not used (unwinding is relied on). The growth since plan 7 was not broken down per crate
+(`cargo bloat` is not installed); the reviewer found no duplicate TLS provider and attributes most of it to
+walle-api's own code.

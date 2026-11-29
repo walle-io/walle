@@ -1,0 +1,67 @@
+[package]
+name = "walle-api"
+description = "walle management API: HTTP listener, problem errors and the OpenAPI document"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# `ApiState::for_tests` for other crates' tests.
+testing = ["dep:walle-testkit"]
+
+[dependencies]
+argon2.workspace = true
+async-trait.workspace = true
+axum = { workspace = true, features = ["json", "matched-path", "query"] }
+# In-process TLS (`api.tls`).
+axum-server.workspace = true
+base64.workspace = true
+blake3.workspace = true
+getrandom.workspace = true
+governor.workspace = true
+humantime.workspace = true
+ipnet.workspace = true
+opentelemetry.workspace = true
+# The aws-lc-rs provider that `api.tls` installs as the process default.
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-opentelemetry.workspace = true
+utoipa.workspace = true
+utoipa-axum.workspace = true
+url.workspace = true
+uuid = { workspace = true, features = ["serde", "std"] }
+walle-core.workspace = true
+walle-telemetry.workspace = true
+walle-transform.workspace = true
+# The schema cache the live tail resolves changes through, as the worker does.
+walle-worker.workspace = true
+# The in-memory audit store of `ApiState::for_tests`.
+walle-testkit = { workspace = true, optional = true }
+
+[dev-dependencies]
+# `ApiState::for_tests` in the integration tests.
+walle-api = { path = ".", features = ["testing"] }
+# `NewParked::group_key` in the status tests.
+bytes.workspace = true
+# A self-signed certificate made at test time, for the TLS tests.
+rcgen.workspace = true
+reqwest.workspace = true
+serde-saphyr.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+# `ServiceExt::oneshot`, to call the router with a chosen peer.
+tower.workspace = true
+# A capture layer for the `walle::audit` events.
+tracing-subscriber.workspace = true
+walle-testkit.workspace = true
+
+[lints]
+workspace = true

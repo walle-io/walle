@@ -45,6 +45,7 @@ use opentelemetry::metrics::noop::NoopMeterProvider;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use walle_core::SourceId;
+use walle_core::control::PauseGate;
 use walle_core::health::ReadyFlag;
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore};
 use walle_core::parking::{ParkError, ParkingStore};
@@ -61,7 +62,7 @@ pub use policy::{
 use partition::PartitionWorker;
 use policy::Jitter;
 use recorder::Recorder;
-use schemas::SchemaCache;
+pub use schemas::SchemaCache;
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -199,6 +200,7 @@ pub struct Worker {
     jitter_seed: u64,
     metrics: WorkerMetrics,
     readiness: ReadyFlag,
+    pause: PauseGate,
 }
 
 impl Worker {
@@ -250,6 +252,7 @@ impl Worker {
             jitter_seed,
             metrics: WorkerMetrics::new(&NoopMeterProvider::new().meter("walle")),
             readiness: ReadyFlag::detached(),
+            pause: PauseGate::never(),
         }
     }
 
@@ -263,6 +266,19 @@ impl Worker {
     /// session under `exactly_once`). It is never cleared: a partition error stops the run.
     pub fn with_readiness(mut self, flag: ReadyFlag) -> Self {
         self.readiness = flag;
+        self
+    }
+
+    /// Pause while `gate` is paused (D19); [`PauseGate::never`] by default. Each partition checks
+    /// it at the top of its loop, before the tick that would expire, redeliver parked changes
+    /// and read the log: no sink call, sink transaction or uncommitted batch is open there, so a
+    /// batch in flight when the pause arrives finishes and commits first (under `exactly_once`
+    /// the pause falls between sink transactions); under `at_least_once` it is checked again
+    /// between redelivering parked changes and reading the log. While paused a partition reads, delivers and
+    /// parks nothing, holds no transaction open and keeps its readiness; it waits for the resume
+    /// or `shutdown`.
+    pub fn with_pause(mut self, gate: PauseGate) -> Self {
+        self.pause = gate;
         self
     }
 
@@ -330,6 +346,7 @@ impl Worker {
                     &self.config.sink_kind,
                 ),
                 Arc::clone(&gate),
+                self.pause.clone(),
             );
             tasks.spawn(partition_worker.run());
         }

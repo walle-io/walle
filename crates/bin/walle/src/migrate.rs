@@ -205,7 +205,7 @@ mod tests {
     fn status(set: &'static str, pending: &[(i64, &str)]) -> MigrationStatus {
         MigrationStatus {
             set,
-            applied: 9,
+            applied: 13,
             pending: pending
                 .iter()
                 .map(|(version, description)| Migration {
@@ -221,14 +221,14 @@ mod tests {
     #[test]
     fn pending_list_formats_versions() {
         let statuses = [
-            status("walle", &[(10, "next"), (11, "after")]),
+            status("walle", &[(14, "next"), (15, "after")]),
             status("etl", &[(20261201000000, "store change")]),
         ];
         assert_eq!(
             pending_list(&statuses, true),
-            "walle 0010 next, walle 0011 after, etl 20261201000000 store change"
+            "walle 0014 next, walle 0015 after, etl 20261201000000 store change"
         );
-        assert_eq!(pending_list(&statuses[..1], false), "0010 next, 0011 after");
+        assert_eq!(pending_list(&statuses[..1], false), "0014 next, 0015 after");
     }
 }
 

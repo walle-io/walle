@@ -14,7 +14,7 @@ mod store;
 mod union;
 
 pub use backfill::manager::BackfillConfig;
-pub use slot_stats::{SlotStats, slot_stats};
+pub use slot_stats::{SlotStats, SlotStatsHandle, slot_stats};
 pub use source::{InitialSnapshot, MemoryBackpressure, PostgresSource, PostgresSourceConfig};
 
 /// The name of the apply-worker replication slot etl creates for the pipeline `pipeline_id` (a

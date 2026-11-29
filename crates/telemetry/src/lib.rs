@@ -10,6 +10,7 @@ mod instruments;
 mod metered_log;
 #[cfg(feature = "testing")]
 pub mod testing;
+mod totals;
 pub mod trace;
 
 use std::time::Duration;
@@ -30,6 +31,8 @@ pub use instruments::{
     WorkerMetrics,
 };
 pub use metered_log::MeteredLog;
+pub use totals::TotalsReader;
+pub use walle_core::instances::{PipelineTotals, Totals};
 
 const METER_NAME: &str = "walle";
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,11 +49,12 @@ pub enum TelemetryError {
     },
 }
 
-/// Running telemetry: the providers, the Prometheus registry and the meter.
+/// Running telemetry: the providers, the Prometheus registry, the meter and the counter totals.
 #[derive(Debug)]
 pub struct Telemetry {
     meter: Meter,
     meter_provider: Option<SdkMeterProvider>,
+    totals: TotalsReader,
     tracer_provider: Option<SdkTracerProvider>,
     tracer: Option<SdkTracer>,
     encoder: Option<MetricsEncoder>,
@@ -58,21 +62,32 @@ pub struct Telemetry {
 }
 
 impl Telemetry {
-    /// Starts the configured exporters. `None` yields a no-op meter and nothing listens.
+    /// Starts the configured exporters. Every provider also carries the cumulative reader behind
+    /// [`Telemetry::totals`]; `None` builds a provider with only that reader, so nothing is
+    /// exported.
     ///
     /// Nothing listens: the Prometheus text is served by the caller's listener through
     /// [`Telemetry::metrics_encoder`]. OTLP exporters connect lazily, so an unreachable
     /// collector never delays startup. Must run inside a tokio runtime.
     pub async fn start(config: Option<&TelemetryConfig>) -> Result<Self, TelemetryError> {
+        let (totals, totals_reader) = TotalsReader::new();
         let Some(config) = config else {
-            return Ok(Self::noop());
+            let meter_provider = SdkMeterProvider::builder()
+                .with_reader(totals_reader)
+                .build();
+            let mut telemetry = Self::with_meter(meter_provider.meter(METER_NAME));
+            telemetry.meter_provider = Some(meter_provider);
+            telemetry.totals = totals;
+            return Ok(telemetry);
         };
         config.validate()?;
 
         let resource = Resource::builder()
             .with_service_name(config.service_name.clone())
             .build();
-        let mut meters = SdkMeterProvider::builder().with_resource(resource.clone());
+        let mut meters = SdkMeterProvider::builder()
+            .with_resource(resource.clone())
+            .with_reader(totals_reader);
         if let Some(otlp) = &config.otlp {
             let exporter = metric_exporter(otlp)?;
             let reader = PeriodicReader::builder(exporter)
@@ -109,6 +124,7 @@ impl Telemetry {
         Ok(Self {
             meter,
             meter_provider: Some(meter_provider),
+            totals,
             tracer_provider,
             tracer,
             encoder,
@@ -116,16 +132,13 @@ impl Telemetry {
         })
     }
 
-    fn noop() -> Self {
-        let provider = opentelemetry::metrics::noop::NoopMeterProvider::new();
-        Self::with_meter(provider.meter(METER_NAME))
-    }
-
-    /// A telemetry that only hands out `meter`, with no exporters of its own.
+    /// A telemetry that only hands out `meter`, with no exporters of its own; its totals are
+    /// always empty.
     pub(crate) fn with_meter(meter: Meter) -> Self {
         Self {
             meter,
             meter_provider: None,
+            totals: TotalsReader::default(),
             tracer_provider: None,
             tracer: None,
             encoder: None,
@@ -135,6 +148,16 @@ impl Telemetry {
 
     pub fn meter(&self) -> Meter {
         self.meter.clone()
+    }
+
+    /// The totals of walle's own counters since `start` (see [`TotalsReader::totals`]).
+    pub fn totals(&self) -> Totals {
+        self.totals.totals()
+    }
+
+    /// A handle that reads [`Telemetry::totals`], for tasks that outlive a borrow of `self`.
+    pub fn totals_reader(&self) -> TotalsReader {
+        self.totals.clone()
     }
 
     /// The `tracing` layer that exports spans, when traces are enabled.

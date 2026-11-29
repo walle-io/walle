@@ -405,10 +405,10 @@ pipelines:
     fn status(pending: usize, unknown: Vec<i64>) -> MigrationStatus {
         MigrationStatus {
             set: "walle",
-            applied: 9,
+            applied: 13,
             pending: (0..pending)
                 .map(|i| Migration {
-                    version: 10 + i as i64,
+                    version: 14 + i as i64,
                     description: "next".into(),
                 })
                 .collect(),
@@ -438,15 +438,15 @@ pipelines:
         let warn = &migration_findings(&[status(1, vec![])], SystemDbMigrations::Auto)[0];
         assert_eq!(
             warn.message,
-            "walle: 1 pending: 0010 next; applied at the next start"
+            "walle: 1 pending: 0014 next; applied at the next start"
         );
         let fail = &migration_findings(&[status(1, vec![])], SystemDbMigrations::Verify)[0];
         assert_eq!(
             fail.message,
-            "walle: 1 pending: 0010 next; run `walle migrate`"
+            "walle: 1 pending: 0014 next; run `walle migrate`"
         );
         let ok = &migration_findings(&[status(0, vec![])], SystemDbMigrations::Auto)[0];
-        assert_eq!(ok.message, "walle: up to date (9)");
+        assert_eq!(ok.message, "walle: up to date (13)");
     }
 
     #[tokio::test]

@@ -1,0 +1,997 @@
+//! Source and pipeline status (D14, D15): log lag, readiness, parked usage and throughput rates.
+//!
+//! Everything comes from the system DB: the log, the parking store and the instance registry.
+//! Readiness, slot stats and observed pause states are read from the registry, and requested
+//! pauses from the pipeline controls, on each request; rates come from heartbeat totals the
+//! sampler ([`StatusService::spawn_sampler`]) collects every 5 s.
+//! Staleness is judged on the registry's clock, as `GET /api/v1/instances` judges it.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use walle_core::control::{ControlStore, PipelineControl};
+use walle_core::instances::{Instance, InstanceListing, InstanceRegistry, Totals};
+use walle_core::log::{ConsumerGroup, LogStore};
+use walle_core::parking::{ParkedUsage, ParkingStore};
+
+use crate::catalog::{Catalog, PipelineDescription, PipelineEntry, SourceEntry};
+use crate::dto::{
+    Backlog, ComponentState, LogLag, ManagedBy, ObservedPause, PAUSE_GROWTH_WARNING, ParkedSummary,
+    PartitionLag, PauseView, PipelineRates, PipelineState, PipelineStatus, SinkView, SlotStats,
+    SourceRates, SourceStatus, TablesView, Usage,
+};
+use crate::error::ApiError;
+use crate::routes::audit::rfc3339;
+use crate::routes::instances::is_stale;
+
+/// How long a pipeline's log lag is served from the cache (D15).
+pub const LAG_CACHE: Duration = Duration::from_secs(2);
+/// How often the sampler reads the heartbeats.
+pub const SAMPLE_EVERY: Duration = Duration::from_secs(5);
+/// The window rates are computed over.
+pub const RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Samples kept per instance: one window of 5 s samples, both ends included.
+pub const SAMPLES_KEPT: usize = 13;
+
+/// Builds the status of the configured sources and pipelines.
+pub struct StatusService {
+    log: Arc<dyn LogStore>,
+    parking: Arc<dyn ParkingStore>,
+    instances: Arc<dyn InstanceRegistry>,
+    controls: Arc<dyn ControlStore>,
+    catalog: Arc<Catalog>,
+    lag_cache: Mutex<HashMap<String, (Instant, LogLag)>>,
+    samples: Mutex<Samples>,
+}
+
+/// The heartbeat totals the sampler collected.
+#[derive(Default)]
+struct Samples {
+    /// The registry's clock at the last sample; `None` before the first.
+    now: Option<i64>,
+    /// Each listed instance's samples, oldest first, never empty.
+    by_instance: HashMap<Uuid, VecDeque<Sample>>,
+}
+
+struct Sample {
+    /// The heartbeat's `last_seen`.
+    at: i64,
+    totals: Totals,
+}
+
+fn micros(d: Duration) -> i64 {
+    i64::try_from(d.as_micros()).unwrap_or(i64::MAX)
+}
+
+/// Logs a system DB error and answers `503`: the error chain may hold a URL.
+fn unavailable(what: &'static str) -> impl FnOnce(&dyn std::fmt::Display) -> ApiError {
+    move |error| {
+        tracing::error!(%error, "cannot read the {what}");
+        ApiError::Unavailable(format!("the {what} is unavailable"))
+    }
+}
+
+impl StatusService {
+    pub fn new(
+        log: Arc<dyn LogStore>,
+        parking: Arc<dyn ParkingStore>,
+        instances: Arc<dyn InstanceRegistry>,
+        controls: Arc<dyn ControlStore>,
+        catalog: Arc<Catalog>,
+    ) -> Self {
+        Self {
+            log,
+            parking,
+            instances,
+            controls,
+            catalog,
+            lag_cache: Mutex::default(),
+            samples: Mutex::default(),
+        }
+    }
+
+    /// Reads the heartbeats at once and then every [`SAMPLE_EVERY`], until `shutdown` fires
+    /// (also mid-read). A failed read is logged when reads start failing, and retried.
+    pub fn spawn_sampler(self: Arc<Self>, shutdown: CancellationToken) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(SAMPLE_EVERY);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut failing = false;
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    _ = ticker.tick() => {}
+                }
+                let listed = tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    listed = self.instances.list() => listed,
+                };
+                match listed {
+                    Ok(listing) => {
+                        if std::mem::take(&mut failing) {
+                            tracing::info!("the instance registry is readable again");
+                        }
+                        self.observe(&listing);
+                    }
+                    Err(error) if !failing => {
+                        failing = true;
+                        tracing::warn!(%error, "cannot sample the instance registry for rates");
+                    }
+                    Err(_) => {}
+                }
+            }
+        })
+    }
+
+    /// Records one heartbeat listing: a sample per instance whose heartbeat is new, at most
+    /// [`SAMPLES_KEPT`] each. An instance no longer listed (stopped or pruned) is forgotten.
+    fn observe(&self, listing: &InstanceListing) {
+        let mut samples = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        samples.now = Some(listing.now);
+        samples
+            .by_instance
+            .retain(|id, _| listing.instances.iter().any(|i| i.id == *id));
+        for i in &listing.instances {
+            let kept = samples.by_instance.entry(i.id).or_default();
+            if kept.back().is_some_and(|last| last.at >= i.last_seen) {
+                continue;
+            }
+            if kept.len() == SAMPLES_KEPT {
+                kept.pop_front();
+            }
+            kept.push_back(Sample {
+                at: i.last_seen,
+                totals: i.report.totals.clone(),
+            });
+        }
+    }
+
+    /// The per-second rate of the total `value` picks: per non-stale instance, the difference
+    /// between its first and last sample in the last [`RATE_WINDOW`] over the time between them,
+    /// summed. `None` before the first sample, or while an instance has fewer than two.
+    fn rate(&self, value: impl Fn(&Totals) -> u64) -> Option<f64> {
+        let samples = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        let now = samples.now?;
+        let since = now.saturating_sub(micros(RATE_WINDOW));
+        let mut sum = 0.0;
+        for kept in samples.by_instance.values() {
+            if kept.back().is_none_or(|last| is_stale(now, last.at)) {
+                continue;
+            }
+            let mut window = kept.iter().filter(|s| s.at >= since);
+            let first = window.next()?;
+            let last = window.next_back()?;
+            // Samples of one instance have strictly increasing `at`, so the time is never 0.
+            let per_sec = value(&last.totals).saturating_sub(value(&first.totals)) as f64
+                / ((last.at - first.at) as f64 / 1e6);
+            sum += per_sec;
+        }
+        Some(sum)
+    }
+
+    fn pipeline_rates(&self, id: &str) -> PipelineRates {
+        let of = |pick: fn(&walle_core::instances::PipelineTotals) -> u64| {
+            self.rate(|t| t.pipelines.get(id).map_or(0, pick))
+        };
+        PipelineRates {
+            delivered_per_sec: of(|p| p.delivered),
+            failed_per_sec: of(|p| p.failed),
+            filtered_per_sec: of(|p| p.filtered),
+            parked_per_sec: of(|p| p.parked),
+        }
+    }
+
+    fn source_rates(&self, id: &str) -> SourceRates {
+        SourceRates {
+            changes_per_sec: self.rate(|t| t.sources.get(id).copied().unwrap_or(0)),
+        }
+    }
+
+    /// `Σ_p end(p) − committed(p)` for the pipeline's consumer group, cached for [`LAG_CACHE`].
+    async fn lag(&self, pipeline: &str) -> Result<LogLag, ApiError> {
+        {
+            let cache = self.lag_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, lag)) = cache.get(pipeline)
+                && at.elapsed() < LAG_CACHE
+            {
+                return Ok(lag.clone());
+            }
+        }
+        let group = ConsumerGroup(pipeline.to_owned());
+        let mut partitions = Vec::new();
+        for partition in 0..self.log.partitions() {
+            let end = self.log.end(partition).await;
+            let end = end.map_err(|e| unavailable("log")(&e))?.0;
+            let committed = self.log.committed(&group, partition).await;
+            let committed = committed
+                .map_err(|e| unavailable("log")(&e))?
+                .map_or(0, |offset| offset.0);
+            partitions.push(PartitionLag {
+                partition,
+                end,
+                committed,
+            });
+        }
+        let lag = LogLag {
+            changes: partitions
+                .iter()
+                .map(|p| p.end.saturating_sub(p.committed))
+                .sum(),
+            partitions,
+        };
+        self.lag_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pipeline.to_owned(), (Instant::now(), lag.clone()));
+        Ok(lag)
+    }
+
+    async fn listing(&self) -> Result<InstanceListing, ApiError> {
+        self.instances
+            .list()
+            .await
+            .map_err(|e| unavailable("instance registry")(&e))
+    }
+
+    /// Every pipeline, in config order.
+    pub async fn pipelines(&self) -> Result<Vec<PipelineStatus>, ApiError> {
+        let listing = self.listing().await?;
+        let mut statuses = Vec::with_capacity(self.catalog.pipelines.len());
+        for entry in &self.catalog.pipelines {
+            statuses.push(self.pipeline_status(entry, &listing).await?);
+        }
+        Ok(statuses)
+    }
+
+    /// The pipeline `id`; `404` when it is not configured.
+    pub async fn pipeline(&self, id: &str) -> Result<PipelineStatus, ApiError> {
+        let entry = self.pipeline_entry(id)?;
+        let listing = self.listing().await?;
+        self.pipeline_status(entry, &listing).await
+    }
+
+    /// The pause state of the pipeline `id`, with `control` as its stored control row (what the
+    /// caller just wrote); `404` when it is not configured.
+    pub async fn pause(&self, id: &str, control: &PipelineControl) -> Result<PauseView, ApiError> {
+        let entry = self.pipeline_entry(id)?;
+        let listing = self.listing().await?;
+        let mut view = self.pause_view(&entry.description, &listing, Some(control));
+        view.backlog.changes = self.lag(id).await?.changes;
+        Ok(view)
+    }
+
+    /// The catalog entry of the pipeline `id`; `404` when it is not configured.
+    pub(crate) fn pipeline_entry(&self, id: &str) -> Result<&PipelineEntry, ApiError> {
+        self.catalog
+            .pipelines
+            .iter()
+            .find(|p| p.description.id == id)
+            .ok_or_else(|| ApiError::NotFound {
+                kind: "pipeline",
+                id: id.to_owned(),
+            })
+    }
+
+    async fn control(&self, id: &str) -> Result<Option<PipelineControl>, ApiError> {
+        self.controls
+            .get(id)
+            .await
+            .map_err(|e| unavailable("pipeline controls")(&e))
+    }
+
+    /// Every source, in config order.
+    pub async fn sources(&self) -> Result<Vec<SourceStatus>, ApiError> {
+        let listing = self.listing().await?;
+        Ok(self
+            .catalog
+            .sources
+            .iter()
+            .map(|entry| self.source_from(entry, &listing))
+            .collect())
+    }
+
+    /// The source `id`; `404` when it is not configured.
+    pub async fn source(&self, id: &str) -> Result<SourceStatus, ApiError> {
+        let entry = self
+            .catalog
+            .sources
+            .iter()
+            .find(|s| s.description.id == id)
+            .ok_or_else(|| ApiError::NotFound {
+                kind: "source",
+                id: id.to_owned(),
+            })?;
+        let listing = self.listing().await?;
+        Ok(self.source_from(entry, &listing))
+    }
+
+    async fn pipeline_status(
+        &self,
+        entry: &PipelineEntry,
+        listing: &InstanceListing,
+    ) -> Result<PipelineStatus, ApiError> {
+        let id = &entry.description.id;
+        let control = self.control(id).await?;
+        let mut status = self.pipeline_from(entry, listing, control.as_ref());
+        status.lag = self.lag(id).await?;
+        status.paused.backlog.changes = status.lag.changes;
+        let stats = self
+            .parking
+            .stats(id)
+            .await
+            .map_err(|e| unavailable("parking store")(&e))?;
+        status.parked = ParkedSummary {
+            retrying: usage(stats.retrying),
+            dead: usage(stats.dead),
+        };
+        Ok(status)
+    }
+
+    /// The pipeline from the catalog, `listing`, its `control` row and the rates, with no lag
+    /// or parked usage.
+    fn pipeline_from(
+        &self,
+        entry: &PipelineEntry,
+        listing: &InstanceListing,
+        control: Option<&PipelineControl>,
+    ) -> PipelineStatus {
+        let d = &entry.description;
+        let component = format!("worker:{}", d.id);
+        let workers = components(listing, &component);
+        let paused = self.pause_view(d, listing, control);
+        // Paused once every instance running a worker of the pipeline reports it paused.
+        let all_observed = || {
+            live(listing)
+                .filter(|i| {
+                    i.report
+                        .readiness
+                        .components
+                        .iter()
+                        .any(|c| c.name == component)
+                })
+                .all(|i| i.report.paused.get(&d.id) == Some(&true))
+        };
+        let state = if workers.is_empty() {
+            PipelineState::Stopped
+        } else if paused.requested && all_observed() {
+            PipelineState::Paused
+        } else if workers.iter().any(|w| !w.ready) {
+            PipelineState::Degraded
+        } else {
+            PipelineState::Running
+        };
+        PipelineStatus {
+            id: d.id.clone(),
+            managed_by: ManagedBy::Yaml,
+            source: d.source.clone(),
+            sink: SinkView {
+                kind: d.sink_kind.clone(),
+                delivery: d.delivery.clone(),
+            },
+            tables: TablesView {
+                include: d.tables_include.clone(),
+                exclude: d.tables_exclude.clone(),
+            },
+            ops: d.ops.clone(),
+            filter: d.filter.clone(),
+            route: d.route.clone(),
+            columns: d.columns.clone(),
+            on_failure: d.on_failure.clone(),
+            state,
+            workers,
+            lag: LogLag {
+                changes: 0,
+                partitions: Vec::new(),
+            },
+            parked: ParkedSummary {
+                retrying: usage(ParkedUsage::default()),
+                dead: usage(ParkedUsage::default()),
+            },
+            rates: self.pipeline_rates(&d.id),
+            paused,
+        }
+    }
+
+    /// The pause state from `control` and `listing`, with a backlog of 0 changes (the caller
+    /// fills in the lag).
+    fn pause_view(
+        &self,
+        d: &PipelineDescription,
+        listing: &InstanceListing,
+        control: Option<&PipelineControl>,
+    ) -> PauseView {
+        let observed = live(listing)
+            .filter_map(|i| {
+                i.report.paused.get(&d.id).map(|&paused| ObservedPause {
+                    instance: i.id,
+                    hostname: i.hostname.clone(),
+                    paused,
+                })
+            })
+            .collect();
+        let requested = control.is_some_and(|c| c.paused);
+        PauseView {
+            requested,
+            reason: control.and_then(|c| c.reason.clone()),
+            changed_by: control.map(|c| c.changed_by.clone()),
+            changed_at: control.map(|c| rfc3339(c.changed_at)),
+            observed,
+            backlog: Backlog {
+                changes: 0,
+                ingest_per_sec: self.source_rates(&d.source).changes_per_sec,
+            },
+            warnings: match requested {
+                true => vec![PAUSE_GROWTH_WARNING.to_owned()],
+                false => Vec::new(),
+            },
+        }
+    }
+
+    fn source_from(&self, entry: &SourceEntry, listing: &InstanceListing) -> SourceStatus {
+        let d = &entry.description;
+        let slot_stats = live(listing)
+            .filter_map(|i| {
+                let slot = i.report.slots.iter().find(|s| s.source == d.id)?;
+                Some((i.last_seen, i.id, slot))
+            })
+            .max_by_key(|(last_seen, _, _)| *last_seen)
+            .map(|(_, instance, slot)| SlotStats {
+                instance,
+                lag_bytes: slot.lag_bytes,
+                wal_status: slot.wal_status.clone(),
+                active: slot.active,
+            });
+        SourceStatus {
+            id: d.id.clone(),
+            managed_by: ManagedBy::Yaml,
+            publication: d.publication.clone(),
+            slot: d.slot.clone(),
+            connection: d.connection.clone(),
+            initial_snapshot: d.initial_snapshot,
+            readers: components(listing, &format!("reader:{}", d.id)),
+            slot_stats,
+            rates: self.source_rates(&d.id),
+        }
+    }
+}
+
+/// The non-stale instances of `listing`.
+fn live(listing: &InstanceListing) -> impl Iterator<Item = &Instance> {
+    let now = listing.now;
+    listing
+        .instances
+        .iter()
+        .filter(move |i| !is_stale(now, i.last_seen))
+}
+
+/// Every non-stale instance's component called `name`.
+fn components(listing: &InstanceListing, name: &str) -> Vec<ComponentState> {
+    live(listing)
+        .flat_map(|i| {
+            i.report
+                .readiness
+                .components
+                .iter()
+                .filter(|c| c.name == name)
+                .map(|c| ComponentState {
+                    instance: i.id,
+                    hostname: i.hostname.clone(),
+                    ready: c.ready,
+                })
+        })
+        .collect()
+}
+
+fn usage(u: ParkedUsage) -> Usage {
+    Usage {
+        messages: u.messages,
+        bytes: u.bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use walle_core::health::ComponentStatus;
+    use walle_core::instances::{Instance, InstanceListing, PipelineTotals, SlotReport};
+    use walle_core::log::{ConsumerGroup, ConsumerLease, LogStore, Offset, WriterLease};
+    use walle_testkit::instances_conformance::instance;
+    use walle_testkit::{MemoryControls, MemoryInstances, MemoryLog, MemoryParking};
+
+    use super::*;
+    use crate::catalog::{
+        Catalog, PipelineDescription, PipelineEntry, SourceDescription, SourceEntry,
+    };
+    use crate::dto::PipelineState;
+
+    /// Micros of the registry clock in these tests: far from this host's clock.
+    const T0: i64 = 1_800_000_000_000_000;
+    const SEC: i64 = 1_000_000;
+
+    fn catalog() -> Catalog {
+        let source = SourceEntry {
+            description: SourceDescription {
+                id: "main".into(),
+                connection: "postgres://r@src:5432/app".into(),
+                publication: "walle_pub".into(),
+                slot: "walle_apply_main".into(),
+                initial_snapshot: false,
+                published_tables: None,
+            },
+        };
+        let pipeline = PipelineEntry {
+            description: PipelineDescription {
+                id: "orders".into(),
+                source: "main".into(),
+                sink_kind: "webhook".into(),
+                delivery: "at_least_once".into(),
+                tables_include: Some(vec!["public.orders".into()]),
+                tables_exclude: Vec::new(),
+                ops: vec!["insert".into()],
+                filter: None,
+                route: BTreeMap::new(),
+                columns: Vec::new(),
+                on_failure: "retry".into(),
+                on_transform_error: "dead".into(),
+                initial_snapshot: false,
+                selected_tables: None,
+            },
+            exhausted_skip: false,
+            transform: Arc::new(walle_transform::Transform::identity()),
+        };
+        Catalog::new(vec![source], vec![pipeline], b"{}")
+    }
+
+    struct Fixture {
+        log: Arc<MemoryLog>,
+        instances: Arc<MemoryInstances>,
+        controls: Arc<MemoryControls>,
+        status: StatusService,
+    }
+
+    fn fixture(partitions: u32) -> Fixture {
+        let log = Arc::new(MemoryLog::new(partitions));
+        let instances = Arc::new(MemoryInstances::new());
+        let controls = Arc::new(MemoryControls::new());
+        let status = StatusService::new(
+            log.clone(),
+            Arc::new(MemoryParking::new()),
+            instances.clone(),
+            controls.clone(),
+            Arc::new(catalog()),
+        );
+        Fixture {
+            log,
+            instances,
+            controls,
+            status,
+        }
+    }
+
+    async fn append(log: &MemoryLog, partition: u32, changes: u64) {
+        let lease = WriterLease {
+            writer: format!("reader:{partition}"),
+            epoch: 1,
+        };
+        let batch = (0..changes)
+            .map(|n| walle_testkit::change("main", n + 1, i64::try_from(n).unwrap()))
+            .collect();
+        log.append(&lease, partition, batch).await.unwrap();
+    }
+
+    async fn commit(log: &MemoryLog, partition: u32, next: u64) {
+        let lease = ConsumerLease {
+            member: "m".into(),
+            epoch: 1,
+        };
+        log.commit(
+            &ConsumerGroup("orders".into()),
+            &lease,
+            partition,
+            Offset(next),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// An instance at `last_seen` whose only component is `worker:orders` (`ready`), whose
+    /// `orders` pipeline delivered `delivered` changes, and that reports no pause state.
+    fn worker(id: u128, last_seen: i64, delivered: u64, ready: bool) -> Instance {
+        let mut i = instance(id);
+        i.last_seen = last_seen;
+        i.report.paused = BTreeMap::new();
+        i.report.readiness.components = vec![ComponentStatus {
+            name: "worker:orders".into(),
+            ready,
+        }];
+        i.report.totals.sources = BTreeMap::from([("main".into(), delivered * 2)]);
+        i.report.totals.pipelines = BTreeMap::from([(
+            "orders".into(),
+            PipelineTotals {
+                delivered,
+                ..PipelineTotals::default()
+            },
+        )]);
+        i
+    }
+
+    fn listing(now: i64, instances: Vec<Instance>) -> InstanceListing {
+        InstanceListing { now, instances }
+    }
+
+    #[tokio::test]
+    async fn lag_is_end_minus_committed_per_partition() {
+        let f = fixture(4);
+        for (partition, changes) in [(0, 5), (1, 3), (2, 7), (3, 0)] {
+            append(&f.log, partition, changes).await;
+        }
+        commit(&f.log, 0, 2).await;
+        commit(&f.log, 2, 7).await;
+        let lag = f.status.lag("orders").await.unwrap();
+        // Partition 0: 5 - 2; partition 1, never committed: 3 - 0; the rest: 0.
+        assert_eq!(lag.changes, 6, "{lag:?}");
+        let rows: Vec<(u32, u64, u64)> = lag
+            .partitions
+            .iter()
+            .map(|p| (p.partition, p.end, p.committed))
+            .collect();
+        assert_eq!(rows, [(0, 5, 2), (1, 3, 0), (2, 7, 7), (3, 0, 0)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lag_is_cached_for_two_seconds() {
+        let f = fixture(1);
+        append(&f.log, 0, 4).await;
+        assert_eq!(f.status.lag("orders").await.unwrap().changes, 4);
+        commit(&f.log, 0, 3).await;
+        tokio::time::advance(Duration::from_millis(1_999)).await;
+        assert_eq!(f.status.lag("orders").await.unwrap().changes, 4, "cached");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(f.status.lag("orders").await.unwrap().changes, 1, "expired");
+    }
+
+    #[tokio::test]
+    async fn rates_from_two_heartbeats() {
+        let f = fixture(1);
+        f.status
+            .observe(&listing(T0, vec![worker(1, T0, 100, true)]));
+        f.status.observe(&listing(
+            T0 + 30 * SEC,
+            vec![worker(1, T0 + 30 * SEC, 400, true)],
+        ));
+        let rates = f.status.pipeline_rates("orders");
+        assert_eq!(rates.delivered_per_sec, Some(10.0));
+        assert_eq!(rates.failed_per_sec, Some(0.0));
+        assert_eq!(f.status.source_rates("main").changes_per_sec, Some(20.0));
+    }
+
+    #[tokio::test]
+    async fn rates_use_the_last_60_seconds_and_13_samples() {
+        let f = fixture(1);
+        // 0/s for the first 40 s, then 10/s: only the last 60 s count.
+        for n in 0..=20 {
+            let at = T0 + n * 5 * SEC;
+            let delivered = u64::try_from((n - 8).max(0) * 50).unwrap();
+            f.status
+                .observe(&listing(at, vec![worker(1, at, delivered, true)]));
+        }
+        let rates = f.status.pipeline_rates("orders");
+        assert_eq!(rates.delivered_per_sec, Some(10.0));
+        let kept = f.status.samples.lock().unwrap().by_instance[&instance(1).id].len();
+        assert_eq!(kept, 13);
+    }
+
+    #[tokio::test]
+    async fn rates_sum_instances_and_survive_restart() {
+        let f = fixture(1);
+        let (a, b, c) = (1, 2, 3);
+        f.status.observe(&listing(
+            T0,
+            vec![worker(a, T0, 100, true), worker(b, T0, 0, true)],
+        ));
+        let t = T0 + 30 * SEC;
+        f.status.observe(&listing(
+            t,
+            vec![worker(a, t, 400, true), worker(b, t, 150, true)],
+        ));
+        assert_eq!(
+            f.status.pipeline_rates("orders").delivered_per_sec,
+            Some(15.0)
+        );
+
+        // A stops and is removed; C starts from 0.
+        let t = T0 + 35 * SEC;
+        f.status.observe(&listing(
+            t,
+            vec![worker(b, t, 175, true), worker(c, t, 0, true)],
+        ));
+        assert_eq!(
+            f.status.pipeline_rates("orders").delivered_per_sec,
+            None,
+            "C has one sample"
+        );
+        let t = T0 + 40 * SEC;
+        f.status.observe(&listing(
+            t,
+            vec![worker(b, t, 200, true), worker(c, t, 50, true)],
+        ));
+        // B: 200 over 40 s; C: 50 over 5 s. A's samples are gone, so nothing goes negative.
+        assert_eq!(
+            f.status.pipeline_rates("orders").delivered_per_sec,
+            Some(15.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn rates_null_with_one_sample() {
+        let f = fixture(1);
+        let rates = f.status.pipeline_rates("orders");
+        assert_eq!(rates.delivered_per_sec, None, "never sampled");
+        f.status
+            .observe(&listing(T0, vec![worker(1, T0, 100, true)]));
+        // The same heartbeat read twice is one sample.
+        f.status
+            .observe(&listing(T0 + 5 * SEC, vec![worker(1, T0, 100, true)]));
+        let rates = f.status.pipeline_rates("orders");
+        assert_eq!(rates.delivered_per_sec, None);
+        assert_eq!(rates.parked_per_sec, None);
+        assert_eq!(f.status.source_rates("main").changes_per_sec, None);
+    }
+
+    #[tokio::test]
+    async fn sampler_samples_and_stops_on_shutdown() {
+        let f = fixture(1);
+        f.instances.heartbeat(&worker(1, 0, 0, true)).await.unwrap();
+        let status = Arc::new(f.status);
+        let shutdown = CancellationToken::new();
+        let sampler = Arc::clone(&status).spawn_sampler(shutdown.clone());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while status.samples.lock().unwrap().by_instance.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first sample is taken at once");
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(1), sampler)
+            .await
+            .expect("the sampler stops on shutdown")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn state_degraded_when_a_worker_not_ready() {
+        let f = fixture(1);
+        f.instances.heartbeat(&worker(1, 0, 0, true)).await.unwrap();
+        f.instances
+            .heartbeat(&worker(2, 0, 0, false))
+            .await
+            .unwrap();
+        let status = f.status.pipeline("orders").await.unwrap();
+        assert_eq!(status.state, PipelineState::Degraded);
+        let ready: Vec<bool> = status.workers.iter().map(|w| w.ready).collect();
+        assert_eq!(ready, [true, false]);
+        assert_eq!(status.workers[1].hostname, "host-2");
+
+        f.instances.remove(instance(2).id).await.unwrap();
+        let status = f.status.pipeline("orders").await.unwrap();
+        assert_eq!(status.state, PipelineState::Running);
+    }
+
+    #[tokio::test]
+    async fn state_stopped_without_live_workers() {
+        let f = fixture(1);
+        let status = f.status.pipeline("orders").await.unwrap();
+        assert_eq!(status.state, PipelineState::Stopped);
+        assert!(status.workers.is_empty());
+
+        // A reader-only instance runs no worker of this pipeline.
+        let mut reader = instance(1);
+        reader.report.readiness.components = vec![ComponentStatus {
+            name: "reader:main".into(),
+            ready: true,
+        }];
+        f.instances.heartbeat(&reader).await.unwrap();
+        let status = f.status.pipeline("orders").await.unwrap();
+        assert_eq!(status.state, PipelineState::Stopped);
+        let source = f.status.source("main").await.unwrap();
+        assert_eq!(source.readers.len(), 1);
+        assert!(source.readers[0].ready);
+    }
+
+    #[tokio::test]
+    async fn stale_instances_are_ignored() {
+        let f = fixture(1);
+        let now = T0 + 60 * SEC;
+        let mut stale = worker(1, now - 30 * SEC - 1, 0, true);
+        stale.report.slots = vec![SlotReport {
+            source: "main".into(),
+            slot: "walle_apply_main".into(),
+            lag_bytes: Some(1),
+            wal_status: Some("lost".into()),
+            active: false,
+        }];
+        stale.report.paused = BTreeMap::from([("orders".into(), true)]);
+        let mut fresh = worker(2, now - 30 * SEC, 0, true);
+        fresh.report.slots = vec![SlotReport {
+            lag_bytes: Some(2),
+            wal_status: Some("reserved".into()),
+            active: true,
+            ..stale.report.slots[0].clone()
+        }];
+        fresh.report.paused = BTreeMap::from([("orders".into(), false)]);
+        let mut older = worker(3, now - 20 * SEC, 0, true);
+        older.report.slots = Vec::new();
+        let mut freshest = worker(4, now - 10 * SEC, 0, true);
+        freshest.report.slots = vec![SlotReport {
+            lag_bytes: Some(4),
+            ..fresh.report.slots[0].clone()
+        }];
+        let listed = listing(now, vec![stale, fresh, older, freshest]);
+
+        let status = f
+            .status
+            .pipeline_from(&f.status.catalog.pipelines[0], &listed, None);
+        let workers: Vec<String> = status.workers.iter().map(|w| w.hostname.clone()).collect();
+        assert_eq!(workers, ["host-2", "host-3", "host-4"]);
+        assert!(!status.paused.requested);
+        assert_eq!(status.paused.observed.len(), 1);
+        assert_eq!(status.paused.observed[0].hostname, "host-2");
+        assert!(!status.paused.observed[0].paused);
+
+        let source = f.status.source_from(&f.status.catalog.sources[0], &listed);
+        assert_eq!(source.readers.len(), 0, "no reader components");
+        let slot = source.slot_stats.unwrap();
+        assert_eq!(slot.lag_bytes, Some(4), "the freshest non-stale sample");
+        assert_eq!(slot.instance, instance(4).id);
+
+        // Only the stale instance: stopped, no slot.
+        let only_stale = listing(now, vec![worker(1, now - 31 * SEC, 0, true)]);
+        let status = f
+            .status
+            .pipeline_from(&f.status.catalog.pipelines[0], &only_stale, None);
+        assert_eq!(status.state, PipelineState::Stopped);
+        let source = f
+            .status
+            .source_from(&f.status.catalog.sources[0], &only_stale);
+        assert!(source.slot_stats.is_none());
+
+        // A stale instance's samples do not count toward rates, nor make them null.
+        f.status.observe(&listing(T0, vec![worker(1, T0, 0, true)]));
+        let t = T0 + 30 * SEC;
+        f.status.observe(&listing(
+            t,
+            vec![worker(1, T0, 0, true), worker(2, t - 25 * SEC, 0, true)],
+        ));
+        f.status.observe(&listing(
+            T0 + 40 * SEC,
+            vec![worker(1, T0, 0, true), worker(2, T0 + 40 * SEC, 350, true)],
+        ));
+        assert_eq!(
+            f.status.pipeline_rates("orders").delivered_per_sec,
+            Some(10.0)
+        );
+    }
+
+    /// `worker(..)` reporting `paused` for `orders` (`None`: no pause state, an older binary).
+    fn pausable(id: u128, paused: Option<bool>) -> Instance {
+        let mut i = worker(id, 0, 0, true);
+        i.report.paused = paused
+            .map(|p| BTreeMap::from([("orders".into(), p)]))
+            .unwrap_or_default();
+        i
+    }
+
+    #[tokio::test]
+    async fn state_paused_once_every_worker_observes() {
+        use walle_core::control::ControlStore as _;
+        let f = fixture(1);
+        f.instances
+            .heartbeat(&pausable(1, Some(true)))
+            .await
+            .unwrap();
+        f.instances
+            .heartbeat(&pausable(2, Some(false)))
+            .await
+            .unwrap();
+        // Every worker paused but nobody asked: still running.
+        f.instances
+            .heartbeat(&pausable(2, Some(true)))
+            .await
+            .unwrap();
+        let status = f.status.pipeline("orders").await.unwrap();
+        assert_eq!(status.state, PipelineState::Running);
+        assert!(!status.paused.requested);
+
+        f.controls
+            .set_paused("orders", true, Some("deploy"), "alice")
+            .await
+            .unwrap();
+        let status = f.status.pipeline("orders").await.unwrap();
+        assert_eq!(status.state, PipelineState::Paused);
+        assert!(status.paused.requested);
+        assert_eq!(status.paused.reason.as_deref(), Some("deploy"));
+        assert_eq!(status.paused.changed_by.as_deref(), Some("alice"));
+        assert!(status.paused.changed_at.is_some());
+        assert_eq!(status.paused.observed.len(), 2);
+
+        // One worker has not observed it yet: the state it had.
+        f.instances
+            .heartbeat(&pausable(2, Some(false)))
+            .await
+            .unwrap();
+        let status = f.status.pipeline("orders").await.unwrap();
+        assert_eq!(status.state, PipelineState::Running);
+        let mut not_ready = pausable(2, Some(false));
+        not_ready.report.readiness.components[0].ready = false;
+        f.instances.heartbeat(&not_ready).await.unwrap();
+        let status = f.status.pipeline("orders").await.unwrap();
+        assert_eq!(status.state, PipelineState::Degraded);
+        // A worker that reports no pause state never observes one.
+        f.instances.heartbeat(&pausable(2, None)).await.unwrap();
+        let status = f.status.pipeline("orders").await.unwrap();
+        assert_eq!(status.state, PipelineState::Running);
+        assert_eq!(status.paused.observed.len(), 1);
+
+        // No worker at all: stopped, whatever was asked.
+        f.instances.remove(instance(1).id).await.unwrap();
+        f.instances.remove(instance(2).id).await.unwrap();
+        let status = f.status.pipeline("orders").await.unwrap();
+        assert_eq!(status.state, PipelineState::Stopped);
+        assert!(status.paused.requested);
+    }
+
+    #[tokio::test]
+    async fn pause_view_reports_backlog_and_growth_warning() {
+        use walle_core::control::ControlStore as _;
+        let f = fixture(2);
+        append(&f.log, 0, 4).await;
+        append(&f.log, 1, 3).await;
+        commit(&f.log, 0, 1).await;
+        // The source reads 20 changes/s: `worker` reports twice its deliveries as source reads.
+        f.status
+            .observe(&listing(T0, vec![worker(1, T0, 100, true)]));
+        f.status.observe(&listing(
+            T0 + 30 * SEC,
+            vec![worker(1, T0 + 30 * SEC, 400, true)],
+        ));
+
+        let resumed = f.status.pipeline("orders").await.unwrap();
+        assert!(resumed.paused.warnings.is_empty(), "not paused, no warning");
+        assert_eq!(resumed.paused.backlog.changes, 6);
+        assert_eq!(resumed.paused.changed_by, None, "never set");
+
+        let control = f
+            .controls
+            .set_paused("orders", true, None, "alice")
+            .await
+            .unwrap();
+        let view = f.status.pause("orders", &control).await.unwrap();
+        assert!(view.requested);
+        assert_eq!(view.backlog.changes, 6, "the log lag");
+        assert_eq!(view.backlog.ingest_per_sec, Some(20.0));
+        assert_eq!(
+            view.warnings,
+            [
+                "the log has no size limit: while paused it grows in the system DB by the \
+              source's change rate, and the backlog is delivered on resume"
+            ]
+        );
+        let status = f.status.pipeline("orders").await.unwrap();
+        assert_eq!(status.paused.warnings, view.warnings);
+        assert_eq!(status.paused.backlog.ingest_per_sec, Some(20.0));
+
+        assert!(matches!(
+            f.status.pause("nope", &control).await,
+            Err(ApiError::NotFound { .. })
+        ));
+    }
+}
