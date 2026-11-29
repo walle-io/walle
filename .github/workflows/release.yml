@@ -33,7 +33,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show
       - name: Check the tag against the workspace version
@@ -139,15 +139,15 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       PUBLISH: ${{ needs.version.outputs.publish }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: matrix.enabled == 'true'
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v4
         if: matrix.enabled == 'true' && matrix.emulated == 'true'
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
         if: matrix.enabled == 'true'
       - name: Build the bookworm binary
         if: matrix.enabled == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           target: tarball
@@ -172,7 +172,7 @@ jobs:
           if-no-files-found: error
       - name: Build the image
         if: matrix.enabled == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           target: runtime
@@ -185,7 +185,7 @@ jobs:
       - name: grype scan
         id: scan
         if: matrix.enabled == 'true'
-        uses: anchore/scan-action@v6
+        uses: anchore/scan-action@v7
         with:
           image: walle:release
           only-fixed: true
@@ -207,7 +207,7 @@ jobs:
       - name: Push the image by digest
         id: push
         if: matrix.enabled == 'true' && env.PUBLISH == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           target: runtime
@@ -237,7 +237,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show
       - uses: Swatinem/rust-cache@v2
@@ -287,13 +287,13 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
       # Every alpha is a prerelease: <version> plus, when it is the newest alpha of its base, the
       # floating <major>.<minor>.<patch>-alpha. latest and <major>.<minor> only for a
       # non-prerelease.
       - name: Image tags
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.GHCR_IMAGE }}
           tags: |
