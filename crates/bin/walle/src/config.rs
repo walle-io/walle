@@ -736,8 +736,24 @@ impl Config {
         yaml: &str,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<Config, ConfigError> {
-        let mut tree: serde_json::Value =
-            serde_saphyr::from_str(yaml).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        // A literal `api.session.key` is masked in every error, like an interpolated value, and
+        // a YAML error is then rendered without its source snippet: the snippet quotes lines
+        // around the error, cropped, so a key on a nearby line could show in part.
+        let literal_keys = LiteralKeys::of(yaml);
+        let mut tree: serde_json::Value = match serde_saphyr::from_str(yaml) {
+            Ok(tree) => tree,
+            Err(error) if literal_keys.is_empty() => {
+                return Err(ConfigError::Parse(error.to_string()));
+            }
+            Err(error) => {
+                let plain = serde_saphyr::options! { with_snippet: false };
+                let message = serde_saphyr::from_str_with_options::<serde_json::Value>(yaml, plain)
+                    .err()
+                    .unwrap_or(error)
+                    .to_string();
+                return Err(ConfigError::Parse(literal_keys.mask(&message)));
+            }
+        };
         let written = Written::of_pipelines(&tree);
         let interpolated = std::cell::RefCell::new(Vec::new());
         interpolate_tree(&mut tree, &|name: &str| {
@@ -751,7 +767,7 @@ impl Config {
         })?;
         let interpolated = Arc::new(Interpolated(interpolated.into_inner()));
         Self::from_interpolated(tree, written, &env, &interpolated)
-            .map_err(|e| interpolated.mask_error(e))
+            .map_err(|e| literal_keys.mask_error(interpolated.mask_error(e)))
     }
 
     /// The rest of [`Self::parse_with_env`], on the interpolated `tree`: every error it returns
@@ -1089,6 +1105,69 @@ impl Interpolated {
         match error {
             ConfigError::Parse(message) => ConfigError::Parse(self.mask(message)),
             ConfigError::Invalid(message) => ConfigError::Invalid(self.mask(message)),
+            other => other,
+        }
+    }
+}
+
+/// The literal values of `key:` entries in a config's text that look like an `api.session.key`
+/// (64 characters or more, not a `${NAME}` reference), masked in the config's errors as
+/// `<api.session.key>`. Any long `key:` value is masked, wherever it is: masking too much is
+/// harmless, and the text may not even parse.
+#[derive(Debug, Default)]
+struct LiteralKeys(Vec<String>);
+
+impl LiteralKeys {
+    /// The shortest value masked; a session key is base64 of at least 64 bytes (86 characters).
+    const MIN_LEN: usize = 64;
+
+    fn of(yaml: &str) -> Self {
+        let mut keys = Vec::new();
+        let mut rest = yaml;
+        while let Some(at) = rest.find("key:") {
+            let before = rest[..at].chars().next_back();
+            let after = &rest[at + "key:".len()..];
+            rest = after;
+            // `key:` itself, not `api_key:` or `monkey:`.
+            if before.is_some_and(|c| !(c.is_whitespace() || c == '{' || c == ',')) {
+                continue;
+            }
+            let value = after.trim_start_matches([' ', '\t']);
+            let value = match value.chars().next() {
+                Some(quote @ ('"' | '\'')) => {
+                    let inner = &value[1..];
+                    &inner[..inner.find(quote).unwrap_or(inner.len())]
+                }
+                _ => {
+                    let end = value
+                        .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | '#'))
+                        .unwrap_or(value.len());
+                    &value[..end]
+                }
+            };
+            if value.chars().count() >= Self::MIN_LEN && !value.starts_with("${") {
+                keys.push(value.to_owned());
+            }
+        }
+        keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
+        keys.dedup();
+        Self(keys)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn mask(&self, message: &str) -> String {
+        self.0.iter().fold(message.to_owned(), |message, key| {
+            message.replace(key.as_str(), "<api.session.key>")
+        })
+    }
+
+    fn mask_error(&self, error: ConfigError) -> ConfigError {
+        match error {
+            ConfigError::Parse(message) => ConfigError::Parse(self.mask(&message)),
+            ConfigError::Invalid(message) => ConfigError::Invalid(self.mask(&message)),
             other => other,
         }
     }
@@ -1449,6 +1528,76 @@ pipelines:
             config.api.unwrap().auth.methods,
             [walle_api::config::AuthMethod::Tokens]
         );
+    }
+
+    /// A literal `api.session.key` never shows in a config error: not in a validation or
+    /// deserialization error, and not in a YAML error's source snippet.
+    #[test]
+    fn literal_session_key_is_masked_in_errors() {
+        let key = walle_api::config::SessionKey::generate().unwrap();
+        let leaks = |error: &ConfigError| {
+            let text = error.to_string();
+            assert!(!text.contains(&key), "{text}");
+            // Nor a cropped part of it.
+            assert!(!text.contains(&key[10..40]), "{text}");
+        };
+        // A bad idle_timeout on the line after the key.
+        let yaml =
+            format!("{MINIMAL}api:\n  session:\n    key: \"{key}\"\n    idle_timeout: soon\n");
+        let error = parse(&yaml).unwrap_err();
+        assert!(matches!(error, ConfigError::Parse(_)), "{error}");
+        leaks(&error);
+        // Valid, but failing validation (idle longer than max).
+        let yaml = format!(
+            "{MINIMAL}api:\n  session:\n    key: {key}\n    idle_timeout: 2h\n    max_age: 1h\n"
+        );
+        let error = parse(&yaml).unwrap_err();
+        assert!(
+            error.to_string().contains("api.session.idle_timeout"),
+            "{error}"
+        );
+        leaks(&error);
+        // A YAML syntax error right after the key: the error is rendered without a snippet.
+        let yaml = format!("{MINIMAL}api:\n  session:\n    key: {key}\n   bad: [\n");
+        let error = parse(&yaml).unwrap_err();
+        leaks(&error);
+        // A flow mapping, and a too-short key echoed by nothing.
+        let yaml = format!("{MINIMAL}api: {{ session: {{ key: \"{key}\", nope: 1 }} }}\n");
+        let error = parse(&yaml).unwrap_err();
+        assert!(error.to_string().contains("nope"), "{error}");
+        leaks(&error);
+        // A literal key loads.
+        let config = parse(&format!("{MINIMAL}api:\n  session:\n    key: {key}\n")).unwrap();
+        assert!(config.api.unwrap().session.is_some());
+        // Without a literal key, a YAML error keeps its snippet.
+        let error = parse(&format!("{MINIMAL}api:\n  bad: [\n")).unwrap_err();
+        assert!(error.to_string().contains("-->"), "{error}");
+    }
+
+    #[test]
+    fn literal_keys_are_found_as_written() {
+        let long = "A".repeat(86);
+        for yaml in [
+            format!("key: {long}"),
+            format!("  key: \"{long}\" # c"),
+            format!("x: {{ key: '{long}', y: 1 }}"),
+            format!("x: {{a: 1,key: {long}}}"),
+        ] {
+            assert_eq!(
+                LiteralKeys::of(&yaml).0,
+                std::slice::from_ref(&long),
+                "{yaml}"
+            );
+        }
+        for yaml in [
+            format!("api_key: {long}"),
+            "key: ${WALLE_API_SESSION_KEY}".to_owned(),
+            "key: short".to_owned(),
+        ] {
+            assert!(LiteralKeys::of(&yaml).is_empty(), "{yaml}");
+        }
+        let keys = LiteralKeys::of(&format!("key: {long}"));
+        assert_eq!(keys.mask(&format!("a {long} b")), "a <api.session.key> b");
     }
 
     #[test]

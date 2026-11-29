@@ -17,6 +17,10 @@ tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 walle-core.workspace = true
+# `walle.sessions` (`PgSessions`): the maintained Postgres session store, with an update-only save.
+tower-sessions-core.workspace = true
+tower-sessions-sqlx-store.workspace = true
+rmp-serde.workspace = true
 
 [dev-dependencies]
 futures.workspace = true

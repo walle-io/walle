@@ -14,11 +14,14 @@ use walle_core::parking::ParkingStore;
 use walle_core::schema::SchemaRegistry;
 
 use crate::auth::AuthChain;
+use crate::auth::tokens::TokenAuthenticator;
 use crate::authz::{Authorizer, RoleAuthorizer};
 use crate::catalog::Catalog;
-use crate::config::{ApiConfig, ApiConfigError, TailConfig};
+use crate::config::{ApiConfig, ApiConfigError, AuthMethod, TailConfig, UiConfig};
 use crate::guard::GuardConfig;
 use crate::limit::Limits;
+use crate::oidc::Oidc;
+use crate::session::SessionSettings;
 use crate::status::StatusService;
 use crate::tail::TailHub;
 
@@ -32,6 +35,14 @@ pub struct ApiState {
     pub meter: Meter,
     /// Who the caller is.
     pub auth: Arc<AuthChain>,
+    /// `api.auth.methods`.
+    pub auth_methods: Arc<[AuthMethod]>,
+    /// The `tokens` method, also used by token sign-in; `None` when it is off.
+    pub tokens: Option<Arc<TokenAuthenticator>>,
+    /// Browser sessions: `None` without `api.session`.
+    pub session: Option<SessionSettings>,
+    /// OIDC sign-in: `None` unless the `oidc` method is on (which needs `api.session`).
+    pub oidc: Option<Arc<Oidc>>,
     /// `walle.api.auth.failures`, built once.
     pub auth_failures: Counter<u64>,
     /// What the caller may do.
@@ -69,6 +80,8 @@ pub struct ApiState {
     pub tail: Arc<TailHub>,
     /// `api.tail`: how many streams, and for how long.
     pub tail_config: TailConfig,
+    /// `api.ui`.
+    pub ui: Arc<UiConfig>,
 }
 
 /// The system DB stores the API reads and writes.
@@ -82,6 +95,8 @@ pub struct Stores {
     pub backfills: Arc<dyn BackfillStore>,
     pub schemas: Arc<dyn SchemaRegistry>,
     pub controls: Arc<dyn ControlStore>,
+    /// Where browser sessions live (`walle.sessions`); needed when `api.session` is set.
+    pub sessions: Option<Arc<dyn tower_sessions::SessionStore>>,
 }
 
 /// This process.
@@ -104,6 +119,43 @@ impl InstanceInfo {
     /// This process, with the `id` its heartbeat uses.
     pub fn with_id(id: Uuid, version: &'static str, roles: Vec<String>) -> Self {
         Self { id, version, roles }
+    }
+}
+
+/// Logs, once at start, how browser sessions are set up, and warns about setups where sign-in
+/// cannot work or the cookie is weaker than it looks.
+fn log_session_setup(config: &ApiConfig) {
+    let tokens = config.auth.methods.contains(&AuthMethod::Tokens);
+    let Some(session) = &config.session else {
+        if config.ui.enabled && config.ui.token_sign_in && tokens {
+            tracing::warn!(
+                "the web UI is on and api.auth.methods lists tokens, but api.session is missing: \
+                 token sign-in is unavailable until it is set (make a key with `walle \
+                 session-key`; see the README, Web UI)"
+            );
+        }
+        return;
+    };
+    let secure = config.session_cookie_secure();
+    let name = match secure {
+        true => crate::session::SECURE_COOKIE,
+        false => crate::session::COOKIE,
+    };
+    tracing::info!(cookie = name, secure, "api session cookie");
+    let loopback = config.listen.ip().to_canonical().is_loopback();
+    match session.cookie_secure {
+        Some(false) if !loopback => tracing::warn!(
+            listen = %config.listen,
+            "api.session.cookie_secure is false on a listener that is not loopback: the session \
+             cookie is sent without Secure, so it also travels over plain HTTP"
+        ),
+        None if secure && config.tls.is_none() && !loopback => tracing::warn!(
+            listen = %config.listen,
+            "the session cookie is Secure but the listener is plain HTTP on an address that is \
+             not loopback: browser sign-in works only behind a TLS-terminating proxy (else set \
+             api.tls, or api.session.cookie_secure: false)"
+        ),
+        _ => {}
     }
 }
 
@@ -130,9 +182,53 @@ impl ApiState {
             config.tail.buffer,
         )
         .with_meter(&meter);
+        let tokens = match config.auth.methods.contains(&AuthMethod::Tokens) {
+            true => Some(Arc::new(TokenAuthenticator::new(&config.auth.tokens)?)),
+            false => None,
+        };
+        let session = match (&config.session, stores.sessions) {
+            (Some(session), Some(store)) => Some(SessionSettings {
+                store,
+                config: session.clone(),
+                secure: config.session_cookie_secure(),
+            }),
+            (Some(_), None) => {
+                return Err(ApiConfigError::Invalid(
+                    "api.session is set but no session store was given".into(),
+                ));
+            }
+            (None, _) => None,
+        };
+        // Discovery starts in the background, and stops with the API server (which ends the
+        // tail hub's token).
+        let oidc = match (config.oidc(), &session) {
+            (Some(oidc), Some(_)) => {
+                if tokio::runtime::Handle::try_current().is_err() {
+                    return Err(ApiConfigError::Invalid(
+                        "api.auth.oidc needs a Tokio runtime to discover the provider".into(),
+                    ));
+                }
+                let oidc = Oidc::spawn(
+                    oidc,
+                    &config.auth,
+                    &meter,
+                    tail.shutdown_token().child_token(),
+                )
+                .map_err(|e| ApiConfigError::Invalid(format!("api.auth.oidc: {e}")))?;
+                Some(Arc::new(oidc))
+            }
+            _ => None,
+        };
+        let auth = AuthChain::from_parts(&config.auth, tokens.clone(), config.session.as_ref())?;
+        log_session_setup(config);
         Ok(Self {
+            oidc,
+            auth_methods: config.auth.methods.clone().into(),
+            tokens,
+            session,
             tail: Arc::new(tail),
             tail_config: config.tail,
+            ui: Arc::new(config.ui.clone()),
             audit: stores.audit,
             instances: stores.instances,
             log: stores.log,
@@ -146,7 +242,7 @@ impl ApiState {
             rate_limited: crate::limit::rate_limited_counter(&meter),
             catalog,
             instance: Arc::new(instance),
-            auth: Arc::new(AuthChain::from_config(&config.auth)?),
+            auth: Arc::new(auth),
             auth_failures: crate::auth::failures_counter(&meter),
             meter,
             authorizer: Arc::new(RoleAuthorizer),
@@ -209,6 +305,7 @@ impl Stores {
             backfills: Arc::new(walle_testkit::MemoryBackfills::new()),
             schemas: Arc::new(walle_testkit::MemorySchemaRegistry::new()),
             controls: Arc::new(walle_testkit::MemoryControls::new()),
+            sessions: None,
         }
     }
 }

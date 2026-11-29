@@ -1,4 +1,5 @@
-//! The status bodies of `/api/v1/sources` and `/api/v1/pipelines` (D14, D15, D16).
+//! The status bodies of `/api/v1/sources` and `/api/v1/pipelines` (D14, D15, D16), and the
+//! bodies of the `/auth` routes (outside the OpenAPI document).
 //!
 //! Built from the redacted catalog (`walle describe`'s offline output) and the system DB, so
 //! none of them holds a secret: a connection URL has lost its password and a sink is its kind
@@ -6,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -235,4 +236,46 @@ pub struct ObservedPause {
     pub instance: Uuid,
     pub hostname: String,
     pub paused: bool,
+}
+
+/// `GET /auth/options`: how a browser can sign in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AuthOptions {
+    /// `api.auth.methods`, in order: `none`, `tokens`, `proxy` or `oidc`.
+    pub methods: Vec<&'static str>,
+    /// The OIDC button, when `oidc` is configured.
+    pub oidc: Option<OidcOptions>,
+    /// Whether `POST /auth/token` takes a token: `tokens` is on, `api.session` is set and
+    /// `api.ui.token_sign_in` is true.
+    pub token_sign_in: bool,
+    /// Why there is no token sign-in although the `tokens` method is on: `no_session` without
+    /// an `api.session` section, `disabled` when `api.ui.token_sign_in` is false; else `null`.
+    pub token_sign_in_unavailable: Option<&'static str>,
+    /// `api.ui.proxy_logout_url`.
+    pub proxy_logout_url: Option<String>,
+}
+
+/// The OIDC part of [`AuthOptions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OidcOptions {
+    pub display_name: String,
+}
+
+/// `POST /auth/token`: the static token to exchange for a session (D8).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenSignIn {
+    pub token: String,
+}
+
+impl std::fmt::Debug for TokenSignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TokenSignIn(..)")
+    }
+}
+
+/// `POST /auth/logout`: where the browser goes next (D15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Logout {
+    pub redirect: String,
 }

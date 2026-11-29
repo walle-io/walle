@@ -150,10 +150,23 @@ impl IntoResponse for Problem {
     }
 }
 
+/// A response extension that keeps an error response's own body: [`problems`] leaves it alone.
+/// The OIDC callback's refusals are pages for the browser (D10, D13), not problems.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KeepBody;
+
 /// Middleware: makes the request's id available to error bodies, and turns an error response
 /// that is not a problem (a layer's `413` or `503`, axum's `405` or an extractor rejection) into
-/// one with the same status and headers. A short text body of a `4xx` becomes `detail`.
+/// one with the same status and headers. A short text body of a `4xx` becomes `detail`. Only
+/// for `/api/v1` and `/auth`: the web UI's own plain `404` and `405` stay as they are.
 pub(crate) async fn problems(request: Request, next: Next) -> Response {
+    let problem_path = ["/api/v1", "/auth"].iter().any(|prefix| {
+        request
+            .uri()
+            .path()
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    });
     let id = request
         .headers()
         .get(crate::trace::X_REQUEST_ID)
@@ -168,7 +181,11 @@ pub(crate) async fn problems(request: Request, next: Next) -> Response {
                 .headers()
                 .get(header::CONTENT_TYPE)
                 .is_some_and(|v| v.as_bytes().starts_with(PROBLEM_JSON.as_bytes()));
-            if !(status.is_client_error() || status.is_server_error()) || is_problem {
+            if !problem_path
+                || !(status.is_client_error() || status.is_server_error())
+                || is_problem
+                || response.extensions().get::<KeepBody>().is_some()
+            {
                 return response;
             }
             let is_text = response

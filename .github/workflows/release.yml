@@ -160,7 +160,7 @@ jobs:
         run: |
           name="walle-${VERSION}-${{ matrix.triple }}"
           mkdir -p "stage/$name/licenses"
-          cp out/walle out/THIRD-PARTY-LICENSES.html LICENSE README.md "stage/$name/"
+          cp out/walle out/THIRD-PARTY-LICENSES.html out/THIRD-PARTY-LICENSES-UI.txt LICENSE README.md "stage/$name/"
           cp licenses/C-LIBRARIES.md "stage/$name/licenses/"
           tar -C stage -czf "$name.tar.gz" "$name"
           tar -tzf "$name.tar.gz"
@@ -243,15 +243,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-about
         run: cargo install --locked cargo-about@0.9.3 --features cli
+      # The binary embeds ui/dist; the Linux builds get it from the Dockerfile's ui stage.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: ui/package.json
+      - name: Build the web UI
+        working-directory: ui
+        run: |
+          bun install --frozen-lockfile
+          bun run build
       - name: Build
+        env:
+          WALLE_UI_REQUIRE_DIST: '1'
         run: |
           cargo build --locked --profile dist -p walle
           cargo about generate --locked -m crates/bin/walle/Cargo.toml about.hbs -o THIRD-PARTY-LICENSES.html
+          cp ui/dist/THIRD-PARTY-LICENSES.txt THIRD-PARTY-LICENSES-UI.txt
       - name: Package the tarball
         run: |
           name="walle-${VERSION}-aarch64-apple-darwin"
           mkdir -p "stage/$name/licenses"
-          cp target/dist/walle THIRD-PARTY-LICENSES.html LICENSE README.md "stage/$name/"
+          cp target/dist/walle THIRD-PARTY-LICENSES.html THIRD-PARTY-LICENSES-UI.txt LICENSE README.md "stage/$name/"
           cp licenses/C-LIBRARIES.md "stage/$name/licenses/"
           tar -C stage -czf "$name.tar.gz" "$name"
           tar -tzf "$name.tar.gz"

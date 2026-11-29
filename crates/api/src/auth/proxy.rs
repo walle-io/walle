@@ -33,6 +33,28 @@ pub fn normalize_peer(ip: IpAddr) -> IpAddr {
     ip.to_canonical()
 }
 
+/// What `groups` grant: the highest of their `group_roles` roles (`None` when no group maps to
+/// one) and the union of their `group_permissions`. Shared by the proxy and OIDC sessions, so one
+/// mapping serves both (D12).
+pub fn grants<S: AsRef<str>>(
+    groups: &[S],
+    group_roles: &BTreeMap<String, Role>,
+    group_permissions: &BTreeMap<String, Vec<Permission>>,
+) -> (Option<Role>, BTreeSet<Permission>) {
+    let role = groups
+        .iter()
+        .filter_map(|group| group_roles.get(group.as_ref()))
+        .max()
+        .copied();
+    let permissions = groups
+        .iter()
+        .filter_map(|group| group_permissions.get(group.as_ref()))
+        .flatten()
+        .copied()
+        .collect();
+    (role, permissions)
+}
+
 /// The `proxy` auth method.
 #[derive(Debug)]
 pub struct ProxyAuthenticator {
@@ -114,17 +136,7 @@ impl ProxyAuthenticator {
     }
 
     fn principal(&self, user: &str, groups: &[&str]) -> Principal {
-        let role = groups
-            .iter()
-            .filter_map(|group| self.group_roles.get(*group))
-            .max()
-            .copied();
-        let permissions: BTreeSet<Permission> = groups
-            .iter()
-            .filter_map(|group| self.group_permissions.get(*group))
-            .flatten()
-            .copied()
-            .collect();
+        let (role, permissions) = grants(groups, &self.group_roles, &self.group_permissions);
         let mut kept: Vec<String> = Vec::new();
         for group in groups {
             if kept.len() == MAX_GROUPS {
@@ -140,6 +152,7 @@ impl ProxyAuthenticator {
             role,
             permissions,
             groups: kept,
+            session: None,
         }
     }
 }

@@ -179,6 +179,31 @@ pipelines:
 #   tls: { cert_file: /etc/walle/api.crt, key_file: /etc/walle/api.key }   # omitted: plain HTTP
 # Its system DB connections (default 4) are set by system_db_pool.api.
 
+# The web UI and browser sign-in (README "Web UI" and "OIDC sign-in"), all under `api`. The UI is on
+# whenever the API is; sessions are needed by the oidc method and by the UI's token sign-in.
+# Add `oidc` to api.auth.methods, and next to api.auth.tokens:
+# api:
+#   auth:
+#     oidc:
+#       issuer: https://idp.example/realms/walle   # exactly as the provider's discovery says,
+#                                                  # a trailing / included
+#       client_id: walle
+#       client_secret: "${WALLE_OIDC_CLIENT_SECRET}"   # omit for a public client
+#       redirect_url: https://walle.example/auth/callback   # registered at the provider
+#       scopes: [groups]                # on top of openid profile email
+#       groups_claim: groups            # mapped to roles by api.auth.group_roles
+#       username_claim: email           # then preferred_username, then sub
+#       post_logout_redirect_url: https://walle.example/signed-out   # register it there too
+#   session:
+#     key: "${WALLE_API_SESSION_KEY}"   # `walle session-key` prints one; every instance behind one
+#                                       # URL shares it, and changing it signs everyone out
+#     idle_timeout: 1h                  # ends after this long without a request
+#     max_age: 12h                      # and this long after sign-in
+#   ui:
+#     enabled: true                     # false: no UI, every path outside /api/v1 and /auth is a 404
+#     token_sign_in: true               # paste-a-token sign-in when method tokens is on
+#     proxy_logout_url: https://sso.example/oauth2/sign_out   # sign-out link under method proxy
+
 # Metrics and traces. Omitted: nothing is exported. See the "Observability" section of the
 # README for every metric.
 # telemetry:

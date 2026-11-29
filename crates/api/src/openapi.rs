@@ -9,12 +9,15 @@ use std::time::Duration;
 use axum::Router;
 use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware;
+use axum::routing::any;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::timeout::TimeoutLayer;
 use utoipa::OpenApi;
+use utoipa::openapi::extensions::Extensions;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use crate::authz::{self, Action};
 use crate::error::{ApiError, Problem};
 use crate::routes::{
     audit, backfills, controls, dlq, instances, meta, pipelines, schemas, sources, tail,
@@ -78,26 +81,37 @@ fn with_timeout(routes: OpenApiRouter<ApiState>, timeout: Duration) -> OpenApiRo
 }
 
 /// The routes, with a problem `404` for any other path, behind CORS (when
-/// `api.cors.allowed_origins` is set), then the request guard, then authentication. Shared
-/// layers come from [`crate::trace::layers`].
+/// `api.cors.allowed_origins` is set), then authentication. The browser guard is not here: it
+/// wraps the whole app, in [`crate::app::router`]. Shared layers come from
+/// [`crate::trace::layers`].
 pub fn router(state: ApiState) -> Router {
-    finish(api_router(), state)
+    finish(api_router(), state, true)
 }
 
-fn finish(routes: OpenApiRouter<ApiState>, state: ApiState) -> Router {
+/// [`router`] without the fallback, for [`crate::app::router`] to merge into the app. Every
+/// path under `/api/v1` that is not a route still gets the problem `404` (behind authentication),
+/// from catch-all routes, so the app's own fallback never answers one. These are ordinary routes
+/// of one router, not a nested mount, so handlers' `Path` extractors see only their own
+/// parameters.
+pub(crate) fn routes(state: ApiState) -> Router {
+    finish(api_router(), state, false)
+}
+
+fn finish(routes: OpenApiRouter<ApiState>, state: ApiState, fallback: bool) -> Router {
     let (router, _) = routes.split_for_parts();
-    let router = router
-        .fallback(not_found)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            crate::auth::authenticate,
-        ))
-        .layer(middleware::from_fn_with_state(
-            state.guard.clone(),
-            crate::guard::request_guard,
-        ));
-    // Outside the guard and authentication: a preflight carries no credentials, so the layer
-    // answers it itself. Other requests go through and get the CORS headers on the way back.
+    let mut router = router
+        .route("/api/v1", any(not_found))
+        .route("/api/v1/", any(not_found))
+        .route("/api/v1/{*rest}", any(not_found));
+    if fallback {
+        router = router.fallback(not_found);
+    }
+    let router = router.layer(middleware::from_fn_with_state(
+        state.clone(),
+        crate::auth::authenticate,
+    ));
+    // Outside authentication: a preflight carries no credentials, so the layer answers it
+    // itself. Other requests go through and get the CORS headers on the way back.
     let router = match cors(&state.cors_origins) {
         Some(cors) => router.layer(cors),
         None => router,
@@ -126,8 +140,62 @@ fn cors(origins: &[HeaderValue]) -> Option<CorsLayer> {
 const CORS_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
 /// The document `router` serves at `/api/v1/openapi.json`.
+///
+/// Every operation carries `x-walle-role` (the lowest role it needs) and `x-walle-data-read`
+/// (`required`, `optional` when the action has a data variant, or `none`), taken from
+/// [`authz::ROUTES`]; the web UI generates its permission table from them.
 pub fn document() -> utoipa::openapi::OpenApi {
-    api_router().split_for_parts().1
+    let mut document = api_router().split_for_parts().1;
+    for &(method, path, action) in authz::ROUTES {
+        let Some(item) = document.paths.paths.get_mut(path) else {
+            continue;
+        };
+        let operation = match method {
+            "GET" => item.get.as_mut(),
+            "POST" => item.post.as_mut(),
+            _ => None,
+        };
+        if let Some(operation) = operation {
+            operation.extensions = Some(role_extensions(action));
+        }
+    }
+    document
+}
+
+/// [`document`] as the pretty JSON committed in `openapi.json`. Extensions are a `HashMap` in
+/// utoipa, so the two walle keys come out in random order when served (harmless); this swaps
+/// them into a fixed order (role, then data-read) so the committed file is stable.
+#[cfg(test)]
+fn canonical_json() -> String {
+    let json = document().to_pretty_json().unwrap();
+    let mut lines: Vec<String> = json.lines().map(str::to_owned).collect();
+    for i in 0..lines.len().saturating_sub(1) {
+        let (first, second) = (lines[i].trim_start(), lines[i + 1].trim_start());
+        if first.starts_with("\"x-walle-data-read\"") && second.starts_with("\"x-walle-role\"") {
+            let indent = &lines[i][..lines[i].len() - first.len()];
+            let data = first.trim_end_matches(',');
+            let role = second.trim_end_matches(',');
+            let (role, data) = (format!("{indent}{role},"), format!("{indent}{data}"));
+            lines[i] = role;
+            lines[i + 1] = data;
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+fn role_extensions(action: Action) -> Extensions {
+    let (role, data) = authz::required(action);
+    let data_read = match (data, authz::data_variant(action)) {
+        (true, _) => "required",
+        (false, Some(_)) => "optional",
+        (false, None) => "none",
+    };
+    [
+        ("x-walle-role", role.as_str()),
+        ("x-walle-data-read", data_read),
+    ]
+    .into_iter()
+    .collect()
 }
 
 async fn not_found(uri: Uri) -> ApiError {
@@ -145,7 +213,7 @@ mod tests {
 
     #[test]
     fn openapi_json_is_current() {
-        let generated = document().to_pretty_json().unwrap() + "\n";
+        let generated = canonical_json();
         if std::env::var_os("WALLE_BLESS_OPENAPI").is_some_and(|v| v == "1") {
             let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../openapi.json");
             std::fs::write(path, generated).unwrap();
@@ -197,6 +265,48 @@ mod tests {
     }
 
     #[test]
+    fn every_operation_has_role_extensions() {
+        let value = serde_json::to_value(document()).unwrap();
+        let mut seen = 0;
+        for (path, item) in value["paths"].as_object().unwrap() {
+            for (method, operation) in item.as_object().unwrap() {
+                assert!(operation["x-walle-role"].is_string(), "{method} {path}");
+                assert!(
+                    operation["x-walle-data-read"].is_string(),
+                    "{method} {path}"
+                );
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, crate::authz::ROUTES.len());
+        for (method, path, role, data) in [
+            (
+                "post",
+                "/api/v1/pipelines/{pipeline}/pause",
+                "operator",
+                "none",
+            ),
+            (
+                "get",
+                "/api/v1/pipelines/{pipeline}/tail",
+                "viewer",
+                "required",
+            ),
+            (
+                "get",
+                "/api/v1/pipelines/{pipeline}/dlq",
+                "viewer",
+                "optional",
+            ),
+            ("get", "/api/v1/audit", "admin", "none"),
+        ] {
+            let operation = &value["paths"][path][method];
+            assert_eq!(operation["x-walle-role"], role, "{method} {path}");
+            assert_eq!(operation["x-walle-data-read"], data, "{method} {path}");
+        }
+    }
+
+    #[test]
     fn principal_role_is_required() {
         let value = serde_json::to_value(document()).unwrap();
         let principal = &value["components"]["schemas"]["Principal"];
@@ -213,7 +323,7 @@ mod tests {
     async fn slow_request_times_out_with_503_problem() {
         use axum::routing::get;
         let routes = OpenApiRouter::new().route(
-            "/slow",
+            "/api/v1/slow",
             get(|| async {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 "late"
@@ -224,6 +334,7 @@ mod tests {
             finish(
                 with_timeout(routes, Duration::from_millis(50)),
                 state.clone(),
+                true,
             ),
             &state.meter,
             &state.sensitive_headers,
@@ -232,7 +343,7 @@ mod tests {
             .await
             .unwrap();
         let server = crate::server::serve_app(bound, app, state.tail.shutdown_token());
-        let response = reqwest::get(format!("http://{}/slow", server.addr()))
+        let response = reqwest::get(format!("http://{}/api/v1/slow", server.addr()))
             .await
             .unwrap();
         assert_eq!(response.status(), 503);

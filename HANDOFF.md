@@ -1646,3 +1646,132 @@ on the M2 Pro took 132 s instead of 120 s (+10 %); the macOS binary went from 40
 `panic = "abort"` was not used (unwinding is relied on). The growth since plan 7 was not broken down per crate
 (`cargo bloat` is not installed); the reviewer found no duplicate TLS provider and attributes most of it to
 walle-api's own code.
+
+
+## Web UI and OIDC (plan 8b, 2026-12-02)
+
+Plan: `docs/superpowers/plans/2026-12-02-ui.md`; the decisions (D1 to D28, revision 2 holds the owner's answers and
+revision 3 the Unlicense ruling) are in `2026-12-02-ui-decisions.md`, and the execution record (rulings, deviations,
+deferred minors) in `.superpowers/sdd/2026-12-02-ui/progress.md`. User-facing: README "Web UI", "OIDC sign-in" and the
+"Web UI and OIDC sign-in" entry of "Known limitations". Screenshots: `docs/screenshots/`. No push, tag, image or
+release was made.
+
+**Design.**
+- `ui/` (repository root): the bun project. React 19, Vite 8, TanStack Router (code-based route tree) and Query,
+  Tailwind 4, `openapi-fetch` over types generated from `openapi.json` (`src/api/*.gen.ts`, committed, drift-checked by
+  `just ui-check` and the CI `ui` job), `eventsource-parser` for the tail (fetch, not `EventSource`: it needs the
+  statuses and a clean abort). No chart library: one SVG sparkline over the rate history the open page collected.
+  Native `<dialog>` instead of Radix Dialog, Popover, DropdownMenu and Select, because they inject `<style>` through
+  react-remove-scroll and break the CSP.
+- `crates/ui` (`walle-ui`): embeds `ui/dist` with rust-embed and serves it: ETag from the SHA-256, `304`, `.br` when
+  accepted, `/assets/` immutable and the rest `no-cache`, SPA fallback only for `GET`/`HEAD` with `Accept: text/html`
+  outside `/assets/`, the CSP of D4 and the other security headers on every response. `build.rs` writes
+  `$OUT_DIR/assets.rs` with a literal `#[folder]` path (see rulings), falls back to a committed placeholder page when
+  `ui/dist/index.html` is missing, and fails under `WALLE_UI_REQUIRE_DIST=1`. Feature `ui` of `walle` is on by default;
+  `--no-default-features --features kafka` leaves the UI code out.
+- `walle-api`: `app::router` joins `/api/v1`, `/auth/*` (outside OpenAPI) and the UI fallback under one browser guard.
+  `session.rs` (`tower-sessions` 0.15 `private`, `PostgresStore` on `walle.sessions`, migration `0014_sessions`),
+  `auth/session.rs` (`SessionAuthenticator`, first in the chain when `api.session` is set), `oidc/` (`openidconnect`
+  4.1 through a small `AsyncHttpClient` adapter on walle's reqwest 0.13: `provider`, `flow`, `claims`, `http`),
+  `routes/auth.rs`. `PrincipalKind::Oidc`, `Principal.session { csrf_token, expires_at, max_age_at }`.
+- Sessions: server-side, encrypted `HttpOnly`, `Strict` cookie (`__Host-walle_session`, or `walle_session` without
+  `Secure`); idle 1 h, max age 12 h; role recomputed from the groups on every request; a new id at each sign-in; the
+  CSRF token in `x-walle-csrf`, compared as blake3 hashes. OIDC: PKCE S256, `state`, `nonce`, the flow in its own `Lax`
+  cookie, a `200` meta-refresh landing page (a `302` would drop the `Strict` cookie on the first request), discovery
+  and JWKS in the background with a re-fetch on an unknown `kid` (once per 60 s), RP-initiated logout.
+- Packaging: a `ui` stage in the Dockerfile (Wolfi's `bun=1.4.5-r0`, pinned), `WALLE_UI_REQUIRE_DIST=1` in `build`, `portable`
+  and the release builds, CI jobs `ui` and `ui-e2e` (`needs: ui`), compose `oidc` profile with Dex and
+  `api.session` in the default config, `deploy/image-ui-smoke.sh`, `deploy/ui-e2e.sh`.
+- Tests: Vitest with happy-dom (forks pool), Rust tests with a fake IdP (a committed test RSA key, plus a rotated one),
+  Docker tests against a real Dex (`walle_testkit::dex`), and the Playwright suite: every page, light and dark, at
+  1280 px and 375 px, with axe and a `securitypolicyviolation` guard on every test.
+
+**Owner decisions (revision 2, and 3).**
+- One plan for the whole UI; the `ui` feature on by default with the placeholder, and release builds fail without the
+  real UI (D1, D3).
+- Token sign-in exchanges the token for a server session; the token is never stored in the browser (D8).
+- Sessions idle 1 h, max age 12 h, both configurable, no refresh tokens; a `Lax` flow cookie; a user whose groups map
+  to no role is refused and audited `denied` (D9, D10, D13).
+- No audit page in 8b; root only, no sub-path (D18, D19). `deny.toml` ignores RUSTSEC-2023-0071 (`rsa` 0.9 through
+  `openidconnect`: walle only verifies signatures) with the reason (D25).
+- **bun exclusively** (D27): no pnpm, npm, npx or Node CLI anywhere, not in the justfile, CI, the Dockerfile or the
+  docs. Tools run as `bun --bun x <tool>` and scripts are `.ts` files.
+- **Ultracite on Biome** (D28), as a preset only: `ui/biome.json` is written by hand and `ultracite init` is never run.
+- **Unlicense is allowed** for bundled JS (revision 3, 2026-11-29). First needed by `isbot` 5.2.4, a TanStack Router
+  dependency used only for SSR; the gate in `ui/scripts/licenses.ts` and D5 were amended.
+
+**Rulings worth remembering.**
+- R1: a task that changes `openapi.json` also runs `bun run gen:api` and commits `ui/src/api/*.gen.ts`, or the drift
+  check fails. R2: the browser guard moved from `openapi::router` to `app::router`; guard tests go through the latter.
+  R3: Task 4 made minimal `/sign-in` and `/signed-out` stubs so the 401 redirect had a target. R4: the Dex digest
+  lives in `walle_testkit::dex::IMAGE` and is copied verbatim into compose and `ui/e2e/stack.ts`; `just ui-e2e` fails
+  unless the three agree. R5: the screenshots are taken by the controller with the browser preview tools.
+- R6: Biome 2.6.9 does not accept `extends` inside `overrides`; `ui/e2e/biome.json` (`root: false`) extends
+  `ultracite/biome/playwright`.
+- rust-embed's `interpolate-folder-path` pulls `option-ext` (MPL-2.0), so it is not used: `build.rs` writes the literal
+  folder path and `include!`s it, which keeps the license allow-list unchanged.
+- The flow cookie is `Path=/`, not `/auth/callback`: browsers reject `__Host-` cookies with any other path.
+- The `iat` check (a future `iat` beyond 60 s of skew is refused) and `azp` are done by walle, since openidconnect
+  checks neither; the whole callback has a 20 s deadline so a slow provider is an audited refusal, not an unaudited drop.
+- The `issuer` is kept as written and compared byte for byte (a trailing `/` matters).
+- The compose issuer is `http://dex.localhost:5556/dex`, not `localhost`: browsers resolve `*.localhost` to loopback,
+  and compose gives the Dex service that name as a network alias, so the browser and the walle container read one
+  issuer. Compose sets `cookie_secure: false`, since plain HTTP on a non-loopback listener would otherwise get a
+  `Secure` cookie the browser drops.
+- A viewer without `data:read` sees no Tail tab (D17), so the "tail explains" case of the e2e spec asserts no tab, no
+  `/tail` request and a `data:read` note on the DLQ tab.
+- `PrincipalKind` gained `oidc`; a token session keeps kind `token`. `openapi.json` gained `SessionView`.
+- Final review ruling: a `401` without credentials (no `Authorization`, no decryptable session cookie) and a session
+  refused only for its idle or `max_age` expiry are counted in `walle.api.auth.failures` but not charged to the
+  per-peer failure limit (`AuthFailure::charged`); a signed-out browser loading the UI sent enough of them to hit `429`.
+  Bad tokens, forged or undecryptable cookies (`AuthOutcome::Unreadable`) and revoked tokens stay charged.
+
+**Bugs the end-to-end suite found** (Task 15's fix commit, all fixed):
+1. *Every Postgres-backed session ended on its first request.* The binary links `etl`, which turns on
+   `serde_json/arbitrary_precision`; `rmp_serde` then writes a JSON number as a one-element array of its text, and
+   reading it back failed, so `/api/v1/me` answered `401` right after any sign-in. The API tests used the in-memory
+   store, and the Docker session test was built without the feature, so nothing caught it. Fix: `issued_at` and the
+   `walle.expires_at` key are decimal text; the regression test builds `walle-api` with `arbitrary_precision` as the
+   binary does (a dev-dependency).
+2. *Backfill cancel answered `415`.* The bodyless `POST` carried no `Content-Type`, and the guard wants
+   `application/json` on every unsafe request. The UI client now sets it.
+3. *The overview overflowed 375 px by 263 px*: an automatic grid column widened by a long connection line (`grid-cols-1`).
+4. *Dex sign-out answered `400 Unregistered post_logout_redirect_uri`*: `postLogoutRedirectURIs` was missing in the Dex
+   configs (compose and e2e). The testkit's Dex config has the same gap; its test does not follow the logout redirect,
+   so it was left.
+No CSP violation and no axe violation was found in the UI itself.
+
+**Open for the first CI run.** `bun --bun x playwright install --with-deps chromium` fails on the development machine
+(bun 1.3.10: `Failed to download Chrome for Testing`); the local runs used a cached Chromium through
+`WALLE_E2E_CHROMIUM`. The `ui-e2e` job uses bun 1.4.5 and has not run on a runner. If the install fails there, install
+a Chromium from the runner's package manager and set `WALLE_E2E_CHROMIUM`; nothing else changes. Record the outcome
+here. Likewise `setup-bun`'s `bun-version-file: ui/package.json` is untested on a runner, and the amd64 image size is
+measured only by `docker.yml`.
+
+Pending before the first release: bump the workspace version to 0.1.0-alpha.1 (the owner's release scheme 0.1.0-alpha.N); the UI and API show whatever the binary reports. `just openapi` must be rerun after the bump (info.version).
+
+**Deferred minors** (not fixed; see the ledger for each): the sign-out audit order, a stored session that fails to
+decode being treated as an outage, `walle.audit` rows for OIDC errors carrying `{}` params, the dialog focus restore
+under StrictMode, and the UI items listed per task. Fixed in the final review (report:
+`.superpowers/sdd/2026-12-02-ui/final-fix-report.md`): the startup cookie logs and warnings, `allow_http` with a
+non-loopback `http` `redirect_url` (now refused unless `cookie_secure: false`), and the callback's JSON `503` (now a
+landing page). Kept on purpose: without `ui/dist`, `crates/ui/build.rs` watches all of `ui/` (Cargo has no
+non-recursive watch, and watching the missing `ui/dist/index.html` makes walle-ui dirty on every build).
+
+**Measured.** (Apple M2 Pro, Docker Desktop, 2026-11-29, Task 16, head `c73df29` plus the docs commit.)
+- `just ci` green twice: 1,171 passed, 0 failed, 275 ignored; 56 s, then 46 s (warm). `just ui-check` green: 28 test
+  files, 158 tests, licenses 95 packages (10 s, warm). `just ui-e2e` green: 38 passed (1.7 min Playwright; 117 s with the
+  build), run with `WALLE_E2E_CHROMIUM` set to the cached Chrome for Testing 1254, since `playwright install chromium`
+  still fails under bun 1.3.10.
+- `cargo test --workspace -- --ignored` on PG 17: 275 passed, 0 failed, 841 s (14 min). `just deny` ok, `just licenses`
+  ok (31 s), `just lint-actions` ok, `just docker` 215 s (warm), `just docker-smoke` 202 s, `just docker-scan` no
+  vulnerabilities (123 s), `just compose-smoke` 17 s and `just compose-smoke --profile oidc` 13 s, both pass.
+- **Image:** 73,951,900 B (arm64; gate 80,000,000; plan 8a: 69,145,943, so +4.8 MB). The Linux `dist` binary is 39,114,624 B
+  against 36,098,944 B on `main` (`9b67376`, the merge base): +3,015,680 B (+8.4 %), the UI assets (about 0.7 MB), OIDC
+  crypto and the session code.
+- **Bundle:** initial JS 153,250 B gzip of 180,000; CSS 6,751 B gzip of 25,000; `dist` raw 588,414 B of 1,500,000 (the budget
+  script's count; 702,312 B with `THIRD-PARTY-LICENSES.txt`, and 862,259 B on disk with the `.br` copies).
+- Two false starts, for the record: the first `just ci` runs failed on tests that read the docs (the
+  `examples/walle.yaml` `api` block must equal the defaults, and the README `api` block parses with `${ENV}` left
+  unexpanded, so a `session.key` there must be real base64); the docs were changed to fit, not the tests. The first
+  `--ignored` run died on a transient Docker Hub `401` pulling `apache/kafka-native` and passed on the rerun.

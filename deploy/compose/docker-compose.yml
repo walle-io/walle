@@ -3,6 +3,10 @@
 #   docker compose logs -f receiver
 #   docker compose exec postgres psql -U postgres -d app -c "insert into orders values (1, 'new', 9.5)"
 # Kafka: WALLE_CONFIG_FILE=walle.kafka.yaml docker compose --profile kafka up -d --wait
+# OIDC sign-in with Dex (demo users alice / bob, see dex/config.yaml): the smoke script selects
+# walle.oidc.yaml itself; by hand, `WALLE_CONFIG_FILE=walle.oidc.yaml docker compose --profile oidc up -d --wait`,
+# then open http://localhost:8464 (the browser must resolve dex.localhost to loopback, as
+# browsers do).
 # Separate system DB: docker compose -f docker-compose.yml -f docker-compose.separate-db.yml up -d --wait
 # Variables the config files interpolate; shared by walle and the optional migrate one-shot.
 x-walle-env: &walle-env
@@ -13,6 +17,12 @@ x-walle-env: &walle-env
   # make your own with `walle token create --id demo --role operator` and set this variable to
   # its hash (`$$` is compose's escape for `$`).
   WALLE_API_TOKEN_DEMO: ${WALLE_API_TOKEN_DEMO:-$$argon2id$$v=19$$m=19456,t=2,p=1$$GH1XAJRPpzV+VM3tYgJcjw$$GKZ68ojfnbxCkpxlL57iYeYiROLMDoa3FqMW40POzxU}
+  # Encrypts the browser session cookie (the web UI's sign-in, and OIDC). DEMO ONLY: this default
+  # is public, so anyone could forge a session cookie for a walle that uses it. Outside this
+  # demo, make your own with `export WALLE_API_SESSION_KEY=$(walle session-key)`.
+  WALLE_API_SESSION_KEY: ${WALLE_API_SESSION_KEY:-MsE0XIaAFdhdqDvcTeZIaQe5Zm2xtFnS5CtEC3lQuuJn0T8Yo5kNYYQHMaJD7dv3/5JfBQuhOXyrALxFDuMdUA==}
+  # The OIDC client secret shared with dex/config.yaml (profile oidc). DEMO ONLY, public.
+  WALLE_OIDC_CLIENT_SECRET: ${WALLE_OIDC_CLIENT_SECRET:-walle-dex-test-secret}
 
 services:
   postgres:
@@ -55,6 +65,25 @@ services:
       timeout: 5s
       retries: 30
 
+  # Profile oidc: a demo identity provider for the web UI's "Single sign-on". The issuer is
+  # http://dex.localhost:5556/dex for both sides: the browser resolves *.localhost to loopback
+  # (and reaches the published port), the walle container resolves the dex.localhost network
+  # alias below to this container, so the `iss` walle discovers is the one it checks.
+  dex:
+    profiles: ["oidc"]
+    # Same image, by digest, as walle_testkit::dex::IMAGE.
+    image: ghcr.io/dexidp/dex:v2.46.1@sha256:65b72ca0f4b0bf6d4ada84ec21da8851782563404ac7b8f926923d27ceced9ab
+    command: ["dex", "serve", "/etc/dex/config.yaml"]
+    environment:
+      DEX_SESSIONS_ENABLED: "true"   # turns on end_session_endpoint (sign-out at Dex)
+    volumes:
+      - ./dex/config.yaml:/etc/dex/config.yaml:ro
+    networks:
+      default:
+        aliases: [dex.localhost]
+    ports:
+      - "127.0.0.1:5556:5556"
+
   # Optional: apply system DB migrations once, before walle starts. With it, set
   # system_db_migrations: verify in the config so walle refuses to start with any pending.
   # migrate:
@@ -84,7 +113,7 @@ services:
       - ./${WALLE_CONFIG_FILE:-walle.yaml}:/etc/walle/walle.yaml:ro
     ports:
       - "127.0.0.1:9464:9464"   # admin (/livez, /readyz); internal by intent, loopback only
-      - "127.0.0.1:8464:8464"   # management API (/api/v1), bearer token required
+      - "127.0.0.1:8464:8464"   # management API (/api/v1) and the web UI (/), bearer token or sign-in required
     healthcheck:
       test: ["CMD", "/usr/local/bin/walle", "health"]
       interval: 5s
@@ -95,6 +124,7 @@ services:
       postgres: { condition: service_healthy }
       receiver: { condition: service_started }
       kafka: { condition: service_healthy, required: false }
+      dex: { condition: service_started, required: false }
     restart: unless-stopped
     stop_grace_period: 30s
     read_only: true

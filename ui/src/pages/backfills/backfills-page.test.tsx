@@ -1,0 +1,355 @@
+import { screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import type { components } from "../../api/schema.gen";
+import { json, operator, pipeline, source, viewer } from "../../test/fixtures";
+import { renderApp } from "../../test/render-app";
+
+type BackfillView = components["schemas"]["BackfillView"];
+type Principal = components["schemas"]["Principal"];
+type Handler = (req: Request) => Response | Promise<Response>;
+
+const operatorReader: Principal = { ...operator, permissions: ["data:read"] };
+const START_BUTTON = /^start backfill$/iu;
+const START_SUBMIT = /^start$/iu;
+const ADD = /^add$/iu;
+const TABLE = /^table$/iu;
+const SOURCE = /^source$/iu;
+const STATE = /^state$/iu;
+const FILTER = /^filter/iu;
+const CANCEL_BF1 = /^cancel bf-1$/iu;
+const CANCEL_CONFIRM = /^cancel backfill$/iu;
+const NEEDS_DATA_READ = /needs data:read/iu;
+const NEEDS_SCHEMA = /schema\.table/iu;
+const POLL_NOTE = /within its poll interval/iu;
+const PERCENT = /40%/u;
+const ONE_SECOND_ROWS = /1,200/u;
+const NEEDS_OPERATOR = /needs the operator role/iu;
+
+function backfill(id: string, over: Partial<BackfillView> = {}): BackfillView {
+  return {
+    id,
+    source: "main",
+    namespace: "public",
+    table: "orders",
+    filter: null,
+    pipelines: null,
+    initial: null,
+    state: "running",
+    rows: 1200,
+    chunks: 3,
+    evicted: 0,
+    estimated_rows: 3000,
+    error: null,
+    created_at: "2026-11-29T10:00:00Z",
+    updated_at: "2026-11-29T10:05:00Z",
+    finished_at: null,
+    ...over,
+  };
+}
+
+const main = () => within(screen.getByRole("main"));
+
+function open(me: Principal, routes: Record<string, Handler> = {}, query = "") {
+  return renderApp({
+    path: `/backfills${query}`,
+    me,
+    routes: {
+      "GET /api/v1/backfills": () => json([backfill("bf-1")]),
+      "GET /api/v1/sources": () => json([source("main"), source("replica")]),
+      "GET /api/v1/pipelines": () =>
+        json([
+          pipeline("orders-hook"),
+          pipeline("audit"),
+          { ...pipeline("replica-sink"), source: "replica" },
+        ]),
+      "GET /api/v1/sources/main/schemas": () =>
+        json([
+          { namespace: "public", table: "orders", version: 1 },
+          { namespace: "public", table: "orders", version: 2 },
+          { namespace: "public", table: "users", version: 1 },
+        ]),
+      "GET /api/v1/sources/replica/schemas": () =>
+        json([{ namespace: "app", table: "events", version: 1 }]),
+      ...routes,
+    },
+  });
+}
+
+async function openStartDialog(user: Awaited<ReturnType<typeof open>>["user"]) {
+  await user.click(await main().findByRole("button", { name: START_BUTTON }));
+  return await screen.findByRole("dialog");
+}
+
+describe("backfills page", () => {
+  it("lists backfills with state, progress and timestamps, filtered by source and state", async () => {
+    const seen: string[] = [];
+    const { router, user } = await open(operator, {
+      "GET /api/v1/backfills": (req) => {
+        seen.push(new URL(req.url).search);
+        return json([
+          backfill("bf-1"),
+          backfill("bf-2", {
+            table: "users",
+            state: "completed",
+            rows: 90,
+            estimated_rows: 90,
+            finished_at: "2026-11-29T10:06:00Z",
+          }),
+        ]);
+      },
+    });
+    expect(await main().findByText("bf-1")).toBeInTheDocument();
+    expect(main().getByText("bf-2")).toBeInTheDocument();
+    expect(main().getByText("public.orders")).toBeInTheDocument();
+    const table = within(main().getByRole("table"));
+    expect(table.getByText("running")).toBeInTheDocument();
+    expect(table.getByText("completed")).toBeInTheDocument();
+    expect(main().getByText(ONE_SECOND_ROWS)).toBeInTheDocument();
+    expect(main().getByText(PERCENT)).toBeInTheDocument();
+    expect(
+      main().getAllByText((_, el) => el?.tagName === "TIME").length
+    ).toBeGreaterThanOrEqual(3);
+    expect(main().getByText(POLL_NOTE)).toBeInTheDocument();
+
+    await user.selectOptions(main().getByLabelText(SOURCE), "replica");
+    await user.selectOptions(main().getByLabelText(STATE), "running");
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({
+        source: "replica",
+        state: "running",
+      })
+    );
+    await waitFor(() =>
+      expect(seen.at(-1)).toContain("source=replica&state=running")
+    );
+  });
+
+  it("reads the filters from the URL", async () => {
+    const seen: string[] = [];
+    await open(
+      operator,
+      {
+        "GET /api/v1/backfills": (req) => {
+          seen.push(new URL(req.url).search);
+          return json([]);
+        },
+      },
+      "?source=main&state=failed"
+    );
+    await waitFor(() => expect(seen.length).toBeGreaterThan(0));
+    expect(seen[0]).toContain("source=main");
+    expect(seen[0]).toContain("state=failed");
+    expect(main().getByLabelText(STATE)).toHaveValue("failed");
+  });
+
+  it("shows needs data:read instead of a redacted filter", async () => {
+    await open(operator, {
+      "GET /api/v1/backfills": () =>
+        json([
+          { ...backfill("bf-1"), filter: undefined },
+          backfill("bf-2", { filter: "id > 1000" }),
+        ]),
+    });
+    expect(await main().findByText(NEEDS_DATA_READ)).toBeInTheDocument();
+  });
+
+  it("with data:read shows the filter text or all rows", async () => {
+    await open(operatorReader, {
+      "GET /api/v1/backfills": () =>
+        json([
+          backfill("bf-1", { filter: "id > 1000" }),
+          backfill("bf-2", { filter: null }),
+        ]),
+    });
+    expect(await main().findByText("id > 1000")).toBeInTheDocument();
+    expect(main().getByText("all rows")).toBeInTheDocument();
+    expect(main().queryByText(NEEDS_DATA_READ)).toBeNull();
+  });
+
+  it('start dialog suggests tables from schema history, accepts free text schema.table, rejects "orders" without a schema inline', async () => {
+    const { user } = await open(operator);
+    const dialog = await openStartDialog(user);
+    await waitFor(() =>
+      expect(dialog.querySelectorAll("datalist option")).toHaveLength(2)
+    );
+    const options = [...dialog.querySelectorAll("datalist option")].map((o) =>
+      o.getAttribute("value")
+    );
+    expect(options).toEqual(["public.orders", "public.users"]);
+
+    const input = within(dialog).getByLabelText(TABLE);
+    await user.type(input, "orders");
+    await user.click(within(dialog).getByRole("button", { name: ADD }));
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(NEEDS_SCHEMA);
+    expect(within(dialog).queryByText("orders")).toBeNull();
+
+    await user.clear(input);
+    await user.type(input, "billing.invoices");
+    await user.click(within(dialog).getByRole("button", { name: ADD }));
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    expect(
+      within(dialog).getByRole("button", { name: "Remove billing.invoices" })
+    ).toBeInTheDocument();
+  });
+
+  it("start posts the request and shows one row per created backfill", async () => {
+    const bodies: unknown[] = [];
+    let rows: BackfillView[] = [];
+    const { user } = await open(operator, {
+      "GET /api/v1/backfills": () => json(rows),
+      "POST /api/v1/backfills": async (req) => {
+        bodies.push(await req.json());
+        rows = [
+          backfill("bf-3", { table: "orders", state: "pending" }),
+          backfill("bf-4", { table: "users", state: "pending" }),
+        ];
+        return json(rows, 201);
+      },
+    });
+    const dialog = await openStartDialog(user);
+    const input = within(dialog).getByLabelText(TABLE);
+    await user.type(input, "public.orders");
+    await user.click(within(dialog).getByRole("button", { name: ADD }));
+    await user.type(input, "public.users");
+    await user.type(within(dialog).getByLabelText(FILTER), "id > 10");
+    await user.click(
+      within(dialog).getByRole("button", { name: START_SUBMIT })
+    );
+    await waitFor(() =>
+      expect(bodies).toEqual([
+        {
+          source: "main",
+          tables: ["public.orders", "public.users"],
+          filter: "id > 10",
+        },
+      ])
+    );
+    expect(await main().findByText("bf-3")).toBeInTheDocument();
+    expect(main().getByText("bf-4")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("pipelines are limited to the chosen source's pipelines", async () => {
+    const bodies: unknown[] = [];
+    const { user } = await open(operator, {
+      "POST /api/v1/backfills": async (req) => {
+        bodies.push(await req.json());
+        return json([backfill("bf-5")], 201);
+      },
+    });
+    const dialog = await openStartDialog(user);
+    await within(dialog).findByLabelText("orders-hook");
+    expect(within(dialog).getByLabelText("audit")).toBeInTheDocument();
+    expect(within(dialog).queryByLabelText("replica-sink")).toBeNull();
+
+    await user.selectOptions(within(dialog).getByLabelText(SOURCE), "replica");
+    expect(within(dialog).getByLabelText("replica-sink")).toBeInTheDocument();
+    expect(within(dialog).queryByLabelText("orders-hook")).toBeNull();
+
+    await user.selectOptions(within(dialog).getByLabelText(SOURCE), "main");
+    await user.click(within(dialog).getByLabelText("audit"));
+    await user.type(within(dialog).getByLabelText(TABLE), "public.orders");
+    await user.click(
+      within(dialog).getByRole("button", { name: START_SUBMIT })
+    );
+    await waitFor(() =>
+      expect(bodies).toEqual([
+        { source: "main", tables: ["public.orders"], pipelines: ["audit"] },
+      ])
+    );
+  });
+
+  it("a 400 problem from start shows its detail in the dialog", async () => {
+    const { user } = await open(operator, {
+      "POST /api/v1/backfills": () =>
+        json(
+          {
+            title: "Bad Request",
+            status: 400,
+            detail: "pipeline audit does not read source main",
+          },
+          400
+        ),
+    });
+    const dialog = await openStartDialog(user);
+    await user.type(within(dialog).getByLabelText(TABLE), "public.orders");
+    await user.click(
+      within(dialog).getByRole("button", { name: START_SUBMIT })
+    );
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "pipeline audit does not read source main"
+    );
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("cancel confirms and posts; only for pending or running", async () => {
+    let cancelled = false;
+    const calls: string[] = [];
+    const { user } = await open(operator, {
+      "GET /api/v1/backfills": () =>
+        json([
+          backfill("bf-1", { state: cancelled ? "cancelled" : "running" }),
+          backfill("bf-2", { state: "pending" }),
+          backfill("bf-3", { state: "completed" }),
+          backfill("bf-4", { state: "failed", error: "no primary key" }),
+        ]),
+      "POST /api/v1/backfills/bf-1/cancel": () => {
+        calls.push("bf-1");
+        cancelled = true;
+        return json(backfill("bf-1", { state: "cancelled" }));
+      },
+    });
+    await main().findByText("bf-1");
+    expect(
+      main().getByRole("button", { name: "Cancel bf-2" })
+    ).toBeInTheDocument();
+    expect(main().queryByRole("button", { name: "Cancel bf-3" })).toBeNull();
+    expect(main().queryByRole("button", { name: "Cancel bf-4" })).toBeNull();
+    expect(main().getByText("no primary key")).toBeInTheDocument();
+
+    await user.click(main().getByRole("button", { name: CANCEL_BF1 }));
+    const dialog = await screen.findByRole("dialog");
+    expect(calls).toEqual([]);
+    await user.click(
+      within(dialog).getByRole("button", { name: CANCEL_CONFIRM })
+    );
+    await waitFor(() => expect(calls).toEqual(["bf-1"]));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(
+      await within(main().getByRole("table")).findByText("cancelled")
+    ).toBeInTheDocument();
+  });
+
+  it("a failed cancel shows its detail in the dialog", async () => {
+    const { user } = await open(operator, {
+      "POST /api/v1/backfills/bf-1/cancel": () =>
+        json(
+          { title: "Conflict", status: 409, detail: "bf-1 already completed" },
+          409
+        ),
+    });
+    await user.click(await main().findByRole("button", { name: CANCEL_BF1 }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(
+      within(dialog).getByRole("button", { name: CANCEL_CONFIRM })
+    );
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "bf-1 already completed"
+    );
+  });
+
+  it("viewers see start and cancel disabled", async () => {
+    const { user } = await open(viewer);
+    const start = await main().findByRole("button", { name: START_BUTTON });
+    expect(start).toHaveAttribute("aria-disabled", "true");
+    const cancel = main().getByRole("button", { name: CANCEL_BF1 });
+    expect(cancel).toHaveAttribute("aria-disabled", "true");
+    await user.click(start);
+    await user.click(cancel);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.hover(start);
+    expect((await screen.findAllByText(NEEDS_OPERATOR)).length).toBeGreaterThan(
+      0
+    );
+  });
+});

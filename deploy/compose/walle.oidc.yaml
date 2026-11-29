@@ -1,0 +1,34 @@
+# walle config for the compose "oidc" profile: walle.yaml plus OIDC sign-in against the demo Dex
+# (dex/config.yaml). Select it with WALLE_CONFIG_FILE=walle.oidc.yaml (deploy/compose/smoke.sh
+# --profile oidc does). Demo users: alice@example.com (group walle-operators, so operator) and
+# bob@example.com (no group, so no access); passwords are in dex/config.yaml.
+system_db: ${WALLE_SYSTEM_DB}
+system_db_migrations: auto
+sources:
+  - id: main
+    kind: postgres
+    connection: ${WALLE_SOURCE_DB}
+    publication: walle_pub
+api:
+  listen: "0.0.0.0:8464"
+  auth:
+    methods: [oidc, tokens]
+    tokens:
+      - { id: demo, hash: "${WALLE_API_TOKEN_DEMO}", role: operator }
+    group_roles: { walle-operators: operator }
+    oidc:
+      # Browser and container agree on this name: see the dex service in docker-compose.yml.
+      issuer: http://dex.localhost:5556/dex
+      client_id: walle
+      client_secret: "${WALLE_OIDC_CLIENT_SECRET}"
+      redirect_url: http://localhost:8464/auth/callback
+      scopes: [groups]
+      allow_http: true   # dex.localhost is not a loopback name to walle; use https in real setups
+      display_name: Dex (demo)
+  session:
+    key: "${WALLE_API_SESSION_KEY}"
+    cookie_secure: false   # plain HTTP demo
+pipelines:
+  - id: orders-to-hook
+    source: main
+    sink: { kind: webhook, delivery: at_least_once, config: { url: "http://receiver:8080/hook" } }

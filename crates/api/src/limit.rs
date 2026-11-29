@@ -243,6 +243,7 @@ mod tests {
                     role: Some(Role::Viewer),
                     permissions: BTreeSet::new(),
                     groups: Vec::new(),
+                    session: None,
                 }),
                 Some(_) => AuthOutcome::Rejected("bad"),
                 None => AuthOutcome::NotPresent,

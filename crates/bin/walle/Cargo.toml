@@ -16,15 +16,18 @@ name = "walle"
 path = "src/main.rs"
 
 [features]
-default = ["kafka"]
+default = ["kafka", "ui"]
 # The `kafka` sink kind (builds librdkafka from source: needs a C compiler, make and perl).
 kafka = ["dep:walle-sink-kafka"]
+# The web UI (`ui/dist` embedded; a placeholder page when it is not built).
+ui = ["walle-api/ui"]
 
 [dependencies]
 axum.workspace = true
 bytesize.workspace = true
 clap.workspace = true
 etl-postgres.workspace = true
+gethostname.workspace = true
 humantime.workspace = true
 opentelemetry.workspace = true
 percent-encoding.workspace = true
@@ -37,6 +40,8 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+# The `SessionStore` trait of the system DB's session store (`walle_log_sql::PgSessions`, D9).
+tower-sessions.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["std"] }

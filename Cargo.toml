@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/testkit", "crates/log-sql", "crates/telemetry", "crates/transform", "crates/worker", "crates/sinks/stdout", "crates/sinks/webhook", "crates/sinks/kafka", "crates/sources/postgres", "crates/api", "crates/bin/walle", "bench"]
+members = ["crates/core", "crates/testkit", "crates/log-sql", "crates/telemetry", "crates/transform", "crates/worker", "crates/sinks/stdout", "crates/sinks/webhook", "crates/sinks/kafka", "crates/sources/postgres", "crates/api", "crates/ui", "crates/bin/walle", "bench"]
 
 [workspace.package]
 version = "0.0.1"
@@ -21,6 +21,7 @@ walle-worker = { path = "crates/worker" }
 walle-telemetry = { path = "crates/telemetry" }
 walle-transform = { path = "crates/transform" }
 walle-api = { path = "crates/api" }
+walle-ui = { path = "crates/ui" }
 async-trait = "0.1.92"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-no-provider"] }
@@ -41,6 +42,7 @@ clap = { version = "4.6.9", features = ["derive", "env"] }
 etl = { git = "https://github.com/supabase/etl", rev = "bb1eec6342d4a7437c74d5fe26c0f994b7ab6a0d" }
 etl-postgres = { git = "https://github.com/supabase/etl", rev = "bb1eec6342d4a7437c74d5fe26c0f994b7ab6a0d", default-features = false }
 futures = "0.3.34"
+gethostname = "1.1.0"
 getrandom = "0.4.3"
 governor = "0.10.4"
 humantime = "2.3.0"
@@ -48,6 +50,7 @@ ipnet = { version = "2.12.2", features = ["serde"] }
 hdrhistogram = { version = "7.5.4", default-features = false }
 percent-encoding = "2.3.2"
 proptest = "1.12.0"
+rust-embed = { version = "8.14.0", features = ["mime-guess"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
 rdkafka = { version = "0.40.0", default-features = false, features = ["tokio", "libz-static", "ssl-vendored", "zstd"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
@@ -63,12 +66,25 @@ tokio-stream = { version = "0.1.19", features = ["sync"] }
 tokio-util = "0.7.20"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
-url = "2.5.9"
+url = { version = "2.5.9", features = ["serde"] }
 wiremock = "0.6.5"
 uuid = { version = "1.17.0", default-features = false, features = ["v7"] }
 utoipa = { version = "6.0.0", features = ["macros", "preserve_order"] }
 utoipa-axum = "0.3.0"
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
+# Server-side sessions (D9): the session cookie is encrypted with `api.session.key`.
+tower-sessions = { version = "0.15.0", default-features = false, features = ["axum-core", "private"] }
+tower-sessions-sqlx-store = { version = "0.16.0", features = ["postgres"] }
+# The session store traits, for walle-log-sql's `PgSessions` (no cookie or HTTP dependencies).
+tower-sessions-core = { version = "0.15.0", default-features = false, features = ["deletion-task"] }
+# The session record encoding of tower-sessions-sqlx-store, which `PgSessions::save` must match.
+rmp-serde = "1.3.1"
+# The in-memory session store, for tests only.
+tower-sessions-memory-store = "0.15.0"
+# >= 0.18.3 for RUSTSEC-2026-0594.
+cookie = { version = "0.18.3", features = ["private"] }
+# OIDC sign-in (D12): no default features, so no reqwest 0.12; walle's own adapter does HTTP.
+openidconnect = { version = "4.1.0", default-features = false }
 tower-http = { version = "0.7.1", features = ["trace", "request-id", "sensitive-headers", "limit", "timeout", "cors"] }
 
 [workspace.lints.rust]

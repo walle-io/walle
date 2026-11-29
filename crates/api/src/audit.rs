@@ -1,6 +1,8 @@
-//! Auditing of mutations (D12): [`ApiContext::mutate`], the `walle::audit` events and
-//! `walle.api.audit` counter, and the hourly pruner.
+//! Auditing of mutations (D12) and of sign-ins and sign-outs (D16): [`ApiContext::mutate`],
+//! [`SignInAudit`], the `walle::audit` events and `walle.api.audit` counter, and the hourly
+//! pruner.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +18,7 @@ use crate::auth::PrincipalKind;
 use crate::authz::{Action, Resource};
 use crate::context::ApiContext;
 use crate::error::ApiError;
+use crate::state::ApiState;
 
 /// The `tracing` target of every audit event.
 pub const TARGET: &str = "walle::audit";
@@ -31,12 +34,173 @@ pub fn events_counter(meter: &Meter) -> Counter<u64> {
         .build()
 }
 
-fn kind_name(kind: PrincipalKind) -> &'static str {
+/// The `actor_kind` of a principal of `kind`.
+pub fn kind_name(kind: PrincipalKind) -> &'static str {
     match kind {
         PrincipalKind::Anonymous => "anonymous",
         PrincipalKind::Token => "token",
         PrincipalKind::Proxy => "proxy",
+        PrincipalKind::Oidc => "oidc",
     }
+}
+
+/// Why a sign-in that reached walle with a valid flow did not succeed (D16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignInError {
+    /// No role (D13): recorded `denied`, status 403.
+    Denied(String),
+    /// Anything else that went wrong (the code exchange, an invalid ID token, the session store):
+    /// recorded `error` with the status of the answer.
+    Error { status: StatusCode, detail: String },
+}
+
+/// A sign-in or sign-out being audited (D16): its `started` row is stored by
+/// [`SignInAudit::begin`], before the session is created or ended, and its outcome by
+/// [`SignInAudit::finish`]. Each outcome is also a `walle::audit` event and counted in
+/// `walle.api.audit{action,result}`. Resource `global`; `params` hold `{token_id}` for tokens
+/// or `{iss, sub, groups, role}` for OIDC, never a secret.
+pub struct SignInAudit {
+    state: ApiState,
+    peer: SocketAddr,
+    id: i64,
+    event: NewAuditEvent,
+}
+
+impl SignInAudit {
+    /// Stores the `started` row of `action` (`sign_in` or `sign_out`). When that fails the
+    /// caller must not go on: `503 audit log unavailable`, so no sign-in goes unaudited.
+    pub async fn begin(
+        state: &ApiState,
+        peer: SocketAddr,
+        request_id: &str,
+        action: &str,
+        actor: &str,
+        actor_kind: &str,
+        params: serde_json::Value,
+    ) -> Result<Self, ApiError> {
+        let event = NewAuditEvent {
+            actor: actor.to_owned(),
+            actor_kind: actor_kind.to_owned(),
+            action: action.to_owned(),
+            resource: Resource::Global.to_string(),
+            request_id: request_id.to_owned(),
+            source_addr: peer.ip().to_canonical(),
+            params,
+        };
+        match state.audit.begin(event.clone()).await {
+            Ok(id) => Ok(Self {
+                state: state.clone(),
+                peer,
+                id,
+                event,
+            }),
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    action,
+                    request_id,
+                    "cannot store the audit row; {action} refused"
+                );
+                Err(ApiError::Unavailable(UNAVAILABLE.into()))
+            }
+        }
+    }
+
+    /// Records the outcome: `ok` with the answer's status, or the [`SignInError`]. A failure to
+    /// record is logged, and the row stays `started`.
+    pub async fn finish(self, outcome: Result<StatusCode, SignInError>) {
+        let (result, status, detail) = match outcome {
+            Ok(status) => (AuditResult::Ok, status, None),
+            Err(SignInError::Denied(detail)) => {
+                (AuditResult::Denied, StatusCode::FORBIDDEN, Some(detail))
+            }
+            Err(SignInError::Error { status, detail }) => {
+                (AuditResult::Error, status, Some(detail))
+            }
+        };
+        let status = status.as_u16();
+        if let Err(error) = self
+            .state
+            .audit
+            .finish(self.id, result, status, detail.as_deref())
+            .await
+        {
+            tracing::error!(
+                %error,
+                audit_id = self.id,
+                action = %self.event.action,
+                request_id = %self.event.request_id,
+                "cannot record the outcome in the audit log; its row stays started"
+            );
+        }
+        emit(&self.state, &self.event, result, status, self.peer);
+    }
+}
+
+/// Audits a sign-in of `actor` (D16): [`SignInAudit::begin`], then [`SignInAudit::finish`]
+/// with `outcome` (`ok` is status 200). `Err` is the `503` of a `started` row that could not be
+/// stored.
+pub async fn record_sign_in(
+    state: &ApiState,
+    peer: SocketAddr,
+    request_id: &str,
+    actor: &str,
+    actor_kind: &str,
+    params: serde_json::Value,
+    outcome: Result<(), SignInError>,
+) -> Result<(), ApiError> {
+    let audit = SignInAudit::begin(
+        state, peer, request_id, "sign_in", actor, actor_kind, params,
+    )
+    .await?;
+    audit.finish(outcome.map(|()| StatusCode::OK)).await;
+    Ok(())
+}
+
+/// [`record_sign_in`] for a sign-out: action `sign_out`.
+pub async fn record_sign_out(
+    state: &ApiState,
+    peer: SocketAddr,
+    request_id: &str,
+    actor: &str,
+    actor_kind: &str,
+    params: serde_json::Value,
+    outcome: Result<(), SignInError>,
+) -> Result<(), ApiError> {
+    let audit = SignInAudit::begin(
+        state, peer, request_id, "sign_out", actor, actor_kind, params,
+    )
+    .await?;
+    audit.finish(outcome.map(|()| StatusCode::OK)).await;
+    Ok(())
+}
+
+/// The `walle::audit` event and the `walle.api.audit` count of one outcome.
+fn emit(
+    state: &ApiState,
+    event: &NewAuditEvent,
+    result: AuditResult,
+    status: u16,
+    peer: SocketAddr,
+) {
+    tracing::info!(
+        target: TARGET,
+        actor = %event.actor,
+        action = %event.action,
+        resource = %event.resource,
+        result = %result,
+        status,
+        request_id = %event.request_id,
+        peer = %peer,
+        "api mutation"
+    );
+    state.audit_events.add(
+        1,
+        &[
+            KeyValue::new("action", event.action.clone()),
+            KeyValue::new("result", result.as_str()),
+        ],
+    );
 }
 
 impl ApiContext {
@@ -241,24 +405,7 @@ impl ApiContext {
     }
 
     fn emit(&self, event: &NewAuditEvent, result: AuditResult, status: u16) {
-        tracing::info!(
-            target: TARGET,
-            actor = %event.actor,
-            action = %event.action,
-            resource = %event.resource,
-            result = %result,
-            status,
-            request_id = %event.request_id,
-            peer = %self.peer,
-            "api mutation"
-        );
-        self.state.audit_events.add(
-            1,
-            &[
-                KeyValue::new("action", event.action.clone()),
-                KeyValue::new("result", result.as_str()),
-            ],
-        );
+        emit(&self.state, event, result, status, self.peer);
     }
 }
 
@@ -422,6 +569,7 @@ mod tests {
                 role: Some(role),
                 permissions: BTreeSet::new(),
                 groups: Vec::new(),
+                session: None,
             },
             peer: "[::ffff:10.1.2.3]:4000".parse().unwrap(),
             request_id: "req-1".into(),

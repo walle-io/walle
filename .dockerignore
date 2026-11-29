@@ -8,3 +8,5 @@ bench/results*
 **/*.md
 !README.md
 !licenses/*.md
+ui/node_modules
+ui/dist

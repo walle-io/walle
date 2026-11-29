@@ -34,6 +34,12 @@ pub struct ApiConfig {
     pub audit: AuditConfig,
     #[serde(default)]
     pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub ui: UiConfig,
+    /// Browser sessions (D9): needed by `oidc` and by the UI's token sign-in. Without it the API
+    /// has no sessions at all.
+    #[serde(default)]
+    pub session: Option<SessionConfig>,
 }
 
 impl Default for ApiConfig {
@@ -46,6 +52,8 @@ impl Default for ApiConfig {
             tail: TailConfig::default(),
             audit: AuditConfig::default(),
             tls: None,
+            ui: UiConfig::default(),
+            session: None,
         }
     }
 }
@@ -72,6 +80,9 @@ pub struct AuthConfig {
     /// Group name to the permissions it grants.
     #[serde(default)]
     pub group_permissions: BTreeMap<String, Vec<Permission>>,
+    /// OpenID Connect sign-in (D12); required by the `oidc` method.
+    #[serde(default)]
+    pub oidc: Option<OidcConfig>,
 }
 
 impl Default for AuthConfig {
@@ -82,6 +93,7 @@ impl Default for AuthConfig {
             proxy: None,
             group_roles: BTreeMap::new(),
             group_permissions: BTreeMap::new(),
+            oidc: None,
         }
     }
 }
@@ -99,6 +111,8 @@ pub enum AuthMethod {
     Tokens,
     /// Identity headers from a trusted reverse proxy (`auth.proxy`).
     Proxy,
+    /// OpenID Connect sign-in in the browser, into a session; needs `api.session`.
+    Oidc,
 }
 
 impl AuthMethod {
@@ -107,8 +121,237 @@ impl AuthMethod {
             "none" => Some(Self::None),
             "tokens" => Some(Self::Tokens),
             "proxy" => Some(Self::Proxy),
+            "oidc" => Some(Self::Oidc),
             _ => None,
         }
+    }
+
+    /// The config name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Tokens => "tokens",
+            Self::Proxy => "proxy",
+            Self::Oidc => "oidc",
+        }
+    }
+}
+
+/// A secret config value, such as `api.auth.oidc.client_secret` (normally `${VAR}`). Never
+/// printed: its `Debug` is `Secret(..)`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The value itself; never log it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self)
+    }
+}
+
+/// OpenID Connect sign-in (D12): authorization code with PKCE against `issuer`, into a browser
+/// session.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcConfig {
+    /// The provider's issuer; discovery reads `<issuer>/.well-known/openid-configuration`.
+    /// `https`, or `http` on a loopback host (or with `allow_http`). Kept exactly as written
+    /// (a trailing `/` included): discovery and the ID token's `iss` must match it byte for
+    /// byte.
+    pub issuer: String,
+    pub client_id: String,
+    /// Makes walle a confidential client (`client_secret_basic`); normally
+    /// `${WALLE_OIDC_CLIENT_SECRET}`. Without it walle is a public client.
+    #[serde(default)]
+    pub client_secret: Option<Secret>,
+    /// This walle's callback, as registered at the provider: its path is `/auth/callback`.
+    pub redirect_url: url::Url,
+    /// Requested on top of `openid profile email`, which are always sent (e.g. `groups`).
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// The claim holding the user's groups: an array of strings or one string. Default `groups`.
+    #[serde(default = "default_groups_claim")]
+    pub groups_claim: String,
+    /// The claim shown as the user's name and used as the audit actor, falling back to
+    /// `preferred_username` and then `sub`. Default `email`.
+    #[serde(default = "default_username_claim")]
+    pub username_claim: String,
+    /// Always read the userinfo endpoint too (it is read anyway when the ID token lacks the
+    /// groups claim). Default false.
+    #[serde(default)]
+    pub userinfo: bool,
+    /// The ID token signature algorithms accepted. Default `[RS256, ES256]`.
+    #[serde(default = "default_id_token_algs")]
+    pub id_token_algs: Vec<String>,
+    /// Where the provider sends the browser after an RP-initiated logout. Default
+    /// `<redirect_url origin>/signed-out`.
+    #[serde(default)]
+    pub post_logout_redirect_url: Option<url::Url>,
+    /// How often discovery and the signing keys are re-read. Default 1 h; at least 1 min.
+    #[serde(default = "default_refresh_interval", deserialize_with = "duration")]
+    pub refresh_interval: Duration,
+    /// Accept plain `http` URLs on hosts that are not loopback (such as compose's Dex).
+    #[serde(default)]
+    pub allow_http: bool,
+    /// The sign-in button's text. Default `Single sign-on`.
+    #[serde(default = "default_display_name")]
+    pub display_name: String,
+}
+
+fn default_groups_claim() -> String {
+    "groups".into()
+}
+
+fn default_username_claim() -> String {
+    "email".into()
+}
+
+fn default_id_token_algs() -> Vec<String> {
+    vec!["RS256".into(), "ES256".into()]
+}
+
+fn default_refresh_interval() -> Duration {
+    Duration::from_secs(60 * 60)
+}
+
+fn default_display_name() -> String {
+    "Single sign-on".into()
+}
+
+/// Whether `url`'s host is `localhost`, `127.0.0.0/8` or `::1`.
+pub fn is_loopback_url(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.to_canonical().is_loopback(),
+        None => false,
+    }
+}
+
+impl OidcConfig {
+    /// The callback path `redirect_url` must have.
+    pub const CALLBACK_PATH: &str = "/auth/callback";
+
+    /// The ID token algorithms walle can verify with a provider's public keys.
+    pub const KNOWN_ALGS: &[&str] = &[
+        "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA",
+    ];
+
+    /// The shortest `refresh_interval`.
+    pub const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+    pub fn validate(&self) -> Result<(), ApiConfigError> {
+        let invalid = |msg: String| Err(ApiConfigError::Invalid(msg));
+        let Ok(issuer) = url::Url::parse(&self.issuer) else {
+            return invalid(format!(
+                "api.auth.oidc.issuer {:?} is not an absolute URL",
+                self.issuer
+            ));
+        };
+        for (field, url) in [("issuer", &issuer), ("redirect_url", &self.redirect_url)] {
+            match url.scheme() {
+                "https" => {}
+                "http" if self.allow_http || is_loopback_url(url) => {}
+                "http" => {
+                    return invalid(format!(
+                        "api.auth.oidc.{field} {url} is plain http on a host that is not \
+                         loopback; use https, or set api.auth.oidc.allow_http: true"
+                    ));
+                }
+                _ => return invalid(format!("api.auth.oidc.{field} must be an http(s) URL")),
+            }
+            if !url.has_host() || url.fragment().is_some() {
+                return invalid(format!(
+                    "api.auth.oidc.{field} must be an absolute URL without a fragment"
+                ));
+            }
+        }
+        if issuer.query().is_some() {
+            return invalid("api.auth.oidc.issuer must not have a query".into());
+        }
+        if self.redirect_url.path() != Self::CALLBACK_PATH || self.redirect_url.query().is_some() {
+            return invalid(format!(
+                "api.auth.oidc.redirect_url {} must end in {} (walle's callback, at the root of \
+                 its URL), without a query",
+                self.redirect_url,
+                Self::CALLBACK_PATH
+            ));
+        }
+        if self.client_id.is_empty() {
+            return invalid("api.auth.oidc.client_id must not be empty".into());
+        }
+        if self
+            .client_secret
+            .as_ref()
+            .is_some_and(|s| s.expose().is_empty())
+        {
+            return invalid(
+                "api.auth.oidc.client_secret is empty; remove it for a public client".into(),
+            );
+        }
+        if self.groups_claim.is_empty() || self.username_claim.is_empty() {
+            return invalid(
+                "api.auth.oidc.groups_claim and username_claim must not be empty".into(),
+            );
+        }
+        if self.id_token_algs.is_empty() {
+            return invalid("api.auth.oidc.id_token_algs must not be empty".into());
+        }
+        if let Some(alg) = self
+            .id_token_algs
+            .iter()
+            .find(|alg| !Self::KNOWN_ALGS.contains(&alg.as_str()))
+        {
+            return invalid(format!(
+                "api.auth.oidc.id_token_algs: {alg:?} is not accepted (known: {})",
+                Self::KNOWN_ALGS.join(", ")
+            ));
+        }
+        if let Some(url) = &self.post_logout_redirect_url
+            && !(matches!(url.scheme(), "http" | "https") && url.has_host())
+        {
+            return invalid(
+                "api.auth.oidc.post_logout_redirect_url must be an absolute http or https URL"
+                    .into(),
+            );
+        }
+        if self.refresh_interval < Self::MIN_REFRESH_INTERVAL {
+            return invalid(format!(
+                "api.auth.oidc.refresh_interval {} is below the minimum of 1 minute",
+                humantime::format_duration(self.refresh_interval)
+            ));
+        }
+        if self.display_name.trim().is_empty() {
+            return invalid("api.auth.oidc.display_name must not be empty".into());
+        }
+        Ok(())
+    }
+
+    /// Where the provider sends the browser after logout: `post_logout_redirect_url`, or
+    /// `<redirect_url origin>/signed-out`.
+    pub fn post_logout_redirect(&self) -> url::Url {
+        self.post_logout_redirect_url.clone().unwrap_or_else(|| {
+            let mut url = self.redirect_url.clone();
+            url.set_path("/signed-out");
+            url.set_query(None);
+            url
+        })
     }
 }
 
@@ -365,6 +608,150 @@ impl CorsConfig {
     }
 }
 
+/// The web UI served beside the API.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UiConfig {
+    /// Serve the UI. Default true; off (or a build without the `ui` feature) answers every
+    /// path outside `/api/v1` and `/auth` with a plain `404`.
+    pub enabled: bool,
+    /// Where the UI sends the browser after sign-out when a trusted proxy authenticates it:
+    /// the proxy's own logout page. Absolute `http` or `https`.
+    pub proxy_logout_url: Option<url::Url>,
+    /// Offer the paste-a-token sign-in when the `tokens` method is on. Default true.
+    pub token_sign_in: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            proxy_logout_url: None,
+            token_sign_in: true,
+        }
+    }
+}
+
+impl UiConfig {
+    pub fn validate(&self) -> Result<(), ApiConfigError> {
+        if let Some(url) = &self.proxy_logout_url
+            && !(matches!(url.scheme(), "http" | "https") && url.has_host())
+        {
+            return Err(ApiConfigError::Invalid(
+                "api.ui.proxy_logout_url must be an absolute http or https URL".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Browser sessions (D9), stored in the system DB (`walle.sessions`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionConfig {
+    /// Encrypts the session cookie (and the OIDC sign-in cookie). Required; normally
+    /// `${WALLE_API_SESSION_KEY}`. Every instance behind one URL must share it, and changing it
+    /// signs everyone out. `walle session-key` prints a new one.
+    pub key: SessionKey,
+    /// A session ends after this long without a request. Default 1 h.
+    #[serde(default = "default_idle_timeout", deserialize_with = "duration")]
+    pub idle_timeout: Duration,
+    /// A session ends this long after sign-in, however active. Default 12 h; at least
+    /// `idle_timeout`.
+    #[serde(default = "default_max_age", deserialize_with = "duration")]
+    pub max_age: Duration,
+    /// Whether the cookie is `Secure` (and named `__Host-walle_session`). Default: automatic,
+    /// off only when the listener is plain HTTP on a loopback address (D10).
+    #[serde(default)]
+    pub cookie_secure: Option<bool>,
+}
+
+fn default_idle_timeout() -> Duration {
+    Duration::from_secs(60 * 60)
+}
+
+fn default_max_age() -> Duration {
+    Duration::from_secs(12 * 60 * 60)
+}
+
+impl SessionConfig {
+    pub fn validate(&self) -> Result<(), ApiConfigError> {
+        let invalid = |msg: String| Err(ApiConfigError::Invalid(msg));
+        if self.idle_timeout.is_zero() {
+            return invalid("api.session.idle_timeout must be above zero".into());
+        }
+        if self.idle_timeout > self.max_age {
+            return invalid(format!(
+                "api.session.idle_timeout {} is longer than api.session.max_age {}",
+                humantime::format_duration(self.idle_timeout),
+                humantime::format_duration(self.max_age)
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `api.session.key`: at least 64 random bytes, written as base64. Never printed: its `Debug` is
+/// `SessionKey(..)`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionKey(Vec<u8>);
+
+impl SessionKey {
+    /// The fewest bytes a key may have.
+    pub const MIN_LEN: usize = 64;
+
+    /// A new key of 64 random bytes, as base64 for `api.session.key`.
+    pub fn generate() -> Result<String, getrandom::Error> {
+        use base64::Engine as _;
+        let mut bytes = [0u8; Self::MIN_LEN];
+        getrandom::fill(&mut bytes)?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The `cookie` crate key the session cookie is encrypted with.
+    pub fn cookie_key(&self) -> cookie::Key {
+        // At least 64 bytes, so this cannot panic.
+        cookie::Key::from(&self.0)
+    }
+}
+
+impl fmt::Debug for SessionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SessionKey(..)")
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use base64::Engine as _;
+        use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+        const LENIENT: GeneralPurpose = GeneralPurpose::new(
+            &base64::alphabet::STANDARD,
+            GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+        );
+        let text = String::deserialize(deserializer)?;
+        // The value is a secret: errors never quote it.
+        let bytes = LENIENT.decode(text.trim()).map_err(|_| {
+            serde::de::Error::custom(
+                "api.session.key is not base64; make one with `walle session-key`",
+            )
+        })?;
+        if bytes.len() < Self::MIN_LEN {
+            return Err(serde::de::Error::custom(format!(
+                "api.session.key holds {} bytes; it needs at least {}: make one with `walle \
+                 session-key`",
+                bytes.len(),
+                Self::MIN_LEN
+            )));
+        }
+        Ok(Self(bytes))
+    }
+}
+
 /// In-process TLS (D23). The certificate is read once, at startup: restart to rotate it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -475,7 +862,7 @@ impl ApiConfig {
                 // Named by position, not echoed: the environment's value is not shown.
                 AuthMethod::parse(name.trim()).ok_or_else(|| {
                     ApiConfigError::Invalid(format!(
-                        "{}: entry {} is not an auth method (known: none, tokens, proxy)",
+                        "{}: entry {} is not an auth method (known: none, tokens, proxy, oidc)",
                         Self::AUTH_ENV,
                         index + 1
                     ))
@@ -485,10 +872,33 @@ impl ApiConfig {
         Ok(())
     }
 
+    /// Whether the session cookie (and the OIDC flow cookie) is `Secure` (D10):
+    /// `api.session.cookie_secure` when set. Otherwise, with OIDC on, it is on unless
+    /// `redirect_url` is plain `http://` on a loopback host; without OIDC, on unless the listener
+    /// is plain HTTP on a loopback address.
+    pub fn session_cookie_secure(&self) -> bool {
+        let configured = self.session.as_ref().and_then(|s| s.cookie_secure);
+        configured.unwrap_or_else(|| match self.oidc() {
+            Some(oidc) => {
+                !(oidc.redirect_url.scheme() == "http" && is_loopback_url(&oidc.redirect_url))
+            }
+            None => self.tls.is_some() || !self.listen.ip().to_canonical().is_loopback(),
+        })
+    }
+
+    /// `api.auth.oidc` when the `oidc` method is on.
+    pub fn oidc(&self) -> Option<&OidcConfig> {
+        self.auth
+            .oidc
+            .as_ref()
+            .filter(|_| self.auth.methods.contains(&AuthMethod::Oidc))
+    }
+
     /// The checks that need no other section.
     pub fn validate(&self) -> Result<(), ApiConfigError> {
         let invalid = |msg: String| Err(ApiConfigError::Invalid(msg));
         self.cors.validate()?;
+        self.ui.validate()?;
         let methods = &self.auth.methods;
         if methods.is_empty() {
             return invalid("api.auth.methods must not be empty".into());
@@ -539,6 +949,41 @@ impl ApiConfig {
                 "api.audit.retention {} is below the minimum of 1 day",
                 humantime::format_duration(self.audit.retention)
             ));
+        }
+        match &self.session {
+            Some(session) => session.validate()?,
+            None if methods.contains(&AuthMethod::Oidc) => {
+                return invalid(
+                    "api.auth.methods lists oidc but api.session is missing; add api.session.key \
+                     (make one with `walle session-key`)"
+                        .into(),
+                );
+            }
+            None => {}
+        }
+        if let Some(oidc) = self.oidc()
+            && oidc.redirect_url.scheme() == "http"
+            && !is_loopback_url(&oidc.redirect_url)
+            && self.session.as_ref().and_then(|s| s.cookie_secure) != Some(false)
+        {
+            return invalid(format!(
+                "api.auth.oidc.redirect_url {} is plain http on a host that is not loopback, so \
+                 the session cookie would be Secure and the browser would drop it: serve walle \
+                 over https (and use an https redirect_url), or set api.session.cookie_secure: \
+                 false",
+                oidc.redirect_url
+            ));
+        }
+        match &self.auth.oidc {
+            Some(oidc) => oidc.validate()?,
+            None if methods.contains(&AuthMethod::Oidc) => {
+                return invalid(
+                    "api.auth.methods lists oidc but api.auth.oidc is missing; set its issuer, \
+                     client_id and redirect_url"
+                        .into(),
+                );
+            }
+            None => {}
         }
         match &self.auth.proxy {
             Some(proxy) => proxy.validate()?,
@@ -692,6 +1137,33 @@ mod tests {
         }
         let error = cors("\"https://a.example\", \"https://a.example\"").unwrap_err();
         assert!(error.contains("twice"), "{error}");
+    }
+
+    #[test]
+    fn ui_defaults_and_validation() {
+        let config = parse("{}").unwrap();
+        assert_eq!(config.ui, UiConfig::default());
+        assert!(config.ui.enabled && config.ui.token_sign_in);
+        assert!(config.ui.proxy_logout_url.is_none());
+
+        let config = parse("ui: { enabled: false, token_sign_in: false }").unwrap();
+        assert!(!config.ui.enabled && !config.ui.token_sign_in);
+        config.validate().unwrap();
+
+        let config = parse("ui: { proxy_logout_url: \"https://sso.example/logout\" }").unwrap();
+        config.validate().unwrap();
+
+        assert!(parse("ui: { proxy_logout_url: \"not a url\" }").is_err());
+        assert!(parse("ui: { nope: 1 }").is_err());
+        for url in [
+            "ftp://sso.example/logout",
+            "mailto:a@b.example",
+            "data:text/plain,x",
+        ] {
+            let config = parse(&format!("ui: {{ proxy_logout_url: \"{url}\" }}")).unwrap();
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains("api.ui.proxy_logout_url"), "{url}: {error}");
+        }
     }
 
     /// A real PHC hash at the lowest cost.
@@ -992,10 +1464,339 @@ mod tests {
         // The reference shows every section.
         assert!(!api.auth.tokens.is_empty());
         assert!(api.auth.proxy.is_some());
+        assert!(api.auth.oidc.is_some());
         assert!(!api.auth.group_roles.is_empty());
         assert!(!api.auth.group_permissions.is_empty());
         assert!(!api.cors.allowed_origins.is_empty());
         assert!(api.tls.is_some());
+    }
+
+    /// A valid `api.session.key`: base64 of `len` bytes.
+    fn key_of(len: usize) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(vec![7u8; len])
+    }
+
+    #[test]
+    fn session_key_too_short_is_refused() {
+        let error = parse(&format!("session: {{ key: \"{}\" }}", key_of(63))).unwrap_err();
+        assert!(error.contains("api.session.key"), "{error}");
+        assert!(error.contains("64"), "{error}");
+        let error = parse("session: { key: \"hunter2 secret!\" }").unwrap_err();
+        assert!(error.contains("api.session.key"), "{error}");
+        // Our message never echoes the value (the YAML parser's source snippet below it shows
+        // the line, which is why the key belongs in `${WALLE_API_SESSION_KEY}`, masked there).
+        let message = error.lines().next().unwrap();
+        assert!(message.contains("api.session.key"), "{error}");
+        assert!(!message.contains("hunter2"), "{error}");
+        assert!(parse("session: {}").unwrap_err().contains("key"));
+        let config = parse(&format!("session: {{ key: \"{}\" }}", key_of(64))).unwrap();
+        config.validate().unwrap();
+        // A fresh key from `SessionKey::generate` loads.
+        let generated = SessionKey::generate().unwrap();
+        let config = parse(&format!("session: {{ key: \"{generated}\" }}")).unwrap();
+        assert_eq!(config.session.unwrap().key.as_bytes().len(), 64);
+    }
+
+    #[test]
+    fn session_key_debug_is_redacted() {
+        let key = key_of(64);
+        let config = parse(&format!("session: {{ key: \"{key}\" }}")).unwrap();
+        let session = config.session.clone().unwrap();
+        assert_eq!(format!("{:?}", session.key), "SessionKey(..)");
+        for debug in [format!("{config:?}"), format!("{session:?}")] {
+            assert!(debug.contains("SessionKey(..)"), "{debug}");
+            assert!(!debug.contains(&key), "{debug}");
+            assert!(!debug.contains("7, 7"), "{debug}");
+        }
+    }
+
+    #[test]
+    fn oidc_without_session_is_refused() {
+        let error = parse("listen: \"127.0.0.1:8464\"\nauth: { methods: [oidc] }")
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("oidc"), "{error}");
+        assert!(error.contains("api.session"), "{error}");
+        parse(&format!(
+            "auth: {{ methods: [oidc], oidc: {OIDC} }}\nsession: {{ key: \"{}\" }}",
+            key_of(64)
+        ))
+        .unwrap()
+        .validate()
+        .unwrap();
+        let mut config = ApiConfig::default();
+        config.apply_env(|_| Some("oidc".into())).unwrap();
+        assert_eq!(config.auth.methods, [AuthMethod::Oidc]);
+    }
+
+    #[test]
+    fn session_defaults_are_1h_idle_12h_max() {
+        let config = parse(&format!("session: {{ key: \"{}\" }}", key_of(64))).unwrap();
+        let session = config.session.unwrap();
+        assert_eq!(session.idle_timeout, Duration::from_secs(60 * 60));
+        assert_eq!(session.max_age, Duration::from_secs(12 * 60 * 60));
+        assert_eq!(session.cookie_secure, None);
+        assert!(ApiConfig::default().session.is_none());
+
+        let config = parse(&format!(
+            "session: {{ key: \"{}\", idle_timeout: 30m, max_age: 8h, cookie_secure: true }}",
+            key_of(64)
+        ))
+        .unwrap();
+        config.validate().unwrap();
+        let session = config.session.unwrap();
+        assert_eq!(session.idle_timeout, Duration::from_secs(30 * 60));
+        assert_eq!(session.max_age, Duration::from_secs(8 * 60 * 60));
+        assert_eq!(session.cookie_secure, Some(true));
+
+        for (fields, expected) in [
+            ("idle_timeout: 2h, max_age: 1h", "api.session.idle_timeout"),
+            ("idle_timeout: 0s", "api.session.idle_timeout"),
+            ("max_age: 0s", "api.session"),
+        ] {
+            let error = parse(&format!("session: {{ key: \"{}\", {fields} }}", key_of(64)))
+                .unwrap()
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{fields}: {error}");
+        }
+        assert!(
+            parse(&format!("session: {{ key: \"{}\", nope: 1 }}", key_of(64)))
+                .unwrap_err()
+                .contains("nope")
+        );
+    }
+
+    /// A valid `api.auth.oidc` (flow mapping).
+    const OIDC: &str = "{ issuer: \"https://idp.example/realms/w\", client_id: walle, \
+                        redirect_url: \"https://walle.example/auth/callback\" }";
+
+    fn oidc_error(fields: &str) -> String {
+        let yaml = format!(
+            "auth: {{ methods: [oidc], oidc: {{ client_id: walle, {fields} }} }}\nsession: {{ key: \
+             \"{}\" }}",
+            key_of(64)
+        );
+        match parse(&yaml) {
+            Ok(config) => config
+                .validate()
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default(),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn oidc_config_validation() {
+        let ok = "issuer: \"https://idp.example/realms/w\", redirect_url: \
+                  \"https://walle.example/auth/callback\"";
+        assert_eq!(oidc_error(ok), "");
+        let config = parse(&format!(
+            "auth: {{ methods: [oidc], oidc: {OIDC} }}\nsession: {{ key: \"{}\" }}",
+            key_of(64)
+        ))
+        .unwrap();
+        let oidc = config.auth.oidc.as_ref().unwrap();
+        assert_eq!(oidc.scopes, Vec::<String>::new());
+        assert_eq!(oidc.groups_claim, "groups");
+        assert_eq!(oidc.username_claim, "email");
+        assert!(!oidc.userinfo);
+        assert_eq!(oidc.id_token_algs, ["RS256", "ES256"]);
+        assert_eq!(oidc.refresh_interval, Duration::from_secs(3600));
+        assert!(!oidc.allow_http);
+        assert_eq!(oidc.display_name, "Single sign-on");
+        assert_eq!(oidc.issuer, "https://idp.example/realms/w");
+        assert_eq!(oidc.client_secret, None);
+        assert_eq!(
+            oidc.post_logout_redirect().as_str(),
+            "https://walle.example/signed-out"
+        );
+
+        // Plain http: refused on a non-loopback host, unless allow_http.
+        let http_issuer = "issuer: \"http://idp.example/realms/w\", redirect_url: \
+                           \"https://walle.example/auth/callback\"";
+        let error = oidc_error(http_issuer);
+        assert!(
+            error.contains("issuer") && error.contains("allow_http"),
+            "{error}"
+        );
+        assert_eq!(oidc_error(&format!("{http_issuer}, allow_http: true")), "");
+        let http_redirect = "issuer: \"https://idp.example\", redirect_url: \
+                             \"http://walle.example/auth/callback\"";
+        assert!(oidc_error(http_redirect).contains("redirect_url"));
+        for loopback in ["127.0.0.1:5556", "localhost:5556", "[::1]:5556"] {
+            let fields = format!(
+                "issuer: \"http://{loopback}/dex\", redirect_url: \"http://{loopback}/auth/callback\""
+            );
+            assert_eq!(oidc_error(&fields), "", "{loopback}");
+        }
+
+        // The callback path is walle's.
+        for redirect in [
+            "https://walle.example/callback",
+            "https://walle.example/walle/auth/callback",
+            "https://walle.example/auth/callback/",
+            "https://walle.example/auth/callback?x=1",
+        ] {
+            let error = oidc_error(&format!(
+                "issuer: \"https://idp.example\", redirect_url: \"{redirect}\""
+            ));
+            assert!(error.contains("/auth/callback"), "{redirect}: {error}");
+        }
+        for (extra, needle) in [
+            ("id_token_algs: [HS256]", "id_token_algs"),
+            ("id_token_algs: [none]", "id_token_algs"),
+            ("id_token_algs: []", "id_token_algs"),
+            ("client_secret: \"\"", "client_secret"),
+            ("refresh_interval: 10s", "refresh_interval"),
+            ("groups_claim: \"\"", "groups_claim"),
+            (
+                "post_logout_redirect_url: \"ftp://x.example/\"",
+                "post_logout_redirect_url",
+            ),
+            ("nope: 1", "nope"),
+        ] {
+            let error = oidc_error(&format!("{ok}, {extra}"));
+            assert!(error.contains(needle), "{extra}: {error}");
+        }
+        // The issuer is kept as written, a trailing slash included, and must be a URL.
+        let slash = parse(&format!(
+            "auth: {{ methods: [oidc], oidc: {{ issuer: \"https://tenant.example/\", client_id: \
+             w, redirect_url: \"https://w.example/auth/callback\" }} }}\nsession: {{ key: \
+             \"{}\" }}",
+            key_of(64)
+        ))
+        .unwrap();
+        slash.validate().unwrap();
+        assert_eq!(slash.auth.oidc.unwrap().issuer, "https://tenant.example/");
+        for (fields, needle) in [
+            (
+                "issuer: \"not a url\", redirect_url: \"https://w.example/auth/callback\"",
+                "issuer",
+            ),
+            (
+                "issuer: \"https://i.example/?a=1\", redirect_url: \"https://w.example/auth/callback\"",
+                "query",
+            ),
+        ] {
+            let error = oidc_error(fields);
+            assert!(error.contains(needle), "{fields}: {error}");
+        }
+        // The oidc method needs the section.
+        let error = parse(&format!(
+            "auth: {{ methods: [oidc] }}\nsession: {{ key: \"{}\" }}",
+            key_of(64)
+        ))
+        .unwrap()
+        .validate()
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("api.auth.oidc"), "{error}");
+    }
+
+    #[test]
+    fn client_secret_is_never_printed() {
+        let secret = Secret::new("hunter2-secret");
+        assert_eq!(format!("{secret:?}"), "Secret(..)");
+        let config = parse(&format!(
+            "auth: {{ methods: [oidc], oidc: {{ issuer: \"https://i.example\", client_id: w, \
+             client_secret: hunter2-secret, redirect_url: \"https://w.example/auth/callback\" \
+             }} }}\nsession: {{ key: \"{}\" }}",
+            key_of(64)
+        ))
+        .unwrap();
+        assert!(!format!("{config:?}").contains("hunter2"));
+    }
+
+    /// `Secure` is automatic (D10): with OIDC, off only when `redirect_url` is plain http on a
+    /// loopback host, whatever the listener.
+    #[test]
+    fn session_cookie_secure_follows_the_oidc_redirect_url() {
+        let key = key_of(64);
+        for (listen, redirect, secure) in [
+            (
+                "127.0.0.1:8464",
+                "http://127.0.0.1:8464/auth/callback",
+                false,
+            ),
+            (
+                "127.0.0.1:8464",
+                "http://localhost:8464/auth/callback",
+                false,
+            ),
+            (
+                "127.0.0.1:8464",
+                "https://walle.example/auth/callback",
+                true,
+            ),
+            ("0.0.0.0:8464", "http://127.0.0.1:8464/auth/callback", false),
+        ] {
+            let config = parse(&format!(
+                "listen: \"{listen}\"\nauth: {{ methods: [oidc], oidc: {{ issuer: \
+                 \"https://i.example\", client_id: w, redirect_url: \"{redirect}\" }} }}\n\
+                 session: {{ key: \"{key}\" }}"
+            ))
+            .unwrap();
+            assert_eq!(
+                config.session_cookie_secure(),
+                secure,
+                "{listen} {redirect}"
+            );
+        }
+    }
+
+    /// `allow_http` with a plain-http `redirect_url` off loopback would keep `Secure` cookies,
+    /// which the browser drops over plain HTTP: refused unless `cookie_secure` is set to false.
+    #[test]
+    fn plain_http_redirect_off_loopback_needs_cookie_secure_false() {
+        let key = key_of(64);
+        let config = |session_extra: &str| {
+            parse(&format!(
+                "listen: \"0.0.0.0:8464\"\nauth: {{ methods: [oidc], oidc: {{ issuer: \
+                 \"http://idp.example\", client_id: w, redirect_url: \
+                 \"http://walle.example:8464/auth/callback\", allow_http: true }} }}\n\
+                 session: {{ key: \"{key}\"{session_extra} }}"
+            ))
+            .unwrap()
+            .validate()
+        };
+        for extra in ["", ", cookie_secure: true"] {
+            let error = config(extra).unwrap_err().to_string();
+            assert!(
+                error.contains("api.session.cookie_secure: false")
+                    && error.contains("redirect_url"),
+                "{extra}: {error}"
+            );
+        }
+        config(", cookie_secure: false").unwrap();
+    }
+
+    /// `Secure` is automatic (D10): off only for plain HTTP on a loopback listener.
+    #[test]
+    fn session_cookie_secure_is_automatic() {
+        let key = key_of(64);
+        for (yaml, secure) in [
+            ("listen: \"127.0.0.1:8464\"", false),
+            ("listen: \"[::1]:8464\"", false),
+            ("listen: \"0.0.0.0:8464\"", true),
+            (
+                "listen: \"127.0.0.1:8464\"\ntls: { cert_file: a, key_file: b }",
+                true,
+            ),
+        ] {
+            let config = parse(&format!("{yaml}\nsession: {{ key: \"{key}\" }}")).unwrap();
+            assert_eq!(config.session_cookie_secure(), secure, "{yaml}");
+        }
+        let config = parse(&format!(
+            "listen: \"0.0.0.0:8464\"\nsession: {{ key: \"{key}\", cookie_secure: false }}"
+        ))
+        .unwrap();
+        assert!(!config.session_cookie_secure());
     }
 
     /// The README heading [`readme_api_keys_exist`] looks under.
@@ -1008,6 +1809,7 @@ mod tests {
             "auth: { nope: 1 }",
             "auth: { tokens: [{ nope: 1 }] }",
             "auth: { proxy: { trusted_cidrs: [\"10.0.0.0/8\"], nope: 1 } }",
+            "auth: { oidc: { issuer: \"https://i.example\", client_id: w, redirect_url: \"https://w.example/auth/callback\", nope: 1 } }",
             "cors: { nope: 1 }",
             "tls: { cert_file: a, key_file: b, nope: 1 }",
             "rate_limit: { nope: 1 }",

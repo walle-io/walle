@@ -98,6 +98,9 @@ pub enum Command {
     Health(HealthArgs),
     /// Make API tokens; needs no config.
     Token(TokenArgs),
+    /// Print a new `api.session.key` (64 random bytes, base64) alone on stdout, so
+    /// `WALLE_API_SESSION_KEY=$(walle session-key)` works; needs no config.
+    SessionKey,
     /// Apply pending system DB migrations (walle's and etl's) and exit 0 when both are current.
     Migrate {
         /// Only report what is applied and pending; change nothing (exit 1 with anything
@@ -509,6 +512,13 @@ mod tests {
         );
         assert!(action(&[]).is_err());
         assert!(action(&["--id", "ci", "--role", "root"]).is_err());
+    }
+
+    #[test]
+    fn session_key_parses() {
+        let cli = Cli::try_parse_from(["walle", "session-key"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::SessionKey)));
+        assert!(Cli::try_parse_from(["walle", "session-key", "extra"]).is_err());
     }
 
     #[test]

@@ -67,6 +67,14 @@ pub(crate) fn generate_with(id: &str, argon2: &Argon2<'_>) -> Result<(String, St
 struct TokenEntry {
     hash: PasswordHash,
     principal: Principal,
+    /// [`fingerprint`] of the hash.
+    fingerprint: String,
+}
+
+/// The blake3 hex digest of a token's PHC hash. A token session stores it, so a session ends as
+/// soon as its token is rotated (a new hash) or removed (D8).
+pub fn fingerprint(hash: &str) -> String {
+    blake3::hash(hash.as_bytes()).to_hex().to_string()
 }
 
 /// Verified for unknown ids, so they cost what a known one does. A fresh random token hashed with
@@ -128,8 +136,14 @@ impl TokenAuthenticator {
                     role: Some(token.role),
                     permissions: token.permissions.iter().copied().collect::<BTreeSet<_>>(),
                     groups: Vec::new(),
+                    session: None,
                 };
-                Ok((token.id.clone(), TokenEntry { hash, principal }))
+                let entry = TokenEntry {
+                    hash,
+                    principal,
+                    fingerprint: fingerprint(&token.hash),
+                };
+                Ok((token.id.clone(), entry))
             })
             .collect::<Result<_, ApiConfigError>>()?;
         LazyLock::force(&DUMMY_HASH);
@@ -236,8 +250,45 @@ fn parse_bearer(value: &str) -> Option<(&str, &str)> {
     if !scheme.eq_ignore_ascii_case("Bearer ") {
         return None;
     }
+    parse_token(token)
+}
+
+/// The id of a well-formed `walle.<id>.<secret>` token, with the token.
+fn parse_token(token: &str) -> Option<(&str, &str)> {
     let (id, secret) = token.strip_prefix(PREFIX)?.split_once('.')?;
     (TokenConfig::is_valid_id(id) && !secret.is_empty()).then_some((id, token))
+}
+
+impl TokenAuthenticator {
+    /// The principal of `token` (`walle.<id>.<secret>`, no scheme), checked as a bearer token is:
+    /// the cache, then Argon2. `Err` is the reason, for logs and the failure counter.
+    pub async fn verify_token(&self, token: &str) -> Result<Principal, &'static str> {
+        let Some((id, token)) = parse_token(token) else {
+            return Err("malformed token");
+        };
+        self.check(id, token).await
+    }
+
+    /// [`fingerprint`] of the hash configured for `id`.
+    pub fn fingerprint(&self, id: &str) -> Option<&str> {
+        self.entries.get(id).map(|entry| entry.fingerprint.as_str())
+    }
+
+    async fn check(&self, id: &str, token: &str) -> Result<Principal, &'static str> {
+        let key = *blake3::hash(token.as_bytes()).as_bytes();
+        if let Some(principal) = self.cached_principal(&key) {
+            return Ok(principal);
+        }
+        match self.verify(id, token).await {
+            Ok(Some(principal)) => {
+                self.remember(key, principal.clone());
+                Ok(principal)
+            }
+            Ok(None) if self.entries.contains_key(id) => Err("wrong secret"),
+            Ok(None) => Err("unknown token id"),
+            Err(reason) => Err(reason),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -257,17 +308,8 @@ impl Authenticator for TokenAuthenticator {
         let Some((id, token)) = value.to_str().ok().and_then(parse_bearer) else {
             return AuthOutcome::Rejected("malformed bearer token");
         };
-        let key = *blake3::hash(token.as_bytes()).as_bytes();
-        if let Some(principal) = self.cached_principal(&key) {
-            return AuthOutcome::Authenticated(principal);
-        }
-        match self.verify(id, token).await {
-            Ok(Some(principal)) => {
-                self.remember(key, principal.clone());
-                AuthOutcome::Authenticated(principal)
-            }
-            Ok(None) if self.entries.contains_key(id) => AuthOutcome::Rejected("wrong secret"),
-            Ok(None) => AuthOutcome::Rejected("unknown token id"),
+        match self.check(id, token).await {
+            Ok(principal) => AuthOutcome::Authenticated(principal),
             Err(reason) => AuthOutcome::Rejected(reason),
         }
     }

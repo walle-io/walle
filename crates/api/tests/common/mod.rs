@@ -86,8 +86,21 @@ fn pipeline(id: &str, source: &str) -> PipelineEntry {
     }
 }
 
+/// Sources `main` (pipelines `orders`, `audit`) and `other` (pipeline `elsewhere`).
+pub fn catalog() -> Catalog {
+    Catalog::new(
+        vec![source("main"), source("other")],
+        vec![
+            pipeline("orders", "main"),
+            pipeline("audit", "main"),
+            pipeline("elsewhere", "other"),
+        ],
+        b"{}",
+    )
+}
+
 /// A token for `id` and its Argon2id hash at the lowest cost.
-fn token(id: &str) -> (String, String) {
+pub fn token(id: &str) -> (String, String) {
     let token = format!("walle.{id}.secret-of-{id}");
     let argon2 = argon2::Argon2::new(
         argon2::Algorithm::Argon2id,
@@ -144,15 +157,7 @@ async fn build(fail_on: Option<usize>) -> App {
     config.validate().unwrap();
     let state = ApiState::new(
         &config,
-        Catalog::new(
-            vec![source("main"), source("other")],
-            vec![
-                pipeline("orders", "main"),
-                pipeline("audit", "main"),
-                pipeline("elsewhere", "other"),
-            ],
-            b"{}",
-        ),
+        catalog(),
         InstanceInfo::new("test", vec!["api".into()]),
         opentelemetry::metrics::noop::NoopMeterProvider::new().meter("walle"),
         Stores {

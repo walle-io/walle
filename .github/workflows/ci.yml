@@ -30,6 +30,85 @@ jobs:
       - name: test
         run: cargo test --workspace --locked
 
+  # The web UI: lint, types, tests, the production build (with its size budget and license check),
+  # an audit of every dependency, then the Rust tests with the real dist embedded and served.
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: ui/package.json
+      - name: Install dependencies
+        working-directory: ui
+        run: bun install --frozen-lockfile
+      - name: Generated API client is up to date
+        working-directory: ui
+        run: |
+          bun run gen:api
+          git diff --exit-code -- src/api
+      - name: lint
+        working-directory: ui
+        run: bun run lint
+      - name: typecheck
+        working-directory: ui
+        run: bun run typecheck
+      - name: test
+        working-directory: ui
+        run: bun run test
+      - name: build
+        working-directory: ui
+        run: bun run build
+      - name: audit
+        working-directory: ui
+        run: bun audit --audit-level=high
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: walle-ui tests against the built dist
+        env:
+          WALLE_UI_REQUIRE_DIST: '1'
+        run: cargo test -p walle-ui --locked
+
+  # The heavier UI check: Playwright (with axe and a CSP-violation guard) against a real walle
+  # built with the UI, Postgres 17, and Dex, in three auth modes. Then the OIDC Docker test.
+  ui-e2e:
+    needs: ui
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: ui/package.json
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Install dependencies
+        working-directory: ui
+        run: bun install --frozen-lockfile
+      - name: Install Chromium
+        working-directory: ui
+        run: bun --bun x playwright install --with-deps chromium
+      - name: Pull Postgres and Dex
+        run: |
+          docker pull postgres:17
+          docker pull "$(grep -Eo 'ghcr\.io/dexidp/dex:[^"[:space:]]+@sha256:[0-9a-f]{64}' crates/testkit/src/dex.rs)"
+      - name: Playwright
+        env:
+          CI: '1'
+        run: deploy/ui-e2e.sh
+      - name: OIDC against Dex
+        run: cargo test -p walle-api --locked dex -- --ignored
+      - name: Upload traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-e2e-results
+          path: ui/test-results
+          if-no-files-found: ignore
+
   msrv:
     runs-on: ubuntu-latest
     steps:

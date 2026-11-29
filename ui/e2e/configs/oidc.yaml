@@ -1,0 +1,51 @@
+# End-to-end stack of the UI suite (ui/e2e/stack.ts fills the WALLE_E2E_* variables). A source table
+# public.orders, a pipeline `orders` to the stdout sink, and a pipeline `failing` whose webhook sink
+# cannot be reached, so its changes are parked dead (after one attempt) and the DLQ has entries.
+system_db: ${WALLE_E2E_SYSTEM_DB}
+system_db_migrations: auto
+log: { partitions: 4 }
+admin: { listen: "127.0.0.1:${WALLE_E2E_ADMIN_PORT}" }
+sources:
+  - id: main
+    kind: postgres
+    connection: ${WALLE_E2E_SOURCE_DB}
+    publication: walle_pub
+    # Slow enough that a backfill of the seeded rows is still running when a test cancels it.
+    backfill: { chunk_size: 100, max_rows_per_second: 50 }
+pipelines:
+  - id: orders
+    source: main
+    sink: { kind: stdout }
+  - id: failing
+    source: main
+    sink:
+      {
+        kind: webhook,
+        delivery: at_least_once,
+        config: { url: "http://127.0.0.1:1/hook" },
+      }
+    on_failure:
+      retry: { initial: 100ms, max: 1s, max_attempts: 1 }
+api:
+  listen: "127.0.0.1:${WALLE_E2E_API_PORT}"
+  auth:
+    methods: [ oidc, tokens ]
+    tokens:
+      - {
+          id: operator,
+          hash: "${WALLE_E2E_TOKEN_OPERATOR_HASH}",
+          role: operator,
+          permissions: [ "data:read" ],
+        }
+    # alice (group walle-operators) is an operator; bob has no group, so no role.
+    group_roles: { walle-operators: operator }
+    group_permissions: { walle-operators: [ "data:read" ] }
+    oidc:
+      issuer: "${WALLE_E2E_OIDC_ISSUER}"
+      client_id: walle
+      client_secret: "${WALLE_E2E_OIDC_SECRET}"
+      redirect_url: "http://127.0.0.1:${WALLE_E2E_API_PORT}/auth/callback"
+      scopes: [ groups ]
+      display_name: Dex
+  session:
+    key: "${WALLE_E2E_SESSION_KEY}"

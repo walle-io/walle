@@ -11,7 +11,7 @@ use crate::authz::{Action, Resource};
 use crate::context::ApiContext;
 use crate::error::{ApiError, ProblemResponses};
 
-/// The caller's identity: subject, role, permissions and groups.
+/// The caller's identity: subject, role, permissions, groups and any browser session.
 #[utoipa::path(
     get,
     path = "/api/v1/me",

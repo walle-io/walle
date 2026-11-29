@@ -55,12 +55,19 @@ pub fn instance(config: &Config, id: Uuid, roles: Vec<String>) -> Result<Instanc
 /// absent under systemd).
 const HOSTNAME_FILES: [&str; 2] = ["/proc/sys/kernel/hostname", "/etc/hostname"];
 
-/// `$HOSTNAME`, else the first of [`HOSTNAME_FILES`] that holds a name, else `unknown`.
+/// `$HOSTNAME`, else the first of [`HOSTNAME_FILES`] that holds a name, else the system's host
+/// name (`gethostname(2)`, for hosts without `/proc` such as macOS), else `unknown`.
 fn hostname() -> String {
-    hostname_from(std::env::var("HOSTNAME").ok(), &HOSTNAME_FILES)
+    hostname_from(std::env::var("HOSTNAME").ok(), &HOSTNAME_FILES, || {
+        gethostname::gethostname().into_string().ok()
+    })
 }
 
-fn hostname_from(env: Option<String>, files: &[&str]) -> String {
+fn hostname_from(
+    env: Option<String>,
+    files: &[&str],
+    system: impl FnOnce() -> Option<String>,
+) -> String {
     let named = |name: &str| {
         let name = name.trim();
         (!name.is_empty()).then(|| name.to_owned())
@@ -75,6 +82,7 @@ fn hostname_from(env: Option<String>, files: &[&str]) -> String {
                     .and_then(named)
             })
         })
+        .or_else(|| system().as_deref().and_then(named))
         .unwrap_or_else(|| "unknown".into())
 }
 
@@ -366,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn hostname_falls_back_to_files_then_unknown() {
+    fn hostname_falls_back_to_files_then_the_system_then_unknown() {
         let dir = std::env::temp_dir().join(format!("walle-hostname-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (blank, named) = (dir.join("blank"), dir.join("named"));
@@ -375,16 +383,27 @@ mod tests {
         let (blank, named) = (blank.to_str().unwrap(), named.to_str().unwrap());
         let missing = "/nonexistent/walle/hostname";
 
+        let system = || Some("sys-host".to_owned());
+        let none = || None;
+
         assert_eq!(
-            hostname_from(Some(" from-env ".into()), &[named]),
+            hostname_from(Some(" from-env ".into()), &[named], system),
             "from-env"
         );
         assert_eq!(
-            hostname_from(Some(String::new()), &[missing, blank, named]),
+            hostname_from(Some(String::new()), &[missing, blank, named], system),
             "db-host-1"
         );
-        assert_eq!(hostname_from(None, &[named]), "db-host-1");
-        assert_eq!(hostname_from(None, &[missing, blank]), "unknown");
+        assert_eq!(hostname_from(None, &[named], system), "db-host-1");
+        // No usable file (macOS has neither): the system call.
+        assert_eq!(hostname_from(None, &[missing, blank], system), "sys-host");
+        assert_eq!(
+            hostname_from(None, &[missing], || Some(" \n".into())),
+            "unknown"
+        );
+        assert_eq!(hostname_from(None, &[missing, blank], none), "unknown");
+        // The real lookup names this host.
+        assert_ne!(hostname(), "unknown");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

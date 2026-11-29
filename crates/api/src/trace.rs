@@ -14,7 +14,9 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::request_id::{
     MakeRequestId, PropagateRequestIdLayer, RequestId, SetRequestIdLayer,
 };
-use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
+use tower_http::sensitive_headers::{
+    SetSensitiveRequestHeadersLayer, SetSensitiveResponseHeadersLayer,
+};
 use tower_http::trace::TraceLayer;
 use tracing::Span;
 use tracing::field::Empty;
@@ -37,7 +39,8 @@ const MAX_REQUEST_ID: usize = 64;
 /// Wraps every route of `router`, the fallback included. Outermost first:
 /// - a client `x-request-id` that is empty, longer than 64 bytes or not printable ASCII is dropped,
 ///   and a missing one is set to a uuid v7
-/// - `sensitive_headers` (see [`sensitive_headers`]) are marked sensitive
+/// - `sensitive_headers` (see [`sensitive_headers`]) are marked sensitive, on the request and on
+///   the response
 /// - a span `HTTP {method} {route}` that continues an incoming `traceparent`
 /// - the `http.server.request.duration` histogram on `meter`
 /// - the request id is copied onto the response
@@ -68,6 +71,9 @@ pub fn layers(router: Router, meter: &Meter, sensitive_headers: &[HeaderName]) -
                     );
                 }),
         )
+        .layer(SetSensitiveResponseHeadersLayer::new(
+            sensitive_headers.iter().cloned(),
+        ))
         .layer(SetSensitiveRequestHeadersLayer::new(
             sensitive_headers.iter().cloned(),
         ))
@@ -75,10 +81,15 @@ pub fn layers(router: Router, meter: &Meter, sensitive_headers: &[HeaderName]) -
         .layer(middleware::from_fn(drop_bad_request_id))
 }
 
-/// The request headers whose values are never logged: `authorization`, `cookie` and, with
-/// `auth.proxy` set, its `user_header`, whose value is an identity.
+/// The headers whose values are never logged: `authorization`, `cookie`, `set-cookie`,
+/// `x-walle-csrf` and, with `auth.proxy` set, its `user_header`, whose value is an identity.
 pub fn sensitive_headers(auth: &AuthConfig) -> Vec<HeaderName> {
-    let mut headers = vec![header::AUTHORIZATION, header::COOKIE];
+    let mut headers = vec![
+        header::AUTHORIZATION,
+        header::COOKIE,
+        header::SET_COOKIE,
+        crate::auth::CSRF_HEADER,
+    ];
     headers.extend(auth.proxy.as_ref().map(|proxy| proxy.user_header.clone()));
     headers
 }
@@ -234,6 +245,7 @@ mod tests {
             .header("x-forwarded-user", "alice")
             .header("x-remote-user", "alice")
             .header("x-forwarded-groups", "staff")
+            .header("x-walle-csrf", "token")
             .body(axum::body::Body::empty())
             .unwrap();
         let response = layers(router, &meter, &sensitive_headers(&auth))
@@ -248,14 +260,33 @@ mod tests {
 
     #[tokio::test]
     async fn configured_user_header_is_sensitive() {
-        assert_eq!(marked("{}").await, "authorization,cookie");
+        assert_eq!(marked("{}").await, "authorization,cookie,x-walle-csrf");
         assert_eq!(
             marked("proxy: { trusted_cidrs: [\"10.0.0.0/8\"] }").await,
-            "authorization,cookie,x-forwarded-user"
+            "authorization,cookie,x-forwarded-user,x-walle-csrf"
         );
         assert_eq!(
             marked("proxy: { trusted_cidrs: [\"10.0.0.0/8\"], user_header: X-Remote-User }").await,
-            "authorization,cookie,x-remote-user"
+            "authorization,cookie,x-remote-user,x-walle-csrf"
         );
+    }
+
+    #[tokio::test]
+    async fn set_cookie_is_sensitive_on_the_response() {
+        let router = Router::new().route(
+            "/",
+            get(|| async { ([(header::SET_COOKIE, "walle_session=secret")], "ok") }),
+        );
+        let meter = opentelemetry::metrics::noop::NoopMeterProvider::new().meter("walle");
+        let auth: AuthConfig = serde_saphyr::from_str("{}").unwrap();
+        let request = Request::builder()
+            .uri("/")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = layers(router, &meter, &sensitive_headers(&auth))
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert!(response.headers()[header::SET_COOKIE].is_sensitive());
     }
 }

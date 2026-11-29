@@ -131,7 +131,7 @@ pub fn serve(bound: ApiBound, state: ApiState) -> ApiServer {
     let streams = state.tail.shutdown_token();
     serve_app(
         bound,
-        crate::trace::layers(crate::openapi::router(state), &meter, &sensitive_headers),
+        crate::trace::layers(crate::app::router(state), &meter, &sensitive_headers),
         streams,
     )
 }
@@ -209,7 +209,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_path_is_problem_404() {
         let (server, base) = start().await;
-        for path in ["/", "/api/v1/nope", "/livez"] {
+        for path in ["/api/v1/nope", "/api/v1/", "/api/v1"] {
             let response = reqwest::get(format!("{base}{path}")).await.unwrap();
             assert_eq!(response.status(), 404, "{path}");
             let request_id = response.headers()["x-request-id"]

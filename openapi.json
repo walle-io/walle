@@ -127,7 +127,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "admin",
+        "x-walle-data-read": "none"
       }
     },
     "/api/v1/backfills": {
@@ -252,7 +254,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "optional"
       },
       "post": {
         "tags": [
@@ -370,7 +374,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "operator",
+        "x-walle-data-read": "none"
       }
     },
     "/api/v1/backfills/{id}": {
@@ -468,7 +474,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "optional"
       }
     },
     "/api/v1/backfills/{id}/cancel": {
@@ -586,7 +594,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "operator",
+        "x-walle-data-read": "none"
       }
     },
     "/api/v1/instances": {
@@ -658,7 +668,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "none"
       }
     },
     "/api/v1/me": {
@@ -666,7 +678,7 @@
         "tags": [
           "meta"
         ],
-        "summary": "The caller's identity: subject, role, permissions and groups.",
+        "summary": "The caller's identity: subject, role, permissions, groups and any browser session.",
         "operationId": "me",
         "responses": {
           "200": {
@@ -727,7 +739,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "none"
       }
     },
     "/api/v1/openapi.json": {
@@ -792,7 +806,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "none"
       }
     },
     "/api/v1/pipelines": {
@@ -864,7 +880,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "none"
       }
     },
     "/api/v1/pipelines/{pipeline}": {
@@ -954,7 +972,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "none"
       }
     },
     "/api/v1/pipelines/{pipeline}/dlq": {
@@ -1103,7 +1123,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "optional"
       }
     },
     "/api/v1/pipelines/{pipeline}/dlq/discard": {
@@ -1223,7 +1245,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "operator",
+        "x-walle-data-read": "none"
       }
     },
     "/api/v1/pipelines/{pipeline}/dlq/retry": {
@@ -1343,7 +1367,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "operator",
+        "x-walle-data-read": "none"
       }
     },
     "/api/v1/pipelines/{pipeline}/dlq/skip": {
@@ -1463,7 +1489,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "operator",
+        "x-walle-data-read": "none"
       }
     },
     "/api/v1/pipelines/{pipeline}/dlq/tombstones": {
@@ -1585,7 +1613,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "optional"
       }
     },
     "/api/v1/pipelines/{pipeline}/dlq/{id}": {
@@ -1703,7 +1733,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "optional"
       }
     },
     "/api/v1/pipelines/{pipeline}/pause": {
@@ -1823,7 +1855,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "operator",
+        "x-walle-data-read": "none"
       }
     },
     "/api/v1/pipelines/{pipeline}/resume": {
@@ -1943,7 +1977,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "operator",
+        "x-walle-data-read": "none"
       }
     },
     "/api/v1/pipelines/{pipeline}/tail": {
@@ -2083,7 +2119,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "required"
       }
     },
     "/api/v1/sources": {
@@ -2155,7 +2193,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "none"
       }
     },
     "/api/v1/sources/{source}": {
@@ -2245,7 +2285,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "none"
       }
     },
     "/api/v1/sources/{source}/schemas": {
@@ -2357,7 +2399,9 @@
               }
             }
           }
-        }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "none"
       }
     }
   },
@@ -2403,7 +2447,7 @@
           },
           "actor_kind": {
             "type": "string",
-            "description": "`anonymous`, `token` or `proxy`."
+            "description": "`anonymous`, `token`, `proxy` or `oidc`."
           },
           "action": {
             "type": "string"
@@ -3292,6 +3336,10 @@
               "type": "string"
             },
             "description": "The caller's groups, when the method reports them."
+          },
+          "session": {
+            "$ref": "#/components/schemas/SessionView",
+            "description": "The browser session the caller authenticated with; absent for every other method."
           }
         }
       },
@@ -3301,7 +3349,8 @@
         "enum": [
           "anonymous",
           "token",
-          "proxy"
+          "proxy",
+          "oidc"
         ]
       },
       "Problem": {
@@ -3478,6 +3527,29 @@
           "last_position": {
             "type": "string",
             "description": "The greatest position at which the stream switched to this version; equal to\n`first_position` until the version is seen again."
+          }
+        }
+      },
+      "SessionView": {
+        "type": "object",
+        "description": "A caller's browser session (D9, D11).",
+        "required": [
+          "csrf_token",
+          "expires_at",
+          "max_age_at"
+        ],
+        "properties": {
+          "csrf_token": {
+            "type": "string",
+            "description": "Send it as `x-walle-csrf` on every unsafe request (POST) made with this session."
+          },
+          "expires_at": {
+            "type": "string",
+            "description": "When the session ends without another request (RFC 3339, UTC)."
+          },
+          "max_age_at": {
+            "type": "string",
+            "description": "When the session ends however active it is (RFC 3339, UTC); then sign in again."
           }
         }
       },

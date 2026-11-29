@@ -1,4 +1,5 @@
-//! `walle token create`: a new API token and the config entry that accepts it. Needs no config.
+//! `walle token create`: a new API token and the config entry that accepts it; `walle
+//! session-key`: a new session key. Neither needs a config.
 
 use std::io::Write;
 
@@ -51,6 +52,24 @@ pub enum TokenCommandError {
     Token(#[from] TokenError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+/// `walle session-key`: writes the bare key (base64 of 64 random bytes) to `out`, so
+/// `WALLE_API_SESSION_KEY=$(walle session-key)` works, and how to use it to `guidance`.
+pub fn run_session_key(
+    out: &mut impl Write,
+    guidance: &mut impl Write,
+) -> Result<(), TokenCommandError> {
+    let key = walle_api::config::SessionKey::generate().map_err(|_| TokenError::Random)?;
+    writeln!(out, "{key}")?;
+    writeln!(
+        guidance,
+        "# a new api.session.key: pass it through the environment, for example\n\
+         #   export WALLE_API_SESSION_KEY=$(walle session-key)\n\
+         # with `key: \"${{WALLE_API_SESSION_KEY}}\"` under api.session; every instance behind one URL \
+         needs the same key"
+    )?;
+    Ok(())
 }
 
 /// Runs `action`, writing the token and its config entry to `out`.
@@ -145,6 +164,25 @@ mod tests {
             assert_eq!(principal.subject, format!("token:{id}"));
             assert_eq!(principal.role, Some(expected_role));
         }
+    }
+
+    #[test]
+    fn session_key_prints_a_64_byte_key_that_loads() {
+        let (mut out, mut guidance) = (Vec::new(), Vec::new());
+        run_session_key(&mut out, &mut guidance).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        // Only the key on stdout, so `$(walle session-key)` is the key.
+        let key = out.strip_suffix('\n').unwrap();
+        assert!(!key.contains(char::is_whitespace), "{out:?}");
+        let config: walle_api::config::ApiConfig =
+            serde_saphyr::from_str(&format!("session: {{ key: \"{key}\" }}")).unwrap();
+        assert_eq!(config.session.unwrap().key.as_bytes().len(), 64);
+        let guidance = String::from_utf8(guidance).unwrap();
+        assert!(guidance.contains("WALLE_API_SESSION_KEY"), "{guidance}");
+        assert!(!guidance.contains(key), "{guidance}");
+        let mut again = Vec::new();
+        run_session_key(&mut again, &mut Vec::new()).unwrap();
+        assert_ne!(String::from_utf8(again).unwrap(), out);
     }
 
     #[test]

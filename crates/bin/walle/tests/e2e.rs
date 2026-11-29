@@ -919,7 +919,7 @@ async fn e2e_auto_migrates_on_start() {
     );
     let out = String::from_utf8(out).expect("utf-8 output");
     assert!(
-        out.starts_with("walle: up to date (13)\netl: up to date ("),
+        out.starts_with("walle: up to date (14)\netl: up to date ("),
         "{out}"
     );
 }

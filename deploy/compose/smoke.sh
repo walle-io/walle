@@ -3,9 +3,15 @@
 # clean stop, then removes everything. Extra arguments are compose global flags, for example
 #   smoke.sh -f docker-compose.yml -f docker-compose.separate-db.yml
 #   WALLE_CONFIG_FILE=walle.kafka.yaml smoke.sh --profile kafka
+#   smoke.sh --profile oidc    (also selects walle.oidc.yaml, and checks sign-in redirects to Dex)
 set -euo pipefail
 cd "$(dirname "$0")"
 export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-walle-compose-smoke}"
+oidc=
+if printf '%s\n' "$@" | grep -qx oidc; then
+  oidc=1
+  export WALLE_CONFIG_FILE="${WALLE_CONFIG_FILE:-walle.oidc.yaml}"
+fi
 dc() { docker compose "$@"; }
 trap 'dc "$@" down -v >/dev/null 2>&1 || true' EXIT
 
@@ -21,6 +27,39 @@ grep -q '"id":"orders-to-hook"' <<<"$pipelines" \
 status=$(curl -sS -o /dev/null -w '%{http_code}' 127.0.0.1:8464/api/v1/pipelines)
 [ "$status" = 401 ] || { echo "smoke: GET /api/v1/pipelines without a token gave $status" >&2; exit 1; }
 echo "smoke: api ok"
+
+# The web UI: index.html with the CSP, and a hashed asset the browser may cache forever.
+index=$(mktemp)
+headers=$(curl -fsS -D - -o "$index" 127.0.0.1:8464/)
+head -1 <<<"$headers" | grep -q ' 200' || { echo "smoke: GET / is not 200: $headers" >&2; exit 1; }
+grep -qi '^content-security-policy:' <<<"$headers" \
+  || { echo "smoke: GET / has no content-security-policy: $headers" >&2; exit 1; }
+asset=$(grep -o '/assets/[^"]*\.js' "$index" | head -1 || true)
+rm -f "$index"
+[ -n "$asset" ] || { echo "smoke: index.html references no /assets/*.js" >&2; exit 1; }
+headers=$(curl -fsS -D - -o /dev/null "127.0.0.1:8464$asset")
+grep -qi '^cache-control:.*immutable' <<<"$headers" \
+  || { echo "smoke: $asset is not immutable: $headers" >&2; exit 1; }
+echo "smoke: ui ok"
+
+if [ -n "$oidc" ]; then
+  # walle answers 503 until its first discovery of Dex has finished, then redirects to Dex.
+  location=
+  for _ in $(seq 30); do
+    headers=$(curl -sS -D - -o /dev/null '127.0.0.1:8464/auth/login?return_to=/' || true)
+    if head -1 <<<"$headers" | grep -q ' 302'; then
+      location=$(grep -i '^location:' <<<"$headers" | tr -d '\r' | cut -d' ' -f2-)
+      break
+    fi
+    sleep 1
+  done
+  case "$location" in
+    http://dex.localhost:5556/dex/auth?*code_challenge_method=S256*) ;;
+    *) echo "smoke: /auth/login did not redirect to Dex with PKCE: ${location:-$headers}" >&2
+       dc "$@" logs walle >&2; exit 1 ;;
+  esac
+  echo "smoke: oidc login redirects to dex"
+fi
 
 id=$(date +%s)
 dc "$@" exec -T postgres psql -U postgres -d app -v ON_ERROR_STOP=1 \

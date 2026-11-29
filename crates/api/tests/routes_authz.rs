@@ -119,6 +119,7 @@ impl Authenticator for NoRole {
             role: None,
             permissions: BTreeSet::new(),
             groups: vec!["unmapped".into()],
+            session: None,
         })
     }
 }

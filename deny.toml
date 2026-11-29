@@ -28,6 +28,9 @@ ignore = [
     { id = "RUSTSEC-2026-0543", reason = "unmaintained, not a vulnerability; pulled in by etl and cel (and humantime used directly for config durations), revisit when they move" },
     # humantime: same reason.
     { id = "RUSTSEC-2026-0542", reason = "unmaintained, not a vulnerability; pulled in by etl and cel (and humantime used directly for config durations), revisit when they move" },
+    # rsa 0.9 (Marvin attack), pulled in by openidconnect 4.1; walle only verifies ID-token
+    # signatures with the IdP's public keys (owner decision D25, plan 8b).
+    { id = "RUSTSEC-2023-0071", reason = "Marvin attack affects RSA private-key decryption/signing; walle only verifies IdP ID-token signatures with public keys; revisit when openidconnect moves to rsa 0.10" },
 ]
 
 [sources]

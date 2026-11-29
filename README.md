@@ -325,6 +325,11 @@ curl -s -H 'authorization: Bearer walle.demo.IWtyXh4SvBHwnR30IMlx7XLTHglNqbkFr2M
   http://127.0.0.1:8464/api/v1/pipelines
 ```
 
+The web UI is on the same port: open <http://localhost:8464> and sign in with that token. The
+compose config sets `api.session` with a public demo key and `cookie_secure: false` (plain HTTP
+on a non-loopback listener), **for this demo only**. The `oidc` profile adds a demo Dex, see
+[Try it with Dex](#try-it-with-dex-compose).
+
 `docker-compose.separate-db.yml` moves the system DB to its own Postgres, and the `kafka` profile
 (`WALLE_CONFIG_FILE=walle.kafka.yaml docker compose --profile kafka up -d --wait`) adds a Kafka
 sink. The file also holds a commented `migrate` one-shot for the `verify` pattern above.
@@ -482,7 +487,7 @@ Every key, with the defaults except where marked as an example. Unknown keys are
 api:
   listen: "127.0.0.1:8464"              # auth none needs a loopback address
   auth:
-    methods: [tokens, proxy]            # example; default [none]. none must be alone
+    methods: [tokens, proxy, oidc]      # example; default [none]. none must be alone
     tokens:                             # example entry; `walle token create` prints one
       - { id: ci-bot, hash: "${WALLE_API_TOKEN_CI_BOT}", role: operator, permissions: [] }
     proxy:                              # example; required with method proxy
@@ -493,6 +498,27 @@ api:
       allow_any_peer: false             # true lets trusted_cidrs hold 0.0.0.0/0 and ::/0
     group_roles: { walle-admins: admin, walle-ops: operator, walle-view: viewer }   # example
     group_permissions: { walle-data: ["data:read"] }                               # example
+    oidc:                               # example; required with method oidc (needs api.session)
+      issuer: https://idp.example/realms/walle   # https, or http on loopback (or allow_http)
+      client_id: walle
+      client_secret: "${WALLE_OIDC_CLIENT_SECRET}"   # omit for a public client
+      redirect_url: https://walle.example/auth/callback   # the path must be /auth/callback
+      scopes: [groups]                  # on top of openid profile email, always sent
+      groups_claim: groups              # an array of strings or one string
+      username_claim: email             # falls back to preferred_username, then sub
+      userinfo: false                   # true: also read the userinfo endpoint
+      id_token_algs: [RS256, ES256]
+      post_logout_redirect_url: https://walle.example/signed-out   # default <redirect_url origin>/signed-out
+      refresh_interval: 1h              # discovery and signing keys; at least 1m
+      allow_http: false
+      display_name: Single sign-on      # the sign-in button
+  # session: { key, idle_timeout, max_age, cookie_secure }   # required by oidc and the UI's token
+  #                                     # sign-in; not shown here so that no key is copy-pasted: see
+  #                                     # "Sessions, cookies and CSRF" below
+  ui:
+    enabled: true                       # false: every path outside /api/v1 and /auth is a 404
+    token_sign_in: true                 # the sign-in page's "paste a token" form (method tokens)
+    proxy_logout_url: null              # example: https://sso.example/oauth2/sign_out (method proxy)
   cors:
     allowed_origins: ["https://console.example"]   # example; default [] (no CORS). "*" is refused
   rate_limit:
@@ -546,6 +572,13 @@ enumerated without a credential.
   misrouted deployment or a forged identity. A user's role is the highest one its groups map to
   in `group_roles`, and its permissions are the union of `group_permissions`; a user whose groups
   map to no role is authenticated but gets `403` everywhere.
+- **`oidc`**: sign-in in the browser against an OpenID Connect provider, into a server-side
+  session (needs `api.session`). It is for the [web UI](#web-ui); automation keeps using
+  tokens. See [OIDC sign-in](#oidc-sign-in). A session also authenticates the API calls the UI
+  makes, and the UI's token sign-in creates the same kind of session. Unsafe requests
+  authenticated by a session cookie also need the `x-walle-csrf` header (see
+  [Sessions, cookies and CSRF](#sessions-cookies-and-csrf)); bearer tokens and proxy headers do
+  not.
 
 A proxy example (nginx with an `auth_request` service such as an OIDC proxy; methods `[proxy]`):
 
@@ -733,7 +766,11 @@ pages newest first: `limit` (default 100, at most 1,000), `after` (the previous 
 Mutations are limited per principal (`api.rate_limit.mutations_per_minute`, default 60, with a
 burst of `mutation_burst`, default 10), and authentication failures per peer IP
 (`auth_failures_per_minute`, default 10; once used up, the peer's requests get `429` without being
-authenticated). Beyond either, `429` with `Retry-After`. The limits are per process. The peer is
+authenticated). Beyond either, `429` with `Retry-After`. A request with no credentials at all (no
+`Authorization` header and no session cookie the key decrypts) and a session that only ran past its
+idle timeout or `max_age` are `401` but spend no budget, since a signed-out browser sends several;
+bad tokens, forged or undecryptable cookies and revoked tokens do. All are counted in
+`walle.api.auth.failures{method,reason}`. The limits are per process. The peer is
 the TCP peer, so behind a load balancer, ingress or auth proxy every client shares that hop's
 authentication-failure budget: one client that keeps failing can make the others get `429`. Requests are
 counted in `http.server.request.duration` (by route, method and status) and `429`s in
@@ -765,7 +802,7 @@ requests in flight, with TLS or without, and live tail streams end with `reason:
 
 ### Where the state lives
 
-All in the system DB, created by the forward-only migrations `0010` to `0013`:
+All in the system DB, created by the forward-only migrations `0010` to `0014`:
 
 | Table | Migration | What |
 |---|---|---|
@@ -773,6 +810,7 @@ All in the system DB, created by the forward-only migrations `0010` to `0013`:
 | `walle.instances` | `0011_instances` | one heartbeat row per process (every 5 s; stale after 30 s, deleted on a clean stop and by any instance after 1 h stale): roles, readiness, config digest, slot statistics, counter totals, observed pauses |
 | `walle.parked` (`error_kind`, `error_status`) | `0012_parked_error_kind` | the structured part of a parked change's last error |
 | `walle.pipeline_controls` | `0013_pipeline_controls` | requested pauses, with reason and who changed them |
+| `walle.sessions` | `0014_sessions` | browser sessions of the web UI (id, payload, expiry); used only with `api.session` |
 
 Each API process answers from the system DB, so every instance serves the same status and
 operations. Rates are per second over the last 60 s, from the heartbeats' counter totals (the
@@ -786,6 +824,303 @@ each instance's config digest and whether it matches.
 version (`info.version` is the `walle-api` crate version, so a version bump changes the
 document), run `just openapi` and commit the result. Clients can be generated from the file. No
 Swagger UI is bundled.
+
+## Web UI
+
+A single-page app, embedded in the `walle` binary and served by the same listener as the
+[management API](#management-api) (default `127.0.0.1:8464`). It shows what the API shows and does
+what the API does, with the same roles: the overview of pipelines and sources with their rates,
+a pipeline page (status, pause and resume, the dead-letter queue, the live tail), backfills and
+schema history. Sources and pipelines are read-only ("managed by YAML"); there is no config
+editing and no audit page yet. It adds no state of its own beyond sessions.
+
+![Overview, light](docs/screenshots/overview-light.png)
+
+### Screenshots
+
+| | Light | Dark |
+|---|---|---|
+| Overview | ![Overview, light](docs/screenshots/overview-light.png) | ![Overview, dark](docs/screenshots/overview-dark.png) |
+| Pipeline | ![Pipeline, light](docs/screenshots/pipeline-light.png) | ![Pipeline, dark](docs/screenshots/pipeline-dark.png) |
+| Dead-letter queue | ![DLQ, light](docs/screenshots/dlq-light.png) | ![DLQ, dark](docs/screenshots/dlq-dark.png) |
+| Backfills | ![Backfills, light](docs/screenshots/backfills-light.png) | ![Backfills, dark](docs/screenshots/backfills-dark.png) |
+| Schemas | ![Schemas, light](docs/screenshots/schemas-light.png) | ![Schemas, dark](docs/screenshots/schemas-dark.png) |
+| Live tail | ![Tail, light](docs/screenshots/tail-light.png) | ![Tail, dark](docs/screenshots/tail-dark.png) |
+| Sign-in | ![Sign-in, light](docs/screenshots/sign-in-light.png) | ![Sign-in, dark](docs/screenshots/sign-in-dark.png) |
+| Signed out | ![Signed out, light](docs/screenshots/signed-out-light.png) | ![Signed out, dark](docs/screenshots/signed-out-dark.png) |
+
+On a phone (375 px) the sidebar becomes a top bar with a drawer and tables become stacked cards:
+
+| Overview | Pipeline |
+|---|---|
+| ![Overview at 375 px](docs/screenshots/overview-mobile-light.png) | ![Pipeline at 375 px](docs/screenshots/pipeline-mobile-light.png) |
+
+### Enabling and modes
+
+The UI is on whenever the API is: `api.ui.enabled` defaults to `true`. With `enabled: false`, or in
+a binary built without the UI (below), every path outside `/api/v1` and `/auth` answers a plain
+`404`. How a user signs in depends on `api.auth.methods`:
+
+| Method | What the UI does |
+|---|---|
+| `none` | No sign-in. The user is shown as "local access (no auth)": an admin with `data:read`. The loopback `Host` guard still applies. |
+| `tokens` | "Sign in with a token" (below), when `api.ui.token_sign_in` is on (default) and `api.session` exists. Without `api.session` the sign-in page says so and walle warns at start. |
+| `proxy` | The proxy authenticates every request, static files included; the UI just calls `/api/v1/me`. `api.ui.proxy_logout_url` (for example an oauth2-proxy `/oauth2/sign_out`) becomes the sign-out link. |
+| `oidc` | "Single sign-on" against the identity provider, see [OIDC sign-in](#oidc-sign-in). |
+
+Methods combine (`[oidc, tokens]` shows both on the sign-in page). What a user can do is the
+[role](#roles-and-dataread) its groups or token grant: buttons the user cannot use are shown
+disabled with a tooltip naming the role, navigation the user cannot use is hidden, and the live
+tail is never opened without `data:read`. The UI reads the required role of every operation from
+`openapi.json`, so it follows the server's own table.
+
+**Token sign-in.** `POST /auth/token {"token": "walle.<id>.<secret>"}` verifies the token like a
+bearer token and starts a server-side session; the token itself is never stored in the browser.
+Every request re-checks that the token id is still configured with the same hash, so removing or
+rotating the token ends its sessions at once. Sign-ins and sign-outs are audited like mutations,
+and failures count against the per-peer authentication-failure limit.
+
+**Served at the root only.** The UI must live at the root of a host (`https://walle.example/`),
+not under a sub-path. Assets under `/assets/` are content-hashed and cached for a year
+(`immutable`); everything else, `index.html` included, is `no-cache` with an `ETag`, and a `.br`
+copy is served when the browser accepts Brotli. A deep link such as `/pipelines/orders` returns
+`index.html` for a browser (`Accept: text/html`); a missing `/assets/x.js` is a real `404`, never
+HTML. The UI needs no authentication to be fetched (it holds no data); the data comes from the
+API.
+
+**Content Security Policy.** Every UI response carries:
+
+```
+Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:;
+  font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self';
+  frame-ancestors 'none'
+```
+
+(one line), plus `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
+`Cross-Origin-Opener-Policy: same-origin` and a `Permissions-Policy` that denies camera,
+microphone and geolocation. There are no inline scripts or `<style>` elements and no request to
+another origin, so a reverse proxy must not add one of its own CSPs that conflicts. Every
+end-to-end test fails on a `securitypolicyviolation` event.
+
+### Sessions, cookies and CSRF
+
+Sessions exist only when the config has `api.session`; they are required by the `oidc` method and
+by the UI's token sign-in. They live in the system DB (`walle.sessions`, migration `0014`) and every
+API instance deletes expired rows every 10 minutes.
+
+```yaml
+api:
+  session:
+    key: "${WALLE_API_SESSION_KEY}"   # at least 64 bytes, base64; `walle session-key` prints one
+    idle_timeout: 1h                  # default 1h; must be above zero and not exceed max_age
+    max_age: 12h                      # default 12h
+    cookie_secure: null               # default: automatic (below)
+```
+
+- **The session key.** Make one with `walle session-key` (it prints the bare key, base64 of 64
+  random bytes, on stdout and a hint on stderr) and give it to walle through the environment:
+  `export WALLE_API_SESSION_KEY=$(walle session-key)` with `key: "${WALLE_API_SESSION_KEY}"`. Prefer that to a literal key in the file: when a key is
+  written literally, walle turns off the YAML error snippets, so that no config error can quote it.
+  The key encrypts the session cookie and the sign-in flow cookie and is never logged or returned.
+  **Every instance behind one URL needs the same key** (a session made by one instance is read by
+  the others through the shared system DB), and **changing the key signs everyone out**. There is
+  no key ring.
+- **Lifetimes.** A session ends after `idle_timeout` (1 h) without a request, and `max_age` (12 h)
+  after sign-in however active the user is. There are no refresh tokens: when a session ends the
+  user signs in again (one click while the identity provider's own session lasts). The role and
+  permissions are recomputed from the groups on every request with the current config, so a config
+  change applies at once and a role is never frozen at sign-in. Each sign-in makes a new session
+  id, so a session cannot be fixed.
+- **Cookies.** The session cookie is `HttpOnly`, `SameSite=Strict`, `Path=/`, with no `Domain`,
+  and its value is encrypted. Its name is `__Host-walle_session` when `Secure`, and
+  `walle_session` when not (the `__Host-` prefix requires `Secure`). `Secure` is automatic:
+  - with OIDC on, it is on unless `redirect_url` is plain `http://` on a loopback host;
+  - without OIDC, it is on when `api.tls` is set or the listener is not a loopback address, and
+    off for plain HTTP on loopback.
+
+  `api.session.cookie_secure: true` or `false` overrides the rule. **The trap:** plain HTTP on a
+  non-loopback address gets a `Secure` cookie that the browser then refuses to keep, so sign-in
+  appears to do nothing. That setup only works behind a proxy that terminates TLS (the browser
+  talks HTTPS to the proxy, so the cookie is stored); `cookie_secure: false` is for demos such as
+  the compose files and nothing else. At start walle logs the cookie's name and `Secure`, and warns
+  when the automatic rule gives `Secure` on a plain-HTTP, non-loopback listener, or when
+  `cookie_secure: false` is set on a non-loopback listener. An OIDC `redirect_url` that is plain
+  `http://` on a non-loopback host (`allow_http: true`) is refused unless `cookie_secure: false`
+  is set. When a token sign-in succeeds but the browser drops the cookie, the sign-in page says
+  so.
+- **CSRF.** Three layers: `SameSite=Strict`, the [browser checks](#browsers-cors-and-tls) (JSON
+  content type and own `Origin` on every unsafe method), and a per-session token. `GET
+  /api/v1/me` returns `session.csrf_token`, which the UI sends as `x-walle-csrf` on every unsafe
+  request; a request authenticated by a session cookie without it, or with another value, gets
+  `403`. `POST /auth/logout` needs it too. Bearer tokens and proxy headers are unaffected. The
+  header's value is never logged.
+- **Behind a proxy**, keep the browser's `Host` (the own-origin check is a literal match, see
+  [Browsers, CORS and TLS](#browsers-cors-and-tls)), terminate TLS there, and forward `/`,
+  `/api/` and `/auth/` to walle.
+
+### Building and running without the UI
+
+The `ui` cargo feature of `walle` is on by default and embeds `ui/dist`.
+
+- `cargo build` works without bun: when `ui/dist` does not exist, a placeholder page ("this walle
+  was built without the web UI; run `just ui`") is embedded and cargo prints a warning. So
+  `just ci` never needs bun.
+- `just ui` builds the real `ui/dist` with bun. In a debug build the files are read from disk at
+  run time, so rebuilding `dist` is enough to see a change without recompiling walle.
+- `WALLE_UI_REQUIRE_DIST=1` makes the build fail instead of embedding the placeholder. The
+  Dockerfile and the release builds set it, so a release cannot ship the placeholder.
+- `cargo build -p walle --no-default-features --features kafka` leaves out all UI code: the
+  binary then answers every path outside `/api/v1` and `/auth` with a plain `404`.
+- The image builds the UI in its own stage with bun (Wolfi's `bun` package, pinned to the exact
+  revision, the same version as `ui/package.json`'s `packageManager`), embeds only the
+  `dist` files, and contains no bun. It ships the UI's third-party licenses at
+  `/usr/share/doc/walle/THIRD-PARTY-LICENSES-UI.txt`.
+
+All UI tooling is bun, never Node, npm, npx or pnpm: `just ui`, `just ui-check` (generated client
+in sync with `openapi.json`, Biome lint with the Ultracite preset, `tsc`, Vitest, build, bundle
+budget, license gate), `just ui-dev` (Vite on 5173, proxying `/api` and `/auth` to a walle on
+`127.0.0.1:8464`) and `just ui-e2e` (Playwright and axe against a real walle, Postgres 17 and Dex;
+needs Docker). Budgets: initial JavaScript at most 180 KB gzip, CSS at most 25 KB gzip, `dist` at
+most 1.5 MB raw; bundled licenses limited to MIT, ISC, Apache-2.0, BSD-2/3-Clause, 0BSD, OFL-1.1
+and Unlicense. Details: `ui/README.md`.
+
+## OIDC sign-in
+
+walle can sign users in through an OpenID Connect provider (authorization code with PKCE `S256`,
+plus `state` and `nonce`) and give them a [session](#sessions-cookies-and-csrf). It is for the web
+UI; scripts keep using [tokens](#authentication). Needs `api.session`, and `oidc` in
+`api.auth.methods`.
+
+```yaml
+api:
+  listen: "0.0.0.0:8464"
+  auth:
+    methods: [oidc, tokens]
+    group_roles: { walle-admins: admin, walle-operators: operator, walle-viewers: viewer }
+    group_permissions: { walle-data: ["data:read"] }
+    oidc:
+      issuer: https://idp.example/realms/walle        # exactly as the provider's discovery says
+      client_id: walle
+      client_secret: "${WALLE_OIDC_CLIENT_SECRET}"    # omit for a public client
+      redirect_url: https://walle.example/auth/callback   # register this at the provider
+      scopes: [groups]                  # on top of openid profile email
+      groups_claim: groups
+      username_claim: email
+      post_logout_redirect_url: https://walle.example/signed-out
+  session:
+    key: "${WALLE_API_SESSION_KEY}"
+```
+
+| Key | Default | |
+|---|---|---|
+| `issuer` | required | `https`, or `http` on loopback or with `allow_http`. **Compared byte for byte** with the discovery document's `issuer` and the ID token's `iss`: write it exactly as the provider publishes it, a trailing `/` included (Auth0 publishes one, Keycloak and Dex do not). A mismatch fails discovery. |
+| `client_id` | required | |
+| `client_secret` | none | Makes walle a confidential client (`client_secret_basic`); normally `${WALLE_OIDC_CLIENT_SECRET}`. Without it walle is a public client (PKCE only). Never logged or returned. |
+| `redirect_url` | required | The callback as registered at the provider. The path must be exactly `/auth/callback`. |
+| `scopes` | `[]` | Sent on top of `openid profile email`, which are always requested. |
+| `groups_claim` | `groups` | The claim with the user's groups: an array of strings or one string. |
+| `username_claim` | `email` | Shown in the UI and used as the audit actor; falls back to `preferred_username`, then `sub`. The audit parameters always carry `iss` and `sub`. |
+| `userinfo` | `false` | Also read the userinfo endpoint. It is read anyway when the ID token lacks the groups claim; userinfo wins where both have a claim. |
+| `id_token_algs` | `[RS256, ES256]` | Accepted signature algorithms (public-key only; `HS*` and `none` are refused). |
+| `post_logout_redirect_url` | `<redirect_url origin>/signed-out` | Where the provider sends the browser after logout. |
+| `refresh_interval` | `1h` | How often discovery and the signing keys are re-read; at least 1 minute. |
+| `allow_http` | `false` | Accept a plain `http://` issuer on a host that is not loopback. Demos only. |
+| `display_name` | `Single sign-on` | The sign-in button's text. |
+
+**Roles.** Groups map to a role through the same `api.auth.group_roles` and `group_permissions` as
+the `proxy` method (the highest role wins; permissions are the union). **A user whose groups map
+to no role is refused**: no session is created, the attempt is audited `denied`, and the UI says
+"Your account has no role in this walle". (The `proxy` method keeps its behavior, authenticated and
+then `403` everywhere, because walle cannot refuse a proxy's login.)
+
+**What walle checks in the ID token:** signature, `iss`, `aud`, `azp` (when present it must be the
+client id), `exp` and `nonce`, with 60 s of clock skew. Plain `http://` issuers are refused unless
+loopback or `allow_http`.
+
+**The flow.** `GET /auth/login` redirects to the provider and sets a short-lived flow cookie
+(`__Host-walle_oidc` or `walle_oidc`, `SameSite=Lax`, 10 minutes, encrypted with the session key)
+that carries the state, nonce, PKCE verifier and the page to return to; a `Strict` session cookie
+would not survive the redirect back from the provider. The callback validates everything, writes
+the sign-in audit row, creates the session and answers `200` with a tiny page whose meta refresh
+goes to the page the user wanted. (A `302` would lose the `Strict` cookie once.) Only a local path
+is kept as the return target; `//host`, `/\host` and absolute URLs become `/`. The whole callback,
+every call to the provider included, has a **20 s deadline**; a slow provider ends as an audited
+refusal. Callbacks with a missing or invalid flow cookie or a wrong `state` are logged, counted
+(`walle.api.auth.failures{method="oidc"}`) and limited per peer, not audited. Since the browser
+navigates to `/auth/login` and `/auth/callback`, every refusal there is a small page that returns
+to the sign-in page with a message (`/sign-in?error=sign_in_failed`, `no_role` or
+`idp_unavailable`), keeping the status code; never a raw JSON error.
+
+**Logout.** `POST /auth/logout` (session and `x-walle-csrf`) deletes the session and clears the
+cookie, audits `sign_out`, and answers `{ "redirect": url }`. When the provider advertises an
+`end_session_endpoint` (Keycloak always, Dex with sessions enabled), the URL is its RP-initiated
+logout: `id_token_hint`, `client_id` and `post_logout_redirect_uri`
+(`post_logout_redirect_url`). **The provider must have that URL registered**: in Dex it is
+`postLogoutRedirectURIs` on the client, and without it Dex answers `400 Unregistered
+post_logout_redirect_uri` at logout; Keycloak calls it "Valid post logout redirect URIs". Without
+an end-session endpoint, and for token sessions, the redirect is `/signed-out`.
+
+**Discovery, key rotation and outages.** Discovery runs in the background at startup and never
+blocks it (pipelines do not depend on the provider). Until the first discovery succeeds
+`/auth/login` answers `503` with a page back to the sign-in page, which says the identity
+provider cannot be reached, and discovery retries with a backoff
+from 1 s to 60 s; `/readyz` is not affected. Discovery and the signing keys are re-read every
+`refresh_interval`, and a failed refresh keeps the last good copy and logs a warning. When an ID
+token is signed with an unknown `kid`, or fails verification against the cached keys, walle
+re-fetches the keys once and retries (at most one re-fetch per 60 s however many bad tokens
+arrive), so a key rotation at the provider needs no restart. During a provider outage existing
+sessions keep working, since they need no provider calls; only new sign-ins fail. Metrics:
+`walle.api.oidc.discovery{result}`, `walle.api.oidc.jwks_refresh{reason,result}` and
+`walle.api.oidc.sign_ins{result}`.
+
+**Audit.** Every sign-in that reaches the callback with a valid flow is audited in `walle.audit`
+(`action` `sign_in` or `sign_out`, `actor_kind` `oidc` or `token`, result `ok`, `denied` or
+`error`, parameters `{iss, sub, groups, role}`). The `started` row is written before the session
+exists; if it cannot be written, sign-in answers `503` (for OIDC, a page back to the sign-in page),
+so no sign-in goes unaudited. Mutations
+made through a session are audited as usual, with the user as the actor.
+
+#### Try it with Dex (compose)
+
+`deploy/compose/` has an `oidc` profile with [Dex](https://dexidp.io) as a demo provider and a
+walle config (`walle.oidc.yaml`, methods `[oidc, tokens]`) wired to it:
+
+```bash
+cd deploy/compose
+WALLE_CONFIG_FILE=walle.oidc.yaml docker compose --profile oidc up -d --wait
+# open http://localhost:8464 and choose "Dex (demo)":
+#   alice@example.com / alice-test-password   group walle-operators: operator
+#   bob@example.com   / bob-test-password     no group: refused ("no role")
+docker compose --profile oidc down -v
+```
+
+The issuer is `http://dex.localhost:5556/dex` on purpose: browsers resolve `*.localhost` to
+loopback and reach the published port 5556, and compose gives the Dex service the same name as a
+network alias, so the browser and the walle container read the same issuer. Everything in it is a
+public demo secret (the Dex client secret `WALLE_OIDC_CLIENT_SECRET`, the session key, the user
+passwords), `allow_http: true` accepts Dex's plain HTTP, and `cookie_secure: false` is there only
+because the demo is plain HTTP on a non-loopback listener. **Never copy those into a real
+deployment.** `just compose-smoke --profile oidc` checks that `/auth/login` redirects to Dex.
+
+#### Other providers
+
+- **Keycloak.** Issuer `https://keycloak.example/realms/<realm>` (no trailing slash). Create an
+  OpenID Connect client with the standard flow, set the valid redirect URI to
+  `https://walle.example/auth/callback` and the valid post-logout redirect URI to
+  `https://walle.example/signed-out`. Groups are not in the token by default: add a **Group
+  Membership** mapper to the client (token claim name `groups`, **Full group path off** so the
+  names match `group_roles`, add to ID token), or put it on a client scope and list that scope in
+  `scopes`. Or set `userinfo: true` and add the mapper to userinfo.
+- **Microsoft Entra ID.** Issuer `https://login.microsoftonline.com/<tenant-id>/v2.0` (v2.0
+  endpoints; an `issuer` ending differently fails the byte-for-byte check). Register a web app
+  with the redirect URI `https://walle.example/auth/callback`. Under Token configuration, add a
+  **groups** claim (security groups, ID tokens). Entra sends group **object IDs**, so
+  `group_roles` keys are the IDs (`"8c1e…": admin`). Past about 200 groups Entra sends a
+  "groups overage" link instead of the claim, which walle does not follow: assign the app's roles
+  to fewer groups ("groups assigned to the application") to stay under the limit.
+- **Others.** Anything that publishes `/.well-known/openid-configuration`, signs ID tokens with
+  RS256 or ES256 and returns groups in a claim (or from userinfo) works. For a provider that has
+  no groups, only a username, use `proxy` or tokens instead.
 
 ## Observability
 
@@ -1151,6 +1486,24 @@ your own load with `walle-bench`.
     delivering; upgrade all of them before relying on pause.
   - *A long pause grows the system DB without a bound*; nothing limits the log (see [What a long
     pause costs](#pausing-a-pipeline)).
+- **Web UI and OIDC sign-in.** See [Web UI](#web-ui) and [OIDC sign-in](#oidc-sign-in).
+  - *No back-channel logout.* Signing out at the identity provider does not end walle's session;
+    it ends at the idle timeout (1 h), the maximum age (12 h) or on sign-out in walle.
+  - *No refresh tokens.* A session is never extended past `api.session.max_age`, and walle does
+    not ask the provider again whether the user is still allowed: a group change at the provider
+    applies at the next sign-in.
+  - *Root only.* The UI must be served at the root of a host, not under a sub-path.
+  - *One session key, no key ring.* Changing `api.session.key` signs everyone out, and every
+    instance behind one URL must share the key.
+  - *A replayed sign-in flow cookie is stopped only by the provider's single-use authorization
+    code.* walle keeps no memory of used flows.
+  - *The ID token sits in the session row* (`walle.sessions`, for the logout hint) *and in the
+    provider's logout URL* as `id_token_hint`, which can reach the provider's access logs. Treat
+    the system DB and those logs as holding session-grade secrets.
+  - *`playwright install chromium` under bun is unverified in CI.* It failed on the development
+    machine (bun 1.3.10); the `ui-e2e` job runs bun 1.4.5 and had not run on a runner when this was
+    written. The fallback is a Chromium from the runner's package manager, named by
+    `WALLE_E2E_CHROMIUM`.
 
 ## Filtering and routing
 
@@ -1692,7 +2045,15 @@ just lint-actions    # actionlint on the workflows (Docker)
 just licenses        # third-party license page (cargo-about)
 just deny            # cargo-deny advisories, licenses and sources
 just openapi         # regenerate openapi.json after a route change or a version bump
+just ui              # build ui/dist (bun); the walle binary embeds it
+just ui-check        # UI: generated client up to date, lint, types, tests, build, budget, licenses
+just ui-dev          # Vite dev server on 5173, proxying /api and /auth to walle on 127.0.0.1:8464
+just ui-e2e          # Playwright against a real walle, Postgres 17 and Dex (Docker)
 ```
+
+The UI is built and tested with **bun only** (no Node, npm, npx or pnpm anywhere). bun is a build
+and test tool, never in the runtime image, and `just ci` does not need it. See [Web UI](#web-ui)
+and `ui/README.md`.
 
 `deny.toml` ignores two advisories, each with its reason: RUSTSEC-2026-0543 (`chrono`) and
 RUSTSEC-2026-0542 (`humantime`) are unmaintained notices, not vulnerabilities, pulled in by etl and

@@ -1,0 +1,76 @@
+import { Link } from "@tanstack/react-router";
+import type { components } from "../../api/schema.gen";
+import { Badge } from "../../components/ui/badge";
+import { Card } from "../../components/ui/card";
+import { formatBytes } from "../../components/ui/format";
+import { Sparkline } from "../../components/ui/sparkline";
+import { Stat, StatGroup } from "../../components/ui/stat";
+import { Rate } from "./rate";
+import { useRateHistory } from "./use-rate-history";
+
+type SourceStatus = components["schemas"]["SourceStatus"];
+
+/** One source: its slot, how far the slot lags, and the rate its readers read at. */
+export function SourceCard({
+  source: s,
+  stamp,
+}: {
+  source: SourceStatus;
+  stamp?: number;
+}) {
+  const rate = s.rates.changes_per_sec;
+  const history = useRateHistory(`source:${s.id}`, rate, 60, stamp);
+  const stats = s.slot_stats;
+  const lag = stats?.lag_bytes ?? null;
+  return (
+    <Card
+      actions={
+        s.managed_by === "yaml" ? <Badge>managed by YAML</Badge> : undefined
+      }
+      title={
+        <Link
+          className="underline-offset-2 hover:underline"
+          params={{ source: s.id }}
+          to="/sources/$source/schemas"
+        >
+          {s.id}
+        </Link>
+      }
+    >
+      <p className="text-muted mb-3 truncate text-sm" title={s.connection}>
+        {s.connection} · slot {s.slot} · publication {s.publication}
+      </p>
+      {stats ? (
+        <StatGroup>
+          <Stat
+            hint={
+              <>
+                {stats.active ? "active" : "inactive"}
+                {stats.wal_status ? ` · ${stats.wal_status}` : ""}
+              </>
+            }
+            label="Slot lag"
+            value={lag === null ? null : formatBytes(lag)}
+          />
+          <Stat
+            label="Changes read"
+            trend={
+              <Sparkline
+                label={`${s.id} changes per second`}
+                values={history}
+              />
+            }
+            value={rate === null ? null : <Rate value={rate} />}
+          />
+        </StatGroup>
+      ) : (
+        <p className="text-muted text-sm">
+          <Badge tone="lagging">no reader running</Badge>
+          <span className="ml-2">
+            No reader has sampled this source's slot yet.
+          </span>
+        </p>
+      )}
+    </Card>
+  );
+}

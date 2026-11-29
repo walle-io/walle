@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 #
 # Stages:
+#   ui        bun build of the web UI (ui/dist); bun never reaches the runtime image
 #   build     Wolfi build of the release binary and the third-party license page
 #   portable  the same build on Debian bookworm (glibc 2.36), for the release tarballs
 #   tarball   scratch stage that exports the portable binary: --target tarball --output type=local,dest=...
@@ -12,15 +13,32 @@ ARG WOLFI_BASE=cgr.dev/chainguard/wolfi-base:latest@sha256:5172a213d2bba8b1c9ca1
 ARG RUNTIME_IMAGE=cgr.dev/chainguard/glibc-dynamic:latest@sha256:db4aee413b04fe11b03de02385e3ae184eaf5c91d92ec413daf71416561a79e8
 ARG PORTABLE_IMAGE=rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126
 
+# The web UI: Wolfi's bun package, pinned to the exact package revision. The base's digest does
+# not pin it: apk reads the live Wolfi index. Keep the version equal to ui/package.json's
+# packageManager field (what CI uses). Then the same `bun install --frozen-lockfile` and
+# `bun run build` as `just ui`. The build writes ui/dist, including THIRD-PARTY-LICENSES.txt
+# for the bundled JavaScript.
+FROM ${WOLFI_BASE} AS ui
+RUN apk add --no-cache bun=1.4.5-r0 && bun --version
+WORKDIR /ui
+COPY ui/package.json ui/bun.lock ./
+RUN --mount=type=cache,id=bun-cache,target=/root/.bun/install/cache \
+    bun install --frozen-lockfile
+COPY ui/ ./
+COPY openapi.json /openapi.json
+RUN bun run build
+
 FROM ${WOLFI_BASE} AS build
 ARG TARGETARCH
 # Must equal the channel in rust-toolchain.toml (checked below). Setting RUSTUP_TOOLCHAIN keeps
 # rustup from installing the rustfmt/clippy components that file lists.
 ARG RUST_TOOLCHAIN=1.100.0
 ARG CARGO_ABOUT_VERSION=0.9.3
+# WALLE_UI_REQUIRE_DIST makes crates/ui's build script fail rather than embed the placeholder page.
 ENV RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN} \
     CARGO_HOME=/root/.cargo \
-    PATH=/root/.cargo/bin:${PATH}
+    PATH=/root/.cargo/bin:${PATH} \
+    WALLE_UI_REQUIRE_DIST=1
 RUN apk add --no-cache bash build-base perl make rustup
 RUN rustup-init -y --no-modify-path --profile minimal --default-toolchain ${RUST_TOOLCHAIN}
 RUN --mount=type=cache,id=cargo-registry-wolfi-${TARGETARCH},target=/root/.cargo/registry \
@@ -28,6 +46,7 @@ RUN --mount=type=cache,id=cargo-registry-wolfi-${TARGETARCH},target=/root/.cargo
     cargo install --locked cargo-about@${CARGO_ABOUT_VERSION} --features cli
 WORKDIR /src
 COPY . .
+COPY --from=ui /ui/dist ui/dist
 RUN grep -q "^channel = \"${RUST_TOOLCHAIN}\"" rust-toolchain.toml
 RUN --mount=type=cache,id=cargo-registry-wolfi-${TARGETARCH},target=/root/.cargo/registry \
     --mount=type=cache,id=cargo-git-wolfi-${TARGETARCH},target=/root/.cargo/git \
@@ -40,7 +59,8 @@ FROM ${PORTABLE_IMAGE} AS portable
 ARG TARGETARCH
 ARG RUST_TOOLCHAIN=1.100.0
 ARG CARGO_ABOUT_VERSION=0.9.3
-ENV RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}
+ENV RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN} \
+    WALLE_UI_REQUIRE_DIST=1
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential perl make \
     && rm -rf /var/lib/apt/lists/*
@@ -49,6 +69,7 @@ RUN --mount=type=cache,id=cargo-registry-bookworm-${TARGETARCH},target=/usr/loca
     cargo install --locked cargo-about@${CARGO_ABOUT_VERSION} --features cli
 WORKDIR /src
 COPY . .
+COPY --from=ui /ui/dist ui/dist
 RUN grep -q "^channel = \"${RUST_TOOLCHAIN}\"" rust-toolchain.toml
 RUN --mount=type=cache,id=cargo-registry-bookworm-${TARGETARCH},target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git-bookworm-${TARGETARCH},target=/usr/local/cargo/git \
@@ -61,12 +82,14 @@ RUN --mount=type=cache,id=cargo-registry-bookworm-${TARGETARCH},target=/usr/loca
 FROM scratch AS tarball
 COPY --from=portable /out/walle /walle
 COPY --from=portable /out/THIRD-PARTY-LICENSES.html /THIRD-PARTY-LICENSES.html
+COPY --from=ui /ui/dist/THIRD-PARTY-LICENSES.txt /THIRD-PARTY-LICENSES-UI.txt
 
 FROM ${RUNTIME_IMAGE} AS runtime
 LABEL org.opencontainers.image.source="https://github.com/walle-io/walle"
 COPY --from=build /out/walle /usr/local/bin/walle
 COPY LICENSE /usr/share/doc/walle/LICENSE
 COPY --from=build /out/THIRD-PARTY-LICENSES.html /usr/share/doc/walle/THIRD-PARTY-LICENSES.html
+COPY --from=ui /ui/dist/THIRD-PARTY-LICENSES.txt /usr/share/doc/walle/THIRD-PARTY-LICENSES-UI.txt
 COPY licenses/C-LIBRARIES.md /usr/share/doc/walle/licenses/C-LIBRARIES.md
 # `--config` reads WALLE_CONFIG, so `walle health` and the operator commands find the mounted file too.
 ENV WALLE_CONFIG=/etc/walle/walle.yaml

@@ -566,6 +566,7 @@ pipelines:
                 backfills: std::sync::Arc::new(walle_testkit::MemoryBackfills::new()),
                 schemas: std::sync::Arc::new(walle_testkit::MemorySchemaRegistry::new()),
                 controls: std::sync::Arc::new(walle_testkit::MemoryControls::new()),
+                sessions: None,
             },
         )
         .unwrap();

@@ -110,6 +110,16 @@ pub fn required(action: Action) -> (Role, bool) {
     }
 }
 
+/// The action that returns the same data with `data:read` on top, when there is one. A route
+/// whose action has a data variant answers without the data when the caller lacks `data:read`.
+pub fn data_variant(action: Action) -> Option<Action> {
+    match action {
+        Action::ReadDlq => Some(Action::ReadDlqData),
+        Action::ReadBackfills => Some(Action::ReadBackfillData),
+        _ => None,
+    }
+}
+
 /// A refusal: the action, and the grant that is missing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{action} is not allowed: {reason}")]
@@ -260,6 +270,7 @@ mod tests {
                 false => BTreeSet::new(),
             },
             groups: Vec::new(),
+            session: None,
         }
     }
 

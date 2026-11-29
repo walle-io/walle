@@ -44,7 +44,7 @@ pub struct AuditEntry {
     pub finished_at: Option<String>,
     /// The principal's subject.
     pub actor: String,
-    /// `anonymous`, `token` or `proxy`.
+    /// `anonymous`, `token`, `proxy` or `oidc`.
     pub actor_kind: String,
     pub action: String,
     /// `global`, `source:<id>`, `pipeline:<id>` or `backfill:<id>`.
@@ -203,6 +203,7 @@ mod tests {
                 role: Some(self.0),
                 permissions: BTreeSet::new(),
                 groups: Vec::new(),
+                session: None,
             })
         }
     }

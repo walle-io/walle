@@ -1,0 +1,19 @@
+[package]
+name = "walle-ui"
+description = "walle web UI: the built ui/dist embedded in the binary and served with an SPA fallback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+axum.workspace = true
+rust-embed.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true

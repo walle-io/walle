@@ -1,0 +1,38 @@
+# Dex for the compose "oidc" profile: a demo identity provider, never for real use.
+# Same shape as the throwaway Dex of walle_testkit::dex (the OIDC tests): two static users, one
+# static client, sessions on (see DEX_SESSIONS_ENABLED in docker-compose.yml), no approval screen.
+#
+# The issuer's host is dex.localhost on purpose. The browser and the walle container must read the
+# same issuer: browsers resolve *.localhost to the loopback address (where compose publishes
+# 5556), and compose gives the dex service the network alias dex.localhost, so walle reaches
+# the same name inside the compose network.
+issuer: http://dex.localhost:5556/dex
+storage:
+  type: memory
+web:
+  http: 0.0.0.0:5556
+oauth2:
+  skipApprovalScreen: true
+  responseTypes: [code]
+enablePasswordDB: true
+staticClients:
+  - id: walle
+    name: walle
+    # Demo only: the same value is the default of WALLE_OIDC_CLIENT_SECRET in docker-compose.yml.
+    secret: walle-dex-test-secret
+    redirectURIs: ['http://localhost:8464/auth/callback']
+    # Where Dex's logout sends the browser back to walle; without it Dex answers 400 on sign-out.
+    postLogoutRedirectURIs: ['http://localhost:8464/signed-out']
+# Demo users: alice@example.com / alice-test-password (group walle-operators),
+#             bob@example.com / bob-test-password (no group). Demo only.
+staticPasswords:
+  - email: 'alice@example.com'
+    hash: '$2a$10$Z4Me9Py9aWC8ZRuy1U6qZekW26.OEdffleyayFDcGVKSkYMhW6CfC'
+    username: 'alice'
+    userID: 'alice-id'
+    groups: ['walle-operators']
+  - email: 'bob@example.com'
+    hash: '$2a$10$1v744i7cMKcy0jBzXZl.SeNySRO.B9oWR2GmxEuRRY3Zp16txyZoe'
+    username: 'bob'
+    userID: 'bob-id'
+    groups: []

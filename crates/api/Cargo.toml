@@ -10,6 +10,8 @@ repository.workspace = true
 [features]
 # `ApiState::for_tests` for other crates' tests.
 testing = ["dep:walle-testkit"]
+# The web UI beside the API (`walle-ui`, with `ui/dist` embedded).
+ui = ["dep:walle-ui"]
 
 [dependencies]
 argon2.workspace = true
@@ -33,7 +35,16 @@ tokio.workspace = true
 tokio-stream.workspace = true
 tokio-util.workspace = true
 tower-http.workspace = true
+# Server-side sessions (D9) and their cookie.
+tower-sessions.workspace = true
+cookie.workspace = true
 tracing.workspace = true
+# OIDC sign-in (D12), over `reqwest` through `oidc::http`; `chrono` is its clock type.
+openidconnect.workspace = true
+reqwest.workspace = true
+chrono = { workspace = true, features = ["clock"] }
+# Decodes `return_to` for the `//` check.
+percent-encoding.workspace = true
 tracing-opentelemetry.workspace = true
 utoipa.workspace = true
 utoipa-axum.workspace = true
@@ -42,6 +53,7 @@ uuid = { workspace = true, features = ["serde", "std"] }
 walle-core.workspace = true
 walle-telemetry.workspace = true
 walle-transform.workspace = true
+walle-ui = { workspace = true, optional = true }
 # The schema cache the live tail resolves changes through, as the worker does.
 walle-worker.workspace = true
 # The in-memory audit store of `ApiState::for_tests`.
@@ -49,19 +61,30 @@ walle-testkit = { workspace = true, optional = true }
 
 [dev-dependencies]
 # `ApiState::for_tests` in the integration tests.
-walle-api = { path = ".", features = ["testing"] }
+walle-api = { path = ".", features = ["testing", "ui"] }
 # `NewParked::group_key` in the status tests.
 bytes.workspace = true
 # A self-signed certificate made at test time, for the TLS tests.
 rcgen.workspace = true
-reqwest.workspace = true
 serde-saphyr.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # `ServiceExt::oneshot`, to call the router with a chosen peer.
 tower.workspace = true
 # A capture layer for the `walle::audit` events.
 tracing-subscriber.workspace = true
-walle-testkit.workspace = true
+walle-testkit = { workspace = true, features = ["pg", "dex"] }
+# The in-memory session store of the session tests (the system DB's is walle-log-sql's).
+tower-sessions-memory-store.workspace = true
+sqlx.workspace = true
+# `walle.sessions` and the downgrade guard in the Docker session test.
+walle-log-sql.workspace = true
+# The `etl` crate turns this on in the walle binary. The Docker session test builds with it too, so
+# it reads sessions back the way the binary does (MessagePack writes numbers differently then).
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+# The fake identity provider of the OIDC tests.
+wiremock.workspace = true
+# Reads `walle.api.auth.failures` back.
+walle-telemetry = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

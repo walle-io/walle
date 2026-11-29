@@ -13,8 +13,9 @@
 //! from forwarded headers. Behind a proxy that rewrites `Host`, a browser's own origin therefore
 //! does not match; list it in `api.cors.allowed_origins`, which this guard also accepts.
 //!
-//! CORS preflights (`OPTIONS`) never reach this guard when CORS is on: the CORS layer, outside
-//! it, answers them.
+//! The guard wraps the whole app (`crate::app::router`): the API, `/auth` and the web UI. A CORS
+//! preflight (`OPTIONS`) is a safe method, so it passes the guard unless the auth mode `none` refuses
+//! its `Host`; the CORS layer, inside it, answers it without credentials.
 
 use std::sync::Arc;
 
@@ -104,7 +105,8 @@ fn check(config: &GuardConfig, method: &Method, headers: &HeaderMap) -> Result<(
     Ok(())
 }
 
-fn is_safe(method: &Method) -> bool {
+/// GET, HEAD, OPTIONS and TRACE.
+pub(crate) fn is_safe(method: &Method) -> bool {
     matches!(
         *method,
         Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE

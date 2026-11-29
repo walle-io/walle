@@ -1,0 +1,16 @@
+{
+  "$schema": "../node_modules/@biomejs/biome/configuration_schema.json",
+  "root": false,
+  "extends": ["../biome.json", "ultracite/biome/playwright"],
+  "linter": {
+    "rules": {
+      "performance": {
+        "noAwaitInLoops": "off",
+        "useTopLevelRegex": "off"
+      },
+      "style": {
+        "useNamedCaptureGroup": "off"
+      }
+    }
+  }
+}

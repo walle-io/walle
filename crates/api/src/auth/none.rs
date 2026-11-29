@@ -20,6 +20,7 @@ impl NoneAuthenticator {
             role: Some(Role::Admin),
             permissions: BTreeSet::from([Permission::DataRead]),
             groups: Vec::new(),
+            session: None,
         }
     }
 }

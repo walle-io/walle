@@ -26,7 +26,7 @@ use walle_core::sink::{DeliveryGuarantee, Sink, SinkError, SinkRegistry, Transac
 use walle_core::source::{Source, SourceError};
 use walle_log_sql::{
     ControlWatcher, PgAudit, PgBackfills, PgControls, PgInstances, PgLog, PgLogPools, PgParking,
-    PgSchemaRegistry,
+    PgSchemaRegistry, PgSessions,
 };
 use walle_source_postgres::{
     InitialSnapshot, MemoryBackpressure, PostgresSource, PostgresSourceConfig, SlotStatsHandle,
@@ -185,7 +185,7 @@ async fn run_unmasked(
     };
     // The API lists instances on its own pool; without it, the heartbeat gets one connection.
     let instances: Arc<dyn InstanceRegistry> = match &api_state {
-        Some(state) => Arc::clone(&state.instances),
+        Some((state, _)) => Arc::clone(&state.instances),
         None => Arc::new(PgInstances::from_pool(lazy_pool(&config, 1, "heartbeat")?).await?),
     };
     let slots = SlotStatsHandle::new();
@@ -437,17 +437,23 @@ fn lazy_pool(config: &Config, size: u32, purpose: &'static str) -> Result<PgPool
 const API_STOP_TIMEOUT: Duration = walle_api::server::STOP_TIMEOUT;
 
 /// What the API serves: `catalog` (the redacted one of `config`) and this process, `instance`.
-/// Its audit log, the instance registry, the log (read for lag) and the parking store are in the
-/// system DB, on a lazy pool of `system_db_pool.api` connections (default `log.partitions + 4`:
-/// one tail reader per partition, besides the heartbeat, the sampler and audit writes).
+/// Its audit log, the instance registry, the log (read for lag), the parking store and, with
+/// `api.session`, the browser sessions (`walle.sessions`) are in the system DB, on a lazy pool of
+/// `system_db_pool.api` connections (default `log.partitions + 4`: one tail reader per
+/// partition, besides the heartbeat, the sampler and audit writes).
+///
+/// The session store is returned too, for [`serve_api`]'s deletion task.
 async fn api_state(
     config: &Config,
     instance: &walle_core::instances::Instance,
     telemetry: &Telemetry,
     catalog: walle_api::catalog::Catalog,
-) -> Result<ApiState, RunError> {
+) -> Result<(ApiState, Option<PgSessions>), RunError> {
     let size = config.system_db_pool.api_size(config.log.partitions);
     let pool = lazy_pool(config, size, "api")?;
+    let api = config.api.clone().unwrap_or_default();
+    // The table comes from migration 0014; the store's own `migrate()` is never called.
+    let sessions = api.session.as_ref().map(|_| PgSessions::new(pool.clone()));
     let stores = Stores {
         audit: Arc::new(PgAudit::from_pool(pool.clone()).await?),
         instances: Arc::new(PgInstances::from_pool(pool.clone()).await?),
@@ -466,9 +472,11 @@ async fn api_state(
         controls: Arc::new(PgControls::from_pool(pool.clone()).await?),
         schemas: Arc::new(PgSchemaRegistry::from_pool(pool.clone()).await?),
         parking: Arc::new(PgParking::from_pool(pool).await?),
+        sessions: sessions
+            .clone()
+            .map(|store| Arc::new(store) as Arc<dyn tower_sessions::SessionStore>),
     };
-    let api = config.api.clone().unwrap_or_default();
-    ApiState::new(
+    let state = ApiState::new(
         &api,
         catalog,
         InstanceInfo::with_id(
@@ -479,30 +487,41 @@ async fn api_state(
         telemetry.meter(),
         stores,
     )
-    .map_err(|e| RunError::Config(e.to_string()))
+    .map_err(|e| RunError::Config(e.to_string()))?;
+    Ok((state, sessions))
 }
 
-/// The API listener, its audit pruner and its rate sampler, which stop with `stop`.
+/// The API listener, its audit pruner, its rate sampler and, with sessions, the deletion of
+/// expired sessions; they stop with `stop`.
 struct ApiRunning {
     server: ApiServer,
     pruner: tokio::task::JoinHandle<()>,
     sampler: tokio::task::JoinHandle<()>,
+    sessions: Option<tokio::task::JoinHandle<()>>,
 }
 
 fn serve_api(
     config: &Config,
     bound: ApiBound,
-    state: ApiState,
+    (state, sessions): (ApiState, Option<PgSessions>),
     stop: CancellationToken,
 ) -> ApiRunning {
     tracing::info!(addr = %bound.addr(), "api listener up");
     let retention = config.api.clone().unwrap_or_default().audit.retention;
     let pruner = walle_api::audit::spawn_pruner(state.audit.clone(), retention, stop.clone());
+    let sessions = sessions.map(|store| {
+        walle_api::session::spawn_deletion(
+            store,
+            walle_api::session::DELETE_EXPIRED_EVERY,
+            stop.clone(),
+        )
+    });
     let sampler = Arc::clone(&state.status).spawn_sampler(stop);
     ApiRunning {
         server: walle_api::server::serve(bound, state),
         pruner,
         sampler,
+        sessions,
     }
 }
 
@@ -511,6 +530,7 @@ async fn stop_api(running: Option<ApiRunning>) {
         server,
         pruner,
         sampler,
+        sessions,
     }) = running
     else {
         return;
@@ -528,6 +548,10 @@ async fn stop_api(running: Option<ApiRunning>) {
     pruner.abort();
     let _ = pruner.await;
     let _ = sampler.await;
+    if let Some(sessions) = sessions {
+        sessions.abort();
+        let _ = sessions.await;
+    }
 }
 
 /// The sink a pipeline's worker delivers to.

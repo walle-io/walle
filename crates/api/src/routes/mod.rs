@@ -1,6 +1,7 @@
 //! The route handlers, one module per resource group.
 
 pub mod audit;
+pub mod auth;
 pub mod backfills;
 pub mod controls;
 pub mod dlq;

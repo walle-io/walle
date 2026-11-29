@@ -23,6 +23,8 @@ testcontainers = { workspace = true, optional = true }
 pg = ["dep:testcontainers"]
 # Kafka testcontainers helper (`walle_testkit::kafka`).
 kafka = ["dep:testcontainers"]
+# Dex identity provider testcontainers helper (`walle_testkit::dex`).
+dex = ["dep:testcontainers"]
 
 [lints]
 workspace = true

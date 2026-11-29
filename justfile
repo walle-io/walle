@@ -38,13 +38,14 @@ deny:
 docker:
     docker buildx build --load -t walle:dev .
 
-# Checks the image from `just docker`: runs as 65532, under 80 MB (measured 69.1 MB with the dist profile's one codegen unit; the gate catches accidental bloat), config check, health exit code, and
+# Checks the image from `just docker`: runs as 65532, serves the web UI with its CSP, under 80 MB (measured 69.1 MB with the dist profile's one codegen unit; the gate catches accidental bloat), config check, health exit code, and
 # that the bookworm tarball binary runs on Debian.
 docker-smoke:
     docker run --rm walle:dev --version
     docker run --rm -v $PWD/examples:/etc/walle:ro walle:dev check
     ! docker run --rm walle:dev health --url http://127.0.0.1:1/readyz
     docker image inspect walle:dev --format '{{ "{{.Config.User}} {{.Size}}" }}' | awk '$1 == "65532" && $2 < 80000000 { ok = 1; print } END { exit !ok }'
+    deploy/image-ui-smoke.sh
     rm -rf target/tarball
     docker buildx build --target tarball --output type=local,dest=target/tarball .
     docker run --rm -v $PWD/target/tarball:/t:ro debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e /t/walle --version
@@ -57,3 +58,26 @@ docker-scan:
 # `just compose-smoke -f docker-compose.yml -f docker-compose.separate-db.yml`.
 compose-smoke *args:
     deploy/compose/smoke.sh {{args}}
+
+# Installs the UI dependencies from the lockfile (needs bun).
+ui-install:
+    cd ui && bun install --frozen-lockfile
+
+# Builds ui/dist (the walle binary embeds it).
+ui: ui-install
+    cd ui && bun run build
+
+# UI checks: generated client up to date, lint, types, tests, build, budget and licenses.
+ui-check: ui-install
+    cd ui && bun run gen:api && git diff --exit-code -- src/api && bun run lint && bun run typecheck && bun run test && bun run build
+
+# End-to-end UI tests (needs Docker and bun): Playwright against a real walle with Postgres 17 and
+# Dex, with axe checks in both themes and a CSP-violation guard. Fails unless the Dex digest is the
+# same in the testkit, deploy/compose and ui/e2e/stack.ts. Set WALLE_E2E_CHROMIUM to a Chromium
+# binary when `bun --bun x playwright install chromium` cannot download one.
+ui-e2e: ui-install
+    deploy/ui-e2e.sh
+
+# Vite dev server on 5173, proxying /api and /auth to a walle on 127.0.0.1:8464.
+ui-dev:
+    cd ui && bun run dev

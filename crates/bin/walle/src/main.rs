@@ -50,6 +50,10 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         token::run_token(&args.action, &mut std::io::stdout().lock())?;
         return Ok(());
     }
+    if let Some(Command::SessionKey) = &cli.command {
+        token::run_session_key(&mut std::io::stdout().lock(), &mut std::io::stderr().lock())?;
+        return Ok(());
+    }
     // `check` reports a config that does not load as a finding, so it runs before the load.
     if let Some(Command::Check { connect, json }) = cli.command {
         let ok = check::run_check(&cli.config, connect, json, &mut std::io::stdout().lock()).await;

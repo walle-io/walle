@@ -6,14 +6,18 @@ sources:
     kind: postgres
     connection: ${WALLE_SOURCE_DB}
     publication: walle_pub
-# The management API on every interface of the container (published on the host's loopback by
-# docker-compose.yml), with one bearer token whose hash comes from the environment.
+# The management API and the web UI (at /) on every interface of the container (published on the
+# host's loopback by docker-compose.yml), with one bearer token whose hash comes from the
+# environment. The UI signs in with that token; the sessions it creates need api.session.
 api:
   listen: "0.0.0.0:8464"
   auth:
     methods: [tokens]
     tokens:
       - { id: demo, hash: "${WALLE_API_TOKEN_DEMO}", role: operator }
+  session:
+    key: "${WALLE_API_SESSION_KEY}"
+    cookie_secure: false   # the demo is plain HTTP on localhost; keep the default (on) behind TLS
 pipelines:
   - id: orders-to-hook
     source: main
