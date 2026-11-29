@@ -1,7 +1,7 @@
 # Handoff: walle — open-source Sequin replacement (Rust CDC platform)
 
 You are continuing a design conversation from a chat session. Nothing has been coded yet —
-this repo (github.com/omer9564/walle, private) is empty apart from this file.
+this repo (github.com/walle-io/walle, private) is empty apart from this file.
 Before writing code, VERIFY the claims marked [verify] against current upstream sources
 (GitHub repos, docs, release notes) and tell me what changed or was wrong. Then propose
 any design corrections, and only then start on the scaffold tasks at the bottom.

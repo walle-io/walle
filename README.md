@@ -187,7 +187,7 @@ Versions are prereleases (`0.1.0-alpha.N`).
   `sha256sum -c SHA256SUMS`. Linux tarballs run on glibc 2.36 or later (Debian 12, Ubuntu 22.04);
   there is also an Apple Silicon macOS build. Each tarball holds the binary, `LICENSE`,
   `README.md`, the third-party license page and the C library notes.
-- Image: `ghcr.io/omer9564/walle:0.1.0-alpha.N` (linux/amd64 and linux/arm64). The package is
+- Image: `ghcr.io/walle-io/walle:0.1.0-alpha.N` (linux/amd64 and linux/arm64). The package is
   private: `docker login ghcr.io` with a token that can read packages. The image has no shell,
   runs as user `65532` with `WALLE_CONFIG=/etc/walle/walle.yaml`, and exposes the admin port 9464
   and the management API port 8464; mount the config file at that path.
@@ -202,7 +202,7 @@ commands run in the same image and find the same config:
 
 ```bash
 docker run --rm -v $PWD/walle.yaml:/etc/walle/walle.yaml:ro -e WALLE_SYSTEM_DB -e WALLE_SOURCE_DB \
-  ghcr.io/omer9564/walle:0.1.0-alpha.1 check --connect
+  ghcr.io/walle-io/walle:0.1.0-alpha.1 check --connect
 ```
 
 Before the first start:
@@ -244,7 +244,7 @@ spec:
       terminationGracePeriodSeconds: 40   # at least shutdown_timeout (25s) + 10s
       containers:
         - name: walle
-          image: ghcr.io/omer9564/walle:0.1.0-alpha.1
+          image: ghcr.io/walle-io/walle:0.1.0-alpha.1
           env:
             - { name: WALLE_SYSTEM_DB_MIGRATIONS, value: verify }   # a migrate Job applies them
             - name: WALLE_SYSTEM_DB

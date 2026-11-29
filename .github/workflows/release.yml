@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 env:
-  GHCR_IMAGE: ghcr.io/omer9564/walle
+  GHCR_IMAGE: ghcr.io/walle-io/walle
 
 jobs:
   version:

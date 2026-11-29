@@ -63,7 +63,7 @@ COPY --from=portable /out/walle /walle
 COPY --from=portable /out/THIRD-PARTY-LICENSES.html /THIRD-PARTY-LICENSES.html
 
 FROM ${RUNTIME_IMAGE} AS runtime
-LABEL org.opencontainers.image.source="https://github.com/omer9564/walle"
+LABEL org.opencontainers.image.source="https://github.com/walle-io/walle"
 COPY --from=build /out/walle /usr/local/bin/walle
 COPY LICENSE /usr/share/doc/walle/LICENSE
 COPY --from=build /out/THIRD-PARTY-LICENSES.html /usr/share/doc/walle/THIRD-PARTY-LICENSES.html
