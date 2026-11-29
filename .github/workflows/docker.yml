@@ -28,9 +28,11 @@ env:
   IMAGE: walle:dev
 
 jobs:
+  # Each job does one full Rust build (~25 min cold on a hosted runner); the tarball build runs in
+  # its own job so the two builds run in parallel instead of back to back.
   image:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -53,12 +55,6 @@ jobs:
             | awk '$1 == "65532" && $2 < 80000000 { ok = 1; print } END { exit !ok }'
       - name: Web UI is served
         run: deploy/image-ui-smoke.sh
-      - name: Bookworm tarball binary runs on Debian
-        run: |
-          docker buildx build --target tarball --output type=local,dest=target/tarball .
-          docker run --rm -v "$PWD/target/tarball:/t:ro" \
-            debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e \
-            /t/walle --version
       # Fails on fixable High or Critical vulnerabilities; the report keeps every severity.
       - name: grype scan
         id: scan
@@ -77,3 +73,16 @@ jobs:
           path: ${{ steps.scan.outputs.sarif }}
       - name: Compose smoke
         run: WALLE_IMAGE="$IMAGE" deploy/compose/smoke.sh
+
+  tarball:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Bookworm tarball binary runs on Debian
+        run: |
+          docker buildx build --target tarball --output type=local,dest=target/tarball .
+          docker run --rm -v "$PWD/target/tarball:/t:ro" \
+            debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e \
+            /t/walle --version
