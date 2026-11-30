@@ -5,17 +5,12 @@ use std::borrow::Cow;
 
 use bytes::Bytes;
 use walle_core::payload::{ChangeV1, hex};
+pub use walle_core::payload::{
+    HEADER_BACKFILL_ID, HEADER_IDEMPOTENCY_KEY, HEADER_OP, HEADER_ORIGIN, HEADER_PAYLOAD_VERSION,
+    HEADER_SCHEMA_VERSION, HEADER_SOURCE, HEADER_TRACEPARENT,
+};
 use walle_core::sink::SinkError;
 use walle_core::{Change, Op, Origin};
-
-pub const HEADER_IDEMPOTENCY_KEY: &str = "walle-idempotency-key";
-pub const HEADER_SCHEMA_VERSION: &str = "walle-schema-version";
-pub const HEADER_OP: &str = "walle-op";
-pub const HEADER_ORIGIN: &str = "walle-origin";
-pub const HEADER_BACKFILL_ID: &str = "walle-backfill-id";
-pub const HEADER_SOURCE: &str = "walle-source";
-pub const HEADER_PAYLOAD_VERSION: &str = "walle-payload-version";
-pub const HEADER_TRACEPARENT: &str = "traceparent";
 
 /// Kafka's topic name rule: 1 to 249 characters from `[A-Za-z0-9._-]`, not `.` or `..`.
 pub fn valid_topic_name(name: &str) -> bool {

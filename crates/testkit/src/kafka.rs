@@ -23,12 +23,13 @@
 //! container whose start fails (Docker created it but could not start it, or it never became
 //! ready) is removed with `docker rm -f` by that label before the panic.
 
+use crate::supervised::{Spec, Supervised, Waiting};
 use std::time::{Duration, Instant};
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use testcontainers::core::wait::LogWaitStrategy;
-use testcontainers::core::{CmdWaitFor, ExecCommand, IntoContainerPort, WaitFor};
+use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
@@ -45,13 +46,18 @@ const PID_FILE: &str = "/tmp/walle-broker.pid";
 
 /// The supervisor appends `<epoch-seconds> exit <code>` here each time the broker exits.
 const EXITS_FILE: &str = "/tmp/walle-broker.exits";
-/// After [`restart`](KafkaContainer::restart), this many broker exits while it is not answering
-/// mean a crash loop: the wait fails at once instead of at [`READY_TIMEOUT`].
-const CRASH_LOOP_EXITS: usize = 2;
-/// How often the restart wait reads [`EXITS_FILE`] (each read is a `docker exec`).
-const EXITS_POLL: Duration = Duration::from_millis(500);
-/// Container log lines carried by a wait's panic message.
-const LOG_TAIL: &str = "150";
+/// How the shared supervision code reads and probes this broker.
+static SPEC: Spec = Spec {
+    noun: "kafka broker",
+    container_name: "kafka",
+    process: "broker",
+    shell: "bash",
+    exits_file: EXITS_FILE,
+    files_cmd: "ls -l /tmp/walle-broker*",
+    ready_timeout: READY_TIMEOUT,
+    again: "restart",
+    probe: api_versions,
+};
 
 /// The container's command: run the image's entrypoint script (`exec`s the broker, so its pid is
 /// the broker's) and start it again whenever it exits, unless [`DOWN_FILE`] exists. Each exit is
@@ -94,20 +100,6 @@ kill -KILL \"$pid\"
 for _ in $(seq 100); do kill -0 \"$pid\" 2>/dev/null || {{ logged; exit 0; }}; sleep 0.05; done
 exit 1"
     )
-}
-
-/// What a wait for the broker to answer follows; it shapes the checks and the panic message.
-enum Waiting {
-    /// The container's first start.
-    Start,
-    /// A [`restart`](KafkaContainer::restart).
-    Restart {
-        /// [`EXITS_FILE`]'s line count once the broker was stopped, or why it could not be read
-        /// (then the wait does not look for a crash loop).
-        exits_before: Result<usize, String>,
-        /// How long stopping the broker took.
-        stop_took: Duration,
-    },
 }
 
 /// A running Kafka broker; the container is removed when dropped.
@@ -216,7 +208,10 @@ impl KafkaContainer {
             }
         };
         let kafka = KafkaContainer { container, port };
-        kafka.wait_until_answering(Waiting::Start).await;
+        kafka
+            .supervised()
+            .wait_until_answering(Waiting::Start)
+            .await;
         kafka
     }
 
@@ -231,7 +226,7 @@ impl KafkaContainer {
     /// # Panics
     /// If Docker fails to run the stop command in the container.
     pub async fn stop(&self) {
-        self.sh(&stop_broker()).await;
+        self.supervised().sh(&stop_broker()).await;
     }
 
     /// Stop the broker if it runs, start it again on the same port, and wait until it answers.
@@ -242,13 +237,16 @@ impl KafkaContainer {
         let stopping = Instant::now();
         self.stop().await;
         let stop_took = stopping.elapsed();
-        let exits_before = self.exits().await.map(|exits| exits.lines().count());
-        self.sh(&format!("rm -f {DOWN_FILE}")).await;
-        self.wait_until_answering(Waiting::Restart {
-            exits_before,
-            stop_took,
-        })
-        .await;
+        let supervised = self.supervised();
+        let exits_before = supervised.exits().await.map(|exits| exits.lines().count());
+        supervised.sh(&format!("rm -f {DOWN_FILE}")).await;
+        supervised
+            .wait_until_answering(Waiting::Again {
+                exits_before,
+                stop_took: Some(stop_took),
+                event: "a restart",
+            })
+            .await;
     }
 
     /// The container's IP on the Docker bridge network.
@@ -262,152 +260,12 @@ impl KafkaContainer {
             .expect("kafka container ip")
     }
 
-    /// Run `script` with `bash -c` in the container and wait for it to exit with code 0.
-    async fn sh(&self, script: &str) {
-        let mut exec = self
-            .container
-            .exec(
-                ExecCommand::new(["bash", "-c", script])
-                    .with_cmd_ready_condition(CmdWaitFor::exit()),
-            )
-            .await
-            .unwrap_or_else(|e| panic!("exec in kafka container: {e}"));
-        let code = exec.exit_code().await.expect("exec exit code");
-        if code != Some(0) {
-            let stderr = exec.stderr_to_vec().await.unwrap_or_default();
-            panic!(
-                "{script:?} in kafka container exited with {code:?}: {}",
-                String::from_utf8_lossy(&stderr)
-            );
+    fn supervised(&self) -> Supervised<'_> {
+        Supervised {
+            spec: &SPEC,
+            container: &self.container,
+            port: self.port,
         }
-    }
-
-    /// Run `script` with `bash -c` in the container and return its stdout; best effort, for
-    /// diagnostics (an error describes what failed instead).
-    async fn sh_output(&self, script: &str) -> Result<String, String> {
-        let mut exec = self
-            .container
-            .exec(
-                ExecCommand::new(["bash", "-c", script])
-                    .with_cmd_ready_condition(CmdWaitFor::exit()),
-            )
-            .await
-            .map_err(|e| format!("exec {script:?}: {e}"))?;
-        let stdout = exec.stdout_to_vec().await.unwrap_or_default();
-        let stderr = exec.stderr_to_vec().await.unwrap_or_default();
-        let mut out = String::from_utf8_lossy(&stdout).into_owned();
-        out.push_str(&String::from_utf8_lossy(&stderr));
-        match exec.exit_code().await {
-            Ok(Some(0)) => Ok(out),
-            code => Err(format!("{script:?} exited with {code:?}: {out}")),
-        }
-    }
-
-    /// [`EXITS_FILE`]'s contents.
-    async fn exits(&self) -> Result<String, String> {
-        self.sh_output(&format!("cat {EXITS_FILE}")).await
-    }
-
-    /// The log line comes before the listener is always reachable through the port mapping, so
-    /// only an answered `ApiVersions` request proves clients can talk to the broker. After a
-    /// restart, [`CRASH_LOOP_EXITS`] broker exits end the wait at once; that check needs a readable
-    /// exit count before the restart and now, so it is skipped without the first and for a poll
-    /// that cannot read the second. Every panic carries [`diagnostics`](Self::diagnostics).
-    async fn wait_until_answering(&self, waiting: Waiting) {
-        let started = Instant::now();
-        let deadline = started + READY_TIMEOUT;
-        let mut exits_read = started;
-        loop {
-            let port = self.port;
-            let answered = tokio::task::spawn_blocking(move || api_versions(port))
-                .await
-                .expect("ApiVersions probe task");
-            let Err(e) = answered else { return };
-            if Instant::now() >= deadline {
-                let diagnostics = self.diagnostics(started, &waiting).await;
-                panic!(
-                    "kafka broker on port {port} never answered within {READY_TIMEOUT:?}: {e}\n{diagnostics}"
-                );
-            }
-            if let Waiting::Restart {
-                exits_before: Ok(before),
-                ..
-            } = &waiting
-                && exits_read.elapsed() >= EXITS_POLL
-            {
-                exits_read = Instant::now();
-                // An unreadable count is unknown, not zero: this poll cannot tell.
-                let since = self
-                    .exits()
-                    .await
-                    .ok()
-                    .map(|exits| exits.lines().count().saturating_sub(*before));
-                if let Some(since) = since
-                    && since >= CRASH_LOOP_EXITS
-                {
-                    let diagnostics = self.diagnostics(started, &waiting).await;
-                    panic!(
-                        "kafka broker on port {port} not answering ({e}): broker exited {since} \
-                         times since restart\n{diagnostics}"
-                    );
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    /// Why a wait is failing, as far as can be found out (each part best effort): how long it
-    /// waited (and, after a restart, how long the stop took), the supervisor's exit records, its
-    /// files, free disk space, and the container's last log lines.
-    async fn diagnostics(&self, started: Instant, waiting: &Waiting) -> String {
-        let mut out = format!("--- waited {:?}", started.elapsed());
-        if let Waiting::Restart {
-            exits_before,
-            stop_took,
-        } = waiting
-        {
-            let before = match exits_before {
-                Ok(before) => format!("{before} exits before it"),
-                Err(e) => format!("exits baseline unreadable: {e}; no crash-loop check"),
-            };
-            out.push_str(&format!(
-                " after a restart (stop took {stop_took:?}; {before})"
-            ));
-        }
-        let checks = [
-            (
-                "exits (<epoch-seconds> exit <code>)",
-                format!("cat {EXITS_FILE}"),
-            ),
-            ("files", "ls -l /tmp/walle-broker*".to_owned()),
-            ("disk", "df -h / /tmp".to_owned()),
-        ];
-        for (title, script) in checks {
-            let found = self.sh_output(&script).await.unwrap_or_else(|e| e);
-            out.push_str(&format!("\n--- {title}:\n{}", found.trim_end()));
-        }
-        let id = self.container.id().to_owned();
-        let logs = tokio::task::spawn_blocking(move || {
-            match std::process::Command::new("docker")
-                .args(["logs", "--timestamps", "--tail", LOG_TAIL, id.as_str()])
-                .output()
-            {
-                // Docker returns the two streams apart; the timestamps order lines across them.
-                Ok(o) => format!(
-                    "--- stdout:\n{}\n--- stderr:\n{}",
-                    String::from_utf8_lossy(&o.stdout).trim_end(),
-                    String::from_utf8_lossy(&o.stderr).trim_end()
-                ),
-                Err(e) => format!("docker logs {id}: {e}"),
-            }
-        })
-        .await
-        .unwrap_or_else(|e| format!("docker logs task: {e}"));
-        out.push_str(&format!(
-            "\n--- last {LOG_TAIL} container log lines per stream (timestamped):\n{}",
-            logs.trim_end()
-        ));
-        out
     }
 }
 

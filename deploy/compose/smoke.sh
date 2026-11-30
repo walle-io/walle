@@ -3,6 +3,7 @@
 # clean stop, then removes everything. Extra arguments are compose global flags, for example
 #   smoke.sh -f docker-compose.yml -f docker-compose.separate-db.yml
 #   WALLE_CONFIG_FILE=walle.kafka.yaml smoke.sh --profile kafka
+#   WALLE_CONFIG_FILE=walle.nats.yaml smoke.sh --profile nats
 #   smoke.sh --profile oidc    (also selects walle.oidc.yaml, and checks sign-in redirects to Dex)
 set -euo pipefail
 cd "$(dirname "$0")"

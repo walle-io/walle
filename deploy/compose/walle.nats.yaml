@@ -1,0 +1,30 @@
+# walle.yaml plus a NATS pipeline; use with --profile nats and WALLE_CONFIG_FILE=walle.nats.yaml.
+# The stream CDC (cdc.> and walle.offsets.>) is created by the nats-init one-shot of the profile.
+system_db: ${WALLE_SYSTEM_DB}
+system_db_migrations: auto
+sources:
+  - id: main
+    kind: postgres
+    connection: ${WALLE_SOURCE_DB}
+    publication: walle_pub
+# The management API on every interface of the container (published on the host's loopback by
+# docker-compose.yml), with one bearer token whose hash comes from the environment.
+api:
+  listen: "0.0.0.0:8464"
+  auth:
+    methods: [tokens]
+    tokens:
+      - { id: demo, hash: "${WALLE_API_TOKEN_DEMO}", role: operator }
+pipelines:
+  - id: orders-to-hook
+    source: main
+    sink: { kind: webhook, delivery: at_least_once, config: { url: "http://receiver:8080/hook" } }
+  - id: orders-to-nats
+    source: main
+    sink:
+      kind: nats
+      delivery: at_least_once
+      config:
+        servers: "nats://nats:4222"
+        subject: "cdc.{source}.{namespace}.{table}"
+        stream: CDC

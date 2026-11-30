@@ -165,6 +165,19 @@ pub struct SinkCapabilities {
     pub per_message_outcome: bool,
 }
 
+/// What `walle check --connect` tells a sink kind about one pipeline.
+#[derive(Debug, Clone)]
+pub struct SinkCheck<'a> {
+    pub pipeline: &'a str,
+    pub delivery: DeliveryGuarantee,
+    /// The pipeline's `sink.config`.
+    pub config: serde_json::Value,
+    /// The route fields the pipeline sets (the keys of `route`).
+    pub routed_fields: &'a [&'a str],
+    /// `on_failure.retry.max`: the longest backoff before a failed change is delivered again.
+    pub retry_max: std::time::Duration,
+}
+
 /// Builds a sink of one kind from its JSON config. Invalid config → `Fatal`.
 pub trait SinkFactory: Send + Sync {
     fn kind(&self) -> &'static str;
@@ -182,6 +195,16 @@ pub trait SinkFactory: Send + Sync {
         _pipeline: &str,
         _config: serde_json::Value,
     ) -> Option<Result<Arc<dyn TransactionalSink>, SinkError>> {
+        None
+    }
+
+    /// A read-only look at the system the sink delivers to, for `walle check --connect`. The
+    /// future owns what it needs (it may outlive `target`); its findings use the subject
+    /// `pipeline <id>`. Never creates or changes anything. `None`: the kind has no such check.
+    fn check(
+        &self,
+        _target: SinkCheck<'_>,
+    ) -> Option<futures::future::BoxFuture<'static, Vec<crate::preflight::Finding>>> {
         None
     }
 }
@@ -235,6 +258,15 @@ impl SinkRegistry {
     /// Route fields of a registered kind; `None` if the kind is unknown.
     pub fn route_fields(&self, kind: &str) -> Option<&'static [crate::RouteField]> {
         self.factories.get(kind).map(|f| f.route_fields())
+    }
+
+    /// The connected check of `kind` for one pipeline; `None` if the kind is unknown or has none.
+    pub fn check(
+        &self,
+        kind: &str,
+        target: SinkCheck<'_>,
+    ) -> Option<futures::future::BoxFuture<'static, Vec<crate::preflight::Finding>>> {
+        self.factories.get(kind)?.check(target)
     }
 
     /// Registered kinds, sorted.
@@ -313,6 +345,21 @@ mod tests {
         r.register(Box::new(NullFactory("null")));
         assert_eq!(r.route_fields("null"), Some(&[][..]));
         assert_eq!(r.route_fields("nope"), None);
+    }
+
+    #[test]
+    fn registry_check_defaults_to_none() {
+        let mut r = SinkRegistry::default();
+        r.register(Box::new(NullFactory("null")));
+        let target = || SinkCheck {
+            pipeline: "p",
+            delivery: DeliveryGuarantee::AtLeastOnce,
+            config: serde_json::Value::Null,
+            routed_fields: &[],
+            retry_max: std::time::Duration::from_secs(1),
+        };
+        assert!(r.check("null", target()).is_none());
+        assert!(r.check("nope", target()).is_none());
     }
 
     #[test]

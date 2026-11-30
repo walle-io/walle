@@ -8,6 +8,7 @@ use std::path::Path;
 
 use walle_core::migrations::MigrationStatus;
 use walle_core::preflight::{Finding, Severity};
+use walle_core::sink::SinkCheck;
 use walle_source_postgres::preflight::{SourceTarget, check_source};
 
 use crate::config::{Config, SystemDbMigrations};
@@ -17,6 +18,8 @@ use crate::registry::default_sink_registry;
 use crate::run::{ROUTE_SPLITS_KEYS, build_sink, build_transform};
 
 const SYSTEM_DB: &str = "system_db";
+/// Upper bound for one pipeline's sink check (connect and lookups).
+const SINK_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Upper bound for reading the migration status (connect and queries of both sets).
 const MIGRATIONS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -202,6 +205,46 @@ async fn connected_findings(config: &Config) -> Vec<Finding> {
                  source's walsender (see README, Deployment)",
             ));
         }
+    }
+    findings.extend(sink_findings(config).await);
+    findings
+}
+
+/// Each pipeline's connected sink check, for the kinds that have one (`SinkFactory::check`),
+/// with the values `${NAME}` interpolated into the config masked as in every sink error.
+async fn sink_findings(config: &Config) -> Vec<Finding> {
+    let registry = default_sink_registry();
+    let mut findings = Vec::new();
+    for pipeline in &config.pipelines {
+        let routed: Vec<&str> = pipeline.route.keys().map(String::as_str).collect();
+        let target = SinkCheck {
+            pipeline: &pipeline.id,
+            delivery: pipeline.sink.delivery,
+            config: pipeline.sink.config.clone(),
+            routed_fields: &routed,
+            retry_max: pipeline.on_failure.retry.max,
+        };
+        let Some(check) = registry.check(&pipeline.sink.kind, target) else {
+            continue;
+        };
+        let mut found = match tokio::time::timeout(SINK_CHECK_TIMEOUT, check).await {
+            Ok(found) => found,
+            Err(_) => vec![Finding::new(
+                &format!("pipeline {}", pipeline.id),
+                "connect",
+                Severity::Fail,
+                format!(
+                    "{}: timed out after {SINK_CHECK_TIMEOUT:?}",
+                    pipeline.sink.kind
+                ),
+            )],
+        };
+        for finding in &mut found {
+            finding.message = pipeline
+                .interpolated
+                .mask(std::mem::take(&mut finding.message));
+        }
+        findings.extend(found);
     }
     findings
 }
@@ -467,5 +510,41 @@ sources:
         assert!(out.contains("fail"), "{out}");
         assert!(out.contains("connect"), "{out}");
         assert!(!out.contains("s3cret"), "{out}");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "nats")]
+    async fn check_reports_unreachable_nats_as_fail() {
+        let yaml = "
+system_db: postgres://u:pw4321@127.0.0.1:1/walle
+sources:
+  - { id: main, kind: postgres, connection: 'postgres://u:pw4321@127.0.0.1:1/app', publication: pub }
+pipelines:
+  - id: p1
+    source: main
+    sink:
+      kind: nats
+      config:
+        servers: 'nats://walle:nats-s3cret@127.0.0.1:1'
+        subject: 'cdc.{table}'
+        auth: { token: '${NATS_TOKEN}' }
+";
+        let config = Config::parse_with_env(yaml, |n| {
+            (n == "NATS_TOKEN").then(|| "tok-s3cret-value".to_owned())
+        })
+        .unwrap();
+        let findings = sink_findings(&config).await;
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let f = &findings[0];
+        assert_eq!(
+            (f.subject.as_str(), f.check, f.severity),
+            ("pipeline p1", "connect", Severity::Fail)
+        );
+        assert!(f.message.contains("***@127.0.0.1:1"), "{}", f.message);
+        let shown = format!("{findings:?}");
+        assert!(
+            !shown.contains("nats-s3cret") && !shown.contains("tok-s3cret-value"),
+            "{shown}"
+        );
     }
 }

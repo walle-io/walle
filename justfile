@@ -10,7 +10,8 @@ test:
     cargo test --workspace
 
 # Integration tests (need Docker); Postgres version from WALLE_TEST_PG (default 17), Kafka from
-# WALLE_TEST_KAFKA (default 4.3.2).
+# WALLE_TEST_KAFKA (default 4.3.2), NATS from
+# WALLE_TEST_NATS (default 2.15.3-alpine).
 it:
     cargo test --workspace -- --ignored
 

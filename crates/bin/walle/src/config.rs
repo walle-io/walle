@@ -1819,6 +1819,58 @@ pipelines:
         assert_eq!(props["transactional.id"], "walle-p-0");
     }
 
+    /// The commented NATS pipelines in `examples/walle.yaml`, uncommented, are valid and every
+    /// typed field they show reaches the sink.
+    #[test]
+    #[cfg(feature = "nats")]
+    fn example_nats_pipeline_is_valid() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/walle.yaml");
+        let example = std::fs::read_to_string(path).unwrap();
+        let block = |id: &str| -> String {
+            example
+                .lines()
+                .skip_while(|l| *l != format!("  # - id: {id}"))
+                .take_while(|l| l.starts_with("  #"))
+                .map(|l| format!("  {}\n", l.get(4..).unwrap_or("")))
+                .collect()
+        };
+        let env = |name: &str| (name == "NATS_PASSWORD").then(|| "pw".to_owned());
+        let parse_block = |id: &str| {
+            let block = block(id);
+            assert!(block.contains("kind: nats"), "{block}");
+            let yaml = MINIMAL.replace(
+                "  - id: p1\n    source: main\n    sink: { kind: stdout }\n",
+                &block,
+            );
+            Config::parse_with_env(&yaml, env).unwrap()
+        };
+
+        let config = parse_block("users-to-nats");
+        let sink = &config.pipelines[0].sink;
+        assert_eq!(sink.kind, "nats");
+        assert_eq!(sink.delivery, DeliveryGuarantee::AtLeastOnce);
+        let fields: Vec<&str> = sink
+            .config
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(fields.len(), 9, "{fields:?}");
+        let nats = walle_sink_nats::NatsConfig::from_value(sink.config.clone()).unwrap();
+        assert_eq!(nats.max_in_flight, 1024);
+        assert!(nats.auth.is_some() && nats.tls.is_some());
+
+        let config = parse_block("users-to-nats-eos");
+        let sink = &config.pipelines[0].sink;
+        assert_eq!(sink.delivery, DeliveryGuarantee::ExactlyOnce);
+        let nats = walle_sink_nats::NatsConfig::from_value(sink.config.clone()).unwrap();
+        assert_eq!(nats.transactions().offsets_prefix, "walle.offsets");
+        default_sink_registry()
+            .build_transactional("nats", "users-to-nats-eos", sink.config.clone())
+            .expect("the example builds");
+    }
+
     #[test]
     fn at_most_once_accepted_for_webhook() {
         let yaml = MINIMAL.replace(

@@ -27,8 +27,8 @@ use tracing_subscriber::registry::LookupSpan;
 pub use config::{OtlpConfig, OtlpProtocol, TelemetryConfig, TraceConfig};
 pub use encoder::MetricsEncoder;
 pub use instruments::{
-    BATCH_EVENT_BOUNDARIES, BackfillMetrics, LATENCY_BOUNDARIES, LogMetrics, SourceMetrics,
-    WorkerMetrics,
+    BATCH_EVENT_BOUNDARIES, BackfillMetrics, LATENCY_BOUNDARIES, LogMetrics, NatsMetrics,
+    SourceMetrics, WorkerMetrics,
 };
 pub use metered_log::MeteredLog;
 pub use totals::TotalsReader;

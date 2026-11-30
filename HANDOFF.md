@@ -1775,3 +1775,133 @@ non-recursive watch, and watching the missing `ui/dist/index.html` makes walle-u
   `examples/walle.yaml` `api` block must equal the defaults, and the README `api` block parses with `${ENV}` left
   unexpanded, so a `session.key` there must be real base64); the docs were changed to fit, not the tests. The first
   `--ignored` run died on a transient Docker Hub `401` pulling `apache/kafka-native` and passed on the rerun.
+
+## NATS sink (plan 9, 2026-12-03)
+
+Plan: `docs/superpowers/plans/2026-12-03-nats-sink.md` (design, owner rulings D1 to D18 in
+`2026-12-03-nats-sink-decisions.md`). User-facing: README "NATS sink", the two `walle.nats.*` metrics, "Known
+limitations" → NATS sink. Per-task reports and the ledger: `.superpowers/sdd/2026-12-03-nats-sink/`.
+
+**Design.**
+- Crate `walle-sink-nats` (`crates/sinks/nats`), registered by the binary behind the default-on `nats` feature.
+  `async-nats` 0.53.0 pinned (one version in `Cargo.lock`, `ring` dropped); one lazy connection per pipeline, built
+  at the first delivery, so `build` never touches the network.
+- Capabilities: `at_most_once`, `at_least_once` and `exactly_once`, per-message outcomes. Header constants moved
+  to `walle_core::payload` and are shared with Kafka; the payload is byte-identical to the Kafka value.
+- `at_least_once` and `at_most_once`: one JetStream publish per change with `Nats-Msg-Id` (hex of the
+  idempotency key) and, when `stream` is set, `Nats-Expected-Stream`, at most `max_in_flight` acks outstanding.
+  **Ruling T4-a: per-key stop-and-wait.** A key's next change of a batch is published only after the previous one
+  was acked; different keys are pipelined. Why: after a reconnect `async-nats` resends queued publishes while the
+  lost write buffer is gone; with `Nats-Msg-Id` dedup the resent later changes stay ahead of the lost one and the key's
+  stored final state is stale. Cost: a key with *k* changes in a batch takes *k* round trips (500 changes of one
+  key: 160 to 400 ms locally). The alternative is dropping `Nats-Msg-Id` (D3), the owner's call.
+  `at_most_once` has the same path and no parking; its residual is that a publish whose ack timed out can still be
+  sent by the client after a reconnect and land behind a later change of its key.
+- `exactly_once` (`NatsTransactionalSink`): one JetStream atomic batch per `write` (data messages in order, the
+  offset marker last with `Nats-Batch-Commit: 1` and `Nats-Expected-Last-Subject-Sequence: L`), hand-written
+  protocol in `atomic.rs` (D7: covered by `atomic_*` and the `eos_conformance` suite).
+  - Marker subject `{offsets_prefix}.{pipeline}.{partition}`, payload `{"v":1,"kind":"commit"|"fence",
+    "next","seq","epoch"}`. `open` writes a `fence` marker that moves the subject's last sequence past the older
+    session's *L*, which then fails with 10071 (`Fenced`). Consumers must filter out `walle.offsets.>`.
+  - **Owner ruling D1.** `open` is fatal (the worker stops with `SinkOpen`) unless: server >= 2.12.1 (a 2.12.1
+    pre-release counts as older); `allow_atomic` and not `persist_mode: async`; one stream binds the template
+    pattern and `walle.offsets.<pipeline>.*`. `walle check --connect` reports the same.
+  - 98 bytes per message are reserved for the batch headers (`BATCH_HEADER_OVERHEAD`) in the size checks.
+  - Marker loss (stream retention or a purge) takes the existing "no *K*" path: the worker starts at *W* with a
+    warning, and at most one batch can be stored twice.
+- Core: `SinkFactory::check` (optional hook) feeds `walle check --connect`; the findings are `connect`,
+  `jetstream`, `stream`, `duplicate_window` and, under `exactly_once`, `exactly_once`.
+- Telemetry: `walle.nats.duplicates{stream}` and `walle.nats.connection.events{event}`
+  (`NatsMetrics`, `crates/telemetry`); `run` wires the sink with the telemetry meter.
+- Testkit: `walle_testkit::nats` (one labelled container per test, the server process restarted inside a
+  supervisor, never the container; `crates/testkit/src/supervised.rs` is the shared harness) and TLS fixtures in
+  `crates/testkit/fixtures/nats`.
+- Compose: profile `nats` (`nats:2.15.3-alpine`, one-shot `nats-init` from `natsio/nats-box:0.20.2` creating stream
+  `CDC`, `walle.nats.yaml`). CI: the docker job pulls `nats:2.15.3-alpine`; no CI test uses nats-box.
+- `deny.toml` ignores RUSTSEC-2026-0620 (ruling T1-a): `curve25519-dalek` 4.1.3 comes through `nkeys` (NKey and
+  credentials auth); the affected AVX-512 backend is only compiled on nightly, walle builds on stable, and walle only
+  signs the server's nonce with its own seed. Revisit when `nkeys` moves to `curve25519-dalek` 5, or drop NKey/creds auth.
+
+**Suites** (ignored, Docker; one container per test; Apple M2 Pro, Docker Desktop). Wall time is the test's
+completion time with the whole target running in parallel from one start (so a sum would overstate); ranges over
+3 runs of the final code.
+- `crates/sinks/nats/tests/nats.rs` (25 tests, whole suite 6.2 to 6.5 s):
+
+| test | time |
+|---|---|
+| `auth_credentials_file` | 1.8 to 2.8 s |
+| `auth_nkey` | 1.0 to 2.7 s |
+| `auth_token` | 1.8 to 3.4 s |
+| `auth_user_password` | 2.0 to 3.2 s |
+| `conformance` | 1.1 to 3.1 s |
+| `discard_new_full_stream_is_retryable` | 1.5 to 1.8 s |
+| `duplicate_within_window_is_deduped_after_is_stored` | 3.4 to 3.7 s |
+| `expected_stream_mismatch_is_fatal` | 2.0 to 2.6 s |
+| `hot_key_batch_is_delivered_in_order` | 3.3 to 3.7 s (deliver 357 to 405 ms) |
+| `illegal_token_change_fails_alone` | 1.3 to 3.0 s |
+| `mtls_client_certificate` | 2.3 to 3.1 s |
+| `mtls_without_client_cert_is_retryable` | 2.3 to 2.7 s |
+| `no_stream_is_retryable` | 1.9 to 2.9 s |
+| `outage_is_retryable_then_recovers` | 5.1 to 5.6 s |
+| `payload_over_max_payload_is_fatal` | 1.0 to 3.3 s |
+| `per_key_order_on_one_subject` | 3.6 to 3.8 s |
+| `permission_violation_is_retryable` | 3.4 to 3.5 s |
+| `record_shape` | 1.4 to 1.7 s |
+| `restart_with_acks_outstanding_loses_nothing_acked` | 6.0 to 6.2 s |
+| `route_subject_and_headers` | 1.9 to 2.5 s |
+| `stream_max_msg_size_is_fatal` | 1.6 to 2.8 s |
+| `template_routes_per_table` | 1.5 to 2.9 s |
+| `tls_with_custom_ca` | 2.2 to 3.2 s |
+| `traceparent_header_inside_sampled_span` | 2.9 to 3.3 s |
+| `wrong_password_is_retryable` | 3.0 to 3.2 s |
+
+- `crates/sinks/nats/tests/exactly_once.rs` (8 `atomic_*` tests, 11.5 s as a set, mostly the 10 s
+  `atomic_abandoned_batch_is_invisible`; 10 `eos_*` tests, 3.2 to 3.9 s as a set, the last three runs of
+  the final code). The tests are `atomic_commit_is_visible_at_once`, `atomic_single_message_batch_commits`,
+  `atomic_two_message_batch_commits`, `atomic_single_message_commit_without_reply_is_unknown`,
+  `atomic_abandoned_batch_is_invisible`, `atomic_expected_last_subject_sequence_fences`,
+  `atomic_on_stream_without_allow_atomic_is_server_error`, `atomic_restart_before_commit_is_not_stored_or_unknown`,
+  and `eos_conformance`, `eos_subject_outside_stream_is_rejected_alone`, `eos_oversize_change_is_rejected_alone`,
+  `eos_change_at_the_size_limit_commits`, `eos_open_requires_allow_atomic`, `eos_open_requires_offsets_subject_bound`,
+  `eos_open_with_foreign_message_on_marker_subject_is_fatal`, `eos_restart_mid_write_resolves_by_reopen`,
+  `eos_marker_purged_reports_nothing`, `eos_record_shape_matches_at_least_once`. The single-test times were
+  not recorded per test (set times above).
+- `crates/sinks/nats/tests/check.rs` (5 tests, 0.8 s): stream settings, warns without a stream, fails without
+  `allow_atomic`, exactly_once ok and missing offsets stream, short `duplicate_window`.
+- `crates/bin/walle/tests/e2e.rs`, `e2e_nats_*` (6 tests, 16.3 to 16.4 s in parallel; alone: at_least_once 6.1 s,
+  outage 9.9 s, exactly_once_delivers 5.0 s, route 4.4 s, repeated kills 15.3 s, refuses_to_start about 2 s).
+
+**Results.** `eos_open_requires_async_persist_mode` could not be written:
+nats 2.15.3 refuses to create an atomic stream with async persistence (10052), so that check is defensive and covered by a
+unit test only.
+
+**Deferred.**
+- `create_stream` (walle never creates streams; owner D4).
+- Escaping of illegal names in subjects (owner D5, a possible later item; a CEL `route.subject` can encode names).
+- `ws://` and `wss://` servers (ruling T1-b: no `websockets` feature).
+- A core-NATS fire-and-forget mode (D2), and a header-only metadata variant (no JSON payload).
+- KV-based offsets; `jetstream-extra` once it tracks the current `async-nats`.
+- Minors from the ledger: invalid auth detection depends on serde's wording; TLS branch of `connect_options` has no unit test; test
+  temp dir keyed by pid; `op_name` and the walle header block duplicate Kafka's `record.rs`; `encoded_len` test is
+  near-tautological; `data-encoding` is not alphabetical in the root `Cargo.toml`; an unreadable creds file is retried
+  forever under at_least_once (every connect error is Retryable in `deliver`); `testing::read_all` skips every
+  `get_raw_message` error; `EARLIER_KEY_FAILED` is duplicated from Kafka (move to core); the stop pid race (pre-existing
+  in the Kafka harness) and `start_again` docs; a well-formed foreign marker is trusted (`Nats-Batch-Id` is not checked);
+  `global_meter` is duplicated in `txn.rs` and `sink.rs`; `stop_after` is a parameter of the always-compiled
+  `publish_atomic_with`; an invalid NATS config gives a second Fail labelled `connect` in `check`; `check --connect` runs
+  pipelines sequentially (10 s each when unreachable); no test rejecting an undeclared nats route field;
+  `examples/walle.yaml` spacing.
+- Fixed by the final review's fix wave (`b02ed77`): template literal parts are validated at parse; the stream lookup log
+  runs off the delivery path; the `Conn::get` doc and README errors row; a test that the factory records into its meter.
+
+**Verification** (Task 8, head after the docs commit; the full `--ignored` suite on PG 15, 17 and 19 is the controller's).
+- `just ci`: 1,250 passed, 0 failed, 332 ignored. `cargo deny check advisories licenses sources`: ok.
+  `cargo +1.95 check --workspace` and `cargo check -p walle --no-default-features`: ok.
+- Compose profile `nats` with `WALLE_CONFIG_FILE=walle.nats.yaml` on a rebuilt `walle:dev`: all services healthy, one
+  insert into `orders` produced one message on `cdc.main.public.orders` in stream `CDC` (with `Nats-Msg-Id`,
+  `Nats-Expected-Stream` and the walle headers); `down -v` left nothing. Note: `nats stream view` needs a terminal; use
+  `stream subjects` and `stream get`.
+- After the fix wave (`b02ed77`): `just ci` 1,252 passed, 0 failed, 332 ignored; `cargo +1.95 check --workspace --locked`
+  and `cargo deny check advisories licenses sources`: ok.
+- Full `cargo test --workspace --locked --no-fail-fast -- --ignored` (Apple M2 Pro, Docker Desktop 29.9.3): PG 17
+  332/332 in 478 s, PG 15 332/332 in 488 s, PG 19 332/332 in 482 s, one run each; no test containers left.

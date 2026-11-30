@@ -13,6 +13,17 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 use crate::schema::TableSchema;
 use crate::{Change, Row};
 
+// Names of the headers walle sets on a message; shared by the Kafka and NATS sinks, which send
+// the same names and values.
+pub const HEADER_IDEMPOTENCY_KEY: &str = "walle-idempotency-key";
+pub const HEADER_SCHEMA_VERSION: &str = "walle-schema-version";
+pub const HEADER_OP: &str = "walle-op";
+pub const HEADER_ORIGIN: &str = "walle-origin";
+pub const HEADER_BACKFILL_ID: &str = "walle-backfill-id";
+pub const HEADER_SOURCE: &str = "walle-source";
+pub const HEADER_PAYLOAD_VERSION: &str = "walle-payload-version";
+pub const HEADER_TRACEPARENT: &str = "traceparent";
+
 /// Name of the column at zero-based `index` when no schema names it.
 pub fn positional_name(index: usize) -> String {
     (index + 1).to_string()

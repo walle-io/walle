@@ -313,3 +313,29 @@ impl WorkerMetrics {
         }
     }
 }
+
+/// NATS sink side. Attributes: `stream` on `duplicates`; `event` (`connected`, `disconnected`,
+/// `server_error`, `slow_consumer`, `lame_duck`, `client_error`) on `connection_events`.
+#[derive(Clone, Debug)]
+pub struct NatsMetrics {
+    /// Publish acks with `duplicate: true`: JetStream already held the message id.
+    pub duplicates: Counter<u64>,
+    pub connection_events: Counter<u64>,
+}
+
+impl NatsMetrics {
+    pub fn new(meter: &Meter) -> Self {
+        Self {
+            duplicates: counter(
+                meter,
+                "walle.nats.duplicates",
+                "NATS publish acks reporting a duplicate message id",
+            ),
+            connection_events: counter(
+                meter,
+                "walle.nats.connection.events",
+                "NATS client connection events",
+            ),
+        }
+    }
+}

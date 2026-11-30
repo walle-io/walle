@@ -9,7 +9,7 @@ pub mod dex;
 pub mod instances_conformance;
 #[cfg(feature = "kafka")]
 pub mod kafka;
-#[cfg(any(feature = "pg", feature = "kafka", feature = "dex"))]
+#[cfg(any(feature = "pg", feature = "kafka", feature = "dex", feature = "nats"))]
 pub(crate) mod labelled;
 pub mod log_conformance;
 mod memory_audit;
@@ -20,13 +20,17 @@ mod memory_log;
 mod memory_parking;
 mod memory_schemas;
 mod memory_txn_sink;
+#[cfg(feature = "nats")]
+pub mod nats;
 pub mod parking_conformance;
 #[cfg(feature = "pg")]
 pub mod pg;
-#[cfg(any(feature = "pg", feature = "kafka", feature = "dex"))]
+#[cfg(any(feature = "pg", feature = "kafka", feature = "dex", feature = "nats"))]
 pub(crate) mod ports;
 pub mod schema_conformance;
 pub mod sink_conformance;
+#[cfg(any(feature = "kafka", feature = "nats"))]
+pub(crate) mod supervised;
 pub mod txn_sink_conformance;
 
 pub use memory_audit::MemoryAudit;

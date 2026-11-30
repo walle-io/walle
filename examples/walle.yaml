@@ -140,6 +140,48 @@ pipelines:
   #         create_offsets_topic: true    # false: the topic must already exist
   #         timeout_ms: 60000             # 1000 to 900000; message_timeout_ms must not exceed it
   #       # acks: leader is rejected; other Kafka fields work as in the pipeline above
+
+  # A NATS JetStream pipeline: one message per change. walle never creates a stream: one must bind
+  # the subjects (`walle check --connect` looks). Fields other than servers and subject are
+  # optional; the values below are the defaults except where marked.
+  # - id: users-to-nats
+  #   source: main
+  #   sink:
+  #     kind: nats
+  #     delivery: at_least_once           # at_most_once | at_least_once | exactly_once
+  #     config:
+  #       servers: "nats://localhost:4222"   # required: "h1:4222,h2:4222" or a list
+  #       subject: "cdc.{source}.{namespace}.{table}"   # required; also {key}; {{ and }} are literal
+  #       stream: null                    # expected stream (Nats-Expected-Stream on every publish)
+  #       name: walle                     # connection name
+  #       ack_timeout_ms: 10000           # 1 to 600000; a publish waiting longer is parked
+  #       connect_timeout_ms: 5000        # 1 to 600000
+  #       max_in_flight: 1024             # 1 to 65536 outstanding acks
+  #       auth:                           # omitted: none; exactly one of:
+  #         user: walle                   #   {user, password}
+  #         password: "${NATS_PASSWORD}"
+  #         # token: "${NATS_TOKEN}"      #   {token}
+  #         # nkey_seed: "${NATS_NKEY}"   #   {nkey_seed}
+  #         # credentials_file: /etc/walle/walle.creds   #   {credentials_file}
+  #       tls:                            # omitted: plaintext unless a server URL says tls://
+  #         ca_file: /etc/walle/ca.pem
+  #         # cert_file + key_file together: mTLS
+  #         handshake_first: false        # TLS before the server's INFO
+
+  # An exactly_once NATS pipeline: every batch and the pipeline's progress marker are one atomic
+  # batch. Needs nats-server 2.12.1 or newer and one stream with allow_atomic that binds the
+  # subjects and `walle.offsets.users-to-nats-eos.*`. See "Exactly once" in the README.
+  # - id: users-to-nats-eos
+  #   source: main
+  #   sink:
+  #     kind: nats
+  #     delivery: exactly_once
+  #     config:
+  #       servers: "nats://localhost:4222"
+  #       subject: "cdc.{source}.{namespace}.{table}"
+  #       transactions:                   # optional; the values below are the defaults
+  #         offsets_prefix: walle.offsets   # markers: {offsets_prefix}.{pipeline}.{partition}
+  #         timeout_ms: 5000              # 1 to 9000: bounds one atomic batch
 # The internal admin listener: GET /livez, GET /readyz and, with telemetry.prometheus, GET /metrics.
 # On by default; keep this port internal. Two walle processes on one host need distinct ports.
 # admin: { enabled: true, listen: "0.0.0.0:9464" }

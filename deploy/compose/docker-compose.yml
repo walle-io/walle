@@ -3,6 +3,9 @@
 #   docker compose logs -f receiver
 #   docker compose exec postgres psql -U postgres -d app -c "insert into orders values (1, 'new', 9.5)"
 # Kafka: WALLE_CONFIG_FILE=walle.kafka.yaml docker compose --profile kafka up -d --wait
+# NATS: WALLE_CONFIG_FILE=walle.nats.yaml docker compose --profile nats up -d --wait
+#   (a JetStream server plus a one-shot that creates the CDC stream; see walle.nats.yaml;
+#   `docker compose --profile nats run --rm -T nats-init nats --server nats stream subjects CDC` lists them)
 # OIDC sign-in with Dex (demo users alice / bob, see dex/config.yaml): the smoke script selects
 # walle.oidc.yaml itself; by hand, `WALLE_CONFIG_FILE=walle.oidc.yaml docker compose --profile oidc up -d --wait`,
 # then open http://localhost:8464 (the browser must resolve dex.localhost to loopback, as
@@ -65,6 +68,38 @@ services:
       timeout: 5s
       retries: 30
 
+  # Profile nats: a JetStream server and a one-shot that creates the stream walle publishes to
+  # (walle never creates streams). The stream binds the pipeline's subjects and the offset markers
+  # of exactly_once, allows atomic batches and dedups for 10 minutes. Same server image as
+  # walle_testkit::nats.
+  nats:
+    profiles: ["nats"]
+    image: nats:2.15.3-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- 'http://localhost:8222/healthz?js-enabled-only=true' >/dev/null"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  nats-init:
+    profiles: ["nats"]
+    image: natsio/nats-box:0.20.2
+    command:
+      - nats
+      - --server=nats
+      - stream
+      - add
+      - CDC
+      - --subjects=cdc.>
+      - --subjects=walle.offsets.>
+      - --allow-batch
+      - --dupe-window=10m
+      - --defaults
+    depends_on:
+      nats: { condition: service_healthy }
+    restart: "no"
+
   # Profile oidc: a demo identity provider for the web UI's "Single sign-on". The issuer is
   # http://dex.localhost:5556/dex for both sides: the browser resolves *.localhost to loopback
   # (and reaches the published port), the walle container resolves the dex.localhost network
@@ -124,6 +159,7 @@ services:
       postgres: { condition: service_healthy }
       receiver: { condition: service_started }
       kafka: { condition: service_healthy, required: false }
+      nats-init: { condition: service_completed_successfully, required: false }
       dex: { condition: service_started, required: false }
     restart: unless-stopped
     stop_grace_period: 30s

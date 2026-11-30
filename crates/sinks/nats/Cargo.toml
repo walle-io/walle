@@ -1,0 +1,46 @@
+[package]
+name = "walle-sink-nats"
+description = "walle sink that publishes changes to NATS JetStream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Stream, read and connect helpers (`walle_sink_nats::testing`) for integration tests.
+testing = []
+
+[dependencies]
+# async-nats features (workspace root): `jetstream` (publish, streams), `nkeys` (nkey and creds
+# auth), `server_2_12` and `server_2_14` (the atomic batch and newer stream config fields),
+# `aws-lc-rs` (the crypto provider rustls already uses here). Left out: `ring` (a second
+# provider), `kv`, `object-store`, `service`, `websockets` (no ws:// yet), `nuid`, `crypto`.
+async-nats.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+data-encoding.workspace = true
+futures.workspace = true
+nkeys.workspace = true
+opentelemetry.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+# v4: the random atomic batch id.
+uuid = { workspace = true, features = ["v4"] }
+walle-core.workspace = true
+walle-telemetry.workspace = true
+
+[dev-dependencies]
+# Self dev-dependency: turns the `testing` feature on for this crate's own tests.
+walle-sink-nats = { workspace = true, features = ["testing"] }
+walle-telemetry = { workspace = true, features = ["testing"] }
+walle-testkit = { workspace = true, features = ["nats"] }
+# `WorkerConfig::DEFAULT_MAX_BATCH` must fit one atomic batch (`max_batch_fits_atomic_limit`).
+walle-worker.workspace = true
+
+[lints]
+workspace = true

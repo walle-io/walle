@@ -37,7 +37,7 @@ use walle_worker::{FailurePolicy, Worker, WorkerConfig, WorkerError};
 
 use crate::cli::Role;
 use crate::config::{Config, Interpolated, PipelineConfig};
-use crate::registry::default_sink_registry;
+use crate::registry::sink_registry;
 use crate::sampler::{self, SamplerContext, SlotSamplerContext, SlotTarget};
 
 #[derive(Debug, thiserror::Error)]
@@ -160,7 +160,7 @@ async fn run_unmasked(
     };
 
     // Build every sink and transform before touching the network, so bad config fails fast.
-    let registry = default_sink_registry();
+    let registry = sink_registry(&telemetry.meter());
     let mut sinks: Vec<(&PipelineConfig, PipelineSink, Arc<Transform>)> = Vec::new();
     if run_workers {
         for pipeline in &config.pipelines {
@@ -705,6 +705,7 @@ fn unix_millis() -> u64 {
 mod tests {
     use super::*;
     use crate::config::{DiscardConfig, ExhaustedConfig, OnFailureConfig};
+    use crate::registry::default_sink_registry;
 
     type Tasks = JoinSet<(String, Result<(), RunError>)>;
 

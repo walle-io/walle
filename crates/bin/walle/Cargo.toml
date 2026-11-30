@@ -16,9 +16,11 @@ name = "walle"
 path = "src/main.rs"
 
 [features]
-default = ["kafka", "ui"]
+default = ["kafka", "nats", "ui"]
 # The `kafka` sink kind (builds librdkafka from source: needs a C compiler, make and perl).
 kafka = ["dep:walle-sink-kafka"]
+# The `nats` sink kind (NATS JetStream).
+nats = ["dep:walle-sink-nats"]
 # The web UI (`ui/dist` embedded; a placeholder page when it is not built).
 ui = ["walle-api/ui"]
 
@@ -49,6 +51,7 @@ walle-api.workspace = true
 walle-core.workspace = true
 walle-log-sql.workspace = true
 walle-sink-kafka = { workspace = true, optional = true }
+walle-sink-nats = { workspace = true, optional = true }
 walle-sink-stdout.workspace = true
 walle-sink-webhook.workspace = true
 walle-source-postgres.workspace = true
@@ -62,8 +65,9 @@ blake3.workspace = true
 bytes.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 walle-sink-kafka = { workspace = true, features = ["testing"] }
+walle-sink-nats = { workspace = true, features = ["testing"] }
 walle-telemetry = { workspace = true, features = ["testing"] }
-walle-testkit = { workspace = true, features = ["pg", "kafka"] }
+walle-testkit = { workspace = true, features = ["pg", "kafka", "nats"] }
 wiremock.workspace = true
 
 [lints]

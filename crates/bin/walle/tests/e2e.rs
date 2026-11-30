@@ -1,5 +1,8 @@
 //! End to end through `walle::run::run`: a Postgres publication streams through the reader, the
-//! log and a worker into a webhook receiver, or (module `kafka`, feature `kafka`) a Kafka broker.
+//! log and a worker into a webhook receiver, or (module `kafka`, feature `kafka`) a Kafka broker, or (module `nats`, feature `nats`) a NATS server.
+
+// Helpers shared by the sink modules are unused without any sink feature.
+#![cfg_attr(not(any(feature = "kafka", feature = "nats")), allow(dead_code))]
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -26,6 +29,7 @@ use walle_core::parking::{
     ErrorInfo, ErrorKind, Parked, ParkedFilter, ParkedStatus, ParkingStore, Tombstone,
 };
 use walle_core::schema::SchemaRegistry;
+use walle_core::sink::ErrorClass;
 use walle_core::{Change, Op, Origin, Row, Value};
 use walle_log_sql::{PgBackfills, PgParking, PgSchemaRegistry};
 use walle_telemetry::testing::{MetricsCapture, Snapshot};
@@ -3743,11 +3747,196 @@ async fn e2e_backfill_rows_pass_through_filter() {
     }
 }
 
+// ---- Helpers shared by the sink modules (`kafka`, `nats`) ----
+
+/// Per key, the records are in log order with at-least-once replays: a record is either the
+/// next change after the latest one seen so far (at a greater source position), or a repeat
+/// of a change already seen (a redelivery, which restarts from that change and then goes on
+/// in order). Nothing skips ahead, and no change first appears before an earlier one of its
+/// key.
+fn assert_log_order_with_replays(changes: &[Change]) {
+    /// A change's idempotency key and source position.
+    type Seen = ([u8; 16], (u64, u64));
+    // Per key: the changes in first-delivery order, and the index of the previous record in
+    // that order.
+    let mut per_key: HashMap<i64, (Vec<Seen>, usize)> = HashMap::new();
+    for change in changes {
+        let id = int_key(change);
+        let ik = change.idempotency_key();
+        let position = change.position.as_postgres().expect("postgres position");
+        let (order, previous) = per_key.entry(id).or_default();
+        let index = match order.iter().position(|(k, _)| *k == ik) {
+            Some(seen) => seen,
+            None => {
+                if let Some((_, latest)) = order.last() {
+                    assert!(
+                        position > *latest,
+                        "key {id}: position {position:?} first delivered after {latest:?}"
+                    );
+                    assert_eq!(
+                        *previous + 1,
+                        order.len(),
+                        "key {id}: a new change after a replay of change {previous} \
+                         without the ones between"
+                    );
+                }
+                order.push((ik, position));
+                order.len() - 1
+            }
+        };
+        assert!(
+            index <= *previous + 1,
+            "key {id}: skipped from change {previous} to {index}"
+        );
+        *previous = index;
+    }
+}
+
+/// The `items` rows of the source DB, `id → v`.
+async fn source_rows(src: &str) -> HashMap<i64, i64> {
+    let mut conn = PgConnection::connect(src).await.expect("connect");
+    let rows: Vec<(i32, i32)> = sqlx::query_as("select id, v from items")
+        .fetch_all(&mut conn)
+        .await
+        .expect("read items");
+    rows.into_iter()
+        .map(|(id, v)| (i64::from(id), i64::from(v)))
+        .collect()
+}
+
+/// Per key, the last record (in offset order) holds the source's current row.
+fn assert_last_is_source_row(changes: &[Change], source: &HashMap<i64, i64>) {
+    let mut last: HashMap<i64, &Change> = HashMap::new();
+    for change in changes {
+        last.insert(int_key(change), change);
+    }
+    assert_eq!(last.len(), source.len(), "keys in the sink vs source");
+    for (id, v) in source {
+        let change = last
+            .get(id)
+            .unwrap_or_else(|| panic!("key {id} not in the sink"));
+        assert_eq!(
+            change.after,
+            Some(Row(vec![Value::Int(*id), Value::Int(*v)])),
+            "last record of key {id}"
+        );
+    }
+}
+
+/// `count` single-row transactions `v = v + 1` on pseudo-random keys of `1..=keys`.
+fn spawn_updates(src: &str, seed: u64, keys: i64, count: u64) -> JoinHandle<()> {
+    let src = src.to_owned();
+    tokio::spawn(async move {
+        let mut conn = PgConnection::connect(&src).await.expect("connect writer");
+        // xorshift64*, as in `Writers`.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64 ^ (seed + 1).wrapping_mul(0xA24B_AED4);
+        for _ in 0..count {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let r = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            let key = i64::try_from(r % u64::try_from(keys).unwrap()).unwrap() + 1;
+            sqlx::query("update items set v = v + 1 where id = $1")
+                .bind(i32::try_from(key).unwrap())
+                .execute(&mut conn)
+                .await
+                .expect("writer update");
+        }
+    })
+}
+
+/// Per key, the values `v` delivered (duplicates dropped) are `0, 1, 2, ...`: the source's
+/// commit order for that key, since every update adds 1 under the row lock.
+fn assert_contiguous_values(changes: &[Change]) {
+    let mut per_key: HashMap<i64, Vec<i64>> = HashMap::new();
+    for change in distinct(changes) {
+        per_key
+            .entry(int_key(change))
+            .or_default()
+            .push(int_value(change).expect("no deletes"));
+    }
+    for (id, values) in per_key {
+        let expected: Vec<i64> = (0..).take(values.len()).collect();
+        assert_eq!(values, expected, "values of key {id}");
+    }
+}
+
+/// The `next_offset` walle committed for [`PIPELINE`] on log partition `p` (0 if none).
+async fn walle_committed(sys: &str, p: u32) -> u64 {
+    let mut conn = PgConnection::connect(sys).await.expect("connect sys");
+    let next: Option<i64> = sqlx::query_scalar(
+        "select next_offset from walle.consumer_offsets where grp = $1 and partition = $2",
+    )
+    .bind(PIPELINE)
+    .bind(i32::try_from(p).unwrap())
+    .fetch_optional(&mut conn)
+    .await
+    .expect("read walle's committed offset");
+    next.map_or(0, |n| u64::try_from(n).unwrap())
+}
+
+/// The end of log partition `p`: the offset its next change gets.
+async fn log_end(sys: &str, p: u32) -> u64 {
+    let mut conn = PgConnection::connect(sys).await.expect("connect sys");
+    let end: i64 =
+        sqlx::query_scalar("select next_offset from walle.log_heads where partition = $1")
+            .bind(i32::try_from(p).unwrap())
+            .fetch_one(&mut conn)
+            .await
+            .expect("read log head");
+    u64::try_from(end).unwrap()
+}
+
+/// The sink's committed offset *K* of log partition `p` (0 if none), read by opening a
+/// session of the pipeline's transactional sink. Opening fences walle's session: call it only
+/// while `run` is stopped.
+async fn sink_committed(kind: &str, config: &Config, p: u32) -> u64 {
+    let sink = walle::registry::default_sink_registry()
+        .build_transactional(kind, PIPELINE, config.pipelines[0].sink.config.clone())
+        .expect("build the transactional sink");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match sink.open(p).await {
+            Ok((_, committed)) => return committed.map_or(0, |c| c.next.0),
+            Err(e) if e.class == ErrorClass::Retryable && Instant::now() < deadline => {
+                eprintln!("open partition {p}: {}", e.message);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => panic!("open partition {p}: {e:?}"),
+        }
+    }
+}
+
+/// `delivered` holds each change of `logged` exactly once (by idempotency key, which
+/// [`decode_record`] checked against the `walle-idempotency-key` header), and per key in
+/// `logged`'s order.
+fn assert_exactly_the_log(delivered: &[Change], logged: &[Change]) {
+    let keys: Vec<[u8; 16]> = delivered.iter().map(Change::idempotency_key).collect();
+    let unique: HashSet<[u8; 16]> = keys.iter().copied().collect();
+    assert_eq!(unique.len(), keys.len(), "an idempotency key repeats");
+    let expected: HashSet<[u8; 16]> = logged.iter().map(Change::idempotency_key).collect();
+    assert_eq!(unique, expected, "delivered vs logged changes");
+    let per_key = |changes: &[Change]| {
+        let mut out: HashMap<_, Vec<[u8; 16]>> = HashMap::new();
+        for c in changes {
+            out.entry(c.group_key())
+                .or_default()
+                .push(c.idempotency_key());
+        }
+        out
+    };
+    assert_eq!(
+        per_key(delivered),
+        per_key(logged),
+        "per-key idempotency key sequences: sink vs log"
+    );
+    assert_per_key_order(delivered);
+}
+
 /// Postgres source → walle → Kafka (`kind: kafka`), read back with a plain consumer.
 #[cfg(feature = "kafka")]
 mod kafka {
     use super::*;
-    use walle_core::sink::ErrorClass;
     use walle_sink_kafka::testing::{
         commit_group_offset, create_topic, open_transaction_records, read_topic,
         read_topic_uncommitted,
@@ -3966,118 +4155,6 @@ pipelines:
         }
     }
 
-    /// Per key, the records are in log order with at-least-once replays: a record is either the
-    /// next change after the latest one seen so far (at a greater source position), or a repeat
-    /// of a change already seen (a redelivery, which restarts from that change and then goes on
-    /// in order). Nothing skips ahead, and no change first appears before an earlier one of its
-    /// key.
-    fn assert_log_order_with_replays(changes: &[Change]) {
-        /// A change's idempotency key and source position.
-        type Seen = ([u8; 16], (u64, u64));
-        // Per key: the changes in first-delivery order, and the index of the previous record in
-        // that order.
-        let mut per_key: HashMap<i64, (Vec<Seen>, usize)> = HashMap::new();
-        for change in changes {
-            let id = int_key(change);
-            let ik = change.idempotency_key();
-            let position = change.position.as_postgres().expect("postgres position");
-            let (order, previous) = per_key.entry(id).or_default();
-            let index = match order.iter().position(|(k, _)| *k == ik) {
-                Some(seen) => seen,
-                None => {
-                    if let Some((_, latest)) = order.last() {
-                        assert!(
-                            position > *latest,
-                            "key {id}: position {position:?} first delivered after {latest:?}"
-                        );
-                        assert_eq!(
-                            *previous + 1,
-                            order.len(),
-                            "key {id}: a new change after a replay of change {previous} \
-                             without the ones between"
-                        );
-                    }
-                    order.push((ik, position));
-                    order.len() - 1
-                }
-            };
-            assert!(
-                index <= *previous + 1,
-                "key {id}: skipped from change {previous} to {index}"
-            );
-            *previous = index;
-        }
-    }
-
-    /// The `items` rows of the source DB, `id → v`.
-    async fn source_rows(src: &str) -> HashMap<i64, i64> {
-        let mut conn = PgConnection::connect(src).await.expect("connect");
-        let rows: Vec<(i32, i32)> = sqlx::query_as("select id, v from items")
-            .fetch_all(&mut conn)
-            .await
-            .expect("read items");
-        rows.into_iter()
-            .map(|(id, v)| (i64::from(id), i64::from(v)))
-            .collect()
-    }
-
-    /// Per key, the last record (in offset order) holds the source's current row.
-    fn assert_last_is_source_row(changes: &[Change], source: &HashMap<i64, i64>) {
-        let mut last: HashMap<i64, &Change> = HashMap::new();
-        for change in changes {
-            last.insert(int_key(change), change);
-        }
-        assert_eq!(last.len(), source.len(), "keys in Kafka vs source");
-        for (id, v) in source {
-            let change = last
-                .get(id)
-                .unwrap_or_else(|| panic!("key {id} not in Kafka"));
-            assert_eq!(
-                change.after,
-                Some(Row(vec![Value::Int(*id), Value::Int(*v)])),
-                "last record of key {id}"
-            );
-        }
-    }
-
-    /// `count` single-row transactions `v = v + 1` on pseudo-random keys of `1..=keys`.
-    fn spawn_updates(src: &str, seed: u64, keys: i64, count: u64) -> JoinHandle<()> {
-        let src = src.to_owned();
-        tokio::spawn(async move {
-            let mut conn = PgConnection::connect(&src).await.expect("connect writer");
-            // xorshift64*, as in `Writers`.
-            let mut state = 0x9E37_79B9_7F4A_7C15_u64 ^ (seed + 1).wrapping_mul(0xA24B_AED4);
-            for _ in 0..count {
-                state ^= state >> 12;
-                state ^= state << 25;
-                state ^= state >> 27;
-                let r = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
-                let key = i64::try_from(r % u64::try_from(keys).unwrap()).unwrap() + 1;
-                sqlx::query("update items set v = v + 1 where id = $1")
-                    .bind(i32::try_from(key).unwrap())
-                    .execute(&mut conn)
-                    .await
-                    .expect("writer update");
-            }
-        })
-    }
-
-    /// Per key, the values `v` delivered (duplicates dropped) are `0, 1, 2, ...`: the source's
-    /// commit order for that key, since every update adds 1 under the row lock.
-    fn assert_contiguous_values(changes: &[Change]) {
-        let mut per_key: HashMap<i64, Vec<i64>> = HashMap::new();
-        for change in distinct(changes) {
-            per_key
-                .entry(int_key(change))
-                .or_default()
-                .push(int_value(change).expect("no deletes"));
-        }
-        for (id, values) in per_key {
-            let expected: Vec<i64> = (0..).take(values.len()).collect();
-            assert_eq!(values, expected, "values of key {id}");
-        }
-    }
-
     #[tokio::test]
     #[ignore = "needs Docker"]
     async fn e2e_kafka_at_least_once_keeps_per_key_order() {
@@ -4232,78 +4309,6 @@ pipelines:
         assert!(tombstones(&store).await.is_empty());
     }
 
-    /// The `next_offset` walle committed for [`PIPELINE`] on log partition `p` (0 if none).
-    async fn walle_committed(sys: &str, p: u32) -> u64 {
-        let mut conn = PgConnection::connect(sys).await.expect("connect sys");
-        let next: Option<i64> = sqlx::query_scalar(
-            "select next_offset from walle.consumer_offsets where grp = $1 and partition = $2",
-        )
-        .bind(PIPELINE)
-        .bind(i32::try_from(p).unwrap())
-        .fetch_optional(&mut conn)
-        .await
-        .expect("read walle's committed offset");
-        next.map_or(0, |n| u64::try_from(n).unwrap())
-    }
-
-    /// The end of log partition `p`: the offset its next change gets.
-    async fn log_end(sys: &str, p: u32) -> u64 {
-        let mut conn = PgConnection::connect(sys).await.expect("connect sys");
-        let end: i64 =
-            sqlx::query_scalar("select next_offset from walle.log_heads where partition = $1")
-                .bind(i32::try_from(p).unwrap())
-                .fetch_one(&mut conn)
-                .await
-                .expect("read log head");
-        u64::try_from(end).unwrap()
-    }
-
-    /// The sink's committed offset *K* of log partition `p` (0 if none), read by opening a
-    /// session of the pipeline's transactional sink. Opening fences walle's session: call it only
-    /// while `run` is stopped.
-    async fn sink_committed(config: &Config, p: u32) -> u64 {
-        let sink = walle::registry::default_sink_registry()
-            .build_transactional("kafka", PIPELINE, config.pipelines[0].sink.config.clone())
-            .expect("build the transactional sink");
-        let deadline = Instant::now() + WAIT;
-        loop {
-            match sink.open(p).await {
-                Ok((_, committed)) => return committed.map_or(0, |c| c.next.0),
-                Err(e) if e.class == ErrorClass::Retryable && Instant::now() < deadline => {
-                    eprintln!("open partition {p}: {}", e.message);
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-                Err(e) => panic!("open partition {p}: {e:?}"),
-            }
-        }
-    }
-
-    /// `delivered` holds each change of `logged` exactly once (by idempotency key, which
-    /// [`decode_record`] checked against the `walle-idempotency-key` header), and per key in
-    /// `logged`'s order.
-    fn assert_exactly_the_log(delivered: &[Change], logged: &[Change]) {
-        let keys: Vec<[u8; 16]> = delivered.iter().map(Change::idempotency_key).collect();
-        let unique: HashSet<[u8; 16]> = keys.iter().copied().collect();
-        assert_eq!(unique.len(), keys.len(), "an idempotency key repeats");
-        let expected: HashSet<[u8; 16]> = logged.iter().map(Change::idempotency_key).collect();
-        assert_eq!(unique, expected, "delivered vs logged changes");
-        let per_key = |changes: &[Change]| {
-            let mut out: HashMap<_, Vec<[u8; 16]>> = HashMap::new();
-            for c in changes {
-                out.entry(c.group_key())
-                    .or_default()
-                    .push(c.idempotency_key());
-            }
-            out
-        };
-        assert_eq!(
-            per_key(delivered),
-            per_key(logged),
-            "per-key idempotency key sequences: Kafka vs log"
-        );
-        assert_per_key_order(delivered);
-    }
-
     /// *K* (read after `run` stopped) equals walle's committed offset and the log end on every
     /// log partition.
     async fn assert_sink_caught_up(h: &KafkaHarness) {
@@ -4315,7 +4320,7 @@ pipelines:
                 "walle on partition {p}"
             );
             assert_eq!(
-                sink_committed(&h.config, p).await,
+                sink_committed("kafka", &h.config, p).await,
                 end,
                 "K on partition {p}"
             );
@@ -4713,7 +4718,7 @@ pipelines:
         running.stop().await;
 
         // The sink's offset of partition 0 moves back behind walle's.
-        let k = sink_committed(&h.config, 0).await;
+        let k = sink_committed("kafka", &h.config, 0).await;
         assert!(k >= 2, "partition 0 holds too few changes: K = {k}");
         assert_eq!(walle_committed(&h.sys, 0).await, k);
         commit_group_offset(
@@ -4861,6 +4866,573 @@ pipelines:
         assert_eq!(kept.len(), kept_total);
         assert_exactly_the_log(&delivered, &kept);
         assert_sink_caught_up(&h).await;
+    }
+}
+
+/// Postgres source → walle → NATS JetStream (`kind: nats`), read back from the stream.
+#[cfg(feature = "nats")]
+mod nats {
+    use super::*;
+    use walle_core::payload::{HEADER_IDEMPOTENCY_KEY, HEADER_OP, HEADER_PAYLOAD_VERSION};
+    use walle_sink_nats::testing::{StoredMessage, StreamOpts, connect, create_stream, read_all};
+    use walle_testkit::nats::NatsContainer;
+    use walle_worker::WorkerError;
+
+    /// The stream every harness creates; it binds `cdc.>`.
+    const STREAM: &str = "cdc";
+    /// The subject `cdc.{table}` renders to for `items`.
+    const SUBJECT: &str = "cdc.items";
+    /// Upper bound for every change reaching the stream, outages included.
+    const NATS_WAIT: Duration = Duration::from_secs(120);
+
+    /// Pipeline and stream settings of a [`NatsHarness`].
+    #[derive(Default)]
+    struct NatsSetup {
+        /// `sink.delivery`; omitted when `None`.
+        delivery: Option<&'static str>,
+        /// The pipeline's `on_failure` value (a YAML flow mapping); omitted when `None`.
+        on_failure: Option<&'static str>,
+        /// Extra entries of `sink.config`'s flow mapping, each starting with `, `.
+        sink_extra: &'static str,
+        /// SQL run in the source DB after [`ITEMS_DDL`].
+        extra_ddl: Option<&'static str>,
+        /// Extra entries of the pipeline's mapping, as YAML lines indented by four spaces.
+        pipeline_extra: &'static str,
+        /// The stream's `allow_atomic`; `None`: on exactly when the delivery is exactly_once.
+        allow_atomic: Option<bool>,
+    }
+
+    /// A Postgres container (source and system DB with [`ITEMS_DDL`]), a NATS server with
+    /// stream [`STREAM`] and a config wiring them with pipeline [`PIPELINE`] and subject template
+    /// `cdc.{table}`.
+    struct NatsHarness {
+        _pg: PgContainer,
+        nats: NatsContainer,
+        src: String,
+        sys: String,
+        config: Config,
+    }
+
+    /// One data message read back.
+    struct Record {
+        subject: String,
+        message: StoredMessage,
+        change: Change,
+    }
+
+    impl NatsHarness {
+        async fn new(setup: NatsSetup) -> NatsHarness {
+            let pg = PgContainer::start().await;
+            pg.create_db(SOURCE_DB).await;
+            pg.create_db("sys").await;
+            let src = pg.url(SOURCE_DB);
+            exec(&src, ITEMS_DDL).await;
+            if let Some(ddl) = setup.extra_ddl {
+                exec(&src, ddl).await;
+            }
+            let nats = NatsContainer::start().await;
+            let exactly_once = setup.delivery == Some("exactly_once");
+            let offsets = format!("walle.offsets.{PIPELINE}.>");
+            let subjects: Vec<&str> = if exactly_once {
+                vec!["cdc.>", offsets.as_str()]
+            } else {
+                vec!["cdc.>"]
+            };
+            let opts = StreamOpts {
+                // The README's recommendation: redelivery of a retried change stays inside it.
+                duplicate_window: Duration::from_secs(600),
+                allow_atomic: setup.allow_atomic.unwrap_or(exactly_once),
+                ..StreamOpts::default()
+            };
+            create_stream(
+                connect(&nats.url()).await.jetstream(),
+                STREAM,
+                &subjects,
+                opts,
+            )
+            .await;
+            let yaml = format!(
+                r#"
+system_db: "{sys}"
+log: {{ partitions: 4 }}
+sources:
+  - {{ id: e2e, kind: postgres, connection: "{src}", publication: e2e_pub }}
+pipelines:
+  - id: {PIPELINE}
+    source: e2e
+    sink: {{ kind: nats,{delivery} config: {{ servers: "{url}", subject: "cdc.{{table}}"{extra} }} }}
+{on_failure}
+{pipeline_extra}
+"#,
+                pipeline_extra = setup.pipeline_extra,
+                sys = pg.url("sys"),
+                url = nats.url(),
+                extra = setup.sink_extra,
+                delivery = setup
+                    .delivery
+                    .map(|d| format!(" delivery: {d},"))
+                    .unwrap_or_default(),
+                on_failure = setup
+                    .on_failure
+                    .map(|f| format!("    on_failure: {f}"))
+                    .unwrap_or_default(),
+            );
+            let config = Config::parse_with_env(&yaml, |_| None).expect("valid config");
+            NatsHarness {
+                sys: pg.url("sys"),
+                _pg: pg,
+                nats,
+                src,
+                config,
+            }
+        }
+
+        async fn start(&self) -> Running {
+            let running = Running::start(self.config.clone()).await;
+            wait_for_active_slot(&self.src, &running).await;
+            running
+        }
+
+        async fn parking(&self) -> PgParking {
+            PgParking::connect(&self.sys)
+                .await
+                .expect("connect parking store")
+        }
+
+        /// How many messages the stream holds (offset markers included).
+        async fn stored(&self) -> u64 {
+            let connected = connect(&self.nats.url()).await;
+            let mut stream = connected
+                .jetstream()
+                .get_stream(STREAM)
+                .await
+                .expect("get the stream");
+            stream.info().await.expect("stream info").state.messages
+        }
+
+        /// Every data message of the stream (offset markers left out), in stream order.
+        async fn read(&self) -> Vec<Record> {
+            let connected = connect(&self.nats.url()).await;
+            read_all(connected.jetstream(), STREAM)
+                .await
+                .into_iter()
+                .filter(|m| m.subject.starts_with("cdc."))
+                .map(decode_record)
+                .collect()
+        }
+
+        /// Wait until the stream holds `total` distinct changes (it may hold duplicates), failing
+        /// on [`NATS_WAIT`] or if `run` exits.
+        async fn wait_for(&self, running: &mut Running, total: usize) -> Vec<Record> {
+            let deadline = Instant::now() + NATS_WAIT;
+            loop {
+                // A cheap count first: reading every message is slow.
+                if self.stored().await >= u64::try_from(total).unwrap() {
+                    let records = self.read().await;
+                    if distinct(&changes(&records)).len() >= total {
+                        return records;
+                    }
+                }
+                if running.task.is_finished() {
+                    let result = (&mut running.task).await;
+                    panic!("run exited while waiting for {total} changes: {result:?}");
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {total} changes in {STREAM}; {} stored",
+                    self.stored().await
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+
+    /// Decode a message's payload (a payload v1 change object) and check its headers against the
+    /// change.
+    fn decode_record(message: StoredMessage) -> Record {
+        let element: Element = serde_json::from_slice(&message.payload)
+            .unwrap_or_else(|e| panic!("message payload is not a payload v1 change: {e}"));
+        let op = serde_json::to_value(element.op).expect("op");
+        let change = decode_element(element)
+            .unwrap_or_else(|e| panic!("message payload: {e}"))
+            .change;
+        let idempotency: String = change
+            .idempotency_key()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            message.header(HEADER_IDEMPOTENCY_KEY),
+            Some(idempotency.as_str())
+        );
+        assert_eq!(message.header(HEADER_PAYLOAD_VERSION), Some("1"));
+        assert_eq!(message.header(HEADER_OP), op.as_str());
+        // Atomic batches (exactly_once) carry no message id; the others dedupe on it.
+        if let Some(id) = message.header("Nats-Msg-Id") {
+            assert_eq!(id, idempotency);
+        }
+        Record {
+            subject: message.subject.clone(),
+            message,
+            change,
+        }
+    }
+
+    fn changes(records: &[Record]) -> Vec<Change> {
+        records.iter().map(|r| r.change.clone()).collect()
+    }
+
+    /// *K* (read after `run` stopped) equals walle's committed offset and the log end on every
+    /// log partition.
+    async fn assert_sink_caught_up(h: &NatsHarness) {
+        for p in 0..h.config.log.partitions {
+            let end = log_end(&h.sys, p).await;
+            assert_eq!(
+                walle_committed(&h.sys, p).await,
+                end,
+                "walle on partition {p}"
+            );
+            assert_eq!(
+                sink_committed("nats", &h.config, p).await,
+                end,
+                "K on partition {p}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_nats_at_least_once_keeps_per_key_order() {
+        const KEYS: i64 = 50;
+        const TOTAL: usize = 2_000;
+        const WRITERS: u64 = 4;
+        let h = NatsHarness::new(NatsSetup::default()).await;
+        let mut running = h.start().await;
+
+        exec(
+            &h.src,
+            &format!("insert into items select g, 0 from generate_series(1, {KEYS}) g"),
+        )
+        .await;
+        let updates = u64::try_from(TOTAL).unwrap() - u64::try_from(KEYS).unwrap();
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|n| {
+                let count = updates / WRITERS + u64::from(n < updates % WRITERS);
+                spawn_updates(&h.src, n, KEYS, count)
+            })
+            .collect();
+        for writer in writers {
+            writer.await.expect("writer");
+        }
+        h.wait_for(&mut running, TOTAL).await;
+        running.stop().await;
+
+        let records = h.read().await;
+        assert!(records.iter().all(|r| r.subject == SUBJECT));
+        let delivered = changes(&records);
+        // The stream dedupes on `Nats-Msg-Id`: not a single change twice.
+        assert_eq!(delivered.len(), TOTAL, "records in {STREAM}");
+        assert_eq!(distinct(&delivered).len(), TOTAL, "duplicates");
+        assert_per_key_order(&delivered);
+        assert_contiguous_values(&delivered);
+
+        // Per key, the idempotency keys in the stream are the log's, in the log's order.
+        let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
+        let per_key = |changes: Vec<&Change>| {
+            let mut out: HashMap<i64, Vec<[u8; 16]>> = HashMap::new();
+            for c in changes {
+                out.entry(int_key(c)).or_default().push(c.idempotency_key());
+            }
+            out
+        };
+        let logged = read_log(&mut sys).await;
+        assert_eq!(logged.len(), TOTAL, "log length");
+        assert_eq!(
+            per_key(distinct(&delivered)),
+            per_key(logged.iter().collect()),
+            "per-key idempotency key sequences: stream vs log"
+        );
+        assert_last_is_source_row(&delivered, &source_rows(&h.src).await);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_nats_outage_parks_and_recovers_in_order() {
+        const KEYS: i64 = 100;
+        let h = NatsHarness::new(NatsSetup {
+            on_failure: Some("{ retry: { initial: 200ms, max: 2s } }"),
+            sink_extra: ", ack_timeout_ms: 2000",
+            ..NatsSetup::default()
+        })
+        .await;
+        let store = h.parking().await;
+        let mut running = h.start().await;
+
+        // 500 changes delivered: inserts, then 4 rounds of updates.
+        write_rounds_on(&h.src, KEYS, 4).await;
+        h.wait_for(&mut running, 500).await;
+
+        // The server goes away; 500 more changes time out and are parked.
+        h.nats.stop().await;
+        for _ in 0..5 {
+            exec(&h.src, "update items set v = v + 1").await;
+        }
+        let entries = poll(&mut running, "parked entries", async || {
+            let entries = parked(&store).await;
+            (!entries.is_empty()).then_some(entries)
+        })
+        .await;
+        assert!(
+            entries.iter().all(|e| e.status == ParkedStatus::Retrying),
+            "{entries:?}"
+        );
+
+        // The server comes back: everything is redelivered and nothing stays parked.
+        h.nats.start_again().await;
+        h.wait_for(&mut running, 1_000).await;
+        poll_for(
+            &mut running,
+            "an empty parked store",
+            NATS_WAIT,
+            async || parked(&store).await.is_empty().then_some(()),
+        )
+        .await;
+        running.stop().await;
+
+        let delivered = changes(&h.read().await);
+        assert_eq!(
+            distinct(&delivered).len(),
+            1_000,
+            "unexpected extra changes"
+        );
+        assert_log_order_with_replays(&delivered);
+        assert_histories(&delivered, KEYS, 9);
+        assert_last_is_source_row(&delivered, &source_rows(&h.src).await);
+        assert!(parked(&store).await.is_empty());
+        assert!(tombstones(&store).await.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_nats_route_subject_per_table() {
+        let h = NatsHarness::new(NatsSetup {
+            extra_ddl: Some(
+                "create table regional(id int primary key, region text not null); \
+                 alter publication e2e_pub add table regional;",
+            ),
+            // `items` has no region: its route is null and the `cdc.{table}` template applies.
+            pipeline_extra: "    route:
+      subject: \"table == 'regional' ? 'cdc.regional.' + after.region : null\"
+      headers: \"{'region': table == 'regional' ? after.region : 'none'}\"",
+            ..NatsSetup::default()
+        })
+        .await;
+        let mut running = h.start().await;
+        exec(
+            &h.src,
+            "insert into items values (1, 0), (2, 0); \
+             insert into regional values (1, 'eu'), (2, 'us'), (3, 'eu'); \
+             update regional set region = 'us' where id = 3;",
+        )
+        .await;
+        h.wait_for(&mut running, 6).await;
+        running.stop().await;
+
+        // Per subject: (key, op, region header), sorted by key (keys of different log partitions arrive in any order; a key's own
+        // changes keep the stream order, which the sort preserves).
+        let records = h.read().await;
+        let on = |subject: &str| -> Vec<(i64, Op, String)> {
+            let mut out: Vec<(i64, Op, String)> = records
+                .iter()
+                .filter(|r| r.subject == subject)
+                .map(|r| {
+                    let region = r.message.header("region").expect("region header");
+                    (int_key(&r.change), r.change.op, region.to_owned())
+                })
+                .collect();
+            out.sort_by_key(|r| r.0);
+            out
+        };
+        let eu = |id| (id, Op::Insert, "eu".to_owned());
+        assert_eq!(on("cdc.regional.eu"), vec![eu(1), eu(3)]);
+        assert_eq!(
+            on("cdc.regional.us"),
+            vec![
+                (2, Op::Insert, "us".to_owned()),
+                (3, Op::Update, "us".to_owned())
+            ]
+        );
+        assert_eq!(
+            on(SUBJECT),
+            vec![
+                (1, Op::Insert, "none".to_owned()),
+                (2, Op::Insert, "none".to_owned()),
+            ]
+        );
+        assert_eq!(records.len(), 6, "a change went to an unexpected subject");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_nats_exactly_once_delivers_each_change_once() {
+        const KEYS: i64 = 30;
+        const ROUNDS: i64 = 3;
+        const TOTAL: usize = 270;
+        let h = NatsHarness::new(NatsSetup {
+            delivery: Some("exactly_once"),
+            ..NatsSetup::default()
+        })
+        .await;
+        let mut running = h.start().await;
+        for round in 0..ROUNDS {
+            exec(
+                &h.src,
+                &format!(
+                    "insert into items select g, {round} from generate_series(1, {KEYS}) g; \
+                     update items set v = v + 1000; \
+                     delete from items;"
+                ),
+            )
+            .await;
+        }
+        h.wait_for(&mut running, TOTAL).await;
+        running.stop().await;
+
+        let delivered = changes(&h.read().await);
+        assert_eq!(delivered.len(), TOTAL, "records in {STREAM}");
+        let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
+        let logged = read_log(&mut sys).await;
+        assert_eq!(logged.len(), TOTAL, "log length");
+        assert_exactly_the_log(&delivered, &logged);
+        assert_sink_caught_up(&h).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_nats_exactly_once_survives_repeated_kills() {
+        const KEYS: i64 = 30;
+        const ROUNDS: i64 = 10;
+        const KILLS: usize = 3;
+        const TOTAL: usize = 330;
+        /// Pause between the writer's single-row transactions: a steady stream of small
+        /// transactions across the kills (30 keys x 10 rounds x 30 ms = 9 s).
+        const ROW_PAUSE: Duration = Duration::from_millis(30);
+        let started = Instant::now();
+        let h = NatsHarness::new(NatsSetup {
+            delivery: Some("exactly_once"),
+            ..NatsSetup::default()
+        })
+        .await;
+
+        // Every key: an insert, then one update per round, each update its own transaction. The
+        // writer starts once the first run streams (the slot exists) and runs across the kills.
+        let mut writer: Option<JoinHandle<()>> = None;
+        for kill in 1..=KILLS {
+            // The killed reader's walsender lingers until Postgres notices the closed connection,
+            // and the next run's epochs come from the clock and must be greater.
+            wait_for_inactive_slot(&h.src).await;
+            let mut running = h.start().await;
+            let src = h.src.clone();
+            writer.get_or_insert_with(|| {
+                tokio::spawn(async move {
+                    exec(
+                        &src,
+                        &format!("insert into items select g, 0 from generate_series(1, {KEYS}) g"),
+                    )
+                    .await;
+                    let mut conn = PgConnection::connect(&src).await.expect("connect writer");
+                    for _ in 1..=ROUNDS {
+                        for id in 1..=KEYS {
+                            tokio::time::sleep(ROW_PAUSE).await;
+                            sqlx::query("update items set v = v + 1 where id = $1")
+                                .bind(i32::try_from(id).unwrap())
+                                .execute(&mut conn)
+                                .await
+                                .expect("writer update");
+                        }
+                    }
+                })
+            });
+            // Let this run commit something new, then kill it a little later, so the kill falls
+            // among the atomic batches in flight.
+            let committed = async || {
+                let mut total = 0;
+                for p in 0..h.config.log.partitions {
+                    total += walle_committed(&h.sys, p).await;
+                }
+                total
+            };
+            let before = committed().await;
+            poll(&mut running, "a new commit", async || {
+                (committed().await > before).then_some(())
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(40 * kill as u64)).await;
+            // Hard kill: drop `run` mid-flight, without shutdown or drain.
+            running.task.abort();
+            let killed = (&mut running.task).await;
+            assert!(
+                killed.as_ref().is_err_and(|e| e.is_cancelled()),
+                "{killed:?}"
+            );
+            println!(
+                "kill {kill}: {} messages stored, walle committed {} changes; at {:.1?}",
+                h.stored().await,
+                committed().await,
+                started.elapsed()
+            );
+        }
+
+        wait_for_inactive_slot(&h.src).await;
+        let mut running = h.start().await;
+        writer.expect("writer started").await.expect("writer");
+        h.wait_for(&mut running, TOTAL).await;
+        poll_for(&mut running, "K at the log end", NATS_WAIT, async || {
+            for p in 0..h.config.log.partitions {
+                if walle_committed(&h.sys, p).await != log_end(&h.sys, p).await {
+                    return None;
+                }
+            }
+            Some(())
+        })
+        .await;
+        running.stop().await;
+
+        let delivered = changes(&h.read().await);
+        let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
+        let logged = read_log(&mut sys).await;
+        assert_eq!(logged.len(), TOTAL, "log length");
+        assert_eq!(delivered.len(), TOTAL, "records in {STREAM}");
+        assert_exactly_the_log(&delivered, &logged);
+        assert_histories(&delivered, KEYS, ROUNDS);
+        assert_sink_caught_up(&h).await;
+        println!("chaos: {KILLS} kills, {:.1?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_nats_exactly_once_refuses_to_start_without_allow_atomic() {
+        let h = NatsHarness::new(NatsSetup {
+            delivery: Some("exactly_once"),
+            allow_atomic: Some(false),
+            ..NatsSetup::default()
+        })
+        .await;
+        let running = Running::start(h.config.clone()).await;
+        let result = tokio::time::timeout(NATS_WAIT, running.task)
+            .await
+            .expect("run stops on its own")
+            .expect("run task");
+        match result {
+            Err(
+                e @ RunError::Worker {
+                    source: WorkerError::SinkOpen { .. },
+                    ..
+                },
+            ) => assert!(e.to_string().contains("allow_atomic"), "{e}"),
+            other => panic!("expected SinkOpen naming allow_atomic, got {other:?}"),
+        }
+        assert!(h.read().await.is_empty(), "something was published");
     }
 }
 

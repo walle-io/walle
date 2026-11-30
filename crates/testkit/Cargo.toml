@@ -25,6 +25,8 @@ pg = ["dep:testcontainers"]
 kafka = ["dep:testcontainers"]
 # Dex identity provider testcontainers helper (`walle_testkit::dex`).
 dex = ["dep:testcontainers"]
+# NATS JetStream testcontainers helper (`walle_testkit::nats`).
+nats = ["dep:testcontainers"]
 
 [lints]
 workspace = true
