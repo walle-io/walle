@@ -24,7 +24,7 @@ pub enum SchemasAction {
     /// and re-added under the same name (run it with walle stopped, after the DDL); changes of the
     /// table written before the DDL and still unacknowledged may then decode into the wrong
     /// columns. Not an escape when the reader cannot reconstruct a column set after several DDL
-    /// statements (see the README).
+    /// statements (see the known limitations in the documentation).
     Forget {
         /// Id of the source (as in the config).
         #[arg(long)]

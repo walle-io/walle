@@ -2,7 +2,8 @@
 # The end-to-end UI suite (`just ui-e2e`, and the ui-e2e CI job): Playwright against a real walle
 # with Postgres 17 and Dex, with axe checks in both themes and a CSP-violation guard. Needs Docker,
 # bun and the installed JS dependencies. Set WALLE_E2E_CHROMIUM to a Chromium binary when
-# `bun --bun x playwright install chromium` cannot download one.
+# `bun --bun x playwright install chromium` cannot download one. Arguments go to Playwright
+# (`just screenshots` passes `--project=screenshots`).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -26,4 +27,4 @@ done
 (cd ui && bun run build)
 cargo build -p walle --locked
 cd ui
-bun run e2e
+bun run e2e "$@"

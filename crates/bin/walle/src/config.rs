@@ -22,16 +22,20 @@ use walle_worker::{Discard, Exhausted, FailurePolicy, ParkLimits, RetryPolicy};
 use crate::redact::redact_url;
 use crate::registry::default_sink_registry;
 
-/// `Debug` is redacting: see the impl.
-#[derive(Clone, PartialEq, Deserialize)]
+/// `walle.yaml`.
+// `Debug` is redacting: see the impl.
+#[derive(Clone, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// walle's own Postgres: etl state and the log.
+    /// walle's own Postgres (a connection URL): etl state and the log.
     pub system_db: String,
+    /// The internal log: partitions, retention and default backlog limits.
     #[serde(default)]
     pub log: LogConfig,
+    /// The Postgres databases changes are read from.
     #[serde(default)]
     pub sources: Vec<SourceConfig>,
+    /// Which changes of a source reach which sink.
     #[serde(default)]
     pub pipelines: Vec<PipelineConfig>,
     /// Metrics and trace export. Omitted: telemetry is off.
@@ -45,8 +49,13 @@ pub struct Config {
     #[serde(default)]
     pub api: Option<ApiConfig>,
     /// How long a stop (SIGTERM or SIGINT) may take before the process exits with status 1.
-    /// 1s to 10min.
-    #[serde(default = "default_shutdown_timeout", deserialize_with = "duration")]
+    /// 1s to 10min. A humantime duration, e.g. `30s`.
+    #[serde(
+        default = "default_shutdown_timeout",
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
     pub shutdown_timeout: Duration,
     /// Connection pool sizes for the system DB. Omitted: sized from `log.partitions`.
     #[serde(default)]
@@ -65,7 +74,9 @@ pub struct Config {
 }
 
 /// `system_db_migrations`: see [`Config::system_db_migrations`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum SystemDbMigrations {
     /// A start applies pending migrations.
@@ -81,11 +92,13 @@ impl SystemDbMigrations {
 }
 
 /// The internal admin listener. Keep its port off public networks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AdminConfig {
+    /// Serve the admin listener.
     #[serde(default = "default_admin_enabled")]
     pub enabled: bool,
+    /// Its address. Two walle processes on one host need distinct ports.
     #[serde(default = "default_admin_listen")]
     pub listen: SocketAddr,
 }
@@ -113,7 +126,7 @@ fn default_admin_listen() -> SocketAddr {
 
 /// Connections per walle process to the system DB, one pool per role. A role a process does not
 /// run opens no connections.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SystemDbPoolConfig {
     /// Appends and schema registration. Omitted: `log.partitions + 4` (measured: 10 connections
@@ -167,18 +180,23 @@ impl SystemDbPoolConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// `log`: the internal log.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LogConfig {
+    /// Partitions of the log; greater than 0.
     #[serde(default = "LogConfig::default_partitions")]
     pub partitions: u32,
     /// Forget a consumer group whose pipeline no running instance has, after this (1m to 365d);
-    /// `null`: never.
+    /// `null`: never. A humantime duration, e.g. `30s`.
     #[serde(
         default = "LogConfig::default_orphan_grace",
-        deserialize_with = "optional_duration"
+        deserialize_with = "optional_duration",
+        serialize_with = "walle_core::config_schema::ser_optional_duration"
     )]
+    #[schemars(schema_with = "walle_core::config_schema::optional_duration")]
     pub orphan_grace: Option<Duration>,
+    /// How the janitor trims the log.
     #[serde(default)]
     pub retention: RetentionConfig,
     /// The default backlog limits of every consumer group, configured or orphaned.
@@ -224,19 +242,33 @@ impl Default for LogConfig {
 }
 
 /// `log.retention`: how the janitor trims the log (D1, D3, D11).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct RetentionConfig {
-    /// Delivered entries are kept at least this long. At most 365d.
-    #[serde(deserialize_with = "duration")]
+    /// Delivered entries are kept at least this long. At most 365d. A humantime duration, e.g.
+    /// `30s`.
+    #[serde(
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
     pub keep: Duration,
-    /// The janitor's tick, 100ms to 60s.
-    #[serde(deserialize_with = "duration")]
+    /// The janitor's tick, 100ms to 60s. A humantime duration, e.g. `30s`.
+    #[serde(
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
     pub interval: Duration,
     /// Batches deleted per partition per tick, at least 100.
     pub batch: u32,
-    /// How often the janitor vacuums `log_batches` after trims, 1s to 10min.
-    #[serde(deserialize_with = "duration")]
+    /// How often the janitor vacuums `log_batches` after trims, 1s to 10min. A humantime
+    /// duration, e.g. `30s`.
+    #[serde(
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
     pub vacuum_every: Duration,
 }
 
@@ -278,14 +310,26 @@ impl RetentionConfig {
 }
 
 /// `log.backlog`: the default limits of a consumer group's backlog (D6, D11). `null` is no limit.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct BacklogConfig {
+    /// Most changes in a backlog, at least 1. `null`: no limit.
     pub max_messages: Option<u64>,
+    /// Most bytes in a backlog, at least 1MiB. `null`: no limit. A byte size, e.g. `512MiB`.
+    #[serde(serialize_with = "ser_optional_byte_size")]
+    #[schemars(schema_with = "walle_core::config_schema::optional_byte_size")]
     pub max_bytes: Option<ByteSize>,
-    #[serde(deserialize_with = "optional_duration")]
+    /// Oldest change in a backlog, above 0. `null`: no limit. A humantime duration, e.g. `30s`.
+    #[serde(
+        deserialize_with = "optional_duration",
+        serialize_with = "walle_core::config_schema::ser_optional_duration"
+    )]
+    #[schemars(schema_with = "walle_core::config_schema::optional_duration")]
     pub max_age: Option<Duration>,
+    /// What a backlog at a limit does: `block` stops every reader, `old` drops the oldest
+    /// batches. walle never discards new changes.
     #[serde(deserialize_with = "backlog_discard")]
+    #[schemars(with = "BacklogDiscard")]
     pub discard: BacklogDiscard,
 }
 
@@ -302,16 +346,39 @@ impl Default for BacklogConfig {
 
 /// `pipelines[].backlog`: overrides `log.backlog` field by field. An omitted field inherits; an
 /// explicit `null` removes an inherited limit.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+// `skip_serializing_if` only keeps the schema from showing a `null` default: an omitted field
+// inherits, which is not the same as `null`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct BacklogOverride {
-    #[serde(deserialize_with = "set_nullable")]
+    /// `log.backlog.max_messages` for this pipeline; `null`: no limit.
+    #[serde(
+        deserialize_with = "set_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<u64>")]
     pub max_messages: Option<Option<u64>>,
-    #[serde(deserialize_with = "set_nullable")]
+    /// `log.backlog.max_bytes` for this pipeline; `null`: no limit. A byte size, e.g. `512MiB`.
+    #[serde(
+        deserialize_with = "set_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(schema_with = "walle_core::config_schema::optional_byte_size")]
     pub max_bytes: Option<Option<ByteSize>>,
-    #[serde(deserialize_with = "set_nullable_duration")]
+    /// `log.backlog.max_age` for this pipeline; `null`: no limit. A humantime duration, e.g.
+    /// `30s`.
+    #[serde(
+        deserialize_with = "set_nullable_duration",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(schema_with = "walle_core::config_schema::optional_duration")]
     pub max_age: Option<Option<Duration>>,
-    #[serde(deserialize_with = "set_discard")]
+    /// `log.backlog.discard` for this pipeline: `block` or `old`.
+    #[serde(
+        deserialize_with = "set_discard",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "BacklogDiscard")]
     pub discard: Option<BacklogDiscard>,
 }
 
@@ -403,23 +470,32 @@ fn set_nullable_duration<'de, D: Deserializer<'de>>(
     optional_duration(deserializer).map(Some)
 }
 
-/// `Debug` is redacting: see the impl.
-#[derive(Clone, PartialEq, Deserialize)]
+/// A Postgres database changes are read from, through logical replication.
+// `Debug` is redacting: see the impl.
+#[derive(Clone, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceConfig {
-    /// Also names the etl pipeline (and so the replication slot); keep it stable.
+    /// Unique; 1 to 28 lowercase ASCII letters, numbers or underscores. Also names the etl
+    /// pipeline (and so the replication slot); keep it stable.
     pub id: String,
+    /// The source kind.
+    #[schemars(extend("enum" = ["postgres"]))]
     pub kind: String,
+    /// The database's connection URL, as a user that may replicate.
     pub connection: String,
+    /// The publication whose tables are read.
     pub publication: String,
     /// Pause reading while memory use is high. Omitted: never pause.
     #[serde(default)]
     pub memory_backpressure: Option<MemoryBackpressureConfig>,
-    /// Longest a partially filled etl batch waits for more changes (1ms to 10s).
+    /// Longest a partially filled etl batch waits for more changes (1ms to 10s). A humantime
+    /// duration, e.g. `30s`.
     #[serde(
         default = "SourceConfig::default_batch_max_fill",
-        deserialize_with = "duration"
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
     )]
+    #[schemars(with = "String")]
     pub batch_max_fill: Duration,
     /// Most batches whose log emits may be in flight at once (1 to 16). 1 makes each batch
     /// durable before the next one is dispatched.
@@ -434,9 +510,9 @@ pub struct SourceConfig {
     pub backfill: BackfillSettings,
 }
 
-/// `backfill:` of a source: the knobs of the backfill manager. Every default equals
-/// [`BackfillConfig::default`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+/// `backfill:` of a source: how its backfills (initial snapshot and `walle backfill`) are paced.
+// Every default equals [`BackfillConfig::default`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct BackfillSettings {
     /// Rows per chunk (1 to 1,000,000).
@@ -447,8 +523,13 @@ pub struct BackfillSettings {
     pub max_pending_chunks: u32,
     /// Rows read per second across the source's tables (at least 1). `null`: unlimited.
     pub max_rows_per_second: Option<u32>,
-    /// The `statement_timeout` of each chunk query (`0`, or 1ms to 24h). `0`: no limit.
-    #[serde(deserialize_with = "duration_or_zero")]
+    /// The `statement_timeout` of each chunk query (`0`, or 1ms to 24h). `0`: no limit. A
+    /// humantime duration, e.g. `30s`.
+    #[serde(
+        deserialize_with = "duration_or_zero",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(schema_with = "duration_or_zero_schema")]
     pub statement_timeout: Duration,
 }
 
@@ -531,10 +612,12 @@ impl SourceConfig {
 /// Pause reading at `pause_ratio` of memory capacity, resume below `resume_ratio`. Capacity is
 /// the cgroup limit on Linux when one applies, otherwise the whole host's memory (always on
 /// macOS), so on a busy host a pause can last indefinitely.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryBackpressureConfig {
+    /// Pause at this fraction of memory capacity, in (0, 1].
     pub pause_ratio: f32,
+    /// Resume below this fraction, in (0, 1] and lower than `pause_ratio`.
     pub resume_ratio: f32,
 }
 
@@ -552,13 +635,16 @@ impl MemoryBackpressureConfig {
     }
 }
 
-/// `Debug` is redacting: see the impl.
-#[derive(Clone, PartialEq, Deserialize)]
+/// A pipeline: which changes of one source reach one sink, and how.
+// `Debug` is redacting: see the impl.
+#[derive(Clone, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PipelineConfig {
+    /// Unique; also names the pipeline's consumer group of the log.
     pub id: String,
     /// Id of one of `sources`.
     pub source: String,
+    /// Where the changes are delivered.
     pub sink: SinkConfig,
     /// What to do with changes the sink fails to take. Omitted: all defaults.
     #[serde(default)]
@@ -734,9 +820,9 @@ impl PipelineConfig {
     }
 }
 
-/// `on_failure`: retry schedule, dead-letter behaviour and parked-store limits. Every default
-/// equals the worker's own [`FailurePolicy::default`].
-#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+/// `on_failure`: retry schedule, dead-letter behaviour and parked-store limits.
+// Every default equals the worker's own [`FailurePolicy::default`].
+#[derive(Debug, Clone, PartialEq, Deserialize, schemars::JsonSchema, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct OnFailureConfig {
     pub retry: RetryConfig,
@@ -747,13 +833,25 @@ pub struct OnFailureConfig {
 
 /// Backoff `initial` doubling up to `max`; after `max_attempts` delivery attempts (the first one
 /// included) a change goes dead. `null` or omitted: retry forever.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct RetryConfig {
-    #[serde(deserialize_with = "duration")]
+    /// The first backoff, at least 10ms. A humantime duration, e.g. `30s`.
+    #[serde(
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
     pub initial: Duration,
-    #[serde(deserialize_with = "duration")]
+    /// The longest backoff, at least `initial` and at most 30d. A humantime duration, e.g.
+    /// `30s`.
+    #[serde(
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
     pub max: Duration,
+    /// Delivery attempts before a change goes dead, at least 1. `null`: retry forever.
     pub max_attempts: Option<u32>,
 }
 
@@ -768,7 +866,10 @@ impl Default for RetryConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+/// What a dead change means for its key.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ExhaustedConfig {
     /// A dead change keeps blocking its key until an operator retries or removes it.
@@ -780,12 +881,22 @@ pub enum ExhaustedConfig {
 
 /// Bounds on the pipeline's parked store. `max_age` applies to dead changes only; `null` or
 /// omitted: they never expire.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct LimitsConfig {
+    /// Most parked changes, at least 1.
     pub max_messages: u64,
+    /// Most parked bytes, at least 1KiB. A byte size, e.g. `512MiB`.
+    #[serde(serialize_with = "ser_byte_size")]
+    #[schemars(schema_with = "walle_core::config_schema::byte_size")]
     pub max_bytes: ByteSize,
-    #[serde(deserialize_with = "optional_duration")]
+    /// Dead changes older than this are deleted; above 0. `null`: never. A humantime duration,
+    /// e.g. `30s`.
+    #[serde(
+        deserialize_with = "optional_duration",
+        serialize_with = "walle_core::config_schema::ser_optional_duration"
+    )]
+    #[schemars(schema_with = "walle_core::config_schema::optional_duration")]
     pub max_age: Option<Duration>,
 }
 
@@ -800,7 +911,10 @@ impl Default for LimitsConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+/// What to do when the parked store's limits are reached.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscardConfig {
     /// Stop advancing the partition until there is room (backpressure).
@@ -898,6 +1012,37 @@ fn duration_or_zero<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Durati
     }
 }
 
+/// Serializes `size` in its largest exact binary unit (`10GiB`), for the schema `default` of a
+/// byte size field (`ByteSize` itself serializes as `10.0 GiB`).
+fn ser_byte_size<S: serde::Serializer>(size: &ByteSize, serializer: S) -> Result<S::Ok, S::Error> {
+    let bytes = size.as_u64();
+    match [(1 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")]
+        .into_iter()
+        .find(|(unit, _)| bytes != 0 && bytes.is_multiple_of(*unit))
+    {
+        Some((unit, name)) => serializer.collect_str(&format_args!("{}{name}", bytes / unit)),
+        None => serializer.serialize_u64(bytes),
+    }
+}
+
+/// [`ser_byte_size`] for an optional size; `None` is `null`.
+fn ser_optional_byte_size<S: serde::Serializer>(
+    size: &Option<ByteSize>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match size {
+        Some(size) => ser_byte_size(size, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// The schema of [`duration_or_zero`]: humantime text, or the number `0`.
+fn duration_or_zero_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "anyOf": [{ "type": "string" }, { "const": 0 }],
+    })
+}
+
 fn optional_duration<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Duration>, D::Error> {
@@ -906,12 +1051,14 @@ fn optional_duration<'de, D: Deserializer<'de>>(
         .transpose()
 }
 
-/// `Debug` is redacting: see the impl.
-#[derive(Clone, PartialEq, Deserialize)]
+/// A pipeline's sink.
+// `Debug` is redacting: see the impl.
+#[derive(Clone, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SinkConfig {
+    /// The sink kind.
     pub kind: String,
-    /// Handed to the sink factory as is.
+    /// The options of the sink kind, handed to its factory as is: see Sinks.
     #[serde(default)]
     pub config: serde_json::Value,
     /// Delivery guarantee the pipeline promises; the sink kind must support it.

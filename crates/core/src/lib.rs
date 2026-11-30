@@ -4,6 +4,7 @@ pub mod audit;
 mod b64;
 pub mod backfill;
 pub mod change;
+pub mod config_schema;
 pub mod control;
 pub mod emit;
 mod group_key;

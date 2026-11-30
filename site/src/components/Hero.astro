@@ -1,0 +1,49 @@
+---
+// The landing page hero: eyebrow, headline, muted subline and the frontmatter actions.
+import { LinkButton } from "@astrojs/starlight/components";
+
+const { data } = Astro.locals.starlightRoute.entry;
+const {
+  title = data.title,
+  tagline = data.description,
+  actions = [],
+} = data.hero ?? {};
+// Hero pages (the landing page, 404) have no sidebar, so narrow screens get the topics here.
+const topics = Astro.locals.starlightSidebarTopics?.topics ?? [];
+---
+
+<section aria-labelledby="_top" class="walle-hero">
+  {topics.length > 0 && (
+    <nav aria-label="Documentation sections" class="walle-hero__topics">
+      {topics.map((topic) => (
+        <a
+          aria-current={topic.isCurrent ? "true" : undefined}
+          href={topic.link}
+        >
+          {topic.label}
+        </a>
+      ))}
+    </nav>
+  )}
+  {data.eyebrow && (
+    <p class="walle-hero__eyebrow">
+      <span aria-hidden="true" class="walle-bars">
+        <i />
+        <i />
+        <i />
+      </span>
+      {data.eyebrow}
+    </p>
+  )}
+  <h1 data-page-title id="_top" set:html={title} />
+  {tagline && <p class="walle-hero__tagline" set:html={tagline} />}
+  {actions.length > 0 && (
+    <div class="walle-hero__actions">
+      {actions.map(({ text, link, variant, icon, attrs }) => (
+        <LinkButton href={link} icon={icon?.name} variant={variant} {...attrs}>
+          {text}
+        </LinkButton>
+      ))}
+    </div>
+  )}
+</section>

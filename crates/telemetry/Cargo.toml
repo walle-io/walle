@@ -20,6 +20,7 @@ opentelemetry-prometheus.workspace = true
 # `ManualReader`, behind `Telemetry::totals`.
 opentelemetry_sdk = { workspace = true, features = ["experimental_metrics_custom_reader"] }
 prometheus.workspace = true
+schemars.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

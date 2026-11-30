@@ -1,0 +1,1383 @@
+/*
+ * walle on top of starlight-theme-black. This file is unlayered, so it wins over the theme's
+ * `black` layer and Starlight's `starlight` layer without !important. Colors stay neutral; the
+ * cobalt accent (the product UI's --color-accent and the logo) marks links, the active tab,
+ * the active heading and focus rings, and nothing else.
+ *
+ * On a theme or Starlight bump, recheck the mobile popover and the 50–64rem layout.
+ */
+
+/* ---------- tokens ---------- */
+
+:root {
+  --font-geist: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-geist-mono:
+    "Geist Mono Variable", ui-monospace, "SFMono-Regular", Menlo, monospace;
+
+  --radius: 0.5rem;
+  --sl-nav-height: 3.5rem;
+  --sl-menu-button-size: 2.25rem;
+  --sl-content-width: 46rem;
+  --sl-text-h1: 2rem;
+
+  --walle-accent: #3048c8; /* 7.3:1 on white */
+  --walle-accent-strong: #24379c;
+  --walle-ok: #15803d;
+  --walle-warn: #b45309;
+  --walle-bad: #b91c1c;
+  --walle-ease: cubic-bezier(0.2, 0, 0, 1);
+
+  --sl-color-hairline: var(--border);
+  --sl-color-hairline-light: var(--border);
+  --sl-color-hairline-shade: var(--border);
+  --sl-color-text-accent: var(--walle-accent);
+  --walle-accent-soft: color-mix(
+    in oklab,
+    var(--walle-accent) 12%,
+    transparent
+  );
+  --walle-hover: color-mix(in oklab, var(--foreground) 4%, transparent);
+  --walle-active: color-mix(in oklab, var(--foreground) 7%, transparent);
+}
+
+:root[data-theme="light"] {
+  --border: oklch(92.2% 0 0); /* neutral-200 */
+  --code-background: oklch(98.5% 0 0);
+  --code-titlebar: oklch(97% 0 0);
+  --muted-foreground: oklch(48% 0 0); /* 6.58:1 on white */
+}
+
+:root[data-theme="dark"] {
+  --walle-accent: #7c8dff; /* 6.6:1 on the near-black canvas */
+  --walle-accent-strong: #a6b2ff;
+  --walle-ok: #4ade80;
+  --walle-warn: #fbbf24;
+  --walle-bad: #f87171;
+  --border: oklch(26.9% 0 0); /* neutral-800 */
+  --code-background: oklch(17.5% 0 0);
+  --code-titlebar: oklch(19.5% 0 0);
+  --muted-foreground: oklch(70.8% 0 0);
+}
+
+body {
+  font-feature-settings: "ss01" off;
+  background-color: var(--background);
+}
+
+/* ---------- focus ---------- */
+
+:where(a, button, summary, input, [tabindex]):focus-visible {
+  outline: 2px solid var(--walle-accent);
+  outline-offset: 2px;
+  border-radius: calc(var(--radius) - 3px);
+}
+
+.sl-skip-link:focus {
+  color: var(--foreground);
+  outline: 2px solid var(--walle-accent);
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+/* ---------- header ---------- */
+
+.page > .header {
+  padding-inline: 1rem;
+  /* Solid, not blurred: a backdrop-filter here would trap Starlight's fixed sidebar popover. */
+  background-color: var(--background);
+  border-bottom: 1px solid var(--border);
+}
+
+@media (min-width: 64rem) {
+  .page > .header {
+    padding-inline: 1.5rem;
+  }
+}
+
+.walle-header {
+  display: flex;
+  gap: 1rem;
+  align-items: center;
+  height: 100%;
+}
+
+@media (min-width: 64rem) {
+  .walle-header {
+    gap: 2.25rem;
+  }
+}
+
+.walle-header .title-wrapper {
+  flex: none;
+  padding: 0;
+  margin: 0;
+  overflow: visible;
+}
+
+.walle-site-title {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+}
+
+/* The theme hides the title below 64rem; we keep it, and show the topics as tabs on wide screens. */
+.walle-site-title .site-title {
+  display: flex;
+  gap: 0.5rem;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--foreground);
+  letter-spacing: -0.01em;
+}
+
+.walle-site-title .site-title img {
+  width: 1.25rem;
+  height: 1.25rem;
+}
+
+/* Starlight's stock menu button (below 50rem), drawn like the search button beside it. The
+   header keeps room for it at its end. */
+@media (max-width: 49.99rem) {
+  [data-has-sidebar] .page > .header {
+    padding-inline-end: calc(1.5rem + var(--sl-menu-button-size));
+  }
+}
+
+.sl-menu-button {
+  inset-inline-end: 1rem;
+  padding: 0.5rem;
+  color: var(--foreground);
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: none;
+}
+
+.sl-menu-button:hover {
+  background-color: var(--walle-hover);
+}
+
+/* alpha status pill */
+.walle-status {
+  display: inline-flex;
+  gap: 0.375rem;
+  align-items: center;
+  height: 1.375rem;
+  padding: 0 0.5rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  line-height: 1;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+  text-decoration: none;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  transition:
+    color 0.15s var(--walle-ease),
+    border-color 0.15s var(--walle-ease);
+}
+
+.walle-status:hover {
+  color: var(--foreground);
+  border-color: color-mix(in oklab, var(--walle-accent) 45%, var(--border));
+}
+
+.walle-status__dot {
+  width: 0.375rem;
+  height: 0.375rem;
+  background-color: var(--walle-accent);
+  border-radius: 50%;
+  box-shadow: 0 0 0 3px var(--walle-accent-soft);
+}
+
+.walle-status__sep {
+  margin-inline: 0.3em;
+  opacity: 0.55;
+}
+
+@media (max-width: 30rem) {
+  .walle-status__tag {
+    display: none;
+  }
+}
+
+/* section tabs */
+.walle-tabs {
+  display: none;
+}
+
+@media (min-width: 64rem) {
+  .walle-tabs {
+    display: flex;
+    gap: 1.5rem;
+    align-self: stretch;
+    margin-block: calc(-1 * var(--sl-nav-pad-y));
+  }
+}
+
+.walle-tabs a {
+  position: relative;
+  display: flex;
+  align-items: center;
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  text-decoration: none;
+  transition: color 0.15s var(--walle-ease);
+}
+
+.walle-tabs a:hover {
+  color: var(--foreground);
+}
+
+.walle-tabs a[aria-current] {
+  color: var(--foreground);
+}
+
+.walle-tabs a[aria-current]::after {
+  position: absolute;
+  inset-inline: 0;
+  bottom: -1px;
+  height: 2px;
+  content: "";
+  background-color: var(--walle-accent);
+  border-radius: 2px 2px 0 0;
+}
+
+.walle-tabs a:focus-visible {
+  outline-offset: -2px;
+}
+
+.walle-header__end {
+  gap: 1rem;
+  align-items: center;
+  min-width: 0;
+  margin-inline-start: auto;
+}
+
+.walle-header .right-group {
+  gap: 0.75rem;
+}
+
+.walle-header .social-icons {
+  gap: 0.75rem;
+}
+
+@media (max-width: 47.99rem) {
+  .walle-header .social-icons::after {
+    display: none;
+  }
+}
+
+.walle-header .social-icons a {
+  display: flex;
+  align-items: center;
+  color: var(--muted-foreground);
+}
+
+.walle-header .social-icons a:hover {
+  color: var(--foreground);
+}
+
+/* search: a bordered field with its ⌘K hint on wide screens, an icon button on narrow ones */
+site-search {
+  display: flex;
+  width: auto;
+}
+
+site-search::after,
+.walle-header .social-icons::after {
+  height: 1.25rem;
+  border-color: var(--border);
+}
+
+site-search > button[data-open-modal] {
+  gap: 0.5rem;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  padding: 0;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  transition:
+    border-color 0.15s var(--walle-ease),
+    color 0.15s var(--walle-ease);
+}
+
+site-search > button[data-open-modal]:hover {
+  color: var(--foreground);
+  border-color: color-mix(in oklab, var(--foreground) 22%, var(--border));
+}
+
+site-search > button[data-open-modal] svg {
+  display: block;
+  width: 1rem;
+  height: 1rem;
+}
+
+site-search > button[data-open-modal] > span {
+  display: none;
+}
+
+site-search::after {
+  display: none;
+}
+
+@media (min-width: 48rem) {
+  site-search::after {
+    display: block;
+  }
+
+  site-search > button[data-open-modal] {
+    justify-content: flex-start;
+    width: 16rem;
+    height: 2.125rem;
+    padding-inline: 0.625rem 0.375rem;
+    background-color: var(--code-background);
+  }
+
+  site-search > button[data-open-modal] > span {
+    display: block;
+    flex: 1;
+    font-size: 0.8125rem;
+    text-align: start;
+  }
+
+  site-search > button[data-open-modal] > kbd {
+    display: flex;
+    gap: 0.125rem;
+    padding: 0.125rem 0.375rem;
+    font-family: var(--sl-font);
+    font-size: 0.6875rem;
+    color: var(--muted-foreground);
+    background-color: var(--background);
+    border: 1px solid var(--border);
+    border-radius: calc(var(--radius) - 3px);
+  }
+}
+
+@media (min-width: 64rem) and (max-width: 80rem) {
+  site-search > button[data-open-modal] {
+    width: 12rem;
+  }
+}
+
+/* ---------- layout ---------- */
+
+[data-has-sidebar][data-has-toc] .main-pane {
+  max-width: 46rem;
+}
+
+/* Stock Starlight sidebar behaviour: a popover below 50rem, a column from 50rem. The theme hides
+   the sidebar below 64rem and draws its own one-level drawer instead. */
+nav.sidebar {
+  display: block;
+}
+
+.sidebar-pane {
+  top: var(--sl-nav-height);
+  height: calc(100svh - var(--sl-nav-height));
+}
+
+@media (max-width: 49.99rem) {
+  /* Back to the browser's popover rules (hidden until opened); the theme forces display: flex. */
+  .sidebar-pane {
+    display: revert;
+    background-color: var(--background);
+  }
+}
+
+@media (min-width: 50rem) {
+  [data-has-sidebar] .main-frame {
+    padding-inline-start: var(--sl-content-inline-start);
+  }
+}
+
+.sidebar-pane::after {
+  background: var(--border);
+}
+
+/* ---------- sidebar ---------- */
+
+.sidebar-content {
+  width: 100%;
+  padding-inline: 0.75rem 1rem;
+}
+
+@media (min-width: 50rem) {
+  .sidebar-content {
+    width: 16rem;
+  }
+}
+
+/* sidebar-topics' topic list: only where the header has no tabs. Its scoped styles colour the
+   current topic with the accent; these variables keep it neutral, like the sidebar's links. */
+.walle-sidebar-topics {
+  --sl-color-accent: var(--foreground);
+  --sl-color-accent-high: var(--foreground);
+  --sl-color-text-accent: var(--border);
+  --sl-color-text-invert: var(--foreground);
+  padding-top: 1.25rem;
+}
+
+:root .walle-sidebar-topics ul::after {
+  margin-top: 0.75rem;
+  border-color: var(--border);
+}
+
+:root .walle-sidebar-topics li + li {
+  margin-top: 1px;
+}
+
+:root .walle-sidebar-topics a {
+  gap: 0.625rem;
+  padding: 0.375rem 0.625rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  border-radius: calc(var(--radius) - 2px);
+}
+
+:root .walle-sidebar-topics a:hover {
+  color: var(--foreground);
+  background-color: var(--walle-hover);
+}
+
+:root .walle-sidebar-topics a.starlight-sidebar-topics-current {
+  color: var(--foreground);
+  background-color: var(--walle-active);
+}
+
+:root .walle-sidebar-topics a .starlight-sidebar-topics-icon {
+  border-color: var(--border);
+  border-radius: calc(var(--radius) - 3px);
+}
+
+@media (max-width: 63.99rem) {
+  :root .walle-sidebar-topics ~ * .container-sidebar-entry.first {
+    padding-top: 0;
+    margin-top: 1.25rem;
+  }
+}
+
+@media (min-width: 64rem) {
+  .walle-sidebar-topics {
+    display: none;
+  }
+}
+
+.sidebar-content .container-sidebar-entry {
+  padding: 0;
+  margin-top: 1.5rem;
+}
+
+.sidebar-content .container-sidebar-entry.first {
+  padding-top: 0;
+  margin-top: 1.75rem;
+}
+
+.sidebar-content .top-level > li:last-child {
+  padding-bottom: 2.5rem;
+}
+
+.sidebar-content .container-sidebar-entry .entry-title {
+  height: auto;
+  padding: 0 0.625rem 0.5rem;
+  font-size: 0.6875rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+/* nested groups (the API's tags) are a step quieter than top-level groups */
+.sidebar-content .container-group-link .container-sidebar-entry {
+  margin-top: 0.75rem;
+}
+
+.sidebar-content .container-group-link .entry-title {
+  font-size: 0.75rem;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.sidebar-content .container-group-link {
+  gap: 1px;
+}
+
+.sidebar-content a.entry-link {
+  width: 100%;
+  height: auto;
+  min-height: 1.875rem;
+  padding: 0.3125rem 0.625rem;
+  font-size: 0.8125rem;
+  font-weight: 400;
+  line-height: 1.3;
+  color: color-mix(in oklab, var(--foreground) 72%, var(--muted-foreground));
+  border-radius: calc(var(--radius) - 2px);
+}
+
+.sidebar-content a.entry-link:hover {
+  color: var(--foreground);
+  background-color: var(--walle-hover);
+}
+
+.sidebar-content a.entry-link[aria-current="page"] {
+  font-weight: 500;
+  color: var(--foreground);
+  background-color: var(--walle-active);
+}
+
+/* API operation ids in the sidebar */
+.sidebar-content .container-group-link .container-group-link a.entry-link {
+  font-family: var(--sl-font-mono);
+  font-size: 0.75rem;
+}
+
+/* nested groups get a guide line */
+.sidebar-content
+  .container-group-link
+  .container-sidebar-entry
+  .container-group-link {
+  padding-inline-start: 0.375rem;
+  margin-inline-start: 0.625rem;
+  border-inline-start: 1px solid var(--border);
+}
+
+/* starlight-openapi's method badges: monochrome, mono type */
+.sidebar-content .sl-badge {
+  margin-inline-start: auto;
+  font-family: var(--sl-font-mono);
+  font-size: 0.625rem;
+  color: var(--muted-foreground);
+  text-transform: uppercase;
+  background: transparent;
+  border: 1px solid var(--border);
+}
+
+/* ---------- page title ---------- */
+
+.walle-eyebrow {
+  margin: 0 0 0.625rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--walle-accent);
+  letter-spacing: 0.01em;
+}
+
+.walle-eyebrow + .page-title h1 {
+  font-size: 2rem;
+  line-height: 1.2;
+  letter-spacing: -0.025em;
+}
+
+.page-title {
+  padding-bottom: 1.75rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.page-title p.page-description {
+  max-width: 40rem;
+  font-size: 1.0625rem;
+  line-height: 1.6;
+  /* biome-ignore lint/suspicious/useBaseline: progressive enhancement; other browsers wrap normally */
+  text-wrap: pretty;
+}
+
+.page-title .copy-page-action,
+.page-title .nav-buttons a {
+  height: 2rem;
+  font-size: 0.8125rem;
+  color: var(--muted-foreground);
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  box-shadow: none;
+}
+
+.page-title .copy-page-action:hover,
+.page-title .nav-buttons a:hover {
+  color: var(--foreground);
+  background-color: var(--walle-hover);
+}
+
+@media (max-width: 40rem) {
+  .page-title div.docs-nav {
+    display: none;
+  }
+}
+
+.page-title .markdown-actions {
+  background: none;
+  border: 0;
+}
+
+/* ---------- content ---------- */
+
+.sl-markdown-content {
+  font-size: 0.9375rem;
+  line-height: 1.75;
+}
+
+.sl-markdown-content :is(h2, h3) {
+  letter-spacing: -0.015em;
+}
+
+.sl-markdown-content a:not([class]) {
+  font-weight: 500;
+  color: var(--walle-accent);
+  text-decoration-color: color-mix(
+    in oklab,
+    var(--walle-accent) 35%,
+    transparent
+  );
+  text-underline-offset: 0.2em;
+  transition: text-decoration-color 0.15s var(--walle-ease);
+}
+
+.sl-markdown-content a:not([class]):hover {
+  color: var(--walle-accent-strong);
+  text-decoration-color: currentColor;
+}
+
+.sl-markdown-content a:not([class]) code {
+  color: inherit;
+}
+
+.sl-markdown-content :not(pre) > code {
+  padding: 0.125rem 0.3125rem;
+  font-size: 0.85em;
+  background-color: var(--code-background);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) - 3px);
+}
+
+.sl-markdown-content table {
+  font-size: 0.875rem;
+}
+
+.sl-markdown-content :is(th, td) {
+  border-color: var(--border);
+}
+
+.sl-markdown-content img {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+/* ---------- code blocks ---------- */
+
+.expressive-code .frame.has-title:not(.is-terminal) .title,
+.expressive-code .frame.is-terminal .title {
+  font-family: var(--sl-font-mono);
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
+
+.sl-markdown-content
+  starlight-tabs:has(> [role="tabpanel"] > .expressive-code) {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.sl-markdown-content
+  starlight-tabs:has(> [role="tabpanel"] > .expressive-code)
+  .tablist-wrapper {
+  background-color: var(--code-titlebar);
+  border-radius: 0;
+  box-shadow: inset 0 -1px 0 var(--border);
+}
+
+.sl-markdown-content starlight-tabs .tab > [role="tab"] {
+  font-size: 0.8125rem;
+  color: var(--muted-foreground);
+  text-decoration: none;
+}
+
+.sl-markdown-content
+  starlight-tabs
+  .tab
+  > [role="tab"]:is(:hover, [aria-selected="true"]) {
+  color: var(--foreground);
+}
+
+.sl-markdown-content
+  starlight-tabs:has(> [role="tabpanel"] > .expressive-code)
+  .tab
+  > [role="tab"][aria-selected="true"] {
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.sl-markdown-content starlight-tabs [role="tabpanel"] > .expressive-code .frame,
+.sl-markdown-content starlight-tabs [role="tabpanel"] > .expressive-code pre {
+  border: 0;
+  border-radius: 0;
+}
+
+.sl-markdown-content
+  starlight-tabs:not(:has(> [role="tabpanel"] > .expressive-code))
+  .tab
+  > [role="tab"][aria-selected="true"] {
+  --sl-tab-color-border: var(--walle-accent);
+}
+
+/* ---------- callouts ---------- */
+
+.sl-markdown-content .starlight-aside {
+  --walle-tone: var(--walle-accent);
+  --aside-background: color-mix(
+    in oklab,
+    var(--walle-tone) 5%,
+    var(--background)
+  );
+  --aside-border: color-mix(in oklab, var(--walle-tone) 26%, var(--border));
+  --aside-title: color-mix(in oklab, var(--walle-tone) 80%, var(--foreground));
+  --aside-content: color-mix(
+    in oklab,
+    var(--foreground) 82%,
+    var(--muted-foreground)
+  );
+  padding: 0.75rem 1rem 0.8125rem;
+  border-radius: var(--radius);
+}
+
+.sl-markdown-content .starlight-aside--tip {
+  --walle-tone: var(--walle-ok);
+}
+
+.sl-markdown-content .starlight-aside--caution {
+  --walle-tone: var(--walle-warn);
+}
+
+.sl-markdown-content .starlight-aside--danger {
+  --walle-tone: var(--walle-bad);
+}
+
+.sl-markdown-content .starlight-aside__title {
+  gap: 0.5rem;
+  font-size: 0.8125rem;
+}
+
+.sl-markdown-content .starlight-aside__content {
+  line-height: 1.6;
+}
+
+.sl-markdown-content .starlight-aside__content a {
+  color: var(--aside-title);
+}
+
+/* ---------- table of contents ---------- */
+
+.right-sidebar {
+  top: var(--sl-nav-height);
+  height: calc(100svh - var(--sl-nav-height));
+}
+
+.right-sidebar-panel {
+  padding-top: 3rem;
+}
+
+starlight-toc h2 {
+  margin-bottom: 0.75rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+
+starlight-toc nav > ul {
+  border-inline-start: 1px solid var(--border);
+}
+
+:root starlight-toc nav a {
+  position: relative;
+  padding-block: 0.3125rem;
+  padding-inline: calc(0.875rem + 0.75rem * var(--depth)) 0.25rem;
+  font-size: 0.8125rem;
+  line-height: 1.35;
+  color: var(--muted-foreground);
+  transition: color 0.15s var(--walle-ease);
+}
+
+:root starlight-toc nav a:hover {
+  color: var(--foreground);
+}
+
+:root starlight-toc nav a[aria-current="true"] {
+  color: var(--foreground);
+}
+
+:root starlight-toc nav a[aria-current="true"]::before {
+  position: absolute;
+  inset-block: 0.25rem;
+  inset-inline-start: -1px;
+  width: 2px;
+  content: "";
+  background-color: var(--walle-accent);
+  border-radius: 2px;
+}
+
+/* ---------- footer ---------- */
+
+footer.sl-flex {
+  padding-top: 1.5rem;
+  margin-top: 1rem;
+  border-top: 1px solid var(--border);
+}
+
+footer .meta,
+footer .meta a {
+  font-size: 0.8125rem;
+  color: var(--muted-foreground);
+}
+
+.pagination-links a {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: none;
+}
+
+.pagination-links a:hover {
+  border-color: color-mix(in oklab, var(--foreground) 22%, var(--border));
+}
+
+/* ---------- landing ---------- */
+
+/* the brand motif: three stacked, offset bars */
+.walle-bars {
+  display: inline-grid;
+  flex: none;
+  gap: 2px;
+  width: 0.875rem;
+}
+
+.walle-bars i {
+  display: block;
+  width: 75%;
+  height: 3px;
+  background-color: var(--walle-accent);
+  border-radius: 1px;
+}
+
+.walle-bars i:nth-child(2) {
+  margin-inline-start: 12.5%;
+  opacity: 0.7;
+}
+
+.walle-bars i:nth-child(3) {
+  margin-inline-start: 25%;
+  opacity: 0.45;
+}
+
+[data-has-hero] .main-frame {
+  position: relative;
+  overflow-x: clip;
+  isolation: isolate;
+}
+
+/* a faint dot grid behind the hero only, starting below the header */
+[data-has-hero] .main-frame::before {
+  position: absolute;
+  inset: var(--sl-nav-height) 0 auto;
+  z-index: -1;
+  height: 34rem;
+  pointer-events: none;
+  content: "";
+  background-image: radial-gradient(
+    color-mix(in oklab, var(--foreground) 16%, transparent) 1px,
+    transparent 1px
+  );
+  background-position: center top;
+  background-size: 22px 22px;
+  mask-image: radial-gradient(
+    ellipse 70% 100% at 50% 0%,
+    #000 30%,
+    transparent 75%
+  );
+}
+
+[data-has-hero] .main-pane {
+  max-width: 68rem;
+  padding-inline: 1rem;
+}
+
+@media (min-width: 48rem) {
+  [data-has-hero] .main-pane {
+    padding-inline: 2rem;
+  }
+}
+
+.walle-hero {
+  max-width: 46rem;
+  padding-block: 3.5rem 1.5rem;
+}
+
+@media (min-width: 48rem) {
+  .walle-hero {
+    padding-block: 6rem 2.5rem;
+  }
+}
+
+/* topic links on hero pages (landing, 404), which have no sidebar or menu button; wide screens
+   show the same links as header tabs */
+.walle-hero__topics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0 0 1.75rem;
+}
+
+.walle-hero__topics a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
+  padding-inline: 1rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  text-decoration: none;
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+
+.walle-hero__topics a:hover {
+  color: var(--foreground);
+  background-color: var(--walle-hover);
+}
+
+.walle-hero__topics a[aria-current] {
+  color: var(--foreground);
+  background-color: var(--walle-active);
+}
+
+@media (min-width: 64rem) {
+  .walle-hero__topics {
+    display: none;
+  }
+}
+
+.walle-hero__eyebrow {
+  display: inline-flex;
+  gap: 0.5rem;
+  align-items: center;
+  padding: 0.25rem 0.75rem 0.25rem 0.625rem;
+  margin: 0 0 1.25rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+
+.walle-hero h1 {
+  margin: 0;
+  font-size: clamp(2.125rem, 6vw, 3.5rem);
+  font-weight: 600;
+  line-height: 1.06;
+  color: var(--foreground);
+  letter-spacing: -0.035em;
+  /* biome-ignore lint/suspicious/useBaseline: progressive enhancement; other browsers wrap normally */
+  text-wrap: balance;
+}
+
+.walle-hero__tagline {
+  max-width: 40rem;
+  margin: 1.25rem 0 0;
+  font-size: 1.0625rem;
+  line-height: 1.65;
+  color: var(--muted-foreground);
+  /* biome-ignore lint/suspicious/useBaseline: progressive enhancement; other browsers wrap normally */
+  text-wrap: pretty;
+}
+
+@media (min-width: 48rem) {
+  .walle-hero__tagline {
+    font-size: 1.125rem;
+  }
+}
+
+.walle-hero__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 2rem;
+}
+
+.walle-hero__actions .sl-link-button {
+  height: 2.5rem;
+  padding-inline: 1.125rem;
+  font-size: 0.875rem;
+  border-radius: var(--radius);
+}
+
+/* Primary: solid, the inverse of the page in either theme. Secondary: outlined. Set here rather
+   than through the theme's --primary tokens so the hierarchy cannot flip with a theme update. */
+.walle-hero__actions .sl-link-button.primary {
+  color: var(--background);
+  background-color: var(--foreground);
+  border: 1px solid var(--foreground);
+}
+
+.walle-hero__actions .sl-link-button.primary:hover {
+  color: var(--background);
+  background-color: color-mix(
+    in oklab,
+    var(--foreground) 85%,
+    var(--background)
+  );
+}
+
+.walle-hero__actions .sl-link-button.secondary {
+  color: var(--foreground);
+  background-color: transparent;
+  border: 1px solid var(--border);
+}
+
+.walle-hero__actions .sl-link-button.secondary:hover {
+  color: var(--foreground);
+  background-color: var(--walle-hover);
+  border-color: color-mix(in oklab, var(--foreground) 22%, var(--border));
+}
+
+[data-has-hero] .sl-markdown-content h2 {
+  margin-bottom: 0.5rem;
+  font-size: 1.125rem;
+  font-weight: 600;
+}
+
+[data-has-hero] .sl-markdown-content h2 + p {
+  font-size: 0.9375rem;
+  color: var(--muted-foreground);
+}
+
+.walle-section {
+  padding-block: 3rem;
+  border-top: 1px solid var(--border);
+}
+
+.walle-section > :first-child,
+.walle-split > div > :first-child {
+  margin-top: 0;
+}
+
+.walle-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.5rem;
+  align-items: start;
+}
+
+@media (min-width: 56rem) {
+  .walle-split {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    gap: 3.5rem;
+  }
+}
+
+.walle-split starlight-tabs {
+  margin: 0 !important;
+}
+
+[data-has-hero] footer.sl-flex,
+[data-has-hero] .sl-anchor-link {
+  display: none;
+}
+
+/* pipeline strip */
+.walle-pipeline {
+  margin: 1.5rem 0 0;
+}
+
+.walle-pipeline ol {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+@media (min-width: 48rem) {
+  .walle-pipeline ol {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 1.5rem;
+  }
+}
+
+.walle-pipeline__stage {
+  position: relative;
+  margin: 0;
+}
+
+.walle-pipeline__stage a {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  row-gap: 0.25rem;
+  column-gap: 0.625rem;
+  align-items: center;
+  height: 100%;
+  padding: 1rem 1.125rem 1.125rem;
+  color: inherit;
+  text-decoration: none;
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  transition:
+    border-color 0.15s var(--walle-ease),
+    background-color 0.15s var(--walle-ease);
+}
+
+.walle-pipeline__stage a:hover {
+  background-color: color-mix(
+    in oklab,
+    var(--walle-accent) 3%,
+    var(--background)
+  );
+  border-color: color-mix(in oklab, var(--walle-accent) 45%, var(--border));
+}
+
+.walle-pipeline__step {
+  grid-column: 1 / -1;
+  margin-bottom: 0.5rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+}
+
+.walle-pipeline__stage .walle-bars {
+  grid-row: 2;
+}
+
+.walle-pipeline__stage:not(.is-log) .walle-bars i {
+  background-color: var(--muted-foreground);
+}
+
+.walle-pipeline__name {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--foreground);
+}
+
+.walle-pipeline__detail {
+  grid-column: 1 / -1;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+}
+
+.walle-pipeline__stage.is-log a {
+  background-color: color-mix(
+    in oklab,
+    var(--walle-accent) 4%,
+    var(--background)
+  );
+  border-color: color-mix(in oklab, var(--walle-accent) 40%, var(--border));
+}
+
+/* connectors: a short vertical line on small screens, an arrow between columns on wide ones */
+.walle-pipeline__stage + .walle-pipeline__stage::before {
+  position: absolute;
+  inset-inline-start: 1.5rem;
+  top: -0.75rem;
+  width: 1px;
+  height: 0.75rem;
+  content: "";
+  background-color: var(--border);
+}
+
+@media (min-width: 48rem) {
+  .walle-pipeline__stage + .walle-pipeline__stage::before {
+    inset-inline-start: -1.5rem;
+    top: 50%;
+    width: 1.5rem;
+    height: 1px;
+    background-color: var(--muted-foreground);
+    opacity: 0.6;
+  }
+
+  .walle-pipeline__stage + .walle-pipeline__stage::after {
+    position: absolute;
+    inset-inline-start: -0.3125rem;
+    top: 50%;
+    width: 0.3125rem;
+    height: 0.3125rem;
+    content: "";
+    border-block-start: 1px solid var(--muted-foreground);
+    border-inline-end: 1px solid var(--muted-foreground);
+    rotate: 45deg;
+    translate: -1px -50%;
+  }
+}
+
+.walle-pipeline figcaption {
+  margin-top: 0.875rem;
+  font-size: 0.8125rem;
+  line-height: 1.55;
+  color: var(--muted-foreground);
+}
+
+/* icon cards: bordered, monochrome icons, the whole card is the link */
+.sl-markdown-content .card-grid {
+  gap: 0.75rem;
+}
+
+.sl-markdown-content .card {
+  position: relative;
+  padding: 1.25rem;
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  transition:
+    border-color 0.15s var(--walle-ease),
+    background-color 0.15s var(--walle-ease);
+}
+
+.sl-markdown-content .card:nth-child(n) {
+  --card-icon-background: transparent;
+}
+
+.sl-markdown-content .card:hover {
+  background-color: var(--code-background);
+  border-color: color-mix(in oklab, var(--foreground) 22%, var(--border));
+}
+
+.sl-markdown-content .card .icon {
+  padding: 0.4375rem;
+  color: var(--foreground);
+  border: 1px solid var(--border);
+}
+
+.sl-markdown-content .card:hover .icon {
+  color: var(--walle-accent);
+}
+
+.sl-markdown-content .card .title {
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+
+.sl-markdown-content .card .body {
+  font-size: 0.875rem;
+  line-height: 1.6;
+}
+
+.sl-markdown-content .card .body p {
+  margin: 0;
+}
+
+.sl-markdown-content .card .body a {
+  display: block;
+  width: fit-content;
+  margin-top: 0.625rem;
+  font-weight: 500;
+  color: var(--foreground);
+  text-decoration: none;
+}
+
+.sl-markdown-content .card .body a::after {
+  position: absolute;
+  inset: 0;
+  content: "";
+  border-radius: inherit;
+}
+
+.sl-markdown-content .card .body a::before {
+  color: var(--walle-accent);
+  content: "→ ";
+}
+
+/* ---------- motion ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
+/* ---------- API reference (starlight-openapi) ---------- */
+
+:root .sl-markdown-content div.sl-openapi-operation-method-badge {
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  color: var(--foreground);
+  letter-spacing: 0.04em;
+  background-color: var(--code-background);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) - 3px);
+}
+
+:root .sl-markdown-content div.sl-openapi-section-panel {
+  background-color: var(--code-background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+:root .sl-markdown-content .sl-openapi-example div.expressive-code .frame pre {
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) - 2px);
+}
+
+:root
+  .sl-markdown-content
+  .sl-openapi-content-picker-select
+  :is(select, .sl-openapi-content-picker-select-value) {
+  font-family: var(--sl-font-mono);
+  font-size: 0.75rem;
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) - 2px);
+}
+
+:root .sl-markdown-content div.sl-openapi-operation-description {
+  overflow: hidden;
+  border-color: var(--border);
+  border-radius: var(--radius);
+}
+
+:root
+  .sl-markdown-content
+  .sl-openapi-operation-description
+  :is(div, header).sl-openapi-operation-description-header {
+  background-color: var(--code-titlebar);
+  border-color: var(--border);
+}
+
+:root .sl-markdown-content div.sl-openapi-overview-navigation-link {
+  border-color: var(--border);
+  border-radius: var(--radius);
+  box-shadow: none;
+  transition:
+    border-color 0.15s var(--walle-ease),
+    background-color 0.15s var(--walle-ease);
+}
+
+:root .sl-markdown-content div.sl-openapi-overview-navigation-link:hover {
+  background-color: var(--code-background);
+  border-color: color-mix(in oklab, var(--foreground) 22%, var(--border));
+}
+
+/* schema type names (Array<object>, string): muted mono labels, not accent-coloured links */
+:root .sl-markdown-content .sl-openapi-type {
+  font-family: var(--sl-font-mono);
+  font-size: 0.8125em;
+  font-weight: 400;
+  color: var(--muted-foreground);
+}
+
+:root .sl-markdown-content .sl-openapi-examples-generated {
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  font-weight: 400;
+  color: var(--muted-foreground);
+}

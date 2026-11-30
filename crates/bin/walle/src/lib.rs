@@ -7,6 +7,7 @@ pub mod cli;
 pub mod config;
 pub mod describe;
 pub mod dlq;
+pub mod docs;
 pub mod health;
 pub mod heartbeat;
 pub mod janitor;

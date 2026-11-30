@@ -16,7 +16,7 @@ use serde::{Deserialize, Deserializer};
 use crate::auth::{Permission, Role};
 
 /// The management API listener.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ApiConfig {
     /// Default `127.0.0.1:8464`. Auth method `none` needs a loopback address.
@@ -63,13 +63,14 @@ fn default_listen() -> SocketAddr {
 }
 
 /// How callers authenticate, and what their groups grant.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     /// Tried in order. Default `[none]`; `none` must be alone. The environment variable
     /// `WALLE_API_AUTH` (comma-separated, non-empty) overrides it.
     #[serde(default = "default_methods")]
     pub methods: Vec<AuthMethod>,
+    /// Static bearer tokens, for the `tokens` method.
     #[serde(default)]
     pub tokens: Vec<TokenConfig>,
     #[serde(default)]
@@ -102,7 +103,9 @@ fn default_methods() -> Vec<AuthMethod> {
     vec![AuthMethod::None]
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthMethod {
     /// Every caller is an admin with `data:read`; loopback only.
@@ -167,7 +170,7 @@ impl<'de> Deserialize<'de> for Secret {
 
 /// OpenID Connect sign-in (D12): authorization code with PKCE against `issuer`, into a browser
 /// session.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OidcConfig {
     /// The provider's issuer; discovery reads `<issuer>/.well-known/openid-configuration`.
@@ -175,10 +178,12 @@ pub struct OidcConfig {
     /// (a trailing `/` included): discovery and the ID token's `iss` must match it byte for
     /// byte.
     pub issuer: String,
+    /// The client id registered at the provider.
     pub client_id: String,
     /// Makes walle a confidential client (`client_secret_basic`); normally
     /// `${WALLE_OIDC_CLIENT_SECRET}`. Without it walle is a public client.
     #[serde(default)]
+    #[schemars(with = "Option<String>")]
     pub client_secret: Option<Secret>,
     /// This walle's callback, as registered at the provider: its path is `/auth/callback`.
     pub redirect_url: url::Url,
@@ -203,8 +208,14 @@ pub struct OidcConfig {
     /// `<redirect_url origin>/signed-out`.
     #[serde(default)]
     pub post_logout_redirect_url: Option<url::Url>,
-    /// How often discovery and the signing keys are re-read. Default 1 h; at least 1 min.
-    #[serde(default = "default_refresh_interval", deserialize_with = "duration")]
+    /// How often discovery and the signing keys are re-read. Default 1 h; at least 1 min. A
+    /// humantime duration, e.g. `30s`.
+    #[serde(
+        default = "default_refresh_interval",
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
     pub refresh_interval: Duration,
     /// Accept plain `http` URLs on hosts that are not loopback (such as compose's Dex).
     #[serde(default)]
@@ -356,14 +367,16 @@ impl OidcConfig {
 }
 
 /// A static bearer token, `walle.<id>.<secret>`. `walle token create` makes one.
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TokenConfig {
     /// Matches `[a-z0-9][a-z0-9-]{0,62}`; unique.
     pub id: String,
     /// The Argon2id PHC string of the whole token. Never logged or printed.
     pub hash: String,
+    /// The role the token grants.
     pub role: Role,
+    /// Permissions granted on top of the role.
     #[serde(default)]
     pub permissions: Vec<Permission>,
 }
@@ -430,17 +443,29 @@ impl TokenConfig {
 
 /// The trusted reverse proxy (D8): its identity headers are believed only when the direct TCP
 /// peer is inside `trusted_cidrs`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyConfig {
-    /// The proxy's addresses; required and non-empty. IPv4-mapped IPv6 peers are matched as IPv4.
+    /// The proxy's addresses (CIDRs); required and non-empty. IPv4-mapped IPv6 peers are
+    /// matched as IPv4.
+    #[schemars(with = "Vec<String>")]
     pub trusted_cidrs: Vec<IpNet>,
     /// The header naming the user. Default `x-forwarded-user`.
-    #[serde(default = "default_user_header", deserialize_with = "user_header")]
+    #[serde(
+        default = "default_user_header",
+        deserialize_with = "user_header",
+        serialize_with = "ser_header_name"
+    )]
+    #[schemars(with = "String")]
     pub user_header: HeaderName,
     /// The header listing the user's groups; `null` turns groups off. Default
     /// `x-forwarded-groups`.
-    #[serde(default = "default_groups_header", deserialize_with = "groups_header")]
+    #[serde(
+        default = "default_groups_header",
+        deserialize_with = "groups_header",
+        serialize_with = "ser_optional_header_name"
+    )]
+    #[schemars(with = "Option<String>")]
     pub groups_header: Option<HeaderName>,
     /// Splits the groups header. Default `,`.
     #[serde(default = "default_groups_separator")]
@@ -461,6 +486,25 @@ fn default_groups_header() -> Option<HeaderName> {
 
 fn default_groups_separator() -> String {
     ",".into()
+}
+
+/// The schema `default` of a header name field.
+fn ser_header_name<S: serde::Serializer>(
+    name: &HeaderName,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(name.as_str())
+}
+
+/// The schema `default` of an optional header name field.
+fn ser_optional_header_name<S: serde::Serializer>(
+    name: &Option<HeaderName>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match name {
+        Some(name) => ser_header_name(name, serializer),
+        None => serializer.serialize_none(),
+    }
 }
 
 /// `text`, lowercased, as a header name; the error names `field`.
@@ -547,14 +591,16 @@ fn ipv4_mapped(net: &IpNet) -> Option<Ipv4Net> {
 }
 
 /// Cross-origin access (D22); off by default.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CorsConfig {
     /// Browser origins (`scheme://host[:port]`, as a browser sends them) that may call the API:
     /// methods GET and POST, request headers `authorization` and `content-type`, no
     /// credentials. Empty, the default, means no CORS. `*` is refused. These origins also pass
-    /// the request guard's `Origin` check (see [`crate::guard`]).
+    /// the request guard's `Origin` check.
+    // The guard: [`crate::guard`].
     #[serde(default, deserialize_with = "origins")]
+    #[schemars(with = "Vec<String>")]
     pub allowed_origins: Vec<HeaderValue>,
 }
 
@@ -609,7 +655,7 @@ impl CorsConfig {
 }
 
 /// The web UI served beside the API.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct UiConfig {
     /// Serve the UI. Default true; off (or a build without the `ui` feature) answers every
@@ -646,19 +692,31 @@ impl UiConfig {
 }
 
 /// Browser sessions (D9), stored in the system DB (`walle.sessions`).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SessionConfig {
     /// Encrypts the session cookie (and the OIDC sign-in cookie). Required; normally
     /// `${WALLE_API_SESSION_KEY}`. Every instance behind one URL must share it, and changing it
-    /// signs everyone out. `walle session-key` prints a new one.
+    /// signs everyone out. `walle session-key` prints a new one. Base64 of at least 64 bytes.
+    #[schemars(with = "String")]
     pub key: SessionKey,
-    /// A session ends after this long without a request. Default 1 h.
-    #[serde(default = "default_idle_timeout", deserialize_with = "duration")]
+    /// A session ends after this long without a request. Default 1 h. A humantime duration,
+    /// e.g. `30s`.
+    #[serde(
+        default = "default_idle_timeout",
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
     pub idle_timeout: Duration,
     /// A session ends this long after sign-in, however active. Default 12 h; at least
-    /// `idle_timeout`.
-    #[serde(default = "default_max_age", deserialize_with = "duration")]
+    /// `idle_timeout`. A humantime duration, e.g. `30s`.
+    #[serde(
+        default = "default_max_age",
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
     pub max_age: Duration,
     /// Whether the cookie is `Secure` (and named `__Host-walle_session`). Default: automatic,
     /// off only when the listener is plain HTTP on a loopback address (D10).
@@ -753,7 +811,7 @@ impl<'de> Deserialize<'de> for SessionKey {
 }
 
 /// In-process TLS (D23). The certificate is read once, at startup: restart to rotate it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     /// The PEM certificate chain, leaf first.
@@ -763,7 +821,7 @@ pub struct TlsConfig {
 }
 
 /// Request rate limits (D21). Beyond either, the API answers `429` with `Retry-After`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct RateLimitConfig {
     /// Mutations per principal subject; at least 1.
@@ -786,13 +844,17 @@ impl Default for RateLimitConfig {
 }
 
 /// Live tail streams.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct TailConfig {
     /// Concurrent streams per process.
     pub max_streams: usize,
-    /// A stream closes after this long.
-    #[serde(deserialize_with = "duration")]
+    /// A stream closes after this long. A humantime duration, e.g. `30s`.
+    #[serde(
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
     pub max_duration: Duration,
     /// Changes buffered per stream before a slow client starts losing them; at least 1. The hub
     /// reads the log at most this many entries at a time (500 at most), so a buffer smaller
@@ -811,11 +873,16 @@ impl Default for TailConfig {
 }
 
 /// The audit log.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct AuditConfig {
-    /// Rows older than this are pruned, hourly. Default 90 days; at least 1 day.
-    #[serde(deserialize_with = "duration")]
+    /// Rows older than this are pruned, hourly. Default 90 days; at least 1 day. A humantime
+    /// duration, e.g. `30s`.
+    #[serde(
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
     pub retention: Duration,
 }
 
@@ -1430,24 +1497,25 @@ mod tests {
         assert_eq!(config.audit.retention, AuditConfig::MIN_RETENTION);
     }
 
-    /// The README's reference `api` section parses into [`ApiConfig`], so every key it shows
-    /// exists (each struct rejects unknown keys). The block is the first fenced `yaml` block
-    /// after the heading [`README_HEADING`], and it holds one top-level key, `api`. Its `${ENV}`
-    /// references are left as they are: parsing checks the keys, not the values.
+    /// The docs site's reference `api` section ([`DOCS_PAGE`]) parses into [`ApiConfig`], so
+    /// every key it shows exists (each struct rejects unknown keys). The block is the first
+    /// fenced `yaml` block after the heading [`DOCS_HEADING`], and it holds one top-level key,
+    /// `api`. Its `${ENV}` references are left as they are: parsing checks the keys, not the
+    /// values.
     #[test]
-    fn readme_api_keys_exist() {
+    fn docs_api_keys_exist() {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Section {
             api: ApiConfig,
         }
-        let readme = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"),
+        let page = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(DOCS_PAGE),
         )
         .unwrap();
-        let block: String = readme
+        let block: String = page
             .lines()
-            .skip_while(|l| *l != README_HEADING)
+            .skip_while(|l| *l != DOCS_HEADING)
             .skip_while(|l| *l != "```yaml")
             .skip(1)
             .take_while(|l| *l != "```")
@@ -1455,7 +1523,7 @@ mod tests {
             .collect();
         assert!(
             block.starts_with("api:"),
-            "no api block after {README_HEADING:?}"
+            "no api block after {DOCS_HEADING:?}"
         );
         let api = serde_saphyr::from_str::<Section>(&block)
             .map_err(|e| e.to_string())
@@ -1799,8 +1867,10 @@ mod tests {
         assert!(!config.session_cookie_secure());
     }
 
-    /// The README heading [`readme_api_keys_exist`] looks under.
-    const README_HEADING: &str = "### The `api` section";
+    /// The docs page [`docs_api_keys_exist`] reads, relative to this crate.
+    const DOCS_PAGE: &str = "../../site/src/content/docs/operations/api-and-tokens.md";
+    /// The heading [`docs_api_keys_exist`] looks under.
+    const DOCS_HEADING: &str = "## The `api` section";
 
     #[test]
     fn unknown_key_is_rejected() {

@@ -1,0 +1,53 @@
+name: Bug report
+description: Something in walle does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Do not report vulnerabilities here: use the repository's
+        **Security** tab → **Report a vulnerability** (see SECURITY.md).
+        Remove passwords, tokens, keys and connection strings from everything you paste.
+  - type: input
+    id: version
+    attributes:
+      label: walle version
+      description: The output of `walle --version`, or the image tag and digest.
+      placeholder: walle 0.1.0-alpha.1 / ghcr.io/walle-io/walle:edge@sha256:…
+    validations:
+      required: true
+  - type: input
+    id: roles
+    attributes:
+      label: Roles
+      description: The `--roles` each walle process runs (default `all`).
+      placeholder: all / reader,worker / api
+    validations:
+      required: true
+  - type: input
+    id: postgres
+    attributes:
+      label: Postgres version
+      description: The source Postgres and the system DB, if they differ, and where they run.
+      placeholder: 17.6 (source and system DB), managed
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Configuration excerpt
+      description: The relevant part of your config, with secrets removed.
+      render: yaml
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The relevant walle log lines, with secrets removed.
+      render: text

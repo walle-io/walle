@@ -10,3 +10,4 @@ bench/results*
 !licenses/*.md
 ui/node_modules
 ui/dist
+site

@@ -1,0 +1,257 @@
+---
+title: Known limitations
+description: What walle does not do yet, and the edge cases to know before running it.
+---
+
+walle is an early prerelease. These are the limitations known today, grouped by area.
+
+## Running walle
+
+- **Run walle under a restart policy** (systemd, Kubernetes, ...). A fatal sink error does not
+  stop the process: the change is parked as dead (see
+  [Delivery](/walle/concepts/delivery/#dead-changes)). walle still exits non-zero on log or
+  fencing errors rather than limping on, and etl's retry budget for a failing table does not
+  reset within a process.
+- **Upgrading across the log's fencing change needs every walle process that writes to the
+  system DB stopped first.** Older binaries fence appends with a row lock that newer ones no
+  longer take, so a failover between an old and a new binary could let a stale append commit
+  after the new epoch was recorded. Stop all of them, then start the new version.
+- **Wakeups across processes are best effort.** An append's wakeup `NOTIFY` is sent after its
+  commit, by a separate connection, and coalesces several partitions into one payload
+  (`"3,7,12"`). The batch is already durable at that point, but a `NOTIFY` can be lost: if walle
+  crashes between the commit and the `NOTIFY`, if the append is cancelled after its commit, on a
+  clean shutdown with notifications still queued, or if that connection fails. Workers in other
+  processes then see the batch at their next fallback poll, up to 1 s later. Workers of older
+  binaries understand only single-partition payloads and fall back to that poll for lists, so
+  mixed versions work but wake more slowly.
+- **`max_in_flight_batches` above 1 delays acknowledgements.** The slot advances only past a
+  batch once it and every earlier batch are durable, so with N in flight up to N batches are
+  read but not yet acknowledged, and the slot's confirmed position (and `walle.source.slot.lag`)
+  trails further behind the stream. After a crash or a failed append those batches are re-read
+  from the slot and replayed (the log drops the ones it already holds). The default `1` has no
+  such staleness.
+- **Exported traces are not masked.** Every log line walle writes is masked (an interpolated
+  `${NAME}` value, or a literal `api.session.key`, shows as its reference), but spans leave over
+  OTLP without passing through that writer. The span fields walle sets (`pipeline`, `changes`,
+  `source`, `events`, `partition`, and the API's `http.*`, `url.path` without its query,
+  `request_id`) hold no error text. A `tracing` event logged inside a span, though, is exported
+  as a span event with its fields, and walle's own crates log sink and source errors that way
+  (`error = %e` inside `walle.deliver`, `walle.source.batch`, `http.request`). Those texts can
+  quote an interpolated value that the log line would have masked. Send traces only to a
+  collector you trust with that, or keep `telemetry.traces.sample_ratio` at 0.
+
+## Log retention and backlog limits
+
+See [Retention and backlog limits](/walle/concepts/retention/).
+
+- **`discard: block` stops every source.** Partitions are shared, so a pipeline over a `block`
+  limit holds every reader and backfill, not only its own source's, and their WAL is retained on
+  each source until it is fixed. Per-source log namespaces would let it stop one source; that is a
+  log-layout change that is not built.
+- **A backlog counts every source's entries**, and a discard counts them before the pipeline's
+  filters, so a limit and a `skipped` range overstate what the pipeline would have delivered.
+- **Retention waits for the slowest group.** `keep` trims only the leading run of batches older
+  than it, so one young batch early in a partition holds back the older ones behind it. A paused
+  pipeline, and an orphan until `log.orphan_grace` passes, hold retention; an orphan never blocks,
+  so under `block` the log grows past the limits until it is forgotten.
+- **`walle.log_discards` is never pruned.** Under sustained `discard: old` it grows by about one
+  row per partition per janitor tick (the `floor_raised` ranges) plus the workers' `skipped`
+  rows, and a pipeline's `discarded` total in the status is summed from its `skipped` rows on
+  every read.
+- **Retention costs WAL**: about 15 to 19 % more than the appends alone on the system DB in a
+  measurement. It matters most when the system DB shares a cluster with a source.
+- **The 2 % telemetry gate and the retention benchmark are inconclusive** on a loaded host; a
+  quiet machine or CI runner is needed to settle them.
+
+## Postgres sources
+
+See [Postgres](/walle/sources/postgres/).
+
+- **Adding a table to the publication needs a restart.** Changes to a table added while walle runs
+  are lost until walle restarts; restart walle before writing to the new table.
+- **A publication must not include walle's own tables** (schemas `walle` and `etl`); walle refuses
+  to start if it does, e.g. `FOR ALL TABLES` when the system DB is the source DB.
+- **TRUNCATE is not ordered with row changes on other partitions.** Order holds per primary key;
+  a TRUNCATE has no key, lands in one partition for its table, and may arrive before or after
+  earlier row changes of that table that live in other partitions.
+- **A primary-key-changing UPDATE loses the old key.** The change carries the new key only (the
+  old row is in `before` only under `REPLICA IDENTITY FULL`) and is ordered with the new key's
+  changes, so a receiver keyed on the primary key does not see the old key go away.
+- **A source whose positions go backwards loses changes silently.** The log drops replayed
+  changes by source position: per reader and partition it remembers the last position appended
+  and skips any change at or below it. After a point-in-time restore or a standby promotion of
+  the source, or with the source id repointed at another cluster, new changes can sit below that
+  position and are all skipped. walle logs a warning (`append skipped changes ... as replayed`, at
+  most once a minute per reader and partition) with the stored position and the first skipped
+  one; a few skips right after a restart are normal, a steady stream is not. To start over from
+  the source's new positions, stop walle and run
+  `DELETE FROM walle.writer_positions WHERE writer = 'reader:<source_id>';` in the system DB.
+
+### DDL on a published table
+
+At every start the reader decodes each table with the union of its current columns and every
+schema version that changes still unacknowledged on the slot were written with, so changes from
+before a `DROP COLUMN` or `RENAME COLUMN` keep their old columns. When the slot has nothing
+pending (its `confirmed_flush_lsn` has reached the current WAL position) the union is the current
+columns alone. "Pending" counts any WAL after the slot's confirmed position, including the DDL's
+own, so DDL run while walle is stopped always leaves something pending.
+
+- Adding or renaming a column while walle runs restarts the reader inside the process (a few
+  seconds of added latency); a second such restart within 60 s exits walle instead, for its
+  restart policy. Nothing is lost when one DDL statement separates the pending changes from the
+  current catalog; several can stop the reader (next item).
+- **Several DDL statements on one table inside one unacknowledged window can stop the reader
+  permanently.** The union knows only the column sets the reader has decoded (registered) and
+  the current catalog. When pending changes carry a column name in neither, the reader stops
+  with an error naming the unknown columns. Examples: a column added, written to and dropped
+  again before the reader decodes those writes; a rename chain `a` → `b` → `c` with writes in
+  between; the swap `ADD a_new; RENAME a TO a_old; RENAME a_new TO a; DROP a_old`. Neither a
+  restart nor `walle schemas forget` helps. The only remedy is to drop the replication slot
+  named in the error and start over, which loses the changes still in the slot. To avoid it,
+  run multi-statement DDL with walle caught up and writes to the table stopped, or let the
+  reader catch up between statements. (A schema change and its revert, A → B → A, is handled:
+  the registry records the latest sighting of each column set.)
+- After a column's type changes, its values decode as `text` (pre-change and new ones alike)
+  for as long as a schema version with the old type can still replay at a reader start; the
+  first start after that uses the new type again. Changing a type while walle runs does not
+  restart the reader: values decode with the type seeded at its start until the next start.
+- A type change and its revert (e.g. `int4` → `int8` → `int4`) while older changes are still
+  pending can crash-loop the reader: the version seen while the column was `int8` is
+  registered as `text` by the fallback, which records no type, so the reader seeds the column
+  as `int4` again and pending values written as `int8` that overflow `int4` fail to decode at
+  every start. The remedy is again to drop the slot and start over.
+- A column dropped and re-added under the same name is refused at a reader start while
+  anything is pending: the reader stops with an error naming the table and column. Make such
+  DDL with the procedure under
+  [Forgetting a table's schema history](/walle/sources/postgres/#forgetting-a-tables-schema-history).
+  Done while walle runs (also a rename swap inside one transaction) it is **not detected**: etl
+  matches columns by name, so values decode in the column order seeded at the reader's start,
+  possibly into the wrong columns, until the next start. etl logs the WARN "relation message does
+  not match the stored table schema" when that happens; watch for it.
+
+## Backfills
+
+- _Primary key required._ A table without one cannot be backfilled; its backfill fails.
+- _`read` is a state, not an event._ A backfilled row has `op: read` and `origin.kind:
+  backfill`: the row as the chunk's snapshot saw it, with no `before` and no `txn`. It may
+  repeat a state the stream already delivered, so a sink should upsert it rather than treat
+  it as an insert.
+- _Duplicates after a redo._ Delivery is at-least-once: when a chunk is redone (the reader
+  restarted, the chunk was abandoned or its append failed) its rows are sent again from the
+  last durable cursor, carrying the same state or a newer one.
+- _Unchanged TOAST values._ As for streaming, an update that leaves a TOASTed column unchanged
+  carries NULL for it (and leaves it out of `changed`). A sink that replaces whole rows
+  overwrites the value a backfill copied; merge by `changed` instead.
+- _An evicted key gets only what the stream carries._ A row whose key changed in the stream
+  while its chunk waited is dropped from the chunk (`evicted`); the backfill does not read it
+  again. Under the default replica identity, an update that leaves a TOASTed column unchanged
+  carries NULL for it, so if such an update evicted the key, the sink never receives that
+  column's value from the backfill (only from a later update that changes it). Use `REPLICA
+  IDENTITY FULL` on such tables, or start another backfill of the affected keys.
+- _Idle sources._ A chunk waits until the stream has passed its snapshot; on a source without
+  traffic only a keepalive moves that, which comes after some WAL activity (walle's own log
+  writes count when the system DB shares the cluster: about 0.2 s per chunk in the tests). On
+  a cluster with no WAL at all, a chunk waits for the next write or keepalive.
+- _Long-running transactions stall backfills._ A transaction that was already running when
+  the reader's backfills became active makes every chunk whose snapshot it is still in abandon
+  itself (`walle.backfill.chunks{outcome="abandoned",reason="history_gap"}`) and retry, with a
+  backoff doubling to 30 s, until it ends. Transaction ids are cluster-wide, so this includes
+  transactions in other databases of the source's cluster (and walle's own, normally short,
+  when the system DB shares it). The same holds for prepared (two-phase) transactions and for
+  sessions left idle in a transaction that holds an xid, anywhere in the cluster: until they are
+  committed, rolled back or ended, chunks keep abandoning. Watch
+  `walle.backfill.chunks{outcome="abandoned",reason="history_gap"}` growing while
+  `walle.backfill.rows` stands still, and look for them in `pg_prepared_xacts` and in
+  `pg_stat_activity` (`state = 'idle in transaction'`, `backend_xid` set).
+- _Only the source's reader copies._ Backfills run in the process that has the `reader` role
+  for their source; `walle backfill start` only records the request. Without a running reader
+  a backfill stays pending.
+- _Upgrade workers first._ Workers older than backfills cannot decode the `op: read` rows a
+  backfill writes into the log. When readers and workers run as separate processes, upgrade
+  every worker before any reader, or at least before starting a backfill or enabling
+  `initial_snapshot`.
+- _Tables without a primary key are skipped by the initial snapshot._ They cannot be backfilled
+  (see above), so `initial_snapshot: true` creates no backfill for them and the reader logs a
+  warning naming them.
+- _Initial snapshot twice._ `initial_snapshot: true` on a source and on one of its pipelines
+  copies every table twice to that pipeline (two backfills).
+- _The initial snapshot is taken once, even if empty._ Starting with the flag while the
+  publication holds no table records the flag as done: tables published later are not copied.
+  Use `walle backfill start` for them.
+
+## Filtering and routing
+
+See [Filtering and routing](/walle/concepts/routing/).
+
+- Table names containing a `.` cannot be matched by `tables` globs (the `.` separates schema
+  and table).
+- Expressions are not type-checked at startup (a wrong result type or a missing column is found
+  when a change reaches it, and goes through `on_transform_error`).
+- A misspelled name in a column rule's `exclude` delivers the column it was meant to hide.
+- A route that depends on row values can send one key's changes to different targets, and their
+  order across targets is not kept.
+- A webhook batch that routes to several paths is posted as several requests; if one fails, the
+  batch is retried and the requests before it can be delivered again.
+
+## Kafka sink
+
+See [Kafka](/walle/sinks/kafka/).
+
+- Under `exactly_once`, sink outages block a partition instead of being parked per key (see
+  [Exactly once](/walle/sinks/kafka/#exactly-once)).
+- A later change of a key whose earlier change failed can reach Kafka twice (record-level
+  errors, or a fatal idempotent-producer state): once before and once after the earlier one's
+  redelivery. Consumers drop duplicates by `walle-idempotency-key`.
+- No AWS MSK IAM and no GSSAPI (Kerberos) authentication.
+- A change whose rendered topic name breaks Kafka's rule goes to the dead-letter queue.
+- Values are JSON only (no Avro, Protobuf or schema registry), and keys are walle's opaque
+  binary encoding.
+
+## NATS sink
+
+See [NATS](/walle/sinks/nats/).
+
+- _walle never creates a stream._ Create it first (the compose demo does, with the `nats` CLI).
+  Until a stream binds the subject, publishes fail as retryable and are parked.
+- _Under `exactly_once`, losing the marker to stream retention_ (`max_age`, `max_msgs`,
+  `max_bytes` with `discard: old`, or a purge) makes the next open report no commit, and the
+  changes of at most one batch can be stored twice.
+- _A publish permission violation is retryable_, not fatal: the server's reply cannot be tied to
+  one change, so walle retries the batch and logs the server's error.
+- _A hot key costs round trips:_ one key's changes in a batch are published one at a time.
+- _`at_most_once` can still reorder._ A publish whose ack timed out may be sent by the client
+  after a reconnect and land behind a later change of its key.
+- _No core-NATS fire-and-forget mode_, no `ws://` or `wss://` servers, and no escaping of
+  illegal names in subjects (a CEL `route.subject` can encode them).
+
+## Management API
+
+- _The config is per instance._ Each process serves the API from its own YAML: tokens, roles
+  and limits can differ between instances, and nothing reconciles them.
+  [`GET /api/v1/instances`](/walle/reference/api/operations/list_instances/) shows each instance's
+  config digest and whether it matches, so drift is visible, not prevented. Config changes need a
+  restart (no config CRUD yet).
+- _Rate limits and tail limits are per process_, so N instances allow N times the rate and N
+  times `max_streams`.
+- _No tail resume._ A live tail starts at the log's end and ignores `Last-Event-ID`; a client that
+  reconnects misses what was written meanwhile, and `dropped` in `event: lagged` is an upper
+  bound, not an exact count.
+- _Pause needs every worker upgraded._ Workers older than the API ignore pauses and keep
+  delivering; upgrade all of them before relying on pause.
+- _A long pause grows the system DB without a bound_; nothing limits the log.
+
+## Web UI and OIDC sign-in
+
+- _No back-channel logout._ Signing out at the identity provider does not end walle's session;
+  it ends at the idle timeout (1 h), the maximum age (12 h) or on sign-out in walle.
+- _No refresh tokens._ A session is never extended past `api.session.max_age`, and walle does
+  not ask the provider again whether the user is still allowed: a group change at the provider
+  applies at the next sign-in.
+- _Root only._ The UI must be served at the root of a host, not under a sub-path.
+- _One session key, no key ring._ Changing `api.session.key` signs everyone out, and every
+  instance behind one URL must share the key.
+- _A replayed sign-in flow cookie is stopped only by the provider's single-use authorization
+  code._ walle keeps no memory of used flows.
+- _The ID token sits in the session row_ (`walle.sessions`, for the logout hint) _and in the
+  provider's logout URL_ as `id_token_hint`, which can reach the provider's access logs. Treat
+  the system DB and those logs as holding session-grade secrets.

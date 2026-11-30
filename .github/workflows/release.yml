@@ -2,6 +2,8 @@ name: release
 
 # Alpha releases: binary tarballs (linux amd64/arm64, macOS arm64) and a multi-arch GHCR image.
 # The GitHub release stays a draft and the GHCR package stays private; the owner publishes both.
+# edge.yml publishes the continuous :edge image with the same build, scan, push-by-digest, merge
+# and sign steps; keep the two files in step.
 on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+*']
@@ -324,6 +326,72 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: docker buildx imagetools inspect "$GHCR_IMAGE:$VERSION"
+
+  # Public repositories only, as in edge.yml: GitHub artifact attestations need a public repository
+  # on this plan, and keyless signing writes the repository and commit to the public Rekor log.
+  # toJSON keeps the gate fail-safe: in expressions a missing `private` (null) == false is true.
+  sign:
+    needs: [version, image]
+    if: ${{ needs.version.outputs.publish == 'true' && toJSON(github.event.repository.private) == 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v4
+      - name: Resolve the version's manifest digest
+        id: digest
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          digest=$(docker buildx imagetools inspect "$GHCR_IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::cannot resolve the digest of $GHCR_IMAGE:$VERSION (got '$digest')"
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.GHCR_IMAGE }}
+          subject-digest: ${{ steps.digest.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      # The GitHub SBOM attestation lists the linux/amd64 image; each platform's own BuildKit SBOM
+      # is attached to the image as well.
+      - name: Generate the SBOM
+        uses: anchore/sbom-action@v0
+        env:
+          SYFT_PLATFORM: linux/amd64
+        with:
+          image: ${{ env.GHCR_IMAGE }}@${{ steps.digest.outputs.digest }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-release-assets: false
+      # actions/attest in SBOM mode (actions/attest-sbom is deprecated).
+      - name: Attest the SBOM
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.GHCR_IMAGE }}
+          subject-digest: ${{ steps.digest.outputs.digest }}
+          sbom-path: sbom.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - uses: sigstore/cosign-installer@v4.1.4
+      - name: Sign with cosign (keyless)
+        env:
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: cosign sign --yes --recursive "$GHCR_IMAGE@$DIGEST"
 
   release:
     needs: [version, linux, macos, image]

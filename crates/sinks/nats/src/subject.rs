@@ -285,7 +285,7 @@ mod tests {
     #[test]
     fn key_token_golden() {
         let token = key_token(&change("main", 1, 7));
-        assert_eq!(token, "7yagnwrz22leygm6wpnd23rmiq");
+        assert_eq!(token, "7yagnwrz22leygm6wpnd23rmiq"); // gitleaks:allow
         assert_eq!(token.len(), 26);
         assert!(
             token

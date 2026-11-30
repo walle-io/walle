@@ -3417,8 +3417,8 @@ async fn e2e_backfill_under_concurrent_writes_keeps_per_key_order() {
 /// The tables of the tests that need the backfill manager active (its xid history's floor set)
 /// before a source transaction starts: a throttled backfill of `other` keeps it active. A
 /// transaction that is already running when the manager activates is below the floor, and every
-/// chunk whose snapshot it is in abandons itself (`history_gap`) until it ends: see README,
-/// Known limitations.
+/// chunk whose snapshot it is in abandons itself (`history_gap`) until it ends: see the docs
+/// site's Known limitations (Backfills).
 fn activator_ddl(versioned_rows: i64) -> String {
     format!(
         "create table versioned(id int primary key, version int not null); \
@@ -5546,7 +5546,7 @@ mod nats {
                 vec!["cdc.>"]
             };
             let opts = StreamOpts {
-                // The README's recommendation: redelivery of a retried change stays inside it.
+                // The docs' recommendation (NATS sink page): redelivery of a retried change stays inside it.
                 duplicate_window: Duration::from_secs(600),
                 allow_atomic: setup.allow_atomic.unwrap_or(exactly_once),
                 ..StreamOpts::default()

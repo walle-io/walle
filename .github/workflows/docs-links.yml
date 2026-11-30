@@ -1,0 +1,68 @@
+name: docs-links
+
+# Weekly full link check of the built docs site, external links included (D10). It opens no issue
+# and gates nothing: a dead external link fails only this run. PRs check internal links offline in
+# ci.yml's docs job.
+
+on:
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # The repository's own GitHub links 404 while it is private, so the check waits for the flip. A
+  # scheduled event's payload has no repository field, so ask the API.
+  visibility:
+    runs-on: ubuntu-latest
+    outputs:
+      private: ${{ steps.v.outputs.private }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          private="$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)"
+          echo "repository.private=$private"
+          echo "private=$private" >> "$GITHUB_OUTPUT"
+          if [ "$private" != false ]; then
+            echo "::notice::Repository is private: external link check skipped"
+          fi
+
+  links:
+    needs: visibility
+    if: ${{ needs.visibility.outputs.private == 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: site/package.json
+      - name: Install dependencies
+        working-directory: site
+        run: bun install --frozen-lockfile
+      - name: build
+        working-directory: site
+        run: bun --bun run build
+      # Same internal-link mapping as ci.yml; the site's own absolute URLs (canonical links) map to
+      # the built files too, so they pass before the first deploy. The 404 page is 404.html, not a
+      # directory; lychee remaps before it excludes, so the exclusion names the remapped file form.
+      # Edit links need a GitHub login.
+      - name: All links
+        uses: lycheeverse/lychee-action@v2
+        with:
+          lycheeVersion: v0.24.2
+          args: >-
+            --no-progress --index-files index.html --max-retries 3
+            --root-dir ${{ github.workspace }}/site/dist
+            --remap '^(file://.*/site/dist)/walle(/|$) ${1}/'
+            --remap '^https://walle-io\.github\.io/walle(/|$) file://${{ github.workspace }}/site/dist/'
+            --exclude '^http://localhost'
+            --exclude '/site/dist/404/$'
+            --exclude '^https://github\.com/walle-io/walle/edit/'
+            'site/dist/**/*.html'

@@ -378,8 +378,8 @@ fn unreconstructable_schema(err: &EtlError, slot: &str) -> SourceError {
          changes from before them were unacknowledged), so the reader cannot reconstruct the \
          column set those changes were written with. Restarting does not help, nor does \
          `walle schemas forget`. To recover, drop the replication slot {slot:?} and start over; \
-         the changes still in the slot are lost. See the README, \"Known limitations\", DDL on a \
-         published table. etl pipeline: {err}"
+         the changes still in the slot are lost. See \"Known limitations\", DDL on a published \
+         table: https://walle-io.github.io/walle/limitations/#ddl-on-a-published-table. etl pipeline: {err}"
     ))
 }
 

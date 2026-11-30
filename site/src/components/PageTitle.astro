@@ -1,0 +1,25 @@
+---
+// The theme's title block (H1, description, "Copy page", prev/next), with an eyebrow above it:
+// the sidebar group that holds the current page, or the current topic's label.
+
+import type { StarlightRouteData } from "@astrojs/starlight/route-data";
+import BlackPageTitle from "starlight-theme-black/overrides/PageTitle.astro";
+
+type Entry = StarlightRouteData["sidebar"][number];
+
+const holds = (entry: Entry): boolean =>
+  entry.type === "link" ? entry.isCurrent : entry.entries.some(holds);
+
+const { sidebar } = Astro.locals.starlightRoute;
+const group = sidebar.find((entry) => entry.type === "group" && holds(entry));
+const topic = Astro.locals.starlightSidebarTopics?.topics.find(
+  (t) => t.isCurrent
+);
+const label = group?.label ?? topic?.label;
+// No eyebrow that only repeats the H1 (the Changelog page sits in a "Changelog" group).
+const { title } = Astro.locals.starlightRoute.entry.data;
+const eyebrow = label && label !== title ? label : undefined;
+---
+
+{eyebrow && <p class="walle-eyebrow">{eyebrow}</p>}
+<BlackPageTitle />

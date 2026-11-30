@@ -47,7 +47,11 @@ pub enum LogFormat {
 }
 
 #[derive(clap::Parser, Debug)]
-#[command(name = "walle", version, about = "Scalable change data capture")]
+#[command(
+    name = "walle",
+    version,
+    about = "Postgres change data capture to webhooks, Kafka and NATS"
+)]
 pub struct Cli {
     /// Comma-separated roles to run.
     #[arg(

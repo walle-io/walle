@@ -1,0 +1,37 @@
+# gitleaks configuration for `just secrets` and the `secrets` jobs of ci.yml and secrets.yml.
+# The audit (D-entry A1) found 13 findings in the full history, every one of them a test fixture,
+# a documented demo value or a golden test string. Each is allowlisted here as narrowly as possible,
+# so a real secret anywhere else, including a new file in these directories' siblings, still fails.
+#
+# Inline `gitleaks:allow` comments only help the current files, and the scan reads every commit, so
+# the history findings need the entries below. The two golden test lines carry the comment as well.
+
+title = "walle"
+
+[extend]
+useDefault = true
+
+# Test-only credentials checked in as fixtures. Their READMEs say so.
+[[allowlists]]
+description = "Test-only NATS operator, account and user JWTs, .creds and TLS keys"
+paths = ['''^crates/testkit/fixtures/nats/''']
+
+[[allowlists]]
+description = "Test-only RSA keys of the OIDC tests"
+paths = ['''^crates/api/tests/fixtures/oidc-test-rsa(-rotated)?\.pem$''']
+
+# Exact values, matched against the secret and anchored, so a different token never matches.
+[[allowlists]]
+description = "Documented demo values and golden test strings"
+regexTarget = "secret"
+regexes = [
+  # The public demo API token of the compose quickstart; its hash is the compose default.
+  '''^walle\.demo\.IWtyXh4SvBHwnR30IMlx7XLTHglNqbkFr2MzmNYmyeQ$''',
+  # The idempotency_key in the webhook payload examples (README in history, docs site now).
+  '''^3be738d67db0037a66d822c3ef322f4e$''',
+  # key_token_golden in crates/sinks/nats/src/subject.rs.
+  '''^7yagnwrz22leygm6wpnd23rmiq$''',
+  # The made-up values of the CEL redaction test in crates/transform/src/cel.rs (SECRET and the
+  # underscored variant checked next to it).
+  '''^tok[-_]SECRET[-_]123$''',
+]

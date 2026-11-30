@@ -114,3 +114,30 @@ fn put_value(buf: &mut BytesMut, value: &Value) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A JSON key value is encoded as its compact text with keys sorted at every level. That text
+    /// comes from serde_json, so this pins it: serde_json's `preserve_order` feature (insertion
+    /// order) would change these bytes and so reshuffle partitions.
+    #[test]
+    fn json_value_golden_bytes() {
+        let mut buf = BytesMut::new();
+        put_value(
+            &mut buf,
+            &Value::Json(serde_json::json!({ "b": 1, "aa": { "d": 1, "c": 2 } })),
+        );
+        let text = br#"{"aa":{"c":2,"d":1},"b":1}"#;
+        let mut expected = vec![0x07];
+        expected.extend_from_slice(&u32::try_from(text.len()).unwrap().to_le_bytes());
+        expected.extend_from_slice(text);
+        assert_eq!(buf.as_ref(), expected.as_slice());
+        let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "071a0000007b226161223a7b2263223a322c2264223a317d2c2262223a317d"
+        );
+    }
+}

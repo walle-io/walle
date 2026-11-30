@@ -7,21 +7,28 @@ use serde::{Deserialize, Deserializer};
 use crate::TelemetryError;
 
 /// The whole `telemetry:` block. Omitted from the config, everything is off.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TelemetryConfig {
+    /// The `service.name` resource attribute of exported metrics and traces.
     #[serde(default = "default_service_name")]
     pub service_name: String,
     /// Omitted: no OTLP export.
     #[serde(default)]
     pub otlp: Option<OtlpConfig>,
+    /// Trace sampling.
     #[serde(default)]
     pub traces: TraceConfig,
     /// Feeds `GET /metrics` on the admin listener. Default: off.
     #[serde(default)]
     pub prometheus: bool,
-    /// Period of the gauge sampler (slot and log lag).
-    #[serde(default = "default_sample_interval", deserialize_with = "duration")]
+    /// Period of the gauge sampler (slot and log lag). A humantime duration, e.g. `30s`.
+    #[serde(
+        default = "default_sample_interval",
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
     pub sample_interval: Duration,
 }
 
@@ -73,15 +80,23 @@ impl TelemetryConfig {
     }
 }
 
-/// `Debug` shows the endpoint without its userinfo and query (they can hold credentials).
-#[derive(Clone, PartialEq, Deserialize)]
+/// OTLP export of metrics and traces.
+// `Debug` shows the endpoint without its userinfo and query (they can hold credentials).
+#[derive(Clone, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OtlpConfig {
+    /// The collector's URL: `http://` or `https://`.
     pub endpoint: String,
+    /// The OTLP transport.
     #[serde(default)]
     pub protocol: OtlpProtocol,
-    /// Metrics push interval.
-    #[serde(default = "default_export_interval", deserialize_with = "duration")]
+    /// Metrics push interval. A humantime duration, e.g. `30s`.
+    #[serde(
+        default = "default_export_interval",
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
     pub export_interval: Duration,
 }
 
@@ -113,16 +128,20 @@ fn redact_endpoint(endpoint: &str) -> String {
 }
 
 /// OTLP transport.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum OtlpProtocol {
+    /// gRPC.
     #[default]
     Grpc,
     /// HTTP with protobuf bodies.
     Http,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// `telemetry.traces`: trace sampling.
+#[derive(Debug, Clone, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TraceConfig {
     /// Fraction of root spans sampled, within [0, 1]. Above 0 requires `otlp`.

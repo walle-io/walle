@@ -45,7 +45,7 @@
 //! Older walle binaries fenced by upserting the row and holding it to commit. Their upsert does
 //! not wait for this version's shared advisory holders, so with old and new binaries writing for
 //! one writer a stale append could commit after the new epoch was recorded: an upgrade across
-//! this change needs all of a source's writers stopped first (README, Known limitations).
+//! this change needs all of a source's writers stopped first (docs site, Known limitations).
 //!
 //! **Lock order.** An append locks, in this order and only these: (0) its writer's advisory lock,
 //! shared, (1) its partition's `log_heads` row, (2) its `(writer, partition)` `writer_positions`
@@ -938,7 +938,8 @@ impl LogStore for PgLog {
                 first_skipped = %position_text(&skipped.first),
                 "append skipped changes at or below the writer's stored position as replayed; \
                  if the source's positions went backwards (point-in-time restore, standby \
-                 promotion, another cluster), these changes are lost: see README, Known limitations"
+                 promotion, another cluster), these changes are lost: see the Known limitations, \
+                 https://walle-io.github.io/walle/limitations/#postgres-sources"
             );
         }
         let (kept, Some((position, keys))) = (replay.kept, replay.state) else {

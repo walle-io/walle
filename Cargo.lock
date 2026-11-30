@@ -4222,8 +4222,22 @@ checksum = "ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e"
 dependencies = [
  "dyn-clone",
  "ref-cast",
+ "schemars_derive",
  "serde",
  "serde_json",
+ "url",
+]
+
+[[package]]
+name = "schemars_derive"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1c3a92094fa7d61aa124645844facb6b554dfc797136d0f5fd1f890e2bffc69"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde_derive_internals",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4336,6 +4350,17 @@ name = "serde_derive"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_derive_internals"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f852137cce035d6a4df67ccce505ff6b3e9fd3a10e3e52b24dc71e650bb1a9bd"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5700,6 +5725,7 @@ dependencies = [
  "opentelemetry",
  "percent-encoding",
  "reqwest",
+ "schemars 1.2.3",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -5750,6 +5776,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rustls",
+ "schemars 1.2.3",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -5811,7 +5838,9 @@ dependencies = [
  "blake3",
  "bytes",
  "futures",
+ "humantime",
  "proptest",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5848,6 +5877,7 @@ dependencies = [
  "bytes",
  "futures",
  "rdkafka",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "tokio",
@@ -5871,6 +5901,7 @@ dependencies = [
  "nkeys",
  "opentelemetry",
  "rustls",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "tokio",
@@ -5888,6 +5919,7 @@ name = "walle-sink-stdout"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "schemars 1.2.3",
  "serde_json",
  "tokio",
  "walle-core",
@@ -5901,6 +5933,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "reqwest",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "tokio",
@@ -5952,6 +5985,7 @@ dependencies = [
  "opentelemetry_sdk",
  "prometheus",
  "reqwest",
+ "schemars 1.2.3",
  "serde",
  "serde-saphyr",
  "thiserror 2.0.21",
@@ -5987,6 +6021,7 @@ dependencies = [
  "bytes",
  "cel",
  "chrono",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

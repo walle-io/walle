@@ -358,10 +358,14 @@ function exited(child: ChildProcess): Promise<void> {
 }
 
 /**
- * Starts the stack of `mode` and waits until walle answers `/readyz` on its admin listener.
+ * Starts the stack of `mode` and waits until walle answers `/readyz` on its admin listener. walle
+ * runs `e2e/configs/<config>.yaml` (default: the mode's own), which may use the mode's variables.
  * `stop()` ends walle (SIGTERM, then SIGKILL after 30 s) and removes the containers.
  */
-export async function startStack(mode: Mode): Promise<Stack> {
+export async function startStack(
+  mode: Mode,
+  config: string = mode
+): Promise<Stack> {
   mkdirSync(RESULTS_DIR, { recursive: true });
   const [apiPort, adminPort, dexPort] = await Promise.all([
     freePort(),
@@ -430,11 +434,11 @@ export async function startStack(mode: Mode): Promise<Stack> {
       dex = { alice: ALICE, bob: BOB, issuer: started.issuer };
     }
 
-    const logPath = join(RESULTS_DIR, `walle-${mode}.log`);
+    const logPath = join(RESULTS_DIR, `walle-${config}.log`);
     const log = openSync(logPath, "w");
     walle = spawn(
       WALLE_BIN,
-      ["--config", join(UI_DIR, "e2e/configs", `${mode}.yaml`)],
+      ["--config", join(UI_DIR, "e2e/configs", `${config}.yaml`)],
       { cwd: UI_DIR, env, stdio: ["ignore", log, log] }
     );
     closeSync(log);

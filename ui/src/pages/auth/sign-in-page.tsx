@@ -17,7 +17,8 @@ import { Button } from "../../components/ui/button";
 import { Card } from "../../components/ui/card";
 import { Skeleton } from "../../components/ui/skeleton";
 
-const README_SESSIONS = 'see "Sessions, cookies and CSRF" in the walle README';
+const DOCS_SESSIONS =
+  'see "Sessions, cookies and CSRF" in the walle documentation (https://walle-io.github.io/walle/operations/web-ui/)';
 
 const REFUSALS = {
   idp_unavailable:
@@ -29,12 +30,12 @@ const REFUSALS = {
 } as const;
 
 /** The token was accepted, but the follow-up `/me` had no session: the cookie was dropped. */
-const COOKIE_DROPPED = `Signed in, but the browser did not keep the session cookie. Is a Secure cookie being sent over plain HTTP? For the cookie rules, ${README_SESSIONS}.`;
+const COOKIE_DROPPED = `Signed in, but the browser did not keep the session cookie. Is a Secure cookie being sent over plain HTTP? For the cookie rules, ${DOCS_SESSIONS}.`;
 
 const UNAVAILABLE = {
   disabled:
     "Token sign-in is turned off in this walle (api.ui.token_sign_in). Ask whoever runs walle how to sign in.",
-  no_session: `Token sign-in needs an api.session section in the walle config; ${README_SESSIONS}.`,
+  no_session: `Token sign-in needs an api.session section in the walle config; ${DOCS_SESSIONS}.`,
 } as const;
 
 function tokenError(error: unknown): string {

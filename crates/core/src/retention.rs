@@ -281,7 +281,9 @@ pub trait LogRetention: Send + Sync {
 
 /// What a pipeline does when its backlog reaches a limit (D6, D9). walle never discards new
 /// changes, so there is no `new`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum BacklogDiscard {
     /// Stop every reader until the backlog is under its limits.

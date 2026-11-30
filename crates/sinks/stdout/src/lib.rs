@@ -98,6 +98,15 @@ impl SinkFactory for StdoutSinkFactory {
         }
     }
 
+    /// `null` or `{}`: the sink takes no options.
+    fn config_schema(&self, _generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "The stdout sink takes no options: omit `config`, or write `{}`.",
+            "type": ["object", "null"],
+            "additionalProperties": false,
+        })
+    }
+
     fn build(&self, config: serde_json::Value) -> Result<Box<dyn Sink>, SinkError> {
         match &config {
             serde_json::Value::Null => {}

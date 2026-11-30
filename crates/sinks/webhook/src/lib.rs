@@ -32,12 +32,16 @@ const ERROR_BODY_LIMIT: usize = 512;
 const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 const TRACEPARENT_HEADER: &str = "traceparent";
 
-#[derive(Debug, Clone, Deserialize)]
+/// `sink.config` of a `kind: webhook` sink: one HTTP POST per delivered batch.
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WebhookConfig {
+    /// The `http` or `https` URL batches are posted to; a route's `path` is appended to it.
     pub url: String,
+    /// Headers sent with every request.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Request timeout; greater than 0.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
 }
@@ -314,6 +318,10 @@ impl SinkFactory for WebhookSinkFactory {
             // One POST per batch: all messages succeed or fail together.
             per_message_outcome: false,
         }
+    }
+
+    fn config_schema(&self, generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        generator.subschema_for::<WebhookConfig>()
     }
 
     fn route_fields(&self) -> &'static [RouteField] {

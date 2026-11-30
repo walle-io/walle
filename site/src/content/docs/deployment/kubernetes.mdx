@@ -1,0 +1,106 @@
+---
+title: Kubernetes
+description: Example manifests for running walle on Kubernetes, and what each part is for.
+sidebar:
+  order: 3
+---
+
+import { Code } from "@astrojs/starlight/components";
+import configmap from "../../../../examples/k8s/configmap.yaml?raw";
+import deployment from "../../../../examples/k8s/deployment.yaml?raw";
+import secret from "../../../../examples/k8s/secret.example.yaml?raw";
+import service from "../../../../examples/k8s/service.yaml?raw";
+
+The repository holds example manifests in
+[`site/examples/k8s/`](https://github.com/walle-io/walle/tree/main/site/examples/k8s): one
+Deployment running every role in a single replica, its config in a ConfigMap, its secrets in a
+Secret, and a Service for the management API and web UI. CI validates them with `kubeconform
+-strict`. They are a starting point: change the image tag, the config and the secrets for your
+cluster.
+
+```bash
+kubectl create secret generic walle \
+  --from-literal=system-db='postgres://…' --from-literal=source-db='postgres://…' \
+  --from-literal=api-token-ops-hash='$argon2id$…' --from-literal=api-session-key='…'
+kubectl apply -f configmap.yaml -f deployment.yaml -f service.yaml
+```
+
+Before applying, prepare the databases as the [installation](/walle/getting-started/installation/#what-the-databases-need)
+page describes, and check the config with [`walle check --connect`](/walle/reference/cli/#walle-check),
+for example from the same image in a one-off pod.
+
+## The config
+
+The ConfigMap holds `walle.yaml`, mounted read-only at `/etc/walle` (the image's `WALLE_CONFIG`
+is `/etc/walle/walle.yaml`). Every secret in it is a `${NAME}` reference to an environment
+variable, so the ConfigMap itself holds none. The [configuration reference](/walle/reference/configuration/)
+lists every key.
+
+<Code code={configmap} lang="yaml" title="configmap.yaml" />
+
+The management API listens on every interface of the pod, so it must authenticate: here one
+bearer token (see [API and tokens](/walle/operations/api-and-tokens/#tokens)). `api.session`
+enables the web UI's token sign-in. Its cookie is `Secure` automatically on a non-loopback
+listener, so serve the UI over HTTPS, for example through an Ingress that terminates TLS (see
+[Sessions, cookies and CSRF](/walle/operations/web-ui/#sessions-cookies-and-csrf)).
+
+## The secrets
+
+The Secret holds the database URLs, the token's Argon2id hash (from
+[`walle token create`](/walle/reference/cli/#walle-token-create)) and the session key (from
+[`walle session-key`](/walle/reference/cli/#walle-session-key)). The example file holds
+placeholders only: create the real Secret from your secret manager, not from a committed file.
+
+<Code code={secret} lang="yaml" title="secret.example.yaml" />
+
+## The Deployment
+
+<Code code={deployment} lang="yaml" title="deployment.yaml" />
+
+- **One replica, `Recreate`.** Run one replica and replace it, never overlap: two processes for
+  the same source must not run at the same time. A rolling update would briefly run two.
+- **Grace period.** `terminationGracePeriodSeconds: 40` stays above
+  [`shutdown_timeout`](/walle/reference/configuration/#shutdown_timeout) (default 25 s), so a
+  graceful stop finishes its batch before the kubelet kills the pod. Raise both together.
+- **Probes on the admin port.** `livenessProbe` is `/livez` and `readinessProbe` is `/readyz`, on
+  the `admin` port `9464`. `/readyz` is `503` while starting and once a stop begins, and while a
+  reader's replication stream is down; `/livez` stays `200` while the process runs. See
+  [Ports and probes](/walle/deployment/docker/#ports-and-probes).
+- **Non-root, read-only.** The pod runs as uid `65532` (the image's user) with `runAsNonRoot`, a
+  read-only root filesystem, no privilege escalation and no capabilities. Its state lives in the
+  system DB; the compose demo runs it read-only too.
+- **Secrets through the environment.** Each `${NAME}` in the config comes from a `secretKeyRef`.
+- **Migrations.** The config keeps the default `system_db_migrations: auto`, so the pod applies
+  pending system DB migrations when it starts. To run them as a separate step instead, run
+  `walle migrate` as a Job (or an init container) and set `WALLE_SYSTEM_DB_MIGRATIONS=verify` on
+  the Deployment, so the pod refuses to start until it has run. See
+  [Migrations](/walle/operations/migrations/).
+
+## The Service
+
+<Code code={service} lang="yaml" title="service.yaml" />
+
+The Service exposes only the `api` port `8464`, the management API and the web UI. The admin port
+is not authenticated, so no Service exposes it: Prometheus scrapes the pod directly (see
+[Monitoring](/walle/operations/monitoring/#admin-listener-and-prometheus)). Put TLS in front of the
+Service, with an Ingress or a reverse proxy; walle can also serve TLS itself with
+[`api.tls`](/walle/reference/configuration/#apitls).
+
+## Splitting roles
+
+Every walle process runs the roles `--roles` names (default `all`): `reader`, `worker`,
+`backfiller`, `api` and `ui` (see [Architecture](/walle/concepts/architecture/#roles)). The
+example runs them all in one replica, which is the layout to start with.
+
+- **The API scales on its own.** `--roles=api` runs only the management API. It reads the system
+  DB and never connects to a source, so it can run as a separate Deployment with several replicas
+  behind one Service. Each API process answers from the system DB, so every replica serves the
+  same status and operations. Give every replica the same `api.session.key` (a session made by one
+  is read by the others) and the same config; rate limits and live tail limits are per process.
+- **Readers and workers: start with one replica.** A replication slot allows one active reader,
+  and two processes for the same source must not run at the same time. Under `delivery: exactly_once`,
+  run at most one walle instance per pipeline (see
+  [Overlapping instances](/walle/sinks/kafka/#overlapping-instances-of-one-pipeline)). Start with
+  them in one Deployment with `replicas: 1` and `Recreate`.
+- **Pool sizes.** Every process counts against the system DB's `max_connections`; see
+  [Tuning](/walle/operations/tuning/) for how many connections each role opens.

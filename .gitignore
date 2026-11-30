@@ -4,3 +4,6 @@
 /ui/node_modules
 /ui/dist
 /ui/test-results
+/site/node_modules
+/site/dist
+/site/.astro

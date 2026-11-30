@@ -1,3 +1,7 @@
+> This is walle's design log, written while building it: decisions, measurements and handoff
+> notes between work sessions, kept as history. User documentation is at
+> https://walle-io.github.io/walle/.
+
 # Handoff: walle — open-source Sequin replacement (Rust CDC platform)
 
 You are continuing a design conversation from a chat session. Nothing has been coded yet —

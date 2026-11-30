@@ -1,0 +1,47 @@
+# The docs screenshots (screenshots.spec.ts, `just screenshots`; ui/e2e/stack.ts fills the WALLE_E2E_*
+# variables of the `tokens` mode). A pipeline `orders` to the stdout sink; a pipeline `failing`
+# whose webhook sink cannot be reached, so its changes are parked dead; and a pipeline `capped`
+# whose backlog is bounded to a few entries with `discard: old`, so a pause past it records
+# discards.
+system_db: ${WALLE_E2E_SYSTEM_DB}
+system_db_migrations: auto
+log: { partitions: 4 }
+admin: { listen: "127.0.0.1:${WALLE_E2E_ADMIN_PORT}" }
+sources:
+  - id: main
+    kind: postgres
+    connection: ${WALLE_E2E_SOURCE_DB}
+    publication: walle_pub
+    # Slow enough that a backfill of the seeded rows is still running when it is shot.
+    backfill: { chunk_size: 100, max_rows_per_second: 50 }
+pipelines:
+  - id: orders
+    source: main
+    sink: { kind: stdout }
+  - id: failing
+    source: main
+    sink:
+      {
+        kind: webhook,
+        delivery: at_least_once,
+        config: { url: "http://127.0.0.1:1/hook" },
+      }
+    on_failure:
+      retry: { initial: 100ms, max: 1s, max_attempts: 1 }
+  - id: capped
+    source: main
+    sink: { kind: stdout }
+    backlog: { max_messages: 10, discard: old }
+api:
+  listen: "127.0.0.1:${WALLE_E2E_API_PORT}"
+  auth:
+    methods: [ tokens ]
+    tokens:
+      - {
+          id: operator,
+          hash: "${WALLE_E2E_TOKEN_OPERATOR_HASH}",
+          role: operator,
+          permissions: [ "data:read" ],
+        }
+  session:
+    key: "${WALLE_E2E_SESSION_KEY}"

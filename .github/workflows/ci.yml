@@ -115,6 +115,102 @@ jobs:
           path: ui/test-results
           if-no-files-found: ignore
 
+  # The docs site (site/): lint, script tests, config schema, README coverage, the build on the bun
+  # runtime with node off PATH, internal links, the Kubernetes examples and the changelog config.
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The release banner reads tags; the README coverage check reads a53b8cd.
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: site/package.json
+      - name: Install dependencies
+        working-directory: site
+        run: bun install --frozen-lockfile
+      - name: lint
+        working-directory: site
+        run: bun run lint
+      - name: Script tests
+        working-directory: site
+        run: bun test scripts
+      - name: Config schema accepts the shipped configs
+        working-directory: site
+        run: bun run validate:schema
+      - name: README coverage
+        working-directory: site
+        run: bun scripts/readme-coverage.ts
+      - name: Every docs build runs on bun
+        run: site/scripts/no-node-build.sh
+      # Astro rejects the runner's node (D1); with node off PATH a build that fell back to it fails.
+      - name: build (no node on PATH)
+        working-directory: site
+        run: |
+          bare="$(dirname "$(command -v bun)"):/usr/bin:/bin"
+          if env PATH="$bare" sh -c 'command -v node'; then
+            echo "::error::node is still on the stripped PATH"
+            exit 1
+          fi
+          env PATH="$bare" bun --bun run build
+      # Internal links of the built site, served under /walle/ as on Pages (Review Focus 2).
+      # External links are checked weekly by docs-links.yml, never on PRs (D10).
+      - name: Internal links
+        uses: lycheeverse/lychee-action@v2
+        with:
+          lycheeVersion: v0.24.2
+          args: >-
+            --no-progress --offline --index-files index.html
+            --root-dir ${{ github.workspace }}/site/dist
+            --remap '^(file://.*/site/dist)/walle(/|$) ${1}/'
+            'site/dist/**/*.html'
+      - name: Kubernetes examples
+        run: >-
+          docker run --rm -v "$PWD/site/examples/k8s:/m:ro"
+          ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e
+          -strict -summary /m
+      # Freshness is not checked (D9): unreleased entries would fail every PR.
+      - name: Changelog config parses
+        run: >-
+          docker run --rm -v "$PWD:/app" -w /app
+          orhunp/git-cliff:2.14.2@sha256:1e696a381a1b0366bb6ccbb6bd4e50e73473fda88eab3a757b95e0d0d66c9531
+          --unreleased --output /dev/null
+
+  # gitleaks over the commits this event adds, with .gitleaks.toml. The full history is scanned
+  # weekly by secrets.yml. Run from the pinned image, never gitleaks-action, which needs a paid
+  # license for organization accounts. `just secrets` uses the same image; keep both in step. This
+  # job's name is the required check (D18).
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITLEAKS_IMAGE: zricethezav/gitleaks:v8.28.0@sha256:cdbb7c955abce02001a9f6c9f602fb195b7fadc1e812065883f695d1eeaba854
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: gitleaks
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            range="origin/${BASE_REF}..HEAD"
+          elif git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            range="${BEFORE}..${SHA}"
+          else
+            # A new branch (before is all zeros) or a force-push that dropped the old tip.
+            range="-1 ${SHA}"
+          fi
+          echo "scanning: $range"
+          docker run --rm -v "$PWD:/repo:ro" \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
+            "$GITLEAKS_IMAGE" git /repo --log-opts="$range" --redact --config /repo/.gitleaks.toml
+
   msrv:
     runs-on: ubuntu-latest
     steps:

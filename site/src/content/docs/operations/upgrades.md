@@ -1,0 +1,60 @@
+---
+title: Upgrades
+description: Exit codes, restarts, and the notes for upgrading across specific walle versions.
+sidebar:
+  order: 8
+---
+
+Every upgrade follows the procedure under
+[System DB migrations](/walle/operations/migrations/#upgrading-to-a-new-version): stop every walle
+process, back up the system DB, apply the migrations, start the new version. This page collects
+what the process reports when it stops, and the notes for specific versions.
+
+## Exit codes
+
+| Exit code | When                                                                                                                                                                                           |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`       | a graceful stop finished: SIGTERM or SIGINT, `/readyz` turned `503`, readers and workers finished their current batch                                                                          |
+| `1`       | the stop was not done within [`shutdown_timeout`](/walle/reference/configuration/#shutdown_timeout) (top-level, default `25s`, `1s` to `10min`), counted from the signal; walle logs one error |
+| `130`     | a second SIGTERM or SIGINT, which exits at once                                                                                                                                                |
+
+Nothing is lost either way: unacknowledged changes are redelivered on the next start. Keep the
+orchestrator's grace period (for example Kubernetes `terminationGracePeriodSeconds`, or compose's
+`stop_grace_period`) above `shutdown_timeout`.
+
+walle also exits non-zero on log or fencing errors rather than limping on, so run it under a
+restart policy (see [Known limitations](/walle/limitations/#running-walle)).
+
+## Mixed versions
+
+- **Pause needs every worker upgraded.** Workers older than the release that added pausing ignore
+  pauses and keep delivering, and they write no heartbeat, so the pipeline status cannot show
+  them. Upgrade every worker before relying on [pause](/walle/operations/api-and-tokens/#pausing-a-pipeline).
+- **The log's fencing change needs every process stopped first.** See
+  [Known limitations](/walle/limitations/#running-walle).
+
+## Upgrading to a version with retention
+
+Migration `0015_log_retention` adds the byte accounting and the retention tables (see
+[Retention and backlog limits](/walle/concepts/retention/)).
+
+- It **backfills `log_batches.start_byte` in one transaction**, which rewrites every row of the
+  heap, O(rows). The heap is small (payloads are TOASTed), but with a large log run the migration
+  in a maintenance window (`walle migrate`).
+- **Restart every instance after migrating.** A binary from before 0015 that is still running
+  fails its appends on the `NOT NULL` `start_byte` column. Follow the stop-everything procedure
+  under [System DB migrations](/walle/operations/migrations/#upgrading-to-a-new-version).
+- A system DB that grew without retention is trimmed by the janitor's first ticks in bounded
+  steps (`batch` batches per partition per tick), so the first minutes after the upgrade show
+  heavy deletes and `VACUUM` work. A pipeline that was lagging by more than its default
+  `max_bytes` (10 GiB) is blocked from the start: raise its limit, or set `discard: old`, in the
+  config you deploy.
+- **After `walle migrate` and before starting, run
+  [`walle log status`](/walle/reference/cli/#walle-log-status).** It lists every consumer group
+  with its backlog and flags the ones in no config: groups left behind by pipelines you removed
+  before this version. Forget those with
+  [`walle log forget-group <id>`](/walle/reference/cli/#walle-log-forget-group). An orphaned group
+  never blocks a reader, but it holds retention (the log keeps everything it has not read) until
+  it is forgotten, automatically after `log.orphan_grace` (24 h by default) or by hand.
+- An older `worker`-only process still running reports no pipelines (see the upgrade note under
+  [Orphaned groups](/walle/concepts/retention/#orphaned-groups)).

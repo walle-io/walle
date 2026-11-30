@@ -1,0 +1,28 @@
+---
+// Starlight's site title (logo and name), followed by the alpha status pill. The theme's version
+// adds its own mobile drawer, which Starlight's stock menu button and sidebar replace here.
+// The build sets WALLE_RELEASE to the newest `v*` tag, or `none` (scripts/release-banner.ts).
+import Default from "@astrojs/starlight/components/SiteTitle.astro";
+
+const release = import.meta.env.WALLE_RELEASE;
+const tag = release && release !== "none" ? release : undefined;
+const summary = `walle is alpha. These docs track main. ${tag ? `Latest release: ${tag}.` : "No release yet."}`;
+---
+
+<div class="walle-site-title">
+  <Default />
+  <a
+    class="walle-status"
+    data-pagefind-ignore
+    href="/walle/limitations/"
+    title={summary}
+  >
+    <span aria-hidden="true" class="walle-status__dot"></span>
+    <span class="sr-only">{summary}</span>
+    <span aria-hidden="true"
+      >alpha<span class="walle-status__tag"
+        ><span class="walle-status__sep">·</span>{tag ?? "tracks main"}</span
+      ></span
+    >
+  </a>
+</div>

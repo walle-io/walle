@@ -7,27 +7,33 @@ use std::time::Duration;
 use serde::Deserialize;
 use walle_core::sink::SinkError;
 
-/// `sink.config` of a `kind: nats` sink.
-#[derive(Debug, Clone, Deserialize)]
+/// `sink.config` of a `kind: nats` sink: one JetStream message per change. walle never creates
+/// a stream: one must bind the subjects.
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NatsConfig {
+    /// Server URLs (`host:port`, `nats://` or `tls://`): `"h1:4222,h2:4222"` or a list.
     pub servers: Servers,
-    /// Subject template, parsed by the sink at build.
+    /// Subject template, parsed by the sink at build: `{source}`, `{namespace}`, `{table}`,
+    /// `{key}`; `{{` and `}}` are literal braces.
     pub subject: String,
     /// Expected stream: `Nats-Expected-Stream` on every non-atomic publish.
     pub stream: Option<String>,
     /// Connection name, shown by `nats server report connections`.
     #[serde(default = "default_name")]
     pub name: String,
-    /// The longest a publish ack is awaited.
+    /// The longest a publish ack is awaited, 1 to 600000; a publish waiting longer is parked.
     #[serde(default = "default_ack_timeout_ms")]
     pub ack_timeout_ms: u64,
+    /// The longest a connection attempt takes, 1 to 600000.
     #[serde(default = "default_connect_timeout_ms")]
     pub connect_timeout_ms: u64,
-    /// Outstanding acks within one `deliver`.
+    /// Outstanding acks within one `deliver`, 1 to 65536.
     #[serde(default = "default_max_in_flight")]
     pub max_in_flight: usize,
+    /// Omitted: no authentication.
     pub auth: Option<Auth>,
+    /// Omitted: plaintext unless a server URL says `tls://`.
     pub tls: Option<Tls>,
     /// Settings of the transactional (exactly_once) sink; valid only with that delivery.
     pub transactions: Option<Transactions>,
@@ -53,7 +59,7 @@ fn default_transaction_timeout_ms() -> u64 {
 }
 
 /// `"nats://h1:4222,nats://h2:4222"` or `["nats://h1:4222", "nats://h2:4222"]`.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum Servers {
     One(String),
@@ -91,13 +97,27 @@ pub(crate) fn redact_url(url: &str) -> String {
 }
 
 /// `sink.config.auth`: exactly one of the four shapes.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, schemars::JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Auth {
-    UserPassword { user: String, password: String },
-    Token { token: String },
-    NkeySeed { nkey_seed: String },
-    CredentialsFile { credentials_file: PathBuf },
+    UserPassword {
+        /// The user name.
+        user: String,
+        /// The user's password; normally `${VAR}`.
+        password: String,
+    },
+    Token {
+        /// A token; normally `${VAR}`.
+        token: String,
+    },
+    NkeySeed {
+        /// An NKey seed; normally `${VAR}`.
+        nkey_seed: String,
+    },
+    CredentialsFile {
+        /// A `.creds` file (JWT and NKey seed).
+        credentials_file: PathBuf,
+    },
 }
 
 impl fmt::Debug for Auth {
@@ -125,12 +145,15 @@ impl fmt::Debug for Auth {
 }
 
 /// `sink.config.tls`: its presence implies `require_tls`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "NatsTls")]
 pub struct Tls {
+    /// The CA bundle (PEM).
     pub ca_file: Option<PathBuf>,
     /// Client certificate (mTLS); goes together with `key_file`.
     pub cert_file: Option<PathBuf>,
+    /// Client private key; goes together with `cert_file`.
     pub key_file: Option<PathBuf>,
     /// TLS before the NATS INFO exchange (`tls_first`).
     #[serde(default)]
@@ -138,13 +161,14 @@ pub struct Tls {
 }
 
 /// `sink.config.transactions`: the exactly_once settings.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "NatsTransactions")]
 pub struct Transactions {
     /// The marker subject is `{offsets_prefix}.{pipeline}.{partition}`.
     #[serde(default = "default_offsets_prefix")]
     pub offsets_prefix: String,
-    /// Bounds the whole atomic batch.
+    /// Bounds the whole atomic batch, 1 to 9000.
     #[serde(default = "default_transaction_timeout_ms")]
     pub timeout_ms: u64,
 }

@@ -1,0 +1,32 @@
+---
+// Starlight's header pieces, plus the sidebar-topics topics rendered as section tabs.
+import Search from "virtual:starlight/components/Search";
+import SiteTitle from "virtual:starlight/components/SiteTitle";
+import SocialIcons from "virtual:starlight/components/SocialIcons";
+import ThemeSelect from "virtual:starlight/components/ThemeSelect";
+
+const topics = Astro.locals.starlightSidebarTopics?.topics ?? [];
+---
+
+<div class="header walle-header">
+  <div class="title-wrapper sl-flex"><SiteTitle /></div>
+  {topics.length > 0 && (
+    <nav aria-label="Documentation sections" class="walle-tabs">
+      {topics.map((topic) => (
+        <a
+          aria-current={topic.isCurrent ? "true" : undefined}
+          href={topic.link}
+        >
+          {topic.label}
+        </a>
+      ))}
+    </nav>
+  )}
+  <div class="walle-header__end sl-flex print:hidden">
+    <Search />
+    <div class="sl-hidden md:sl-flex right-group">
+      <div class="sl-flex social-icons"><SocialIcons /></div>
+      <ThemeSelect />
+    </div>
+  </div>
+</div>

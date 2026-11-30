@@ -2,9 +2,10 @@ name: docker
 
 # Builds the image locally on the runner (never pushes), smoke-tests it, scans it with grype and
 # runs the compose example against it. The weekly schedule catches new CVEs in the pinned base digests.
+# Main pushes are built, scanned and pushed by edge.yml instead.
 on:
   pull_request:
-    paths: &image-paths
+    paths:
       - Dockerfile
       - .dockerignore
       - Cargo.lock
@@ -14,9 +15,6 @@ on:
       - 'about.*'
       - 'licenses/**'
       - .github/workflows/docker.yml
-  push:
-    branches: [main]
-    paths: *image-paths
   schedule:
     - cron: '0 6 * * 1'
   workflow_dispatch:

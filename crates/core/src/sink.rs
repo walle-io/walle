@@ -130,7 +130,7 @@ pub trait SinkSession: Send {
 }
 
 /// What a pipeline promises about delivery to its sink.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryGuarantee {
     AtMostOnce,
@@ -187,6 +187,12 @@ pub trait SinkFactory: Send + Sync {
     /// Route fields this kind can consume; a pipeline's `route` may set only these.
     fn route_fields(&self) -> &'static [crate::RouteField] {
         &[]
+    }
+
+    /// The JSON Schema of this kind's `sink.config`, for the generated config schema and
+    /// reference (D4); `generator` collects the definitions it refers to. Default: any value.
+    fn config_schema(&self, _generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::Schema::from(true)
     }
 
     /// Builds the exactly_once form of the sink for `pipeline`; `None` if the kind has none.
@@ -258,6 +264,15 @@ impl SinkRegistry {
     /// Route fields of a registered kind; `None` if the kind is unknown.
     pub fn route_fields(&self, kind: &str) -> Option<&'static [crate::RouteField]> {
         self.factories.get(kind).map(|f| f.route_fields())
+    }
+
+    /// The `sink.config` schema of a registered kind; `None` if the kind is unknown.
+    pub fn config_schema(
+        &self,
+        kind: &str,
+        generator: &mut schemars::SchemaGenerator,
+    ) -> Option<schemars::Schema> {
+        self.factories.get(kind).map(|f| f.config_schema(generator))
     }
 
     /// The connected check of `kind` for one pipeline; `None` if the kind is unknown or has none.
@@ -345,6 +360,18 @@ mod tests {
         r.register(Box::new(NullFactory("null")));
         assert_eq!(r.route_fields("null"), Some(&[][..]));
         assert_eq!(r.route_fields("nope"), None);
+    }
+
+    #[test]
+    fn registry_config_schema_defaults_to_any_value() {
+        let mut r = SinkRegistry::default();
+        r.register(Box::new(NullFactory("null")));
+        let mut generator = schemars::SchemaGenerator::default();
+        assert_eq!(
+            r.config_schema("null", &mut generator),
+            Some(schemars::Schema::from(true))
+        );
+        assert!(r.config_schema("nope", &mut generator).is_none());
     }
 
     #[test]

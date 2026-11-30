@@ -1,6 +1,6 @@
 [package]
 name = "walle"
-description = "walle: scalable change data capture"
+description = "walle: Postgres change data capture to webhooks, Kafka and NATS"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -34,6 +34,7 @@ humantime.workspace = true
 opentelemetry.workspace = true
 percent-encoding.workspace = true
 reqwest.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true

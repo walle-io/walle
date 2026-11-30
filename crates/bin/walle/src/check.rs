@@ -221,7 +221,7 @@ async fn connected_findings(config: &Config) -> Vec<Finding> {
                 "shared_cluster",
                 Severity::Warn,
                 "the system DB is in the same cluster: walle's log writes are decoded by this \
-                 source's walsender (see README, Deployment)",
+                 source's walsender (see https://walle-io.github.io/walle/sources/postgres/#the-system-db)",
             ));
         }
     }

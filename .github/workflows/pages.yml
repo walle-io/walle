@@ -1,0 +1,111 @@
+name: pages
+
+# Builds the docs site and deploys it to GitHub Pages (https://walle-io.github.io/walle/).
+# The site tracks main (D3): a v* tag push rebuilds main, so the banner and changelog name the new
+# release. While the repository is private, deploy is skipped and the run stays green (D11). The
+# workflow never configures Pages; the owner sets Settings > Pages > Source: GitHub Actions once.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - 'site/**'
+      - 'openapi.json'
+      - 'CHANGELOG.md'
+      - 'crates/bin/walle/src/config.rs'
+      - 'crates/bin/walle/src/cli.rs'
+      - 'crates/bin/walle/src/docs.rs'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Review Focus 4: the deploy and skipped jobs below key off this payload field and the ref.
+      # Fail loudly if the field is ever missing, since `!null` is true and deploy would run on a
+      # private repository. This step mirrors their conditions in the log.
+      - name: Pages deploy decision (D11)
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          jq -e '.repository.private | type == "boolean"' "$GITHUB_EVENT_PATH" > /dev/null || {
+            echo "::error::event payload has no boolean repository.private"
+            exit 1
+          }
+          case "$PRIVATE:$GITHUB_REF" in
+            true:*) echo "repository.private=true: deploy will be skipped" ;;
+            false:refs/heads/main | false:refs/tags/v*) echo "repository.private=false, $GITHUB_REF: deploy will run" ;;
+            *) echo "repository.private=false, $GITHUB_REF is neither main nor a v* tag: deploy will be skipped" ;;
+          esac
+      - uses: actions/checkout@v7
+        with:
+          # A tag push still deploys main (D3); the banner reads the newest v* tag. Other events
+          # build the ref they ran on, so a dispatch from a branch exercises that branch's site.
+          ref: ${{ github.ref_type == 'tag' && 'main' || github.ref }}
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: site/package.json
+      - name: Install dependencies
+        working-directory: site
+        run: bun install --frozen-lockfile
+      # Same build as ci.yml's docs job: the bun runtime, node off PATH (D1).
+      - name: build (no node on PATH)
+        working-directory: site
+        run: |
+          bare="$(dirname "$(command -v bun)"):/usr/bin:/bin"
+          if env PATH="$bare" sh -c 'command -v node'; then
+            echo "::error::node is still on the stripped PATH"
+            exit 1
+          fi
+          env PATH="$bare" bun --bun run build
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site/dist
+
+  # Deploys only main or a v* tag of a public repository. A dispatch from another branch builds
+  # it (the artifact proves the build) but never publishes it.
+  deploy:
+    needs: build
+    if: >-
+      ${{ !github.event.repository.private
+      && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.d.outputs.page_url }}
+    steps:
+      - id: d
+        uses: actions/deploy-pages@v5
+
+  # The exact inverse of deploy's condition, so every run ends green with one or the other.
+  skipped:
+    if: >-
+      ${{ !(!github.event.repository.private
+      && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Notice
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "$PRIVATE" != false ]; then
+            echo "::notice::Repository is private: Pages deploy skipped (D11)"
+          else
+            echo "::notice::$GITHUB_REF is neither main nor a v* tag: Pages deploy skipped"
+          fi

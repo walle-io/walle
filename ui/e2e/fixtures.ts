@@ -5,9 +5,12 @@ import { startStack } from "./stack";
 
 export const { expect } = base;
 
-/** Hands out the stack of a mode, starting it on first use; the worker stops them all at its end. */
+/**
+ * Hands out the stack of a mode (with the mode's config, or `config` from `e2e/configs/`), starting
+ * it on first use; the worker stops them all at its end.
+ */
 export interface Stacks {
-  get: (mode: Mode) => Promise<Stack>;
+  get: (mode: Mode, config?: string) => Promise<Stack>;
 }
 
 type Scheme = "light" | "dark";
@@ -19,13 +22,14 @@ export const test = base.extend<{ cspGuard: undefined }, { stacks: Stacks }>({
   stacks: [
     // biome-ignore lint/correctness/noEmptyPattern: Playwright reads the fixtures a function uses from its parameter pattern
     async ({}, use) => {
-      const started = new Map<Mode, Promise<Stack>>();
+      const started = new Map<string, Promise<Stack>>();
       await use({
-        get(mode) {
-          let stack = started.get(mode);
+        get(mode, config = mode) {
+          const key = `${mode}/${config}`;
+          let stack = started.get(key);
           if (!stack) {
-            stack = startStack(mode);
-            started.set(mode, stack);
+            stack = startStack(mode, config);
+            started.set(key, stack);
           }
           return stack;
         },

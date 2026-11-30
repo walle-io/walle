@@ -1,0 +1,37 @@
+# walle's config. Secrets stay out of it: each ${NAME} is read from the container's environment,
+# which deployment.yaml fills from the Secret in secret.example.yaml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: walle
+  labels:
+    app.kubernetes.io/name: walle
+data:
+  walle.yaml: |
+    system_db: ${WALLE_SYSTEM_DB}
+    sources:
+      - id: main
+        kind: postgres
+        connection: ${WALLE_SOURCE_DB}
+        publication: walle_pub
+    pipelines:
+      - id: orders-to-hook
+        source: main
+        sink:
+          kind: webhook
+          delivery: at_least_once
+          config:
+            url: http://webhook-receiver:8080/hook
+    # The management API and the web UI. A non-loopback listener needs authentication: here one
+    # bearer token, whose Argon2id hash comes from the Secret (`walle token create` prints it).
+    api:
+      listen: "0.0.0.0:8464"
+      auth:
+        methods: [tokens]
+        tokens:
+          - id: ops
+            hash: "${WALLE_API_TOKEN_OPS}"
+            role: operator
+      # Sessions for the web UI's token sign-in; the key comes from `walle session-key`.
+      session:
+        key: "${WALLE_API_SESSION_KEY}"

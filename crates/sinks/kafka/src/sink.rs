@@ -100,7 +100,7 @@ pub(crate) fn build_producer(props: &BTreeMap<String, String>) -> Result<Produce
 ///
 /// A broker that rejects a whole produce batch (for example `MessageSizeTooLarge` when the topic's
 /// `max.message.bytes` is below `message_max_bytes`) fails every record in it with that code, so
-/// changes of other keys are dead-parked too; the README tells operators to keep the sizes aligned.
+/// changes of other keys are dead-parked too; the docs (Kafka sink page) tell operators to keep the sizes aligned.
 pub(crate) fn classify(e: &KafkaError) -> ErrorClass {
     use RDKafkaErrorCode as C;
     match e.rdkafka_error_code() {
@@ -291,6 +291,10 @@ impl SinkFactory for KafkaSinkFactory {
             ],
             per_message_outcome: true,
         }
+    }
+
+    fn config_schema(&self, generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        generator.subschema_for::<KafkaConfig>()
     }
 
     fn route_fields(&self) -> &'static [RouteField] {

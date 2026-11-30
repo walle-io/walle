@@ -8,46 +8,64 @@ use walle_core::sink::SinkError;
 
 use crate::record::valid_topic_name;
 
-/// `sink.config` of a `kind: kafka` sink.
-#[derive(Debug, Clone, Deserialize)]
+/// `sink.config` of a `kind: kafka` sink: one record per change.
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KafkaConfig {
+    /// Bootstrap brokers: `"h1:9092,h2:9092"` or a list.
     pub brokers: Brokers,
-    /// Topic template, parsed by the sink at build.
+    /// Topic template, parsed by the sink at build: `{source}`, `{namespace}`, `{table}`; `{{`
+    /// and `}}` are literal braces.
     pub topic: String,
+    /// The Kafka client id.
     #[serde(default = "default_client_id")]
     pub client_id: String,
+    /// Acknowledgement level.
     #[serde(default)]
     pub acks: Acks,
+    /// Compression codec.
     #[serde(default)]
     pub compression: Compression,
+    /// The codec's level; `null`: the codec's default. gzip 0 to 9, lz4 0 to 12, zstd 1 to 22.
     pub compression_level: Option<i32>,
+    /// How long the producer waits to fill a batch, 0 to 900000.
     #[serde(default = "default_linger_ms")]
     pub linger_ms: u64,
+    /// Bytes per batch, 1 to 2147483647.
     #[serde(default = "default_batch_size")]
     pub batch_size: u64,
+    /// Records per batch, 1 to 1000000.
     #[serde(default = "default_batch_num_messages")]
     pub batch_num_messages: u64,
+    /// A record waiting longer fails (retryable) and is parked. Greater than `linger_ms`.
     #[serde(default = "default_message_timeout_ms")]
     pub message_timeout_ms: u64,
+    /// 1 to 900000.
     #[serde(default = "default_request_timeout_ms")]
     pub request_timeout_ms: u64,
+    /// The largest record, 1000 to 1000000000; larger records go to the DLQ.
     #[serde(default = "default_message_max_bytes")]
     pub message_max_bytes: u64,
+    /// In-flight requests per connection: 1 to 5 with `acks: all`; always 1 with `acks: leader`.
     #[serde(default = "default_max_in_flight")]
     pub max_in_flight: u64,
+    /// Records in the producer's local queue.
     #[serde(default = "default_queue_max_messages")]
     pub queue_max_messages: u64,
+    /// KiB in the producer's local queue; must hold one record of `message_max_bytes`.
     #[serde(default = "default_queue_max_kbytes")]
     pub queue_max_kbytes: u64,
+    /// How a record's key picks its partition.
     #[serde(default)]
     pub partitioner: Partitioner,
+    /// Omitted: plaintext.
     #[serde(default)]
     pub security: Security,
     /// Settings of the transactional (exactly_once) sink; valid only with that delivery.
     #[serde(default)]
     pub transactions: Option<Transactions>,
-    /// Free librdkafka properties, applied last.
+    /// Free librdkafka properties, applied last. Keys walle sets from the fields above are
+    /// rejected.
     #[serde(default)]
     pub properties: BTreeMap<String, String>,
 }
@@ -84,19 +102,25 @@ fn default_queue_max_kbytes() -> u64 {
 }
 
 /// `sink.config.transactions`: the exactly_once settings.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "KafkaTransactions")]
 pub struct Transactions {
     /// `transactional.id` is `{transactional_id_prefix}{pipeline}-{partition}`.
     #[serde(default = "default_prefix")]
     pub transactional_id_prefix: String,
-    /// Consumer group name prefix for the committed offsets.
+    /// Consumer group name prefix for the committed offsets: the group is
+    /// `{group_prefix}{pipeline}-{partition}`. Both prefixes must be unique among deployments on
+    /// one cluster.
     #[serde(default = "default_prefix")]
     pub group_prefix: String,
+    /// The topic the pipeline's progress is committed to.
     #[serde(default = "default_offsets_topic")]
     pub offsets_topic: String,
+    /// Create `offsets_topic` when missing; `false`: it must already exist.
     #[serde(default = "default_true")]
     pub create_offsets_topic: bool,
+    /// `transaction.timeout.ms`, 1000 to 900000; `message_timeout_ms` must not exceed it.
     #[serde(default = "default_transaction_timeout_ms")]
     pub timeout_ms: u64,
 }
@@ -124,22 +148,30 @@ fn default_transaction_timeout_ms() -> u64 {
 }
 
 /// `"h1:9092,h2:9092"` or `["h1:9092", "h2:9092"]`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum Brokers {
     One(String),
     Many(Vec<String>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+/// `sink.config.acks`: which replicas acknowledge a record.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Acks {
+    /// Every in-sync replica, with the idempotent producer.
     #[default]
     All,
+    /// The partition leader only; `max_in_flight` is then 1. Not with exactly_once.
     Leader,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+/// `sink.config.compression`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Compression {
     None,
@@ -172,7 +204,10 @@ impl Compression {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+/// `sink.config.partitioner`: librdkafka's partitioners.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Partitioner {
     #[default]
@@ -197,7 +232,8 @@ impl Partitioner {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+/// `sink.config.security.protocol`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SecurityProtocol {
     Plaintext,
@@ -225,16 +261,20 @@ impl SecurityProtocol {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+/// `sink.config.security`: how the producer connects to the brokers.
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Security {
-    /// Implied from `sasl` / `tls` when absent.
+    /// Implied when absent: `sasl_ssl` with `sasl`, `ssl` with only `tls`, else `plaintext`.
     pub protocol: Option<SecurityProtocol>,
+    /// SASL authentication.
     pub sasl: Option<Sasl>,
+    /// TLS settings.
     pub tls: Option<Tls>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+/// `sink.config.security.sasl.mechanism`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 pub enum SaslMechanism {
     #[serde(rename = "plain")]
     Plain,
@@ -254,11 +294,15 @@ impl SaslMechanism {
     }
 }
 
-#[derive(Clone, Deserialize)]
+/// `sink.config.security.sasl`: SASL authentication.
+#[derive(Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Sasl {
+    /// The SASL mechanism.
     pub mechanism: SaslMechanism,
+    /// Must not be empty.
     pub username: String,
+    /// Normally `${VAR}`.
     pub password: String,
 }
 
@@ -272,13 +316,20 @@ impl fmt::Debug for Sasl {
     }
 }
 
-#[derive(Clone, Deserialize)]
+/// `sink.config.security.tls`: TLS to the brokers.
+#[derive(Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "KafkaTls")]
 pub struct Tls {
+    /// The CA bundle (PEM); omitted: the system's CA store.
     pub ca_file: Option<String>,
+    /// Client certificate (PEM); goes together with `key_file`.
     pub cert_file: Option<String>,
+    /// Client private key (PEM); goes together with `cert_file`.
     pub key_file: Option<String>,
+    /// The client key's password.
     pub key_password: Option<String>,
+    /// Check the broker's certificate against its host name.
     #[serde(default = "default_true")]
     pub verify_hostname: bool,
 }

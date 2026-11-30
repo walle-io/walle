@@ -1,0 +1,11 @@
+---
+// The theme's sidebar (every nested group, including the API's tags). Wide screens show the
+// topics as header tabs; narrower ones, where the sidebar is Starlight's stock mobile popover,
+// list them above the groups. The header keeps search, social links and the theme switch at
+// every width, so Starlight's mobile menu footer would only repeat them.
+import Topics from "starlight-sidebar-topics/components/Sidebar.astro";
+import BlackSidebar from "starlight-theme-black/overrides/Sidebar.astro";
+---
+
+<div class="walle-sidebar-topics"><Topics /></div>
+<BlackSidebar />

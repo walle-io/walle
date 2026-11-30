@@ -1,5 +1,10 @@
 default: ci
 
+# Pinned tool images. ci.yml repeats them; keep both in step.
+lychee := "lycheeverse/lychee:0.24.2@sha256:e2d19e57cf6ab037026f20b8e449a1f30d9d7f81eef4194763aab2eab20bd28d"
+gitleaks := "zricethezav/gitleaks:v8.28.0@sha256:cdbb7c955abce02001a9f6c9f602fb195b7fadc1e812065883f695d1eeaba854"
+git_cliff := "orhunp/git-cliff:2.14.2@sha256:1e696a381a1b0366bb6ccbb6bd4e50e73473fda88eab3a757b95e0d0d66c9531"
+
 fmt:
     cargo fmt --all --check
 
@@ -20,6 +25,10 @@ ci: fmt clippy test
 # Regenerates the committed openapi.json from the walle-api routes.
 openapi:
     WALLE_BLESS_OPENAPI=1 cargo test -p walle-api openapi_json_is_current
+
+# Regenerates the committed config JSON Schema, configuration reference and CLI reference under site/ (D4).
+docs-ref:
+    WALLE_BLESS_DOCS=1 cargo test -p walle --test docs_reference
 
 # Third-party license page for the binary (installs cargo-about if missing).
 licenses:
@@ -79,6 +88,49 @@ ui-check: ui-install
 ui-e2e: ui-install
     deploy/ui-e2e.sh
 
+# Regenerates the docs site's UI screenshots in site/src/assets/screenshots (needs what ui-e2e
+# needs): the `screenshots` Playwright project, which exists only with WALLE_SCREENSHOTS=1.
+screenshots: ui-install
+    WALLE_SCREENSHOTS=1 deploy/ui-e2e.sh --project=screenshots
+
 # Vite dev server on 5173, proxying /api and /auth to a walle on 127.0.0.1:8464.
 ui-dev:
     cd ui && bun run dev
+
+# Installs the docs site dependencies from the lockfile (needs bun).
+docs-install:
+    cd site && bun install --frozen-lockfile
+
+# Builds the docs site into site/dist, then checks every link carries the /walle/ base. Always on
+# the bun runtime (`bun --bun`): Astro rejects the older node that CI runners ship.
+docs: docs-install
+    cd site && bun --bun run build
+
+# Astro dev server for the docs site on 4321.
+docs-dev: docs-install
+    cd site && bun --bun run dev
+
+# Docs checks: lint, script tests, config schema validation, README coverage, the no-node build
+# gate, then the build with its internal link validation and base-path check.
+docs-check: docs-install
+    cd site && bun --bun run check
+
+# Internal links of the built site (run `just docs` first), offline and served under /walle/ as on
+# Pages: the same lychee version and arguments as ci.yml's docs job (needs Docker).
+docs-links:
+    docker run --rm -v "$PWD:/repo" -w /repo {{ lychee }} --no-progress --offline --index-files index.html --root-dir /repo/site/dist --remap '^(file://.*/site/dist)/walle(/|$) ${1}/' 'site/dist/**/*.html'
+
+# Regenerates CHANGELOG.md from the conventional commit subjects with git-cliff (D9; needs Docker).
+# Run it before tagging a release. The git dir is mounted too, so it also works in a worktree.
+changelog:
+    git_dir="$(git rev-parse --path-format=absolute --git-common-dir)" && \
+      docker run --rm -v "$PWD:$PWD" -v "$git_dir:$git_dir" -w "$PWD" {{ git_cliff }} --output CHANGELOG.md
+
+# Scans the full git history for secrets with gitleaks and .gitleaks.toml (needs Docker). The git
+# dir is mounted apart and named by GIT_DIR, so it also works in a worktree, whose .git is a file.
+# Same image as ci.yml and secrets.yml.
+secrets:
+    git_dir="$(git rev-parse --path-format=absolute --git-common-dir)" && \
+      docker run --rm -v "$PWD:/repo:ro" -v "$git_dir:/gitdir:ro" -e GIT_DIR=/gitdir \
+        -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
+        {{ gitleaks }} git /repo --log-opts=--all --redact --config /repo/.gitleaks.toml

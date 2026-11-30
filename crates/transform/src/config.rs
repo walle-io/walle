@@ -5,32 +5,46 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use walle_core::Op;
 
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+/// `pipelines[].tables`: schema-qualified globs (`public.orders`, `sales.*`); `*` and `?` never
+/// match a dot.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TableSelection {
+    /// Tables whose changes reach the sink. Omitted: every published table.
     #[serde(default)]
     pub include: Option<Vec<String>>,
+    /// Tables whose changes never reach the sink; exclude wins over include.
     #[serde(default)]
     pub exclude: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// One rule of `pipelines[].columns`: a column projection for the tables it matches.
+#[derive(Debug, Clone, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ColumnRule {
+    /// Schema-qualified globs of the tables this rule applies to.
     pub tables: Vec<String>,
+    /// Only these columns are kept; not together with `exclude`. Key columns always stay.
     #[serde(default)]
     pub include: Option<Vec<String>>,
+    /// These columns are dropped; not together with `include`. Key columns always stay.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Column name to the name it is delivered under.
     #[serde(default)]
     pub rename: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+/// What a filter, route or column error does to the change.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum OnTransformError {
+    /// The change is parked dead.
     #[default]
     Dead,
+    /// The change is skipped, leaving a tombstone.
     Skip,
 }
 

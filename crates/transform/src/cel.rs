@@ -764,7 +764,7 @@ fn infinite_or<'a>(
 }
 
 /// `walle_core::Value` → CEL, borrowing text and bytes from `value` (see the value-mapping
-/// table in the plan / README).
+/// table in the plan and the docs' routing page).
 fn to_val(value: &Value) -> Box<dyn Val + '_> {
     match value {
         Value::Null => Box::new(CelNull),
@@ -1506,7 +1506,7 @@ mod tests {
     /// value, a key or the expression (data values are kept out the same way).
     #[test]
     fn eval_errors_never_quote_a_value() {
-        const SECRET: &str = "tok-SECRET-123";
+        const SECRET: &str = "tok-SECRET-123"; // gitleaks:allow
         let route_cases = [
             (
                 ("topic", "'Bearer tok-SECRET-123' + after.age"),

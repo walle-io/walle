@@ -163,6 +163,10 @@ impl SinkFactory for NatsSinkFactory {
         }
     }
 
+    fn config_schema(&self, generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        generator.subschema_for::<NatsConfig>()
+    }
+
     fn route_fields(&self) -> &'static [RouteField] {
         &[
             RouteField {

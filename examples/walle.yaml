@@ -103,8 +103,8 @@ pipelines:
   #                                       # (expressions are not type-checked at startup; a wrong
   #                                       # result type or a missing column fails per change)
 
-  # A Kafka pipeline: one record per change (see "Kafka sink" in the README). Fields other than
-  # brokers and topic are optional; the values below are the defaults except where marked.
+  # A Kafka pipeline: one record per change (see https://walle-io.github.io/walle/sinks/kafka/). Fields other
+  # than brokers and topic are optional; the values below are the defaults except where marked.
   # - id: users-to-kafka
   #   source: main
   #   sink:
@@ -141,7 +141,7 @@ pipelines:
 
   # An exactly_once Kafka pipeline: every batch is one Kafka transaction that also records the
   # pipeline's progress in the offsets topic. Consumers must read with
-  # isolation.level=read_committed. See "Exactly once" in the README.
+  # isolation.level=read_committed. See https://walle-io.github.io/walle/concepts/exactly-once/.
   # - id: users-to-kafka-eos
   #   source: main
   #   sink:
@@ -188,7 +188,7 @@ pipelines:
 
   # An exactly_once NATS pipeline: every batch and the pipeline's progress marker are one atomic
   # batch. Needs nats-server 2.12.1 or newer and one stream with allow_atomic that binds the
-  # subjects and `walle.offsets.users-to-nats-eos.*`. See "Exactly once" in the README.
+  # subjects and `walle.offsets.users-to-nats-eos.*`. See https://walle-io.github.io/walle/concepts/exactly-once/.
   # - id: users-to-nats-eos
   #   source: main
   #   sink:
@@ -204,8 +204,9 @@ pipelines:
 # On by default; keep this port internal. Two walle processes on one host need distinct ports.
 # admin: { enabled: true, listen: "0.0.0.0:9464" }
 
-# The management API (README "Management API"): status and operations under /api/v1. Off unless
-# this section is present and the process runs the api role (--roles=all, the default, or api).
+# The management API (https://walle-io.github.io/walle/operations/api-and-tokens/): status and
+# operations under /api/v1. Off unless this section is present and the process runs the api role
+# (--roles=all, the default, or api).
 # `api: {}` is a complete section: loopback only, auth none (every caller is admin with data:read).
 # The values below are the defaults except where marked.
 # api:
@@ -239,7 +240,8 @@ pipelines:
 #   tls: { cert_file: /etc/walle/api.crt, key_file: /etc/walle/api.key }   # omitted: plain HTTP
 # Its system DB connections (default 4) are set by system_db_pool.api.
 
-# The web UI and browser sign-in (README "Web UI" and "OIDC sign-in"), all under `api`. The UI is on
+# The web UI and browser sign-in (https://walle-io.github.io/walle/operations/web-ui/ and
+# https://walle-io.github.io/walle/operations/oidc/), all under `api`. The UI is on
 # whenever the API is; sessions are needed by the oidc method and by the UI's token sign-in.
 # Add `oidc` to api.auth.methods, and next to api.auth.tokens:
 # api:
@@ -264,8 +266,8 @@ pipelines:
 #     token_sign_in: true               # paste-a-token sign-in when method tokens is on
 #     proxy_logout_url: https://sso.example/oauth2/sign_out   # sign-out link under method proxy
 
-# Metrics and traces. Omitted: nothing is exported. See the "Observability" section of the
-# README for every metric.
+# Metrics and traces. Omitted: nothing is exported. See
+# https://walle-io.github.io/walle/operations/monitoring/ for every metric.
 # telemetry:
 #   service_name: walle
 #   otlp: { endpoint: "http://localhost:4317", protocol: grpc, export_interval: 10s }  # grpc | http

@@ -134,7 +134,7 @@ fn log_session_setup(config: &ApiConfig) {
             tracing::warn!(
                 "the web UI is on and api.auth.methods lists tokens, but api.session is missing: \
                  token sign-in is unavailable until it is set (make a key with `walle \
-                 session-key`; see the README, Web UI)"
+                 session-key`; see https://walle-io.github.io/walle/operations/web-ui/)"
             );
         }
         return;

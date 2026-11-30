@@ -31,7 +31,7 @@ impl From<&str> for SourceId {
 #[serde(transparent)]
 pub struct Row(pub Vec<Value>);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Op {
     Insert,

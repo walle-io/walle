@@ -1,0 +1,35 @@
+{
+  "name": "walle-site",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "WALLE_RELEASE=$(bun scripts/release-banner.ts) bun --bun x astro build && bun scripts/check-base.ts && bun scripts/check-offline-fonts.ts",
+    "check": "bun run lint && bun test scripts && bun run validate:schema && bun run coverage && bash scripts/no-node-build.sh && bun --bun run build",
+    "coverage": "bun scripts/readme-coverage.ts",
+    "dev": "bun --bun x astro dev",
+    "lint": "bun --bun x biome ci .",
+    "preview": "bun --bun x astro preview",
+    "validate:schema": "bun scripts/validate-config-schema.ts"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "0.43.2",
+    "astro": "7.4.13",
+    "sharp": "0.35.6"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@fontsource-variable/geist": "5.3.0",
+    "@fontsource-variable/geist-mono": "5.3.0",
+    "@types/bun": "1.4.5",
+    "ajv": "8.20.0",
+    "starlight-links-validator": "0.27.1",
+    "starlight-openapi": "0.27.1",
+    "starlight-sidebar-topics": "0.9.0",
+    "starlight-theme-black": "0.7.2",
+    "ultracite": "8.3.1",
+    "yaml": "2.9.1"
+  },
+  "packageManager": "bun@1.4.5"
+}
