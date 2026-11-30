@@ -16,6 +16,7 @@ pub mod partition;
 pub mod payload;
 pub mod position;
 pub mod preflight;
+pub mod retention;
 pub mod route;
 pub mod schema;
 pub mod sink;

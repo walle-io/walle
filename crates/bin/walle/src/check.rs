@@ -8,6 +8,7 @@ use std::path::Path;
 
 use walle_core::migrations::MigrationStatus;
 use walle_core::preflight::{Finding, Severity};
+use walle_core::retention::{BacklogDiscard, LimitKind, LogRetention, LogUsage, evaluate_backlogs};
 use walle_core::sink::SinkCheck;
 use walle_source_postgres::preflight::{SourceTarget, check_source};
 
@@ -84,6 +85,16 @@ pub async fn run_check(path: &Path, connect: bool, json: bool, out: &mut dyn Wri
 fn offline_findings(config: &Config) -> Vec<Finding> {
     let registry = default_sink_registry();
     let mut findings = Vec::new();
+    if config.log.orphan_grace.is_none() {
+        findings.push(Finding::new(
+            "log",
+            "orphan_grace",
+            Severity::Warn,
+            "log.orphan_grace is null: the consumer group of a removed pipeline is never \
+             forgotten automatically and holds retention (and, under `block`, every source) \
+             until `walle log forget-group <id>` is run",
+        ));
+    }
     for pipeline in &config.pipelines {
         let subject = format!("pipeline {}", pipeline.id);
         // Error texts may echo the sink config (a webhook URL, say): drop its strings.
@@ -174,6 +185,14 @@ async fn connected_findings(config: &Config) -> Vec<Finding> {
             )),
             Ok(Ok(statuses)) => {
                 findings.extend(migration_findings(&statuses, config.system_db_migrations));
+                // The log's tables are only there, and only read here, once every migration is
+                // applied.
+                if statuses
+                    .iter()
+                    .all(|s| s.guard().is_ok() && s.pending.is_empty())
+                {
+                    findings.extend(log_findings(config).await);
+                }
             }
             Ok(Err(e)) => findings.push(finding(Severity::Fail, e.to_string())),
         }
@@ -283,6 +302,254 @@ fn migration_findings(statuses: &[MigrationStatus], mode: SystemDbMigrations) ->
                     finding(Severity::Fail, format!("{pending}; run `walle migrate`"))
                 }
             }
+        })
+        .collect()
+}
+
+/// A backlog at or above this share of a limit is a warning.
+const NEAR_LIMIT_PERCENT: u128 = 80;
+/// Upper bound for reading the log's usage (connect and queries).
+const LOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What the log holds against each group's limits, and the orphaned groups. Only read: a system
+/// DB whose log was never started (no `walle.log_meta` row) has nothing to report.
+async fn log_findings(config: &Config) -> Vec<Finding> {
+    let finding = |severity, message: String| Finding::new("log", "backlog", severity, message);
+    let read = async {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&config.system_db)
+            .await
+            .map_err(|e| e.to_string())?;
+        let started: Option<i32> = sqlx::query_scalar("SELECT partitions FROM walle.log_meta")
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        if started.is_none() {
+            pool.close().await;
+            return Ok(None);
+        }
+        // The pipelines of every running instance's config, and of this one.
+        let instances = walle_log_sql::PgInstances::from_pool(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let listing = walle_core::instances::InstanceRegistry::list(&instances)
+            .await
+            .map_err(|e| e.to_string())?;
+        let configured = walle_api::ops::log::configured_pipelines(
+            &listing,
+            &config.pipelines.iter().map(|p| p.id.clone()).collect(),
+        );
+        // The log exists and the migrations are current, so connecting changes nothing.
+        let log = walle_log_sql::PgLog::connect(&config.system_db, config.log.partitions)
+            .await
+            .map_err(|e| e.to_string())?;
+        let usage = log.usage().await.map_err(|e| e.to_string())?;
+        let orphans = log.orphans().await.map_err(|e| e.to_string())?;
+        Ok::<_, String>(Some((usage, orphans, configured)))
+    };
+    match tokio::time::timeout(LOG_TIMEOUT, read).await {
+        Err(_) => vec![finding(
+            Severity::Fail,
+            format!("timed out after {LOG_TIMEOUT:?} reading the log"),
+        )],
+        Ok(Err(e)) => vec![finding(Severity::Fail, e)],
+        Ok(Ok(None)) => Vec::new(),
+        Ok(Ok(Some((usage, orphans, configured)))) => {
+            let mut findings = backlog_findings(config, &usage, &configured);
+            findings.extend(orphan_findings(config, &orphans));
+            findings
+        }
+    }
+}
+
+/// One finding per consumer group in the log, with its backlog: at a `block` limit (Fail), at
+/// a `discard: old` limit or at or above 80 % of a limit (Warn), Ok otherwise. A group in no
+/// running instance's config nor in this one (`configured`) is a Warn whatever its backlog: it
+/// holds retention until forgotten, and never blocks (D4).
+fn backlog_findings(
+    config: &Config,
+    usage: &LogUsage,
+    configured: &std::collections::BTreeSet<String>,
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let groups = walle_api::ops::log::group_backlogs(usage, configured);
+    for state in evaluate_backlogs(usage, &|group| config.backlog_limits(group)) {
+        let limits = config.backlog_limits(&state.group);
+        let configured = configured.contains(&state.group);
+        let subject = match configured {
+            true => format!("pipeline {}", state.group),
+            false => format!("group {}", state.group),
+        };
+        let held = groups
+            .iter()
+            .find(|g| g.group == state.group)
+            .map_or_else(String::new, |g| {
+                let oldest = g.oldest_age_secs.map_or_else(
+                    || "nothing pending".to_owned(),
+                    |age| {
+                        format!(
+                            "oldest {}",
+                            humantime::format_duration(std::time::Duration::from_secs(age as u64))
+                        )
+                    },
+                );
+                format!(
+                    "{} entries, {}, {oldest}",
+                    g.entries,
+                    bytesize::ByteSize(g.bytes)
+                )
+            });
+        if !configured {
+            let over = if state.over.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; over {} but it never blocks a reader, so the log grows until it is \
+                     forgotten",
+                    state
+                        .over
+                        .iter()
+                        .map(|k| k.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            findings.push(Finding::new(
+                &subject,
+                "backlog",
+                Severity::Warn,
+                format!(
+                    "{held}: in no running instance's config nor this one; it holds retention \
+                     until forgotten (after log.orphan_grace, or now with `walle log \
+                     forget-group {}`){over}",
+                    state.group
+                ),
+            ));
+            continue;
+        }
+        let describe = |kind: LimitKind| match kind {
+            LimitKind::Messages => format!(
+                "max_messages: {} of {} entries",
+                state.entries,
+                limits.max_messages.unwrap_or_default()
+            ),
+            LimitKind::Bytes => format!(
+                "max_bytes: {} of {}",
+                bytesize::ByteSize(state.bytes),
+                bytesize::ByteSize(limits.max_bytes.unwrap_or_default())
+            ),
+            LimitKind::Age => format!(
+                "max_age: {} of {}",
+                humantime::format_duration(state.age.unwrap_or_default()),
+                humantime::format_duration(limits.max_age.unwrap_or_default())
+            ),
+        };
+        if !state.over.is_empty() {
+            let reached = state
+                .over
+                .iter()
+                .map(|k| describe(*k))
+                .collect::<Vec<_>>()
+                .join(", ");
+            findings.push(match state.discard {
+                BacklogDiscard::Block => Finding::new(
+                    &subject,
+                    "backlog",
+                    Severity::Fail,
+                    format!(
+                        "blocked, discard is block ({reached}): every source's reader is held until the backlog is under its limits"
+                    ),
+                ),
+                BacklogDiscard::Old => Finding::new(
+                    &subject,
+                    "backlog",
+                    Severity::Warn,
+                    format!(
+                        "at a limit, discard is old ({reached}): its oldest changes are being dropped"
+                    ),
+                ),
+            });
+            continue;
+        }
+        let near = |value: u128, limit: Option<u128>| {
+            limit
+                .filter(|limit| *limit > 0 && value * 100 >= limit * NEAR_LIMIT_PERCENT)
+                .map(|limit| value * 100 / limit)
+        };
+        let nearness = [
+            (
+                LimitKind::Messages,
+                near(
+                    u128::from(state.entries),
+                    limits.max_messages.map(u128::from),
+                ),
+            ),
+            (
+                LimitKind::Bytes,
+                near(u128::from(state.bytes), limits.max_bytes.map(u128::from)),
+            ),
+            (
+                LimitKind::Age,
+                near(
+                    state.age.map_or(0, |a| a.as_micros()),
+                    limits.max_age.map(|a| a.as_micros()),
+                ),
+            ),
+        ];
+        let near_limits: Vec<String> = nearness
+            .iter()
+            .filter_map(|(kind, percent)| {
+                percent.map(|p| format!("{p} % of {} ({})", kind.as_str(), describe(*kind)))
+            })
+            .collect();
+        if !near_limits.is_empty() {
+            findings.push(Finding::new(
+                &subject,
+                "backlog",
+                Severity::Warn,
+                format!("backlog is at {} ({held})", near_limits.join(", ")),
+            ));
+        } else {
+            findings.push(Finding::new(
+                &subject,
+                "backlog",
+                Severity::Ok,
+                format!("{held}, under its limits"),
+            ));
+        }
+    }
+    findings
+}
+
+/// One Warn per orphaned group: when it is forgotten and how to forget it now.
+fn orphan_findings(config: &Config, orphans: &[(String, i64)]) -> Vec<Finding> {
+    orphans
+        .iter()
+        .map(|(group, first_seen)| {
+            let at = |micros: i64| {
+                let at = std::time::UNIX_EPOCH
+                    + std::time::Duration::from_micros(u64::try_from(micros).unwrap_or(0));
+                humantime::format_rfc3339_seconds(at).to_string()
+            };
+            let when = match config.log.orphan_grace {
+                Some(grace) => format!(
+                    "forgotten automatically at {}",
+                    at(first_seen
+                        .saturating_add(i64::try_from(grace.as_micros()).unwrap_or(i64::MAX)))
+                ),
+                None => "never forgotten automatically (log.orphan_grace is null)".to_owned(),
+            };
+            Finding::new(
+                &format!("group {group}"),
+                "orphan",
+                Severity::Warn,
+                format!(
+                    "its pipeline is not configured on any running instance (first seen {}); \
+                     {when}; to forget it now run `walle log forget-group {group}`",
+                    at(*first_seen)
+                ),
+            )
         })
         .collect()
 }
@@ -546,5 +813,202 @@ pipelines:
             !shown.contains("nats-s3cret") && !shown.contains("tok-s3cret-value"),
             "{shown}"
         );
+    }
+
+    fn load(yaml: &str) -> Config {
+        let path = std::env::temp_dir().join(format!(
+            "walle-check-cfg-{}-{}.yaml",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, yaml).unwrap();
+        let config = Config::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        config
+    }
+
+    fn usage(groups: &[(&str, u64, u64, i64)]) -> LogUsage {
+        use walle_core::log::Offset;
+        use walle_core::retention::{GroupUsage, PartitionUsage};
+        LogUsage {
+            now: 10_000_000_000,
+            partitions: vec![PartitionUsage {
+                partition: 0,
+                start: Offset(0),
+                end: Offset(1000),
+                bytes: 0,
+                oldest: None,
+            }],
+            groups: groups
+                .iter()
+                .map(|&(group, entries, bytes, oldest)| GroupUsage {
+                    group: group.to_owned(),
+                    partition: 0,
+                    committed: Offset(0),
+                    floor: None,
+                    entries,
+                    bytes,
+                    oldest: Some(oldest),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn check_warns_when_orphan_grace_is_null() {
+        let config = load(&format!("{MINIMAL}log: {{ orphan_grace: null }}\n"));
+        let findings = offline_findings(&config);
+        let finding = findings
+            .iter()
+            .find(|f| f.check == "orphan_grace")
+            .expect("a finding");
+        assert_eq!(finding.severity, Severity::Warn);
+        assert!(finding.message.contains("forget-group"), "{finding:?}");
+        let default = offline_findings(&load(MINIMAL));
+        assert!(default.iter().all(|f| f.check != "orphan_grace"));
+    }
+
+    #[test]
+    fn check_warns_near_limit_and_fails_when_blocked() {
+        // p1: max_bytes 1MiB (block); p2: max_messages 100 (old); p3: no limits of its own.
+        let yaml = "
+system_db: postgres://u:pw4321@127.0.0.1:1/walle
+log: { backlog: { max_bytes: null } }
+sources:
+  - { id: main, kind: postgres, connection: 'postgres://u:pw4321@127.0.0.1:1/app', publication: pub }
+pipelines:
+  - { id: p1, source: main, sink: { kind: stdout }, backlog: { max_bytes: 1MiB } }
+  - { id: p2, source: main, sink: { kind: stdout }, backlog: { max_messages: 100, discard: old } }
+  - { id: p3, source: main, sink: { kind: stdout } }
+";
+        let config = load(yaml);
+        let findings = backlog_findings(
+            &config,
+            &usage(&[
+                ("p1", 5, 900_000, 9_000_000_000),
+                ("p2", 100, 1, 9_000_000_000),
+                ("p3", 5, 5, 9_000_000_000),
+            ]),
+            &ids(&config),
+        );
+        let of = |subject: &str| -> Vec<&Finding> {
+            findings.iter().filter(|f| f.subject == subject).collect()
+        };
+        // 900000 of 1048576 bytes (85 %): a warning, naming the limit and the percentage.
+        let p1 = of("pipeline p1");
+        assert_eq!(p1.len(), 1, "{findings:?}");
+        assert_eq!(p1[0].severity, Severity::Warn);
+        assert!(
+            p1[0].message.contains("max_bytes") && p1[0].message.contains("85"),
+            "{p1:?}"
+        );
+        // At 100 of 100 messages with discard old: dropping its oldest changes.
+        let p2 = of("pipeline p2");
+        assert_eq!(p2[0].severity, Severity::Warn, "{p2:?}");
+        assert!(p2[0].message.contains("discard"), "{p2:?}");
+        // Under every limit: ok.
+        assert_eq!(of("pipeline p3")[0].severity, Severity::Ok);
+
+        // At the limit under block: a failure.
+        let findings = backlog_findings(
+            &config,
+            &usage(&[("p1", 5, 1_048_576, 9_000_000_000)]),
+            &ids(&config),
+        );
+        let p1 = findings
+            .iter()
+            .find(|f| f.subject == "pipeline p1")
+            .unwrap();
+        assert_eq!(p1.severity, Severity::Fail, "{p1:?}");
+        assert!(
+            p1.message.contains("max_bytes") && p1.message.contains("block"),
+            "{p1:?}"
+        );
+
+        // Age counts too: 9s of a 10s limit is 90 %.
+        let yaml = yaml.replace("backlog: { max_bytes: 1MiB }", "backlog: { max_age: 10s }");
+        let config = load(&yaml);
+        let findings = backlog_findings(
+            &config,
+            &usage(&[("p1", 5, 1, 9_991_000_000)]),
+            &ids(&config),
+        );
+        let p1 = findings
+            .iter()
+            .find(|f| f.subject == "pipeline p1")
+            .unwrap();
+        assert_eq!(p1.severity, Severity::Warn, "{p1:?}");
+        assert!(p1.message.contains("max_age"), "{p1:?}");
+    }
+
+    #[test]
+    fn check_lists_orphans() {
+        let config = load(MINIMAL);
+        let findings = orphan_findings(&config, &[("gone".to_owned(), 1_800_000_000_000_000)]);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let f = &findings[0];
+        assert_eq!(f.severity, Severity::Warn);
+        assert_eq!(f.subject, "group gone");
+        // first seen + the default 24h grace.
+        assert!(f.message.contains("2027-01-16T08:00:00"), "{f:?}");
+        assert!(f.message.contains("walle log forget-group gone"), "{f:?}");
+        let never = load(&format!("{MINIMAL}log: {{ orphan_grace: null }}\n"));
+        let f = &orphan_findings(&never, &[("gone".to_owned(), 0)])[0];
+        assert!(f.message.contains("never"), "{f:?}");
+        // A group in no config over its limit under `block`: a warning, never a block (D4).
+        let config = config_with_limit();
+        let findings = backlog_findings(
+            &config,
+            &usage(&[("gone", 5, 2_000_000, 9_000_000_000)]),
+            &ids(&config),
+        );
+        assert_eq!(findings[0].severity, Severity::Warn, "{findings:?}");
+        assert_eq!(findings[0].subject, "group gone");
+        assert!(
+            findings[0].message.contains("never blocks")
+                && findings[0].message.contains("walle log forget-group gone"),
+            "{findings:?}"
+        );
+    }
+
+    /// Every group is listed with its backlog, including one in no config that is under every
+    /// limit and was never judged an orphan; a pipeline another running instance has is
+    /// configured.
+    #[test]
+    fn check_lists_every_group_with_its_backlog() {
+        let config = load(MINIMAL);
+        let groups = usage(&[
+            ("gone", 7, 2048, 9_000_000_000),
+            ("elsewhere", 3, 10, 9_000_000_000),
+        ]);
+        let mut configured = ids(&config);
+        configured.insert("elsewhere".to_owned());
+        let findings = backlog_findings(&config, &groups, &configured);
+        let gone = findings.iter().find(|f| f.subject == "group gone").unwrap();
+        assert_eq!(gone.severity, Severity::Warn, "{gone:?}");
+        assert!(
+            gone.message.contains("7 entries")
+                && gone.message.contains("2.0 KiB")
+                && gone.message.contains("oldest 16m 40s")
+                && gone.message.contains("in no running instance's config"),
+            "{gone:?}"
+        );
+        let elsewhere = findings
+            .iter()
+            .find(|f| f.subject == "pipeline elsewhere")
+            .unwrap();
+        assert_eq!(elsewhere.severity, Severity::Ok, "{elsewhere:?}");
+        assert!(elsewhere.message.contains("3 entries"), "{elsewhere:?}");
+    }
+
+    /// The pipelines of `config`, as if no other instance ran.
+    fn ids(config: &Config) -> std::collections::BTreeSet<String> {
+        config.pipelines.iter().map(|p| p.id.clone()).collect()
+    }
+
+    fn config_with_limit() -> Config {
+        load(&format!(
+            "{MINIMAL}log: {{ backlog: {{ max_bytes: 1MiB }} }}\n"
+        ))
     }
 }

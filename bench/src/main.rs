@@ -4,13 +4,18 @@
 //!
 //! Latency is the receiver's wall-clock time minus `txn.commit_ts`, so the source Postgres and
 //! this process must share a clock (true for Docker containers, which use the host kernel's).
+//!
+//! Every log append and read is also timed exactly (one sample per operation), and the size of
+//! `walle.log_batches` with its TOAST table is sampled while the run lasts, with retention on or
+//! off (`--retention`).
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use clap::Parser;
+use async_trait::async_trait;
+use clap::{Parser, ValueEnum};
 use hdrhistogram::Histogram;
 use serde::Deserialize;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
@@ -18,9 +23,13 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use walle::cli::Role;
 use walle::config::Config;
-use walle::run::run;
+use walle::run::{LogLayer, RunHooks, run_with_hooks};
+use walle_core::Change;
 use walle_core::health::Readiness;
-use walle_core::log::AppendPhase;
+use walle_core::log::{
+    AppendPhase, ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset,
+    OffsetRange, WriterLease,
+};
 use walle_telemetry::Telemetry;
 use walle_telemetry::testing::{MetricsCapture, Snapshot};
 use walle_testkit::pg::PgContainer;
@@ -30,6 +39,18 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 const SOURCE_DB: &str = "bench_src";
 const SYSTEM_DB: &str = "bench_sys";
 const SAMPLE_EVERY: Duration = Duration::from_millis(500);
+/// How often the size of `walle.log_batches` is sampled.
+const SIZE_EVERY: Duration = Duration::from_secs(30);
+
+/// Whether the log janitor trims the log.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum Retention {
+    /// walle's defaults (`log.retention`: keep 0s, interval 1s, batch 5000, vacuum_every 5s).
+    On,
+    /// Nothing is trimmed: `keep: 365d`, `interval: 60s`. The janitor still reads the log's usage
+    /// once a minute; it never deletes or vacuums.
+    Off,
+}
 
 #[derive(Parser, Debug, Clone)]
 #[command(about = "walle throughput and latency benchmark")]
@@ -86,6 +107,16 @@ struct Args {
     /// `system_db_pool.worker` (default: walle's default for the partition count).
     #[arg(long)]
     worker_pool: Option<u32>,
+    /// `on`: the log janitor trims with walle's default retention settings; `off`: it trims
+    /// nothing (`keep: 365d`, `interval: 60s`).
+    #[arg(long, value_enum, default_value_t = Retention::On)]
+    retention: Retention,
+    /// `log.retention.batch` (default: walle's default); only with `--retention on`.
+    #[arg(long)]
+    retention_batch: Option<u32>,
+    /// `log.retention.interval` (default: walle's default); only with `--retention on`.
+    #[arg(long, value_parser = humantime::parse_duration)]
+    retention_interval: Option<Duration>,
 }
 
 /// Pipeline stage histograms (seconds), in pipeline order.
@@ -196,18 +227,27 @@ fn load_average() -> Option<f64> {
 fn print_summary(reports: &[Report]) {
     println!("summary over {} runs (median, min, max):", reports.len());
     type Headline = (&'static str, &'static str, fn(&Report) -> f64);
-    let rows: [Headline; 6] = [
+    let rows: [Headline; 13] = [
         ("receiver p50", "ms", |r| r.receiver_ms(0.50)),
         ("receiver p95", "ms", |r| r.receiver_ms(0.95)),
         ("receiver p99", "ms", |r| r.receiver_ms(0.99)),
         ("rows/s into the log", "", |r| r.log_rate()),
         ("rows/s delivered", "", |r| r.delivered_rate()),
         ("peak slot lag", "s", |r| r.slot_lag_secs()),
+        ("append p50", "ms", |r| r.append_ms(0.50)),
+        ("append p99", "ms", |r| r.append_ms(0.99)),
+        ("append p999", "ms", |r| r.append_ms(0.999)),
+        ("read p50", "ms", |r| r.read_ms(0.50)),
+        ("read p99", "ms", |r| r.read_ms(0.99)),
+        ("read p999", "ms", |r| r.read_ms(0.999)),
+        ("final log_batches size", "MiB", |r| {
+            r.final_size().map_or(0.0, |s| mib(s.table_bytes))
+        }),
     ];
     for (name, unit, value) in rows {
         let values: Vec<f64> = reports.iter().map(value).collect();
         if let Some((median, min, max)) = median_min_max(&values) {
-            println!("  {name:<22} {median:>10.1}  {min:>10.1}  {max:>10.1} {unit}");
+            println!("  {name:<22} {median:>10.2}  {min:>10.2}  {max:>10.2} {unit}");
         }
     }
 }
@@ -231,6 +271,12 @@ struct Report {
     probes: Vec<StageStats>,
     /// Sampler gauges read back from the capture; empty unless `--sampler`.
     sampler_gauges: Vec<(&'static str, Option<f64>)>,
+    /// Every log append's duration (ns), sorted.
+    appends: Vec<u64>,
+    /// Every log read's that returned entries duration (ns), sorted.
+    reads: Vec<u64>,
+    /// `walle.log_batches` every `SIZE_EVERY`, and once when everything was delivered.
+    sizes: Vec<SizeSample>,
 }
 
 impl Report {
@@ -248,6 +294,19 @@ impl Report {
 
     fn slot_lag_secs(&self) -> f64 {
         self.peak_slot_lag_bytes as f64 / self.wal_bytes_per_sec.max(1.0)
+    }
+
+    fn append_ms(&self, q: f64) -> f64 {
+        quantile_ms(&self.appends, q)
+    }
+
+    fn read_ms(&self, q: f64) -> f64 {
+        quantile_ms(&self.reads, q)
+    }
+
+    /// The last size sample (taken when everything was delivered).
+    fn final_size(&self) -> Option<SizeSample> {
+        self.sizes.last().copied()
     }
 
     fn print(&self, args: &Args) {
@@ -295,6 +354,32 @@ impl Report {
             self.peak_slot_lag_bytes as f64 / self.wal_bytes_per_sec.max(1.0),
             self.wal_bytes_per_sec / (1024.0 * 1024.0)
         );
+        println!("retention:               {:?}", args.retention);
+        for (name, samples) in [("append", &self.appends), ("read", &self.reads)] {
+            println!(
+                "log {name:<6} ms (exact):     p50 {:.2}  p99 {:.2}  p999 {:.2}  max {:.2}  n={}",
+                quantile_ms(samples, 0.50),
+                quantile_ms(samples, 0.99),
+                quantile_ms(samples, 0.999),
+                quantile_ms(samples, 1.0),
+                samples.len()
+            );
+        }
+        println!(
+            "log_batches (table + TOAST, every {}s and at the end):",
+            SIZE_EVERY.as_secs()
+        );
+        for size in &self.sizes {
+            println!(
+                "  at {:>6.1}s  size {:>8.1} MiB  rows {:>7}  live {:>8.1} MiB  ({:.2}x)  dead tuples {}",
+                size.at_secs,
+                mib(size.table_bytes),
+                size.rows,
+                mib(size.live_bytes),
+                size.table_bytes as f64 / size.live_bytes.max(1) as f64,
+                size.dead_tuples
+            );
+        }
         for (name, value) in &self.sampler_gauges {
             match value {
                 Some(v) => println!("sampler gauge {name}: {v}"),
@@ -332,6 +417,211 @@ impl Report {
 
 fn rate(rows: u64, secs: f64) -> f64 {
     rows as f64 / secs.max(f64::EPSILON)
+}
+
+/// Exact duration samples of one log operation, in nanoseconds.
+#[derive(Default)]
+struct Samples(Mutex<Vec<u64>>);
+
+impl Samples {
+    fn record(&self, started: Instant) {
+        let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.0.lock().expect("lock").push(nanos);
+    }
+
+    /// The samples, sorted.
+    fn sorted(&self) -> Vec<u64> {
+        let mut samples = self.0.lock().expect("lock").clone();
+        samples.sort_unstable();
+        samples
+    }
+}
+
+/// The `q` quantile of `sorted` by nearest rank (the smallest sample with at least `q` of the
+/// samples at or below it), in milliseconds; 0 when empty.
+fn quantile_ms(sorted: &[u64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = (q * sorted.len() as f64).ceil() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1] as f64 / 1e6
+}
+
+/// Times every successful `append`, and every successful `read` that returned entries (an empty
+/// read is a poll, not a fetch), one exact sample each; every other method delegates.
+struct TimedLog {
+    inner: Arc<dyn LogStore>,
+    appends: Arc<Samples>,
+    reads: Arc<Samples>,
+}
+
+#[async_trait]
+impl LogStore for TimedLog {
+    fn partitions(&self) -> u32 {
+        self.inner.partitions()
+    }
+
+    async fn append(
+        &self,
+        lease: &WriterLease,
+        partition: u32,
+        batch: Vec<Change>,
+    ) -> Result<OffsetRange, LogError> {
+        let started = Instant::now();
+        let result = self.inner.append(lease, partition, batch).await;
+        if result.is_ok() {
+            self.appends.record(started);
+        }
+        result
+    }
+
+    async fn read(
+        &self,
+        partition: u32,
+        from: Offset,
+        max: usize,
+    ) -> Result<Vec<LogEntry>, LogError> {
+        let started = Instant::now();
+        let result = self.inner.read(partition, from, max).await;
+        if result.as_ref().is_ok_and(|entries| !entries.is_empty()) {
+            self.reads.record(started);
+        }
+        result
+    }
+
+    async fn end(&self, partition: u32) -> Result<Offset, LogError> {
+        self.inner.end(partition).await
+    }
+
+    async fn wait_for(
+        &self,
+        partition: u32,
+        after: Offset,
+        timeout: Duration,
+    ) -> Result<bool, LogError> {
+        self.inner.wait_for(partition, after, timeout).await
+    }
+
+    async fn commit(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+    ) -> Result<(), LogError> {
+        self.inner.commit(group, lease, partition, next).await
+    }
+
+    async fn committed(
+        &self,
+        group: &ConsumerGroup,
+        partition: u32,
+    ) -> Result<Option<Offset>, LogError> {
+        self.inner.committed(group, partition).await
+    }
+
+    async fn join(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        self.inner.join(group, lease, partition).await
+    }
+
+    async fn floor(
+        &self,
+        group: &ConsumerGroup,
+        partition: u32,
+    ) -> Result<Option<Floor>, LogError> {
+        self.inner.floor(group, partition).await
+    }
+}
+
+/// One sample of `walle.log_batches`.
+#[derive(Debug, Clone, Copy)]
+struct SizeSample {
+    /// Seconds since the first insert.
+    at_secs: f64,
+    /// The table with its TOAST table (`pg_table_size`: no indexes), bytes.
+    table_bytes: i64,
+    /// Retained batches.
+    rows: i64,
+    /// Their stored (compressed) payload bytes: the live data.
+    live_bytes: i64,
+    /// Dead tuples of the table and of its TOAST table, as the statistics last reported them.
+    dead_tuples: i64,
+}
+
+async fn sample_size(sys: &mut PgConnection, started: Instant) -> SizeSample {
+    let (table_bytes, rows, live_bytes, dead_tuples): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT pg_table_size('walle.log_batches')::int8, \
+                (SELECT count(*) FROM walle.log_batches)::int8, \
+                (SELECT coalesce(sum(pg_column_size(payload)), 0) FROM walle.log_batches)::int8, \
+                (SELECT coalesce(sum(n_dead_tup), 0) FROM pg_stat_all_tables \
+                  WHERE relid = 'walle.log_batches'::regclass \
+                     OR relid = (SELECT reltoastrelid FROM pg_class \
+                                 WHERE oid = 'walle.log_batches'::regclass))::int8",
+    )
+    .fetch_one(&mut *sys)
+    .await
+    .expect("sample log_batches size");
+    SizeSample {
+        at_secs: started.elapsed().as_secs_f64(),
+        table_bytes,
+        rows,
+        live_bytes,
+        dead_tuples,
+    }
+}
+
+/// Every `SIZE_EVERY` until `stop`, then once more: the size of `walle.log_batches`.
+async fn sample_sizes(
+    sys_url: String,
+    started: Instant,
+    stop: CancellationToken,
+) -> Vec<SizeSample> {
+    let mut sys = PgConnection::connect(&sys_url)
+        .await
+        .expect("connect size sampler");
+    let mut samples = Vec::new();
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => break,
+            () = tokio::time::sleep(SIZE_EVERY) => {}
+        }
+        samples.push(sample_size(&mut sys, started).await);
+    }
+    samples.push(sample_size(&mut sys, started).await);
+    samples
+}
+
+/// The `log` section of the config.
+fn log_yaml(args: &Args) -> String {
+    let retention = match args.retention {
+        Retention::On => [
+            args.retention_batch.map(|b| format!("batch: {b}")),
+            args.retention_interval
+                .map(|i| format!("interval: {}ms", i.as_millis())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>(),
+        Retention::Off => vec!["keep: 365d".to_owned(), "interval: 60s".to_owned()],
+    };
+    if retention.is_empty() {
+        format!("log: {{ partitions: {} }}\n", args.partitions)
+    } else {
+        format!(
+            "log: {{ partitions: {}, retention: {{ {} }} }}\n",
+            args.partitions,
+            retention.join(", ")
+        )
+    }
+}
+
+fn mib(bytes: i64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
 }
 
 #[derive(Deserialize)]
@@ -579,15 +869,14 @@ async fn run_bench(args: Args) -> Report {
     let yaml = format!(
         r#"
 system_db: "{sys_url}"
-log: {{ partitions: {partitions} }}
-sources:
+{log}sources:
   - {{ id: bench, kind: postgres, connection: "{src_url}", publication: bench_pub{fill} }}
 {pools}{telemetry}pipelines:
   - id: hook
     source: bench
     sink: {{ kind: webhook, config: {{ url: "{uri}/hook" }} }}
 "#,
-        partitions = args.partitions,
+        log = log_yaml(&args),
         uri = server.uri(),
         fill = args
             .fill_ms
@@ -614,6 +903,19 @@ sources:
     let capture = (args.stages || args.sampler.is_some()).then(|| Arc::new(MetricsCapture::new()));
     let sampler_interval = args.sampler;
     let run_capture = capture.clone();
+    let appends = Arc::new(Samples::default());
+    let reads = Arc::new(Samples::default());
+    let (layer_appends, layer_reads) = (Arc::clone(&appends), Arc::clone(&reads));
+    let hooks = RunHooks {
+        log_layer: Some(LogLayer(Arc::new(move |inner| {
+            Arc::new(TimedLog {
+                inner,
+                appends: Arc::clone(&layer_appends),
+                reads: Arc::clone(&layer_reads),
+            })
+        }))),
+        ..RunHooks::default()
+    };
     let mut walle = tokio::spawn(async move {
         let telemetry = match &run_capture {
             Some(capture) => match sampler_interval {
@@ -622,7 +924,16 @@ sources:
             },
             None => Telemetry::start(None).await.expect("no-op telemetry"),
         };
-        run(config, roles, None, token, &telemetry, &Readiness::new()).await
+        run_with_hooks(
+            config,
+            roles,
+            None,
+            token,
+            &telemetry,
+            &Readiness::new(),
+            hooks,
+        )
+        .await
     });
 
     wait_for_active_slot(&src_url, &mut walle).await;
@@ -636,6 +947,8 @@ sources:
         Arc::clone(&peak_lag),
         stop_sampler.clone(),
     ));
+    let stop_sizes = CancellationToken::new();
+    let sizes = tokio::spawn(sample_sizes(sys_url.clone(), started, stop_sizes.clone()));
 
     let wal_before = wal_lsn(&src_url).await;
     write_rows(&src_url, &args, started).await;
@@ -666,6 +979,8 @@ sources:
 
     stop_sampler.cancel();
     sampler.await.expect("sampler task");
+    stop_sizes.cancel();
+    let sizes = sizes.await.expect("size sampler task");
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(60), walle)
         .await
@@ -703,6 +1018,9 @@ sources:
         stages,
         probes,
         sampler_gauges,
+        appends: appends.sorted(),
+        reads: reads.sorted(),
+        sizes,
     }
 }
 
@@ -802,6 +1120,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn quantiles_are_exact_nearest_rank() {
+        assert_eq!(quantile_ms(&[], 0.99), 0.0);
+        let sorted: Vec<u64> = (1..=1000).map(|i| i * 1_000_000).collect();
+        assert_eq!(quantile_ms(&sorted, 0.50), 500.0);
+        assert_eq!(quantile_ms(&sorted, 0.99), 990.0);
+        assert_eq!(quantile_ms(&sorted, 0.999), 999.0);
+        assert_eq!(quantile_ms(&sorted, 1.0), 1000.0);
+        assert_eq!(quantile_ms(&sorted, 0.0), 1.0);
+        assert_eq!(quantile_ms(&[7_500_000], 0.999), 7.5);
+    }
+
+    #[test]
+    fn retention_flags_render_config() {
+        let args =
+            |extra: &[&str]| Args::parse_from(["bench", "--partitions", "4"].iter().chain(extra));
+        assert_eq!(log_yaml(&args(&[])), "log: { partitions: 4 }\n");
+        assert_eq!(
+            log_yaml(&args(&["--retention", "off"])),
+            "log: { partitions: 4, retention: { keep: 365d, interval: 60s } }\n"
+        );
+        assert_eq!(
+            log_yaml(&args(&[
+                "--retention",
+                "on",
+                "--retention-batch",
+                "1000",
+                "--retention-interval",
+                "250ms"
+            ])),
+            "log: { partitions: 4, retention: { batch: 1000, interval: 250ms } }\n"
+        );
+        for retention in ["on", "off"] {
+            let yaml = format!(
+                "system_db: \"postgres://x/y\"\n{}",
+                log_yaml(&args(&["--retention", retention]))
+            );
+            Config::parse_with_env(&yaml, |_| None).expect("valid config");
+        }
+    }
+
     #[tokio::test]
     #[ignore = "needs Docker"]
     async fn bench_smoke() {
@@ -817,6 +1176,10 @@ mod tests {
         assert_eq!(report.delivered, 10_000);
         assert!(report.latency_us.len() == 10_000);
         assert_eq!(report.stages.len(), STAGES.len());
+        assert!(!report.appends.is_empty() && !report.reads.is_empty());
+        assert!(report.append_ms(0.5) > 0.0 && report.read_ms(0.5) > 0.0);
+        let size = report.final_size().expect("a final size sample");
+        assert!(size.table_bytes > 0, "{size:?}");
         for stage in &report.stages {
             assert!(stage.count > 0, "no observations for {}", stage.name);
             assert!(stage.p99_ms > 0.0, "p99 is zero for {}", stage.name);

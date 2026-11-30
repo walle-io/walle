@@ -28,7 +28,7 @@ use crate::authz::{Action, Resource};
 use crate::context::ApiContext;
 use crate::error::{ApiError, ProblemResponses};
 use crate::ops::backfill::parse_table;
-use crate::tail::{PipelineView, StreamSlot, TailEntry, TailError};
+use crate::tail::{PipelineView, StreamSlot, TailError, TailItem};
 
 /// The largest `limit`.
 pub const MAX_LIMIT: usize = 10_000;
@@ -98,10 +98,11 @@ fn parse_op(text: &str) -> Result<Op, ApiError> {
 ///
 /// - `change`: `id` is `<partition>-<offset>` in the internal log; `data` is the change in
 ///   payload v1 (the webhook sink's JSON form).
-/// - `lagged`: the client fell behind and `data.dropped` log entries were skipped for it, e.g.
-///   `{"dropped": 120}`. They are counted before the pipeline's source and transform are
-///   applied, so this is an upper bound on the pipeline's changes the client missed. Other
-///   streams and the pipeline's delivery are not affected.
+/// - `lagged`: the client fell behind, or retention trimmed entries before the tail read them,
+///   and `data.dropped` log entries were skipped for it, e.g. `{"dropped": 120}`. They are
+///   counted before the pipeline's source and transform are applied, so this is an upper bound
+///   on the pipeline's changes the client missed. Other streams and the pipeline's delivery are
+///   not affected.
 /// - `end`: the last event, with `data.reason` `limit` (`limit` changes sent), `max_duration`
 ///   (`api.tail.max_duration`, default 1 h) or `shutdown`.
 ///
@@ -213,7 +214,7 @@ struct Stream {
     subject: String,
     pipeline: String,
     view: PipelineView,
-    receiver: broadcast::Receiver<Arc<TailEntry>>,
+    receiver: broadcast::Receiver<Arc<TailItem>>,
     events: mpsc::Sender<Result<Event, Infallible>>,
     limit: Option<usize>,
     max_duration: Duration,
@@ -235,8 +236,16 @@ impl Stream {
                 () = &mut deadline => break Close::MaxDuration,
                 received = self.receiver.recv() => received,
             };
-            let (event, is_change) = match received {
-                Ok(entry) => {
+            let (event, is_change) = match received.as_deref() {
+                // Retention trimmed `n` entries before the hub read them: shown like a lag.
+                Ok(&TailItem::Gap { dropped: n, .. }) => {
+                    dropped += n;
+                    (
+                        json_event("lagged", serde_json::json!({ "dropped": n })),
+                        false,
+                    )
+                }
+                Ok(TailItem::Entry(entry)) => {
                     // A schema lookup can wait on the system DB: shutdown, the client going away
                     // and `max_duration` still end the stream meanwhile.
                     let change = tokio::select! {
@@ -244,7 +253,7 @@ impl Stream {
                         () = self.shutdown.cancelled() => break Close::Shutdown,
                         () = self.events.closed() => break Close::ClientGone,
                         () = &mut deadline => break Close::MaxDuration,
-                        change = self.view.apply(&entry) => change,
+                        change = self.view.apply(entry) => change,
                     };
                     let Some(change) = change else { continue };
                     let id = format!("{}-{}", entry.partition, entry.entry.offset.0);
@@ -262,7 +271,7 @@ impl Stream {
                 }
                 // `n` counts log entries of every source, before the view: an upper bound on
                 // this pipeline's changes.
-                Err(broadcast::error::RecvError::Lagged(n)) => {
+                Err(&broadcast::error::RecvError::Lagged(n)) => {
                     dropped += n;
                     (
                         json_event("lagged", serde_json::json!({ "dropped": n })),

@@ -3,16 +3,23 @@
 //! Vocabulary: *K* is the next log offset the sink has committed for this partition, *S* its
 //! transaction sequence (one more per committed transaction), *W* walle's committed offset.
 //!
-//! - **Start.** Open a session (fencing older ones), read *W*, and reconcile: `K == W` starts at
-//!   *K*; `K > W` (a crash after the sink's commit, before walle's) starts at *K*; `K < W` stops
-//!   with [`WorkerError::SinkDiverged`]; no *K* starts at *W* with `S = 0` and a warning; neither
-//!   starts at 0. Except on a divergence, the start always commits `W :=` the start offset (equal
+//! - **Start.** Open a session (fencing older ones), read *W* (a group with no committed offset
+//!   joins at the log start, which is then *W*: [`LogStore::join`](walle_core::log::LogStore)),
+//!   and reconcile: `K == W` starts at *K*; `K > W` (a crash after the sink's commit, before
+//!   walle's) starts at *K*; `K < W` stops with [`WorkerError::SinkDiverged`], a joined *W*
+//!   included; no *K* starts at *W* with `S = 0` (and a warning unless the group just joined).
+//!   Except on a divergence, the start always commits `W :=` the start offset (equal
 //!   is allowed): that records this worker's lease epoch in the log, so the lease check of a
 //!   worker this open fenced at the sink fails from then on.
 //! - **Each tick:** catch *W* up if a commit of it failed, expire, the retry path, then the log
 //!   path. Every advance of *K* is a sink transaction carrying the batch and
 //!   `SinkCommit { next: end, seq: S + 1, epoch }` (`epoch` is this worker's lease epoch), so
 //!   `W <= K` always holds. Every park is preceded by a lease check (a no-op commit of *K*).
+//! - **Skip** (`discard: old`, D9). A log read at *K* that is `Truncated` below the group's floor
+//!   `f` records `skipped [K, f)`, then writes an empty transaction with
+//!   `SinkCommit { next: f, seq: S + 1, epoch }` and, once it commits, *W* := `f`: *K* = *W* and
+//!   nothing of the range reaches the sink. Parked entries are untouched. A truncation no floor
+//!   explains stops with [`WorkerError::LogTruncated`].
 //! - The worker keeps *K* and *S* in memory: `from` is always the open session's *K*. A transient
 //!   error never re-reads *W* (it may be behind), and a failed commit of *W* only marks it
 //!   behind, to be retried at the next tick.
@@ -60,7 +67,7 @@ use std::time::Instant;
 
 use tracing::Instrument as _;
 use walle_core::Change;
-use walle_core::log::Offset;
+use walle_core::log::{LogError, Offset};
 use walle_core::parking::{
     Blocking, ErrorInfo, NewParked, ParkError, Parked, ParkedId, ParkedStatus,
 };
@@ -140,11 +147,17 @@ impl PartitionWorker {
         let Some((session, sink)) = self.open_session().await? else {
             return Ok(None);
         };
-        let Some(walle) = self.read_committed().await? else {
-            return Ok(None);
+        // *W*: walle's committed offset, or, for a group with none, the log start it joins at.
+        let (walle, joined) = match self.read_committed().await? {
+            None => return Ok(None),
+            Some(Some(walle)) => (walle, false),
+            Some(None) => match self.load_committed().await? {
+                None => return Ok(None),
+                Some(start) => (start, true),
+            },
         };
         let sink_absent = sink.is_none();
-        let (committed, walle_behind) = self.reconcile(sink, walle).await?;
+        let (committed, walle_behind) = self.reconcile(sink, walle, joined).await?;
         self.eos = Some(Eos {
             session: Mutex::new(session),
             committed,
@@ -201,26 +214,28 @@ impl PartitionWorker {
         }
     }
 
-    /// Decide where to start from the sink's committed state and walle's offset, then commit the
-    /// start as walle's offset (recording this worker's lease epoch; `ConsumerFenced` stops: a
+    /// Decide where to start from the sink's committed state and walle's offset *W* (`joined`:
+    /// the group had none and just joined at the log start), then commit the start as walle's
+    /// offset (recording this worker's lease epoch; `ConsumerFenced` stops: a
     /// newer worker owns the partition). Returns *K*/*S* and whether walle's offset is still
     /// behind *K* (that commit failed transiently; retried before anything else at the next
     /// tick).
     async fn reconcile(
         &mut self,
         sink: Option<SinkCommit>,
-        walle: Option<Offset>,
+        w: Offset,
+        joined: bool,
     ) -> Result<(SinkCommit, bool), WorkerError> {
         let Some(k) = sink else {
-            let next = walle.unwrap_or(Offset(0));
-            if let Some(w) = walle {
+            let next = w;
+            if !joined {
                 tracing::warn!(
                     pipeline = %self.config.pipeline,
                     "sink has no committed offsets for partition {}; starting at walle's offset \
                      {} (offsets expired, a new offsets topic, or a pipeline switched to \
                      exactly_once)",
                     self.partition,
-                    w.0
+                    next.0
                 );
             }
             let start = SinkCommit {
@@ -230,8 +245,8 @@ impl PartitionWorker {
             };
             return Ok((start, self.commit_walle(next).await?));
         };
-        // Nothing committed by walle is offset 0: a sink with any K is at or past it.
-        let w = walle.unwrap_or(Offset(0));
+        // A K below a joined W (the log start) is a divergence too: the sink is behind what the
+        // log still holds for this pipeline.
         if k.next < w {
             return Err(WorkerError::SinkDiverged {
                 partition: self.partition,
@@ -870,11 +885,18 @@ impl PartitionWorker {
     ) -> Result<Step, Interrupt> {
         let committed = self.eos().committed;
         let started = Instant::now();
-        let entries = self
+        let read = self
             .log
             .read(self.partition, committed.next, self.config.max_batch)
-            .await?;
+            .await;
         self.recorder.phase("read", started.elapsed());
+        let entries = match read {
+            Ok(entries) => entries,
+            Err(LogError::Truncated { start, .. }) => {
+                return self.eos_skip_to_floor(from, start).await;
+            }
+            Err(e) => return Err(e.into()),
+        };
         let Some(last) = entries.last() else {
             return Ok(if retried { Step::Busy } else { Step::Idle });
         };
@@ -937,6 +959,29 @@ impl PartitionWorker {
             epoch: self.lease_epoch(),
         };
         self.eos_write(send, prepared.changes, commit, from).await
+    }
+
+    /// The read at *K* was `Truncated` (the log starts at `start`): skip to the group's floor `f`
+    /// ([`PartitionWorker::discard_to_floor`]) with an empty transaction carrying
+    /// `SinkCommit { next: f, seq: S + 1, epoch }`, then *W* := `f`. So *K* = *W* = `f` and
+    /// nothing of the skipped range reaches the sink.
+    async fn eos_skip_to_floor(
+        &mut self,
+        from: &mut Offset,
+        start: u64,
+    ) -> Result<Step, Interrupt> {
+        // The lease check: a worker another one took over must not record a skip.
+        self.eos_lease_check().await?;
+        let committed = self.eos().committed;
+        let Some(floor) = self.discard_to_floor(committed.next, start).await? else {
+            return Ok(Step::Busy); // shutdown
+        };
+        let commit = SinkCommit {
+            next: floor,
+            seq: committed.seq + 1,
+            epoch: self.lease_epoch(),
+        };
+        self.eos_write(Vec::new(), Vec::new(), commit, from).await
     }
 
     /// Write `changes` (resolved; `send` holds them as read, for parking) with `commit` until the

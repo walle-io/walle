@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
+use crate::emit::{AppendGate, Blocked};
+
 type Components = Vec<(String, Arc<AtomicBool>)>;
 
 /// The set of registered components and the process-wide shutting-down mark.
@@ -15,6 +17,8 @@ pub struct Readiness {
     shutting_down: Arc<AtomicBool>,
     /// Set by [`Readiness::set_started`]; until then nothing is ready.
     started: Arc<AtomicBool>,
+    /// The gate this process's readers append through, reported as `blocked` (D8).
+    gate: Arc<Mutex<AppendGate>>,
 }
 
 impl Readiness {
@@ -35,6 +39,12 @@ impl Readiness {
     /// Marks every component as registered; before this the report is "starting" and not ready.
     pub fn set_started(&self) {
         self.started.store(true, Ordering::Relaxed);
+    }
+
+    /// Report why `gate` holds appends as `blocked`. Being blocked never makes the process not
+    /// ready (D8): its workers must keep draining the backlog.
+    pub fn watch_blocked(&self, gate: AppendGate) {
+        *self.gate.lock().unwrap_or_else(PoisonError::into_inner) = gate;
     }
 
     /// From now on the report is not ready, whatever the components say.
@@ -60,6 +70,11 @@ impl Readiness {
             starting,
             shutting_down,
             components,
+            blocked: self
+                .gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .blocked(),
         }
     }
 }
@@ -90,6 +105,9 @@ pub struct ReadinessReport {
     pub starting: bool,
     pub shutting_down: bool,
     pub components: Vec<ComponentStatus>,
+    /// Why this process's readers' appends are held, while they are; it does not change `ready`.
+    #[serde(default)]
+    pub blocked: Option<Blocked>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +125,25 @@ mod tests {
             name: name.into(),
             ready,
         }
+    }
+
+    #[test]
+    fn blocked_is_reported_and_stays_ready() {
+        let readiness = Readiness::new();
+        readiness.set_started();
+        assert_eq!(readiness.report().blocked, None);
+        let (tx, gate) = AppendGate::channel();
+        readiness.watch_blocked(gate);
+        let blocked = Blocked {
+            pipelines: vec!["p".into()],
+            reasons: vec![crate::retention::LimitKind::Bytes],
+        };
+        tx.send_replace(Some(blocked.clone()));
+        let report = readiness.report();
+        assert!(report.ready, "blocked is still ready (D8)");
+        assert_eq!(report.blocked, Some(blocked));
+        tx.send_replace(None);
+        assert_eq!(readiness.report().blocked, None);
     }
 
     #[test]

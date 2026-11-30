@@ -2,6 +2,21 @@
 # a missing variable is an error.
 system_db: postgres://walle:walle@localhost:5432/walle   # walle's own Postgres (etl state + log)
 log: { partitions: 16 }
+# Optional: the log's retention and the limits of a pipeline's backlog. Everything below is the
+# default; a pipeline overrides `backlog` field by field with `pipelines[].backlog`.
+# log:
+#   partitions: 16
+#   orphan_grace: 24h     # forget a group whose pipeline no running instance has, after this; null = never
+#   retention:
+#     keep: 0s            # delivered entries are kept at least this long, up to 365d
+#     interval: 1s        # janitor tick, 100ms to 60s
+#     batch: 5000         # batches deleted per partition per tick, at least 100
+#     vacuum_every: 5s    # janitor VACUUM of log_batches after trims, 1s to 10min
+#   backlog:              # default for every consumer group, configured or orphaned
+#     max_messages: null  # >= 1
+#     max_bytes: 10GiB    # >= 1MiB
+#     max_age: null       # > 0
+#     discard: block      # block (stop every reader) | old (drop the oldest batches)
 # Optional: how long a stop (SIGTERM or SIGINT) may take before the process exits with status 1,
 # 1s to 10min. Default 25s. A second signal exits at once with status 130.
 # shutdown_timeout: 25s
@@ -53,6 +68,9 @@ pipelines:
     # the reader starts with this set (it seeds just this sink; other pipelines get nothing).
     # Default false.
     # initial_snapshot: true
+    # Optional: backlog limits of this pipeline, overriding `log.backlog` field by field; `null`
+    # removes an inherited limit.
+    # backlog: { max_bytes: 1GiB, discard: old }
     # What to do with changes the sink fails to take. All fields optional; the values below are
     # the defaults except where marked. Durations: 500ms, 1s, 10m, 7d. Sizes: 4096, 64KiB, 256MiB.
     # on_failure:

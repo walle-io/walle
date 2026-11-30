@@ -9,7 +9,8 @@ use opentelemetry::KeyValue;
 use tracing::Instrument as _;
 use walle_core::Change;
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore, Offset, OffsetRange, WriterLease,
+    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset, OffsetRange,
+    WriterLease,
 };
 
 use crate::LogMetrics;
@@ -187,6 +188,23 @@ impl LogStore for MeteredLog {
         partition: u32,
     ) -> Result<Option<Offset>, LogError> {
         self.inner.committed(group, partition).await
+    }
+
+    async fn join(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        self.inner.join(group, lease, partition).await
+    }
+
+    async fn floor(
+        &self,
+        group: &ConsumerGroup,
+        partition: u32,
+    ) -> Result<Option<Floor>, LogError> {
+        self.inner.floor(group, partition).await
     }
 }
 

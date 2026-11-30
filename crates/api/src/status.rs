@@ -15,17 +15,22 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use walle_core::control::{ControlStore, PipelineControl};
-use walle_core::instances::{Instance, InstanceListing, InstanceRegistry, Totals};
+use walle_core::instances::{InstanceListing, InstanceRegistry, Totals};
 use walle_core::log::{ConsumerGroup, LogStore};
 use walle_core::parking::{ParkedUsage, ParkingStore};
+use walle_core::retention::{
+    BacklogDiscard, BacklogLimits, Discard, LogRetention, LogUsage, evaluate_backlogs,
+};
 
-use crate::catalog::{Catalog, PipelineDescription, PipelineEntry, SourceEntry};
+use crate::catalog::{Catalog, PipelineEntry, SourceEntry};
 use crate::dto::{
-    Backlog, ComponentState, LogLag, ManagedBy, ObservedPause, PAUSE_GROWTH_WARNING, ParkedSummary,
-    PartitionLag, PauseView, PipelineRates, PipelineState, PipelineStatus, SinkView, SlotStats,
-    SourceRates, SourceStatus, TablesView, Usage,
+    Backlog, BacklogState, BacklogView, ComponentState, DiscardView, LimitsView, LogLag, LogStatus,
+    ManagedBy, ObservedPause, ParkedSummary, PartitionLag, PauseView, PipelineRates, PipelineState,
+    PipelineStatus, SinkView, SlotStats, SourceRates, SourceStatus, TablesView, Usage,
+    pause_growth_warning,
 };
 use crate::error::ApiError;
+use crate::ops::log::{live, merge_blocked};
 use crate::routes::audit::rfc3339;
 use crate::routes::instances::is_stale;
 
@@ -41,11 +46,15 @@ pub const SAMPLES_KEPT: usize = 13;
 /// Builds the status of the configured sources and pipelines.
 pub struct StatusService {
     log: Arc<dyn LogStore>,
+    retention: Arc<dyn LogRetention>,
     parking: Arc<dyn ParkingStore>,
     instances: Arc<dyn InstanceRegistry>,
     controls: Arc<dyn ControlStore>,
     catalog: Arc<Catalog>,
     lag_cache: Mutex<HashMap<String, (Instant, LogLag)>>,
+    /// The log's usage as last read, shared by every pipeline's backlog.
+    usage_cache: Mutex<Option<(Instant, LogUsage)>>,
+    backlog_cache: Mutex<HashMap<String, (Instant, BacklogView)>>,
     samples: Mutex<Samples>,
 }
 
@@ -79,6 +88,7 @@ fn unavailable(what: &'static str) -> impl FnOnce(&dyn std::fmt::Display) -> Api
 impl StatusService {
     pub fn new(
         log: Arc<dyn LogStore>,
+        retention: Arc<dyn LogRetention>,
         parking: Arc<dyn ParkingStore>,
         instances: Arc<dyn InstanceRegistry>,
         controls: Arc<dyn ControlStore>,
@@ -86,11 +96,14 @@ impl StatusService {
     ) -> Self {
         Self {
             log,
+            retention,
             parking,
             instances,
             controls,
             catalog,
             lag_cache: Mutex::default(),
+            usage_cache: Mutex::default(),
+            backlog_cache: Mutex::default(),
             samples: Mutex::default(),
         }
     }
@@ -231,6 +244,119 @@ impl StatusService {
         Ok(lag)
     }
 
+    /// What the log holds, cached for [`LAG_CACHE`].
+    async fn usage(&self) -> Result<LogUsage, ApiError> {
+        {
+            let cache = self.usage_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, usage)) = cache.as_ref()
+                && at.elapsed() < LAG_CACHE
+            {
+                return Ok(usage.clone());
+            }
+        }
+        let usage = self
+            .retention
+            .usage()
+            .await
+            .map_err(|e| unavailable("log")(&e))?;
+        *self.usage_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), usage.clone()));
+        Ok(usage)
+    }
+
+    /// The backlog of `entry` against its limits, cached for [`LAG_CACHE`].
+    async fn backlog(&self, entry: &PipelineEntry) -> Result<BacklogView, ApiError> {
+        let id = &entry.description.id;
+        {
+            let cache = self.backlog_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, view)) = cache.get(id)
+                && at.elapsed() < LAG_CACHE
+            {
+                return Ok(view.clone());
+            }
+        }
+        let usage = self.usage().await?;
+        let own = LogUsage {
+            now: usage.now,
+            partitions: Vec::new(),
+            groups: usage
+                .groups
+                .into_iter()
+                .filter(|g| g.group == *id)
+                .collect(),
+        };
+        let limits = entry.limits;
+        let state = evaluate_backlogs(&own, &|_| limits).into_iter().next();
+        let discarded = self
+            .retention
+            .discarded_entries(id)
+            .await
+            .map_err(|e| unavailable("log")(&e))?;
+        let mut view = empty_backlog(&limits);
+        view.discarded = discarded;
+        if let Some(state) = state {
+            view.changes = state.entries;
+            view.bytes = state.bytes;
+            view.oldest_age_secs = state.age.map(|age| age.as_secs_f64());
+            view.state = match (state.over.is_empty(), limits.discard) {
+                (true, _) => BacklogState::Ok,
+                (false, BacklogDiscard::Block) => BacklogState::Blocking,
+                (false, BacklogDiscard::Old) => BacklogState::Discarding,
+            };
+        }
+        self.backlog_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), (Instant::now(), view.clone()));
+        Ok(view)
+    }
+
+    /// `GET /api/v1/log`: what the log holds, who holds it back and what is orphaned.
+    pub async fn log_status(&self) -> Result<LogStatus, ApiError> {
+        let usage = self.usage().await?;
+        let physical_bytes = self
+            .retention
+            .physical_bytes()
+            .await
+            .map_err(|e| unavailable("log")(&e))?;
+        let orphans = self
+            .retention
+            .orphans()
+            .await
+            .map_err(|e| unavailable("log")(&e))?;
+        let listing = self.listing().await?;
+        let configured = self
+            .catalog
+            .pipelines
+            .iter()
+            .map(|p| p.description.id.clone())
+            .collect();
+        Ok(crate::ops::log::log_status(
+            &usage,
+            physical_bytes,
+            orphans,
+            &listing,
+            &self.catalog.log,
+            &configured,
+        ))
+    }
+
+    /// `pipeline`'s discards after `after`, oldest first; `404` when it is not configured.
+    pub async fn discards(
+        &self,
+        pipeline: &str,
+        after: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<DiscardView>, ApiError> {
+        self.pipeline_entry(pipeline)?;
+        let rows = self
+            .retention
+            .discards(pipeline, after, limit)
+            .await
+            .map_err(|e| unavailable("log")(&e))?;
+        Ok(rows.into_iter().map(discard_view).collect())
+    }
+
     async fn listing(&self) -> Result<InstanceListing, ApiError> {
         self.instances
             .list()
@@ -260,7 +386,7 @@ impl StatusService {
     pub async fn pause(&self, id: &str, control: &PipelineControl) -> Result<PauseView, ApiError> {
         let entry = self.pipeline_entry(id)?;
         let listing = self.listing().await?;
-        let mut view = self.pause_view(&entry.description, &listing, Some(control));
+        let mut view = self.pause_view(entry, &listing, Some(control));
         view.backlog.changes = self.lag(id).await?.changes;
         Ok(view)
     }
@@ -319,6 +445,7 @@ impl StatusService {
         let control = self.control(id).await?;
         let mut status = self.pipeline_from(entry, listing, control.as_ref());
         status.lag = self.lag(id).await?;
+        status.backlog = self.backlog(entry).await?;
         status.paused.backlog.changes = status.lag.changes;
         let stats = self
             .parking
@@ -343,7 +470,7 @@ impl StatusService {
         let d = &entry.description;
         let component = format!("worker:{}", d.id);
         let workers = components(listing, &component);
-        let paused = self.pause_view(d, listing, control);
+        let paused = self.pause_view(entry, listing, control);
         // Paused once every instance running a worker of the pipeline reports it paused.
         let all_observed = || {
             live(listing)
@@ -388,6 +515,7 @@ impl StatusService {
                 changes: 0,
                 partitions: Vec::new(),
             },
+            backlog: empty_backlog(&entry.limits),
             parked: ParkedSummary {
                 retrying: usage(ParkedUsage::default()),
                 dead: usage(ParkedUsage::default()),
@@ -401,10 +529,11 @@ impl StatusService {
     /// fills in the lag).
     fn pause_view(
         &self,
-        d: &PipelineDescription,
+        entry: &PipelineEntry,
         listing: &InstanceListing,
         control: Option<&PipelineControl>,
     ) -> PauseView {
+        let d = &entry.description;
         let observed = live(listing)
             .filter_map(|i| {
                 i.report.paused.get(&d.id).map(|&paused| ObservedPause {
@@ -426,7 +555,7 @@ impl StatusService {
                 ingest_per_sec: self.source_rates(&d.source).changes_per_sec,
             },
             warnings: match requested {
-                true => vec![PAUSE_GROWTH_WARNING.to_owned()],
+                true => vec![pause_growth_warning(&entry.limits)],
                 false => Vec::new(),
             },
         }
@@ -456,17 +585,49 @@ impl StatusService {
             readers: components(listing, &format!("reader:{}", d.id)),
             slot_stats,
             rates: self.source_rates(&d.id),
+            blocked: merge_blocked(
+                live(listing)
+                    .filter(|i| {
+                        let reader = format!("reader:{}", d.id);
+                        i.report
+                            .readiness
+                            .components
+                            .iter()
+                            .any(|c| c.name == reader)
+                    })
+                    .filter_map(|i| i.report.blocked.as_ref()),
+            ),
         }
     }
 }
 
-/// The non-stale instances of `listing`.
-fn live(listing: &InstanceListing) -> impl Iterator<Item = &Instance> {
-    let now = listing.now;
-    listing
-        .instances
-        .iter()
-        .filter(move |i| !is_stale(now, i.last_seen))
+fn empty_backlog(limits: &BacklogLimits) -> BacklogView {
+    BacklogView {
+        changes: 0,
+        bytes: 0,
+        oldest_age_secs: None,
+        limits: LimitsView {
+            max_messages: limits.max_messages,
+            max_bytes: limits.max_bytes,
+            max_age_secs: limits.max_age.map(|age| age.as_secs()),
+            discard: limits.discard.as_str().to_owned(),
+        },
+        state: BacklogState::Ok,
+        discarded: 0,
+    }
+}
+
+fn discard_view((seq, d): (i64, Discard)) -> DiscardView {
+    DiscardView {
+        seq,
+        partition: d.partition,
+        from: d.from.0,
+        to: d.to.0,
+        entries: d.entries,
+        kind: d.kind.as_str().to_owned(),
+        reason: d.reason.as_str().to_owned(),
+        at: rfc3339(d.at),
+    }
 }
 
 /// Every non-stale instance's component called `name`.
@@ -540,11 +701,13 @@ mod tests {
                 route: BTreeMap::new(),
                 columns: Vec::new(),
                 on_failure: "retry".into(),
+                backlog: "max_bytes 10.0 GiB (default)".into(),
                 on_transform_error: "dead".into(),
                 initial_snapshot: false,
                 selected_tables: None,
             },
             exhausted_skip: false,
+            limits: walle_core::retention::BacklogLimits::default(),
             transform: Arc::new(walle_transform::Transform::identity()),
         };
         Catalog::new(vec![source], vec![pipeline], b"{}")
@@ -562,6 +725,7 @@ mod tests {
         let instances = Arc::new(MemoryInstances::new());
         let controls = Arc::new(MemoryControls::new());
         let status = StatusService::new(
+            log.clone(),
             log.clone(),
             Arc::new(MemoryParking::new()),
             instances.clone(),
@@ -980,10 +1144,8 @@ mod tests {
         assert_eq!(view.backlog.ingest_per_sec, Some(20.0));
         assert_eq!(
             view.warnings,
-            [
-                "the log has no size limit: while paused it grows in the system DB by the \
-              source's change rate, and the backlog is delivered on resume"
-            ]
+            [pause_growth_warning(&BacklogLimits::default())],
+            "built from the pipeline's limits"
         );
         let status = f.status.pipeline("orders").await.unwrap();
         assert_eq!(status.paused.warnings, view.warnings);

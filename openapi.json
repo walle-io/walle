@@ -673,6 +673,77 @@
         "x-walle-data-read": "none"
       }
     },
+    "/api/v1/log": {
+      "get": {
+        "tags": [
+          "status"
+        ],
+        "summary": "What the log holds, who is holding it back, and which consumer groups are orphaned.",
+        "operationId": "get_log",
+        "responses": {
+          "200": {
+            "description": "The log's usage, any block and the orphaned groups",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "none"
+      }
+    },
     "/api/v1/me": {
       "get": {
         "tags": [
@@ -975,6 +1046,132 @@
         },
         "x-walle-role": "viewer",
         "x-walle-data-read": "none"
+      }
+    },
+    "/api/v1/pipelines/{pipeline}/discards": {
+      "get": {
+        "tags": [
+          "status"
+        ],
+        "summary": "The ranges of entries a pipeline gave up under `discard: old` (D10), oldest first.",
+        "operationId": "list_discards",
+        "parameters": [
+          {
+            "name": "pipeline",
+            "in": "path",
+            "description": "The pipeline id from the config",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Only discards with a `seq` above this one (the last `seq` of the previous page).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most this many, between 1 and 500; default 100.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of discards, by `seq`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DiscardView"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`limit` is out of range",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No pipeline has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "optional"
       }
     },
     "/api/v1/pipelines/{pipeline}/dlq": {
@@ -1988,7 +2185,7 @@
           "tail"
         ],
         "summary": "Stream a pipeline's changes live, after its transform, as Server-Sent Events (viewer and\n`data:read`).",
-        "description": "The stream starts at the log's end when it opens: there is no history and no resume\n(`Last-Event-ID` is ignored). It shows what the pipeline's sink receives: the pipeline's\nsource only, after its table and op selection, filter and columns, in payload v1. Changes the\nfilter drops are not shown. Events:\n\n- `change`: `id` is `<partition>-<offset>` in the internal log; `data` is the change in\n  payload v1 (the webhook sink's JSON form).\n- `lagged`: the client fell behind and `data.dropped` log entries were skipped for it, e.g.\n  `{\"dropped\": 120}`. They are counted before the pipeline's source and transform are\n  applied, so this is an upper bound on the pipeline's changes the client missed. Other\n  streams and the pipeline's delivery are not affected.\n- `end`: the last event, with `data.reason` `limit` (`limit` changes sent), `max_duration`\n  (`api.tail.max_duration`, default 1 h) or `shutdown`.\n\nA comment line (`:`) is sent every 15 s while nothing else is. At most `api.tail.max_streams`\nstreams (default 8) are open per process; another is refused with `429`.",
+        "description": "The stream starts at the log's end when it opens: there is no history and no resume\n(`Last-Event-ID` is ignored). It shows what the pipeline's sink receives: the pipeline's\nsource only, after its table and op selection, filter and columns, in payload v1. Changes the\nfilter drops are not shown. Events:\n\n- `change`: `id` is `<partition>-<offset>` in the internal log; `data` is the change in\n  payload v1 (the webhook sink's JSON form).\n- `lagged`: the client fell behind, or retention trimmed entries before the tail read them,\n  and `data.dropped` log entries were skipped for it, e.g. `{\"dropped\": 120}`. They are\n  counted before the pipeline's source and transform are applied, so this is an upper bound\n  on the pipeline's changes the client missed. Other streams and the pipeline's delivery are\n  not affected.\n- `end`: the last event, with `data.reason` `limit` (`limit` changes sent), `max_duration`\n  (`api.tail.max_duration`, default 1 h) or `shutdown`.\n\nA comment line (`:`) is sent every 15 s while nothing else is. At most `api.tail.max_streams`\nstreams (default 8) are open per process; another is refused with `429`.",
         "operationId": "tail_pipeline",
         "parameters": [
           {
@@ -2668,6 +2865,85 @@
           }
         }
       },
+      "BacklogState": {
+        "type": "string",
+        "description": "Where a backlog stands against its limits.",
+        "enum": [
+          "ok",
+          "blocking",
+          "discarding"
+        ]
+      },
+      "BacklogView": {
+        "type": "object",
+        "description": "A pipeline's backlog in the log (what it has not consumed and the log still holds), against\nits limits.",
+        "required": [
+          "changes",
+          "bytes",
+          "oldest_age_secs",
+          "limits",
+          "state",
+          "discarded"
+        ],
+        "properties": {
+          "changes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Entries from its position to the end, over the partitions.",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The payload bytes of the batches holding them.",
+            "minimum": 0
+          },
+          "oldest_age_secs": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The age of the oldest, by the system DB's clock; `null` when the backlog is empty."
+          },
+          "limits": {
+            "$ref": "#/components/schemas/LimitsView"
+          },
+          "state": {
+            "$ref": "#/components/schemas/BacklogState"
+          },
+          "discarded": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Entries this pipeline has skipped under `discard: old`, all time.",
+            "minimum": 0
+          }
+        }
+      },
+      "BlockedView": {
+        "type": "object",
+        "description": "Why appends are held: the pipelines whose backlog is full, and the limits reached.",
+        "required": [
+          "pipelines",
+          "reasons"
+        ],
+        "properties": {
+          "pipelines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Pipeline ids, sorted."
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`max_messages`, `max_bytes` or `max_age`, sorted."
+          }
+        }
+      },
       "ColumnView": {
         "type": "object",
         "description": "One column of a schema version.",
@@ -2775,6 +3051,61 @@
           }
         }
       },
+      "DiscardView": {
+        "type": "object",
+        "description": "One range of entries a pipeline gave up (D10).",
+        "required": [
+          "seq",
+          "partition",
+          "from",
+          "to",
+          "entries",
+          "kind",
+          "reason",
+          "at"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Pass the last one as `after` for the next page."
+          },
+          "partition": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "from": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The first discarded offset.",
+            "minimum": 0
+          },
+          "to": {
+            "type": "integer",
+            "format": "int64",
+            "description": "One past the last discarded offset.",
+            "minimum": 0
+          },
+          "entries": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string",
+            "description": "`floor_raised` (the janitor) or `skipped` (the worker)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "The limit reached: `max_messages`, `max_bytes` or `max_age`."
+          },
+          "at": {
+            "type": "string",
+            "description": "When it was recorded (RFC 3339, UTC)."
+          }
+        }
+      },
       "DlqPage": {
         "type": "object",
         "description": "A page of parked changes, in id order.",
@@ -2808,6 +3139,46 @@
           "transform",
           "unknown"
         ]
+      },
+      "GroupBacklogView": {
+        "type": "object",
+        "description": "One consumer group's backlog over every partition.",
+        "required": [
+          "group",
+          "entries",
+          "bytes",
+          "oldest_age_secs",
+          "configured"
+        ],
+        "properties": {
+          "group": {
+            "type": "string"
+          },
+          "entries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Entries past the group's position (`max(committed, floor)`), over the partitions.",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Payload bytes of those entries' batches.",
+            "minimum": 0
+          },
+          "oldest_age_secs": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The age of the oldest of those batches; `null` when the group is caught up."
+          },
+          "configured": {
+            "type": "boolean",
+            "description": "Whether a running instance's config has this pipeline (for `walle log status`, the\nlocal config counts too). An unconfigured group holds retention until it is forgotten\n(after `log.orphan_grace`, or by `walle log forget-group`), and never blocks a reader."
+          }
+        }
       },
       "InstanceEntry": {
         "type": "object",
@@ -2867,6 +3238,46 @@
           }
         }
       },
+      "LimitsView": {
+        "type": "object",
+        "description": "A pipeline's effective backlog limits; `null` is no limit.",
+        "required": [
+          "max_messages",
+          "max_bytes",
+          "max_age_secs",
+          "discard"
+        ],
+        "properties": {
+          "max_messages": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "max_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "max_age_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "discard": {
+            "type": "string",
+            "description": "`block` or `old`."
+          }
+        }
+      },
       "LogLag": {
         "type": "object",
         "description": "Changes in the log the pipeline has not committed yet (D15), cached for 2 s.",
@@ -2886,6 +3297,83 @@
             "items": {
               "$ref": "#/components/schemas/PartitionLag"
             }
+          }
+        }
+      },
+      "LogStatus": {
+        "type": "object",
+        "description": "`GET /api/v1/log`: the internal log as a whole (D12).",
+        "required": [
+          "partitions",
+          "bytes",
+          "entries",
+          "oldest_age_secs",
+          "physical_bytes",
+          "blocked",
+          "orphans",
+          "groups",
+          "retention"
+        ],
+        "properties": {
+          "partitions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PartitionUsageView"
+            }
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Payload bytes of the retained batches, over the partitions.",
+            "minimum": 0
+          },
+          "entries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Retained entries, over the partitions.",
+            "minimum": 0
+          },
+          "oldest_age_secs": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The age of the oldest retained batch; `null` when nothing is retained."
+          },
+          "physical_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "What `walle.log_batches` takes in the system DB, indexes and TOAST included.",
+            "minimum": 0
+          },
+          "blocked": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BlockedView",
+                "description": "Why readers' appends are held anywhere, while they are."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "orphans": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrphanView"
+            },
+            "description": "Consumer groups whose pipeline no running instance has."
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GroupBacklogView"
+            },
+            "description": "Every consumer group in the log with its backlog, by group id, whether or not its\npipeline is configured anywhere."
+          },
+          "retention": {
+            "$ref": "#/components/schemas/RetentionView"
           }
         }
       },
@@ -2914,6 +3402,44 @@
           },
           "paused": {
             "type": "boolean"
+          }
+        }
+      },
+      "OrphanView": {
+        "type": "object",
+        "description": "A consumer group whose pipeline is not configured on any running instance (D4).",
+        "required": [
+          "group",
+          "first_seen",
+          "forget_at",
+          "entries",
+          "bytes"
+        ],
+        "properties": {
+          "group": {
+            "type": "string"
+          },
+          "first_seen": {
+            "type": "string",
+            "description": "When it was first seen orphaned (RFC 3339, UTC)."
+          },
+          "forget_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it is forgotten (RFC 3339, UTC); `null` when `log.orphan_grace` is `null`."
+          },
+          "entries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Entries it still holds in the log.",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -3063,6 +3589,54 @@
           }
         }
       },
+      "PartitionUsageView": {
+        "type": "object",
+        "description": "One log partition.",
+        "required": [
+          "partition",
+          "start",
+          "end",
+          "entries",
+          "bytes",
+          "oldest_age_secs"
+        ],
+        "properties": {
+          "partition": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "start": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The first retained offset.",
+            "minimum": 0
+          },
+          "end": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The next offset to be written.",
+            "minimum": 0
+          },
+          "entries": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "oldest_age_secs": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          }
+        }
+      },
       "PauseRequest": {
         "type": "object",
         "properties": {
@@ -3079,7 +3653,7 @@
       },
       "PauseView": {
         "type": "object",
-        "description": "Whether the pipeline is paused: what was asked, and what each worker observes (D19).\n\nA pause stops the pipeline's workers only: its reader keeps streaming into the log, so the\nreplication slot keeps advancing and the source is unaffected. The log has no size limit and\n`on_failure.limits` bounds parked changes only, which a paused worker never creates, so what\na long pause costs is log growth in the system DB and a backlog to deliver on resume.",
+        "description": "Whether the pipeline is paused: what was asked, and what each worker observes (D19).\n\nA pause stops the pipeline's workers only: its reader keeps streaming into the log, so the\nreplication slot keeps advancing until the pipeline's backlog reaches its limits\n(`backlog.*`, D6): then `discard: block` stops every source, and `discard: old` discards the\noldest changes (`warnings` says which and at what size).",
         "required": [
           "requested",
           "reason",
@@ -3131,7 +3705,7 @@
             "items": {
               "type": "string"
             },
-            "description": "While paused: that the log grows without a limit until the resume."
+            "description": "While paused: what the backlog reaching its limits does ([`pause_growth_warning`])."
           }
         }
       },
@@ -3213,6 +3787,7 @@
           "state",
           "workers",
           "lag",
+          "backlog",
           "parked",
           "rates",
           "paused"
@@ -3280,6 +3855,10 @@
           },
           "lag": {
             "$ref": "#/components/schemas/LogLag"
+          },
+          "backlog": {
+            "$ref": "#/components/schemas/BacklogView",
+            "description": "The pipeline's backlog in the log against its limits (D12)."
           },
           "parked": {
             "$ref": "#/components/schemas/ParkedSummary"
@@ -3436,6 +4015,26 @@
         "type": "object",
         "description": "No members.",
         "additionalProperties": false
+      },
+      "RetentionView": {
+        "type": "object",
+        "description": "`log.retention`.",
+        "required": [
+          "keep_secs",
+          "interval_secs"
+        ],
+        "properties": {
+          "keep_secs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "interval_secs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
       },
       "RetryRequest": {
         "type": "object",
@@ -3667,7 +4266,8 @@
           "initial_snapshot",
           "readers",
           "slot_stats",
-          "rates"
+          "rates",
+          "blocked"
         ],
         "properties": {
           "id": {
@@ -3710,6 +4310,17 @@
           },
           "rates": {
             "$ref": "#/components/schemas/SourceRates"
+          },
+          "blocked": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BlockedView",
+                "description": "Why its readers' appends are held, while they are (D7): the pipelines whose backlog is\nfull under `discard: block`; `null` otherwise."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },

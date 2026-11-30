@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::ValueEnum as _;
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
+use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use walle_api::server::{ApiBound, ApiServer};
@@ -15,12 +16,13 @@ use walle_core::SourceId;
 use walle_core::audit::AuditError;
 use walle_core::backfill::{BackfillError, BackfillStore};
 use walle_core::control::{ControlError, PauseGate};
-use walle_core::emit::{Emitter, LogEmitter};
+use walle_core::emit::{AppendGate, Emitter, LogEmitter};
 use walle_core::health::Readiness;
 use walle_core::instances::{InstanceError, InstanceRegistry};
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore, WriterLease};
 use walle_core::migrations::MigrationError;
 use walle_core::parking::{ParkError, ParkingStore};
+use walle_core::retention::LogRetention;
 use walle_core::schema::{SchemaError, SchemaRegistry};
 use walle_core::sink::{DeliveryGuarantee, Sink, SinkError, SinkRegistry, TransactionalSink};
 use walle_core::source::{Source, SourceError};
@@ -37,6 +39,7 @@ use walle_worker::{FailurePolicy, Worker, WorkerConfig, WorkerError};
 
 use crate::cli::Role;
 use crate::config::{Config, Interpolated, PipelineConfig};
+use crate::janitor::{JanitorReport, JanitorSettings};
 use crate::registry::sink_registry;
 use crate::sampler::{self, SamplerContext, SlotSamplerContext, SlotTarget};
 
@@ -67,6 +70,8 @@ pub enum RunError {
     },
     #[error("{task} exited unexpectedly")]
     Exited { task: String },
+    #[error("{task} panicked")]
+    Panicked { task: String },
     #[error("system DB pool for the {purpose}: {source}")]
     SystemDbPool {
         purpose: &'static str,
@@ -127,8 +132,56 @@ pub async fn run(
     telemetry: &Telemetry,
     readiness: &Readiness,
 ) -> Result<(), RunError> {
+    run_with_hooks(
+        config,
+        roles,
+        api,
+        shutdown,
+        telemetry,
+        readiness,
+        RunHooks::default(),
+    )
+    .await
+}
+
+/// Seams for tests to reach into a running process; the binary passes [`RunHooks::default`].
+#[derive(Debug, Default)]
+pub struct RunHooks {
+    /// The gate every reader's emitter holds its appends at. A test keeps the sender of
+    /// [`AppendGate::channel`] to block and release the log writes; the janitor then still runs
+    /// but never publishes to it. Without it, the readers wait at the janitor's block state.
+    pub append_gate: Option<AppendGate>,
+    /// Wraps the log store every reader appends through and every worker reads through (after
+    /// walle's own metering), e.g. to time each operation exactly. The janitor and the workers'
+    /// skip records use the unwrapped store.
+    pub log_layer: Option<LogLayer>,
+}
+
+/// A [`RunHooks::log_layer`]: given the process's log store, returns the one to use instead.
+#[derive(Clone)]
+pub struct LogLayer(pub Arc<WrapLog>);
+
+/// The function of a [`LogLayer`].
+pub type WrapLog = dyn Fn(Arc<dyn LogStore>) -> Arc<dyn LogStore> + Send + Sync;
+
+impl std::fmt::Debug for LogLayer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LogLayer")
+    }
+}
+
+/// [`run`] with `hooks`.
+pub async fn run_with_hooks(
+    config: Config,
+    roles: BTreeSet<Role>,
+    api: Option<ApiBound>,
+    shutdown: CancellationToken,
+    telemetry: &Telemetry,
+    readiness: &Readiness,
+    hooks: RunHooks,
+) -> Result<(), RunError> {
     let interpolated = Arc::clone(&config.interpolated);
-    run_unmasked(config, roles, api, shutdown, telemetry, readiness)
+    run_unmasked(config, roles, api, shutdown, telemetry, readiness, hooks)
         .await
         .map_err(|e| e.masked(&interpolated))
 }
@@ -141,6 +194,7 @@ async fn run_unmasked(
     shutdown: CancellationToken,
     telemetry: &Telemetry,
     readiness: &Readiness,
+    hooks: RunHooks,
 ) -> Result<(), RunError> {
     for role in &roles {
         if !matches!(role, Role::Reader | Role::Worker | Role::Api) {
@@ -189,7 +243,9 @@ async fn run_unmasked(
         None => Arc::new(PgInstances::from_pool(lazy_pool(&config, 1, "heartbeat")?).await?),
     };
     let slots = SlotStatsHandle::new();
-    let heartbeat = |paused: crate::heartbeat::PausedReader, stop: CancellationToken| {
+    let heartbeat = |paused: crate::heartbeat::PausedReader,
+                     janitor: Option<watch::Receiver<JanitorReport>>,
+                     stop: CancellationToken| {
         crate::heartbeat::spawn(
             Arc::clone(&instances),
             instance.clone(),
@@ -197,6 +253,7 @@ async fn run_unmasked(
             telemetry.totals_reader(),
             slots.clone(),
             paused,
+            janitor,
             crate::heartbeat::INTERVAL,
             stop,
         )
@@ -207,7 +264,7 @@ async fn run_unmasked(
         let server = api
             .zip(api_state)
             .map(|(bound, state)| serve_api(&config, bound, state, shutdown.clone()));
-        let heartbeat = heartbeat(None, shutdown.clone());
+        let heartbeat = heartbeat(None, None, shutdown.clone());
         readiness.set_started();
         shutdown.cancelled().await;
         let _ = heartbeat.await;
@@ -265,8 +322,12 @@ async fn run_unmasked(
     let log_metrics = LogMetrics::new(&meter);
     let source_metrics = SourceMetrics::new(&meter);
     let worker_metrics = WorkerMetrics::new(&meter);
-    let pg_log = pg_log.with_observer(Arc::new(log_metrics.clone()));
-    let log: Arc<dyn LogStore> = Arc::new(MeteredLog::new(Arc::new(pg_log), log_metrics.clone()));
+    let pg_log = Arc::new(pg_log.with_observer(Arc::new(log_metrics.clone())));
+    let log: Arc<dyn LogStore> = Arc::new(MeteredLog::new(pg_log.clone(), log_metrics.clone()));
+    let log = match &hooks.log_layer {
+        Some(layer) => (layer.0)(log),
+        None => log,
+    };
     let epoch = unix_millis();
     let stop = shutdown.child_token();
     // Watched only where workers run; the API reads and writes the rows on its own pool.
@@ -280,16 +341,52 @@ async fn run_unmasked(
     let mut tasks: JoinSet<(String, Result<(), RunError>)> = JoinSet::new();
     let mut slot_targets = Vec::new();
 
+    // One janitor per process (D2). Its statements run one at a time on the log's read pool (the
+    // worker pool, whose headroom over one connection per partition covers it), so it opens no
+    // connection of its own. It owns the block state's sender for the life of the process: the
+    // gate opens if that is dropped, so its task ending early fails the run.
+    let (append_gate, block_tx) = match hooks.append_gate {
+        Some(gate) => (gate, None),
+        None if run_readers => {
+            let (tx, gate) = AppendGate::channel();
+            (gate, Some(tx))
+        }
+        None => (AppendGate::open(), None),
+    };
+    if run_readers {
+        readiness.watch_blocked(append_gate.clone());
+    }
+    let sources = if run_readers {
+        config.sources.iter().map(|s| s.id.clone()).collect()
+    } else {
+        Vec::new()
+    };
+    // Workers record their skips to a `discard: old` floor (D9, D10) in the store the janitor
+    // raises floors in.
+    let retention: Arc<dyn LogRetention> = pg_log.clone();
+    let (janitor, janitor_report) = crate::janitor::spawn(
+        pg_log,
+        JanitorSettings::from_config(&config, Arc::clone(&instances), sources),
+        crate::janitor::limits(&config),
+        block_tx,
+        log_metrics.clone(),
+        stop.clone(),
+    );
+    tasks.spawn(supervised_janitor(janitor));
+
     if let (Some(schemas), Some(backfills)) = (&reader_schemas, &backfills) {
         for source in &config.sources {
             let id = source.id.clone();
-            let emitter: Arc<dyn Emitter> = Arc::new(LogEmitter::new(
-                Arc::clone(&log),
-                WriterLease {
-                    writer: format!("reader:{id}"),
-                    epoch,
-                },
-            ));
+            let emitter: Arc<dyn Emitter> = Arc::new(
+                LogEmitter::new(
+                    Arc::clone(&log),
+                    WriterLease {
+                        writer: format!("reader:{id}"),
+                        epoch,
+                    },
+                )
+                .with_gate(append_gate.clone()),
+            );
             let reader = PostgresSource::new(
                 PostgresSourceConfig {
                     source_id: SourceId(id.clone()),
@@ -355,6 +452,7 @@ async fn run_unmasked(
                 }
             }
             .with_metrics(worker_metrics.clone())
+            .with_retention(Arc::clone(&retention))
             .with_readiness(readiness.register(format!("worker:{pipeline_id}")))
             .with_pause(
                 controls
@@ -385,7 +483,8 @@ async fn run_unmasked(
     // the rest. The slot sampler runs whether or not telemetry is configured: the heartbeat
     // reports its samples (D15).
     let paused = controls.as_ref().map(|c| c.subscribe());
-    let mut background: Vec<JoinHandle<()>> = vec![heartbeat(paused, stop.clone())];
+    let mut background: Vec<JoinHandle<()>> =
+        vec![heartbeat(paused, Some(janitor_report), stop.clone())];
     if !slot_targets.is_empty() {
         background.push(tokio::spawn(sampler::run_slots(
             SlotSamplerContext {
@@ -418,6 +517,9 @@ async fn run_unmasked(
     stop_api(api_server).await;
     result
 }
+
+/// The janitor's task name, in errors.
+const JANITOR: &str = "log janitor";
 
 /// How often a process re-reads the pipeline controls besides its `LISTEN` (D19). Under 5 s, so
 /// a missed NOTIFY still shows in the status within 5 s, the read and the heartbeat included.
@@ -454,20 +556,22 @@ async fn api_state(
     let api = config.api.clone().unwrap_or_default();
     // The table comes from migration 0014; the store's own `migrate()` is never called.
     let sessions = api.session.as_ref().map(|_| PgSessions::new(pool.clone()));
+    let pg_log = Arc::new(
+        PgLog::with_pools(
+            &config.system_db,
+            config.log.partitions,
+            PgLogPools {
+                append: pool.clone(),
+                read: pool.clone(),
+            },
+        )
+        .await?,
+    );
     let stores = Stores {
         audit: Arc::new(PgAudit::from_pool(pool.clone()).await?),
         instances: Arc::new(PgInstances::from_pool(pool.clone()).await?),
-        log: Arc::new(
-            PgLog::with_pools(
-                &config.system_db,
-                config.log.partitions,
-                PgLogPools {
-                    append: pool.clone(),
-                    read: pool.clone(),
-                },
-            )
-            .await?,
-        ),
+        retention: pg_log.clone(),
+        log: pg_log,
         backfills: Arc::new(PgBackfills::from_pool(pool.clone()).await?),
         controls: Arc::new(PgControls::from_pool(pool.clone()).await?),
         schemas: Arc::new(PgSchemaRegistry::from_pool(pool.clone()).await?),
@@ -615,6 +719,31 @@ pub(crate) fn build_sink(
         .capabilities(&sink.kind)
         .is_some_and(|caps| caps.per_message_outcome);
     Ok(PipelineSink::Plain(Arc::from(built), per_message_outcome))
+}
+
+/// The janitor's task as a supervised one: a panic is [`RunError::Panicked`], and a return
+/// before `shutdown` is [`RunError::Exited`] (by [`supervise`]), so the run never goes on with
+/// the readers' gate open for good.
+async fn supervised_janitor(janitor: JoinHandle<()>) -> (String, Result<(), RunError>) {
+    /// Aborts the janitor when the supervised task is dropped (the `JoinSet` aborted): it never
+    /// outlives its run.
+    struct AbortOnDrop(JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut janitor = AbortOnDrop(janitor);
+    let result = match (&mut janitor.0).await {
+        Ok(()) => Ok(()),
+        Err(join) if join.is_panic() => Err(RunError::Panicked {
+            task: JANITOR.into(),
+        }),
+        Err(_) => Err(RunError::Exited {
+            task: JANITOR.into(),
+        }),
+    };
+    (JANITOR.to_owned(), result)
 }
 
 /// Wait for all `tasks`. The first failure cancels `stop` (so the others wind down) and is the
@@ -785,6 +914,7 @@ sources:
                 discard: DiscardConfig::Old,
                 ..OnFailureConfig::default()
             },
+            backlog: Default::default(),
             initial_snapshot: false,
             tables: Default::default(),
             ops: None,
@@ -897,6 +1027,7 @@ sources:
                 delivery,
             },
             on_failure: OnFailureConfig::default(),
+            backlog: Default::default(),
             initial_snapshot: false,
             tables: Default::default(),
             ops: None,
@@ -1237,6 +1368,52 @@ pipelines:
             .await
             .unwrap();
         assert_eq!(rows, 0, "a clean stop removes the row");
+    }
+
+    #[tokio::test]
+    async fn janitor_ending_early_fails_the_run() {
+        // A panic.
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.child_token();
+        let mut tasks = Tasks::new();
+        tasks.spawn(supervised_janitor(tokio::spawn(async {
+            panic!("janitor bug");
+        })));
+        let sibling = stop.clone();
+        tasks.spawn(async move {
+            sibling.cancelled().await;
+            ("reader:main".to_owned(), Ok(()))
+        });
+        let result = finish(tasks, stop.clone(), shutdown).await;
+        match result {
+            Err(e @ RunError::Panicked { .. }) => assert_eq!(e.to_string(), "log janitor panicked"),
+            other => panic!("expected Panicked, got {other:?}"),
+        }
+        assert!(stop.is_cancelled(), "the readers stop");
+
+        // A return before shutdown.
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.child_token();
+        let mut tasks = Tasks::new();
+        tasks.spawn(supervised_janitor(tokio::spawn(async {})));
+        let result = finish(tasks, stop, shutdown).await;
+        match result {
+            Err(e @ RunError::Exited { .. }) => {
+                assert_eq!(e.to_string(), "log janitor exited unexpectedly");
+            }
+            other => panic!("expected Exited, got {other:?}"),
+        }
+
+        // A return after shutdown is a clean stop.
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.child_token();
+        let mut tasks = Tasks::new();
+        let janitor_stop = stop.clone();
+        tasks.spawn(supervised_janitor(tokio::spawn(async move {
+            janitor_stop.cancelled().await;
+        })));
+        shutdown.cancel();
+        finish(tasks, stop, shutdown).await.unwrap();
     }
 
     #[tokio::test]

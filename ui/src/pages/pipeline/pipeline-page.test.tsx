@@ -1,13 +1,21 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { components } from "../../api/schema.gen";
-import { json, operator, pipeline, reader, viewer } from "../../test/fixtures";
+import {
+  backlog,
+  json,
+  operator,
+  pipeline,
+  reader,
+  viewer,
+} from "../../test/fixtures";
 import { renderApp } from "../../test/render-app";
 
 type PauseView = components["schemas"]["PauseView"];
 
 const WARNING =
-  "the log has no size limit: while paused it grows in the system DB by the source's change rate, and the backlog is delivered on resume";
+  "while paused the backlog grows by the source's change rate; at 10 GiB (backlog.max_bytes) every source stops reading and the WAL is retained on the sources (discard: block)";
+const NO_LIMIT_CLAIM = /no size limit/iu;
 const PAUSE_BUTTON = /^pause$/iu;
 const RESUME_BUTTON = /^resume$/iu;
 const REASON = /reason/iu;
@@ -111,6 +119,30 @@ describe("pipeline detail", () => {
     );
     expect(await main().findByText(WARNING)).toBeInTheDocument();
     expect(body).toEqual({ reason: "sink maintenance" });
+  });
+
+  it("the pause dialog states the pipeline's backlog limits instead of a pinned claim", async () => {
+    const p = pipeline("orders");
+    p.backlog = backlog({
+      limits: {
+        max_messages: null,
+        max_bytes: 10 * 1024 ** 3,
+        max_age_secs: null,
+        discard: "block",
+      },
+    });
+    const { user } = await renderApp({
+      path: "/pipelines/orders",
+      me: operator,
+      routes: {
+        "GET /api/v1/pipelines/orders": () => json(p),
+        "GET /api/v1/pipelines/orders/discards": () => json([]),
+      },
+    });
+    await user.click(await main().findByRole("button", { name: PAUSE_BUTTON }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("10 GiB; at a limit: block");
+    expect(dialog).not.toHaveTextContent(NO_LIMIT_CLAIM);
   });
 
   it("pause with no reason posts an empty object", async () => {

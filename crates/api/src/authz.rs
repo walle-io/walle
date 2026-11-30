@@ -181,6 +181,12 @@ pub const ROUTES: &[(&str, &str, Action)] = &[
     ("GET", "/api/v1/sources/{source}", Action::ReadStatus),
     ("GET", "/api/v1/pipelines", Action::ReadStatus),
     ("GET", "/api/v1/pipelines/{pipeline}", Action::ReadStatus),
+    ("GET", "/api/v1/log", Action::ReadStatus),
+    (
+        "GET",
+        "/api/v1/pipelines/{pipeline}/discards",
+        Action::ReadDlq,
+    ),
     ("GET", "/api/v1/pipelines/{pipeline}/dlq", Action::ReadDlq),
     (
         "GET",

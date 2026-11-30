@@ -3,13 +3,21 @@
 //! # Concurrency design
 //!
 //! **Offsets and visibility.** An append reads its partition's head with
-//! `SELECT next_offset FROM log_heads ... FOR UPDATE`, which takes the head row lock and holds it
-//! until the transaction ends, then allocates `[head, head + n)` and stores the new head. A
+//! `SELECT next_offset, next_byte FROM log_heads ... FOR UPDATE`, which takes the head row lock and
+//! holds it until the transaction ends, then allocates `[head, head + n)` and stores the new head. A
 //! concurrent append to the same partition blocks on that lock until the first commits (it then
 //! reads the updated row and allocates after it) or aborts (it then allocates the same offsets
 //! the aborted one would have had). So batches of a partition commit in offset order, and the head
 //! row and its batch row commit atomically: the set of committed batches is always a gap-free
-//! prefix `[0, head)`, and a reader can never observe offset N+1 committed while offset N is not.
+//! prefix `[0, head)` (minus what retention trimmed from the front, see "Retention"), and a reader
+//! can never observe offset N+1 committed while offset N is not.
+//!
+//! **Byte accounting.** The head row also holds `next_byte`, the sum of the payload lengths
+//! (`octet_length(payload)`) of every batch appended to the partition. Under the same head lock an
+//! append writes its batch with `start_byte = next_byte` and adds the payload's length to the
+//! head, in the statements it already runs: no new statement and no new lock. So the bytes of the
+//! batches from one to the head are `next_byte - start_byte`, gap-free like the offsets.
+//! Migration 0015 backfilled both for logs written before it.
 //!
 //! **Fencing.** A writer's epoch lives in its `writer_epochs` row, which only moves forward. The
 //! row is not locked by appends; instead every writer has an advisory lock, `(EPOCH_LOCK_CLASS,
@@ -50,6 +58,28 @@
 //! cycle. Commits lock only their `consumer_offsets` row and read `log_heads` without locking, so
 //! they cannot take part in a cycle either.
 //!
+//! Retention's statements (`retention.rs`) take no lock an append takes, and none of them waits
+//! while holding a lock another of them waits for:
+//!
+//! - A *join* locks its partition's `log_starts` row (shared). Only a fresh insert also locks
+//!   its new `consumer_offsets` row; `ON CONFLICT DO NOTHING` on an existing row locks nothing.
+//!   It is one statement, and while it waits for a trim's `log_starts` lock it holds no
+//!   `consumer_offsets` row yet.
+//! - A *trim* takes, in this order, the partition's trim lock (`TRIM_LOCK_CLASS`, a transaction
+//!   try-lock, which never waits), the `log_starts` row (exclusive) and the batch rows it
+//!   deletes. It reads `consumer_offsets` and `log_floors` without locking and never touches a
+//!   `log_heads` row, so appends and commits never wait for it.
+//! - A *floor raise* takes the group's limits lock (`LIMITS_LOCK_CLASS`, a try-lock), then its
+//!   `log_floors` rows, and inserts `log_discards` rows. It reads `consumer_offsets` without
+//!   locking. Only floor raises and forgets write `log_floors`, both under the limits lock.
+//! - A *forget* waits for the group's limits lock first, holding nothing, then locks the group's
+//!   `consumer_offsets`, `log_floors` and `log_orphans` rows and inserts its audit row. A commit
+//!   or join that meets one of those rows waits for it, holding nothing it waits for in turn.
+//! - Marking *orphans* locks `log_orphans` rows only.
+//! - *Vacuum* runs outside any transaction on one pooled connection, under a session try-lock
+//!   (`VACUUM_LOCK_CLASS`); `VACUUM (SKIP_LOCKED)` takes the table's share-update-exclusive
+//!   lock, which no append, read or trim conflicts with, or skips the run.
+//!
 //! A bump commits on its own, so a new epoch is recorded even if the append that triggered it
 //! then fails. That only fences the older epoch sooner, which granting the newer lease allows.
 //!
@@ -62,6 +92,33 @@
 //! `LogStore::append` contract, a writer's appends to a partition must be sequential. An append
 //! that skips anything logs a warning, at most once a minute per `(writer, partition)`
 //! ([`ReplayWarnings`]): skips that keep coming mean the source's positions went backwards.
+//!
+//! **Retention.** Retention deletes whole batches from the front of a partition. The
+//! `log_starts` row of a partition holds its *log start*, the first retained offset (the head
+//! when nothing is retained); a trim moves it in the same transaction as its delete, under the
+//! row's `FOR UPDATE` lock, and never touches the head row, so appends never wait for trims. The
+//! retained batches therefore cover exactly `[start, head)`.
+//!
+//! - *Reads* need no lock. A read's one statement returns the batch containing `from` (the last
+//!   starting at or before it) onwards; with `from` below the head and `max > 0`, a first batch
+//!   starting after `from`, or none, means the batch containing `from` was trimmed, and the read is
+//!   `Truncated` with that batch's start (or, when no retained batch starts before `from + max`,
+//!   the current `log_starts` row, which the trim moved above `from` when it committed). The read's
+//!   SQL is unchanged; the gap is detected from its rows.
+//! - *Trims* run in one READ COMMITTED transaction: the partition's trim try-lock (another
+//!   process trimming it means this one skips), `log_starts ... FOR UPDATE` (the start `s`),
+//!   then `F`, the least `max(committed, floor)` over the partition's groups, read from
+//!   `consumer_offsets` *after* that lock (no group: `F = s`). It deletes at most `max_batches`
+//!   batches with `start_offset >= s` and `end_offset <= F` in offset order (with `keep`, only
+//!   the run of them from `s` appended at least `keep` ago) and moves the start to the end of
+//!   the last.
+//! - *Joins* register a fresh consumer group at the log start in one statement,
+//!   `INSERT INTO consumer_offsets ... SELECT ... FROM log_starts ... FOR SHARE ON CONFLICT DO
+//!   NOTHING`, then read the stored row (its offset, and its epoch for fencing). The `FOR SHARE`
+//!   conflicts with a trim's `FOR UPDATE`: a trim that committed first is seen (the join starts
+//!   at its new start), and one that comes later waits for the join's insert to commit and then
+//!   counts the new group when it decides how far it may delete. So a trim racing a join never
+//!   deletes the offset the join chose.
 //!
 //! **Wakeups.** Workers block in `wait_for` on a per-partition [`Notify`], re-checking the head
 //! at least every `FALLBACK_POLL` in case a wakeup was missed. An append that committed
@@ -100,10 +157,11 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use walle_core::log::{
-    AppendObserver, AppendPhase, ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore,
+    AppendObserver, AppendPhase, ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore,
     Offset, OffsetRange, ReplayWarnings, WriterLease,
 };
 use walle_core::migrations::MigrationError;
+use walle_core::retention::LimitKind;
 use walle_core::{Change, Position};
 
 use crate::migrations::WALLE_SET;
@@ -126,8 +184,17 @@ const FALLBACK_POLL: Duration = Duration::from_secs(1);
 /// First key of a writer's advisory lock (see module docs, "Fencing"); the second is
 /// `hashtext(writer)`.
 const EPOCH_LOCK_CLASS: i32 = 0x7765_706f; // "wepo"
+/// First key of a partition's trim lock, `pg_try_advisory_xact_lock(TRIM_LOCK_CLASS, partition)`
+/// (module docs, "Retention"): one trim of a partition at a time across processes.
+pub(crate) const TRIM_LOCK_CLASS: i32 = 0x7774_726d; // "wtrm"
+/// First key of a consumer group's limits lock, `(LIMITS_LOCK_CLASS, hashtext(group))`: one floor
+/// raise (or forget) of a group at a time across processes.
+pub(crate) const LIMITS_LOCK_CLASS: i32 = 0x776c_696d; // "wlim"
+/// The session-level advisory lock one process holds while it runs `VACUUM` on `log_batches`.
+/// Public (hidden) so tests can hold it.
+pub const VACUUM_LOCK_CLASS: i64 = 0x7761_6c6c_655f_7661; // "walle_va"
 /// Appends and bumps rely on READ COMMITTED (see module docs), whatever the database's default.
-const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+pub(crate) const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
 /// Postgres-backed `LogStore`.
 pub struct PgLog {
@@ -423,13 +490,21 @@ impl PgLog {
         signal.notify_one();
     }
 
-    fn check(&self, partition: u32) -> Result<i32, LogError> {
+    pub(crate) fn check(&self, partition: u32) -> Result<i32, LogError> {
         if partition < self.partitions {
             // `connect` bounds `partitions` by `i32::MAX`.
             Ok(partition as i32)
         } else {
             Err(LogError::NoSuchPartition(partition))
         }
+    }
+
+    async fn has_log_start(&self, partition: i32) -> Result<bool, LogError> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM walle.log_starts WHERE partition = $1)")
+            .bind(partition)
+            .fetch_one(&self.read_pool)
+            .await
+            .map_err(backend)
     }
 
     async fn head(&self, partition: i32) -> Result<i64, LogError> {
@@ -452,7 +527,7 @@ fn zero_partitions() -> LogError {
     LogError::Backend("a log needs at least one partition".into())
 }
 
-fn backend(e: impl std::error::Error + Send + Sync + 'static) -> LogError {
+pub(crate) fn backend(e: impl std::error::Error + Send + Sync + 'static) -> LogError {
     LogError::Backend(Box::new(e))
 }
 
@@ -464,16 +539,24 @@ fn fenced(lease: &WriterLease, current: i64) -> LogError {
     }
 }
 
+fn truncated(partition: u32, from: Offset, start: i64) -> LogError {
+    LogError::Truncated {
+        partition,
+        offset: from.0,
+        start: start as u64,
+    }
+}
+
 fn epoch_param(epoch: u64) -> Result<i64, LogError> {
     i64::try_from(epoch).map_err(|_| LogError::Backend(format!("epoch {epoch} exceeds i64").into()))
 }
 
 /// Offsets beyond `i64::MAX` are beyond any stored offset; clamping keeps comparisons correct.
-fn offset_param(offset: Offset) -> i64 {
+pub(crate) fn offset_param(offset: Offset) -> i64 {
     i64::try_from(offset.0).unwrap_or(i64::MAX)
 }
 
-fn offset(value: i64) -> Offset {
+pub(crate) fn offset(value: i64) -> Offset {
     Offset(value as u64)
 }
 
@@ -580,6 +663,14 @@ async fn init_meta(conn: &mut PgConnection, partitions: i32) -> Result<(), LogEr
                 .map_err(backend)?;
             sqlx::query(
                 "INSERT INTO walle.log_heads (partition, next_offset) \
+                 SELECT p, 0 FROM generate_series(0, $1 - 1) AS p",
+            )
+            .bind(partitions)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+            sqlx::query(
+                "INSERT INTO walle.log_starts (partition, start_offset) \
                  SELECT p, 0 FROM generate_series(0, $1 - 1) AS p",
             )
             .bind(partitions)
@@ -813,8 +904,8 @@ impl LogStore for PgLog {
         }
 
         // Lock 1: the partition head, held until commit (see module docs).
-        let head: i64 = sqlx::query_scalar(
-            "SELECT next_offset FROM walle.log_heads WHERE partition = $1 FOR UPDATE",
+        let (head, next_byte): (i64, i64) = sqlx::query_as(
+            "SELECT next_offset, next_byte FROM walle.log_heads WHERE partition = $1 FOR UPDATE",
         )
         .bind(p)
         .fetch_one(&mut *tx)
@@ -864,21 +955,27 @@ impl LogStore for PgLog {
         let start = head;
         let end = head + kept.len() as i64;
         let payload = serde_json::to_vec(&kept).map_err(backend)?;
+        // `octet_length(payload)`, which the backfill of migration 0015 summed.
+        let length = i64::try_from(payload.len()).map_err(backend)?;
         self.observe(AppendPhase::Encode, &mut clock);
-        sqlx::query("UPDATE walle.log_heads SET next_offset = $2 WHERE partition = $1")
-            .bind(p)
-            .bind(end)
-            .execute(&mut *tx)
-            .await
-            .map_err(backend)?;
         sqlx::query(
-            "INSERT INTO walle.log_batches (partition, start_offset, end_offset, payload) \
-             VALUES ($1, $2, $3, $4)",
+            "UPDATE walle.log_heads SET next_offset = $2, next_byte = $3 WHERE partition = $1",
+        )
+        .bind(p)
+        .bind(end)
+        .bind(next_byte + length)
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        sqlx::query(
+            "INSERT INTO walle.log_batches (partition, start_offset, end_offset, payload, start_byte) \
+             VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(p)
         .bind(start)
         .bind(end)
         .bind(payload)
+        .bind(next_byte)
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
@@ -955,6 +1052,26 @@ impl LogStore for PgLog {
                 partition,
                 offset: from.0,
             });
+        }
+        if from_param < end && max > 0 {
+            // Below the head, batches form a gap-free range from the log start (module docs,
+            // "Retention"), so the one containing `from` is returned unless it was trimmed.
+            match rows.first() {
+                Some(&(_, Some(first), _)) if first <= from_param => {}
+                Some(&(_, Some(first), _)) => return Err(truncated(partition, from, first)),
+                // No retained batch starts below `from + max`: ask the log start, which the trim
+                // that deleted the batch containing `from` moved above it (or a later one did).
+                _ => {
+                    let start: i64 = sqlx::query_scalar(
+                        "SELECT start_offset FROM walle.log_starts WHERE partition = $1",
+                    )
+                    .bind(p)
+                    .fetch_one(&self.read_pool)
+                    .await
+                    .map_err(backend)?;
+                    return Err(truncated(partition, from, start));
+                }
+            }
         }
 
         let mut entries = Vec::new();
@@ -1118,6 +1235,93 @@ impl LogStore for PgLog {
         .await
         .map_err(backend)?;
         Ok(committed.map(offset))
+    }
+
+    async fn join(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        let p = self.check(partition)?;
+        let epoch = epoch_param(lease.epoch)?;
+        loop {
+            // A fresh group is committed at the log start, read `FOR SHARE` so a trim moving it
+            // (which holds the row `FOR UPDATE`) either commits first, and this sees its new
+            // start, or waits for this insert to commit, and then counts the group (module docs,
+            // "Retention"). An existing row is left as it is.
+            let inserted = sqlx::query(
+                "INSERT INTO walle.consumer_offsets (grp, partition, next_offset, epoch, member) \
+                 SELECT $1, $2, s.start_offset, $3, $4 FROM walle.log_starts s \
+                 WHERE s.partition = $2 FOR SHARE \
+                 ON CONFLICT (grp, partition) DO NOTHING",
+            )
+            .bind(&group.0)
+            .bind(p)
+            .bind(epoch)
+            .bind(&lease.member)
+            .execute(&self.read_pool)
+            .await
+            .map_err(backend)?
+            .rows_affected();
+            let stored: Option<(i64, i64)> = sqlx::query_as(
+                "SELECT next_offset, epoch FROM walle.consumer_offsets \
+                 WHERE grp = $1 AND partition = $2",
+            )
+            .bind(&group.0)
+            .bind(p)
+            .fetch_optional(&self.read_pool)
+            .await
+            .map_err(backend)?;
+            match stored {
+                Some((_, current)) if epoch < current => {
+                    return Err(LogError::ConsumerFenced {
+                        group: group.0.clone(),
+                        partition,
+                        member: lease.member.clone(),
+                        epoch: lease.epoch,
+                        current: current as u64,
+                    });
+                }
+                Some((next, _)) => return Ok(offset(next)),
+                // Nothing inserted and nothing stored: without a log start the insert selects
+                // nothing, and retrying would loop forever.
+                None if inserted == 0 && !self.has_log_start(p).await? => {
+                    return Err(LogError::Backend(
+                        format!("partition {partition} has no log start").into(),
+                    ));
+                }
+                // The group was forgotten between the two statements: join it afresh.
+                None => {}
+            }
+        }
+    }
+
+    async fn floor(
+        &self,
+        group: &ConsumerGroup,
+        partition: u32,
+    ) -> Result<Option<Floor>, LogError> {
+        let p = self.check(partition)?;
+        let floor: Option<(i64, String)> = sqlx::query_as(
+            "SELECT floor_offset, reason FROM walle.log_floors WHERE grp = $1 AND partition = $2",
+        )
+        .bind(&group.0)
+        .bind(p)
+        .fetch_optional(&self.read_pool)
+        .await
+        .map_err(backend)?;
+        floor
+            .map(|(floor, reason)| {
+                let reason = LimitKind::parse(&reason).ok_or_else(|| {
+                    LogError::Backend(format!("log_floors has an unknown reason {reason:?}").into())
+                })?;
+                Ok(Floor {
+                    offset: offset(floor),
+                    reason,
+                })
+            })
+            .transpose()
     }
 }
 

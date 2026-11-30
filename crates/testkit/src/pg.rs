@@ -49,6 +49,8 @@ pub struct PgContainer {
     container: ContainerAsync<GenericImage>,
     host: String,
     port: u16,
+    /// Keeps the cross-process lock on `port` until the container is gone.
+    _lease: crate::ports::PortLease,
 }
 
 impl PgContainer {
@@ -69,8 +71,9 @@ impl PgContainer {
         let version = std::env::var("WALLE_TEST_PG").unwrap_or_else(|_| "17".into());
         let mut failures = Vec::new();
         for attempt in 1..=ATTEMPTS {
-            let port = crate::ports::free_port();
-            match Self::try_start(&version, port, settings).await {
+            let lease = crate::ports::free_port();
+            let port = lease.port();
+            match Self::try_start(&version, lease, settings).await {
                 Ok(pg) => return pg,
                 Err(reason) => {
                     eprintln!(
@@ -92,9 +95,10 @@ impl PgContainer {
     /// other failure panics.
     async fn try_start(
         version: &str,
-        port: u16,
+        lease: crate::ports::PortLease,
         settings: &[(&str, &str)],
     ) -> Result<PgContainer, String> {
+        let port = lease.port();
         let label = crate::labelled::start_label();
         let image = GenericImage::new("postgres", version)
             .with_wait_for(WaitFor::log(LogWaitStrategy::stderr(READY)))
@@ -153,6 +157,7 @@ impl PgContainer {
             container,
             host,
             port,
+            _lease: lease,
         };
         pg.wait_for_tcp().await;
         // The mapping can exist while the host port still reaches something else (a host process

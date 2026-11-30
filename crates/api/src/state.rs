@@ -11,6 +11,7 @@ use walle_core::control::ControlStore;
 use walle_core::instances::InstanceRegistry;
 use walle_core::log::LogStore;
 use walle_core::parking::ParkingStore;
+use walle_core::retention::LogRetention;
 use walle_core::schema::SchemaRegistry;
 
 use crate::auth::AuthChain;
@@ -91,6 +92,8 @@ pub struct Stores {
     pub audit: Arc<dyn AuditStore>,
     pub instances: Arc<dyn InstanceRegistry>,
     pub log: Arc<dyn LogStore>,
+    /// The log's usage, orphans and discards, read for the log status and pipeline backlogs.
+    pub retention: Arc<dyn LogRetention>,
     pub parking: Arc<dyn ParkingStore>,
     pub backfills: Arc<dyn BackfillStore>,
     pub schemas: Arc<dyn SchemaRegistry>,
@@ -171,6 +174,7 @@ impl ApiState {
         let catalog = Arc::new(catalog);
         let status = Arc::new(StatusService::new(
             Arc::clone(&stores.log),
+            Arc::clone(&stores.retention),
             Arc::clone(&stores.parking),
             Arc::clone(&stores.instances),
             Arc::clone(&stores.controls),
@@ -297,10 +301,12 @@ impl Stores {
     /// Test only: in-memory stores, with a one-partition log.
     #[cfg(any(test, feature = "testing"))]
     pub fn memory() -> Self {
+        let log = Arc::new(walle_testkit::MemoryLog::new(1));
         Self {
             audit: Arc::new(walle_testkit::MemoryAudit::new()),
             instances: Arc::new(walle_testkit::MemoryInstances::new()),
-            log: Arc::new(walle_testkit::MemoryLog::new(1)),
+            retention: log.clone(),
+            log,
             parking: Arc::new(walle_testkit::MemoryParking::new()),
             backfills: Arc::new(walle_testkit::MemoryBackfills::new()),
             schemas: Arc::new(walle_testkit::MemorySchemaRegistry::new()),

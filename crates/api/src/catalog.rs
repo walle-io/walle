@@ -5,8 +5,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Serialize;
+use walle_core::retention::BacklogLimits;
 use walle_transform::Transform;
 
 /// The configured sources and pipelines.
@@ -17,6 +19,29 @@ pub struct Catalog {
     /// The blake3 hex digest of the bytes `walle describe --json` prints (see [`digest`]), so
     /// instances running different configs can be told apart.
     pub digest: String,
+    /// The `log.*` settings the log status shows.
+    pub log: LogSettings,
+}
+
+/// The `log.*` settings the API reports (D12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogSettings {
+    /// `log.retention.keep`.
+    pub keep: Duration,
+    /// `log.retention.interval`.
+    pub interval: Duration,
+    /// `log.orphan_grace`; `None` never forgets an orphaned group.
+    pub orphan_grace: Option<Duration>,
+}
+
+impl Default for LogSettings {
+    fn default() -> Self {
+        Self {
+            keep: Duration::from_secs(3600),
+            interval: Duration::from_secs(60),
+            orphan_grace: Some(Duration::from_secs(24 * 3600)),
+        }
+    }
 }
 
 impl Catalog {
@@ -31,7 +56,14 @@ impl Catalog {
             sources,
             pipelines,
             digest: digest(describe_json),
+            log: LogSettings::default(),
         }
+    }
+
+    /// This catalog with the `log.*` settings the log status shows.
+    pub fn with_log_settings(mut self, log: LogSettings) -> Self {
+        self.log = log;
+        self
     }
 }
 
@@ -51,6 +83,8 @@ pub struct PipelineEntry {
     pub description: PipelineDescription,
     /// `on_failure.exhausted: skip`.
     pub exhausted_skip: bool,
+    /// The effective backlog limits (`log.backlog` under the pipeline's `backlog`).
+    pub limits: BacklogLimits,
     /// The compiled transform (the table selection decides what a pipeline reads).
     pub transform: Arc<Transform>,
 }
@@ -83,6 +117,8 @@ pub struct PipelineDescription {
     pub columns: Vec<String>,
     /// One line.
     pub on_failure: String,
+    /// The effective backlog limits, one line; an inherited value is marked `(default)`.
+    pub backlog: String,
     pub on_transform_error: String,
     pub initial_snapshot: bool,
     /// The published tables of the source this pipeline selects; only with `--connect`.

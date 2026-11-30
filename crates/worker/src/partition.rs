@@ -25,6 +25,14 @@
 //! (a crash in between duplicates a tombstone, never loses one); sink failures are tombstoned
 //! after delivery.
 //!
+//! **Retention** (D5, D9). A partition starts where [`LogStore::join`] puts it: the committed
+//! offset, or the log start for a group that has none. A log read at `x` that is `Truncated`
+//! reads the group's floor `f`: above `x`, the partition records `skipped [x, f)` with the
+//! floor's reason, counts it in `walle.log.discarded`, warns (once a minute), and commits `f`
+//! (both `at_least_once` and `at_most_once`); otherwise it stops with
+//! [`WorkerError::LogTruncated`]. Parked changes are untouched: a blocked key stays blocked, and
+//! its changes in the skipped range are skipped like the rest.
+//!
 //! Under `exactly_once` the tick is [`exactly_once`]'s: same phases, but every advance of the
 //! offset goes through a sink transaction.
 
@@ -44,6 +52,7 @@ use walle_core::parking::{
     Blocking, ErrorInfo, NewParked, ParkError, Parked, ParkedStatus, ParkingStore, Tombstone,
     change_bytes,
 };
+use walle_core::retention::{Discard as LogDiscard, DiscardKind, LogRetention};
 use walle_core::schema::SchemaError;
 use walle_core::sink::{BatchOutcome, DeliveryGuarantee, ErrorClass, SinkError};
 use walle_telemetry::trace::deliver_span;
@@ -63,6 +72,8 @@ const EXPIRY_INTERVAL_MICROS: i64 = 30_000_000;
 const LIMIT_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 /// The "transform failed" warning is logged at most this often (per partition).
 const TRANSFORM_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+/// The "skipped to the floor" warning is logged at most this often (per partition).
+const SKIP_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
 const REASON_DISCARDED_OLD: &str = "discarded_old";
 const REASON_AT_MOST_ONCE_FAILED: &str = "at_most_once_failed";
@@ -259,6 +270,11 @@ pub(crate) struct PartitionWorker {
     gate: Arc<StartGate>,
     /// The pipeline's pause (D19), checked at the top of every loop iteration.
     pause: PauseGate,
+    /// Where skips to a `discard: old` floor are recorded; `None`: this partition cannot skip.
+    retention: Option<Arc<dyn LogRetention>>,
+    last_skip_warning: Option<Instant>,
+    /// Entries skipped since the last "skipped to the floor" warning.
+    unlogged_skips: u64,
 }
 
 impl Drop for PartitionWorker {
@@ -283,6 +299,7 @@ impl PartitionWorker {
         recorder: Recorder,
         gate: Arc<StartGate>,
         pause: PauseGate,
+        retention: Option<Arc<dyn LogRetention>>,
     ) -> Self {
         let blocking = config.failure.exhausted.blocking();
         let runner = config.transform.runner();
@@ -312,6 +329,9 @@ impl PartitionWorker {
             suppressed_transform_warnings: 0,
             gate,
             pause,
+            retention,
+            last_skip_warning: None,
+            unlogged_skips: 0,
         }
     }
 
@@ -720,11 +740,16 @@ impl PartitionWorker {
         may_be_parked: bool,
     ) -> Result<Step, Interrupt> {
         let started = Instant::now();
-        let entries = self
+        let read = self
             .log
             .read(self.partition, *from, self.config.max_batch)
-            .await?;
+            .await;
         self.recorder.phase("read", started.elapsed());
+        let entries = match read {
+            Ok(entries) => entries,
+            Err(LogError::Truncated { start, .. }) => return self.skip_to_floor(from, start).await,
+            Err(e) => return Err(e.into()),
+        };
         let Some(last) = entries.last() else {
             return Ok(if retried { Step::Busy } else { Step::Idle });
         };
@@ -880,11 +905,16 @@ impl PartitionWorker {
     /// `at_most_once`: commit past the batch, then deliver it once; failures are tombstoned.
     async fn at_most_once_tick(&mut self, from: &mut Offset) -> Result<Step, Interrupt> {
         let started = Instant::now();
-        let entries = self
+        let read = self
             .log
             .read(self.partition, *from, self.config.max_batch)
-            .await?;
+            .await;
         self.recorder.phase("read", started.elapsed());
+        let entries = match read {
+            Ok(entries) => entries,
+            Err(LogError::Truncated { start, .. }) => return self.skip_to_floor(from, start).await,
+            Err(e) => return Err(e.into()),
+        };
         let Some(last) = entries.last() else {
             return Ok(Step::Idle);
         };
@@ -994,15 +1024,32 @@ impl PartitionWorker {
         Ok(Step::Busy)
     }
 
-    /// Commit `next` before delivering under `at_most_once`. A backend error leaves it unknown
-    /// whether the commit landed, so it is retried until it is known to have (re-reading the
-    /// committed offset), never assumed: assuming either way could skip the batch silently.
+    /// Commit `next` before delivering under `at_most_once`, as [`Self::commit_known`] does.
     /// Returns `false` if shutdown fired first.
     async fn commit_before_delivery(
         &mut self,
         from: Offset,
         next: Offset,
     ) -> Result<bool, Interrupt> {
+        if self.commit_known(next).await? {
+            return Ok(true);
+        }
+        tracing::error!(
+            pipeline = %self.config.pipeline,
+            partition = self.partition,
+            from = from.0,
+            next = next.0,
+            "shutting down with an at_most_once commit of unknown outcome: if it landed, \
+             changes [from, next) were neither delivered nor tombstoned"
+        );
+        Ok(false)
+    }
+
+    /// Commit `next`. A backend error leaves it unknown whether the commit landed, so it is
+    /// retried until it is known to have (re-reading the committed offset), never assumed:
+    /// assuming either way could skip changes silently, or redo work that must happen once.
+    /// Returns `false` if shutdown fired after a failed attempt (the outcome is then unknown).
+    async fn commit_known(&mut self, next: Offset) -> Result<bool, Interrupt> {
         let mut attempt = 0;
         loop {
             let error = match self
@@ -1019,14 +1066,6 @@ impl PartitionWorker {
             let delay = self.infra_delay(attempt);
             self.sleep(delay).await;
             if self.shutdown.is_cancelled() {
-                tracing::error!(
-                    pipeline = %self.config.pipeline,
-                    partition = self.partition,
-                    from = from.0,
-                    next = next.0,
-                    "shutting down with an at_most_once commit of unknown outcome: if it landed, \
-                     changes [from, next) were neither delivered nor tombstoned"
-                );
                 return Ok(false);
             }
             match self.log.committed(&self.config.group, self.partition).await {
@@ -1035,6 +1074,113 @@ impl PartitionWorker {
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    /// `at_least_once` and `at_most_once`: the read at `from` was `Truncated` (the log starts at
+    /// `start`). Skip to the group's floor ([`Self::discard_to_floor`]) and commit it.
+    async fn skip_to_floor(&mut self, from: &mut Offset, start: u64) -> Result<Step, Interrupt> {
+        // The lease check (a no-op commit): a worker another one took over must not record a
+        // skip.
+        self.log
+            .commit(
+                &self.config.group,
+                &self.config.lease,
+                self.partition,
+                *from,
+            )
+            .await?;
+        let Some(floor) = self.discard_to_floor(*from, start).await? else {
+            return Ok(Step::Busy); // shutdown
+        };
+        if self.commit_known(floor).await? {
+            *from = floor;
+        }
+        Ok(Step::Busy)
+    }
+
+    /// The read at `x` was `Truncated` (the log starts at `start`). If the group's `discard: old`
+    /// floor `f` is above `x`, record `skipped [x, f)` with the floor's reason (retrying backend
+    /// errors), count it in `walle.log.discarded` and warn (at most once a minute), then return
+    /// `f` for the caller to commit; `None` if shutdown fired while recording. A truncation no
+    /// floor explains stops the run with [`WorkerError::LogTruncated`].
+    ///
+    /// Recorded before the commit, so a crash in between records the range again on restart (a
+    /// duplicate record, never a missing one).
+    async fn discard_to_floor(
+        &mut self,
+        x: Offset,
+        start: u64,
+    ) -> Result<Option<Offset>, Interrupt> {
+        let floor = self
+            .log
+            .floor(&self.config.group, self.partition)
+            .await?
+            .filter(|floor| floor.offset > x);
+        let Some(floor) = floor else {
+            return Err(Interrupt::Stop(WorkerError::LogTruncated {
+                partition: self.partition,
+                offset: x.0,
+                start,
+            }));
+        };
+        let Some(retention) = self.retention.clone() else {
+            return Err(Interrupt::Stop(WorkerError::Misconfigured(format!(
+                "pipeline {}: offset {} of partition {} is below its discard floor {} but the \
+                 worker has no retention store to record the skip",
+                self.config.pipeline, x.0, self.partition, floor.offset.0
+            ))));
+        };
+        let entries = floor.offset.0 - x.0;
+        let discard = LogDiscard {
+            pipeline: self.config.pipeline.clone(),
+            partition: self.partition,
+            from: x,
+            to: floor.offset,
+            entries,
+            kind: DiscardKind::Skipped,
+            reason: floor.reason,
+            at: 0,
+        };
+        let mut attempt = 0;
+        loop {
+            match retention.record_skip(&discard).await {
+                Ok(()) => break,
+                Err(LogError::Backend(error)) => {
+                    tracing::warn!(partition = self.partition, %error, "recording a skip failed, retrying");
+                }
+                Err(e) => return Err(e.into()),
+            }
+            attempt += 1;
+            let delay = self.infra_delay(attempt);
+            self.sleep(delay).await;
+            if self.shutdown.is_cancelled() {
+                return Ok(None);
+            }
+        }
+        self.recorder.discarded(floor.reason, entries);
+        self.unlogged_skips += entries;
+        let now = Instant::now();
+        if self
+            .last_skip_warning
+            .is_none_or(|at| now.duration_since(at) >= SKIP_WARNING_INTERVAL)
+        {
+            tracing::warn!(
+                pipeline = %self.config.pipeline,
+                partition = self.partition,
+                from = x.0,
+                to = floor.offset.0,
+                reason = floor.reason.as_str(),
+                skipped = self.unlogged_skips,
+                "the pipeline's backlog reached {} (discard: old): skipped log entries [{}, {}) \
+                 its floor discarded",
+                floor.reason.as_str(),
+                x.0,
+                floor.offset.0
+            );
+            self.last_skip_warning = Some(now);
+            self.unlogged_skips = 0;
+        }
+        Ok(Some(floor.offset))
     }
 
     /// Write tombstones (all for `reason`), retrying backend errors until they land or shutdown
@@ -1590,13 +1736,32 @@ impl PartitionWorker {
         }
     }
 
-    /// The committed offset (0 if none), retrying backend errors with backoff. `None` if shutdown
-    /// fired first.
+    /// Where this partition starts: the group's committed offset, or, for a group with none,
+    /// the log start, registered for it ([`LogStore::join`], D5). Retries backend errors with
+    /// backoff. `None` if shutdown fired first.
     async fn load_committed(&mut self) -> Result<Option<Offset>, WorkerError> {
-        Ok(self
-            .read_committed()
-            .await?
-            .map(|committed| committed.unwrap_or(Offset(0))))
+        // A lease (re)load: whatever was known about the parked store is stale.
+        self.nothing_parked_until = None;
+        let mut attempt = 0;
+        loop {
+            if self.shutdown.is_cancelled() {
+                return Ok(None);
+            }
+            match self
+                .log
+                .join(&self.config.group, &self.config.lease, self.partition)
+                .await
+            {
+                Ok(start) => return Ok(Some(start)),
+                Err(LogError::Backend(error)) => {
+                    tracing::warn!(partition = self.partition, %error, "joining the consumer group failed, retrying");
+                    attempt += 1;
+                    let delay = self.infra_delay(attempt);
+                    self.sleep(delay).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     /// The committed offset as stored (`Some(None)`: nothing committed yet), retrying backend

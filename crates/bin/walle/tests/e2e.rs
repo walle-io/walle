@@ -20,14 +20,16 @@ use walle::cli::Role;
 use walle::config::{Config, SystemDbMigrations};
 use walle::dlq::{DlqAction, DlqCommand, connect_and_run_dlq};
 use walle::migrate::{run_migrate, status_all};
-use walle::run::{RunError, run};
+use walle::run::{RunError, RunHooks, run_with_hooks};
 use walle::schemas::{SchemasAction, connect_and_run_schemas};
 use walle_api::server::ApiBound;
 use walle_core::backfill::{Backfill, BackfillState, BackfillStore};
+use walle_core::emit::{AppendGate, Blocked};
 use walle_core::health::Readiness;
 use walle_core::parking::{
     ErrorInfo, ErrorKind, Parked, ParkedFilter, ParkedStatus, ParkingStore, Tombstone,
 };
+use walle_core::retention::LimitKind;
 use walle_core::schema::SchemaRegistry;
 use walle_core::sink::ErrorClass;
 use walle_core::{Change, Op, Origin, Row, Value};
@@ -310,6 +312,11 @@ struct Setup {
     api: bool,
     /// The `api` section's `auth` value (a YAML flow mapping); auth `none` when `None`.
     api_auth: Option<String>,
+    /// The entries of the `log` flow mapping; `partitions: 4` when `None`.
+    log: Option<&'static str>,
+    /// Put `hook2` (see [`Setup::second_pipeline`]) on a second source `e2e2`, reading database
+    /// `src2` (created with the same DDL) of the same container.
+    second_source: bool,
 }
 
 /// Fast retries, so parked changes are redelivered within a test's time budget.
@@ -325,6 +332,8 @@ struct Harness {
     yaml: String,
     /// The receiver's base URL.
     url: String,
+    /// The second source's database (empty without [`Setup::second_source`]).
+    src2: String,
     received: Arc<Received>,
     /// What pipeline `hook2` received (empty without [`Setup::second_pipeline`]).
     received2: Arc<Received>,
@@ -350,6 +359,14 @@ impl Harness {
         pg.create_db("sys").await;
         let src = pg.url(SOURCE_DB);
         exec(&src, ddl).await;
+        let src2 = if setup.second_source {
+            pg.create_db("src2").await;
+            let src2 = pg.url("src2");
+            exec(&src2, ddl).await;
+            src2
+        } else {
+            String::new()
+        };
 
         let server = MockServer::start().await;
         let received = Arc::new(Received::default());
@@ -376,8 +393,9 @@ impl Harness {
                     })
                     .mount(&server2)
                     .await;
+                let source = if setup.second_source { "e2e2" } else { "e2e" };
                 let yaml = format!(
-                    "  - id: hook2\n    source: e2e\n    sink: {{ kind: webhook, config: {{ url: \"{}/hook\" }} }}\n{extra}\n",
+                    "  - id: hook2\n    source: {source}\n    sink: {{ kind: webhook, config: {{ url: \"{}/hook\" }} }}\n{extra}\n",
                     server2.uri()
                 );
                 servers.push(server2);
@@ -389,9 +407,10 @@ impl Harness {
         let yaml = format!(
             r#"
 system_db: "{sys}"
-log: {{ partitions: 4 }}
+log: {{ {log} }}
 sources:
   - {{ id: e2e, kind: postgres, connection: "{src}", publication: e2e_pub{source_extra} }}
+{source2}
 pipelines:
   - id: {PIPELINE}
     source: e2e
@@ -407,6 +426,14 @@ pipelines:
                 .map(|e| format!(", {e}"))
                 .unwrap_or_default(),
             pipeline_extra = setup.pipeline_extra.unwrap_or_default(),
+            log = setup.log.unwrap_or("partitions: 4"),
+            source2 = if setup.second_source {
+                format!(
+                    "  - {{ id: e2e2, kind: postgres, connection: \"{src2}\", publication: e2e_pub }}"
+                )
+            } else {
+                String::new()
+            },
             sys = pg.url("sys"),
             url = server.uri(),
             timeout = setup
@@ -435,6 +462,7 @@ pipelines:
             sys: pg.url("sys"),
             _pg: pg,
             src,
+            src2,
             config,
             received,
             received2,
@@ -455,6 +483,9 @@ pipelines:
 
     async fn wait_for_active_slot(&self, running: &Running) {
         wait_for_active_slot(&self.src, running).await;
+        if !self.src2.is_empty() {
+            wait_for_active_slot(&self.src2, running).await;
+        }
     }
 
     /// Wait until no replication slot of the source DB is in use.
@@ -530,13 +561,14 @@ async fn dlq(config: &Config, action: DlqAction) -> String {
     String::from_utf8(out).expect("utf-8 output")
 }
 
-/// Wait until a replication slot of the source DB at `src` is streaming.
+/// Wait until a replication slot of the source DB at `src` (its database) is streaming.
 async fn wait_for_active_slot(src: &str, running: &Running) {
     let deadline = Instant::now() + WAIT;
     let mut conn = PgConnection::connect(src).await.expect("connect");
     loop {
         let active: i64 = sqlx::query_scalar(
-            "select count(*) from pg_replication_slots where database = 'src' and active",
+            "select count(*) from pg_replication_slots \
+             where database = current_database() and active",
         )
         .fetch_one(&mut conn)
         .await
@@ -653,13 +685,25 @@ impl Running {
         roles: BTreeSet<Role>,
         api: Option<ApiBound>,
     ) -> Running {
+        Running::start_hooked(config, telemetry, roles, api, RunHooks::default())
+    }
+
+    /// [`Running::start_roles`] with `hooks`.
+    fn start_hooked(
+        config: Config,
+        telemetry: Telemetry,
+        roles: BTreeSet<Role>,
+        api: Option<ApiBound>,
+        hooks: RunHooks,
+    ) -> Running {
         init_tracing();
         let shutdown = CancellationToken::new();
         let token = shutdown.clone();
         let readiness = Readiness::new();
         let reported = readiness.clone();
         let task = tokio::spawn(async move {
-            let result = run(config, roles, api, token, &telemetry, &reported).await;
+            let result =
+                run_with_hooks(config, roles, api, token, &telemetry, &reported, hooks).await;
             telemetry.shutdown().await;
             result
         });
@@ -923,7 +967,7 @@ async fn e2e_auto_migrates_on_start() {
     );
     let out = String::from_utf8(out).expect("utf-8 output");
     assert!(
-        out.starts_with("walle: up to date (14)\netl: up to date ("),
+        out.starts_with("walle: up to date (15)\netl: up to date ("),
         "{out}"
     );
 }
@@ -1492,6 +1536,230 @@ fn assert_parked_history(entries: &[Parked], key: i64) {
     assert!(entries.iter().all(|e| int_key(&e.change) == key));
 }
 
+/// Counts the WARN and ERROR events of the code under test, with when each happened.
+#[derive(Clone, Default)]
+struct WarnCapture {
+    events: Arc<Mutex<Vec<(Instant, String)>>>,
+}
+
+struct MessageOf(String);
+
+impl tracing::field::Visit for MessageOf {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCapture {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let level = *event.metadata().level();
+        if level > tracing::Level::WARN {
+            return;
+        }
+        let mut message = MessageOf(String::new());
+        event.record(&mut message);
+        self.events.lock().unwrap().push((
+            Instant::now(),
+            format!("{level} {}: {}", event.metadata().target(), message.0),
+        ));
+    }
+}
+
+/// The risk probe of `discard: block` (D7): holding the log append for minutes stops the reader's
+/// destination from acknowledging, so the replication connection sits idle against a source whose
+/// `wal_sender_timeout` is 10 s. The slot must not advance while blocked, the reader must not
+/// crash-loop, and once released every row must arrive once and in order.
+#[tokio::test]
+#[ignore = "needs Docker; runs about five minutes"]
+async fn e2e_reader_blocked_for_three_minutes_resumes_without_loss() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    const FIRST: i64 = 1_000;
+    const BLOCKED: i64 = 5_000;
+    const BLOCK_FOR: Duration = Duration::from_secs(180);
+    const SAMPLE_EVERY: Duration = Duration::from_secs(1);
+    const SETTLE: Duration = Duration::from_secs(300);
+
+    let capture = WarnCapture::default();
+    let _logs =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+
+    let h = Harness::with(
+        ITEMS_DDL,
+        Setup {
+            pg_settings: &[("wal_sender_timeout", "10s")],
+            ..Setup::default()
+        },
+    )
+    .await;
+    let (gate_tx, gate) = AppendGate::channel();
+    let telemetry = Telemetry::start(None).await.expect("no-op telemetry");
+    let mut running = Running::start_hooked(
+        h.config.clone(),
+        telemetry,
+        BTreeSet::from([Role::Reader, Role::Worker]),
+        None,
+        RunHooks {
+            append_gate: Some(gate),
+            ..RunHooks::default()
+        },
+    );
+    h.wait_for_active_slot(&running).await;
+
+    // Rows before the block flow through.
+    exec(
+        &h.src,
+        &format!("insert into items select g, 0 from generate_series(1, {FIRST}) g"),
+    )
+    .await;
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        if distinct(&h.received.snapshot()).len() >= usize::try_from(FIRST).unwrap() {
+            break;
+        }
+        assert!(!running.task.is_finished(), "run exited before the block");
+        assert!(
+            Instant::now() < deadline,
+            "the first rows were not delivered"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Let the slot's confirmation catch up with them before measuring.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let mut src = PgConnection::connect(&h.src).await.expect("connect");
+    let mut writer = PgConnection::connect(&h.src).await.expect("connect");
+    let slot_state = "select coalesce((confirmed_flush_lsn - '0/0'::pg_lsn)::bigint, 0), \
+                      coalesce(active_pid, 0) from pg_replication_slots where database = 'src'";
+    let (confirmed_before, pid_before): (i64, i32) = sqlx::query_as(slot_state)
+        .fetch_one(&mut src)
+        .await
+        .expect("read slot");
+    let warnings_before = capture.events.lock().unwrap().len();
+
+    // Close the gate and keep writing for three minutes.
+    gate_tx
+        .send(Some(Blocked {
+            pipelines: vec![PIPELINE.to_owned()],
+            reasons: vec![LimitKind::Messages],
+        }))
+        .expect("gate has a receiver");
+    let blocked_at = Instant::now();
+    let mut max_confirmed = confirmed_before;
+    let mut pids = vec![pid_before];
+    let mut written: i64 = 0;
+    let mut next_sample = Instant::now();
+    let per_row = BLOCK_FOR / u32::try_from(BLOCKED).unwrap();
+    let mut tick = tokio::time::interval(per_row);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
+    while written < BLOCKED {
+        tick.tick().await;
+        written += 1;
+        sqlx::query("insert into items values ($1, 1)")
+            .bind(i32::try_from(FIRST + written).unwrap())
+            .execute(&mut writer)
+            .await
+            .expect("insert");
+        if Instant::now() >= next_sample {
+            next_sample = Instant::now() + SAMPLE_EVERY;
+            assert!(
+                !running.task.is_finished(),
+                "run exited while blocked: {:?}",
+                (&mut running.task).await
+            );
+            let (confirmed, pid): (i64, i32) = sqlx::query_as(slot_state)
+                .fetch_one(&mut src)
+                .await
+                .expect("read slot");
+            max_confirmed = max_confirmed.max(confirmed);
+            if pid != 0 && pids.last() != Some(&pid) {
+                eprintln!("probe: walsender pid {pid} at +{:?}", blocked_at.elapsed());
+                pids.push(pid);
+            }
+        }
+    }
+    let blocked_for = blocked_at.elapsed();
+    assert_eq!(
+        distinct(&h.received.snapshot()).len(),
+        usize::try_from(FIRST).unwrap(),
+        "rows were delivered while the gate was closed"
+    );
+    let events: Vec<(Duration, String)> = capture.events.lock().unwrap()[warnings_before..]
+        .iter()
+        .map(|(at, text)| (at.saturating_duration_since(blocked_at), text.clone()))
+        .collect();
+    eprintln!(
+        "probe: blocked for {blocked_for:?}; walsender pids {pids:?}; confirmed_flush_lsn \
+         {confirmed_before:#x} -> max {max_confirmed:#x}; {} warn/error events",
+        events.len()
+    );
+    for (at, text) in &events {
+        eprintln!("probe: +{at:?} {text}");
+    }
+
+    // Release the gate; everything must arrive.
+    gate_tx.send(None).expect("gate has a receiver");
+    let total = usize::try_from(FIRST + BLOCKED).unwrap();
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        if distinct(&h.received.snapshot()).len() >= total {
+            break;
+        }
+        assert!(
+            !running.task.is_finished(),
+            "run exited after the release: {:?}",
+            (&mut running.task).await
+        );
+        assert!(
+            Instant::now() < deadline,
+            "after the release {} of {total} rows arrived",
+            distinct(&h.received.snapshot()).len()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let received = h.received.snapshot();
+    assert_eq!(received.len(), total, "a row was delivered twice");
+    assert_eq!(
+        ids_seen(&received),
+        (1..=FIRST + BLOCKED).collect::<HashSet<_>>(),
+        "a row is missing"
+    );
+    assert_per_key_order(&received);
+    // Rows of one partition arrive in commit order, so their ids ascend.
+    let mut last_id = HashMap::new();
+    for change in &received {
+        let id = int_key(change);
+        let partition = walle_core::partition_for(&change.group_key(), 4);
+        let previous = last_id.insert(partition, id);
+        assert!(
+            previous.is_none_or(|p| p < id),
+            "partition {partition}: row {id} arrived after row {previous:?}"
+        );
+    }
+    // While closed, the slot did not pass the first blocked row.
+    let first_blocked = received
+        .iter()
+        .find(|c| int_key(c) == FIRST + 1)
+        .and_then(|c| c.position.as_postgres())
+        .expect("first blocked row")
+        .0;
+    assert!(
+        u64::try_from(max_confirmed).unwrap() <= first_blocked,
+        "confirmed_flush_lsn {max_confirmed:#x} passed the first blocked row at {first_blocked:#x}"
+    );
+    // A walsender timeout and reconnect is allowed; a crash loop is not.
+    let restarts = pids.len() - 1;
+    let allowed = usize::try_from(blocked_for.as_secs() / 60).unwrap() + 1;
+    assert!(
+        restarts <= allowed,
+        "{restarts} walsender restarts in {blocked_for:?}: {pids:?}"
+    );
+    running.stop().await;
+}
+
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_failing_key_does_not_block_others() {
@@ -1658,12 +1926,14 @@ async fn e2e_fatal_goes_to_dlq_and_operator_retry_delivers() {
 async fn e2e_reader_replay_does_not_duplicate_log() {
     const KEYS: i64 = 200;
     const ROUNDS: i64 = 12;
-    let h = Harness::new(
+    let mut h = Harness::new(
         "create table events(id int primary key, v int not null); \
          create publication e2e_pub for table events;",
         None,
     )
     .await;
+    // The test reads the whole log at the end: the janitor must not trim delivered entries.
+    h.config.log.retention.keep = Duration::from_secs(3600);
     let mut running = h.start().await;
     // etl confirms each flush to the slot and checkpoints it (etl.replication_progress) within
     // milliseconds, too narrow a window for a kill to hit reliably. A copy of the slot taken
@@ -2066,8 +2336,9 @@ async fn slot_positions(src: &mut PgConnection) -> (i64, i64) {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_pause_resume_delivers_backlog_once() {
-    const WARNING: &str = "the log has no size limit: while paused it grows in the system DB \
-                           by the source's change rate, and the backlog is delivered on resume";
+    const WARNING: &str = "while paused the backlog grows by the source's change rate; at 10 GiB \
+                           (backlog.max_bytes) every source stops reading and the WAL is retained on \
+                           the sources (discard: block)";
     let h = Harness::with(
         ITEMS_DDL,
         Setup {
@@ -2181,6 +2452,340 @@ async fn e2e_pause_resume_delivers_backlog_once() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     running.stop().await;
+}
+
+/// Pause `pipeline` through the API at `api` and wait until its workers have.
+async fn pause_pipeline(api: &str, pipeline: &str) {
+    let url = format!("{api}/api/v1/pipelines/{pipeline}");
+    let (status, body) = api_post(&format!("{url}/pause"), r#"{"reason":"e2e"}"#).await;
+    assert_eq!(status, 200, "{body}");
+    let deadline = Instant::now() + WAIT;
+    while api_get(&url).await["state"] != "paused" {
+        assert!(Instant::now() < deadline, "{pipeline} not paused");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Resume `pipeline` through the API at `api`.
+async fn resume_pipeline(api: &str, pipeline: &str) {
+    let url = format!("{api}/api/v1/pipelines/{pipeline}/resume");
+    let (status, body) = api_post(&url, "{}").await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// Every retained log entry: `(partition, offset, change)`, by partition then offset.
+async fn read_log_entries(sys: &mut PgConnection) -> Vec<(u32, u64, Change)> {
+    let rows: Vec<(i32, i64, Vec<u8>)> = sqlx::query_as(
+        "select partition, start_offset, payload from walle.log_batches \
+         order by partition, start_offset",
+    )
+    .fetch_all(sys)
+    .await
+    .expect("read log");
+    rows.into_iter()
+        .flat_map(|(p, start, payload)| {
+            let changes: Vec<Change> = serde_json::from_slice(&payload).expect("decode batch");
+            let (p, start) = (u32::try_from(p).unwrap(), u64::try_from(start).unwrap());
+            changes
+                .into_iter()
+                .zip(start..)
+                .map(move |(c, o)| (p, o, c))
+        })
+        .collect()
+}
+
+/// [`PIPELINE`]'s discards of `kind`: `(partition, from, to, entries)`, in record order.
+async fn log_discards(sys: &str, kind: &str) -> Vec<(u32, u64, u64, u64)> {
+    let mut conn = PgConnection::connect(sys).await.expect("connect sys");
+    let rows: Vec<(i32, i64, i64, i64)> = sqlx::query_as(
+        "select partition, from_offset, to_offset, entries from walle.log_discards \
+         where pipeline = $1 and kind = $2 order by seq",
+    )
+    .bind(PIPELINE)
+    .bind(kind)
+    .fetch_all(&mut conn)
+    .await
+    .expect("read discards");
+    rows.into_iter()
+        .map(|(p, from, to, n)| {
+            let u = |v: i64| u64::try_from(v).unwrap();
+            (u32::try_from(p).unwrap(), u(from), u(to), u(n))
+        })
+        .collect()
+}
+
+/// The sum of every partition's log end: how many entries were ever appended.
+async fn log_total(sys: &str) -> u64 {
+    let mut total = 0;
+    for p in 0..4 {
+        total += log_end(sys, p).await;
+    }
+    total
+}
+
+/// D9, D10: a paused pipeline with `discard: old` over `max_messages: 500` loses its oldest
+/// entries to floors and trims, the rest is delivered on resume, and what it delivered plus the
+/// `skipped` ranges it recorded are every log entry of its partitions exactly once. The other
+/// pipeline on the source gets everything.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_discard_old_records_and_delivers_the_rest() {
+    const ROWS: usize = 3_000;
+    let h = Harness::with(
+        ITEMS_DDL,
+        Setup {
+            api: true,
+            // Trims wait 30 s, so the whole log can be read before the floors' trims run.
+            log: Some("partitions: 4, retention: { keep: 30s }"),
+            pipeline_extra: Some("    backlog: { max_messages: 500, discard: old }"),
+            second_pipeline: Some(""),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let (mut running, api) = h.start_with_api().await;
+    pause_pipeline(&api, PIPELINE).await;
+
+    exec(
+        &h.src,
+        &format!("insert into items select g, 0 from generate_series(1, {ROWS}) g"),
+    )
+    .await;
+    let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
+    let logged = poll(&mut running, "the whole log", async || {
+        let entries = read_log_entries(&mut sys).await;
+        (entries.len() == ROWS).then_some(entries)
+    })
+    .await;
+
+    // The janitor raises the paused pipeline's floors and, after `keep`, trims up to them.
+    let sys_url = h.sys.clone();
+    poll_for(
+        &mut running,
+        "trims up to the floors",
+        Duration::from_secs(180),
+        async || {
+            let mut conn = PgConnection::connect(&sys_url).await.expect("connect sys");
+            let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
+                "select s.start_offset, f.floor_offset from walle.log_starts s \
+                 left join walle.log_floors f on f.partition = s.partition and f.grp = $1",
+            )
+            .bind(PIPELINE)
+            .fetch_all(&mut conn)
+            .await
+            .expect("read starts and floors");
+            let raised = rows.iter().any(|(_, floor)| floor.is_some());
+            let trimmed = rows
+                .iter()
+                .all(|(start, floor)| floor.is_none_or(|f| *start >= f));
+            (raised && trimmed).then_some(())
+        },
+    )
+    .await;
+    assert!(!log_discards(&h.sys, "floor_raised").await.is_empty());
+    assert!(h.received.snapshot().is_empty(), "delivered while paused");
+
+    resume_pipeline(&api, PIPELINE).await;
+    let sys_url = h.sys.clone();
+    poll(&mut running, "the paused pipeline caught up", async || {
+        for p in 0..4 {
+            if walle_committed(&sys_url, p).await != log_end(&sys_url, p).await {
+                return None;
+            }
+        }
+        Some(())
+    })
+    .await;
+    let received2 = Arc::clone(&h.received2);
+    poll(
+        &mut running,
+        "the other pipeline got everything",
+        async || (distinct(&received2.snapshot()).len() >= ROWS).then_some(()),
+    )
+    .await;
+    // A moment for any duplicate to arrive.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    running.stop().await;
+
+    let other = h.received2.snapshot();
+    assert_eq!(other.len(), ROWS, "the other pipeline: each change once");
+    assert_eq!(ids_seen(&other).len(), ROWS);
+
+    let at: HashMap<[u8; 16], (u32, u64)> = logged
+        .iter()
+        .map(|(p, o, c)| (c.idempotency_key(), (*p, *o)))
+        .collect();
+    let delivered = h.received.snapshot();
+    let delivered_at: Vec<(u32, u64)> = delivered
+        .iter()
+        .map(|c| {
+            *at.get(&c.idempotency_key())
+                .expect("a delivered change is a log entry")
+        })
+        .collect();
+    let delivered_set: HashSet<(u32, u64)> = delivered_at.iter().copied().collect();
+    assert_eq!(
+        delivered_set.len(),
+        delivered_at.len(),
+        "a change delivered twice"
+    );
+    let skipped_ranges = log_discards(&h.sys, "skipped").await;
+    assert!(!skipped_ranges.is_empty(), "nothing was skipped");
+    let mut skipped = HashSet::new();
+    for (p, from, to, entries) in &skipped_ranges {
+        assert_eq!(to - from, *entries, "{skipped_ranges:?}");
+        for o in *from..*to {
+            assert!(skipped.insert((*p, o)), "skipped twice: {p}/{o}");
+        }
+    }
+    assert!(
+        delivered_set.is_disjoint(&skipped),
+        "a skipped entry was delivered"
+    );
+    let all: HashSet<(u32, u64)> = logged.iter().map(|(p, o, _)| (*p, *o)).collect();
+    let covered: HashSet<(u32, u64)> = delivered_set.union(&skipped).copied().collect();
+    assert_eq!(covered, all, "delivered ∪ skipped vs the log");
+    assert_per_key_order(&delivered);
+    eprintln!(
+        "discard old: {} delivered, {} skipped in {} ranges",
+        delivered_set.len(),
+        skipped.len(),
+        skipped_ranges.len()
+    );
+}
+
+/// D7: pipeline `hook` (source `e2e`) paused over `max_messages: 500` with `discard: block`
+/// stops every reader, so source `e2e2`'s changes stay out of the log while the block, which
+/// names `hook`, lasts. The resume drains `hook`, lifts the block, and both pipelines get
+/// everything once, in per-key order.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_block_stops_every_reader_and_resumes() {
+    let h = Harness::with(
+        ITEMS_DDL,
+        Setup {
+            api: true,
+            pipeline_extra: Some("    backlog: { max_messages: 500 }"),
+            second_pipeline: Some(""),
+            second_source: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let (mut running, api) = h.start_with_api().await;
+    pause_pipeline(&api, PIPELINE).await;
+
+    exec(
+        &h.src,
+        "insert into items select g, 0 from generate_series(1, 1000) g",
+    )
+    .await;
+    let readiness = running.readiness.clone();
+    let blocked = poll(&mut running, "the block", async || {
+        readiness.report().blocked
+    })
+    .await;
+    assert_eq!(blocked.pipelines, vec![PIPELINE.to_owned()]);
+    assert_eq!(blocked.reasons, vec![LimitKind::Messages]);
+    // Let appends that passed the gate before the block land.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let total = log_total(&h.sys).await;
+
+    exec(
+        &h.src2,
+        "insert into items select g, 0 from generate_series(1, 200) g",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        log_total(&h.sys).await,
+        total,
+        "a reader appended while blocked"
+    );
+    assert!(
+        h.received2.snapshot().is_empty(),
+        "e2e2 delivered while blocked"
+    );
+    assert_eq!(readiness.report().blocked, Some(blocked));
+    assert!(!running.task.is_finished(), "run exited while blocked");
+
+    resume_pipeline(&api, PIPELINE).await;
+    h.wait_until(&mut running, "hook's backlog", |c| {
+        distinct(c).len() >= 1_000
+    })
+    .await;
+    let received2 = Arc::clone(&h.received2);
+    poll(&mut running, "e2e2's rows", async || {
+        (distinct(&received2.snapshot()).len() >= 200).then_some(())
+    })
+    .await;
+    assert_eq!(readiness.report().blocked, None);
+    // A moment for any duplicate to arrive.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    running.stop().await;
+
+    let a = h.received.snapshot();
+    assert_eq!(a.len(), 1_000, "hook: each change once");
+    assert_eq!(ids_seen(&a), (1..=1_000).collect::<HashSet<i64>>());
+    assert_per_key_order(&a);
+    let b = h.received2.snapshot();
+    assert_eq!(b.len(), 200, "hook2: each change once");
+    assert_eq!(ids_seen(&b), (1..=200).collect::<HashSet<i64>>());
+    assert_per_key_order(&b);
+}
+
+/// Review Focus 5: a backfill started while every reader is blocked waits (it stays running and
+/// never fails), and completes after the resume with the backfill order guarantees intact.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn backfill_waits_while_blocked_and_completes_in_order() {
+    const ROWS: i64 = 2_000;
+    let h = Harness::with(
+        &versioned_ddl(ROWS),
+        Setup {
+            api: true,
+            source_extra: Some("backfill: { chunk_size: 500 }"),
+            pipeline_extra: Some("    backlog: { max_messages: 500 }"),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let (mut running, api) = h.start_with_api().await;
+    pause_pipeline(&api, PIPELINE).await;
+    exec(
+        &h.src,
+        "update versioned set version = version + 1 where id <= 600",
+    )
+    .await;
+    let readiness = running.readiness.clone();
+    poll(&mut running, "the block", async || {
+        readiness.report().blocked
+    })
+    .await;
+
+    let store = h.backfills().await;
+    let id = h.start_backfill(VERSIONED, None).await;
+    poll(&mut running, "the backfill running", async || {
+        let b = store.get(&id).await.expect("get backfill").expect("exists");
+        assert!(!b.state.is_terminal(), "{:?}: {:?}", b.state, b.error);
+        (b.state == BackfillState::Running).then_some(())
+    })
+    .await;
+    let waited = Instant::now();
+    while waited.elapsed() < Duration::from_secs(5) {
+        let b = store.get(&id).await.expect("get backfill").expect("exists");
+        assert_eq!(b.state, BackfillState::Running, "{:?}", b.error);
+        assert!(readiness.report().blocked.is_some(), "the block lifted");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    resume_pipeline(&api, PIPELINE).await;
+    wait_completed(&mut running, &store, &id, Duration::from_secs(180)).await;
+    let final_rows = h
+        .wait_converged(&mut running, Duration::from_secs(120))
+        .await;
+    running.stop().await;
+    assert_backfill_order(&h.received.snapshot(), &final_rows);
 }
 
 /// The next `change` event of the live tail `response`, skipping comments, or `None` once
@@ -4012,10 +4617,12 @@ mod kafka {
             for topic in std::iter::once(&TOPIC).chain(setup.extra_topics) {
                 create_topic(&kafka.bootstrap(), topic, 8).await;
             }
+            // The tests compare the sink with the whole log after delivery: the janitor keeps
+            // delivered entries for the test's life.
             let yaml = format!(
                 r#"
 system_db: "{sys}"
-log: {{ partitions: {partitions} }}
+log: {{ partitions: {partitions}, retention: {{ keep: 1h }} }}
 sources:
   - {{ id: e2e, kind: postgres, connection: "{src}", publication: e2e_pub }}
 pipelines:
@@ -4951,10 +5558,12 @@ mod nats {
                 opts,
             )
             .await;
+            // The tests compare the sink with the whole log after delivery: the janitor keeps
+            // delivered entries for the test's life.
             let yaml = format!(
                 r#"
 system_db: "{sys}"
-log: {{ partitions: 4 }}
+log: {{ partitions: 4, retention: {{ keep: 1h }} }}
 sources:
   - {{ id: e2e, kind: postgres, connection: "{src}", publication: e2e_pub }}
 pipelines:

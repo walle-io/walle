@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use crate::backfill::BackfillArgs;
 use crate::dlq::DlqArgs;
 use crate::health::HealthArgs;
+use crate::log_cmd::LogArgs;
 use crate::schemas::SchemasArgs;
 use crate::token::TokenArgs;
 
@@ -90,6 +91,8 @@ pub struct Cli {
 pub enum Command {
     /// Inspect and act on parked and dead changes.
     Dlq(DlqArgs),
+    /// Show what the internal log holds, or forget a removed pipeline's consumer group.
+    Log(LogArgs),
     /// Act on a source's registered table schema history.
     Schemas(SchemasArgs),
     /// Copy tables of a source to its pipelines, and watch or cancel those copies.
@@ -560,5 +563,28 @@ mod tests {
                 json: true
             }
         ));
+    }
+
+    #[test]
+    fn log_parses() {
+        use crate::log_cmd::LogAction;
+        let cli = Cli::try_parse_from(["walle", "log", "status", "--json"]).unwrap();
+        let Some(Command::Log(args)) = cli.command else {
+            panic!("not a log command");
+        };
+        assert_eq!(args.action, LogAction::Status { json: true });
+        let cli = Cli::try_parse_from(["walle", "log", "forget-group", "p1", "--yes"]).unwrap();
+        let Some(Command::Log(args)) = cli.command else {
+            panic!("not a log command");
+        };
+        assert_eq!(
+            args.action,
+            LogAction::ForgetGroup {
+                id: "p1".into(),
+                yes: true
+            }
+        );
+        assert!(Cli::try_parse_from(["walle", "log", "forget-group"]).is_err());
+        assert!(Cli::try_parse_from(["walle", "log"]).is_err());
     }
 }

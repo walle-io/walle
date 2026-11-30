@@ -6,6 +6,8 @@ use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter, UpDownCounter};
 use walle_core::log::{AppendObserver, AppendPhase};
 
+use crate::retention::RetentionMetrics;
+
 /// Latency histogram boundaries, in seconds. Finer between 5 ms and 300 ms, where the pipeline's
 /// latencies sit.
 pub const LATENCY_BOUNDARIES: [f64; 29] = [
@@ -195,6 +197,8 @@ pub struct LogMetrics {
     pub commit_duration: Histogram<f64>,
     /// Changes: end minus committed.
     pub lag: Gauge<i64>,
+    /// The janitor's: size, backlogs, trims, floors and orphans.
+    pub retention: RetentionMetrics,
 }
 
 impl LogMetrics {
@@ -222,6 +226,7 @@ impl LogMetrics {
                 "walle.log.lag",
                 "Changes between the log end and the committed offset",
             ),
+            retention: RetentionMetrics::new(meter),
         }
     }
 }
@@ -259,6 +264,9 @@ pub struct WorkerMetrics {
     pub transform_errors: Counter<u64>,
     pub discard_block_stalls: Counter<u64>,
     pub partitions_stalled: UpDownCounter<i64>,
+    /// Log entries a worker skipped to its group's `discard: old` floor, by `pipeline` and
+    /// `reason` (the limit: `max_messages`, `max_bytes`, `max_age`).
+    pub discarded: Counter<u64>,
 }
 
 impl WorkerMetrics {
@@ -309,6 +317,11 @@ impl WorkerMetrics {
             partitions_stalled: meter
                 .i64_up_down_counter("walle.partitions.stalled")
                 .with_description("Partitions currently stalled")
+                .build(),
+            discarded: meter
+                .u64_counter("walle.log.discarded")
+                .with_unit("{entry}")
+                .with_description("Log entries a pipeline skipped to its discard floor, by reason")
                 .build(),
         }
     }

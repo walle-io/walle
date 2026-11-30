@@ -13,7 +13,8 @@ use tokio_util::sync::CancellationToken;
 use walle_core::control::PauseGate;
 use walle_core::health::ReadyFlag;
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore, Offset, OffsetRange, WriterLease,
+    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset, OffsetRange,
+    WriterLease,
 };
 use walle_core::parking::{ParkedFilter, ParkingStore};
 use walle_core::sink::{
@@ -291,7 +292,8 @@ async fn paused_worker_delivers_nothing_and_stays_ready() {
     fill(&log, &keys(5, 5)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(sink.calls(), 0, "nothing delivered");
-    assert_eq!(committed(&log).await, None, "nothing committed");
+    // The join registered the group at the log start; nothing more was committed.
+    assert_eq!(committed(&log).await, Some(Offset(0)), "nothing committed");
     assert!(w.ready.is_ready(), "paused is healthy");
     w.stop().await;
 }
@@ -410,6 +412,23 @@ impl LogStore for CountingLog {
         partition: u32,
     ) -> Result<Option<Offset>, LogError> {
         self.inner.committed(group, partition).await
+    }
+
+    async fn join(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        self.inner.join(group, lease, partition).await
+    }
+
+    async fn floor(
+        &self,
+        group: &ConsumerGroup,
+        partition: u32,
+    ) -> Result<Option<Floor>, LogError> {
+        self.inner.floor(group, partition).await
     }
 }
 

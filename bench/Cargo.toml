@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 clap.workspace = true
 hdrhistogram.workspace = true
 humantime.workspace = true

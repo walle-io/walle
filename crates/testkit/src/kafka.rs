@@ -35,6 +35,8 @@ use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
 const READY: &str = "Kafka Server started";
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Start attempts (each on a fresh host port) before giving up.
+const ATTEMPTS: u32 = 3;
 
 /// Label key on every broker container; the value is `<pid>-<n>`, unique per start.
 pub const LABEL: &str = "walle.test.kafka";
@@ -106,6 +108,8 @@ exit 1"
 pub struct KafkaContainer {
     container: ContainerAsync<GenericImage>,
     port: u16,
+    /// Keeps the cross-process lock on `port` until the container is gone.
+    _lease: crate::ports::PortLease,
 }
 
 impl KafkaContainer {
@@ -136,8 +140,36 @@ impl KafkaContainer {
     }
 
     async fn start_with(sasl: Option<(&str, &str)>, env: &[(&str, &str)]) -> KafkaContainer {
+        let mut failures = Vec::new();
+        for attempt in 1..=ATTEMPTS {
+            let lease = crate::ports::free_port();
+            let port = lease.port();
+            match Self::try_start(sasl, env, lease).await {
+                Ok(kafka) => return kafka,
+                Err(reason) => {
+                    eprintln!(
+                        "walle-testkit: kafka on host port {port} \
+                         (attempt {attempt}/{ATTEMPTS}): {reason}"
+                    );
+                    failures.push(format!("port {port}: {reason}"));
+                }
+            }
+        }
+        panic!(
+            "start kafka: {ATTEMPTS} attempts failed:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// One attempt on the leased host port. `Err` means Docker could not bind the port; the
+    /// container is removed. Any other failure panics.
+    async fn try_start(
+        sasl: Option<(&str, &str)>,
+        env: &[(&str, &str)],
+        lease: crate::ports::PortLease,
+    ) -> Result<KafkaContainer, String> {
         let version = std::env::var("WALLE_TEST_KAFKA").unwrap_or_else(|_| "4.3.2".into());
-        let port = crate::ports::free_port();
+        let port = lease.port();
         let label = crate::labelled::start_label();
         // The SASL listener is named `CLIENT`: the image's entrypoint insists on a JAAS file in
         // `KAFKA_OPTS` when an advertised listener *name* starts with `SASL_`, while the
@@ -204,15 +236,25 @@ impl KafkaContainer {
             Ok(container) => container,
             Err(e) => {
                 crate::labelled::remove_labelled(LABEL, &label);
+                let reason = e.to_string();
+                if reason.contains("address already in use")
+                    || reason.contains("port is already allocated")
+                {
+                    return Err(format!("start failed: {reason}"));
+                }
                 panic!("start {image}:{version}: {e}");
             }
         };
-        let kafka = KafkaContainer { container, port };
+        let kafka = KafkaContainer {
+            container,
+            port,
+            _lease: lease,
+        };
         kafka
             .supervised()
             .wait_until_answering(Waiting::Start)
             .await;
-        kafka
+        Ok(kafka)
     }
 
     /// `127.0.0.1:<port>`, the broker's advertised client address.

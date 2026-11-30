@@ -1,0 +1,681 @@
+//! `LogRetention` for [`PgLog`]: usage, trims, floors, discards, orphans and `VACUUM`, in schema
+//! `walle` of the system DB (tables of migrations 0001 and 0015, and `walle.audit`). Locks and
+//! their order are in the module docs of `postgres.rs` ("Lock order", "Retention").
+//!
+//! Every statement runs on the read pool. Times are read back as unix microseconds of the
+//! database's clock.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use sqlx::pool::PoolConnection;
+use sqlx::postgres::Postgres;
+use sqlx::types::Json;
+use tokio::sync::oneshot;
+use walle_core::log::{LogError, Offset};
+use walle_core::retention::{
+    BatchSpan, Discard, DiscardKind, FORGET_GROUP_ACTION, FloorRaise, ForgetBy, GroupUsage,
+    LimitKind, LogRetention, LogUsage, PartitionUsage, Trimmed,
+};
+
+use crate::postgres::{
+    BEGIN, LIMITS_LOCK_CLASS, PgLog, TRIM_LOCK_CLASS, VACUUM_LOCK_CLASS, backend, offset,
+    offset_param,
+};
+
+/// `timestamptz` column `$t` as unix microseconds.
+macro_rules! micros {
+    ($t:literal) => {
+        concat!("(extract(epoch FROM ", $t, ") * 1000000)::int8")
+    };
+}
+
+/// One row per `(group, partition)` with a committed offset matching `$cond`, measured from
+/// `m = max(committed, floor)`: `grp, partition, committed, floor, entries, bytes, oldest`. The
+/// first batch of the backlog is the one containing `m` (the last starting at or before it, if
+/// it ends after it) or else the first starting after it; both are one index probe bounded below
+/// by the log start (as the trim is), so neither scans what lies between the log start and `m`
+/// nor walks dead index entries left of the start.
+macro_rules! group_usage {
+    ($cond:literal) => {
+        concat!(
+            "SELECT c.grp, c.partition, c.next_offset AS committed, f.floor_offset AS floor, \
+                    GREATEST(h.next_offset - m.m, 0) AS entries, \
+                    COALESCE(h.next_byte - first.start_byte, 0) AS bytes, ",
+            micros!("first.created_at"),
+            " AS oldest \
+             FROM walle.consumer_offsets c \
+             JOIN walle.log_heads h ON h.partition = c.partition \
+             LEFT JOIN walle.log_floors f ON f.grp = c.grp AND f.partition = c.partition \
+             LEFT JOIN walle.log_starts s ON s.partition = c.partition \
+             CROSS JOIN LATERAL (SELECT GREATEST(c.next_offset, COALESCE(f.floor_offset, 0)) AS m, \
+                                        COALESCE(s.start_offset, 0) AS lo) m \
+             LEFT JOIN LATERAL ( \
+                 SELECT start_byte, created_at FROM ( \
+                     (SELECT start_offset, start_byte, created_at FROM ( \
+                          SELECT start_offset, end_offset, start_byte, created_at \
+                          FROM walle.log_batches \
+                          WHERE partition = c.partition AND start_offset >= m.lo \
+                            AND start_offset <= m.m \
+                          ORDER BY start_offset DESC LIMIT 1) containing \
+                      WHERE containing.end_offset > m.m) \
+                     UNION ALL \
+                     (SELECT start_offset, start_byte, created_at FROM walle.log_batches \
+                      WHERE partition = c.partition AND start_offset >= m.lo \
+                        AND start_offset > m.m \
+                      ORDER BY start_offset LIMIT 1) \
+                 ) candidates ORDER BY start_offset LIMIT 1 \
+             ) first ON true \
+             WHERE ",
+            $cond
+        )
+    };
+}
+
+/// A row of [`PgLog::usage`]'s statement: kind 0 is a partition (`a` its start, `b` its end),
+/// kind 1 a group (`a` committed, `b` floor).
+type UsageRow = (
+    i32,
+    i32,
+    Option<String>,
+    i64,
+    Option<i64>,
+    i64,
+    i64,
+    Option<i64>,
+    i64,
+);
+
+/// A `log_discards` row as [`discard_row`] decodes it.
+type DiscardRow = (i64, String, i32, i64, i64, i64, String, String, i64);
+
+fn discard_row(row: DiscardRow) -> Result<(i64, Discard), LogError> {
+    let (seq, pipeline, partition, from, to, entries, kind, reason, at) = row;
+    let corrupt = |what: &str, value: &str| {
+        LogError::Backend(format!("log_discards row {seq}: unknown {what} {value:?}").into())
+    };
+    Ok((
+        seq,
+        Discard {
+            pipeline,
+            partition: partition as u32,
+            from: offset(from),
+            to: offset(to),
+            entries: entries as u64,
+            kind: DiscardKind::parse(&kind).ok_or_else(|| corrupt("kind", &kind))?,
+            reason: LimitKind::parse(&reason).ok_or_else(|| corrupt("reason", &reason))?,
+            at,
+        },
+    ))
+}
+
+/// Insert a discard (`$1..$7`: pipeline, partition, from, to, entries, kind, reason), returning
+/// a [`DiscardRow`].
+const INSERT_DISCARD: &str = concat!(
+    "INSERT INTO walle.log_discards \
+         (pipeline, partition, from_offset, to_offset, entries, kind, reason) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7) \
+     RETURNING seq, pipeline, partition, from_offset, to_offset, entries, kind, reason, ",
+    micros!("at")
+);
+
+/// A pipeline's discards after a sequence number, oldest first, as [`DiscardRow`]s.
+const SELECT_DISCARDS: &str = concat!(
+    "SELECT seq, pipeline, partition, from_offset, to_offset, entries, kind, reason, ",
+    micros!("at"),
+    " FROM walle.log_discards \
+     WHERE pipeline = $1 AND ($2::int8 IS NULL OR seq > $2) \
+     ORDER BY seq LIMIT $3"
+);
+
+fn count(value: u32) -> i64 {
+    i64::from(value)
+}
+
+/// A pooled connection that holds the vacuum lock: closed instead of returned to the pool unless
+/// [`release`](Self::release)d, so a lock it may still hold (an unlock that failed, a cancelled
+/// `vacuum`) ends with its session.
+struct VacuumConnection(Option<PoolConnection<Postgres>>);
+
+impl VacuumConnection {
+    fn conn(&mut self) -> &mut PoolConnection<Postgres> {
+        self.0.as_mut().expect("held until released or dropped")
+    }
+
+    /// Return the connection to the pool: it holds no lock.
+    fn release(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for VacuumConnection {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            // Dropping the detached connection closes its socket, which ends the session.
+            drop(conn.detach());
+        }
+    }
+}
+
+impl PgLog {
+    /// [`trim`](LogRetention::trim) holding its transaction open: once it has deleted and moved
+    /// the log start, it sends on `held` and waits for `release` before committing. A test hook
+    /// for showing what a trim in flight does (and does not) block.
+    #[doc(hidden)]
+    pub async fn trim_holding(
+        &self,
+        partition: u32,
+        keep: Duration,
+        max_batches: u32,
+        held: oneshot::Sender<()>,
+        release: impl Future<Output = ()> + Send,
+    ) -> Result<Option<Trimmed>, LogError> {
+        self.trim_with(partition, keep, max_batches, Some((held, release)))
+            .await
+    }
+
+    /// The trim (module docs of `postgres.rs`, "Retention"), in one READ COMMITTED transaction:
+    /// the trim lock, then the `log_starts` row, then the groups' needs, never a `log_heads` row.
+    async fn trim_with<F: Future<Output = ()> + Send>(
+        &self,
+        partition: u32,
+        keep: Duration,
+        max_batches: u32,
+        hold: Option<(oneshot::Sender<()>, F)>,
+    ) -> Result<Option<Trimmed>, LogError> {
+        let p = self.check(partition)?;
+        let mut tx = self.read_pool().begin_with(BEGIN).await.map_err(backend)?;
+        // 1. One trim of a partition at a time; another process's trim is skipped, not awaited.
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1, $2)")
+            .bind(TRIM_LOCK_CLASS)
+            .bind(p)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(backend)?;
+        if !locked {
+            tx.rollback().await.map_err(backend)?;
+            return Ok(None);
+        }
+        // 2. The log start, locked: a join (FOR SHARE) either committed before this, and its
+        // group is read below, or waits for this transaction and then joins at the new start.
+        let start: Option<i64> = sqlx::query_scalar(
+            "SELECT start_offset FROM walle.log_starts WHERE partition = $1 FOR UPDATE",
+        )
+        .bind(p)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let Some(start) = start else {
+            return Err(LogError::Backend(
+                format!("partition {partition} has no log start").into(),
+            ));
+        };
+        // 3. What every group still needs, read after the lock (READ COMMITTED: this statement's
+        // snapshot includes every join that committed before the lock was granted).
+        let needed: Option<i64> = sqlx::query_scalar(
+            "SELECT min(GREATEST(c.next_offset, COALESCE(f.floor_offset, 0))) \
+             FROM walle.consumer_offsets c \
+             LEFT JOIN walle.log_floors f ON f.grp = c.grp AND f.partition = c.partition \
+             WHERE c.partition = $1",
+        )
+        .bind(p)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let needed = needed.unwrap_or(start);
+        // 4 and 5. At most `max_batches` batches from the start that end at or before `needed`,
+        // in offset order (bounded on both sides by the primary key, so dead index entries left
+        // of the start are not rescanned); with `keep`, only the run of them from the start
+        // appended at least `keep` ago (`created_at` is the appending transaction's start, so it
+        // is not ordered by offset, and a younger batch stops the run).
+        let keep_micros = i64::try_from(keep.as_micros()).unwrap_or(i64::MAX);
+        let hi: Option<i64> = sqlx::query_scalar(
+            "SELECT max(end_offset) FROM ( \
+                 SELECT end_offset, \
+                        bool_and($4 = 0 OR created_at <= now() - $4 * interval '1 microsecond') \
+                            OVER (ORDER BY start_offset) AS old \
+                 FROM (SELECT start_offset, end_offset, created_at FROM walle.log_batches \
+                       WHERE partition = $1 AND start_offset >= $2 AND start_offset < $3 \
+                         AND end_offset <= $3 \
+                       ORDER BY start_offset LIMIT $5) candidates \
+             ) run WHERE old",
+        )
+        .bind(p)
+        .bind(start)
+        .bind(needed)
+        .bind(keep_micros)
+        .bind(count(max_batches))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let mut trimmed = Trimmed {
+            partition,
+            batches: 0,
+            entries: 0,
+            bytes: 0,
+            start: offset(start),
+        };
+        let Some(hi) = hi else {
+            tx.commit().await.map_err(backend)?;
+            return Ok(Some(trimmed));
+        };
+        // 6. Delete them and move the log start past them.
+        let (batches, entries, bytes): (i64, i64, i64) = sqlx::query_as(
+            "WITH deleted AS ( \
+                 DELETE FROM walle.log_batches \
+                 WHERE partition = $1 AND start_offset >= $2 AND start_offset < $3 \
+                   AND end_offset <= $3 \
+                 RETURNING end_offset - start_offset AS entries, octet_length(payload) AS bytes) \
+             SELECT count(*), COALESCE(sum(entries), 0)::int8, COALESCE(sum(bytes), 0)::int8 \
+             FROM deleted",
+        )
+        .bind(p)
+        .bind(start)
+        .bind(hi)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        sqlx::query("UPDATE walle.log_starts SET start_offset = $2 WHERE partition = $1")
+            .bind(p)
+            .bind(hi)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        if let Some((held, release)) = hold {
+            let _ = held.send(());
+            release.await;
+        }
+        tx.commit().await.map_err(backend)?;
+        trimmed.batches = batches as u64;
+        trimmed.entries = entries as u64;
+        trimmed.bytes = bytes as u64;
+        trimmed.start = offset(hi);
+        Ok(Some(trimmed))
+    }
+}
+
+#[async_trait]
+impl LogRetention for PgLog {
+    /// One statement (one round trip, one snapshot): a row per partition and a row per
+    /// `(group, partition)`, each carrying the database's `now()`.
+    async fn usage(&self) -> Result<LogUsage, LogError> {
+        let rows: Vec<UsageRow> = sqlx::query_as(concat!(
+            "WITH groups AS (",
+            group_usage!("true"),
+            ") \
+             SELECT * FROM ( \
+             SELECT 0 AS kind, h.partition, NULL::text AS grp, s.start_offset AS a, \
+                    h.next_offset AS b, h.next_offset - s.start_offset AS entries, \
+                    COALESCE(h.next_byte - first.start_byte, 0) AS bytes, ",
+            micros!("first.created_at"),
+            " AS oldest, ",
+            micros!("now()"),
+            " AS now \
+             FROM walle.log_heads h \
+             JOIN walle.log_starts s ON s.partition = h.partition \
+             LEFT JOIN LATERAL ( \
+                 SELECT start_byte, created_at FROM walle.log_batches \
+                 WHERE partition = h.partition AND start_offset >= s.start_offset \
+                 ORDER BY start_offset LIMIT 1 \
+             ) first ON true \
+             UNION ALL \
+             SELECT 1, partition, grp, committed, floor, entries, bytes, oldest, ",
+            micros!("now()"),
+            " FROM groups \
+             ) usage ORDER BY kind, grp COLLATE \"C\", partition"
+        ))
+        .fetch_all(self.read_pool())
+        .await
+        .map_err(backend)?;
+        let mut usage = LogUsage {
+            now: rows.first().map_or(0, |row| row.8),
+            partitions: Vec::new(),
+            groups: Vec::new(),
+        };
+        for (kind, partition, group, a, b, entries, bytes, oldest, _) in rows {
+            let partition = partition as u32;
+            match (kind, group) {
+                (0, _) => usage.partitions.push(PartitionUsage {
+                    partition,
+                    start: offset(a),
+                    end: offset(b.unwrap_or(a)),
+                    bytes: bytes as u64,
+                    oldest,
+                }),
+                (_, Some(group)) => usage.groups.push(GroupUsage {
+                    group,
+                    partition,
+                    committed: offset(a),
+                    floor: b.map(offset),
+                    entries: entries as u64,
+                    bytes: bytes as u64,
+                    oldest,
+                }),
+                (_, None) => {}
+            }
+        }
+        Ok(usage)
+    }
+
+    async fn trim(
+        &self,
+        partition: u32,
+        keep: Duration,
+        max_batches: u32,
+    ) -> Result<Option<Trimmed>, LogError> {
+        self.trim_with(
+            partition,
+            keep,
+            max_batches,
+            None::<(oneshot::Sender<()>, std::future::Ready<()>)>,
+        )
+        .await
+    }
+
+    async fn oldest_batches(
+        &self,
+        partition: u32,
+        from: Offset,
+        limit: u32,
+    ) -> Result<Vec<BatchSpan>, LogError> {
+        let p = self.check(partition)?;
+        let rows: Vec<(i64, i64, i32, i64)> = sqlx::query_as(concat!(
+            "SELECT start_offset, end_offset, octet_length(payload), ",
+            micros!("created_at"),
+            " FROM walle.log_batches \
+             WHERE partition = $1 AND start_offset >= GREATEST(COALESCE( \
+                 (SELECT start_offset FROM ( \
+                      SELECT start_offset, end_offset FROM walle.log_batches \
+                      WHERE partition = $1 AND start_offset >= COALESCE( \
+                                (SELECT start_offset FROM walle.log_starts WHERE partition = $1), 0) \
+                        AND start_offset <= $2 \
+                      ORDER BY start_offset DESC LIMIT 1) containing \
+                  WHERE containing.end_offset > $2), $2), COALESCE( \
+                 (SELECT start_offset FROM walle.log_starts WHERE partition = $1), 0)) \
+             ORDER BY start_offset LIMIT $3"
+        ))
+        .bind(p)
+        .bind(offset_param(from))
+        .bind(count(limit))
+        .fetch_all(self.read_pool())
+        .await
+        .map_err(backend)?;
+        Ok(rows
+            .into_iter()
+            .map(|(start, end, bytes, created_at)| BatchSpan {
+                start: offset(start),
+                end: offset(end),
+                bytes: bytes as u64,
+                created_at,
+            })
+            .collect())
+    }
+
+    async fn raise_floors(
+        &self,
+        group: &str,
+        raises: &[FloorRaise],
+    ) -> Result<Option<Vec<Discard>>, LogError> {
+        let partitions = raises
+            .iter()
+            .map(|r| self.check(r.partition))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut tx = self.read_pool().begin_with(BEGIN).await.map_err(backend)?;
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1, hashtext($2))")
+            .bind(LIMITS_LOCK_CLASS)
+            .bind(group)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(backend)?;
+        if !locked {
+            tx.rollback().await.map_err(backend)?;
+            return Ok(None);
+        }
+        let mut written = Vec::new();
+        for (raise, p) in raises.iter().zip(partitions) {
+            let to = offset_param(raise.to);
+            // The floor's row is written only under the limits lock, so it is stable here.
+            let (committed, floor): (Option<i64>, Option<i64>) = sqlx::query_as(
+                "SELECT (SELECT next_offset FROM walle.consumer_offsets \
+                         WHERE grp = $1 AND partition = $2), \
+                        (SELECT floor_offset FROM walle.log_floors \
+                         WHERE grp = $1 AND partition = $2)",
+            )
+            .bind(group)
+            .bind(p)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(backend)?;
+            if floor.is_some_and(|floor| floor >= to) {
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO walle.log_floors (grp, partition, floor_offset, reason) \
+                 VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (grp, partition) DO UPDATE \
+                   SET floor_offset = EXCLUDED.floor_offset, raised_at = now(), \
+                       reason = EXCLUDED.reason \
+                   WHERE log_floors.floor_offset < EXCLUDED.floor_offset",
+            )
+            .bind(group)
+            .bind(p)
+            .bind(to)
+            .bind(raise.reason.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+            let from = committed.unwrap_or(0).max(floor.unwrap_or(0));
+            if to <= from {
+                continue;
+            }
+            let row: DiscardRow = sqlx::query_as(INSERT_DISCARD)
+                .bind(group)
+                .bind(p)
+                .bind(from)
+                .bind(to)
+                .bind(to - from)
+                .bind(DiscardKind::FloorRaised.as_str())
+                .bind(raise.reason.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(backend)?;
+            written.push(discard_row(row)?.1);
+        }
+        tx.commit().await.map_err(backend)?;
+        Ok(Some(written))
+    }
+
+    async fn record_skip(&self, discard: &Discard) -> Result<(), LogError> {
+        let p = self.check(discard.partition)?;
+        let entries = i64::try_from(discard.entries).unwrap_or(i64::MAX);
+        sqlx::query_as::<_, DiscardRow>(INSERT_DISCARD)
+            .bind(&discard.pipeline)
+            .bind(p)
+            .bind(offset_param(discard.from))
+            .bind(offset_param(discard.to))
+            .bind(entries)
+            .bind(discard.kind.as_str())
+            .bind(discard.reason.as_str())
+            .fetch_one(self.read_pool())
+            .await
+            .map_err(backend)?;
+        Ok(())
+    }
+
+    async fn discards(
+        &self,
+        pipeline: &str,
+        after_seq: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<(i64, Discard)>, LogError> {
+        sqlx::query_as::<_, DiscardRow>(SELECT_DISCARDS)
+            .bind(pipeline)
+            .bind(after_seq)
+            .bind(count(limit))
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(backend)?
+            .into_iter()
+            .map(discard_row)
+            .collect()
+    }
+
+    async fn forget_group(&self, group: &str, by: ForgetBy) -> Result<u32, LogError> {
+        let mut tx = self.read_pool().begin_with(BEGIN).await.map_err(backend)?;
+        // Waits for a floor raise of the group in flight, so none recreates a floor after this.
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+            .bind(LIMITS_LOCK_CLASS)
+            .bind(group)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        let (entries, bytes): (i64, i64) = sqlx::query_as(concat!(
+            "SELECT COALESCE(sum(entries), 0)::int8, COALESCE(sum(bytes), 0)::int8 FROM (",
+            group_usage!("c.grp = $1"),
+            ") held"
+        ))
+        .bind(group)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let rows = sqlx::query("DELETE FROM walle.consumer_offsets WHERE grp = $1")
+            .bind(group)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?
+            .rows_affected();
+        sqlx::query("DELETE FROM walle.log_floors WHERE grp = $1")
+            .bind(group)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        sqlx::query("DELETE FROM walle.log_orphans WHERE grp = $1")
+            .bind(group)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        // A janitor whose peer forgot the group first forgets nothing and audits nothing.
+        if rows == 0 && by == ForgetBy::Grace {
+            tx.commit().await.map_err(backend)?;
+            return Ok(0);
+        }
+        // As `PgAudit` stores a finished event: stamped by the database, the address as inet.
+        sqlx::query(
+            "INSERT INTO walle.audit \
+                 (actor, actor_kind, action, resource, request_id, source_addr, params, result, \
+                  finished_at) \
+             VALUES ($1, $2, $3, $4, $5, '127.0.0.1'::inet, $6, 'ok', now())",
+        )
+        .bind(by.actor())
+        .bind(by.actor_kind())
+        .bind(FORGET_GROUP_ACTION)
+        .bind(format!("pipeline:{group}"))
+        .bind(uuid::Uuid::now_v7().to_string())
+        .bind(Json(
+            serde_json::json!({ "entries": entries, "bytes": bytes }),
+        ))
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        tx.commit().await.map_err(backend)?;
+        Ok(u32::try_from(rows).unwrap_or(u32::MAX))
+    }
+
+    async fn mark_orphans(
+        &self,
+        orphans: &BTreeSet<String>,
+        configured: &BTreeSet<String>,
+    ) -> Result<Vec<(String, i64)>, LogError> {
+        let orphans: Vec<&str> = orphans.iter().map(String::as_str).collect();
+        let configured: Vec<&str> = configured.iter().map(String::as_str).collect();
+        let mut tx = self.read_pool().begin_with(BEGIN).await.map_err(backend)?;
+        sqlx::query(
+            "INSERT INTO walle.log_orphans (grp) SELECT unnest($1::text[]) \
+             ON CONFLICT (grp) DO NOTHING",
+        )
+        .bind(&orphans)
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        sqlx::query("DELETE FROM walle.log_orphans WHERE grp = ANY($1::text[])")
+            .bind(&configured)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        let seen: Vec<(String, i64)> = sqlx::query_as(concat!(
+            "SELECT grp, ",
+            micros!("first_seen"),
+            " FROM walle.log_orphans WHERE grp = ANY($1::text[]) ORDER BY grp COLLATE \"C\""
+        ))
+        .bind(&orphans)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(backend)?;
+        tx.commit().await.map_err(backend)?;
+        Ok(seen)
+    }
+
+    async fn orphans(&self) -> Result<Vec<(String, i64)>, LogError> {
+        sqlx::query_as(concat!(
+            "SELECT grp, ",
+            micros!("first_seen"),
+            " FROM walle.log_orphans ORDER BY grp COLLATE \"C\""
+        ))
+        .fetch_all(self.read_pool())
+        .await
+        .map_err(backend)
+    }
+
+    async fn discarded_entries(&self, pipeline: &str) -> Result<u64, LogError> {
+        let entries: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(sum(entries), 0)::int8 FROM walle.log_discards \
+             WHERE pipeline = $1 AND kind = 'skipped'",
+        )
+        .bind(pipeline)
+        .fetch_one(self.read_pool())
+        .await
+        .map_err(backend)?;
+        Ok(u64::try_from(entries).unwrap_or(0))
+    }
+
+    async fn physical_bytes(&self) -> Result<u64, LogError> {
+        let bytes: i64 =
+            sqlx::query_scalar("SELECT pg_total_relation_size('walle.log_batches')::int8")
+                .fetch_one(self.read_pool())
+                .await
+                .map_err(backend)?;
+        Ok(u64::try_from(bytes).unwrap_or(0))
+    }
+
+    /// `VACUUM` cannot run in a transaction block, so it runs on one pooled connection in
+    /// autocommit, sent as a simple query (`raw_sql`, no prepared statement and no implicit
+    /// `BEGIN`), between a session advisory try-lock and its unlock. A connection whose unlock
+    /// did not complete is closed rather than returned to the pool.
+    async fn vacuum(&self) -> Result<bool, LogError> {
+        let mut conn = VacuumConnection(Some(self.read_pool().acquire().await.map_err(backend)?));
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(VACUUM_LOCK_CLASS)
+            .fetch_one(&mut **conn.conn())
+            .await
+            .map_err(backend)?;
+        if !locked {
+            conn.release();
+            return Ok(false);
+        }
+        let vacuumed = sqlx::raw_sql("VACUUM (SKIP_LOCKED) walle.log_batches")
+            .execute(&mut **conn.conn())
+            .await;
+        let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+            .bind(VACUUM_LOCK_CLASS)
+            .fetch_one(&mut **conn.conn())
+            .await
+            .map_err(backend)?;
+        if unlocked {
+            conn.release();
+        }
+        vacuumed.map_err(backend)?;
+        Ok(true)
+    }
+}

@@ -73,11 +73,13 @@ fn pipeline(id: &str, source: &str, transform: Transform) -> PipelineEntry {
             route: BTreeMap::new(),
             columns: Vec::new(),
             on_failure: "retry 1s..10m".into(),
+            backlog: "max_bytes 10.0 GiB (default)".into(),
             on_transform_error: "dead".into(),
             initial_snapshot: false,
             selected_tables: None,
         },
         exhausted_skip: false,
+        limits: walle_core::retention::BacklogLimits::default(),
         transform: Arc::new(transform),
     }
 }
@@ -196,6 +198,7 @@ async fn start(tail: &str) -> Tail {
         opentelemetry::metrics::noop::NoopMeterProvider::new().meter("walle"),
         Stores {
             log: log.clone(),
+            retention: log.clone(),
             schemas,
             ..Stores::memory()
         },

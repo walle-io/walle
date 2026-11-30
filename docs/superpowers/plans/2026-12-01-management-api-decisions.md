@@ -157,7 +157,7 @@ Alternative: a module inside the binary (fewer crates, but untestable without th
 
 — Cost if wrong: the fallback.
 
-**Measurements of the 2 % gate.** Command: `walle-bench --rows 1000000 --writers 8 --batch 1000 --partitions 16 --repeat 3`, comparing rows/s delivered. Both rounds ran on the same Apple M2 Pro machine with Docker Desktop.
+**Measurements of the 2 % gate.** Command: `walle-bench --rows 1000000 --writers 8 --batch 1000 --partitions 16 --repeat 3`, comparing rows/s delivered. All rounds ran on the same Apple M2 Pro machine with Docker Desktop.
 
 - **First run (Task 6, 2026-11-28).** Not on a quiet machine: the 1-minute load was 5–20. Medians over 9 runs each: 81,450 rows/s before, 92,996 after, and "after" was at least as fast as "before" in each of 3 pairs. This shows no measurable overhead; it is not evidence of a speedup.
 - **Re-run (owner request, 2026-11-29): not on a quiet machine either.** The 1-minute load stayed between 7.7 and 21.8 the whole time, above the ~6 that `bench/README.md` advises. The load came from other applications and containers on the host, which were left running. The run compared base 085d382 (before Task 6) with ac3b60d, in two alternating pairs:
@@ -166,6 +166,13 @@ Alternative: a module inside the binary (fewer crates, but untestable without th
   - pooled medians over 6 runs each: 77,629 vs 75,610 (−2.6 %)
   - spread within each side: about ±15 % (61,297–84,386 base, 63,525–87,822 head)
 - **Verdict: inconclusive.** At this noise level the gate cannot be resolved either way. The pooled difference is slightly over 2 % but well inside the spread, and the pairs disagree in sign. A confirming run needs a quiet machine (load under 6) or a dedicated CI runner. If that run shows a drop of more than 2 %, switch to the fallback above.
+- **Re-run (plan 10, Task 12, 2026-11-30): inconclusive, load too high again.** The first load check (3.2) was under 6, but my own release builds pushed it to 28–32. After a short wait it fell to 4.3 and the run started, so the 5-minute quiet window the brief required was not met, but other host work brought it back up: the 1-minute load was 4.3–5.3 in only 3 of 18 runs (all base, pair 1) and 7.1–13.9 in the other 15. Other Docker containers of unrelated projects were left running. The run compared base 085d382 with 66fea36 (plan 10 head, `--retention off`, since the base has no retention), in three alternating pairs, rows/s delivered:
+  - pair 1: 90,670 vs 90,602 (−0.1 %), load 4.3–5.3 base, 7.1–9.2 head
+  - pair 2: 95,708 vs 89,669 (−6.3 %), load 11.6–12.6 base, 11.0–12.9 head
+  - pair 3: 100,637 vs 105,083 (+4.4 %), load 11.2–13.9 base, 10.9–12.3 head
+  - pooled medians over 9 runs each: 97,878 vs 90,602 (−7.4 %)
+  - spread within each side: 76,157–108,711 rows/s base and 82,242–113,645 head (about ±15 %); the pairs disagree in sign
+- **Verdict: inconclusive; fallback not applied.** The fallback needs every run under load 6, and 15 of 18 were above it. The pooled drop is over 2 %, but it is inside the spread, and the head also carries plan 10's other changes, so it cannot be attributed to the telemetry meter. The gate is still open: it needs a quiet machine or a dedicated CI runner. If that run shows a drop of more than 2 %, switch to the fallback above.
 
 **D15. Lag.** Recommended:
 - **Log lag** per pipeline is the sum over partitions of `end − committed`, read from the system DB in one query on request, cached for 2 s.

@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore, Offset, OffsetRange, WriterLease,
+    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset, OffsetRange,
+    WriterLease,
 };
 use walle_core::parking::{ParkedFilter, ParkingStore};
 use walle_core::schema::SchemaRegistry as _;
@@ -364,7 +365,7 @@ async fn fatal_sink_error_parks_and_the_run_continues() {
 }
 
 /// Delegates to a `MemoryLog`, failing the first `failures` calls to each of `commit` and
-/// `committed` with a backend error.
+/// `committed`/`join` (one shared count) with a backend error.
 struct FlakyLog {
     inner: MemoryLog,
     commit_failures: Mutex<usize>,
@@ -451,6 +452,24 @@ impl LogStore for FlakyLog {
     ) -> Result<Option<Offset>, LogError> {
         take_failure(&self.committed_failures)?;
         self.inner.committed(group, partition).await
+    }
+
+    async fn join(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        take_failure(&self.committed_failures)?;
+        self.inner.join(group, lease, partition).await
+    }
+
+    async fn floor(
+        &self,
+        group: &ConsumerGroup,
+        partition: u32,
+    ) -> Result<Option<Floor>, LogError> {
+        self.inner.floor(group, partition).await
     }
 }
 
@@ -770,7 +789,8 @@ async fn outcome_of_the_wrong_length_is_fatal() {
         }) => assert!(message.contains("2 results for 3 changes"), "{message}"),
         other => panic!("expected Fatal on partition 0 offset 0, got {other:?}"),
     }
-    assert_eq!(committed(&log, 0).await, None);
+    // Only the join's registration at the log start: nothing was committed past.
+    assert_eq!(committed(&log, 0).await, Some(Offset(0)));
 }
 
 /// Records `(schema version, column names)` of every delivered change.

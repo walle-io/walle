@@ -13,7 +13,8 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use walle_core::emit::{EmitFuture, Emitter, LogEmitter};
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore, Offset, OffsetRange, WriterLease,
+    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset, OffsetRange,
+    WriterLease,
 };
 use walle_core::schema::SchemaRegistry;
 use walle_core::source::Source;
@@ -576,6 +577,23 @@ impl LogStore for FlakyLog {
         partition: u32,
     ) -> Result<Option<Offset>, LogError> {
         self.inner.committed(group, partition).await
+    }
+
+    async fn join(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        self.inner.join(group, lease, partition).await
+    }
+
+    async fn floor(
+        &self,
+        group: &ConsumerGroup,
+        partition: u32,
+    ) -> Result<Option<Floor>, LogError> {
+        self.inner.floor(group, partition).await
     }
 }
 

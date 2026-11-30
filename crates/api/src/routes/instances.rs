@@ -13,7 +13,7 @@ use crate::context::ApiContext;
 use crate::error::{ApiError, ProblemResponses};
 
 /// An instance not seen for longer than this is stale (D13).
-pub const STALE_AFTER: Duration = Duration::from_secs(30);
+pub use walle_core::instances::STALE_AFTER;
 
 /// One running walle process, as its last heartbeat reported it.
 #[derive(Debug, Serialize, ToSchema)]
@@ -84,7 +84,7 @@ fn rfc3339(micros: i64) -> String {
 /// clock (`InstanceListing::now`), the one that stamped `last_seen`, so a skewed clock on the
 /// API's host changes nothing.
 pub(crate) fn is_stale(now: i64, last_seen: i64) -> bool {
-    last_seen < now.saturating_sub(i64::try_from(STALE_AFTER.as_micros()).unwrap_or(i64::MAX))
+    walle_core::instances::is_stale(now, last_seen)
 }
 
 /// `listing` compared with this instance's config `digest`; staleness per [`is_stale`].

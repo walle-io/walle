@@ -11,7 +11,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore, Offset, OffsetRange, WriterLease,
+    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset, OffsetRange,
+    WriterLease,
 };
 use walle_core::parking::{
     Blocking, ErrorInfo, ErrorKind, NewParked, ParkError, Parked, ParkedFilter, ParkedId,
@@ -690,6 +691,23 @@ impl LogStore for FencedOnceLog {
     ) -> Result<Option<Offset>, LogError> {
         self.inner.committed(group, partition).await
     }
+
+    async fn join(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        self.inner.join(group, lease, partition).await
+    }
+
+    async fn floor(
+        &self,
+        group: &ConsumerGroup,
+        partition: u32,
+    ) -> Result<Option<Floor>, LogError> {
+        self.inner.floor(group, partition).await
+    }
 }
 
 /// A worker whose lease was taken over stops before redelivering parked changes, even when the
@@ -768,7 +786,8 @@ async fn crash_between_park_and_commit_is_idempotent() {
         parked_keys(&parking).await,
         vec![(k7.clone(), 0), (k7.clone(), 2)]
     );
-    assert_eq!(committed(log.as_ref()).await, None);
+    // Only the join registered the group, at the log start: the batch was not committed past.
+    assert_eq!(committed(log.as_ref()).await, Some(Offset(0)));
 
     // A new owner with a higher epoch re-reads the batch and parks it again.
     let healthy = ScriptedSink::new(|_, _| None);
@@ -2120,6 +2139,23 @@ impl LogStore for ReadFailOnceLog {
         partition: u32,
     ) -> Result<Option<Offset>, LogError> {
         self.inner.committed(group, partition).await
+    }
+
+    async fn join(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        self.inner.join(group, lease, partition).await
+    }
+
+    async fn floor(
+        &self,
+        group: &ConsumerGroup,
+        partition: u32,
+    ) -> Result<Option<Floor>, LogError> {
+        self.inner.floor(group, partition).await
     }
 }
 

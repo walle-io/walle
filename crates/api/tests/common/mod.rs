@@ -77,11 +77,16 @@ fn pipeline(id: &str, source: &str) -> PipelineEntry {
             route: BTreeMap::new(),
             columns: Vec::new(),
             on_failure: "retry 1s..10m".into(),
+            backlog: "max_bytes 10.0 GiB (default)".into(),
             on_transform_error: "dead".into(),
             initial_snapshot: false,
             selected_tables: None,
         },
         exhausted_skip: false,
+        limits: walle_core::retention::BacklogLimits {
+            max_bytes: Some(10 << 30),
+            ..Default::default()
+        },
         transform: Arc::new(walle_transform::Transform::identity()),
     }
 }
@@ -167,6 +172,7 @@ async fn build(fail_on: Option<usize>) -> App {
             controls: controls.clone(),
             instances: instances.clone(),
             log: log.clone(),
+            retention: log.clone(),
             ..Stores::memory()
         },
     )

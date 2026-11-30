@@ -13,7 +13,7 @@ import type { components } from "../api/schema.gen";
 import { App } from "../app/app";
 import { createAppRouter } from "../app/router";
 import { fakeFetch } from "./fake-fetch";
-import { json } from "./fixtures";
+import { json, logStatus } from "./fixtures";
 
 type Principal = components["schemas"]["Principal"];
 type Handler = (req: Request) => Response | Promise<Response>;
@@ -44,6 +44,7 @@ export async function renderApp({
       "GET /api/v1/pipelines": () => json([]),
       "GET /api/v1/sources": () => json([]),
       "GET /api/v1/instances": () => json([]),
+      "GET /api/v1/log": () => json(logStatus()),
       ...routes,
     })
   );

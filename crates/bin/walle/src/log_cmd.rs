@@ -1,0 +1,653 @@
+//! `walle log`: what the internal log holds and who holds it back (`status`), and forgetting a
+//! consumer group whose pipeline is gone (`forget-group`).
+//!
+//! Like `walle dlq`, these connect to the system DB only and never migrate: `main` refuses a
+//! system DB that is not current before [`connect_and_run_log`] runs. [`run_log`] works against
+//! any [`LogRetention`] and [`InstanceRegistry`], so it is testable without a database.
+
+use std::io::{BufRead, Write};
+
+use bytesize::ByteSize;
+use walle_api::catalog::LogSettings;
+use walle_api::dto::LogStatus;
+use walle_api::ops::log::{live, log_status};
+use walle_core::instances::{InstanceError, InstanceRegistry};
+use walle_core::log::LogError;
+use walle_core::retention::{ForgetBy, LogRetention};
+use walle_log_sql::{PgInstances, PgLog};
+
+use crate::config::Config;
+
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
+pub struct LogArgs {
+    #[command(subcommand)]
+    pub action: LogAction,
+}
+
+#[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum LogAction {
+    /// What the log holds, who blocks appends and which consumer groups are orphaned (the same
+    /// as `GET /api/v1/log`).
+    Status {
+        /// Print the status as JSON, in the shape of `GET /api/v1/log`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Forget a consumer group whose pipeline is no longer configured, so retention stops
+    /// waiting for it. A pipeline that comes back later starts at the log start.
+    ForgetGroup {
+        /// The group's id: the removed pipeline's id.
+        id: String,
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LogCmdError {
+    #[error("pipeline {0} is configured; remove it from the config first")]
+    Configured(String),
+    #[error(
+        "pipeline {id} is configured on running instance {instances}; remove it from their \
+         configs (and let them restart) first"
+    )]
+    ConfiguredElsewhere { id: String, instances: String },
+    #[error("no consumer group {0:?} in the log")]
+    UnknownGroup(String),
+    #[error("not confirmed: pass --yes to forget a group without a terminal")]
+    ConfirmationRequired,
+    #[error("aborted")]
+    Aborted,
+    #[error(transparent)]
+    Log(#[from] LogError),
+    #[error(transparent)]
+    Instances(#[from] InstanceError),
+    #[error("cannot reach the system DB: {0}")]
+    Connect(#[from] sqlx::Error),
+    #[error("cannot write output: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("cannot encode output: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// The `log.*` settings the log status shows.
+pub fn log_settings(config: &Config) -> LogSettings {
+    LogSettings {
+        keep: config.log.retention.keep,
+        interval: config.log.retention.interval,
+        orphan_grace: config.log.orphan_grace,
+    }
+}
+
+/// The OS user running the command, as the audit record's actor.
+fn actor() -> String {
+    ["USER", "LOGNAME", "USERNAME"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// Connect to the config's system DB and run `action` against it.
+pub async fn connect_and_run_log(
+    config: &Config,
+    action: LogAction,
+    out: &mut dyn Write,
+) -> Result<(), LogCmdError> {
+    use std::io::IsTerminal as _;
+
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&config.system_db)
+        .await?;
+    // A log that never started has no `log_meta` row: opening it would create the log with this
+    // config's partition count, so read-only commands stop here.
+    let started: Option<i32> = sqlx::query_scalar("SELECT partitions FROM walle.log_meta")
+        .fetch_optional(&pool)
+        .await?;
+    if started.is_none() {
+        return match action {
+            LogAction::Status { json: true } => {
+                writeln!(out, "{}", serde_json::json!({ "started": false }))?;
+                Ok(())
+            }
+            LogAction::Status { json: false } => {
+                writeln!(
+                    out,
+                    "the log has not started yet (no walle process has run against this system DB)"
+                )?;
+                Ok(())
+            }
+            LogAction::ForgetGroup { id, .. } => Err(LogCmdError::UnknownGroup(id)),
+        };
+    }
+    // The system DB is current (checked by `main`), so neither store applies anything.
+    let log = PgLog::connect(&config.system_db, config.log.partitions).await?;
+    let instances = PgInstances::from_pool(pool).await?;
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let interactive = stdin.is_terminal();
+    run_log(
+        &log,
+        &instances,
+        config,
+        action,
+        &actor(),
+        interactive.then_some(&mut input as &mut dyn BufRead),
+        out,
+    )
+    .await
+}
+
+/// Run `action`. `input` is where the confirmation is read from; `None` when there is no
+/// terminal to ask on.
+pub async fn run_log(
+    retention: &dyn LogRetention,
+    instances: &dyn InstanceRegistry,
+    config: &Config,
+    action: LogAction,
+    actor: &str,
+    input: Option<&mut dyn BufRead>,
+    out: &mut dyn Write,
+) -> Result<(), LogCmdError> {
+    match action {
+        LogAction::Status { json } => {
+            let usage = retention.usage().await?;
+            let physical = retention.physical_bytes().await?;
+            let orphans = retention.orphans().await?;
+            let listing = instances.list().await?;
+            let configured = config.pipelines.iter().map(|p| p.id.clone()).collect();
+            let status = log_status(
+                &usage,
+                physical,
+                orphans,
+                &listing,
+                &log_settings(config),
+                &configured,
+            );
+            if json {
+                serde_json::to_writer_pretty(&mut *out, &status)?;
+                writeln!(out)?;
+            } else {
+                write_status(out, &status)?;
+            }
+        }
+        LogAction::ForgetGroup { id, yes } => {
+            if config.pipelines.iter().any(|p| p.id == id) {
+                return Err(LogCmdError::Configured(id));
+            }
+            // A group whose pipeline runs elsewhere would lose its range with no discard record.
+            let listing = instances.list().await?;
+            let running: Vec<String> = live(&listing)
+                .filter(|i| i.report.pipelines.contains(&id))
+                .map(|i| format!("{} ({})", i.hostname, i.id))
+                .collect();
+            if !running.is_empty() {
+                return Err(LogCmdError::ConfiguredElsewhere {
+                    id,
+                    instances: running.join(", "),
+                });
+            }
+            let usage = retention.usage().await?;
+            let held: Vec<_> = usage.groups.iter().filter(|g| g.group == id).collect();
+            if held.is_empty() && !retention.orphans().await?.iter().any(|(g, _)| *g == id) {
+                return Err(LogCmdError::UnknownGroup(id));
+            }
+            let entries: u64 = held.iter().map(|g| g.entries).sum();
+            let bytes: u64 = held.iter().map(|g| g.bytes).sum();
+            writeln!(
+                out,
+                "group {id} holds {entries} entries ({}) in {} partitions of the log",
+                ByteSize(bytes),
+                held.len()
+            )?;
+            if !yes {
+                let Some(input) = input else {
+                    return Err(LogCmdError::ConfirmationRequired);
+                };
+                write!(out, "Forget it? [y/N] ")?;
+                out.flush()?;
+                let mut answer = String::new();
+                input.read_line(&mut answer)?;
+                if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes") {
+                    return Err(LogCmdError::Aborted);
+                }
+            }
+            let released = retention
+                .forget_group(
+                    &id,
+                    ForgetBy::Cli {
+                        actor: actor.to_owned(),
+                    },
+                )
+                .await?;
+            writeln!(out, "forgot {id} ({released} partitions released)")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_status(out: &mut dyn Write, status: &LogStatus) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "log: {} entries, {} payload, {} on disk",
+        status.entries,
+        ByteSize(status.bytes),
+        ByteSize(status.physical_bytes)
+    )?;
+    match status.oldest_age_secs {
+        Some(age) => writeln!(out, "oldest entry: {age:.0}s old")?,
+        None => writeln!(out, "oldest entry: none (the log is empty)")?,
+    }
+    writeln!(
+        out,
+        "retention: keep {}s, every {}s",
+        status.retention.keep_secs, status.retention.interval_secs
+    )?;
+    match &status.blocked {
+        Some(b) => writeln!(
+            out,
+            "BLOCKED: appends are held by {} ({})",
+            b.pipelines.join(", "),
+            b.reasons.join(", ")
+        )?,
+        None => writeln!(out, "blocked: no")?,
+    }
+    writeln!(
+        out,
+        "{:<10} {:>12} {:>12} {:>12}",
+        "PARTITION", "START", "END", "BYTES"
+    )?;
+    for p in &status.partitions {
+        writeln!(
+            out,
+            "{:<10} {:>12} {:>12} {:>12}",
+            p.partition,
+            p.start,
+            p.end,
+            ByteSize(p.bytes).to_string()
+        )?;
+    }
+    writeln!(
+        out,
+        "{:<24} {:>12} {:>12} {:>12} {:>10}",
+        "GROUP", "BACKLOG", "BYTES", "OLDEST", "CONFIGURED"
+    )?;
+    for g in &status.groups {
+        writeln!(
+            out,
+            "{:<24} {:>12} {:>12} {:>12} {:>10}",
+            g.group,
+            g.entries,
+            ByteSize(g.bytes).to_string(),
+            g.oldest_age_secs
+                .map_or_else(|| "-".to_owned(), |age| format!("{age:.0}s")),
+            if g.configured { "yes" } else { "no" }
+        )?;
+    }
+    if status.groups.iter().any(|g| !g.configured) {
+        writeln!(
+            out,
+            "groups not configured on any running instance (nor in this config) hold retention \
+             until forgotten, and never block a reader; if their pipelines were removed, run \
+             `walle log forget-group <id>`"
+        )?;
+    }
+    if status.orphans.is_empty() {
+        writeln!(out, "orphaned groups: none")?;
+    }
+    for o in &status.orphans {
+        let when = match &o.forget_at {
+            Some(at) => format!("forgotten at {at}"),
+            None => "never forgotten automatically (log.orphan_grace is null)".to_owned(),
+        };
+        writeln!(
+            out,
+            "orphaned group {}: {} entries ({}), {when}; run `walle log forget-group {}` to forget it now",
+            o.group,
+            o.entries,
+            ByteSize(o.bytes),
+            o.group
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use walle_core::log::{ConsumerGroup, ConsumerLease, LogStore, Offset, WriterLease};
+    use walle_testkit::{MemoryInstances, MemoryLog};
+
+    use super::*;
+
+    const YAML: &str = "
+system_db: postgres://u:pw@127.0.0.1:1/walle
+sources:
+  - { id: main, kind: postgres, connection: 'postgres://u:pw@127.0.0.1:1/app', publication: pub }
+pipelines:
+  - { id: p1, source: main, sink: { kind: stdout } }
+";
+
+    fn config() -> Config {
+        Config::parse_with_env(YAML, |_| None).unwrap()
+    }
+
+    /// A log with groups `p1` (configured) and `gone` (not), each at the start of a partition
+    /// that holds 3 appended batches.
+    async fn log() -> MemoryLog {
+        let log = MemoryLog::new(1);
+        let writer = WriterLease {
+            writer: "reader:main".into(),
+            epoch: 1,
+        };
+        for lsn in 1..=3 {
+            log.append(&writer, 0, vec![walle_testkit::change("main", lsn, 1)])
+                .await
+                .unwrap();
+        }
+        for group in ["p1", "gone"] {
+            let lease = ConsumerLease {
+                member: "m".into(),
+                epoch: 1,
+            };
+            let group = ConsumerGroup(group.to_owned());
+            assert_eq!(log.join(&group, &lease, 0).await.unwrap(), Offset(0));
+        }
+        log
+    }
+
+    async fn run(
+        log: &MemoryLog,
+        action: LogAction,
+        input: Option<&str>,
+    ) -> (Result<(), LogCmdError>, String) {
+        let mut out = Vec::new();
+        let mut cursor = input.map(|text| Cursor::new(text.to_owned()));
+        let result = run_log(
+            log,
+            &MemoryInstances::new(),
+            &config(),
+            action,
+            "alice",
+            cursor.as_mut().map(|c| c as &mut dyn BufRead),
+            &mut out,
+        )
+        .await;
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    fn forget(id: &str, yes: bool) -> LogAction {
+        LogAction::ForgetGroup { id: id.into(), yes }
+    }
+
+    #[tokio::test]
+    async fn log_status_json_matches_api_shape() {
+        let log = log().await;
+        let (result, out) = run(&log, LogAction::Status { json: true }, None).await;
+        result.unwrap();
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "blocked",
+                "bytes",
+                "entries",
+                "groups",
+                "oldest_age_secs",
+                "orphans",
+                "partitions",
+                "physical_bytes",
+                "retention"
+            ]
+        );
+        assert_eq!(json["entries"], 3);
+        assert_eq!(json["partitions"][0]["end"], 3);
+        assert_eq!(json["blocked"], serde_json::Value::Null);
+        assert_eq!(json["retention"]["keep_secs"], 0);
+        // The very same value the API serves.
+        let usage = log.usage().await.unwrap();
+        let listing = MemoryInstances::new().list().await.unwrap();
+        let api = log_status(
+            &usage,
+            log.physical_bytes().await.unwrap(),
+            Vec::new(),
+            &listing,
+            &log_settings(&config()),
+            &["p1".to_owned()].into(),
+        );
+        let api = serde_json::to_value(api).unwrap();
+        assert_eq!(
+            json["partitions"][0]["entries"],
+            api["partitions"][0]["entries"]
+        );
+        for (cli, api) in json["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(api["groups"].as_array().unwrap())
+        {
+            for key in ["group", "entries", "bytes", "configured"] {
+                assert_eq!(cli[key], api[key], "{key}");
+            }
+        }
+        // Every group, configured or not, with its backlog.
+        assert_eq!(
+            json["groups"],
+            serde_json::json!([
+                { "group": "gone", "entries": 3, "bytes": json["groups"][0]["bytes"],
+                  "oldest_age_secs": json["groups"][0]["oldest_age_secs"], "configured": false },
+                { "group": "p1", "entries": 3, "bytes": json["groups"][1]["bytes"],
+                  "oldest_age_secs": json["groups"][1]["oldest_age_secs"], "configured": true },
+            ])
+        );
+        assert!(json["groups"][0]["bytes"].as_u64().unwrap() > 0);
+        assert!(json["groups"][0]["oldest_age_secs"].is_f64());
+    }
+
+    /// Before any orphan is judged (no `log_orphans` row), the text status still lists every
+    /// group with its backlog and flags the unconfigured one.
+    #[tokio::test]
+    async fn log_status_text_lists_every_group() {
+        let log = log().await;
+        let (result, out) = run(&log, LogAction::Status { json: false }, None).await;
+        result.unwrap();
+        let line = |group: &str| {
+            out.lines()
+                .find(|l| l.starts_with(group))
+                .unwrap_or_else(|| panic!("no line for {group}: {out}"))
+                .split_whitespace()
+                .collect::<Vec<_>>()
+        };
+        let gone = line("gone ");
+        assert_eq!((gone[1], gone.last().copied()), ("3", Some("no")), "{out}");
+        let p1 = line("p1 ");
+        assert_eq!((p1[1], p1.last().copied()), ("3", Some("yes")), "{out}");
+        assert!(out.contains("never block a reader"), "{out}");
+        assert!(out.contains("orphaned groups: none"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn log_status_text_names_orphans() {
+        let log = log().await;
+        log.mark_orphans(&["gone".to_owned()].into(), &["p1".to_owned()].into())
+            .await
+            .unwrap();
+        let (result, out) = run(&log, LogAction::Status { json: false }, None).await;
+        result.unwrap();
+        assert!(out.contains("3 entries"), "{out}");
+        assert!(out.contains("orphaned group gone"), "{out}");
+        assert!(out.contains("walle log forget-group gone"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn forget_group_refuses_configured_pipeline() {
+        let log = log().await;
+        let (result, _) = run(&log, forget("p1", true), None).await;
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "pipeline p1 is configured; remove it from the config first"
+        );
+        // Nothing changed.
+        assert!(
+            log.usage()
+                .await
+                .unwrap()
+                .groups
+                .iter()
+                .any(|g| g.group == "p1")
+        );
+        assert!(log.audit_rows().await.is_empty());
+    }
+
+    /// A registry listing fixed instances as they are.
+    struct Listed(Vec<walle_core::instances::Instance>);
+
+    #[async_trait::async_trait]
+    impl InstanceRegistry for Listed {
+        async fn heartbeat(
+            &self,
+            _: &walle_core::instances::Instance,
+        ) -> Result<(), InstanceError> {
+            Ok(())
+        }
+        async fn remove(&self, _: uuid::Uuid) -> Result<(), InstanceError> {
+            Ok(())
+        }
+        async fn list(&self) -> Result<walle_core::instances::InstanceListing, InstanceError> {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros() as i64;
+            let instances = self
+                .0
+                .iter()
+                .cloned()
+                .map(|mut i| {
+                    i.last_seen += now;
+                    i
+                })
+                .collect();
+            Ok(walle_core::instances::InstanceListing { now, instances })
+        }
+        async fn prune(&self, _: std::time::Duration) -> Result<u64, InstanceError> {
+            Ok(0)
+        }
+    }
+
+    /// A group whose pipeline a running instance has is refused, naming the instance; a stale
+    /// instance does not count.
+    #[tokio::test]
+    async fn forget_group_refuses_pipeline_running_elsewhere() {
+        use walle_core::health::Readiness;
+        use walle_core::instances::{Instance, InstanceReport, Totals};
+
+        let log = log().await;
+        // `last_seen` relative to now.
+        let instance = |n: u128, last_seen: i64| Instance {
+            id: uuid::Uuid::from_u128(n),
+            hostname: format!("host-{n}"),
+            version: "0".into(),
+            roles: vec!["worker".into()],
+            started_at: 0,
+            last_seen,
+            config_digest: String::new(),
+            report: InstanceReport {
+                readiness: Readiness::new().report(),
+                totals: Totals::default(),
+                slots: Vec::new(),
+                paused: std::collections::BTreeMap::new(),
+                pipelines: vec!["gone".into()],
+                blocked: None,
+                log: None,
+            },
+        };
+        let forget_with = async |instances: Listed| {
+            let mut out = Vec::new();
+            run_log(
+                &log,
+                &instances,
+                &config(),
+                forget("gone", true),
+                "alice",
+                None,
+                &mut out,
+            )
+            .await
+        };
+        let error = forget_with(Listed(vec![instance(1, -600_000_000), instance(2, 0)]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, LogCmdError::ConfiguredElsewhere { id, .. } if id == "gone"),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("host-2"), "{message}");
+        assert!(
+            !message.contains("host-1"),
+            "a stale instance is named: {message}"
+        );
+        assert!(log.audit_rows().await.is_empty());
+        assert!(
+            log.usage()
+                .await
+                .unwrap()
+                .groups
+                .iter()
+                .any(|g| g.group == "gone")
+        );
+        // Only the stale instance has it: forgotten.
+        forget_with(Listed(vec![instance(1, -600_000_000)]))
+            .await
+            .unwrap();
+        assert_eq!(log.audit_rows().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn forget_group_releases_retention() {
+        let log = log().await;
+        let (result, out) = run(&log, forget("gone", true), None).await;
+        result.unwrap();
+        assert!(out.contains("group gone holds 3 entries"), "{out}");
+        let usage = log.usage().await.unwrap();
+        assert!(usage.groups.iter().all(|g| g.group != "gone"));
+        assert!(usage.groups.iter().any(|g| g.group == "p1"));
+        let audit = log.audit_rows().await;
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].actor, "alice");
+        assert_eq!(audit[0].actor_kind, "cli");
+        assert_eq!(audit[0].resource, "pipeline:gone");
+        // Forgetting it again finds nothing.
+        let (result, _) = run(&log, forget("gone", true), None).await;
+        assert!(matches!(result, Err(LogCmdError::UnknownGroup(_))));
+    }
+
+    #[tokio::test]
+    async fn forget_group_asks_unless_yes() {
+        let log = log().await;
+        // No terminal and no --yes: refused, nothing forgotten.
+        let (result, _) = run(&log, forget("gone", false), None).await;
+        assert!(matches!(result, Err(LogCmdError::ConfirmationRequired)));
+        // A terminal, answered no (or nothing).
+        for answer in ["n\n", "\n", ""] {
+            let (result, out) = run(&log, forget("gone", false), Some(answer)).await;
+            assert!(matches!(result, Err(LogCmdError::Aborted)), "{answer:?}");
+            assert!(out.contains("Forget it? [y/N]"), "{out}");
+        }
+        assert!(log.audit_rows().await.is_empty());
+        // Answered yes.
+        let (result, _) = run(&log, forget("gone", false), Some("y\n")).await;
+        result.unwrap();
+        assert_eq!(log.audit_rows().await.len(), 1);
+    }
+}

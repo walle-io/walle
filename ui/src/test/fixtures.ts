@@ -3,6 +3,8 @@ import type { components } from "../api/schema.gen";
 type Principal = components["schemas"]["Principal"];
 type PipelineStatus = components["schemas"]["PipelineStatus"];
 type SourceStatus = components["schemas"]["SourceStatus"];
+type LogStatus = components["schemas"]["LogStatus"];
+type BacklogView = components["schemas"]["BacklogView"];
 
 /** A JSON response, as the API answers. */
 export const json = (body: unknown, status = 200) =>
@@ -72,6 +74,7 @@ export function pipeline(
       filtered_per_sec: null,
       parked_per_sec: null,
     },
+    backlog: backlog(),
     paused: {
       requested: state === "paused",
       reason: null,
@@ -95,5 +98,40 @@ export function source(id: string): SourceStatus {
     readers: [],
     slot_stats: null,
     rates: { changes_per_sec: null },
+    blocked: null,
+  };
+}
+
+/** A pipeline backlog with nothing in it and no limit set. */
+export function backlog(over: Partial<BacklogView> = {}): BacklogView {
+  return {
+    changes: 0,
+    bytes: 0,
+    oldest_age_secs: null,
+    limits: {
+      max_messages: null,
+      max_bytes: null,
+      max_age_secs: null,
+      discard: "block",
+    },
+    state: "ok",
+    discarded: 0,
+    ...over,
+  };
+}
+
+/** The internal log with nothing retained. */
+export function logStatus(over: Partial<LogStatus> = {}): LogStatus {
+  return {
+    partitions: [],
+    bytes: 0,
+    entries: 0,
+    oldest_age_secs: null,
+    physical_bytes: 0,
+    blocked: null,
+    orphans: [],
+    groups: [],
+    retention: { keep_secs: 3600, interval_secs: 60 },
+    ...over,
   };
 }

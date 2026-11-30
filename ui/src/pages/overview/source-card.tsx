@@ -5,6 +5,7 @@ import { Card } from "../../components/ui/card";
 import { formatBytes } from "../../components/ui/format";
 import { Sparkline } from "../../components/ui/sparkline";
 import { Stat, StatGroup } from "../../components/ui/stat";
+import { BlockedBanner } from "./log-card";
 import { Rate } from "./rate";
 import { useRateHistory } from "./use-rate-history";
 
@@ -40,6 +41,11 @@ export function SourceCard({
       <p className="text-muted mb-3 truncate text-sm" title={s.connection}>
         {s.connection} · slot {s.slot} · publication {s.publication}
       </p>
+      {s.blocked ? (
+        <div className="mb-3">
+          <BlockedBanner blocked={s.blocked} what="Reading is held" />
+        </div>
+      ) : null}
       {stats ? (
         <StatGroup>
           <Stat

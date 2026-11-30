@@ -6,6 +6,7 @@ pub mod backfills;
 pub mod controls;
 pub mod dlq;
 pub mod instances;
+pub mod log;
 pub mod meta;
 pub mod pipelines;
 pub mod schemas;

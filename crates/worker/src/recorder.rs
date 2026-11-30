@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use opentelemetry::KeyValue;
 use walle_core::Change;
 use walle_core::parking::ParkedStatus;
+use walle_core::retention::LimitKind;
 use walle_core::sink::{ErrorClass, SinkError};
 use walle_telemetry::WorkerMetrics;
 use walle_transform::{FilterReason, OnTransformError, Stage};
@@ -78,6 +79,9 @@ const TRANSFORM_ACTIONS: [OnTransformError; 2] = [OnTransformError::Dead, OnTran
 const TXN_PATHS: [&str; 2] = ["log", "retry"];
 const TXN_OUTCOMES: [&str; 5] = ["committed", "retry", "rejected", "fenced", "unknown"];
 
+/// The `reason` attribute of `walle.log.discarded`, by [`Recorder::limit_index`].
+const LIMITS: [LimitKind; 3] = [LimitKind::Messages, LimitKind::Bytes, LimitKind::Age];
+
 pub(crate) struct Recorder {
     metrics: WorkerMetrics,
     phases: [[KeyValue; 2]; 10],
@@ -90,6 +94,7 @@ pub(crate) struct Recorder {
     tombstones: [[KeyValue; 2]; 5],
     filtered: [[KeyValue; 2]; 3],
     transform_errors: [[[KeyValue; 3]; 2]; 3],
+    discarded: [[KeyValue; 2]; 3],
 }
 
 impl Recorder {
@@ -126,6 +131,7 @@ impl Recorder {
             ]
             .map(|r| with("reason", r)),
             filtered: FILTER_REASONS.map(|r| with("reason", r.as_str())),
+            discarded: LIMITS.map(|l| with("reason", l.as_str())),
             transform_errors: STAGES.map(|stage| {
                 TRANSFORM_ACTIONS.map(|action| {
                     [
@@ -241,6 +247,24 @@ impl Recorder {
         self.metrics
             .transform_errors
             .add(1, &self.transform_errors[stage as usize][action as usize]);
+    }
+
+    /// Exhaustive, so a new limit cannot be added without a slot in [`LIMITS`].
+    const fn limit_index(limit: LimitKind) -> usize {
+        match limit {
+            LimitKind::Messages => 0,
+            LimitKind::Bytes => 1,
+            LimitKind::Age => 2,
+        }
+    }
+
+    /// `entries` log entries were skipped to a `discard: old` floor raised for `reason`.
+    pub(crate) fn discarded(&self, reason: LimitKind, entries: u64) {
+        if entries > 0 {
+            self.metrics
+                .discarded
+                .add(entries, &self.discarded[Self::limit_index(reason)]);
+        }
     }
 
     /// A partition entered (`true`) or left (`false`) a `discard: block` stall.

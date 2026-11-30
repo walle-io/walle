@@ -14,7 +14,8 @@ pub use walle_api::catalog::{PipelineDescription, SourceDescription};
 use walle_core::Op;
 
 use crate::config::{
-    Config, DiscardConfig, ExhaustedConfig, OnFailureConfig, PipelineConfig, SystemDbMigrations,
+    BacklogConfig, BacklogOverride, Config, DiscardConfig, ExhaustedConfig, OnFailureConfig,
+    PipelineConfig, RetentionConfig, SystemDbMigrations,
 };
 use crate::redact::{passwords, redact_url};
 use crate::registry::default_sink_registry;
@@ -35,6 +36,12 @@ pub struct Description {
     /// Without its password.
     pub system_db: String,
     pub log_partitions: u32,
+    /// `log.orphan_grace`: a duration, or `never`.
+    pub log_orphan_grace: String,
+    /// `log.retention`, one line.
+    pub log_retention: String,
+    /// `log.backlog`, the default of every pipeline, one line.
+    pub log_backlog: String,
     /// The admin listen address; `None` when the listener is disabled.
     pub admin: Option<String>,
     /// The effective mode, after the environment override: `auto` or `verify`.
@@ -71,6 +78,11 @@ pub fn describe(config: &Config) -> Description {
     Description {
         system_db: redact_url(&config.system_db),
         log_partitions: config.log.partitions,
+        log_orphan_grace: config.log.orphan_grace.map_or("never".to_owned(), |d| {
+            humantime::format_duration(d).to_string()
+        }),
+        log_retention: retention_line(&config.log.retention),
+        log_backlog: backlog_line(&config.log.backlog, None),
         admin: config
             .admin
             .enabled
@@ -92,7 +104,11 @@ pub fn describe(config: &Config) -> Description {
                 published_tables: None,
             })
             .collect(),
-        pipelines: config.pipelines.iter().map(describe_pipeline).collect(),
+        pipelines: config
+            .pipelines
+            .iter()
+            .map(|pipeline| describe_pipeline(config, pipeline))
+            .collect(),
     }
 }
 
@@ -134,14 +150,16 @@ pub fn catalog(config: &Config) -> Result<Catalog, String> {
             Ok(PipelineEntry {
                 description,
                 exhausted_skip: pipeline.on_failure.exhausted == ExhaustedConfig::Skip,
+                limits: config.backlog_limits(&pipeline.id),
                 transform: std::sync::Arc::new(transform),
             })
         })
         .collect::<Result<_, String>>()?;
-    Ok(Catalog::new(sources, pipelines, json.as_bytes()))
+    Ok(Catalog::new(sources, pipelines, json.as_bytes())
+        .with_log_settings(crate::log_cmd::log_settings(config)))
 }
 
-fn describe_pipeline(pipeline: &PipelineConfig) -> PipelineDescription {
+fn describe_pipeline(config: &Config, pipeline: &PipelineConfig) -> PipelineDescription {
     let ops = pipeline.ops.as_deref().unwrap_or(&DEFAULT_OPS);
     PipelineDescription {
         id: pipeline.id.clone(),
@@ -180,6 +198,10 @@ fn describe_pipeline(pipeline: &PipelineConfig) -> PipelineDescription {
             })
             .collect(),
         on_failure: on_failure_line(&pipeline.on_failure),
+        backlog: backlog_line(
+            &config.effective_backlog(&pipeline.id),
+            Some(&pipeline.backlog),
+        ),
         on_transform_error: pipeline.on_transform_error.as_str().into(),
         initial_snapshot: pipeline.initial_snapshot,
         selected_tables: None,
@@ -195,6 +217,42 @@ fn op_name(op: Op) -> &'static str {
         Op::Message => "message",
         Op::Read => "read",
     }
+}
+
+fn retention_line(retention: &RetentionConfig) -> String {
+    format!(
+        "keep {}, interval {}, batch {}, vacuum_every {}",
+        humantime::format_duration(retention.keep),
+        humantime::format_duration(retention.interval),
+        retention.batch,
+        humantime::format_duration(retention.vacuum_every),
+    )
+}
+
+/// `backlog` as one line. With `over` (a pipeline's overrides) every field it does not set is
+/// marked `(default)`.
+fn backlog_line(backlog: &BacklogConfig, over: Option<&BacklogOverride>) -> String {
+    let mark = |inherited: bool| if inherited { " (default)" } else { "" };
+    let inherits = |set: bool| over.is_some_and(|_| !set);
+    let over = over.cloned().unwrap_or_default();
+    format!(
+        "max_messages {}{}, max_bytes {}{}, max_age {}{}, discard {}{}",
+        backlog
+            .max_messages
+            .map_or("none".to_owned(), |n| n.to_string()),
+        mark(inherits(over.max_messages.is_some())),
+        backlog
+            .max_bytes
+            .map_or("none".to_owned(), |b| b.to_string()),
+        mark(inherits(over.max_bytes.is_some())),
+        backlog
+            .max_age
+            .map_or("none".to_owned(), |d| humantime::format_duration(d)
+                .to_string()),
+        mark(inherits(over.max_age.is_some())),
+        backlog.discard.as_str(),
+        mark(inherits(over.discard.is_some())),
+    )
 }
 
 fn on_failure_line(on_failure: &OnFailureConfig) -> String {
@@ -291,6 +349,9 @@ fn render(d: &Description) -> String {
     };
     line("", "system_db", &d.system_db);
     line("", "log_partitions", &d.log_partitions.to_string());
+    line("", "log_orphan_grace", &d.log_orphan_grace);
+    line("", "log_retention", &d.log_retention);
+    line("", "log_backlog", &d.log_backlog);
     line("", "admin", d.admin.as_deref().unwrap_or("disabled"));
     line("", "system_db_migrations", &d.system_db_migrations);
     for source in &d.sources {
@@ -331,6 +392,7 @@ fn render(d: &Description) -> String {
             }
         }
         line("  ", "on_failure", &p.on_failure);
+        line("  ", "backlog", &p.backlog);
         line("  ", "on_transform_error", &p.on_transform_error);
         line("  ", "initial_snapshot", &p.initial_snapshot.to_string());
         if let Some(tables) = &p.selected_tables {
@@ -373,6 +435,9 @@ mod tests {
         let expected = "\
 system_db: postgres://walle@localhost:5432/walle
 log_partitions: 16
+log_orphan_grace: 1day
+log_retention: keep 0s, interval 1s, batch 5000, vacuum_every 5s
+log_backlog: max_messages none, max_bytes 10.0 GiB, max_age none, discard block
 admin: 0.0.0.0:9464
 system_db_migrations: auto
 source: main
@@ -391,6 +456,7 @@ pipeline: users-to-hook
   route: none
   columns: none
   on_failure: retry 1s..10m (attempts: unlimited); exhausted: block; limits: 100000 messages, 256.0 MiB, max_age none; discard: block
+  backlog: max_messages none (default), max_bytes 10.0 GiB (default), max_age none (default), discard block (default)
   on_transform_error: dead
   initial_snapshot: false
 ";
@@ -435,6 +501,9 @@ pipelines:
         for key in [
             "system_db",
             "log_partitions",
+            "log_orphan_grace",
+            "log_retention",
+            "log_backlog",
             "admin",
             "system_db_migrations",
             "sources",
@@ -465,6 +534,30 @@ pipelines:
     filter: \"op != '${SECRET_X}'\"
     route: { headers: \"{'authorization': 'Bearer ${SECRET_X}'}\" }
 ";
+
+    #[tokio::test]
+    async fn describe_marks_inherited_backlog_limits() {
+        let yaml = SECRET_YAML.replace(
+            "    sink:",
+            "    backlog: { max_bytes: 1GiB, max_age: null, discard: old }\n    sink:",
+        ) + "log: { orphan_grace: null, backlog: { max_age: 1h } }\n";
+        let config = load(&yaml);
+        let out = text(&config, false).await;
+        assert!(out.contains("log_orphan_grace: never\n"), "{out}");
+        assert!(
+            out.contains("  backlog: max_messages none (default), max_bytes 1.0 GiB, max_age none, discard old\n"),
+            "{out}"
+        );
+        let value: serde_json::Value = serde_json::from_str(&text(&config, true).await).unwrap();
+        assert_eq!(
+            value["log_backlog"],
+            "max_messages none, max_bytes 10.0 GiB, max_age 1h, discard block"
+        );
+        assert_eq!(
+            value["pipelines"][0]["backlog"],
+            "max_messages none (default), max_bytes 1.0 GiB, max_age none, discard old"
+        );
+    }
 
     const SECRET_VALUE: &str = "s3cr3t-value";
 
@@ -553,6 +646,7 @@ pipelines:
     route: { headers: \"{'authorization': 'Bearer ${SECRET_X}'}\" }
 ",
         );
+        let log = std::sync::Arc::new(walle_testkit::MemoryLog::new(1));
         let state = walle_api::state::ApiState::new(
             &walle_api::config::ApiConfig::default(),
             catalog(&config).unwrap(),
@@ -561,7 +655,8 @@ pipelines:
             walle_api::state::Stores {
                 audit: std::sync::Arc::new(walle_testkit::MemoryAudit::new()),
                 instances: std::sync::Arc::new(walle_testkit::MemoryInstances::new()),
-                log: std::sync::Arc::new(walle_testkit::MemoryLog::new(1)),
+                log: log.clone(),
+                retention: log,
                 parking: std::sync::Arc::new(walle_testkit::MemoryParking::new()),
                 backfills: std::sync::Arc::new(walle_testkit::MemoryBackfills::new()),
                 schemas: std::sync::Arc::new(walle_testkit::MemorySchemaRegistry::new()),

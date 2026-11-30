@@ -5784,6 +5784,7 @@ dependencies = [
 name = "walle-bench"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
  "clap",
  "hdrhistogram",
  "humantime",
@@ -5970,6 +5971,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures",
+ "proptest",
  "serde_json",
  "testcontainers",
  "tokio",

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use walle_core::log::{
     ConsumerGroup, ConsumerLease, LogError, LogStore, Offset, OffsetRange, WriterLease,
 };
+use walle_core::retention::LogRetention;
 
 use crate::change;
 
@@ -144,6 +145,14 @@ pub async fn bad_partition_errors<L: LogStore>(make: impl AsyncFn(u32) -> L) {
     ));
     assert!(matches!(
         log.committed(&g, 2).await,
+        Err(LogError::NoSuchPartition(2))
+    ));
+    assert!(matches!(
+        log.join(&g, &consumer(1), 2).await,
+        Err(LogError::NoSuchPartition(2))
+    ));
+    assert!(matches!(
+        log.floor(&g, 2).await,
         Err(LogError::NoSuchPartition(2))
     ));
 }
@@ -422,6 +431,174 @@ pub async fn dedupe_is_per_partition<L: LogStore>(make: impl AsyncFn(u32) -> L) 
     );
 }
 
+/// A group that has committed joins at its committed offset; joining changes nothing.
+pub async fn join_returns_existing_commit<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(1).await;
+    log.append(&lease(1), 0, batch(10, 1)).await.unwrap();
+    let g = ConsumerGroup("g".into());
+    log.commit(&g, &consumer(1), 0, Offset(7)).await.unwrap();
+    assert_eq!(log.join(&g, &consumer(1), 0).await.unwrap(), Offset(7));
+    assert_eq!(log.committed(&g, 0).await.unwrap(), Some(Offset(7)));
+    // A later commit still applies, and a regression is still refused.
+    log.commit(&g, &consumer(1), 0, Offset(9)).await.unwrap();
+    assert_eq!(log.join(&g, &consumer(2), 0).await.unwrap(), Offset(9));
+    assert!(matches!(
+        log.commit(&g, &consumer(2), 0, Offset(8)).await,
+        Err(LogError::CommitRegression { .. })
+    ));
+}
+
+/// A fresh group on an untrimmed log joins at 0, and the join is a commit.
+pub async fn join_fresh_group_on_untrimmed_log_starts_at_zero<L: LogStore>(
+    make: impl AsyncFn(u32) -> L,
+) {
+    let log = make(2).await;
+    log.append(&lease(1), 1, batch(3, 1)).await.unwrap();
+    let g = ConsumerGroup("g".into());
+    assert_eq!(log.join(&g, &consumer(1), 1).await.unwrap(), Offset(0));
+    assert_eq!(log.committed(&g, 1).await.unwrap(), Some(Offset(0)));
+    // Other partitions are untouched.
+    assert_eq!(log.committed(&g, 0).await.unwrap(), None);
+    assert_eq!(log.join(&g, &consumer(1), 0).await.unwrap(), Offset(0));
+}
+
+/// `join` is fenced like `commit`: a lower epoch than the stored one is refused.
+pub async fn join_is_fenced_like_commit<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(1).await;
+    log.append(&lease(1), 0, batch(3, 1)).await.unwrap();
+    let g = ConsumerGroup("g".into());
+    log.commit(&g, &consumer(5), 0, Offset(2)).await.unwrap();
+    match log.join(&g, &consumer(4), 0).await {
+        Err(LogError::ConsumerFenced {
+            group,
+            partition: 0,
+            member,
+            epoch: 4,
+            current: 5,
+        }) => {
+            assert_eq!(group, "g");
+            assert_eq!(member, "m1");
+        }
+        other => panic!("expected ConsumerFenced, got {other:?}"),
+    }
+    assert_eq!(log.committed(&g, 0).await.unwrap(), Some(Offset(2)));
+    assert_eq!(log.join(&g, &consumer(5), 0).await.unwrap(), Offset(2));
+}
+
+/// No group has a floor before one is raised (raising arrives with retention).
+pub async fn floor_is_none_until_raised<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(1).await;
+    let g = ConsumerGroup("g".into());
+    assert_eq!(log.floor(&g, 0).await.unwrap(), None);
+    log.append(&lease(1), 0, batch(3, 1)).await.unwrap();
+    log.join(&g, &consumer(1), 0).await.unwrap();
+    log.commit(&g, &consumer(1), 0, Offset(3)).await.unwrap();
+    assert_eq!(log.floor(&g, 0).await.unwrap(), None);
+}
+
+/// Trim `partition` to `to` (a batch boundary): commit a helper group there, the only group
+/// besides the check's own, and trim everything it allows.
+async fn trim_to<L: LogStore + LogRetention>(log: &L, partition: u32, to: Offset) {
+    let helper = ConsumerGroup("trim-helper".into());
+    log.join(&helper, &consumer(1), partition).await.unwrap();
+    log.commit(&helper, &consumer(1), partition, to)
+        .await
+        .unwrap();
+    let trimmed = log
+        .trim(partition, Duration::ZERO, u32::MAX)
+        .await
+        .unwrap()
+        .expect("no other process holds the trim lock");
+    assert_eq!(trimmed.start, to, "{trimmed:?}");
+}
+
+/// A fresh group joins at the log start, not at 0, and is committed there.
+pub async fn join_fresh_group_starts_at_log_start<L: LogStore + LogRetention>(
+    make: impl AsyncFn(u32) -> L,
+) {
+    let log = make(1).await;
+    log.append(&lease(1), 0, batch(4, 1)).await.unwrap();
+    log.append(&lease(1), 0, batch(6, 10)).await.unwrap();
+    trim_to(&log, 0, Offset(4)).await;
+    let g = ConsumerGroup("g".into());
+    assert_eq!(log.join(&g, &consumer(1), 0).await.unwrap(), Offset(4));
+    assert_eq!(log.committed(&g, 0).await.unwrap(), Some(Offset(4)));
+    let read = log.read(0, Offset(4), 1).await.unwrap();
+    assert_eq!(read[0].offset, Offset(4));
+}
+
+/// A read below the log start is `Truncated`; a read at it returns what is retained.
+pub async fn read_below_start_is_truncated<L: LogStore + LogRetention>(
+    make: impl AsyncFn(u32) -> L,
+) {
+    let log = make(2).await;
+    let p = 1;
+    log.append(&lease(1), p, batch(4, 1)).await.unwrap();
+    let written = batch(6, 10);
+    log.append(&lease(1), p, written.clone()).await.unwrap();
+    trim_to(&log, p, Offset(4)).await;
+    for max in [1, 10] {
+        match log.read(p, Offset(2), max).await {
+            Err(LogError::Truncated {
+                partition: 1,
+                offset: 2,
+                start: 4,
+            }) => {}
+            other => panic!("expected Truncated, got {other:?}"),
+        }
+    }
+    let error = log.read(p, Offset(0), 10).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "offset 0 of partition 1 was trimmed; the log starts at 4"
+    );
+    let got = log.read(p, Offset(4), 10).await.unwrap();
+    assert_eq!(
+        got.iter().map(|e| e.offset.0).collect::<Vec<_>>(),
+        (4..10).collect::<Vec<_>>()
+    );
+    assert_eq!(got[0].change, written[0]);
+    assert_eq!(log.end(p).await.unwrap(), Offset(10));
+    // Appends continue after a trim.
+    assert_eq!(
+        log.append(&lease(1), p, batch(1, 20)).await.unwrap(),
+        range(10, 11)
+    );
+}
+
+/// A partition trimmed to its end is `Truncated` below the end and empty at it.
+pub async fn read_of_fully_trimmed_partition_is_truncated<L: LogStore + LogRetention>(
+    make: impl AsyncFn(u32) -> L,
+) {
+    let log = make(1).await;
+    log.append(&lease(1), 0, batch(3, 1)).await.unwrap();
+    log.append(&lease(1), 0, batch(2, 10)).await.unwrap();
+    let end = log.end(0).await.unwrap();
+    trim_to(&log, 0, end).await;
+    match log.read(0, Offset(0), 1).await {
+        Err(LogError::Truncated {
+            partition: 0,
+            offset: 0,
+            start,
+        }) => assert_eq!(start, end.0),
+        other => panic!("expected Truncated, got {other:?}"),
+    }
+    assert!(log.read(0, end, 1).await.unwrap().is_empty());
+    assert!(matches!(
+        log.read(0, Offset(end.0 + 1), 1).await,
+        Err(LogError::OffsetOutOfRange { .. })
+    ));
+    let g = ConsumerGroup("g".into());
+    assert_eq!(log.join(&g, &consumer(1), 0).await.unwrap(), end);
+}
+
+/// Run every check that trims (`LogRetention::trim`).
+pub async fn run_trimmed<L: LogStore + LogRetention + 'static>(make: impl AsyncFn(u32) -> L) {
+    join_fresh_group_starts_at_log_start(&make).await;
+    read_below_start_is_truncated(&make).await;
+    read_of_fully_trimmed_partition_is_truncated(&make).await;
+}
+
 /// Run every check against fresh stores built by `make(partitions).await` (async so SQL
 /// backends can connect and migrate per store).
 pub async fn run_all<L: LogStore + 'static>(make: impl AsyncFn(u32) -> L) {
@@ -450,4 +627,8 @@ pub async fn run_all<L: LogStore + 'static>(make: impl AsyncFn(u32) -> L) {
     same_position_distinct_keys_are_kept(&make).await;
     dedupe_is_per_writer(&make).await;
     dedupe_is_per_partition(&make).await;
+    join_returns_existing_commit(&make).await;
+    join_fresh_group_on_untrimmed_log_starts_at_zero(&make).await;
+    join_is_fenced_like_commit(&make).await;
+    floor_is_none_until_raised(&make).await;
 }

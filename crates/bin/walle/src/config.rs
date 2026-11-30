@@ -9,6 +9,7 @@ use std::time::Duration;
 use bytesize::ByteSize;
 use serde::{Deserialize, Deserializer};
 use walle_api::config::ApiConfig;
+use walle_core::retention::{BacklogDiscard, BacklogLimits};
 use walle_core::sink::{DeliveryGuarantee, SinkRegistry};
 use walle_core::{Op, RouteField};
 use walle_source_postgres::{BackfillConfig, PostgresSourceConfig};
@@ -58,6 +59,9 @@ pub struct Config {
     /// The `${NAME}` values interpolated into this config, masked in its errors.
     #[serde(skip)]
     pub interpolated: Arc<Interpolated>,
+    /// The literal session keys written in the file, masked like `interpolated`.
+    #[serde(skip)]
+    literal_keys: Arc<LiteralKeys>,
 }
 
 /// `system_db_migrations`: see [`Config::system_db_migrations`].
@@ -168,11 +172,43 @@ impl SystemDbPoolConfig {
 pub struct LogConfig {
     #[serde(default = "LogConfig::default_partitions")]
     pub partitions: u32,
+    /// Forget a consumer group whose pipeline no running instance has, after this (1m to 365d);
+    /// `null`: never.
+    #[serde(
+        default = "LogConfig::default_orphan_grace",
+        deserialize_with = "optional_duration"
+    )]
+    pub orphan_grace: Option<Duration>,
+    #[serde(default)]
+    pub retention: RetentionConfig,
+    /// The default backlog limits of every consumer group, configured or orphaned.
+    #[serde(default)]
+    pub backlog: BacklogConfig,
 }
 
 impl LogConfig {
+    const MIN_ORPHAN_GRACE: Duration = Duration::from_secs(60);
+    /// A larger grace overflows the RFC 3339 formatting of an orphan's forget time.
+    const MAX_ORPHAN_GRACE: Duration = Duration::from_secs(365 * 86_400);
+
     fn default_partitions() -> u32 {
         16
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn default_orphan_grace() -> Option<Duration> {
+        Some(Duration::from_secs(24 * 3600))
+    }
+
+    /// Names the offending field.
+    fn validate(&self) -> Result<(), String> {
+        if let Some(grace) = self.orphan_grace
+            && !(Self::MIN_ORPHAN_GRACE..=Self::MAX_ORPHAN_GRACE).contains(&grace)
+        {
+            return Err("log.orphan_grace must be null or within 1m and 365d".into());
+        }
+        self.retention.validate()?;
+        self.backlog.validate("log.backlog")
     }
 }
 
@@ -180,8 +216,191 @@ impl Default for LogConfig {
     fn default() -> Self {
         Self {
             partitions: Self::default_partitions(),
+            orphan_grace: Self::default_orphan_grace(),
+            retention: RetentionConfig::default(),
+            backlog: BacklogConfig::default(),
         }
     }
+}
+
+/// `log.retention`: how the janitor trims the log (D1, D3, D11).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RetentionConfig {
+    /// Delivered entries are kept at least this long. At most 365d.
+    #[serde(deserialize_with = "duration")]
+    pub keep: Duration,
+    /// The janitor's tick, 100ms to 60s.
+    #[serde(deserialize_with = "duration")]
+    pub interval: Duration,
+    /// Batches deleted per partition per tick, at least 100.
+    pub batch: u32,
+    /// How often the janitor vacuums `log_batches` after trims, 1s to 10min.
+    #[serde(deserialize_with = "duration")]
+    pub vacuum_every: Duration,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            keep: Duration::ZERO,
+            interval: Duration::from_secs(1),
+            batch: 5000,
+            vacuum_every: Duration::from_secs(5),
+        }
+    }
+}
+
+impl RetentionConfig {
+    /// A larger `keep` overflows the interval arithmetic of a Postgres trim.
+    const MAX_KEEP: Duration = Duration::from_secs(365 * 86_400);
+    const MIN_INTERVAL: Duration = Duration::from_millis(100);
+    const MAX_INTERVAL: Duration = Duration::from_secs(60);
+    const MIN_BATCH: u32 = 100;
+    const MIN_VACUUM_EVERY: Duration = Duration::from_secs(1);
+    const MAX_VACUUM_EVERY: Duration = Duration::from_secs(600);
+
+    fn validate(&self) -> Result<(), String> {
+        if self.keep > Self::MAX_KEEP {
+            return Err("log.retention.keep must be <= 365d".into());
+        }
+        if !(Self::MIN_INTERVAL..=Self::MAX_INTERVAL).contains(&self.interval) {
+            return Err("log.retention.interval must be within 100ms and 60s".into());
+        }
+        if self.batch < Self::MIN_BATCH {
+            return Err("log.retention.batch must be >= 100".into());
+        }
+        if !(Self::MIN_VACUUM_EVERY..=Self::MAX_VACUUM_EVERY).contains(&self.vacuum_every) {
+            return Err("log.retention.vacuum_every must be within 1s and 10min".into());
+        }
+        Ok(())
+    }
+}
+
+/// `log.backlog`: the default limits of a consumer group's backlog (D6, D11). `null` is no limit.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BacklogConfig {
+    pub max_messages: Option<u64>,
+    pub max_bytes: Option<ByteSize>,
+    #[serde(deserialize_with = "optional_duration")]
+    pub max_age: Option<Duration>,
+    #[serde(deserialize_with = "backlog_discard")]
+    pub discard: BacklogDiscard,
+}
+
+impl Default for BacklogConfig {
+    fn default() -> Self {
+        Self {
+            max_messages: None,
+            max_bytes: Some(ByteSize::gib(10)),
+            max_age: None,
+            discard: BacklogDiscard::Block,
+        }
+    }
+}
+
+/// `pipelines[].backlog`: overrides `log.backlog` field by field. An omitted field inherits; an
+/// explicit `null` removes an inherited limit.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct BacklogOverride {
+    #[serde(deserialize_with = "set_nullable")]
+    pub max_messages: Option<Option<u64>>,
+    #[serde(deserialize_with = "set_nullable")]
+    pub max_bytes: Option<Option<ByteSize>>,
+    #[serde(deserialize_with = "set_nullable_duration")]
+    pub max_age: Option<Option<Duration>>,
+    #[serde(deserialize_with = "set_discard")]
+    pub discard: Option<BacklogDiscard>,
+}
+
+const MIN_BACKLOG_BYTES: ByteSize = ByteSize::mib(1);
+
+fn check_backlog(
+    prefix: &str,
+    max_messages: Option<u64>,
+    max_bytes: Option<ByteSize>,
+    max_age: Option<Duration>,
+) -> Result<(), String> {
+    if max_messages == Some(0) {
+        return Err(format!("{prefix}.max_messages must be >= 1"));
+    }
+    if max_bytes.is_some_and(|bytes| bytes < MIN_BACKLOG_BYTES) {
+        return Err(format!("{prefix}.max_bytes must be >= 1MiB"));
+    }
+    if max_age == Some(Duration::ZERO) {
+        return Err(format!("{prefix}.max_age must be > 0"));
+    }
+    Ok(())
+}
+
+impl BacklogConfig {
+    fn validate(&self, prefix: &str) -> Result<(), String> {
+        check_backlog(prefix, self.max_messages, self.max_bytes, self.max_age)
+    }
+
+    fn limits(&self) -> BacklogLimits {
+        BacklogLimits {
+            max_messages: self.max_messages,
+            max_bytes: self.max_bytes.map(|bytes| bytes.as_u64()),
+            max_age: self.max_age,
+            discard: self.discard,
+        }
+    }
+
+    /// `self` with every field `over` sets replaced.
+    fn merged(&self, over: &BacklogOverride) -> BacklogConfig {
+        BacklogConfig {
+            max_messages: over.max_messages.unwrap_or(self.max_messages),
+            max_bytes: over.max_bytes.unwrap_or(self.max_bytes),
+            max_age: over.max_age.unwrap_or(self.max_age),
+            discard: over.discard.unwrap_or(self.discard),
+        }
+    }
+}
+
+impl BacklogOverride {
+    /// Only the fields set here.
+    fn validate(&self) -> Result<(), String> {
+        check_backlog(
+            "backlog",
+            self.max_messages.flatten(),
+            self.max_bytes.flatten(),
+            self.max_age.flatten(),
+        )
+    }
+}
+
+fn parse_discard(text: &str) -> Result<BacklogDiscard, String> {
+    match text {
+        "block" => Ok(BacklogDiscard::Block),
+        "old" => Ok(BacklogDiscard::Old),
+        _ => Err("discard must be block or old (walle never discards new changes)".into()),
+    }
+}
+
+fn backlog_discard<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BacklogDiscard, D::Error> {
+    parse_discard(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+}
+
+fn set_discard<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BacklogDiscard>, D::Error> {
+    backlog_discard(deserializer).map(Some)
+}
+
+/// A field present in the yaml: `Some(null)` or `Some(value)`.
+fn set_nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn set_nullable_duration<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<Duration>>, D::Error> {
+    optional_duration(deserializer).map(Some)
 }
 
 /// `Debug` is redacting: see the impl.
@@ -344,6 +563,9 @@ pub struct PipelineConfig {
     /// What to do with changes the sink fails to take. Omitted: all defaults.
     #[serde(default)]
     pub on_failure: OnFailureConfig,
+    /// Overrides of `log.backlog` for this pipeline, field by field.
+    #[serde(default)]
+    pub backlog: BacklogOverride,
     /// Copy every published table of `source` to this pipeline only, the first time the source
     /// starts with this set. Later starts copy nothing.
     #[serde(default)]
@@ -766,8 +988,18 @@ impl Config {
             value
         })?;
         let interpolated = Arc::new(Interpolated(interpolated.into_inner()));
-        Self::from_interpolated(tree, written, &env, &interpolated)
-            .map_err(|e| literal_keys.mask_error(interpolated.mask_error(e)))
+        let mut config = Self::from_interpolated(tree, written, &env, &interpolated)
+            .map_err(|e| literal_keys.mask_error(interpolated.mask_error(e)))?;
+        config.literal_keys = Arc::new(literal_keys);
+        Ok(config)
+    }
+
+    /// A masker for every log line: the config's interpolated values and literal session keys.
+    /// `None` when the config holds nothing to mask, so the plain writer can be used.
+    pub fn log_masker(&self) -> Option<LogMasker> {
+        let patterns = self.interpolated.patterns();
+        let keys = (*self.literal_keys).clone();
+        (!patterns.is_empty() || !keys.is_empty()).then_some(LogMasker { patterns, keys })
     }
 
     /// The rest of [`Self::parse_with_env`], on the interpolated `tree`: every error it returns
@@ -806,10 +1038,33 @@ impl Config {
         Ok(config)
     }
 
+    /// The limits every group without a configured pipeline gets: `log.backlog`.
+    pub fn backlog_limits_default(&self) -> BacklogLimits {
+        self.log.backlog.limits()
+    }
+
+    /// The effective backlog limits of consumer group `group`: the pipeline of that id's
+    /// `backlog` over `log.backlog`; `log.backlog` itself for a group with no pipeline (an
+    /// orphan).
+    pub fn backlog_limits(&self, group: &str) -> BacklogLimits {
+        self.effective_backlog(group).limits()
+    }
+
+    /// As [`Config::backlog_limits`], with the pipeline's overrides applied.
+    pub fn effective_backlog(&self, group: &str) -> BacklogConfig {
+        match self.pipelines.iter().find(|p| p.id == group) {
+            Some(pipeline) => self.log.backlog.merged(&pipeline.backlog),
+            None => self.log.backlog.clone(),
+        }
+    }
+
     fn validate(&self, registry: &SinkRegistry) -> Result<(), ConfigError> {
         let invalid = |msg: String| Err(ConfigError::Invalid(msg));
         if self.log.partitions == 0 {
             return invalid("log.partitions must be greater than 0".into());
+        }
+        if let Err(why) = self.log.validate() {
+            return invalid(why);
         }
         if let Err(why) = self.system_db_pool.validate() {
             return invalid(why);
@@ -909,6 +1164,9 @@ impl Config {
             if let Err(why) = pipeline.on_failure.validate() {
                 return invalid(format!("pipeline {}: {why}", pipeline.id));
             }
+            if let Err(why) = pipeline.backlog.validate() {
+                return invalid(format!("pipeline {}: {why}", pipeline.id));
+            }
             if let Err(why) = pipeline.compile_transform(registry) {
                 return invalid(format!("pipeline {}: {why}", pipeline.id));
             }
@@ -983,6 +1241,7 @@ impl std::fmt::Debug for PipelineConfig {
             .field("source", &self.source)
             .field("sink", &self.sink)
             .field("on_failure", &self.on_failure)
+            .field("backlog", &self.backlog)
             .field("initial_snapshot", &self.initial_snapshot)
             .field("tables", &self.tables)
             .field("ops", &self.ops)
@@ -1042,40 +1301,11 @@ impl Interpolated {
         if patterns.is_empty() {
             return message;
         }
-        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-        let mut out = String::with_capacity(message.len());
-        let mut i = 0;
-        'scan: while i < message.len() {
-            let rest = &message[i..];
-            for (form, reference, anywhere) in &patterns {
-                if !rest.starts_with(form.as_str()) {
-                    continue;
-                }
-                let end = i + form.len();
-                if !anywhere {
-                    let before = message[..i].chars().next_back();
-                    let after = message[end..].chars().next();
-                    let starts_word = form.chars().next().is_some_and(word);
-                    let ends_word = form.chars().next_back().is_some_and(word);
-                    if (starts_word && before.is_some_and(word))
-                        || (ends_word && after.is_some_and(word))
-                    {
-                        continue;
-                    }
-                }
-                out.push_str(reference);
-                i = end;
-                continue 'scan;
-            }
-            let c = rest.chars().next().expect("i is on a char boundary");
-            out.push(c);
-            i += c.len_utf8();
-        }
-        out
+        mask_with(&patterns, &message)
     }
 
     /// Every form of every value, `(form, reference, masked anywhere)`, longest form first.
-    fn patterns(&self) -> Vec<(String, String, bool)> {
+    fn patterns(&self) -> Vec<Pattern> {
         use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
         let mut patterns = Vec::new();
         for (name, value) in self.0.iter().filter(|(_, value)| !value.is_empty()) {
@@ -1086,7 +1316,12 @@ impl Interpolated {
                 value.clone(),
                 quoted[1..quoted.len() - 1].to_owned(),
                 utf8_percent_encode(value, NON_ALPHANUMERIC).to_string(),
+                // A URL library may write the escapes in lower case (`%2f`).
+                lowercase_escapes(&utf8_percent_encode(value, NON_ALPHANUMERIC).to_string()),
                 url::form_urlencoded::byte_serialize(value.as_bytes()).collect(),
+                lowercase_escapes(
+                    &url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>(),
+                ),
             ];
             forms.sort();
             forms.dedup();
@@ -1110,12 +1345,89 @@ impl Interpolated {
     }
 }
 
+/// One masked form of an interpolated value: `(form, reference, masked anywhere)`.
+type Pattern = (String, String, bool);
+
+/// `message` with every form in `patterns` (longest first) replaced by its reference, in one pass.
+fn mask_with(patterns: &[Pattern], message: &str) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(message.len());
+    let mut i = 0;
+    'scan: while i < message.len() {
+        let rest = &message[i..];
+        for (form, reference, anywhere) in patterns {
+            if !rest.starts_with(form.as_str()) {
+                continue;
+            }
+            let end = i + form.len();
+            if !anywhere {
+                let before = message[..i].chars().next_back();
+                let after = message[end..].chars().next();
+                let starts_word = form.chars().next().is_some_and(word);
+                let ends_word = form.chars().next_back().is_some_and(word);
+                if (starts_word && before.is_some_and(word))
+                    || (ends_word && after.is_some_and(word))
+                {
+                    continue;
+                }
+            }
+            out.push_str(reference);
+            i = end;
+            continue 'scan;
+        }
+        let c = rest.chars().next().expect("i is on a char boundary");
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// `text` with the hex digits of every `%XX` escape in lower case (`%2F` to `%2f`).
+fn lowercase_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == '%' {
+            for _ in 0..2 {
+                if let Some(h) = chars.next() {
+                    out.push(h.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Masks every log line: the interpolated values (see [`Interpolated::mask`]) and the literal
+/// session keys of a config (see [`LiteralKeys`]). Built once per process by
+/// [`Config::log_masker`], so a line costs one scan, not a rebuild of the patterns.
+#[derive(Debug)]
+pub struct LogMasker {
+    patterns: Vec<Pattern>,
+    keys: LiteralKeys,
+}
+
+impl LogMasker {
+    /// `message` with every secret of the config replaced by its reference.
+    pub fn mask(&self, message: &str) -> String {
+        let masked = match self.patterns.is_empty() {
+            true => message.to_owned(),
+            false => mask_with(&self.patterns, message),
+        };
+        match self.keys.is_empty() {
+            true => masked,
+            false => self.keys.mask(&masked),
+        }
+    }
+}
+
 /// The literal values of `key:` entries in a config's text that look like an `api.session.key`
 /// (64 characters or more, not a `${NAME}` reference), masked in the config's errors as
 /// `<api.session.key>`. Any long `key:` value is masked, wherever it is: masking too much is
 /// harmless, and the text may not even parse.
-#[derive(Debug, Default)]
-struct LiteralKeys(Vec<String>);
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct LiteralKeys(Vec<String>);
 
 impl LiteralKeys {
     /// The shortest value masked; a session key is base64 of at least 64 bytes (86 characters).
@@ -1377,6 +1689,19 @@ pipelines:
             assert!(!masked.contains("ss"), "{message}: {masked}");
             assert!(masked.contains("${PW}"), "{message}: {masked}");
         }
+    }
+
+    /// A URL library may write percent-escapes in lower case.
+    #[test]
+    fn mask_lowercase_percent_encoding() {
+        let interpolated = Interpolated(vec![("PW".into(), "p@ss/word".into())]);
+        for message in ["p%40ss%2fword", "p%40ss%2Fword"] {
+            let masked = interpolated.mask(message);
+            assert_eq!(masked, "${PW}", "{message}");
+        }
+        // Form encoding, too.
+        let form = Interpolated(vec![("PW".into(), "a@b/c d".into())]);
+        assert_eq!(form.mask("a%40b%2fc+d"), "${PW}");
     }
 
     /// `Debug` of a config holds no secret: connection strings without passwords, no sink
@@ -2636,5 +2961,188 @@ pipelines:
 
     fn walle_sink_webhook_route_fields() -> &'static [walle_core::RouteField] {
         default_sink_registry().route_fields("webhook").unwrap()
+    }
+
+    fn with_log(log: &str) -> String {
+        format!("{MINIMAL}log: {log}\n")
+    }
+
+    fn with_backlog(backlog: &str) -> String {
+        MINIMAL.replace(
+            "    sink: { kind: stdout }\n",
+            &format!("    sink: {{ kind: stdout }}\n    backlog: {backlog}\n"),
+        )
+    }
+
+    #[test]
+    fn log_retention_defaults() {
+        let config = parse(MINIMAL).unwrap();
+        let log = &config.log;
+        assert_eq!(log.orphan_grace, Some(Duration::from_secs(24 * 3600)));
+        assert_eq!(log.retention.keep, Duration::ZERO);
+        assert_eq!(log.retention.interval, Duration::from_secs(1));
+        assert_eq!(log.retention.batch, 5000);
+        assert_eq!(log.retention.vacuum_every, Duration::from_secs(5));
+        assert_eq!(log.backlog.max_messages, None);
+        assert_eq!(log.backlog.max_bytes, Some(ByteSize::gib(10)));
+        assert_eq!(log.backlog.max_age, None);
+        assert_eq!(log.backlog.discard, BacklogDiscard::Block);
+        assert_eq!(
+            config.backlog_limits("p1"),
+            BacklogLimits {
+                max_messages: None,
+                max_bytes: Some(10 << 30),
+                max_age: None,
+                discard: BacklogDiscard::Block,
+            }
+        );
+    }
+
+    #[test]
+    fn log_retention_values_parse() {
+        let config = parse(&with_log(
+            "{ orphan_grace: null, retention: { keep: 1h, interval: 250ms, batch: 100, \
+             vacuum_every: 10min }, backlog: { max_messages: 1000, max_bytes: 2GiB, \
+             max_age: 7d, discard: old } }",
+        ))
+        .unwrap();
+        assert_eq!(config.log.orphan_grace, None);
+        assert_eq!(config.log.retention.keep, Duration::from_secs(3600));
+        assert_eq!(config.log.retention.interval, Duration::from_millis(250));
+        assert_eq!(config.log.retention.batch, 100);
+        let limits = config.backlog_limits("whatever");
+        assert_eq!(limits.max_messages, Some(1000));
+        assert_eq!(limits.max_bytes, Some(2 << 30));
+        assert_eq!(limits.max_age, Some(Duration::from_secs(7 * 86_400)));
+        assert_eq!(limits.discard, BacklogDiscard::Old);
+        // null turns the default byte limit off.
+        let config = parse(&with_log("{ backlog: { max_bytes: null } }")).unwrap();
+        assert_eq!(config.backlog_limits("p1").max_bytes, None);
+    }
+
+    #[test]
+    fn pipeline_backlog_overrides_field_by_field() {
+        let config = parse(&with_backlog("{ max_bytes: 1GiB, discard: old }")).unwrap();
+        let limits = config.backlog_limits("p1");
+        assert_eq!(limits.max_bytes, Some(1 << 30));
+        assert_eq!(limits.discard, BacklogDiscard::Old);
+        assert_eq!(limits.max_messages, None);
+        // Another group, configured or orphaned, gets the log default.
+        assert_eq!(
+            config.backlog_limits("gone"),
+            config.backlog_limits_default()
+        );
+        assert_eq!(config.backlog_limits("gone").discard, BacklogDiscard::Block);
+        // The pipeline inherits what it does not set, from a changed log default.
+        let yaml = with_backlog("{ discard: old }")
+            + "log: { backlog: { max_messages: 50, max_bytes: 5MiB } }\n";
+        let limits = parse(&yaml).unwrap().backlog_limits("p1");
+        assert_eq!(
+            (limits.max_messages, limits.max_bytes),
+            (Some(50), Some(5 << 20))
+        );
+        assert_eq!(limits.discard, BacklogDiscard::Old);
+        // An explicit null removes an inherited limit.
+        let config = parse(&with_backlog("{ max_bytes: null, max_age: 1h }")).unwrap();
+        let limits = config.backlog_limits("p1");
+        assert_eq!(limits.max_bytes, None);
+        assert_eq!(limits.max_age, Some(Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn discard_new_is_rejected() {
+        for yaml in [
+            with_log("{ backlog: { discard: new } }"),
+            with_backlog("{ discard: new }"),
+        ] {
+            let err = parse(&yaml).unwrap_err().to_string();
+            assert!(
+                err.contains("discard must be block or old (walle never discards new changes)"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn log_retention_bounds() {
+        for (log, needle) in [
+            ("{ orphan_grace: 59s }", "log.orphan_grace"),
+            ("{ orphan_grace: 366d }", "log.orphan_grace"),
+            ("{ orphan_grace: 365d }", ""),
+            ("{ retention: { keep: 366d } }", "log.retention.keep"),
+            (
+                "{ retention: { interval: 99ms } }",
+                "log.retention.interval",
+            ),
+            ("{ retention: { interval: 61s } }", "log.retention.interval"),
+            ("{ retention: { batch: 99 } }", "log.retention.batch"),
+            (
+                "{ retention: { vacuum_every: 999ms } }",
+                "log.retention.vacuum_every",
+            ),
+            (
+                "{ retention: { vacuum_every: 11min } }",
+                "log.retention.vacuum_every",
+            ),
+            ("{ backlog: { max_bytes: 1MiB } }", ""),
+            (
+                "{ backlog: { max_bytes: 1023KiB } }",
+                "log.backlog.max_bytes",
+            ),
+            (
+                "{ backlog: { max_messages: 0 } }",
+                "log.backlog.max_messages",
+            ),
+            ("{ backlog: { max_age: 0s } }", "log.backlog.max_age"),
+        ] {
+            let result = parse(&with_log(log));
+            if needle.is_empty() {
+                result.unwrap();
+            } else {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains(needle), "{log}: {err}");
+            }
+        }
+        parse(&with_log(
+            "{ orphan_grace: 1m, retention: { keep: 365d, interval: 100ms, \
+             batch: 100, vacuum_every: 1s } }",
+        ))
+        .unwrap();
+        for (backlog, needle) in [
+            ("{ max_bytes: 1KiB }", "pipeline p1: backlog.max_bytes"),
+            ("{ max_messages: 0 }", "pipeline p1: backlog.max_messages"),
+            ("{ max_age: 0s }", "pipeline p1: backlog.max_age"),
+        ] {
+            let err = parse(&with_backlog(backlog)).unwrap_err().to_string();
+            assert!(err.contains(needle), "{backlog}: {err}");
+        }
+    }
+
+    #[test]
+    fn unknown_retention_and_backlog_fields_are_rejected() {
+        assert!(parse(&with_log("{ retention: { nope: 1 } }")).is_err());
+        assert!(parse(&with_log("{ backlog: { nope: 1 } }")).is_err());
+        assert!(parse(&with_backlog("{ nope: 1 }")).is_err());
+    }
+
+    /// The commented `log` block of `examples/walle.yaml`, uncommented, is valid.
+    #[test]
+    fn example_log_block_is_valid() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/walle.yaml");
+        let example = std::fs::read_to_string(path).unwrap();
+        let block: String = example
+            .lines()
+            .skip_while(|l| *l != "# log:")
+            .enumerate()
+            .take_while(|(i, l)| *i == 0 || l.starts_with("#  "))
+            .map(|(_, l)| format!("{}\n", l.get(2..).unwrap_or("")))
+            .collect();
+        assert!(
+            block.contains("retention:") && block.contains("backlog:"),
+            "{block}"
+        );
+        let yaml = MINIMAL.to_owned() + &block;
+        let config = parse(&yaml).unwrap();
+        assert_eq!(config.log.partitions, 16);
     }
 }

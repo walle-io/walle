@@ -12,7 +12,19 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::emit::Blocked;
 use crate::health::ReadinessReport;
+
+/// An instance not seen for longer than this is stale (D13): it stopped without a clean
+/// shutdown, or cannot reach the system DB.
+pub const STALE_AFTER: Duration = Duration::from_secs(30);
+
+/// Whether an instance last seen at `last_seen` is stale at `now`, both on the registry's clock
+/// ([`InstanceListing::now`]), the one that stamped `last_seen`, so a skewed local clock changes
+/// nothing.
+pub fn is_stale(now: i64, last_seen: i64) -> bool {
+    last_seen < now.saturating_sub(i64::try_from(STALE_AFTER.as_micros()).unwrap_or(i64::MAX))
+}
 
 /// Running totals of walle's own counters in one process since it started (D14).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +73,28 @@ pub struct InstanceReport {
     pub slots: Vec<SlotReport>,
     /// The pause state each of its workers observes, by pipeline id.
     pub paused: BTreeMap<String, bool>,
+    /// The ids of the pipelines in its config, whatever its roles: a consumer group in none of
+    /// the non-stale instances' configs is orphaned (D4).
+    #[serde(default)]
+    pub pipelines: Vec<String>,
+    /// Why its readers' appends are held, while they are (D7).
+    #[serde(default)]
+    pub blocked: Option<Blocked>,
+    /// The log as its janitor last measured it; `None` without a janitor or before its first
+    /// measurement.
+    #[serde(default)]
+    pub log: Option<LogSummary>,
+}
+
+/// The whole log, summed over partitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogSummary {
+    /// Payload bytes of the retained batches.
+    pub bytes: u64,
+    /// Retained entries.
+    pub entries: u64,
+    /// Age of the oldest retained batch by the system DB's clock; `None` when nothing is retained.
+    pub oldest_age_secs: Option<u64>,
 }
 
 /// One running process.
@@ -142,11 +176,45 @@ mod tests {
                 active: true,
             }],
             paused: BTreeMap::new(),
+            pipelines: vec!["orders".into()],
+            blocked: Some(Blocked {
+                pipelines: vec!["orders".into()],
+                reasons: vec![crate::retention::LimitKind::Bytes],
+            }),
+            log: Some(LogSummary {
+                bytes: 10,
+                entries: 2,
+                oldest_age_secs: Some(3),
+            }),
         };
         let json = serde_json::to_string(&report).unwrap();
         assert_eq!(
             serde_json::from_str::<InstanceReport>(&json).unwrap(),
             report
         );
+    }
+
+    /// Reports written before plan 10 have no `pipelines`, `blocked` or `log`.
+    #[test]
+    fn old_report_reads_with_defaults() {
+        let json = serde_json::json!({
+            "readiness": crate::health::Readiness::new().report(),
+            "totals": Totals::default(),
+            "slots": [],
+            "paused": {},
+        });
+        let report: InstanceReport = serde_json::from_value(json).unwrap();
+        assert!(report.pipelines.is_empty());
+        assert_eq!((report.blocked, report.log), (None, None));
+    }
+
+    #[test]
+    fn stale_after_thirty_seconds() {
+        let now = 100_000_000;
+        assert!(
+            !is_stale(now, now - 30_000_000),
+            "exactly 30 s is not stale"
+        );
+        assert!(is_stale(now, now - 30_000_001));
     }
 }

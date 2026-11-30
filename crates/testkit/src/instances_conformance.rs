@@ -7,10 +7,12 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use uuid::Uuid;
+use walle_core::emit::Blocked;
 use walle_core::health::{ComponentStatus, ReadinessReport};
 use walle_core::instances::{
-    Instance, InstanceRegistry, InstanceReport, PipelineTotals, SlotReport, Totals,
+    Instance, InstanceRegistry, InstanceReport, LogSummary, PipelineTotals, SlotReport, Totals,
 };
+use walle_core::retention::LimitKind;
 
 /// An instance with every field set; `last_seen` is deliberately wrong (the registry stamps it).
 pub fn instance(id: u128) -> Instance {
@@ -37,6 +39,7 @@ pub fn instance(id: u128) -> Instance {
                         ready: false,
                     },
                 ],
+                blocked: None,
             },
             totals: Totals {
                 sources: BTreeMap::from([("main".into(), 9_007_199_254_740_993)]),
@@ -59,6 +62,16 @@ pub fn instance(id: u128) -> Instance {
                 active: true,
             }],
             paused: BTreeMap::from([("orders".into(), false)]),
+            pipelines: vec!["orders".into()],
+            blocked: Some(Blocked {
+                pipelines: vec!["orders".into()],
+                reasons: vec![LimitKind::Bytes, LimitKind::Age],
+            }),
+            log: Some(LogSummary {
+                bytes: 1 << 40,
+                entries: 12,
+                oldest_age_secs: Some(90),
+            }),
         },
     }
 }

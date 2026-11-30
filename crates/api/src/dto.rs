@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
+use walle_core::retention::{BacklogDiscard, BacklogLimits};
 
 /// Who manages a resource. Sources and pipelines come from the YAML config, so the API only
 /// reads them.
@@ -37,6 +38,19 @@ pub struct SourceStatus {
     #[schema(required = true)]
     pub slot_stats: Option<SlotStats>,
     pub rates: SourceRates,
+    /// Why its readers' appends are held, while they are (D7): the pipelines whose backlog is
+    /// full under `discard: block`; `null` otherwise.
+    #[schema(required = true)]
+    pub blocked: Option<BlockedView>,
+}
+
+/// Why appends are held: the pipelines whose backlog is full, and the limits reached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct BlockedView {
+    /// Pipeline ids, sorted.
+    pub pipelines: Vec<String>,
+    /// `max_messages`, `max_bytes` or `max_age`, sorted.
+    pub reasons: Vec<String>,
 }
 
 /// A replication slot, as its reader sampled it (D15). The API never connects to a source.
@@ -88,6 +102,8 @@ pub struct PipelineStatus {
     /// Every non-stale instance's worker of this pipeline.
     pub workers: Vec<ComponentState>,
     pub lag: LogLag,
+    /// The pipeline's backlog in the log against its limits (D12).
+    pub backlog: BacklogView,
     pub parked: ParkedSummary,
     pub rates: PipelineRates,
     pub paused: PauseView,
@@ -152,6 +168,143 @@ pub struct PartitionLag {
     pub committed: u64,
 }
 
+/// A pipeline's backlog in the log (what it has not consumed and the log still holds), against
+/// its limits.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct BacklogView {
+    /// Entries from its position to the end, over the partitions.
+    pub changes: u64,
+    /// The payload bytes of the batches holding them.
+    pub bytes: u64,
+    /// The age of the oldest, by the system DB's clock; `null` when the backlog is empty.
+    #[schema(required = true)]
+    pub oldest_age_secs: Option<f64>,
+    pub limits: LimitsView,
+    pub state: BacklogState,
+    /// Entries this pipeline has skipped under `discard: old`, all time.
+    pub discarded: u64,
+}
+
+/// A pipeline's effective backlog limits; `null` is no limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct LimitsView {
+    #[schema(required = true)]
+    pub max_messages: Option<u64>,
+    #[schema(required = true)]
+    pub max_bytes: Option<u64>,
+    #[schema(required = true)]
+    pub max_age_secs: Option<u64>,
+    /// `block` or `old`.
+    pub discard: String,
+}
+
+/// Where a backlog stands against its limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BacklogState {
+    /// Under every limit.
+    Ok,
+    /// At a limit under `discard: block`: every source stops reading.
+    Blocking,
+    /// At a limit under `discard: old`: the oldest changes are being discarded.
+    Discarding,
+}
+
+/// `GET /api/v1/log`: the internal log as a whole (D12).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LogStatus {
+    pub partitions: Vec<PartitionUsageView>,
+    /// Payload bytes of the retained batches, over the partitions.
+    pub bytes: u64,
+    /// Retained entries, over the partitions.
+    pub entries: u64,
+    /// The age of the oldest retained batch; `null` when nothing is retained.
+    #[schema(required = true)]
+    pub oldest_age_secs: Option<f64>,
+    /// What `walle.log_batches` takes in the system DB, indexes and TOAST included.
+    pub physical_bytes: u64,
+    /// Why readers' appends are held anywhere, while they are.
+    #[schema(required = true)]
+    pub blocked: Option<BlockedView>,
+    /// Consumer groups whose pipeline no running instance has.
+    pub orphans: Vec<OrphanView>,
+    /// Every consumer group in the log with its backlog, by group id, whether or not its
+    /// pipeline is configured anywhere.
+    pub groups: Vec<GroupBacklogView>,
+    pub retention: RetentionView,
+}
+
+/// One consumer group's backlog over every partition.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct GroupBacklogView {
+    pub group: String,
+    /// Entries past the group's position (`max(committed, floor)`), over the partitions.
+    pub entries: u64,
+    /// Payload bytes of those entries' batches.
+    pub bytes: u64,
+    /// The age of the oldest of those batches; `null` when the group is caught up.
+    #[schema(required = true)]
+    pub oldest_age_secs: Option<f64>,
+    /// Whether a running instance's config has this pipeline (for `walle log status`, the
+    /// local config counts too). An unconfigured group holds retention until it is forgotten
+    /// (after `log.orphan_grace`, or by `walle log forget-group`), and never blocks a reader.
+    pub configured: bool,
+}
+
+/// One log partition.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PartitionUsageView {
+    pub partition: u32,
+    /// The first retained offset.
+    pub start: u64,
+    /// The next offset to be written.
+    pub end: u64,
+    pub entries: u64,
+    pub bytes: u64,
+    #[schema(required = true)]
+    pub oldest_age_secs: Option<f64>,
+}
+
+/// A consumer group whose pipeline is not configured on any running instance (D4).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OrphanView {
+    pub group: String,
+    /// When it was first seen orphaned (RFC 3339, UTC).
+    pub first_seen: String,
+    /// When it is forgotten (RFC 3339, UTC); `null` when `log.orphan_grace` is `null`.
+    #[schema(required = true)]
+    pub forget_at: Option<String>,
+    /// Entries it still holds in the log.
+    pub entries: u64,
+    pub bytes: u64,
+}
+
+/// `log.retention`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RetentionView {
+    pub keep_secs: u64,
+    pub interval_secs: u64,
+}
+
+/// One range of entries a pipeline gave up (D10).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DiscardView {
+    /// Pass the last one as `after` for the next page.
+    pub seq: i64,
+    pub partition: u32,
+    /// The first discarded offset.
+    pub from: u64,
+    /// One past the last discarded offset.
+    pub to: u64,
+    pub entries: u64,
+    /// `floor_raised` (the janitor) or `skipped` (the worker).
+    pub kind: String,
+    /// The limit reached: `max_messages`, `max_bytes` or `max_age`.
+    pub reason: String,
+    /// When it was recorded (RFC 3339, UTC).
+    pub at: String,
+}
+
 /// The pipeline's parked changes, by status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct ParkedSummary {
@@ -187,16 +340,66 @@ pub struct PipelineRates {
     pub parked_per_sec: Option<f64>,
 }
 
-/// The text of the warning a paused pipeline carries (D19).
-pub const PAUSE_GROWTH_WARNING: &str = "the log has no size limit: while paused it grows in the \
-     system DB by the source's change rate, and the backlog is delivered on resume";
+/// The warning a paused pipeline carries (D19, D12), from its effective `limits`: what the
+/// growing backlog does when it reaches them.
+pub fn pause_growth_warning(limits: &BacklogLimits) -> String {
+    let mut reached = Vec::new();
+    if let Some(bytes) = limits.max_bytes {
+        reached.push(format!("{} (backlog.max_bytes)", format_bytes(bytes)));
+    }
+    if let Some(messages) = limits.max_messages {
+        reached.push(format!("{messages} messages (backlog.max_messages)"));
+    }
+    if let Some(age) = limits.max_age {
+        reached.push(format!(
+            "{} (backlog.max_age)",
+            humantime::format_duration(age)
+        ));
+    }
+    let head = "while paused the backlog grows by the source's change rate";
+    if reached.is_empty() {
+        return format!(
+            "{head}; it has no limit (backlog.max_messages, backlog.max_bytes and \
+             backlog.max_age are all null), so the log keeps growing in the system DB"
+        );
+    }
+    let reached = reached.join(" or ");
+    match limits.discard {
+        BacklogDiscard::Block => format!(
+            "{head}; at {reached} every source stops reading and the WAL is retained on the \
+             sources (discard: block)"
+        ),
+        BacklogDiscard::Old => format!(
+            "{head}; past {reached} the oldest changes are discarded and recorded (discard: old)"
+        ),
+    }
+}
+
+/// `bytes` in binary units: whole units without decimals (`10 GiB`), else one decimal.
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [(&str, u64); 4] = [
+        ("TiB", 1 << 40),
+        ("GiB", 1 << 30),
+        ("MiB", 1 << 20),
+        ("KiB", 1 << 10),
+    ];
+    for (name, unit) in UNITS {
+        if bytes >= unit {
+            return match bytes % unit {
+                0 => format!("{} {name}", bytes / unit),
+                _ => format!("{:.1} {name}", bytes as f64 / unit as f64),
+            };
+        }
+    }
+    format!("{bytes} B")
+}
 
 /// Whether the pipeline is paused: what was asked, and what each worker observes (D19).
 ///
 /// A pause stops the pipeline's workers only: its reader keeps streaming into the log, so the
-/// replication slot keeps advancing and the source is unaffected. The log has no size limit and
-/// `on_failure.limits` bounds parked changes only, which a paused worker never creates, so what
-/// a long pause costs is log growth in the system DB and a backlog to deliver on resume.
+/// replication slot keeps advancing until the pipeline's backlog reaches its limits
+/// (`backlog.*`, D6): then `discard: block` stops every source, and `discard: old` discards the
+/// oldest changes (`warnings` says which and at what size).
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PauseView {
     /// An operator asked for a pause.
@@ -214,7 +417,7 @@ pub struct PauseView {
     pub observed: Vec<ObservedPause>,
     /// What is waiting to be delivered, and how fast it grows.
     pub backlog: Backlog,
-    /// While paused: that the log grows without a limit until the resume.
+    /// While paused: what the backlog reaching its limits does ([`pause_growth_warning`]).
     pub warnings: Vec<String>,
 }
 
@@ -278,4 +481,60 @@ impl std::fmt::Debug for TokenSignIn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Logout {
     pub redirect: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn limits(discard: BacklogDiscard) -> BacklogLimits {
+        BacklogLimits {
+            max_messages: None,
+            max_bytes: Some(10 << 30),
+            max_age: None,
+            discard,
+        }
+    }
+
+    #[test]
+    fn pause_warning_names_the_limit_and_policy() {
+        assert_eq!(
+            pause_growth_warning(&limits(BacklogDiscard::Block)),
+            "while paused the backlog grows by the source's change rate; at 10 GiB \
+             (backlog.max_bytes) every source stops reading and the WAL is retained on the \
+             sources (discard: block)"
+        );
+        let old = BacklogLimits {
+            max_bytes: Some(1 << 30),
+            ..limits(BacklogDiscard::Old)
+        };
+        assert_eq!(
+            pause_growth_warning(&old),
+            "while paused the backlog grows by the source's change rate; past 1 GiB \
+             (backlog.max_bytes) the oldest changes are discarded and recorded (discard: old)"
+        );
+    }
+
+    #[test]
+    fn pause_warning_lists_every_limit_and_handles_none() {
+        let all = BacklogLimits {
+            max_messages: Some(1000),
+            max_bytes: Some(1536 << 20),
+            max_age: Some(Duration::from_secs(3600)),
+            discard: BacklogDiscard::Block,
+        };
+        assert_eq!(
+            pause_growth_warning(&all),
+            "while paused the backlog grows by the source's change rate; at 1.5 GiB \
+             (backlog.max_bytes) or 1000 messages (backlog.max_messages) or 1h \
+             (backlog.max_age) every source stops reading and the WAL is retained on the \
+             sources (discard: block)"
+        );
+        let none = BacklogLimits::default();
+        let text = pause_growth_warning(&none);
+        assert!(text.contains("has no limit"), "{text}");
+        assert!(!text.contains("discard:"), "{text}");
+    }
 }

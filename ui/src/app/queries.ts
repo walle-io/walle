@@ -36,3 +36,10 @@ export const pipelineQuery = (id: string) =>
     retry: (count, error) =>
       !(error instanceof ApiProblem && error.status < 500) && count < 2,
   });
+
+/** The internal log as a whole: size, retention, blocked state and orphans, polled every 5 s (D20). */
+export const logQuery = queryOptions({
+  queryKey: ["log"],
+  queryFn: async () => unwrap(await api.GET("/api/v1/log")),
+  refetchInterval: 5000,
+});

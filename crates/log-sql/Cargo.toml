@@ -15,7 +15,7 @@ sqlx.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["std"] }
 walle-core.workspace = true
 # `walle.sessions` (`PgSessions`): the maintained Postgres session store, with an update-only save.
 tower-sessions-core.workspace = true

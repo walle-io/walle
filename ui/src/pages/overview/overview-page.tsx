@@ -3,6 +3,7 @@ import { Database, Workflow } from "lucide-react";
 import { useEffect } from "react";
 import {
   instancesQuery,
+  logQuery,
   pipelinesQuery,
   sourcesQuery,
 } from "../../app/queries";
@@ -11,6 +12,7 @@ import { EmptyState } from "../../components/ui/empty-state";
 import { Skeleton } from "../../components/ui/skeleton";
 import { Table, TBody, THead, Th, Tr } from "../../components/ui/table";
 import { InstancesPanel } from "./instances-panel";
+import { LogCard } from "./log-card";
 import { PipelineRow } from "./pipeline-row";
 import { SourceCard } from "./source-card";
 import { pruneRateHistory } from "./use-rate-history";
@@ -127,12 +129,25 @@ function InstancesSection() {
   ) : null;
 }
 
+function LogSection() {
+  const q = useQuery(logQuery);
+  if (q.data) {
+    return <LogCard log={q.data} />;
+  }
+  return q.isError ? (
+    <Card title="Log">
+      <Failed what="the log" />
+    </Card>
+  ) : null;
+}
+
 /** The landing page: pipelines with lag and throughput, sources, and the running instances. */
 export function OverviewPage() {
   return (
     <div className="flex flex-col gap-6">
       <h1 className="text-2xl font-semibold">Overview</h1>
       <PipelinesSection />
+      <LogSection />
       <SourcesSection />
       <InstancesSection />
     </div>

@@ -9,7 +9,8 @@ use tokio_util::sync::CancellationToken;
 use walle_core::Change;
 use walle_core::health::ReadyFlag;
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore, Offset, OffsetRange, WriterLease,
+    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset, OffsetRange,
+    WriterLease,
 };
 use walle_core::sink::{BatchOutcome, Sink};
 use walle_testkit::{MemoryLog, MemoryParking, MemorySchemaRegistry};
@@ -93,6 +94,27 @@ impl LogStore for GatedLog {
         } else {
             Err(LogError::Backend("log unavailable".into()))
         }
+    }
+
+    async fn join(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        if self.released.load(Ordering::SeqCst) {
+            self.inner.join(group, lease, partition).await
+        } else {
+            Err(LogError::Backend("log unavailable".into()))
+        }
+    }
+
+    async fn floor(
+        &self,
+        group: &ConsumerGroup,
+        partition: u32,
+    ) -> Result<Option<Floor>, LogError> {
+        self.inner.floor(group, partition).await
     }
 }
 

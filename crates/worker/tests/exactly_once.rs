@@ -13,12 +13,14 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, LogEntry, LogError, LogStore, Offset, OffsetRange, WriterLease,
+    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset, OffsetRange,
+    WriterLease,
 };
 use walle_core::parking::{
     Blocking, ErrorInfo, ErrorKind, NewParked, ParkError, Parked, ParkedFilter, ParkedId,
     ParkedStats, ParkedStatus, ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
 };
+use walle_core::retention::LogRetention as _;
 use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
 use walle_core::sink::{
     DeliveryGuarantee, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
@@ -458,6 +460,75 @@ async fn eos_missing_sink_offsets_falls_back_to_walle() {
     assert_eq!(text.matches("starting at walle's offset").count(), 1);
 }
 
+/// A log whose [0, 5) another pipeline let retention trim: `[5, 10)` in two batches.
+async fn trimmed_log() -> Arc<MemoryLog> {
+    let log = Arc::new(MemoryLog::new(1));
+    fill(log.as_ref(), &[1, 2, 3, 4, 5]).await;
+    fill(log.as_ref(), &[6, 7, 8, 9, 10]).await;
+    let other = ConsumerGroup("other".into());
+    log.commit(&other, &lease(), 0, Offset(5)).await.unwrap();
+    let trimmed = log.trim(0, Duration::ZERO, 100).await.unwrap().unwrap();
+    assert_eq!(trimmed.start, Offset(5));
+    log
+}
+
+/// D5: a group with no committed offset joins at the log start, which is *W*; with no *K* the
+/// worker starts there, without the "no committed offsets" warning meant for existing groups.
+#[tokio::test]
+async fn eos_fresh_pipeline_joins_at_log_start() {
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let log = trimmed_log().await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    let probe = Probe::new(sink.clone(), log.clone());
+    let (shutdown, handle) = spawn(eos_worker(
+        log.clone(),
+        Arc::new(MemoryParking::new()),
+        probe.clone(),
+        config(),
+    ));
+    wait_committed(log.as_ref(), &sink, 10).await;
+    stop(shutdown, handle).await;
+
+    assert_eq!(visible_lsns(&sink), vec![5, 6, 7, 8, 9]);
+    assert_eq!(probe.writes()[0].walle, Some(Offset(5)));
+    assert_eq!(probe.writes()[0].commit, commit(10, 1));
+    let text = logs.text();
+    assert!(!text.contains("no committed offsets"), "{text}");
+}
+
+/// A sink *K* below the joined *W* (the log start) is still a divergence.
+#[tokio::test]
+async fn eos_sink_behind_joined_log_start_diverges() {
+    let log = trimmed_log().await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.set_committed(0, Some(commit(2, 1)));
+    let (_shutdown, handle) = spawn(eos_worker(
+        log.clone(),
+        Arc::new(MemoryParking::new()),
+        sink.clone(),
+        config(),
+    ));
+    match stopped_with(handle).await {
+        WorkerError::SinkDiverged { partition, detail } => {
+            assert_eq!(partition, 0);
+            assert!(
+                detail.starts_with("the sink has offset 2, walle has committed 5"),
+                "{detail}"
+            );
+        }
+        other => panic!("expected SinkDiverged, got {other:?}"),
+    }
+    assert!(sink.writes().is_empty());
+}
+
 #[tokio::test]
 async fn eos_worker_restart_mid_batch_delivers_once() {
     let log = Arc::new(MemoryLog::new(1));
@@ -871,6 +942,23 @@ impl LogStore for FlakyLog {
         partition: u32,
     ) -> Result<Option<Offset>, LogError> {
         self.inner.committed(group, partition).await
+    }
+
+    async fn join(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        self.inner.join(group, lease, partition).await
+    }
+
+    async fn floor(
+        &self,
+        group: &ConsumerGroup,
+        partition: u32,
+    ) -> Result<Option<Floor>, LogError> {
+        self.inner.floor(group, partition).await
     }
 }
 

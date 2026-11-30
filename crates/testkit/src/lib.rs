@@ -1,4 +1,4 @@
-//! Shared test fixtures and conformance suites. Every `LogStore`, `ParkingStore`, `BackfillStore`,
+//! Shared test fixtures and conformance suites. Every `LogStore`, `LogRetention`, `ParkingStore`, `BackfillStore`,
 //! `AuditStore`, `InstanceRegistry`, `ControlStore`, `SchemaRegistry` and `Sink` backend runs these.
 
 pub mod audit_conformance;
@@ -26,7 +26,8 @@ pub mod parking_conformance;
 #[cfg(feature = "pg")]
 pub mod pg;
 #[cfg(any(feature = "pg", feature = "kafka", feature = "dex", feature = "nats"))]
-pub(crate) mod ports;
+pub mod ports;
+pub mod retention_conformance;
 pub mod schema_conformance;
 pub mod sink_conformance;
 #[cfg(any(feature = "kafka", feature = "nats"))]

@@ -21,6 +21,7 @@ use walle_source_postgres::SlotStatsHandle;
 use walle_telemetry::TotalsReader;
 
 use crate::config::Config;
+use crate::janitor::JanitorReport;
 
 /// How often the row is written.
 pub const INTERVAL: Duration = Duration::from_secs(5);
@@ -47,6 +48,9 @@ pub fn instance(config: &Config, id: Uuid, roles: Vec<String>) -> Result<Instanc
             totals: Totals::default(),
             slots: Vec::new(),
             paused: BTreeMap::new(),
+            pipelines: config.pipelines.iter().map(|p| p.id.clone()).collect(),
+            blocked: None,
+            log: None,
         },
     })
 }
@@ -97,7 +101,9 @@ fn unix_micros() -> i64 {
 pub type PausedReader = Option<watch::Receiver<BTreeMap<String, bool>>>;
 
 /// Writes `instance` to `registry` at once and then every `interval`, each time with the current
-/// readiness, totals, slot stats and `paused` states, until `shutdown` fires; then removes it.
+/// readiness, totals, slot stats and `paused` states, why its readers are blocked (from
+/// `readiness`) and the log as its `janitor` last measured it, until `shutdown` fires; then
+/// removes it. The `pipelines` of `instance`'s report are kept as given.
 /// A change of `paused` is written at once, without waiting for the next tick, so the status
 /// shows a pause applied as soon as the workers' gates have it.
 #[allow(clippy::too_many_arguments)]
@@ -108,6 +114,7 @@ pub fn spawn(
     totals: TotalsReader,
     slots: SlotStatsHandle,
     mut paused: PausedReader,
+    janitor: Option<watch::Receiver<JanitorReport>>,
     interval: Duration,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
@@ -121,14 +128,18 @@ pub fn spawn(
                 _ = ticker.tick() => {}
                 () = paused_changed(&mut paused) => {}
             }
+            let ready = readiness.report();
             instance.report = InstanceReport {
-                readiness: readiness.report(),
+                blocked: ready.blocked.clone(),
+                readiness: ready,
                 totals: totals.totals(),
                 slots: slots.reports(),
                 paused: paused
                     .as_mut()
                     .map(|p| p.borrow_and_update().clone())
                     .unwrap_or_default(),
+                pipelines: std::mem::take(&mut instance.report.pipelines),
+                log: janitor.as_ref().and_then(|j| j.borrow().log_summary()),
             };
             // Not cancelled by `shutdown`: an upsert landing after the removal below would
             // leave a row behind. Bounded by `interval` instead.
@@ -239,6 +250,7 @@ mod tests {
             TotalsReader::default(),
             SlotStatsHandle::new(),
             Some(paused.subscribe()),
+            None,
             INTERVAL,
             shutdown.clone(),
         );
@@ -273,6 +285,13 @@ mod tests {
             first[0].report.paused,
             BTreeMap::from([("orders".into(), false)])
         );
+        assert_eq!(
+            first[0].report.pipelines,
+            ["orders"],
+            "its config's pipelines"
+        );
+        assert_eq!(first[0].report.blocked, None);
+        assert_eq!(first[0].report.log, None, "no janitor");
         assert!(first[0].report.readiness.starting);
         assert!(!first[0].report.readiness.ready);
 
@@ -293,6 +312,68 @@ mod tests {
         assert!(running.registry.beats.load(Ordering::SeqCst) >= 3);
         running.shutdown.cancel();
         running.task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_the_block_and_the_janitors_log() {
+        use walle_core::emit::{AppendGate, Blocked};
+        use walle_core::instances::LogSummary;
+        use walle_core::log::Offset;
+        use walle_core::retention::{LimitKind, LogUsage, PartitionUsage};
+
+        let registry = Arc::new(Counting::default());
+        let readiness = Readiness::new();
+        let (gate_tx, gate) = AppendGate::channel();
+        readiness.watch_blocked(gate);
+        let blocked = Blocked {
+            pipelines: vec!["orders".into()],
+            reasons: vec![LimitKind::Bytes],
+        };
+        gate_tx.send_replace(Some(blocked.clone()));
+        let report = JanitorReport {
+            usage: Some(LogUsage {
+                now: 50_000_000,
+                partitions: vec![PartitionUsage {
+                    partition: 0,
+                    start: Offset(2),
+                    end: Offset(9),
+                    bytes: 70,
+                    oldest: Some(20_000_000),
+                }],
+                groups: Vec::new(),
+            }),
+            blocked: Some(blocked.clone()),
+            ..JanitorReport::default()
+        };
+        let (_janitor_tx, janitor) = watch::channel(report);
+        let shutdown = CancellationToken::new();
+        let task = spawn(
+            registry.clone(),
+            instance(&config(), Uuid::from_u128(9), vec!["reader".into()]).unwrap(),
+            readiness,
+            TotalsReader::default(),
+            SlotStatsHandle::new(),
+            None,
+            Some(janitor),
+            INTERVAL,
+            shutdown.clone(),
+        );
+        settle().await;
+        let listed = registry.list().await.unwrap().instances;
+        let report = &listed[0].report;
+        assert_eq!(report.blocked, Some(blocked.clone()));
+        assert_eq!(report.readiness.blocked, Some(blocked));
+        assert_eq!(
+            report.log,
+            Some(LogSummary {
+                bytes: 70,
+                entries: 7,
+                oldest_age_secs: Some(30),
+            })
+        );
+        assert_eq!(report.pipelines, ["orders"]);
+        shutdown.cancel();
+        task.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

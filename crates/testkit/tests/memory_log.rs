@@ -125,6 +125,46 @@ async fn dedupe_is_per_partition() {
     c::dedupe_is_per_partition(async |n| MemoryLog::new(n)).await;
 }
 
+#[tokio::test]
+async fn join_returns_existing_commit() {
+    c::join_returns_existing_commit(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn join_fresh_group_on_untrimmed_log_starts_at_zero() {
+    c::join_fresh_group_on_untrimmed_log_starts_at_zero(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn join_is_fenced_like_commit() {
+    c::join_is_fenced_like_commit(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn floor_is_none_until_raised() {
+    c::floor_is_none_until_raised(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn join_fresh_group_starts_at_log_start() {
+    c::join_fresh_group_starts_at_log_start(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn read_below_start_is_truncated() {
+    c::read_below_start_is_truncated(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn read_of_fully_trimmed_partition_is_truncated() {
+    c::read_of_fully_trimmed_partition_is_truncated(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn run_trimmed() {
+    c::run_trimmed(async |n| MemoryLog::new(n)).await;
+}
+
 #[test]
 #[should_panic(expected = "at least one partition")]
 fn memory_log_rejects_zero_partitions() {

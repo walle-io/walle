@@ -7,14 +7,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{Connection, PgConnection};
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use walle_core::log::LogStore;
 use walle_core::migrations::MigrationError;
 use walle_log_sql::migrations::{apply, status};
 use walle_log_sql::{PgLog, PgLogPools};
 use walle_testkit::pg::PgContainer;
 
 const WAIT: Duration = Duration::from_secs(60);
-const KNOWN: usize = 14;
+const KNOWN: usize = 15;
 const FUTURE: i64 = 99_991_231_000_000;
 
 static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
@@ -228,4 +229,196 @@ async fn lock_wait_is_bounded() {
     // Once the lock is free, apply goes through.
     holder.close().await.expect("release");
     assert!(apply(&url, WAIT).await.expect("apply").is_current());
+}
+
+/// Apply walle's migrations up to and including `version` only, as an older binary would have.
+async fn migrate_to(url: &str, version: i64) {
+    let mut conn = PgConnection::connect(url).await.expect("connect");
+    sqlx::raw_sql("CREATE SCHEMA IF NOT EXISTS walle; SET search_path = walle")
+        .execute(&mut conn)
+        .await
+        .expect("schema");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let migrator = sqlx::migrate::Migrator::new(dir).await.expect("migrations");
+    migrator.run_to(version, &mut conn).await.expect("migrate");
+    conn.close().await.expect("close");
+}
+
+async fn applied_versions(conn: &mut PgConnection) -> Vec<i64> {
+    sqlx::query_scalar("SELECT version FROM walle._sqlx_migrations ORDER BY version")
+        .fetch_all(conn)
+        .await
+        .expect("versions")
+}
+
+/// 0015 backfills each batch's `start_byte` as the running payload byte sum of its partition, the
+/// heads' `next_byte` as the total, and one `log_starts` row per head at its lowest batch (or its
+/// head when it has none).
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn migration_backfills_start_byte() {
+    let pg = PgContainer::start().await;
+    let url = fresh_db(&pg).await;
+    migrate_to(&url, 14).await;
+    let mut conn = PgConnection::connect(&url).await.expect("connect");
+    assert_eq!(
+        applied_versions(&mut conn).await,
+        (1..=14).collect::<Vec<_>>()
+    );
+
+    // Partitions 0..3 with 5 batches of 2 entries each (partition 2's begin at offset 10), and
+    // partition 3 with none.
+    sqlx::query("INSERT INTO walle.log_meta (partitions) VALUES (4)")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let length = |p: i64, i: i64| 3 + 7 * p + 11 * i;
+    let first = |p: i64| if p == 2 { 10 } else { 0 };
+    for p in 0..3i64 {
+        for i in 0..5i64 {
+            let start = first(p) + 2 * i;
+            sqlx::query(
+                "INSERT INTO walle.log_batches (partition, start_offset, end_offset, payload) \
+                 VALUES ($1, $2, $3, convert_to(repeat('x', $4), 'UTF8'))",
+            )
+            .bind(p as i32)
+            .bind(start)
+            .bind(start + 2)
+            .bind(length(p, i) as i32)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        sqlx::query("INSERT INTO walle.log_heads (partition, next_offset) VALUES ($1, $2)")
+            .bind(p as i32)
+            .bind(first(p) + 10)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO walle.log_heads (partition, next_offset) VALUES (3, 7)")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    assert!(apply(&url, WAIT).await.expect("apply 0015").is_current());
+    assert_eq!(
+        applied_versions(&mut conn).await,
+        (1..=15).collect::<Vec<_>>()
+    );
+
+    let batches: Vec<(i32, i64, i64)> = sqlx::query_as(
+        "SELECT partition, start_offset, start_byte FROM walle.log_batches \
+         ORDER BY partition, start_offset",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let mut expected = Vec::new();
+    let mut totals = Vec::new();
+    for p in 0..3i64 {
+        let mut running = 0;
+        for i in 0..5i64 {
+            expected.push((p as i32, first(p) + 2 * i, running));
+            running += length(p, i);
+        }
+        totals.push((p as i32, running));
+    }
+    totals.push((3, 0));
+    assert_eq!(batches, expected);
+    let heads: Vec<(i32, i64)> =
+        sqlx::query_as("SELECT partition, next_byte FROM walle.log_heads ORDER BY 1")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(heads, totals);
+    let starts: Vec<(i32, i64)> =
+        sqlx::query_as("SELECT partition, start_offset FROM walle.log_starts ORDER BY 1")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(starts, vec![(0, 0), (1, 0), (2, 10), (3, 7)]);
+    let nullable: String = sqlx::query_scalar(
+        "SELECT is_nullable FROM information_schema.columns \
+         WHERE table_schema = 'walle' AND table_name = 'log_batches' AND column_name = 'start_byte'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(nullable, "NO");
+
+    // The migrated log opens and keeps counting where the backfill stopped.
+    let log = PgLog::connect(&url, 4)
+        .await
+        .expect("open the migrated log");
+    let range = log
+        .append(
+            &walle_core::log::WriterLease {
+                writer: "reader:src".into(),
+                epoch: 1,
+            },
+            3,
+            vec![walle_testkit::change("src", 1, 1)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(range.start, walle_core::log::Offset(7));
+    let (start_byte, next_byte, length): (i64, i64, i64) = sqlx::query_as(
+        "SELECT b.start_byte, h.next_byte, octet_length(b.payload)::bigint \
+         FROM walle.log_batches b JOIN walle.log_heads h USING (partition) WHERE partition = 3",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!((start_byte, next_byte), (0, length));
+}
+
+/// 0015 on a database with an empty log (or none at all) creates its tables and seeds nothing
+/// extra; opening a log afterwards seeds `log_starts`.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn migration_0015_on_empty_log() {
+    let pg = PgContainer::start().await;
+    let url = fresh_db(&pg).await;
+    migrate_to(&url, 14).await;
+    assert!(apply(&url, WAIT).await.expect("apply 0015").is_current());
+    let mut conn = PgConnection::connect(&url).await.expect("connect");
+    for table in ["log_starts", "log_floors", "log_orphans", "log_discards"] {
+        let rows: i64 =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM walle.{table}")))
+                .fetch_one(&mut conn)
+                .await
+                .unwrap_or_else(|e| panic!("{table}: {e}"));
+        assert_eq!(rows, 0, "{table}");
+    }
+    let options: Vec<String> = sqlx::query_scalar(
+        "SELECT unnest(reloptions) FROM pg_class WHERE oid = 'walle.log_batches'::regclass",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    for option in [
+        "autovacuum_vacuum_scale_factor=0",
+        "autovacuum_vacuum_threshold=1000",
+        "autovacuum_vacuum_cost_delay=0",
+    ] {
+        assert!(options.iter().any(|o| o == option), "{options:?}");
+    }
+    let toast: Vec<String> = sqlx::query_scalar(
+        "SELECT unnest(t.reloptions) FROM pg_class c JOIN pg_class t ON t.oid = c.reltoastrelid \
+         WHERE c.oid = 'walle.log_batches'::regclass",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(toast.len(), 3, "{toast:?}");
+
+    let log = PgLog::connect(&url, 3).await.expect("open");
+    let starts: Vec<(i32, i64)> =
+        sqlx::query_as("SELECT partition, start_offset FROM walle.log_starts ORDER BY 1")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(starts, vec![(0, 0), (1, 0), (2, 0)]);
+    drop(log);
 }

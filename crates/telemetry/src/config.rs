@@ -73,7 +73,8 @@ impl TelemetryConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// `Debug` shows the endpoint without its userinfo and query (they can hold credentials).
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtlpConfig {
     pub endpoint: String,
@@ -82,6 +83,33 @@ pub struct OtlpConfig {
     /// Metrics push interval.
     #[serde(default = "default_export_interval", deserialize_with = "duration")]
     pub export_interval: Duration,
+}
+
+impl std::fmt::Debug for OtlpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OtlpConfig")
+            .field("endpoint", &redact_endpoint(&self.endpoint))
+            .field("protocol", &self.protocol)
+            .field("export_interval", &self.export_interval)
+            .finish()
+    }
+}
+
+/// `endpoint` as scheme, host, port and path: no userinfo, query or fragment, all of which can
+/// carry a credential. (The binary's `redact::redact_url` keeps the user name and `sslmode`, and
+/// depends on this crate, so it cannot be used here.)
+///
+/// Userinfo is cut before any other parsing: everything up to the last `@` is dropped, so a
+/// password holding an unencoded `/`, `?` or `#` never shows. (An `@` in a path or query loses
+/// the text before it too; this is a display, and losing text beats leaking a secret.)
+fn redact_endpoint(endpoint: &str) -> String {
+    let (scheme, rest) = endpoint.split_once("://").unwrap_or(("", endpoint));
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, after)| after);
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    match scheme.is_empty() {
+        true => rest.to_owned(),
+        false => format!("{scheme}://{rest}"),
+    }
 }
 
 /// OTLP transport.
@@ -123,4 +151,50 @@ fn default_export_interval() -> Duration {
 fn duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
     let text = String::deserialize(deserializer)?;
     humantime::parse_duration(&text).map_err(serde::de::Error::custom)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn otlp_debug_hides_credentials() {
+        let otlp = OtlpConfig {
+            endpoint: "https://u:pw@c:4317/v1?token=x#frag".into(),
+            protocol: OtlpProtocol::Grpc,
+            export_interval: Duration::from_secs(10),
+        };
+        let shown = format!("{otlp:?}");
+        assert!(!shown.contains("pw"), "{shown}");
+        assert!(!shown.contains("token=x"), "{shown}");
+        assert!(!shown.contains("u:"), "{shown}");
+        assert!(shown.contains("https://c:4317/v1"), "{shown}");
+        // A whole telemetry block is covered through its derive.
+        let config = TelemetryConfig {
+            otlp: Some(otlp),
+            ..TelemetryConfig::default()
+        };
+        assert!(!format!("{config:?}").contains("pw"));
+    }
+
+    #[test]
+    fn redact_endpoint_never_shows_userinfo() {
+        let cases = [
+            ("https://u:p/w@h", "https://h"),
+            ("https://u:p?x@h", "https://h"),
+            ("https://u:p#x@h:4317/v1", "https://h:4317/v1"),
+            ("https://u:p@w@h/v1?q=1", "https://h/v1"),
+            ("https://h:4317/v1/traces", "https://h:4317/v1/traces"),
+            ("http://h:4318", "http://h:4318"),
+            ("https://u:pw@c:4317/v1?token=x#frag", "https://c:4317/v1"),
+            ("h:4317/v1?token=x", "h:4317/v1"),
+        ];
+        for (input, want) in cases {
+            let shown = redact_endpoint(input);
+            assert_eq!(shown, want, "{input}");
+            for secret in ["u:", ":p", "pw", "token"] {
+                assert!(!shown.contains(secret), "{input} -> {shown}");
+            }
+        }
+    }
 }

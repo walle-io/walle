@@ -9,6 +9,7 @@ import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import { formatNumber } from "../../components/ui/format";
 import { RoleGate } from "../../components/ui/role-gate";
 import { useToast } from "../../components/ui/toast";
+import { describeLimits } from "./backlog-panel";
 
 type PipelineStatus = components["schemas"]["PipelineStatus"];
 type PauseView = components["schemas"]["PauseView"];
@@ -164,9 +165,9 @@ export function PauseControl({ pipeline }: { pipeline: PipelineStatus }) {
         title={`Pause ${id}?`}
       >
         <p className="text-muted text-sm">
-          The log has no size limit: while paused it grows in the system DB by
-          the source's change rate, and the whole backlog is delivered on
-          resume. Watch the system DB's disk during a long pause.
+          While paused the backlog grows by the source's change rate, and all of
+          it is delivered on resume. Backlog limits:{" "}
+          {describeLimits(pipeline.backlog.limits)}.
         </p>
         <div className="flex flex-col gap-1.5">
           <label className="text-sm" htmlFor={reasonId}>

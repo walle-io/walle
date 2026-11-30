@@ -65,6 +65,8 @@ pub struct DexHandle {
     /// `http://127.0.0.1:<port>/dex`.
     pub issuer: String,
     pub container: ContainerAsync<GenericImage>,
+    /// Keeps the cross-process lock on the host port until Dex is gone.
+    _lease: crate::ports::PortLease,
 }
 
 /// Dex's config: `issuer`, the users, and the static client allowed to return to
@@ -110,8 +112,9 @@ staticPasswords:
 pub async fn start(redirect_url: &str, users: &[DexUser]) -> DexHandle {
     let mut failures = Vec::new();
     for attempt in 1..=ATTEMPTS {
-        let port = crate::ports::free_port();
-        match try_start(port, redirect_url, users).await {
+        let lease = crate::ports::free_port();
+        let port = lease.port();
+        match try_start(lease, redirect_url, users).await {
             Ok(dex) => return dex,
             Err(reason) => {
                 eprintln!(
@@ -127,7 +130,12 @@ pub async fn start(redirect_url: &str, users: &[DexUser]) -> DexHandle {
     );
 }
 
-async fn try_start(port: u16, redirect_url: &str, users: &[DexUser]) -> Result<DexHandle, String> {
+async fn try_start(
+    lease: crate::ports::PortLease,
+    redirect_url: &str,
+    users: &[DexUser],
+) -> Result<DexHandle, String> {
+    let port = lease.port();
     let issuer = format!("http://127.0.0.1:{port}/dex");
     let (name, tag) = IMAGE.split_once(':').expect("IMAGE is name:tag@digest");
     let label = crate::labelled::start_label();
@@ -157,7 +165,11 @@ async fn try_start(port: u16, redirect_url: &str, users: &[DexUser]) -> Result<D
             panic!("start dex: {e}");
         }
     };
-    let dex = DexHandle { issuer, container };
+    let dex = DexHandle {
+        issuer,
+        container,
+        _lease: lease,
+    };
     wait_for_discovery(&dex.issuer).await?;
     Ok(dex)
 }

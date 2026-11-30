@@ -206,6 +206,8 @@ pub struct NatsContainer {
     dir: Option<PathBuf>,
     tls_files: Option<TlsFiles>,
     creds_file: Option<PathBuf>,
+    /// Keeps the cross-process lock on `port` until the container is gone.
+    _lease: crate::ports::PortLease,
 }
 
 impl Drop for NatsContainer {
@@ -231,7 +233,8 @@ impl NatsContainer {
     /// If Docker is unavailable or the server does not come up.
     pub async fn start_with(config: NatsServerConfig) -> NatsContainer {
         let version = std::env::var("WALLE_TEST_NATS").unwrap_or_else(|_| "2.15.3-alpine".into());
-        let port = crate::ports::free_port();
+        let lease = crate::ports::free_port();
+        let port = lease.port();
         let label = crate::labelled::start_label();
         let mut request = GenericImage::new("nats", version.as_str())
             .with_entrypoint("sh")
@@ -301,6 +304,7 @@ impl NatsContainer {
             dir,
             tls_files,
             creds_file,
+            _lease: lease,
         };
         nats.supervised().wait_until_answering(Waiting::Start).await;
         nats

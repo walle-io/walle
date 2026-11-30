@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::Change;
+use crate::retention::LimitKind;
 
 /// Position of a change within one log partition. Contiguous, starting at 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -44,6 +45,15 @@ pub struct ConsumerLease {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ConsumerGroup(pub String);
 
+/// A `discard: old` floor of one group in one partition (see [`LogStore::floor`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Floor {
+    /// The group's entries below it may be deleted.
+    pub offset: Offset,
+    /// The limit whose excess raised it last.
+    pub reason: LimitKind,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogEntry {
     pub offset: Offset,
@@ -77,6 +87,14 @@ pub enum LogError {
     NoSuchPartition(u32),
     #[error("offset {offset} unavailable in partition {partition}")]
     OffsetOutOfRange { partition: u32, offset: u64 },
+    /// A read from below the partition's log start, the first offset retention kept: the entries
+    /// before `start` were deleted.
+    #[error("offset {offset} of partition {partition} was trimmed; the log starts at {start}")]
+    Truncated {
+        partition: u32,
+        offset: u64,
+        start: u64,
+    },
     /// An earlier append of this writer failed, so this one was not run: appends must stay in
     /// order. Transient: re-emit after the emitter is reset (see `emit::Emitter`).
     #[error("an earlier append of writer {writer} failed; re-emit after reset")]
@@ -165,6 +183,11 @@ pub trait LogStore: Send + Sync {
     ) -> Result<OffsetRange, LogError>;
 
     /// Up to `max` entries starting at `from`. `from == end` → empty; `from > end` → `OffsetOutOfRange`.
+    ///
+    /// Retention deletes entries from the front of a partition: the *log start* is the first
+    /// retained offset (`end` when nothing is retained). `from` below it, with `from < end` and
+    /// `max > 0`, → `Truncated`, whose `start` is the log start the read saw (or a later one).
+    /// `from == start` is fine. A read with `max == 0` returns empty without checking the start.
     async fn read(
         &self,
         partition: u32,
@@ -203,6 +226,26 @@ pub trait LogStore: Send + Sync {
         group: &ConsumerGroup,
         partition: u32,
     ) -> Result<Option<Offset>, LogError>;
+
+    /// Where `group` starts consuming `partition`: its committed offset, or, for a group with
+    /// none, the partition's log start, committed for it (with `lease`) atomically with reading
+    /// the start, so retention cannot delete what the join chose. Returns that offset.
+    ///
+    /// Fenced like [`commit`](Self::commit): unknown partition → `NoSuchPartition`;
+    /// `lease.epoch` below the highest seen for `(group, partition)` → `ConsumerFenced`. Joining a
+    /// group that has committed changes nothing (its epoch is not recorded).
+    async fn join(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError>;
+
+    /// The floor retention's `discard: old` raised for `group` in `partition`: the group's
+    /// entries below it may be deleted although it has not committed past them, with the limit
+    /// that raised it last. `None` until one is raised.
+    async fn floor(&self, group: &ConsumerGroup, partition: u32)
+    -> Result<Option<Floor>, LogError>;
 }
 
 /// How often a log backend warns, per `(writer, partition)`, that an append skipped changes as

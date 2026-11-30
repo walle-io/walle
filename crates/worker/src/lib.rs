@@ -49,6 +49,7 @@ use walle_core::control::PauseGate;
 use walle_core::health::ReadyFlag;
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore};
 use walle_core::parking::{ParkError, ParkingStore};
+use walle_core::retention::LogRetention;
 use walle_core::schema::SchemaRegistry;
 use walle_core::sink::{DeliveryGuarantee, Sink, TransactionalSink};
 use walle_telemetry::WorkerMetrics;
@@ -146,6 +147,21 @@ pub enum WorkerError {
     /// The delivery guarantee does not match the kind of sink the worker was built with.
     #[error("worker misconfigured: {0}")]
     Misconfigured(String),
+    /// The worker's next offset was trimmed (the log starts at `start`) and no `discard: old`
+    /// floor of its group explains it: retention deleted entries the pipeline still needed.
+    /// Forgetting the group while the pipeline runs (`walle log forget-group`, or the automatic
+    /// forget of an orphan) does this; otherwise it is a bug. Never skipped silently.
+    #[error(
+        "offset {offset} of partition {partition} was trimmed while this pipeline still needed \
+         it (the log starts at {start}); its consumer group was forgotten while it ran (`walle \
+         log forget-group`, or the automatic forget of an orphaned group), or this is a bug, \
+         please report it"
+    )]
+    LogTruncated {
+        partition: u32,
+        offset: u64,
+        start: u64,
+    },
 }
 
 /// The sink a worker delivers to: a plain sink (`at_least_once`, `at_most_once`) or a
@@ -201,6 +217,7 @@ pub struct Worker {
     metrics: WorkerMetrics,
     readiness: ReadyFlag,
     pause: PauseGate,
+    retention: Option<Arc<dyn LogRetention>>,
 }
 
 impl Worker {
@@ -253,6 +270,7 @@ impl Worker {
             metrics: WorkerMetrics::new(&NoopMeterProvider::new().meter("walle")),
             readiness: ReadyFlag::detached(),
             pause: PauseGate::never(),
+            retention: None,
         }
     }
 
@@ -279,6 +297,15 @@ impl Worker {
     /// or `shutdown`.
     pub fn with_pause(mut self, gate: PauseGate) -> Self {
         self.pause = gate;
+        self
+    }
+
+    /// Record skips to a `discard: old` floor in `retention` (D9, D10): its
+    /// [`LogRetention::record_skip`] writes the exact range a partition skipped. Without it (the
+    /// default, for logs nothing trims) a partition whose next offset was trimmed stops, even
+    /// below a floor, as it could not record the skip.
+    pub fn with_retention(mut self, retention: Arc<dyn LogRetention>) -> Self {
+        self.retention = Some(retention);
         self
     }
 
@@ -347,6 +374,7 @@ impl Worker {
                 ),
                 Arc::clone(&gate),
                 self.pause.clone(),
+                self.retention.clone(),
             );
             tasks.spawn(partition_worker.run());
         }

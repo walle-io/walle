@@ -8,8 +8,10 @@ use tracing_subscriber::{EnvFilter, Layer as _};
 use walle::{
     admin, backfill, check,
     cli::{Cli, Command, LogFormat, Role},
-    config::Config,
-    describe, dlq, health, migrate, run, schemas, shutdown as stop, token,
+    config::{Config, LogMasker},
+    describe, dlq, health, log_cmd,
+    masking::MaskingMakeWriter,
+    migrate, run, schemas, shutdown as stop, token,
 };
 use walle_core::health::Readiness;
 use walle_telemetry::Telemetry;
@@ -67,13 +69,13 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     // Operator commands print their result on stdout; logs stay out of it, and they have no
     // use for telemetry.
     if cli.command.is_some() {
-        init_logging(&cli.log, cli.log_format, true, None)?;
+        init_logging(&cli.log, cli.log_format, true, None, config.log_masker())?;
     }
     // Their stores would migrate on connect: only `walle migrate` and a start with `auto` write
     // the system DB's schemas, so these refuse a system DB that is not current.
     if matches!(
         cli.command,
-        Some(Command::Dlq(_) | Command::Backfill(_) | Command::Schemas(_))
+        Some(Command::Dlq(_) | Command::Log(_) | Command::Backfill(_) | Command::Schemas(_))
     ) && let Err(e) = migrate::require_current(&config).await
     {
         let e = config.interpolated.mask(e.to_string());
@@ -86,6 +88,15 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(e) = dlq::connect_and_run_dlq(&config, cmd, &mut out).await {
             let e = config.interpolated.mask(e.to_string());
             tracing::error!(error = %e, "dlq command failed");
+            return Err(e.into());
+        }
+        return Ok(());
+    }
+    if let Some(Command::Log(args)) = cli.command {
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = log_cmd::connect_and_run_log(&config, args.action, &mut out).await {
+            let e = config.interpolated.mask(e.to_string());
+            tracing::error!(error = %e, "log command failed");
             return Err(e.into());
         }
         return Ok(());
@@ -156,7 +167,13 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     let telemetry = Telemetry::start(config.telemetry.as_ref())
         .await
         .map_err(|e| mask(&e))?;
-    init_logging(&cli.log, cli.log_format, false, Some(&telemetry))?;
+    init_logging(
+        &cli.log,
+        cli.log_format,
+        false,
+        Some(&telemetry),
+        config.log_masker(),
+    )?;
     tracing::info!(?roles, config = %cli.config.display(), "starting walle");
 
     let shutdown = CancellationToken::new();
@@ -225,17 +242,26 @@ fn trace_targets() -> Targets {
 
 /// Installs the global subscriber: a fmt layer filtered by the `filter` directives plus, when traces are
 /// enabled, the span exporter (unfiltered, so the log level does not thin out traces).
+///
+/// With a `masker` (the loaded config's secrets), every formatted event is masked before it is
+/// written, whichever task logged it; without one (nothing to mask, or a command that logs
+/// before it reads a config) the plain writer is used.
 fn init_logging(
     filter: &str,
     format: LogFormat,
     to_stderr: bool,
     telemetry: Option<&Telemetry>,
+    masker: Option<LogMasker>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let filter = EnvFilter::try_new(filter)?;
     let writer = if to_stderr {
         BoxMakeWriter::new(std::io::stderr)
     } else {
         BoxMakeWriter::new(std::io::stdout)
+    };
+    let writer = match masker {
+        Some(masker) => MaskingMakeWriter::new(writer, masker).boxed(),
+        None => writer,
     };
     let fmt = tracing_subscriber::fmt::layer().with_writer(writer);
     let fmt = match format {

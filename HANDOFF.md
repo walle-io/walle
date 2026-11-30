@@ -1601,7 +1601,8 @@ minors) in `.superpowers/sdd/2026-12-01-management-api/progress.md`. User-facing
 - Pause: `walle.pipeline_controls` plus `NOTIFY walle_control` in one transaction; each worker process holds one
   `LISTEN` (replaced on a reconnect error) and polls every 4 s (`CONTROL_POLL`). Workers gate before the log read and
   at the top of the tick; an in-flight batch finishes. The response and status carry `backlog` and the growth
-  warning (D19 revision 2: the log has no size limit, `on_failure.limits` does not bound a paused pipeline).
+  warning (D19 revision 2). Plan 8a had no log size limit; plan 10 bounds a paused pipeline's backlog with
+  `backlog` limits and builds the warning from them (see "Log retention (plan 10)" below).
 - Tail: one hub per process (a reader per partition while a stream is open, stopping 30 s after the last), a bounded
   broadcast of `api.tail.buffer` (1,024), `event: lagged` with an upper-bound `dropped`, `max_streams` 8 and
   `max_duration` 1 h, no resume.
@@ -1905,3 +1906,107 @@ unit test only.
   and `cargo deny check advisories licenses sources`: ok.
 - Full `cargo test --workspace --locked --no-fail-fast -- --ignored` (Apple M2 Pro, Docker Desktop 29.9.3): PG 17
   332/332 in 478 s, PG 15 332/332 in 488 s, PG 19 332/332 in 482 s, one run each; no test containers left.
+
+
+## Log retention (plan 10, 2026-12-04)
+
+Plan: `docs/superpowers/plans/2026-12-04-log-retention.md`; the decisions (D1 to D13, revision 2 holds the owner's
+rulings) are in `2026-12-04-log-retention-decisions.md`, the execution record (rulings, deferred minors, task reports)
+in `.superpowers/sdd/2026-12-04-log-retention/`. User-facing: README "Log retention and backlog limits" and its entries
+in "Known limitations". No push, tag, image or release was made.
+
+**Design.**
+- Retention: a janitor per process with the `reader` or `worker` role (`crates/bin/walle/src/janitor.rs`). Each tick
+  (`log.retention.interval`, 1 s) it reads usage in one query, publishes the block state to the process's readers
+  (`AppendGate`, a `watch` channel in `walle-core::emit`), raises floors, trims, vacuums and judges orphans. Trims, floor
+  raises and the vacuum take advisory try-locks (D2): no leader. Migration `0015_log_retention`.
+- Mechanism (D1): batched `DELETE` from the stored log start (`walle.log_starts`, not the head row, so appends never wait),
+  bounded by `min over groups of max(committed, floor)` and by `keep`, plus the janitor's `VACUUM (SKIP_LOCKED)
+  walle.log_batches` under a session try-lock. Native partitioning with `DROP` was measured and rejected (DDL and
+  `ACCESS EXCLUSIVE` on the hot path: append p99 1.6 s; segments and a schema rewrite); revisit it only if the system DB
+  shares a cluster with a source at very high throughput, where DELETE's WAL (+15 to 19 %) is also decoded by that
+  source's walsender.
+- Byte accounting: `log_batches.start_byte` and `log_heads.next_byte`, written by the append that holds the head row, so
+  a backlog's bytes are one index probe per group and partition. `Truncated` is detected in Rust from a gap before the
+  first batch the existing `read` returns.
+- Limits (D6): per pipeline on its backlog (`max_messages`, `max_bytes`, `max_age`), default `log.backlog` overridable per
+  field by `pipelines[].backlog` (omitted inherits, `null` removes). Defaults (D11): `max_bytes 10GiB`, `discard: block`,
+  `keep 0s`, `interval 1s`, `batch 5000`, `vacuum_every 5s`, `orphan_grace 24h`.
+- `discard: old` (D9, D10): the janitor raises `log_floors`; the worker, on `LogError::Truncated`, reads its floor, records
+  a `skipped` range in `walle.log_discards` and commits the floor (under `exactly_once` an empty sink transaction with
+  `SinkCommit { next: floor }`). A truncation no floor explains stops the partition with `WorkerError::LogTruncated`. The
+  skip is recorded before its commit: a crash between them records it twice, never zero times.
+- Orphans (D4, owner ruling): from heartbeats that now carry each instance's pipeline ids; first-seen is stored in
+  `walle.log_orphans`; forgotten after `log.orphan_grace` with an audit record (actor `walle`, kind `system`) or by
+  `walle log forget-group` (kind `cli`). Nothing is judged orphaned when no non-stale instance is listed (the last judged
+  orphans stay reported). Orphans never block (execution ruling in D4): they hold retention until forgotten. An older
+  worker-only process still running after the upgrade reports no pipelines, so a group configured only on it can start
+  its grace (24 h). `forget-group` also refuses a pipeline a running instance has.
+- Visibility (D12): metrics `walle.log.{size,entries,age,orphans,trimmed.*,trim.duration,vacuum.duration,floor.raised,
+  orphans.forgotten,discarded}` and `walle.backlog.*`; `GET /api/v1/log`, `GET /api/v1/pipelines/{id}/discards`,
+  `PipelineStatus.backlog`, `SourceStatus.blocked`; `/readyz` `blocked` body field; `walle log status|forget-group`;
+  `walle check --connect` (every group's backlog, warns at 80 %, fails while blocked, lists orphans); `walle describe`; UI log card, backlog panel,
+  discards table, pause dialog with the pipeline's limits. Gauges are identical across janitors: aggregate with `max`.
+- Smaller items (D13): the test-port allocator is cross-process (a lock file per port, `File::try_lock`); every log line is
+  masked by a writer under the fmt layer, percent-encodings are masked in lower case and the OTLP config has a redacting
+  `Debug`. Spans over OTLP are not masked: a `tracing` event inside a span is exported as a span event (README "Known
+  limitations").
+
+**Decisions that are not obvious.**
+- **D7 `block` stops every source, for now.** Partitions are shared by all sources, so stopping only the pipeline's own
+  source bounds nothing. The cost: one stuck pipeline with `block` stops every source and their WALs are retained on each.
+  **Later redesign: per-source log namespaces** (a source's own partition range), which would let a block stop only one
+  source; that changes the log layout and needs its own plan.
+- **Task 1 probe (the condition for D7).** PG 17 with `wal_sender_timeout = 10s`: the gate closed after 1,000 rows and 5,000
+  single-row inserts ran over 180 s (about 18 timeout periods). The walsender pid never changed, there were no reader
+  restarts and no WARN or ERROR, `confirmed_flush_lsn` stayed put, and after release all 6,000 rows arrived exactly once, in
+  order. Probable mechanism (not verified): etl keeps answering keepalives while its write is blocked. Postgres server logs
+  were not captured. The test is `e2e_reader_blocked` (about 3.5 min, ignored).
+- **D8**: a blocked instance stays ready; `/readyz` has a `blocked` body field, and the WARN repeats every 60 s.
+- Block resumes at the first tick under the limits (no hysteresis); a failed usage read keeps the last state (fails closed);
+  the gate opens for good if its sender is dropped, so the janitor owns the sender for the life of the process and its early
+  exit is a fatal run error.
+- `keep` trims only the leading run of batches older than it (`created_at` is not monotone in offset order). `forget_group`
+  waits for an in-flight floor raise. The janitor shares the process's worker pool, so a long `VACUUM` holds one of its
+  connections. The `skipped` row is the exact loss; `floor_raised` is the intent and can overstate it.
+- A discard counts log entries of every source before the pipeline's table, op and CEL filters (D10).
+
+**Measurements.**
+- Chaos test `retention_never_loses_needed_entries_under_chaos` (`crates/bin/walle/tests/retention_chaos.rs`, Docker,
+  ignored): two janitors, three workers (flaky `at_least_once`, `exactly_once`, one paused 30 s under `block`), 8 writers,
+  one kill every 5 to 10 s (10 to 13 per run). 6 of 6 runs passed in 94 to 101 s with 168k to 265k changes, and a mutant
+  that turned the paused pipeline's policy into `discard: old` failed it ("paused pipeline lost 12240 entries of 0").
+- `walle-bench --retention on|off` (1M rows, 8 writers, batch 1000, 16 partitions, 3 alternating pairs, load 4.7 to 10.5):
+  delivered rows/s ranged 75k to 113k with identical settings (about +-15 %). Over the runs at load 6 or below: median
+  90,229 rows/s off vs 83,375 on (-7.6 %); 94,957 with `interval 5s` (+5.2 %); 97,981 with `250ms` (+8.6 %); append p99
+  231.5 ms off vs 428.5 ms on (+85 %, bimodal: 220 to 245 or 420 to 630 ms in every variant, off included); read p99
+  20.06 vs 21.29 ms (+6 %). **The 2 % and 10 % gate is inconclusive**; no default was changed. A quiet-host rerun can use
+  `--retention-interval`.
+- Paced run (20k rows/s, 200 s): `log_batches` table + TOAST 1.6 to 3.3 MiB with retention on (dead tuples in the hundreds to
+  low thousands) against 16 to 108 MiB, growing, with it off; append p99 21 ms vs 33 ms. D1's earlier figure (97 MB flat
+  against 430 MB with autovacuum alone, 20k offsets retained per partition) used a retained window; with `keep: 0s` and
+  keeping-up workers the live data is nearly nothing, so a size-to-live ratio is not meaningful there.
+- The plan 8a 2 % telemetry gate re-run (Task 12, base 085d382 vs head with `--retention off`): 3 of 18 runs under load 6,
+  pooled medians 97,878 (base) vs 90,602 (head) rows/s (-7.4 %), pairs -0.1 %, -6.3 % and +4.4 %. Inconclusive, fallback not
+  applied; the head also carries plan 10's other changes. The gate is still open for a quiet machine or CI runner.
+- Verification at b5bfde2, after the final review's fix wave (Apple M2 Pro, Docker Desktop; load 4–17 throughout): `just ci`
+  green (1,369 passed, 0 failed, 379 ignored; 50 s warm); `cargo deny check` ok (advisories, bans, licenses, sources);
+  `just ui-check` green (95 UI licenses allowed); `just docker-smoke` green (302 s). `cargo test --workspace --no-fail-fast
+  -- --ignored`: PG 17 379/379 (772 s), PG 15 379/379 (744 s), PG 19 379/379 (744 s), each run once, no failures.
+- Final review (whole branch): no way found for retention to delete an entry a lease-holding worker needs, nor an
+  unrecorded skip. Fix wave: `forget-group` refuses pipelines running on other instances; orphaned groups never block
+  (execution ruling in the decisions doc, D4); `walle log status`/`check` list every group's backlog; the live tail jumps
+  over a trimmed range with a `lagged` event; VACUUM runs in its own task (a panic still fails the run); `orphan_grace`
+  ≤ 365d; OTLP endpoint redaction strips userinfo up to the last `@`; backlog probes bounded by the log start.
+
+**Screenshots.** `docs/screenshots` predate plan 10: the overview, pipeline and mobile shots do not show the log card,
+backlog panel or discards table (Task 8 skipped the refresh, and Task 13 did not redo it: it is a compose-and-browser job,
+not a cheap one). Refresh them with the demo compose and the browser preview tools when convenient.
+
+**Deferred.**
+- Per-source log namespaces (above); `walle pipeline rewind <id> --to <time>` (needs `keep`); native partitioning with `DROP`
+  (above).
+- A quiet-machine run of both gates (above).
+- Minors from the ledger are in `progress.md` (port lock files are never cleaned; `redact_endpoint` and unencoded userinfo;
+  chaos test janitor restart swallows a panic; `--retention-batch` ignored with `--retention off`; the pre-existing unused
+  `BatchOutcome` import warning in the Kafka sink).

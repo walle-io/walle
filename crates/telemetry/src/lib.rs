@@ -8,6 +8,7 @@ mod config;
 mod encoder;
 mod instruments;
 mod metered_log;
+mod retention;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod totals;
@@ -31,6 +32,7 @@ pub use instruments::{
     SourceMetrics, WorkerMetrics,
 };
 pub use metered_log::MeteredLog;
+pub use retention::RetentionMetrics;
 pub use totals::TotalsReader;
 pub use walle_core::instances::{PipelineTotals, Totals};
 

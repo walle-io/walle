@@ -74,7 +74,52 @@ conformance!(
     same_position_distinct_keys_are_kept,
     dedupe_is_per_writer,
     dedupe_is_per_partition,
+    join_returns_existing_commit,
+    join_fresh_group_on_untrimmed_log_starts_at_zero,
+    join_is_fenced_like_commit,
+    floor_is_none_until_raised,
 );
+
+conformance!(
+    join_fresh_group_starts_at_log_start,
+    read_below_start_is_truncated,
+    read_of_fully_trimmed_partition_is_truncated,
+);
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn run_trimmed() {
+    let pg = PgContainer::start().await;
+    c::run_trimmed(async |n| fresh_log(&pg, n).await).await;
+}
+
+/// A partition whose `log_starts` row is missing (a damaged system DB) fails a join instead of
+/// retrying forever.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn join_without_a_log_start_fails() {
+    let pg = PgContainer::start().await;
+    let log = fresh_log(&pg, 2).await;
+    sqlx::query("DELETE FROM walle.log_starts WHERE partition = 1")
+        .execute(log.read_pool())
+        .await
+        .unwrap();
+    let lease = walle_core::log::ConsumerLease {
+        member: "m".into(),
+        epoch: 1,
+    };
+    let group = walle_core::log::ConsumerGroup("g".into());
+    let joined = tokio::time::timeout(Duration::from_secs(30), log.join(&group, &lease, 1))
+        .await
+        .expect("join returns");
+    match joined {
+        Err(LogError::Backend(e)) => {
+            assert_eq!(e.to_string(), "partition 1 has no log start")
+        }
+        other => panic!("expected Backend, got {other:?}"),
+    }
+    assert_eq!(log.join(&group, &lease, 0).await.unwrap(), Offset(0));
+}
 
 #[tokio::test]
 #[ignore = "needs Docker"]
@@ -1295,4 +1340,54 @@ async fn stale_backfill_append_after_bump_is_fenced() {
         committed > 0 && fenced > 0,
         "the race never produced both outcomes: {committed} committed, {fenced} fenced"
     );
+}
+
+/// Each batch records the running byte offset of its payload, and the head the partition's total;
+/// a new log has a `log_starts` row per partition at 0.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn append_accounts_payload_bytes() {
+    let pg = PgContainer::start().await;
+    let url = fresh_db(&pg).await;
+    let log = PgLog::connect(&url, 2).await.unwrap();
+    let admin = admin(&url).await;
+    let starts: Vec<(i32, i64)> =
+        sqlx::query_as("SELECT partition, start_offset FROM walle.log_starts ORDER BY 1")
+            .fetch_all(&admin)
+            .await
+            .unwrap();
+    assert_eq!(starts, vec![(0, 0), (1, 0)]);
+
+    let lease = writer("reader:src");
+    for (i, n) in [3u64, 1, 4].into_iter().enumerate() {
+        let changes = (0..n)
+            .map(|j| walle_testkit::change("src", 10 * i as u64 + j + 1, j as i64))
+            .collect();
+        log.append(&lease, 1, changes).await.unwrap();
+    }
+    // Nothing skipped or empty moves the byte head.
+    log.append(&lease, 1, vec![]).await.unwrap();
+    log.append(&lease, 1, vec![walle_testkit::change("src", 1, 0)])
+        .await
+        .unwrap();
+
+    let batches: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT start_offset, start_byte, octet_length(payload)::bigint FROM walle.log_batches \
+         WHERE partition = 1 ORDER BY start_offset",
+    )
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    assert_eq!(batches.len(), 3);
+    let mut running = 0;
+    for (_, start_byte, length) in &batches {
+        assert_eq!(*start_byte, running, "{batches:?}");
+        running += length;
+    }
+    let heads: Vec<(i32, i64)> =
+        sqlx::query_as("SELECT partition, next_byte FROM walle.log_heads ORDER BY 1")
+            .fetch_all(&admin)
+            .await
+            .unwrap();
+    assert_eq!(heads, vec![(0, 0), (1, running)]);
 }

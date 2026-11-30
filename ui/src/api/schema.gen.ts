@@ -93,6 +93,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/log": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What the log holds, who is holding it back, and which consumer groups are orphaned. */
+        get: operations["get_log"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me": {
         parameters: {
             query?: never;
@@ -153,6 +170,23 @@ export interface paths {
         };
         /** One configured pipeline. */
         get: operations["get_pipeline"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/pipelines/{pipeline}/discards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The ranges of entries a pipeline gave up under `discard: old` (D10), oldest first. */
+        get: operations["list_discards"];
         put?: never;
         post?: never;
         delete?: never;
@@ -314,10 +348,11 @@ export interface paths {
          *
          *     - `change`: `id` is `<partition>-<offset>` in the internal log; `data` is the change in
          *       payload v1 (the webhook sink's JSON form).
-         *     - `lagged`: the client fell behind and `data.dropped` log entries were skipped for it, e.g.
-         *       `{"dropped": 120}`. They are counted before the pipeline's source and transform are
-         *       applied, so this is an upper bound on the pipeline's changes the client missed. Other
-         *       streams and the pipeline's delivery are not affected.
+         *     - `lagged`: the client fell behind, or retention trimmed entries before the tail read them,
+         *       and `data.dropped` log entries were skipped for it, e.g. `{"dropped": 120}`. They are
+         *       counted before the pipeline's source and transform are applied, so this is an upper bound
+         *       on the pipeline's changes the client missed. Other streams and the pipeline's delivery are
+         *       not affected.
          *     - `end`: the last event, with `data.reason` `limit` (`limit` changes sent), `max_duration`
          *       (`api.tail.max_duration`, default 1 h) or `shutdown`.
          *
@@ -500,6 +535,46 @@ export interface components {
              */
             ingest_per_sec: number | null;
         };
+        /**
+         * @description Where a backlog stands against its limits.
+         * @enum {string}
+         */
+        BacklogState: "ok" | "blocking" | "discarding";
+        /**
+         * @description A pipeline's backlog in the log (what it has not consumed and the log still holds), against
+         *     its limits.
+         */
+        BacklogView: {
+            /**
+             * Format: int64
+             * @description Entries from its position to the end, over the partitions.
+             */
+            changes: number;
+            /**
+             * Format: int64
+             * @description The payload bytes of the batches holding them.
+             */
+            bytes: number;
+            /**
+             * Format: double
+             * @description The age of the oldest, by the system DB's clock; `null` when the backlog is empty.
+             */
+            oldest_age_secs: number | null;
+            limits: components["schemas"]["LimitsView"];
+            state: components["schemas"]["BacklogState"];
+            /**
+             * Format: int64
+             * @description Entries this pipeline has skipped under `discard: old`, all time.
+             */
+            discarded: number;
+        };
+        /** @description Why appends are held: the pipelines whose backlog is full, and the limits reached. */
+        BlockedView: {
+            /** @description Pipeline ids, sorted. */
+            pipelines: string[];
+            /** @description `max_messages`, `max_bytes` or `max_age`, sorted. */
+            reasons: string[];
+        };
         /** @description One column of a schema version. */
         ColumnView: {
             name: string;
@@ -539,6 +614,34 @@ export interface components {
              */
             discarded: number;
         };
+        /** @description One range of entries a pipeline gave up (D10). */
+        DiscardView: {
+            /**
+             * Format: int64
+             * @description Pass the last one as `after` for the next page.
+             */
+            seq: number;
+            /** Format: int32 */
+            partition: number;
+            /**
+             * Format: int64
+             * @description The first discarded offset.
+             */
+            from: number;
+            /**
+             * Format: int64
+             * @description One past the last discarded offset.
+             */
+            to: number;
+            /** Format: int64 */
+            entries: number;
+            /** @description `floor_raised` (the janitor) or `skipped` (the worker). */
+            kind: string;
+            /** @description The limit reached: `max_messages`, `max_bytes` or `max_age`. */
+            reason: string;
+            /** @description When it was recorded (RFC 3339, UTC). */
+            at: string;
+        };
         /** @description A page of parked changes, in id order. */
         DlqPage: {
             items: components["schemas"]["ParkedView"][];
@@ -553,6 +656,31 @@ export interface components {
          * @enum {string}
          */
         ErrorKind: "retryable" | "fatal" | "transform" | "unknown";
+        /** @description One consumer group's backlog over every partition. */
+        GroupBacklogView: {
+            group: string;
+            /**
+             * Format: int64
+             * @description Entries past the group's position (`max(committed, floor)`), over the partitions.
+             */
+            entries: number;
+            /**
+             * Format: int64
+             * @description Payload bytes of those entries' batches.
+             */
+            bytes: number;
+            /**
+             * Format: double
+             * @description The age of the oldest of those batches; `null` when the group is caught up.
+             */
+            oldest_age_secs: number | null;
+            /**
+             * @description Whether a running instance's config has this pipeline (for `walle log status`, the
+             *     local config counts too). An unconfigured group holds retention until it is forgotten
+             *     (after `log.orphan_grace`, or by `walle log forget-group`), and never blocks a reader.
+             */
+            configured: boolean;
+        };
         /** @description One running walle process, as its last heartbeat reported it. */
         InstanceEntry: {
             /** @description A uuid v7 chosen at start; a restart is a new instance. */
@@ -576,6 +704,17 @@ export interface components {
             config_matches: boolean;
             readiness: components["schemas"]["Readiness"];
         };
+        /** @description A pipeline's effective backlog limits; `null` is no limit. */
+        LimitsView: {
+            /** Format: int64 */
+            max_messages: number | null;
+            /** Format: int64 */
+            max_bytes: number | null;
+            /** Format: int64 */
+            max_age_secs: number | null;
+            /** @description `block` or `old`. */
+            discard: string;
+        };
         /** @description Changes in the log the pipeline has not committed yet (D15), cached for 2 s. */
         LogLag: {
             /**
@@ -584,6 +723,39 @@ export interface components {
              */
             changes: number;
             partitions: components["schemas"]["PartitionLag"][];
+        };
+        /** @description `GET /api/v1/log`: the internal log as a whole (D12). */
+        LogStatus: {
+            partitions: components["schemas"]["PartitionUsageView"][];
+            /**
+             * Format: int64
+             * @description Payload bytes of the retained batches, over the partitions.
+             */
+            bytes: number;
+            /**
+             * Format: int64
+             * @description Retained entries, over the partitions.
+             */
+            entries: number;
+            /**
+             * Format: double
+             * @description The age of the oldest retained batch; `null` when nothing is retained.
+             */
+            oldest_age_secs: number | null;
+            /**
+             * Format: int64
+             * @description What `walle.log_batches` takes in the system DB, indexes and TOAST included.
+             */
+            physical_bytes: number;
+            blocked: components["schemas"]["BlockedView"] | null;
+            /** @description Consumer groups whose pipeline no running instance has. */
+            orphans: components["schemas"]["OrphanView"][];
+            /**
+             * @description Every consumer group in the log with its backlog, by group id, whether or not its
+             *     pipeline is configured anywhere.
+             */
+            groups: components["schemas"]["GroupBacklogView"][];
+            retention: components["schemas"]["RetentionView"];
         };
         /**
          * @description Who manages a resource. Sources and pipelines come from the YAML config, so the API only
@@ -597,6 +769,21 @@ export interface components {
             instance: string;
             hostname: string;
             paused: boolean;
+        };
+        /** @description A consumer group whose pipeline is not configured on any running instance (D4). */
+        OrphanView: {
+            group: string;
+            /** @description When it was first seen orphaned (RFC 3339, UTC). */
+            first_seen: string;
+            /** @description When it is forgotten (RFC 3339, UTC); `null` when `log.orphan_grace` is `null`. */
+            forget_at: string | null;
+            /**
+             * Format: int64
+             * @description Entries it still holds in the log.
+             */
+            entries: number;
+            /** Format: int64 */
+            bytes: number;
         };
         /**
          * @description Whether a parked change is still retried.
@@ -667,6 +854,27 @@ export interface components {
              */
             committed: number;
         };
+        /** @description One log partition. */
+        PartitionUsageView: {
+            /** Format: int32 */
+            partition: number;
+            /**
+             * Format: int64
+             * @description The first retained offset.
+             */
+            start: number;
+            /**
+             * Format: int64
+             * @description The next offset to be written.
+             */
+            end: number;
+            /** Format: int64 */
+            entries: number;
+            /** Format: int64 */
+            bytes: number;
+            /** Format: double */
+            oldest_age_secs: number | null;
+        };
         PauseRequest: {
             /** @description Why, shown in the status and the audit log. At most 512 characters. */
             reason?: string | null;
@@ -675,9 +883,9 @@ export interface components {
          * @description Whether the pipeline is paused: what was asked, and what each worker observes (D19).
          *
          *     A pause stops the pipeline's workers only: its reader keeps streaming into the log, so the
-         *     replication slot keeps advancing and the source is unaffected. The log has no size limit and
-         *     `on_failure.limits` bounds parked changes only, which a paused worker never creates, so what
-         *     a long pause costs is log growth in the system DB and a backlog to deliver on resume.
+         *     replication slot keeps advancing until the pipeline's backlog reaches its limits
+         *     (`backlog.*`, D6): then `discard: block` stops every source, and `discard: old` discards the
+         *     oldest changes (`warnings` says which and at what size).
          */
         PauseView: {
             /** @description An operator asked for a pause. */
@@ -692,7 +900,7 @@ export interface components {
             observed: components["schemas"]["ObservedPause"][];
             /** @description What is waiting to be delivered, and how fast it grows. */
             backlog: components["schemas"]["Backlog"];
-            /** @description While paused: that the log grows without a limit until the resume. */
+            /** @description While paused: what the backlog reaching its limits does ([`pause_growth_warning`]). */
             warnings: string[];
         };
         /**
@@ -754,6 +962,8 @@ export interface components {
             /** @description Every non-stale instance's worker of this pipeline. */
             workers: components["schemas"]["ComponentState"][];
             lag: components["schemas"]["LogLag"];
+            /** @description The pipeline's backlog in the log against its limits (D12). */
+            backlog: components["schemas"]["BacklogView"];
             parked: components["schemas"]["ParkedSummary"];
             rates: components["schemas"]["PipelineRates"];
             paused: components["schemas"]["PauseView"];
@@ -807,6 +1017,13 @@ export interface components {
         };
         /** @description No members. */
         ResumeRequest: Record<string, never>;
+        /** @description `log.retention`. */
+        RetentionView: {
+            /** Format: int64 */
+            keep_secs: number;
+            /** Format: int64 */
+            interval_secs: number;
+        };
         /** @description `ids` or `all_dead: true`, not both. */
         RetryRequest: {
             /** @description These entries. */
@@ -929,6 +1146,7 @@ export interface components {
             readers: components["schemas"]["ComponentState"][];
             slot_stats: components["schemas"]["SlotStats"] | null;
             rates: components["schemas"]["SourceRates"];
+            blocked: components["schemas"]["BlockedView"] | null;
         };
         /** @description Starts one backfill per table. */
         StartBackfillRequest: {
@@ -1455,6 +1673,64 @@ export interface operations {
             };
         };
     };
+    get_log: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The log's usage, any block and the orphaned groups */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LogStatus"];
+                };
+            };
+            /** @description Not authenticated: no credentials, or credentials that are not valid */
+            401: {
+                headers: {
+                    /** @description Always `Bearer realm="walle"` */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not allowed: the caller lacks the role or permission, or a browser protection refused the request */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description An internal error; the details are logged */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unavailable, or the request took longer than 30 s */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     me: {
         parameters: {
             query?: never;
@@ -1648,6 +1924,90 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PipelineStatus"];
+                };
+            };
+            /** @description Not authenticated: no credentials, or credentials that are not valid */
+            401: {
+                headers: {
+                    /** @description Always `Bearer realm="walle"` */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not allowed: the caller lacks the role or permission, or a browser protection refused the request */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No pipeline has this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description An internal error; the details are logged */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unavailable, or the request took longer than 30 s */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_discards: {
+        parameters: {
+            query?: {
+                /** @description Only discards with a `seq` above this one (the last `seq` of the previous page). */
+                after?: number;
+                /** @description At most this many, between 1 and 500; default 100. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description The pipeline id from the config */
+                pipeline: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of discards, by `seq` */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscardView"][];
+                };
+            };
+            /** @description `limit` is out of range */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
             /** @description Not authenticated: no credentials, or credentials that are not valid */

@@ -194,6 +194,37 @@ mod tests {
         server.stop().await;
     }
 
+    /// A blocked instance stays ready (D8); the body says why its readers wait.
+    #[tokio::test]
+    async fn readyz_stays_200_while_blocked_and_names_the_block() {
+        let (server, readiness, base) = start(None).await;
+        readiness.register("reader:main").set(true);
+        readiness.set_started();
+        let (tx, gate) = walle_core::emit::AppendGate::channel();
+        readiness.watch_blocked(gate);
+        tx.send_replace(Some(walle_core::emit::Blocked {
+            pipelines: vec!["orders".into()],
+            reasons: vec![walle_core::retention::LimitKind::Bytes],
+        }));
+        let response = reqwest::get(format!("{base}/readyz")).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(
+            body["blocked"],
+            serde_json::json!({ "pipelines": ["orders"], "reasons": ["bytes"] }),
+            "{body}"
+        );
+        tx.send_replace(None);
+        let body: serde_json::Value = reqwest::get(format!("{base}/readyz"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body["blocked"], serde_json::Value::Null, "{body}");
+        server.stop().await;
+    }
+
     #[tokio::test]
     async fn readyz_503_when_shutting_down() {
         let (server, readiness, base) = start(None).await;

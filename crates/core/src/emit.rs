@@ -8,10 +8,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future::{BoxFuture, Shared};
+use tokio::sync::watch;
 
 use crate::Change;
 use crate::log::{LogError, LogStore, WriterLease};
 use crate::partition_for;
+use crate::retention::LimitKind;
 
 /// Resolves once a dispatched batch is durable, or with the error that stopped it.
 pub type EmitFuture = BoxFuture<'static, Result<(), LogError>>;
@@ -49,6 +51,47 @@ impl dyn Emitter {
     }
 }
 
+/// Why appends are held: the pipelines whose backlog is full (`discard: block`), and the limits
+/// each reached.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Blocked {
+    pub pipelines: Vec<String>,
+    pub reasons: Vec<LimitKind>,
+}
+
+/// Holds a [`LogEmitter`]'s appends while a [`Blocked`] reason is published; cheap to clone.
+///
+/// If the sending side goes away the gate opens: nothing could ever lift the block.
+#[derive(Debug, Clone, Default)]
+pub struct AppendGate(Option<watch::Receiver<Option<Blocked>>>);
+
+impl AppendGate {
+    /// A gate that never blocks.
+    pub fn open() -> Self {
+        Self(None)
+    }
+
+    /// A gate blocked while the sender holds `Some`, and open while it holds `None`; it starts
+    /// open.
+    pub fn channel() -> (watch::Sender<Option<Blocked>>, Self) {
+        let (tx, rx) = watch::channel(None);
+        (tx, Self(Some(rx)))
+    }
+
+    /// Why appends are held right now, if they are.
+    pub fn blocked(&self) -> Option<Blocked> {
+        self.0.as_ref().and_then(|rx| rx.borrow().clone())
+    }
+
+    /// Return once the gate is open (at once when it is).
+    pub async fn wait_open(&mut self) {
+        if let Some(rx) = &mut self.0 {
+            // `Err` means the sender is gone, which opens the gate for good.
+            let _ = rx.wait_for(Option::is_none).await;
+        }
+    }
+}
+
 /// Completion of one partition's part of a dispatched batch: `true` once appended, `false` if it
 /// failed or was skipped as poisoned (or its task went away).
 type Tail = Shared<oneshot::Receiver<bool>>;
@@ -72,6 +115,7 @@ pub struct LogEmitter {
     /// Per partition, the completion of the last dispatched append.
     tails: Mutex<HashMap<u32, Tail>>,
     poisoned: Arc<AtomicBool>,
+    gate: AppendGate,
 }
 
 impl LogEmitter {
@@ -81,7 +125,17 @@ impl LogEmitter {
             lease,
             tails: Mutex::default(),
             poisoned: Arc::default(),
+            gate: AppendGate::open(),
         }
+    }
+
+    /// Hold every non-empty append while `gate` is closed. An append waiting at the gate keeps its
+    /// place in its partition's chain, so order and the poison rule are unchanged; empty appends
+    /// (`fence`) never wait.
+    #[must_use]
+    pub fn with_gate(mut self, gate: AppendGate) -> Self {
+        self.gate = gate;
+        self
     }
 
     fn poisoned_error(writer: &str) -> LogError {
@@ -105,6 +159,7 @@ impl LogEmitter {
                 let previous = tails.insert(partition, cell.shared());
                 let log = Arc::clone(&self.log);
                 let poisoned = Arc::clone(&self.poisoned);
+                let mut gate = self.gate.clone();
                 tokio::spawn(async move {
                     let previous_ok = match previous {
                         Some(previous) => previous.await.unwrap_or(false),
@@ -113,6 +168,14 @@ impl LogEmitter {
                     if !previous_ok || poisoned.load(Ordering::SeqCst) {
                         let _ = done.send(false);
                         return Err(Self::poisoned_error(&lease.writer));
+                    }
+                    if !changes.is_empty() {
+                        gate.wait_open().await;
+                        // A failure while this append waited skips it like any later one.
+                        if poisoned.load(Ordering::SeqCst) {
+                            let _ = done.send(false);
+                            return Err(Self::poisoned_error(&lease.writer));
+                        }
                     }
                     // A panicking append fails like any other, so it poisons before its cell
                     // resolves.
@@ -226,7 +289,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::log::{ConsumerGroup, ConsumerLease, LogEntry, Offset, OffsetRange};
+    use crate::log::{ConsumerGroup, ConsumerLease, Floor, LogEntry, Offset, OffsetRange};
     use crate::{Op, Origin, Position, Row, SourceId, Value};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -385,6 +448,19 @@ mod tests {
         }
 
         async fn committed(&self, _: &ConsumerGroup, _: u32) -> Result<Option<Offset>, LogError> {
+            unimplemented!()
+        }
+
+        async fn join(
+            &self,
+            _: &ConsumerGroup,
+            _: &ConsumerLease,
+            _: u32,
+        ) -> Result<Offset, LogError> {
+            unimplemented!()
+        }
+
+        async fn floor(&self, _: &ConsumerGroup, _: u32) -> Result<Option<Floor>, LogError> {
             unimplemented!()
         }
     }
@@ -660,5 +736,117 @@ mod tests {
             ]
         );
         assert!(log.partition(0).is_empty());
+    }
+
+    #[tokio::test]
+    async fn gate_holds_appends_until_open() {
+        let log = Arc::new(TestLog::new(2));
+        let (gate_tx, gate) = AppendGate::channel();
+        let emitter = LogEmitter::new(log.clone(), lease()).with_gate(gate.clone());
+        assert_eq!(gate.blocked(), None);
+        gate_tx
+            .send(Some(Blocked {
+                pipelines: vec!["p".into()],
+                reasons: vec![LimitKind::Bytes],
+            }))
+            .unwrap();
+        assert_eq!(gate.blocked().unwrap().reasons, [LimitKind::Bytes]);
+
+        let all = futures::future::join_all([
+            emitter.dispatch(batch(1)),
+            emitter.dispatch(batch(2)),
+            emitter.dispatch(batch(3)),
+        ]);
+        let mut all = Box::pin(all);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut all)
+                .await
+                .is_err()
+        );
+        assert!(log.events().is_empty(), "{:?}", log.events());
+        assert!(log.partition(0).is_empty() && log.partition(1).is_empty());
+
+        gate_tx.send(None).unwrap();
+        for result in all.await {
+            result.unwrap();
+        }
+        for p in 0..2 {
+            let lsns: Vec<_> = log
+                .partition(p)
+                .iter()
+                .map(|c| c.position.as_postgres().unwrap().0)
+                .collect();
+            let expected: Vec<u64> = (1..=3)
+                .flat_map(|b| [b * 10 + u64::from(p), b * 10 + 2 + u64::from(p)])
+                .collect();
+            assert_eq!(lsns, expected, "partition {p}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fence_passes_a_closed_gate() {
+        let log = Arc::new(TestLog::new(2));
+        let (gate_tx, gate) = AppendGate::channel();
+        let emitter = LogEmitter::new(log.clone(), lease()).with_gate(gate);
+        gate_tx
+            .send(Some(Blocked {
+                pipelines: vec![],
+                reasons: vec![LimitKind::Age],
+            }))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), emitter.fence(&["backfill:s"]))
+            .await
+            .expect("fence is not held")
+            .unwrap();
+        assert_eq!(log.appends().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn gate_keeps_backfill_order() {
+        let log = Arc::new(TestLog::new(2));
+        let (gate_tx, gate) = AppendGate::channel();
+        let emitter = LogEmitter::new(log.clone(), lease()).with_gate(gate);
+        let key = key_for(0);
+        gate_tx
+            .send(Some(Blocked {
+                pipelines: vec![],
+                reasons: vec![LimitKind::Messages],
+            }))
+            .unwrap();
+
+        let a = emitter.dispatch(vec![change(10, key)]);
+        let b = emitter.dispatch_as("backfill:s", vec![change(20, key)]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(log.appends().is_empty());
+        gate_tx.send(None).unwrap();
+        a.await.unwrap();
+        b.await.unwrap();
+        assert_eq!(
+            log.appends(),
+            [
+                ("reader:src".to_owned(), 1, 0, 1),
+                ("backfill:s".to_owned(), 1, 0, 2),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_the_gate_sender_opens_it() {
+        let log = Arc::new(TestLog::new(2));
+        let (gate_tx, gate) = AppendGate::channel();
+        let emitter = LogEmitter::new(log.clone(), lease()).with_gate(gate);
+        gate_tx
+            .send(Some(Blocked {
+                pipelines: vec![],
+                reasons: vec![LimitKind::Age],
+            }))
+            .unwrap();
+        let held = emitter.dispatch(batch(1));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(gate_tx);
+        tokio::time::timeout(Duration::from_secs(5), held)
+            .await
+            .expect("sender gone opens the gate")
+            .unwrap();
     }
 }

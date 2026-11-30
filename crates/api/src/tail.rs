@@ -7,7 +7,9 @@
 //! subscriber that falls more than `buffer` entries behind loses the oldest ones
 //! (`RecvError::Lagged`), so a slow client costs at most `buffer` entries of memory and never
 //! slows the readers, the other streams or the workers. The readers stop 30 s after the last
-//! subscriber has gone, and at shutdown.
+//! subscriber has gone, and at shutdown. A reader whose next entry retention trimmed
+//! (`LogError::Truncated`) jumps to the log start and sends every subscriber a
+//! [`TailItem::Gap`] counting the entries it skipped.
 //!
 //! [`PipelineView`] turns the hub's entries into what a pipeline's sink would receive: other
 //! sources' changes are skipped, the schema is resolved through the shared [`SchemaCache`] and
@@ -53,6 +55,30 @@ pub struct TailEntry {
     pub entry: LogEntry,
 }
 
+/// What the hub sends its subscribers (always behind an `Arc`, so the variants' sizes do not
+/// matter).
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum TailItem {
+    Entry(TailEntry),
+    /// Retention trimmed `dropped` entries of `partition` before its reader read them; the
+    /// reader went on from the log start.
+    Gap {
+        partition: u32,
+        dropped: u64,
+    },
+}
+
+impl TailItem {
+    /// The entry, or `None` for a gap.
+    pub fn entry(&self) -> Option<&TailEntry> {
+        match self {
+            Self::Entry(entry) => Some(entry),
+            Self::Gap { .. } => None,
+        }
+    }
+}
+
 /// Why [`TailHub::subscribe`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum TailError {
@@ -83,7 +109,7 @@ pub struct TailHub {
 
 /// The readers of one start, which stop together.
 struct Running {
-    sender: broadcast::Sender<Arc<TailEntry>>,
+    sender: broadcast::Sender<Arc<TailItem>>,
     stop: CancellationToken,
 }
 
@@ -116,7 +142,7 @@ impl TailHub {
     /// readers there; the others share them.
     pub async fn subscribe(
         self: &Arc<Self>,
-    ) -> Result<broadcast::Receiver<Arc<TailEntry>>, TailError> {
+    ) -> Result<broadcast::Receiver<Arc<TailItem>>, TailError> {
         if self.shutdown.is_cancelled() {
             return Err(TailError::ShuttingDown);
         }
@@ -245,7 +271,7 @@ async fn read_partition(
     partition: u32,
     mut from: Offset,
     batch: usize,
-    sender: broadcast::Sender<Arc<TailEntry>>,
+    sender: broadcast::Sender<Arc<TailItem>>,
     stop: CancellationToken,
 ) {
     let mut last_warning: Option<Instant> = None;
@@ -259,7 +285,7 @@ async fn read_partition(
                 for entry in entries {
                     from = Offset(entry.offset.0 + 1);
                     // No receiver is not an error: the idle check stops the readers.
-                    let _ = sender.send(Arc::new(TailEntry { partition, entry }));
+                    let _ = sender.send(Arc::new(TailItem::Entry(TailEntry { partition, entry })));
                 }
                 tokio::task::yield_now().await;
                 continue;
@@ -268,6 +294,14 @@ async fn read_partition(
                 () = stop.cancelled() => return,
                 waited = log.wait_for(partition, from, WAIT_TIMEOUT) => waited.err(),
             },
+            // Retention trimmed past this reader (it fell behind a trim, or the log start
+            // moved under it): go on from the start, and tell the subscribers what was skipped.
+            Err(LogError::Truncated { start, .. }) if start > from.0 => {
+                let dropped = start - from.0;
+                from = Offset(start);
+                let _ = sender.send(Arc::new(TailItem::Gap { partition, dropped }));
+                continue;
+            }
             Err(error) => Some(error),
         };
         let Some(error) = failed else { continue };
@@ -413,7 +447,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use async_trait::async_trait;
-    use walle_core::log::{ConsumerGroup, ConsumerLease, OffsetRange, WriterLease};
+    use walle_core::log::{ConsumerGroup, ConsumerLease, Floor, OffsetRange, WriterLease};
     use walle_core::schema::{NewSchema, Registered, SchemaError, SchemaRegistry, TableSchema};
     use walle_testkit::{MemoryLog, MemorySchemaRegistry};
 
@@ -425,6 +459,8 @@ mod tests {
         reads: AtomicUsize,
         /// `end` never returns.
         stuck_end: std::sync::atomic::AtomicBool,
+        /// `end` says 0, as if read before everything was appended.
+        stale_end: std::sync::atomic::AtomicBool,
     }
 
     impl Counting {
@@ -433,6 +469,7 @@ mod tests {
                 inner: MemoryLog::new(partitions),
                 reads: AtomicUsize::new(0),
                 stuck_end: std::sync::atomic::AtomicBool::new(false),
+                stale_end: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -467,6 +504,9 @@ mod tests {
             if self.stuck_end.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
+            if self.stale_end.load(Ordering::SeqCst) {
+                return Ok(Offset(0));
+            }
             self.inner.end(partition).await
         }
         async fn wait_for(
@@ -493,6 +533,23 @@ mod tests {
         ) -> Result<Option<Offset>, LogError> {
             self.inner.committed(group, partition).await
         }
+
+        async fn join(
+            &self,
+            group: &ConsumerGroup,
+            lease: &ConsumerLease,
+            partition: u32,
+        ) -> Result<Offset, LogError> {
+            self.inner.join(group, lease, partition).await
+        }
+
+        async fn floor(
+            &self,
+            group: &ConsumerGroup,
+            partition: u32,
+        ) -> Result<Option<Floor>, LogError> {
+            self.inner.floor(group, partition).await
+        }
     }
 
     fn hub(log: Arc<dyn LogStore>, buffer: usize) -> Arc<TailHub> {
@@ -512,11 +569,18 @@ mod tests {
         log.append(&lease, partition, batch).await.unwrap();
     }
 
-    async fn recv(rx: &mut broadcast::Receiver<Arc<TailEntry>>) -> Arc<TailEntry> {
+    async fn recv_item(rx: &mut broadcast::Receiver<Arc<TailItem>>) -> Arc<TailItem> {
         tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
-            .expect("an entry within 5 s")
-            .expect("an entry")
+            .expect("an item within 5 s")
+            .expect("an item")
+    }
+
+    /// The next item, which must be an entry: `(partition, offset)`.
+    async fn recv(rx: &mut broadcast::Receiver<Arc<TailItem>>) -> (u32, u64) {
+        let item = recv_item(rx).await;
+        let entry = item.entry().expect("an entry, not a gap");
+        (entry.partition, entry.entry.offset.0)
     }
 
     #[tokio::test]
@@ -530,8 +594,7 @@ mod tests {
         append(&*log, 0, 200, 1).await;
         let mut got: Vec<(u32, u64)> = Vec::new();
         for _ in 0..2 {
-            let entry = recv(&mut rx).await;
-            got.push((entry.partition, entry.entry.offset.0));
+            got.push(recv(&mut rx).await);
         }
         got.sort();
         assert_eq!(got, [(0, 3), (1, 2)]);
@@ -551,7 +614,7 @@ mod tests {
         append(&*log, 0, 100, 5).await;
         for rx in &mut receivers {
             for offset in 0..5 {
-                assert_eq!(recv(rx).await.entry.offset.0, offset);
+                assert_eq!(recv(rx).await.1, offset);
             }
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -588,7 +651,7 @@ mod tests {
         append(&*log, 0, 100, 3).await;
         let mut rx = hub.subscribe().await.unwrap();
         append(&*log, 0, 200, 1).await;
-        assert_eq!(recv(&mut rx).await.entry.offset.0, 3);
+        assert_eq!(recv(&mut rx).await.1, 3);
         assert!(log.reads() > at_32);
     }
 
@@ -604,7 +667,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert!(log.reads() > at_60, "still reading at 65 s");
         append(&*log, 0, 100, 1).await;
-        assert_eq!(recv(&mut rx).await.entry.offset.0, 0);
+        assert_eq!(recv(&mut rx).await.1, 0);
     }
 
     /// Review Focus 4: a subscriber that never receives holds the hub to `buffer` entries and
@@ -634,7 +697,7 @@ mod tests {
         }
         // Then the newest 16, in order.
         for offset in 10_000 - 16..10_000 {
-            assert_eq!(recv(&mut rx).await.entry.offset.0, offset);
+            assert_eq!(recv(&mut rx).await.1, offset);
         }
     }
 
@@ -649,7 +712,7 @@ mod tests {
             let mut offsets = Vec::new();
             while offsets.len() < 40 {
                 match rx.recv().await {
-                    Ok(entry) => offsets.push(entry.entry.offset.0),
+                    Ok(item) => offsets.push(item.entry().expect("an entry").entry.offset.0),
                     Err(error) => panic!("after {} entries: {error}", offsets.len()),
                 }
             }
@@ -661,6 +724,39 @@ mod tests {
             .expect("40 entries within 5 s")
             .unwrap();
         assert_eq!(offsets, (0..40).collect::<Vec<_>>());
+    }
+
+    /// A reader whose next entry was trimmed jumps to the log start and tells its subscribers
+    /// how many entries it skipped, instead of retrying the trimmed offset forever.
+    #[tokio::test]
+    async fn trimmed_reader_jumps_to_the_log_start_with_a_gap() {
+        use walle_core::retention::LogRetention as _;
+
+        let log = Arc::new(Counting::new(1));
+        append(&log.inner, 0, 100, 10).await;
+        let group = ConsumerGroup("g".into());
+        let lease = ConsumerLease {
+            member: "m".into(),
+            epoch: 1,
+        };
+        log.inner.join(&group, &lease, 0).await.unwrap();
+        log.inner
+            .commit(&group, &lease, 0, Offset(10))
+            .await
+            .unwrap();
+        let trimmed = log.inner.trim(0, Duration::ZERO, u32::MAX).await.unwrap();
+        assert_eq!(trimmed.map(|t| t.start), Some(Offset(10)));
+        // The reader starts at 0, below the log start.
+        log.stale_end.store(true, Ordering::SeqCst);
+        let hub = hub(log.clone(), 64);
+        let mut rx = hub.subscribe().await.unwrap();
+        match &*recv_item(&mut rx).await {
+            TailItem::Gap { partition, dropped } => assert_eq!((*partition, *dropped), (0, 10)),
+            other => panic!("expected a gap, got {other:?}"),
+        }
+        append(&log.inner, 0, 200, 2).await;
+        assert_eq!(recv(&mut rx).await, (0, 10));
+        assert_eq!(recv(&mut rx).await, (0, 11));
     }
 
     #[tokio::test]

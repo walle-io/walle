@@ -9,6 +9,10 @@ wiremock receiver, inserts rows from N writers and prints:
 - commit-to-deliver latency p50/p95/p99/max,
 - peak slot lag (`pg_current_wal_lsn() - confirmed_flush_lsn`, sampled every 500 ms), also
   converted to seconds at the WAL rate observed while inserting,
+- each log operation's exact latency: append and read p50/p99/p999/max, one sample per call (see
+  "Log operations and retention" below),
+- the size of `walle.log_batches` with its TOAST table every 30 s and once at the end, with its
+  rows, live payload bytes and dead tuples,
 - with `--stages`: p50/p95/p99 of each pipeline stage and probe (see below).
 
 ```sh
@@ -20,6 +24,8 @@ cargo run -p walle-bench --release -- --rate 50000 --stages --repeat 3   # 3 run
 cargo run -p walle-bench --release -- --sampler 5s                  # run walle's gauge sampler too
 cargo run -p walle-bench --release -- --fill-ms 20 --in-flight 2   # try a source's batch_max_fill / max_in_flight_batches
 cargo run -p walle-bench --release -- --reader-pool 10 --worker-pool 10   # try system_db_pool sizes
+cargo run -p walle-bench --release -- --repeat 3 --retention off     # the log is never trimmed
+cargo run -p walle-bench --release -- --retention-batch 1000 --retention-interval 500ms   # tune retention
 cargo test -p walle-bench -- --ignored                              # smoke test, needs Docker
 ```
 
@@ -43,6 +49,32 @@ uses an existing server (superuser, any database; it creates and drops `bench_sr
 `bench_sys`); `--sys-pg-url` puts walle's system DB on another server. By default the source and
 the system DB are two separate containers, so log writes do not show up in the source's WAL and
 slot lag.
+
+## Log operations and retention
+
+`--retention on` (the default) runs the log janitor with walle's default `log.retention` (keep
+`0s`, interval `1s`, batch `5000`, vacuum every `5s`); `--retention-batch` and
+`--retention-interval` override those two. `--retention off` sets `keep: 365d` and
+`interval: 60s`: the janitor still starts and reads the log's usage once a minute, but deletes and
+vacuums nothing. Both are plain config, so the code under test is the shipped code.
+
+The append and read latencies are exact: walle runs with a `RunHooks::log_layer` that wraps the
+log store every reader appends through and every worker reads through, and records the duration of
+every successful `append` and of every successful `read` that returned entries (an empty read is a
+poll). Percentiles are by nearest rank over all samples. The janitor's own statements are not
+counted.
+
+The size sample is `pg_table_size('walle.log_batches')` (heap and TOAST, no indexes), the retained
+batches, their stored payload bytes (`pg_column_size`, i.e. after compression: the live data) and
+`n_dead_tup` of the table and its TOAST table from `pg_stat_all_tables` (as the statistics last
+reported them). With retention on, the size should plateau once the
+janitor's `VACUUM` keeps up; with it off, it grows with the rows inserted. How far above the live
+data the plateau sits is meaningful only when a window of data is retained (a slow pipeline or
+`keep`): with delivered batches deleted within a tick the live data is almost nothing and the
+ratio is not informative. The sampler (every 30 s) runs `sum(pg_column_size(payload))`, which scans
+the whole table, so it adds its own load on a large log. A run of 1M unpaced rows
+lasts well under a minute, so it shows one or two periodic samples plus the final one; use
+`--rate` for a long steady-state run.
 
 ## Stage breakdown (`--stages`)
 
