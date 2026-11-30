@@ -127,7 +127,8 @@ jobs:
 
   integration:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The full --ignored suite takes ~28–31 min on a hosted runner since plan 10.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
