@@ -6,10 +6,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Features
 
-- **docs:** API reference from openapi.json (e2b9837)
-- **docs:** Starlight site scaffold (d040881)
-- **docs:** Generated CLI reference (b17d289)
-- **docs:** Generated config JSON Schema and reference (fe56777)
+- Docs site, edge image and pre-publication hardening (plan 11) (2f96417)
 - Log retention and backlog limits (plan 10) (8acd05c)
 - NATS JetStream sink (plan 9) (2da8b31)
 - Web UI and OIDC sign-in (plan 8b) (8037cf4)
@@ -27,21 +24,10 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Bug fixes
 
-- **docs:** Drop preserve_order, tidy enum notes, full sink paths (7c16aa8)
 - **source-postgres:** Readiness follows the replication slot for the pipeline's life (cd68656)
-
-### Documentation
-
-- Fix cookie rule, point remaining README references at the site (42688b3)
-- **site:** Deployment, operations, security, FAQ; slim README (9aec100)
-- **site:** Getting started, concepts, sources and sinks (2e1f135)
-- **plan 11:** Record the owner's approval (6088837)
-- **plan 11:** Record the D17 history rewrite and the PR-ref follow-up (9c35641)
-- Plan 11 (docs site, edge image, publication audit) and decisions (8bbe550)
 
 ### Infrastructure
 
-- **docs:** Docs job, link checks, changelog and Pages deploy (706636c)
 - Give the integration jobs 45 minutes (e9006ce)
 - Free runner disk in the check job (a53b8cd)
 - **docker:** Build the Debian tarball in its own job (1349755)
@@ -50,7 +36,6 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Other
 
-- test: guard serde_json features; drop the jsonschema dev-dependency (1fdc40b)
 - chore: move to the walle-io GitHub organization (4ec618f)
 - test: fix recurring flaky tests and add Kafka restart diagnostics (e6e51f4)
 
