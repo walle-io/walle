@@ -52,16 +52,19 @@ jobs:
       # Same internal-link mapping as ci.yml; the site's own absolute URLs (canonical links) map to
       # the built files too, so they pass before the first deploy. The 404 page is 404.html, not a
       # directory; lychee remaps before it excludes, so the exclusion names the remapped file form.
-      # Edit links need a GitHub login.
+      # Edit links need a GitHub login. Links to this repository's own files (blob/) on main are checked
+      # against the checkout: github.com answers bursts from runners with 429/503, and the file
+      # existing at HEAD is what matters.
       - name: All links
         uses: lycheeverse/lychee-action@v2
         with:
           lycheeVersion: v0.24.2
           args: >-
-            --no-progress --index-files index.html --max-retries 3
+            --no-progress --index-files index.html --max-retries 3 --retry-wait-time 10
             --root-dir ${{ github.workspace }}/site/dist
             --remap '^(file://.*/site/dist)/walle(/|$) ${1}/'
             --remap '^https://walle-io\.github\.io/walle(/|$) file://${{ github.workspace }}/site/dist/'
+            --remap '^https://github\.com/walle-io/walle/blob/main/(.+)$ file://${{ github.workspace }}/${1}'
             --exclude '^http://localhost'
             --exclude '/site/dist/404/$'
             --exclude '^https://github\.com/walle-io/walle/edit/'
