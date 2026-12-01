@@ -6,6 +6,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Features
 
+- Distributed mode, part 1 (plan 12a) — leased readers and workers over the system DB (69deda0)
 - Docs site, edge image and pre-publication hardening (plan 11) (2f96417)
 - Log retention and backlog limits (plan 10) (8acd05c)
 - NATS JetStream sink (plan 9) (2da8b31)
@@ -24,10 +25,16 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Bug fixes
 
+- **testkit:** Kafka start readiness by probe, diagnosed and retried (d8c7362)
 - **source-postgres:** Readiness follows the replication slot for the pipeline's life (cd68656)
+
+### Documentation
+
+- Regenerate the changelog after the plan 11 squash (2584f4b)
 
 ### Infrastructure
 
+- **docs-links:** Check this repo's own file links against the checkout (2be9e20)
 - Give the integration jobs 45 minutes (e9006ce)
 - Free runner disk in the check job (a53b8cd)
 - **docker:** Build the Debian tarball in its own job (1349755)
