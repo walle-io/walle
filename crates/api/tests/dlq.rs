@@ -123,6 +123,7 @@ async fn app() -> App {
                 never,
             ],
             1_700_000_000_000_000,
+            None,
         )
         .await
         .unwrap();
@@ -131,6 +132,7 @@ async fn app() -> App {
             "skippy",
             vec![entry(0, b"k1", ParkedStatus::Dead, fatal)],
             1_700_000_000_000_000,
+            None,
         )
         .await
         .unwrap();

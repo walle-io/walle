@@ -16,6 +16,7 @@ import {
   TabsList,
   TabsTrigger,
 } from "../../components/ui/tabs";
+import { AssignmentTable } from "./assignment-table";
 import { BacklogPanel } from "./backlog-panel";
 import { DiscardsTable } from "./discards-table";
 import { DlqTab } from "./dlq/dlq-tab";
@@ -95,6 +96,7 @@ export function PipelinePage({
             <PipelineConfig pipeline={p} />
             <div className="flex flex-col gap-4">
               <WorkersTable workers={p.workers} />
+              <AssignmentTable assignment={p.assignment} />
               <LagTable lag={p.lag} paused={p.state === "paused"} />
               <BacklogPanel backlog={p.backlog} />
             </div>

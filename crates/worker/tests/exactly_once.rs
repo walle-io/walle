@@ -17,8 +17,8 @@ use walle_core::log::{
     WriterLease,
 };
 use walle_core::parking::{
-    Blocking, ErrorInfo, ErrorKind, NewParked, ParkError, Parked, ParkedFilter, ParkedId,
-    ParkedStats, ParkedStatus, ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
+    Blocking, ErrorInfo, ErrorKind, NewParked, OwnerFence, ParkError, Parked, ParkedFilter,
+    ParkedId, ParkedStats, ParkedStatus, ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
 };
 use walle_core::retention::LogRetention as _;
 use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
@@ -32,7 +32,9 @@ use walle_testkit::{
     MemoryLog, MemoryParking, MemorySchemaRegistry, MemoryTxnSink, TxnScript, change,
 };
 use walle_transform::{ColumnRule, OnTransformError, Transform, TransformConfig};
-use walle_worker::{Exhausted, FailurePolicy, RetryPolicy, Worker, WorkerConfig, WorkerError};
+use walle_worker::{
+    Assignment, Exhausted, FailurePolicy, RetryPolicy, Worker, WorkerConfig, WorkerError,
+};
 
 const PIPELINE: &str = "p";
 
@@ -293,7 +295,7 @@ async fn park_dead(parking: &MemoryParking, lsn: u64, key: i64) {
         last_error: Some("dead before the test".into()),
         error_info: Default::default(),
     };
-    parking.park(PIPELINE, vec![entry], 0).await.unwrap();
+    parking.park(PIPELINE, vec![entry], 0, None).await.unwrap();
 }
 
 /// Waits until both sides committed `end`.
@@ -953,6 +955,15 @@ impl LogStore for FlakyLog {
         self.inner.join(group, lease, partition).await
     }
 
+    async fn claim(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        self.inner.claim(group, lease, partition).await
+    }
+
     async fn floor(
         &self,
         group: &ConsumerGroup,
@@ -1246,8 +1257,9 @@ impl ParkingStore for ParkingProbe {
         pipeline: &str,
         entries: Vec<NewParked>,
         now: i64,
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
-        self.inner.park(pipeline, entries, now).await
+        self.inner.park(pipeline, entries, now, fence).await
     }
     async fn any_parked(&self, pipeline: &str, partition: u32) -> Result<bool, ParkError> {
         self.inner.any_parked(pipeline, partition).await
@@ -1279,8 +1291,8 @@ impl ParkingStore for ParkingProbe {
             )
             .await
     }
-    async fn delivered(&self, id: ParkedId) -> Result<(), ParkError> {
-        self.inner.delivered(id).await
+    async fn delivered(&self, id: ParkedId, fence: Option<&OwnerFence>) -> Result<(), ParkError> {
+        self.inner.delivered(id, fence).await
     }
     async fn failed(
         &self,
@@ -1291,10 +1303,20 @@ impl ParkingStore for ParkingProbe {
         error: String,
         info: ErrorInfo,
         now: i64,
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
         self.call("failed", Call::Failed(id))?;
         self.inner
-            .failed(id, status, attempts, next_attempt_at, error, info, now)
+            .failed(
+                id,
+                status,
+                attempts,
+                next_attempt_at,
+                error,
+                info,
+                now,
+                fence,
+            )
             .await
     }
     async fn usage(&self, pipeline: &str) -> Result<ParkedUsage, ParkError> {
@@ -1338,8 +1360,9 @@ impl ParkingStore for ParkingProbe {
         ids: &[ParkedId],
         reason: &str,
         now: i64,
+        fence: Option<&OwnerFence>,
     ) -> Result<u64, ParkError> {
-        self.inner.remove(pipeline, ids, reason, now).await
+        self.inner.remove(pipeline, ids, reason, now, fence).await
     }
     async fn remove_where(
         &self,
@@ -1350,8 +1373,12 @@ impl ParkingStore for ParkingProbe {
     ) -> Result<u64, ParkError> {
         self.inner.remove_where(pipeline, status, reason, now).await
     }
-    async fn tombstone(&self, entries: Vec<Tombstone>) -> Result<(), ParkError> {
-        self.inner.tombstone(entries).await
+    async fn tombstone(
+        &self,
+        entries: Vec<Tombstone>,
+        fence: Option<&OwnerFence>,
+    ) -> Result<(), ParkError> {
+        self.inner.tombstone(entries, fence).await
     }
     async fn tombstones(&self, pipeline: &str, limit: usize) -> Result<Vec<Tombstone>, ParkError> {
         self.inner.tombstones(pipeline, limit).await
@@ -1363,10 +1390,11 @@ impl ParkingStore for ParkingProbe {
         seq: u64,
         epoch: u64,
         ids: &[ParkedId],
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
         self.call("begin", Call::Begin(seq, ids.to_vec()))?;
         self.inner
-            .begin_redelivery(pipeline, partition, seq, epoch, ids)
+            .begin_redelivery(pipeline, partition, seq, epoch, ids, fence)
             .await
     }
     async fn pending_redelivery(
@@ -1382,10 +1410,11 @@ impl ParkingStore for ParkingProbe {
         partition: u32,
         seq: u64,
         epoch: u64,
+        fence: Option<&OwnerFence>,
     ) -> Result<u64, ParkError> {
         self.call("finish", Call::Finish(seq))?;
         self.inner
-            .finish_redelivery(pipeline, partition, seq, epoch)
+            .finish_redelivery(pipeline, partition, seq, epoch, fence)
             .await
     }
     async fn abandon_redelivery(
@@ -1394,10 +1423,11 @@ impl ParkingStore for ParkingProbe {
         partition: u32,
         seq: u64,
         epoch: u64,
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
         self.call("abandon", Call::Abandon(seq))?;
         self.inner
-            .abandon_redelivery(pipeline, partition, seq, epoch)
+            .abandon_redelivery(pipeline, partition, seq, epoch, fence)
             .await
     }
 }
@@ -1416,7 +1446,7 @@ async fn park_due(parking: &MemoryParking, lsn: u64, key: i64, attempts: u32) ->
         last_error: Some("failed before the test".into()),
         error_info: Default::default(),
     };
-    parking.park(PIPELINE, vec![entry], 0).await.unwrap();
+    parking.park(PIPELINE, vec![entry], 0, None).await.unwrap();
     id_at(parking, lsn).await
 }
 
@@ -1825,7 +1855,7 @@ async fn eos_pending_redelivery_with_ahead_sequence_stops() {
     let log = Arc::new(MemoryLog::new(1));
     let parking = Arc::new(MemoryParking::new());
     parking
-        .begin_redelivery(PIPELINE, 0, 2, EPOCH, &[])
+        .begin_redelivery(PIPELINE, 0, 2, EPOCH, &[], None)
         .await
         .unwrap();
     let sink = Arc::new(MemoryTxnSink::new());
@@ -1867,7 +1897,7 @@ async fn eos_pending_redelivery_without_sink_offsets_warns_and_resends() {
     let parking = Arc::new(MemoryParking::new());
     let id = park_due(&parking, 0, 1, 0).await;
     parking
-        .begin_redelivery(PIPELINE, 0, 3, EPOCH, &[id])
+        .begin_redelivery(PIPELINE, 0, 3, EPOCH, &[id], None)
         .await
         .unwrap();
     let probe = ParkingProbe::new(parking.clone());
@@ -1979,7 +2009,7 @@ async fn eos_unknown_redelivery_then_shutdown_during_reopen_writes_nothing_more(
         last_error: None,
         error_info: Default::default(),
     };
-    parking.park(PIPELINE, vec![entry], 0).await.unwrap();
+    parking.park(PIPELINE, vec![entry], 0, None).await.unwrap();
     let sink = Arc::new(MemoryTxnSink::new());
     sink.script([TxnScript::Commit, TxnScript::UnknownAborted]);
     let txn = Probe::new(sink.clone(), log.clone());
@@ -2018,9 +2048,12 @@ async fn eos_unknown_redelivery_then_shutdown_during_reopen_writes_nothing_more(
 /// `config()` with the lease of epoch `epoch`.
 fn with_lease(epoch: u64) -> WorkerConfig {
     WorkerConfig {
-        lease: ConsumerLease {
-            member: format!("w{epoch}"),
-            epoch,
+        assignment: Assignment::Static {
+            partitions: vec![0],
+            lease: ConsumerLease {
+                member: format!("w{epoch}"),
+                epoch,
+            },
         },
         ..config()
     }
@@ -2064,7 +2097,7 @@ impl Overlap {
             last_error: Some("failed before the test".into()),
             error_info: Default::default(),
         };
-        parking.park(PIPELINE, vec![entry], 0).await.unwrap();
+        parking.park(PIPELINE, vec![entry], 0, None).await.unwrap();
         let x = id_at(&parking, 0).await;
         let sink = Arc::new(MemoryTxnSink::new());
         sink.set_committed(0, Some(commit(1, 0)));
@@ -2097,7 +2130,7 @@ impl Overlap {
     /// without abandoning the record (as a zombie that crashes before its write would).
     async fn zombie_redelivers(&mut self) {
         self.parking
-            .begin_redelivery(PIPELINE, 0, 1, EPOCH, &[self.x])
+            .begin_redelivery(PIPELINE, 0, 1, EPOCH, &[self.x], None)
             .await
             .unwrap();
         let outcome = self.zombie.write(&[change("s", 0, 1)], commit(1, 1)).await;
@@ -2220,7 +2253,7 @@ async fn eos_newer_workers_pending_row_in_run_phase_stops() {
     fill(o.log.as_ref(), &[2]).await;
     wait_committed(o.log.as_ref(), &o.sink, 2).await;
     o.parking
-        .begin_redelivery(PIPELINE, 0, 2, EPOCH + 2, &[o.x])
+        .begin_redelivery(PIPELINE, 0, 2, EPOCH + 2, &[o.x], None)
         .await
         .unwrap();
 
@@ -2508,7 +2541,7 @@ async fn park_due_change(parking: &MemoryParking, change: Change, attempts: u32)
         last_error: Some("failed before the test".into()),
         error_info: Default::default(),
     };
-    parking.park(PIPELINE, vec![entry], 0).await.unwrap();
+    parking.park(PIPELINE, vec![entry], 0, None).await.unwrap();
     id_at(parking, lsn).await
 }
 
@@ -2906,4 +2939,255 @@ async fn eos_projected_record_shape() {
     assert_eq!(n_of(&visible[0]), Some(5));
     let route = visible[0].route.as_ref().expect("routed");
     assert_eq!(route.text("topic"), Some("cdc.public.t"));
+}
+
+// Leased partitions (D5): an exactly_once partition moving between members of a cluster.
+
+/// A lease handback that records `(epoch, released)` per call (`false`: relinquished).
+#[derive(Default)]
+struct Handback(Mutex<Vec<(u64, bool)>>);
+
+impl walle_worker::LeaseHandback for Handback {
+    fn release(&self, _: &walle_core::cluster::LeaseName, epoch: u64) {
+        self.0.lock().unwrap().push((epoch, true));
+    }
+
+    fn relinquish(&self, _: &walle_core::cluster::LeaseName, epoch: u64, _: &str) {
+        self.0.lock().unwrap().push((epoch, false));
+    }
+}
+
+/// A member of the cluster holding partition 0 at `epoch` under a guard on its own clock.
+struct Member {
+    clock: Arc<walle_core::cluster::ManualClock>,
+    control: walle_core::cluster::GuardControl,
+    handback: Arc<Handback>,
+    shutdown: CancellationToken,
+    task: Handle,
+}
+
+impl Member {
+    fn start(
+        log: &Arc<MemoryLog>,
+        parking: &Arc<MemoryParking>,
+        sink: &Arc<MemoryTxnSink>,
+        epoch: u64,
+    ) -> Self {
+        use walle_core::cluster::{GuardClock, LeaseGuard, LeaseName, ManualClock};
+        let clock = Arc::new(ManualClock::new());
+        let guard_clock: Arc<dyn GuardClock> = clock.clone();
+        let (control, guard) = LeaseGuard::issue(
+            LeaseName::Partition {
+                pipeline: PIPELINE.into(),
+                partition: 0,
+            },
+            epoch,
+            guard_clock.now() + Duration::from_secs(3600),
+            guard_clock,
+        );
+        let guards = tokio::sync::watch::channel(BTreeMap::from([("0".to_owned(), guard)])).1;
+        let handback = Arc::new(Handback::default());
+        let worker = eos_worker(
+            log.clone(),
+            parking.clone(),
+            sink.clone(),
+            WorkerConfig {
+                assignment: Assignment::Leased {
+                    member: format!("m{epoch}"),
+                    guards,
+                    handback: handback.clone(),
+                },
+                ..config()
+            },
+        );
+        let (shutdown, task) = spawn(worker);
+        Self {
+            clock,
+            control,
+            handback,
+            shutdown,
+            task,
+        }
+    }
+
+    /// Stalls this member past its guard's deadline.
+    fn expire(&self) {
+        self.clock.advance(Duration::from_secs(7200));
+    }
+
+    async fn handed_back(&self) -> (u64, bool) {
+        wait_until(
+            "the lease handed back",
+            Duration::from_secs(3),
+            async || !self.handback.0.lock().unwrap().is_empty(),
+        )
+        .await;
+        let calls = self.handback.0.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        calls[0]
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(3), self.task)
+            .await
+            .expect("the worker stops")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// The partition moves four times: on a revoke, then twice by a stalled holder losing its guard
+/// mid-transaction (once after its transaction committed at the sink, once before), and finally
+/// to a member whose open reconciles what the stalled one left. Every change reaches the sink
+/// exactly once, in order, and no stalled holder reopens.
+#[tokio::test]
+async fn eos_partition_moves_between_members_exactly_once() {
+    let log = Arc::new(MemoryLog::new(1));
+    let parking = Arc::new(MemoryParking::fenced_by(log.clone()));
+    let sink = Arc::new(MemoryTxnSink::new());
+    fill(log.as_ref(), &[1, 2, 3, 4, 5]).await;
+
+    // A: delivers, then is revoked and releases.
+    let a = Member::start(&log, &parking, &sink, 10);
+    wait_committed(log.as_ref(), &sink, 5).await;
+    a.control.request_revoke();
+    assert_eq!(a.handed_back().await, (10, true));
+
+    // B: delivers, then stalls after its transaction committed at the sink.
+    fill(log.as_ref(), &[6, 7, 8, 9, 10]).await;
+    let b = Member::start(&log, &parking, &sink, 20);
+    wait_committed(log.as_ref(), &sink, 10).await;
+    sink.script([TxnScript::CommitThenHang]);
+    fill(log.as_ref(), &[11, 12, 13]).await;
+    wait_until(
+        "B's write committed at the sink",
+        Duration::from_secs(3),
+        async || sink.committed(0).map(|c| c.next) == Some(Offset(13)),
+    )
+    .await;
+    let opens = sink.opens(0);
+    b.expire();
+    assert_eq!(b.handed_back().await, (20, false));
+    assert_eq!(sink.opens(0), opens, "a lost holder does not reopen");
+    assert_eq!(
+        walle(log.as_ref()).await,
+        Some(Offset(10)),
+        "B's walle commit never landed"
+    );
+
+    // C: its open catches walle up to the sink, then it stalls before its transaction commits.
+    let c = Member::start(&log, &parking, &sink, 30);
+    wait_committed(log.as_ref(), &sink, 13).await;
+    sink.script([TxnScript::Hang]);
+    fill(log.as_ref(), &[14, 15]).await;
+    // C's write hangs without committing.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(sink.committed(0).map(|c| c.next), Some(Offset(13)));
+    assert_eq!(visible_lsns(&sink), (0..13).collect::<Vec<_>>());
+    let opens = sink.opens(0);
+    c.expire();
+    assert_eq!(c.handed_back().await, (30, false));
+    assert_eq!(sink.opens(0), opens, "a lost holder does not reopen");
+
+    // D: redoes C's batch.
+    let d = Member::start(&log, &parking, &sink, 40);
+    wait_committed(log.as_ref(), &sink, 15).await;
+    assert_eq!(visible_lsns(&sink), (0..15).collect::<Vec<_>>());
+    assert_eq!(sink.committed(0).map(|c| c.epoch), Some(40));
+    for member in [a, b, c, d] {
+        member.stop().await;
+    }
+}
+
+/// A holder loses its guard during a parked redelivery's transaction, leaving its pending record:
+/// the new owner's open settles it by the sink's seq and epoch (finished if that transaction
+/// committed, abandoned and redelivered if not), so the parked change reaches the sink once.
+#[tokio::test]
+async fn eos_pending_redelivery_settled_by_new_owner() {
+    for (script, committed) in [(TxnScript::CommitThenHang, true), (TxnScript::Hang, false)] {
+        let log = Arc::new(MemoryLog::new(1));
+        let parking = Arc::new(MemoryParking::fenced_by(log.clone()));
+        let sink = Arc::new(MemoryTxnSink::new());
+        fill(log.as_ref(), &[7, 8]).await;
+        // An earlier owner (epoch 5) committed past both and parked key 7's change for retry.
+        let earlier = ConsumerLease {
+            member: "m5".into(),
+            epoch: 5,
+        };
+        log.commit(&group(), &earlier, 0, Offset(2)).await.unwrap();
+        sink.set_committed(
+            0,
+            Some(SinkCommit {
+                next: Offset(2),
+                seq: 1,
+                epoch: 5,
+            }),
+        );
+        let entry = NewParked {
+            partition: 0,
+            log_offset: Offset(0),
+            group_key: group_key(7),
+            change: change("s", 0, 7),
+            status: ParkedStatus::Retrying,
+            attempts: 1,
+            next_attempt_at: Some(0),
+            last_error: Some("down".into()),
+            error_info: Default::default(),
+        };
+        parking.park(PIPELINE, vec![entry], 0, None).await.unwrap();
+
+        sink.script([script]);
+        let a = Member::start(&log, &parking, &sink, 10);
+        wait_until(
+            "A's redelivery record",
+            Duration::from_secs(3),
+            async || {
+                parking
+                    .pending_redelivery(PIPELINE, 0)
+                    .await
+                    .unwrap()
+                    .is_some()
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            sink.committed(0).map(|c| (c.seq, c.epoch)),
+            Some(if committed { (2, 10) } else { (1, 5) })
+        );
+        a.expire();
+        assert_eq!(a.handed_back().await, (10, false));
+        let pending = parking.pending_redelivery(PIPELINE, 0).await.unwrap();
+        assert_eq!(
+            pending.map(|p| (p.seq, p.epoch)),
+            Some((2, 10)),
+            "left for B"
+        );
+        assert_eq!(sink.opens(0), 1, "A never reopened");
+
+        let b = Member::start(&log, &parking, &sink, 20);
+        wait_drained(&parking).await;
+        wait_until("settled", Duration::from_secs(3), async || {
+            parking
+                .pending_redelivery(PIPELINE, 0)
+                .await
+                .unwrap()
+                .is_none()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(visible_lsns(&sink), vec![0], "committed: {committed}");
+        assert_eq!(
+            sink.committed(0).map(|c| (c.next, c.seq, c.epoch)),
+            Some(if committed {
+                (Offset(2), 2, 10)
+            } else {
+                (Offset(2), 2, 20)
+            })
+        );
+        assert!(b.handback.0.lock().unwrap().is_empty());
+        a.stop().await;
+        b.stop().await;
+    }
 }

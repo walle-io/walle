@@ -401,6 +401,48 @@
       ],
       "description": "`\"h1:9092,h2:9092\"` or `[\"h1:9092\", \"h2:9092\"]`."
     },
+    "ClusterConfig": {
+      "additionalProperties": false,
+      "description": "`cluster`: single or distributed mode and the lease timings.",
+      "properties": {
+        "lease_ttl": {
+          "default": "10s",
+          "description": "How long a lease lasts without renewal (3s to 5min). A humantime duration. Used only in\n`distributed` mode.",
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/ClusterMode",
+          "default": "single",
+          "description": "`single`: every process runs what it is told, with no leases. `distributed`: processes\nshare the work through leases. All processes on one system DB must use the same mode;\na process refuses to start beside one in the other mode."
+        },
+        "renew_interval": {
+          "default": "2s",
+          "description": "How often a holder renews its leases. `renew_interval * 3` must not exceed `lease_ttl`.\nA humantime duration.",
+          "type": "string"
+        },
+        "safety_margin": {
+          "default": "2s",
+          "description": "How long before its lease expires a holder stops acting on it. Must be at least\n`lease_ttl / 10`, and leave at least two renewals: `lease_ttl - safety_margin >= 2 *\nrenew_interval`. A humantime duration.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ClusterMode": {
+      "description": "How walle processes sharing one system DB divide the work (`cluster.mode`).",
+      "oneOf": [
+        {
+          "const": "single",
+          "description": "Every process runs everything it is told to: one reader per source, one worker per\npipeline, no leases.",
+          "type": "string"
+        },
+        {
+          "const": "distributed",
+          "description": "Processes share the work through leases (one reader per source, partitions spread over\nthe members).",
+          "type": "string"
+        }
+      ]
+    },
     "ColumnRule": {
       "additionalProperties": false,
       "description": "One rule of `pipelines[].columns`: a column projection for the tables it matches.",
@@ -1688,6 +1730,11 @@
         "publication": {
           "description": "The publication whose tables are read.",
           "type": "string"
+        },
+        "takeover_terminate": {
+          "default": true,
+          "description": "`distributed` mode only (ignored in `single`): when this source's replication slot is\nstill held by a walsender of a previous reader that is no longer alive, terminate that\nbackend (`pg_terminate_backend`) so the new reader can take the slot at once, instead of\nwaiting for the source's TCP timeouts. The only action walle ever takes on a source\nbesides reading it.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -1978,6 +2025,17 @@
         }
       ],
       "description": "The management API. Omitted: no API listener, whatever the roles."
+    },
+    "cluster": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ClusterConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "How walle processes sharing this system DB divide the work. Omitted: `mode: single`."
     },
     "log": {
       "$ref": "#/$defs/LogConfig",

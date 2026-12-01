@@ -305,6 +305,7 @@ pub const TOP_LEVEL_ORDER: &[&str] = &[
     "shutdown_timeout",
     "system_db_pool",
     "system_db_migrations",
+    "cluster",
 ];
 
 /// The root keys in [`TOP_LEVEL_ORDER`], then any others, sorted.

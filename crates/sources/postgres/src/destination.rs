@@ -36,7 +36,7 @@ use walle_core::{
 };
 
 use tracing::Instrument as _;
-use walle_telemetry::{SourceMetrics, trace::current_traceparent};
+use walle_telemetry::{ClusterMetrics, SourceMetrics, trace::current_traceparent};
 
 use crate::backfill::reconcile::{Reconciler, StreamBatch};
 use crate::convert::{
@@ -99,15 +99,29 @@ fn cache_key(schema: &ReplicatedTableSchema) -> SchemaCacheKey {
 #[derive(Clone)]
 pub(crate) struct Recorder {
     metrics: SourceMetrics,
+    /// Where cluster events go (`walsender_terminated`); a no-op meter until set.
+    cluster: ClusterMetrics,
     source: [KeyValue; 1],
 }
 
 impl Recorder {
     pub(crate) fn new(metrics: SourceMetrics, source: &SourceId) -> Self {
+        let meter = opentelemetry::metrics::noop::NoopMeterProvider::new().meter("walle");
         Self {
             metrics,
+            cluster: ClusterMetrics::new(&meter),
             source: [KeyValue::new("source", source.to_string())],
         }
+    }
+
+    pub(crate) fn cluster(&self) -> &ClusterMetrics {
+        &self.cluster
+    }
+
+    /// Record cluster events into `cluster` instead of the default no-op meter.
+    pub(crate) fn with_cluster(mut self, cluster: ClusterMetrics) -> Self {
+        self.cluster = cluster;
+        self
     }
 
     /// A recorder on a no-op meter, the default until metrics are configured.
@@ -124,6 +138,12 @@ impl Recorder {
                 KeyValue::new("reason", "schema_change"),
             ],
         );
+    }
+
+    /// A reader leader terminated the stale walsender holding its slot (`takeover_terminate`).
+    pub(crate) fn walsender_terminated(&self) {
+        self.cluster
+            .walsender_terminated(&self.source[0].value.to_string());
     }
 
     fn registration(&self, table: &str) {
@@ -800,10 +820,13 @@ fn schema_error(err: SchemaError) -> EtlError {
 }
 
 fn emit_error(err: &LogError) -> EtlError {
-    // A backend failure, and an append skipped behind one, are transient (etl retries); fencing
-    // and the rest need intervention.
+    // A backend failure, an append skipped behind one, and an append refused because the reader's
+    // lease is gone (distributed mode: the supervisor stops the source on the loss) are transient
+    // (etl retries); fencing and the rest need intervention. None acknowledges the position.
     let kind = match err {
-        LogError::Backend(_) | LogError::Poisoned { .. } => ErrorKind::DestinationConnectionFailed,
+        LogError::Backend(_) | LogError::Poisoned { .. } | LogError::LeaseLost { .. } => {
+            ErrorKind::DestinationConnectionFailed
+        }
         _ => ErrorKind::DestinationError,
     };
     etl_error!(kind, "Appending changes to the walle log failed", err)

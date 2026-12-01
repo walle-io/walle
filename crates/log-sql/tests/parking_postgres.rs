@@ -4,6 +4,7 @@
 //! Every store `make` builds gets its own freshly created database, so checks never see each
 //! other's data.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
@@ -26,6 +27,37 @@ async fn fresh_store(pg: &PgContainer) -> PgParking {
         .await
         .expect("connect PgParking")
 }
+
+/// A `PgLog` (two partitions) and a `PgParking` on one fresh database.
+async fn fresh_pair(pg: &PgContainer) -> (Arc<PgLog>, PgParking) {
+    let log = PgLog::connect(&fresh_db(pg).await, 2)
+        .await
+        .expect("connect PgLog");
+    let parking = PgParking::from_pool(log.read_pool().clone())
+        .await
+        .expect("parking from the log's pool");
+    (Arc::new(log), parking)
+}
+
+macro_rules! fenced {
+    ($($check:ident),+ $(,)?) => {$(
+        #[tokio::test]
+        #[ignore = "needs Docker"]
+        async fn $check() {
+            let pg = PgContainer::start().await;
+            c::$check(async || fresh_pair(&pg).await).await;
+        }
+    )+};
+}
+
+fenced!(
+    fenced_park_is_rejected_and_writes_nothing,
+    fenced_writes_are_rejected_and_change_nothing,
+    fenced_redelivery_begin_is_rejected,
+    unfenced_operator_calls_still_work,
+    stale_park_after_takeover_is_fenced,
+    run_fenced,
+);
 
 macro_rules! conformance {
     ($($check:ident),+ $(,)?) => {$(
@@ -113,7 +145,12 @@ async fn park_is_all_or_nothing() {
     let pg = PgContainer::start().await;
     let store = fresh_store(&pg).await;
     let result = store
-        .park("p", vec![entry(0, 1), entry(u32::MAX, 2), entry(0, 3)], 0)
+        .park(
+            "p",
+            vec![entry(0, 1), entry(u32::MAX, 2), entry(0, 3)],
+            0,
+            None,
+        )
         .await;
     let err = result.expect_err("partition beyond int must fail the batch");
     assert!(err.to_string().contains("out of range"), "{err}");
@@ -121,7 +158,7 @@ async fn park_is_all_or_nothing() {
     assert_eq!(store.usage("p").await.unwrap().messages, 0);
 
     // The store still works afterwards.
-    store.park("p", vec![entry(0, 1)], 0).await.unwrap();
+    store.park("p", vec![entry(0, 1)], 0, None).await.unwrap();
     assert_eq!(store.list("p", everything()).await.unwrap().len(), 1);
 }
 
@@ -135,7 +172,7 @@ async fn shares_migrations_with_pg_log() {
     let url = fresh_db(&pg).await;
     let parking = PgParking::connect(&url).await.expect("parking first");
     let log = PgLog::connect(&url, 2).await.expect("log second");
-    parking.park("p", vec![entry(0, 1)], 0).await.unwrap();
+    parking.park("p", vec![entry(0, 1)], 0, None).await.unwrap();
     assert_eq!(parking.usage("p").await.unwrap().messages, 1);
     drop(log);
 
@@ -144,7 +181,7 @@ async fn shares_migrations_with_pg_log() {
     let parking = PgParking::from_pool(log.read_pool().clone())
         .await
         .expect("parking from the log's pool");
-    parking.park("p", vec![entry(0, 1)], 0).await.unwrap();
+    parking.park("p", vec![entry(0, 1)], 0, None).await.unwrap();
     assert_eq!(parking.usage("p").await.unwrap().messages, 1);
     // The pool's connections keep their default search_path.
     let path: String = sqlx::query_scalar("SHOW search_path")
@@ -166,7 +203,7 @@ async fn concurrent_purges_do_not_over_delete() {
     for round in 0..10 {
         let pipeline = format!("p{round}");
         let batch = (0..N).map(|o| entry((o % 4) as u32, o)).collect();
-        store.park(&pipeline, batch, 0).await.unwrap();
+        store.park(&pipeline, batch, 0, None).await.unwrap();
 
         let (a, b) = tokio::join!(
             store.purge_oldest(&pipeline, N - 3, u64::MAX, "discarded_old", 1),
@@ -192,7 +229,7 @@ async fn expire_dead_rechecks_rows_revived_meanwhile() {
         status: ParkedStatus::Dead,
         ..entry(0, 1)
     };
-    store.park("p", vec![dead], 0).await.unwrap();
+    store.park("p", vec![dead], 0, None).await.unwrap();
     let id = store.list("p", everything()).await.unwrap()[0].id;
 
     // An operator's revive, held open so expire_dead has to wait on the row.
@@ -245,7 +282,7 @@ async fn finish_redelivery_is_one_statement_atomic() {
     for round in 0..20u64 {
         let pipeline = format!("p{round}");
         let batch = (0..5).map(|o| entry(0, o)).collect();
-        store.park(&pipeline, batch, 0).await.unwrap();
+        store.park(&pipeline, batch, 0, None).await.unwrap();
         let ids: Vec<_> = store
             .list(&pipeline, everything())
             .await
@@ -254,13 +291,13 @@ async fn finish_redelivery_is_one_statement_atomic() {
             .map(|e| e.id)
             .collect();
         store
-            .begin_redelivery(&pipeline, 0, 3, 9, &ids)
+            .begin_redelivery(&pipeline, 0, 3, 9, &ids, None)
             .await
             .unwrap();
 
         let (finished, removed) = tokio::join!(
-            store.finish_redelivery(&pipeline, 0, 3, 9),
-            store.remove(&pipeline, &ids, "skipped", 1),
+            store.finish_redelivery(&pipeline, 0, 3, 9, None),
+            store.remove(&pipeline, &ids, "skipped", 1, None),
         );
         let (finished, removed) = (finished.unwrap(), removed.unwrap());
         assert_eq!(finished + removed, 5, "round {round}: each id deleted once");
@@ -298,7 +335,7 @@ async fn concurrent_begins_record_exactly_one() {
             let pipeline = pipeline.clone();
             tokio::spawn(async move {
                 store
-                    .begin_redelivery(&pipeline, 0, seq, 10 + seq, &[seq as i64])
+                    .begin_redelivery(&pipeline, 0, seq, 10 + seq, &[seq as i64], None)
                     .await
             })
         };
@@ -323,4 +360,151 @@ async fn concurrent_begins_record_exactly_one() {
             })
         );
     }
+}
+
+/// Waits until some statement of the database waits on a lock (a minute at most).
+async fn until_lock_wait(url: &str) {
+    use sqlx::{Connection, PgConnection};
+    let mut observer = PgConnection::connect(url).await.unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&mut observer)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "nothing blocked");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+fn owner(epoch: u64) -> walle_core::log::ConsumerLease {
+    walle_core::log::ConsumerLease {
+        member: format!("m{epoch}"),
+        epoch,
+    }
+}
+
+fn fence(epoch: u64) -> walle_core::parking::OwnerFence {
+    walle_core::parking::OwnerFence {
+        group: walle_core::log::ConsumerGroup("p".into()),
+        partition: 0,
+        epoch,
+    }
+}
+
+/// A claim racing an in-flight fenced write waits for it: the write's lock on the fence row
+/// (emulated by an open transaction holding it `FOR SHARE`, as the fenced statement does until
+/// it commits) blocks the claim until the write's transaction ends. Afterwards a park with the
+/// old epoch is `Fenced`.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn claim_waits_for_an_in_flight_fenced_write() {
+    use sqlx::{Connection, PgConnection};
+    use walle_core::log::{ConsumerGroup, LogStore};
+    use walle_core::parking::ParkError;
+
+    let pg = PgContainer::start().await;
+    let url = fresh_db(&pg).await;
+    let log = Arc::new(PgLog::connect(&url, 1).await.unwrap());
+    let parking = PgParking::from_pool(log.read_pool().clone()).await.unwrap();
+    let group = ConsumerGroup("p".into());
+    log.claim(&group, &owner(5), 0).await.unwrap();
+
+    let mut writer = PgConnection::connect(&url).await.unwrap();
+    let mut write = writer.begin().await.unwrap();
+    let held: i64 = sqlx::query_scalar(
+        "SELECT epoch FROM walle.consumer_offsets WHERE grp = 'p' AND partition = 0 FOR SHARE",
+    )
+    .fetch_one(&mut *write)
+    .await
+    .unwrap();
+    assert_eq!(held, 5);
+
+    let claim = tokio::spawn({
+        let log = log.clone();
+        async move { log.claim(&ConsumerGroup("p".into()), &owner(6), 0).await }
+    });
+    until_lock_wait(&url).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!claim.is_finished(), "the claim waits for the write");
+    write.commit().await.unwrap();
+    claim.await.unwrap().unwrap();
+
+    match parking
+        .park("p", vec![entry(0, 1)], 0, Some(&fence(5)))
+        .await
+    {
+        Err(ParkError::Fenced {
+            epoch: 5,
+            current: 6,
+            ..
+        }) => {}
+        other => panic!("expected Fenced, got {other:?}"),
+    }
+    assert!(parking.list("p", everything()).await.unwrap().is_empty());
+}
+
+/// A fenced park racing an in-flight claim (emulated by an open transaction that has recorded
+/// the new epoch on the row, as the claim's upsert does) waits for it, then sees the new epoch:
+/// `Fenced`, nothing stored. Had the claim rolled back, the park would go through.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn fenced_park_waits_for_an_in_flight_claim_and_sees_it() {
+    use sqlx::{Connection, PgConnection};
+    use walle_core::log::{ConsumerGroup, LogStore};
+    use walle_core::parking::ParkError;
+
+    let pg = PgContainer::start().await;
+    let url = fresh_db(&pg).await;
+    let log = Arc::new(PgLog::connect(&url, 1).await.unwrap());
+    let parking = Arc::new(PgParking::from_pool(log.read_pool().clone()).await.unwrap());
+    log.claim(&ConsumerGroup("p".into()), &owner(5), 0)
+        .await
+        .unwrap();
+
+    for commit in [false, true] {
+        let mut claimer = PgConnection::connect(&url).await.unwrap();
+        let mut claim = claimer.begin().await.unwrap();
+        sqlx::query(
+            "UPDATE walle.consumer_offsets SET epoch = 6, member = 'm6' \
+             WHERE grp = 'p' AND partition = 0",
+        )
+        .execute(&mut *claim)
+        .await
+        .unwrap();
+        let offset = if commit { 2 } else { 1 };
+        let park = tokio::spawn({
+            let parking = parking.clone();
+            async move {
+                parking
+                    .park("p", vec![entry(0, offset)], 0, Some(&fence(5)))
+                    .await
+            }
+        });
+        until_lock_wait(&url).await;
+        assert!(!park.is_finished(), "the park waits for the claim");
+        if commit {
+            claim.commit().await.unwrap();
+            match park.await.unwrap() {
+                Err(ParkError::Fenced {
+                    epoch: 5,
+                    current: 6,
+                    ..
+                }) => {}
+                other => panic!("expected Fenced, got {other:?}"),
+            }
+        } else {
+            claim.rollback().await.unwrap();
+            park.await.unwrap().unwrap();
+        }
+    }
+    let stored = parking.list("p", everything()).await.unwrap();
+    assert_eq!(stored.len(), 1, "only the park after the rolled-back claim");
+    assert_eq!(stored[0].log_offset, Offset(1));
 }

@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::log::{LogError, Offset};
+use crate::parking::OwnerFence;
 
 /// Which limit of a pipeline's backlog was reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -234,7 +235,16 @@ pub trait LogRetention: Send + Sync {
     ) -> Result<Option<Vec<Discard>>, LogError>;
 
     /// Record a worker's `skipped` discard.
-    async fn record_skip(&self, discard: &Discard) -> Result<(), LogError>;
+    ///
+    /// Owner-fenced like the parking store's worker writes (see `walle_core::parking`, "Owner
+    /// fencing"): with `Some(fence)`, an epoch recorded for the fence's `(group, partition)` above
+    /// `fence.epoch` fails the call with `ConsumerFenced` (its `member` empty: a fence names no
+    /// member) and records nothing. Workers pass `Some`.
+    async fn record_skip(
+        &self,
+        discard: &Discard,
+        fence: Option<&OwnerFence>,
+    ) -> Result<(), LogError>;
 
     /// `pipeline`'s discards with a sequence number above `after_seq`, oldest first, at most
     /// `limit`, with their sequence numbers.

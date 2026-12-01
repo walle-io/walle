@@ -65,6 +65,7 @@ The Postgres databases changes are read from.
 | `sources[].max_in_flight_batches` | integer | `1` | Most batches whose log emits may be in flight at once (1 to 16). 1 makes each batch durable before the next one is dispatched. |
 | `sources[].memory_backpressure` | object or null |  | Pause reading while memory use is high. Omitted: never pause. |
 | `sources[].publication` | string | required | The publication whose tables are read. |
+| `sources[].takeover_terminate` | boolean | `true` | `distributed` mode only (ignored in `single`): when this source's replication slot is still held by a walsender of a previous reader that is no longer alive, terminate that backend (`pg_terminate_backend`) so the new reader can take the slot at once, instead of waiting for the source's TCP timeouts. The only action walle ever takes on a source besides reading it. |
 
 ### `sources[].backfill`
 
@@ -376,6 +377,19 @@ Connection pool sizes for the system DB. Omitted: sized from `log.partitions`.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `system_db_migrations` | string | `auto` | Whether a start applies pending system DB migrations (`auto`) or refuses to start with any pending (`verify`, for `walle migrate` run as a separate step). The environment variable `WALLE_SYSTEM_DB_MIGRATIONS` (set and non-empty) overrides it. Values: `auto` (A start applies pending migrations), `verify` (A start with pending migrations fails; `walle migrate` applies them). |
+
+## `cluster`
+
+How walle processes sharing this system DB divide the work. Omitted: `mode: single`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `cluster.lease_ttl` | string | `10s` | How long a lease lasts without renewal (3s to 5min). A humantime duration. Used only in `distributed` mode. |
+| `cluster.mode` | string | `single` | `single`: every process runs what it is told, with no leases. `distributed`: processes share the work through leases. All processes on one system DB must use the same mode; a process refuses to start beside one in the other mode. Values: `single` (Every process runs everything it is told to: one reader per source, one worker per
+pipeline, no leases), `distributed` (Processes share the work through leases (one reader per source, partitions spread over
+the members)). |
+| `cluster.renew_interval` | string | `2s` | How often a holder renews its leases. `renew_interval * 3` must not exceed `lease_ttl`. A humantime duration. |
+| `cluster.safety_margin` | string | `2s` | How long before its lease expires a holder stops acting on it. Must be at least `lease_ttl / 10`, and leave at least two renewals: `lease_ttl - safety_margin >= 2 * renew_interval`. A humantime duration. |
 
 ## Sinks
 

@@ -13,7 +13,7 @@ use walle_core::schema::SchemaRegistry as _;
 use walle_core::sink::{BatchOutcome, Sink, SinkError};
 use walle_core::{Change, Origin, SourceId, Value, partition_for};
 use walle_testkit::{MemoryLog, MemoryParking, MemorySchemaRegistry, change};
-use walle_worker::{FailurePolicy, RetryPolicy, Worker, WorkerConfig, WorkerError};
+use walle_worker::{Assignment, FailurePolicy, RetryPolicy, Worker, WorkerConfig, WorkerError};
 
 const PARTITIONS: u32 = 4;
 
@@ -58,6 +58,21 @@ async fn fill(log: &MemoryLog, partition: u32, keys: &[i64]) {
 
 fn group() -> ConsumerGroup {
     ConsumerGroup("g".into())
+}
+
+fn lease() -> ConsumerLease {
+    ConsumerLease {
+        member: "w1".into(),
+        epoch: 1,
+    }
+}
+
+/// `config()`'s lease, on partition 0 only.
+fn on_partition_0() -> Assignment {
+    Assignment::Static {
+        partitions: vec![0],
+        lease: lease(),
+    }
 }
 
 fn config() -> WorkerConfig {
@@ -464,6 +479,15 @@ impl LogStore for FlakyLog {
         self.inner.join(group, lease, partition).await
     }
 
+    async fn claim(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        self.inner.claim(group, lease, partition).await
+    }
+
     async fn floor(
         &self,
         group: &ConsumerGroup,
@@ -483,7 +507,7 @@ async fn transient_commit_and_committed_errors_are_retried() {
     let batch = (0..10).map(|i| change("s", i, i as i64)).collect();
     log.inner.append(&lease, 0, batch).await.unwrap();
     let cfg = WorkerConfig {
-        partitions: vec![0],
+        assignment: on_partition_0(),
         ..config()
     };
     let sink = TestSink::ok();
@@ -519,7 +543,7 @@ async fn transient_log_errors_use_the_infra_backoff() {
     let batch = (0..3).map(|i| change("s", i, i as i64)).collect();
     log.inner.append(&lease, 0, batch).await.unwrap();
     let mut cfg = WorkerConfig {
-        partitions: vec![0],
+        assignment: on_partition_0(),
         ..config()
     };
     // A sink retry schedule far slower than the infra one: it must not be used.
@@ -574,10 +598,10 @@ async fn resumes_from_committed_offset() {
     let log = Arc::new(MemoryLog::new(1));
     fill(&log, 0, &(0..10).collect::<Vec<_>>()).await;
     let cfg = WorkerConfig {
-        partitions: vec![0],
+        assignment: on_partition_0(),
         ..config()
     };
-    log.commit(&cfg.group, &cfg.lease, 0, Offset(5))
+    log.commit(&cfg.group, &lease(), 0, Offset(5))
         .await
         .unwrap();
     let sink = TestSink::ok();
@@ -609,7 +633,7 @@ async fn shutdown_is_prompt() {
 async fn idle_worker_wakes_on_append_at_next_offset() {
     let log = Arc::new(MemoryLog::new(1));
     let cfg = WorkerConfig {
-        partitions: vec![0],
+        assignment: on_partition_0(),
         ..config()
     };
     let sink = TestSink::ok();
@@ -630,7 +654,7 @@ async fn fenced_consumer_stops_with_error() {
     let log = Arc::new(MemoryLog::new(1));
     fill(&log, 0, &[1, 2]).await;
     let cfg = WorkerConfig {
-        partitions: vec![0],
+        assignment: on_partition_0(),
         ..config()
     };
     // A newer owner already committed with a higher epoch.
@@ -664,7 +688,7 @@ async fn fill_sources(log: &MemoryLog, changes: &[(&str, i64)]) {
 
 fn single_partition_for(source: &str) -> WorkerConfig {
     WorkerConfig {
-        partitions: vec![0],
+        assignment: on_partition_0(),
         source: Some(SourceId::from(source)),
         ..config()
     }
@@ -725,7 +749,7 @@ async fn skips_backfill_rows_not_targeting_pipeline() {
 
     let sink = TestSink::ok();
     let cfg = WorkerConfig {
-        partitions: vec![0],
+        assignment: on_partition_0(),
         ..config()
     };
     let (shutdown, handle) = spawn_worker(&log, &sink, cfg);
@@ -774,7 +798,7 @@ async fn outcome_of_the_wrong_length_is_fatal() {
     let log = Arc::new(MemoryLog::new(1));
     fill(&log, 0, &[1, 2, 3]).await;
     let cfg = WorkerConfig {
-        partitions: vec![0],
+        assignment: on_partition_0(),
         ..config()
     };
     let worker = worker(log.clone(), Arc::new(ShortOutcomeSink), cfg);
@@ -859,7 +883,7 @@ async fn delivers_changes_with_resolved_schema() {
 
     let sink = Arc::new(SchemaSink::default());
     let cfg = WorkerConfig {
-        partitions: vec![0],
+        assignment: on_partition_0(),
         ..config()
     };
     let worker = Worker::new(
@@ -907,7 +931,7 @@ async fn unknown_version_uses_positional_names() {
     let sink = Arc::new(SchemaSink::default());
     let parking = Arc::new(MemoryParking::new());
     let cfg = WorkerConfig {
-        partitions: vec![0],
+        assignment: on_partition_0(),
         ..config()
     };
     let worker = Worker::new(

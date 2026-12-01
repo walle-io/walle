@@ -20,7 +20,8 @@ use utoipa_axum::routes;
 use crate::authz::{self, Action};
 use crate::error::{ApiError, Problem};
 use crate::routes::{
-    audit, backfills, controls, dlq, instances, log, meta, pipelines, schemas, sources, tail,
+    audit, backfills, cluster, controls, dlq, instances, log, meta, pipelines, schemas, sources,
+    tail,
 };
 use crate::state::ApiState;
 use crate::trace::REQUEST_TIMEOUT;
@@ -51,6 +52,7 @@ fn api_router() -> OpenApiRouter<ApiState> {
         .routes(routes!(meta::me))
         .routes(routes!(meta::openapi_json))
         .routes(routes!(instances::list))
+        .routes(routes!(cluster::get))
         .routes(routes!(sources::list))
         .routes(routes!(sources::get))
         .routes(routes!(pipelines::list))
@@ -247,6 +249,7 @@ mod tests {
             "/api/v1/openapi.json",
             "/api/v1/audit",
             "/api/v1/instances",
+            "/api/v1/cluster",
             "/api/v1/sources",
             "/api/v1/sources/{source}",
             "/api/v1/pipelines",

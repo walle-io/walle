@@ -25,10 +25,12 @@ nats = ["dep:walle-sink-nats"]
 ui = ["walle-api/ui"]
 
 [dependencies]
+async-trait.workspace = true
 axum.workspace = true
 bytesize.workspace = true
 clap.workspace = true
 etl-postgres.workspace = true
+futures.workspace = true
 gethostname.workspace = true
 humantime.workspace = true
 opentelemetry.workspace = true
@@ -41,7 +43,7 @@ serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 # The `SessionStore` trait of the system DB's session store (`walle_log_sql::PgSessions`, D9).
 tower-sessions.workspace = true
@@ -61,7 +63,6 @@ walle-transform.workspace = true
 walle-worker.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

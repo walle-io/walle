@@ -76,6 +76,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/cluster": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The cluster of walle processes sharing this system DB: members per scope and every lease.
+         *     Empty in `single` mode.
+         */
+        get: operations["get_cluster"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/instances": {
         parameters: {
             query?: never;
@@ -575,6 +595,62 @@ export interface components {
             /** @description `max_messages`, `max_bytes` or `max_age`, sorted. */
             reasons: string[];
         };
+        /** @description One lease row. */
+        ClusterLease: {
+            /** @description `reader:<source>` or `partition:<pipeline>:<n>`. */
+            name: string;
+            /** @description `reader` or `partition`. */
+            kind: string;
+            source: string | null;
+            pipeline: string | null;
+            /** Format: int32 */
+            partition: number | null;
+            /**
+             * Format: uuid
+             * @description `null` once released.
+             */
+            holder: string | null;
+            hostname: string | null;
+            /** Format: int64 */
+            epoch: number;
+            /** @description RFC 3339, UTC. */
+            acquired_at: string;
+            /**
+             * Format: int64
+             * @description Until the lease expires, on the store's clock; zero or negative once expired (then
+             *     nobody holds it, whatever `holder` says).
+             */
+            expires_in_ms: number;
+        };
+        /** @description One instance's membership in one scope. */
+        ClusterMember: {
+            /** @description `readers` or `workers:<pipeline>`. */
+            scope: string;
+            /** Format: uuid */
+            instance: string;
+            /** @description `null` when the instance has no heartbeat row. */
+            hostname: string | null;
+            /** @description `reader`, `worker`, `api`. */
+            roles: string[];
+            /** @description RFC 3339, UTC. */
+            joined_at: string;
+            /**
+             * Format: int64
+             * @description Until the membership expires, on the store's clock; negative once expired.
+             */
+            expires_in_ms: number;
+            /** @description The digest of the config it runs this scope with. */
+            digest: string;
+        };
+        /** @description `GET /api/v1/cluster` (D11). */
+        ClusterViewBody: {
+            /** @description `single` or `distributed`; `single` has no members or leases. */
+            mode: string;
+            /** @description Every membership row, by scope then instance, expired ones not yet cleaned up included. */
+            members: components["schemas"]["ClusterMember"][];
+            /** @description Every lease row, by name. */
+            leases: components["schemas"]["ClusterLease"][];
+        };
         /** @description One column of a schema version. */
         ColumnView: {
             name: string;
@@ -703,6 +779,22 @@ export interface components {
             /** @description Its config digest equals this instance's: both run the same config. */
             config_matches: boolean;
             readiness: components["schemas"]["Readiness"];
+        };
+        /** @description The holder of a source's reader lease. */
+        LeaderView: {
+            /** Format: uuid */
+            instance: string;
+            /** @description `null` when the instance has no heartbeat row. */
+            hostname: string | null;
+            /** @description When it acquired the lease (RFC 3339, UTC). */
+            since: string;
+            /** Format: int64 */
+            epoch: number;
+            /**
+             * @description The error that halted its reader (it keeps the lease and restarts with backoff); `null`
+             *     while it runs.
+             */
+            halted: string | null;
         };
         /** @description A pipeline's effective backlog limits; `null` is no limit. */
         LimitsView: {
@@ -839,6 +931,24 @@ export interface components {
             /** @description The change as payload v1. Only with `data:read`. */
             change?: Record<string, never> | null;
         };
+        /** @description Who holds one partition of a pipeline's log. */
+        PartitionAssignment: {
+            /** Format: int32 */
+            partition: number;
+            /**
+             * Format: uuid
+             * @description The holder; `null` when nobody holds it (released, expired or never taken).
+             */
+            instance: string | null;
+            hostname: string | null;
+            /**
+             * Format: int64
+             * @description The holder's lease epoch.
+             */
+            epoch: number | null;
+            /** @description The error that halted the partition on its holder; `null` while it runs. */
+            halted: string | null;
+        };
         /** @description One log partition. */
         PartitionLag: {
             /** Format: int32 */
@@ -967,6 +1077,11 @@ export interface components {
             parked: components["schemas"]["ParkedSummary"];
             rates: components["schemas"]["PipelineRates"];
             paused: components["schemas"]["PauseView"];
+            /**
+             * @description Which instance holds each partition of the log (D11), by partition; `null` in `single`
+             *     mode.
+             */
+            assignment: components["schemas"]["PartitionAssignment"][] | null;
         };
         /** @description An authenticated caller. */
         Principal: {
@@ -1145,8 +1260,17 @@ export interface components {
             /** @description Every non-stale instance's reader of this source. */
             readers: components["schemas"]["ComponentState"][];
             slot_stats: components["schemas"]["SlotStats"] | null;
+            leader: components["schemas"]["LeaderView"] | null;
+            /** @description The members that can lead this source and do not; `null` in `single` mode. */
+            standbys: components["schemas"]["StandbyView"][] | null;
             rates: components["schemas"]["SourceRates"];
             blocked: components["schemas"]["BlockedView"] | null;
+        };
+        /** @description A member that can lead a source and does not. */
+        StandbyView: {
+            /** Format: uuid */
+            instance: string;
+            hostname: string | null;
         };
         /** @description Starts one backfill per table. */
         StartBackfillRequest: {
@@ -1588,6 +1712,64 @@ export interface operations {
             };
             /** @description Over the caller's mutation rate limit */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description An internal error; the details are logged */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unavailable, or the request took longer than 30 s */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_cluster: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The members and leases; empty in `single` mode */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterViewBody"];
+                };
+            };
+            /** @description Not authenticated: no credentials, or credentials that are not valid */
+            401: {
+                headers: {
+                    /** @description Always `Bearer realm="walle"` */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not allowed: the caller lacks the role or permission, or a browser protection refused the request */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

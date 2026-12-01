@@ -114,3 +114,113 @@ async fn deliver_continues_the_change_traces() {
         "{attributes:?}"
     );
 }
+
+/// Records the handback calls of a leased worker.
+#[derive(Default)]
+struct Handback(Mutex<Vec<String>>);
+
+impl walle_core::cluster::LeaseHandback for Handback {
+    fn release(&self, _name: &walle_core::cluster::LeaseName, epoch: u64) {
+        self.0.lock().unwrap().push(format!("release {epoch}"));
+    }
+
+    fn relinquish(&self, _name: &walle_core::cluster::LeaseName, epoch: u64, reason: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("relinquish {epoch} {reason}"));
+    }
+}
+
+#[tokio::test]
+async fn partition_handover_events_mark_start_and_stop() {
+    use walle_core::cluster::{GuardClock, LeaseGuard, LeaseName, ManualClock};
+    let capture = TraceCapture::new(1.0);
+    let _guard = tracing::subscriber::set_default(capture.subscriber());
+    let log = Arc::new(MemoryLog::new(1));
+    let handback = Arc::new(Handback::default());
+    let clock = Arc::new(ManualClock::new());
+    let (control, guard) = LeaseGuard::issue(
+        LeaseName::Partition {
+            pipeline: "p".into(),
+            partition: 0,
+        },
+        7,
+        clock.now() + Duration::from_secs(3600),
+        clock.clone(),
+    );
+    let (guards_tx, guards) = tokio::sync::watch::channel(std::collections::BTreeMap::new());
+    let mut config = WorkerConfig::new(
+        "p",
+        ConsumerGroup("g".into()),
+        ConsumerLease {
+            member: "w".into(),
+            epoch: 1,
+        },
+        Vec::new(),
+    );
+    config.assignment = walle_worker::Assignment::Leased {
+        member: "w".into(),
+        guards,
+        handback: handback.clone(),
+    };
+    let worker = Worker::new(
+        log,
+        Arc::new(MemoryParking::new()),
+        Arc::new(MemorySchemaRegistry::new()),
+        Arc::new(TracingSink::default()),
+        config,
+    );
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let handle = tokio::spawn(async move { worker.run(token).await });
+    guards_tx.send_modify(|map| {
+        map.insert("0".to_owned(), guard);
+    });
+    // Let the partition start, then revoke it.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    control.request_revoke();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while handback.0.lock().unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the release"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+
+    let spans = capture.finished_spans();
+    let partition: Vec<_> = spans
+        .iter()
+        .filter(|s| s.name == "walle.partition")
+        .collect();
+    assert_eq!(partition.len(), 1, "{spans:?}");
+    let events: Vec<Vec<String>> = partition[0]
+        .events
+        .iter()
+        .filter(|e| e.name == "partition.handover")
+        .map(|e| {
+            e.attributes
+                .iter()
+                .map(|kv| format!("{}={}", kv.key, kv.value))
+                .collect()
+        })
+        .collect();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(
+        events[0].contains(&"action=started".to_owned()),
+        "{events:?}"
+    );
+    assert!(events[0].contains(&"epoch=7".to_owned()), "{events:?}");
+    assert!(
+        events[1].contains(&"action=stopped".to_owned()),
+        "{events:?}"
+    );
+    assert!(
+        events[1].contains(&"reason=revoked".to_owned()),
+        "{events:?}"
+    );
+}

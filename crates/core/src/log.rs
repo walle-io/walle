@@ -99,6 +99,12 @@ pub enum LogError {
     /// order. Transient: re-emit after the emitter is reset (see `emit::Emitter`).
     #[error("an earlier append of writer {writer} failed; re-emit after reset")]
     Poisoned { writer: String },
+    /// The lease the emitter appends under (`LogEmitter::with_guard`, distributed mode) is no
+    /// longer valid, so the append was not run. Transient like [`LogError::Poisoned`]: it fails
+    /// the emit, so the source never acknowledges the position; the reader stops on the loss and
+    /// the next leader replays it. Never produced in `cluster.mode: single`.
+    #[error("writer {writer} lost its lease (epoch {epoch}); the append was not run")]
+    LeaseLost { writer: String, epoch: u64 },
     #[error(transparent)]
     Backend(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -235,6 +241,23 @@ pub trait LogStore: Send + Sync {
     /// `lease.epoch` below the highest seen for `(group, partition)` → `ConsumerFenced`. Joining a
     /// group that has committed changes nothing (its epoch is not recorded).
     async fn join(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError>;
+
+    /// [`join`](Self::join), and additionally record `lease.epoch` and `lease.member` for
+    /// `(group, partition)` when the epoch is not lower than the stored one, also for a group that
+    /// has committed (its committed offset is unchanged). A new owner of a partition claims it
+    /// before it acts, so from then on every older owner's commit, join and claim is
+    /// `ConsumerFenced`, and so is every owner-fenced parking write
+    /// ([`OwnerFence`](crate::parking::OwnerFence)), even before the new owner first commits.
+    ///
+    /// Checked like `join`: unknown partition → `NoSuchPartition`; `lease.epoch` below the stored
+    /// one → `ConsumerFenced`, and nothing is recorded. Returns where `group` starts consuming
+    /// `partition`, as `join` does.
+    async fn claim(
         &self,
         group: &ConsumerGroup,
         lease: &ConsumerLease,

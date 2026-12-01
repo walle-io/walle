@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -7,6 +7,7 @@ use walle_core::SourceId;
 use walle_core::backfill::{
     Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, NewBackfill,
 };
+use walle_core::log::WriterLease;
 
 /// In-memory `BackfillStore` for tests. Not durable.
 pub struct MemoryBackfills {
@@ -18,6 +19,8 @@ struct State {
     /// Keyed by sequence number, so iteration is in id order.
     rows: BTreeMap<u64, Backfill>,
     markers: HashSet<(SourceId, String)>,
+    /// Stands in for `walle.writer_epochs` in fenced writes ([`MemoryBackfills::record_epoch`]).
+    writer_epochs: HashMap<String, u64>,
 }
 
 impl MemoryBackfills {
@@ -27,8 +30,17 @@ impl MemoryBackfills {
                 next: 1,
                 rows: BTreeMap::new(),
                 markers: HashSet::new(),
+                writer_epochs: HashMap::new(),
             }),
         }
+    }
+
+    /// Record `epoch` for `writer`, as a reader's fence does in `walle.writer_epochs`; fenced
+    /// writes check it (highest wins).
+    pub async fn record_epoch(&self, writer: &str, epoch: u64) {
+        let mut state = self.state.lock().await;
+        let e = state.writer_epochs.entry(writer.to_owned()).or_insert(0);
+        *e = (*e).max(epoch);
     }
 }
 
@@ -202,11 +214,26 @@ impl BackfillStore for MemoryBackfills {
         Ok(b.clone())
     }
 
-    async fn fail(&self, id: &str, error: &str) -> Result<Backfill, BackfillError> {
+    async fn fail(
+        &self,
+        id: &str,
+        error: &str,
+        fence: Option<&WriterLease>,
+    ) -> Result<Backfill, BackfillError> {
         let mut state = self.state.lock().await;
+        let recorded = fence.map(|f| state.writer_epochs.get(&f.writer).copied().unwrap_or(0));
         let b = find(&mut state, id)?;
         if b.state.is_terminal() {
             return Err(invalid(b, BackfillState::Failed));
+        }
+        if let (Some(fence), Some(recorded)) = (fence, recorded)
+            && recorded > fence.epoch
+        {
+            return Err(BackfillError::Fenced {
+                id: id.into(),
+                writer: fence.writer.clone(),
+                epoch: fence.epoch,
+            });
         }
         b.error = Some(error.into());
         finish(b, BackfillState::Failed, now());

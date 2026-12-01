@@ -46,9 +46,11 @@ recorded. See [Delivery](/walle/concepts/delivery/) and
 
 ## Can I run several replicas?
 
-Not of the readers and workers: run one replica and replace it, never overlap, because two
-processes for the same source must not run at the same time. API-only processes
-(`--roles=api`) can run apart and in several replicas. See
+Yes, in distributed mode (`cluster.mode: distributed`): processes share the work through leases.
+One reader leads each source and the others stand by, and a pipeline's partitions are spread over
+its workers, so a dead process is replaced in seconds. In the default `single` mode, run one
+replica and replace it, never overlap. API-only processes (`--roles=api`) can run in several
+replicas in either mode. See [Scaling out](/walle/concepts/scaling/) and
 [Splitting roles](/walle/deployment/kubernetes/#splitting-roles).
 
 ## Can I change the config from the web UI?
@@ -63,9 +65,8 @@ Both stream changes from Postgres to sinks, so they cover the same problem space
 centers on three choices:
 
 - **Roles that run apart.** One binary runs as reader, worker, backfiller, API or UI, in one
-  process or in several (see [Architecture](/walle/concepts/architecture/)). Today API-only
-  processes scale out, and readers and workers run as one replica (see
-  [Splitting roles](/walle/deployment/kubernetes/#splitting-roles)).
+  process or in several (see [Architecture](/walle/concepts/architecture/)). In distributed mode
+  readers fail over and workers scale out (see [Scaling out](/walle/concepts/scaling/)).
 - **A durable internal log.** The reader acknowledges the source's replication slot only once
   changes are durable in walle's own log in the system DB, not when a sink has taken them (see [Internal log](/walle/concepts/internal-log/)).
 - **A real dead-letter queue.** Changes that run out of retries are kept, with their last

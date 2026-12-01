@@ -68,6 +68,13 @@ telemetry:
 registered (`"starting": true`). A reader is ready while its replication slot exists with a
 consistent point and is streaming; a worker once every partition's committed offset is readable.
 
+In `cluster.mode: distributed`, a standby reader is ready too, so a rolling update does not wait
+on it, and each reader component adds a `role_state` field (`leader` or `standby`); worker
+components have none.
+`ready: true` does not imply leadership or that the slot exists yet. To see who leads, read
+`role_state`, run `walle cluster status`, or call `GET /api/v1/cluster`. In single mode there is
+no `role_state` field.
+
 ```json
 {
   "ready": false,
@@ -189,6 +196,42 @@ Notes:
   `walle.log.orphans` gauges, read from the system DB: aggregate them across instances with
   `max`, never `sum`. The trim, vacuum, floor and forget counters count what each instance did,
   so those are summed.
+
+## Cluster metrics
+
+Only in `cluster.mode: distributed`; in single mode these series are never emitted. `scope` is
+`readers` or `workers:<pipeline>` (one scope per pipeline, plus `readers`).
+
+| Metric                             | Type, unit                                                                                                                                            | Attributes                                                                       |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `walle.cluster.members`            | gauge (live members: their membership has not expired)                                                                                                | `scope`                                                                          |
+| `walle.cluster.leases.held`        | gauge (leases this process holds)                                                                                                                     | `scope`                                                                          |
+| `walle.cluster.lease.events`       | counter (`event`: `acquired`, `released`, `lost`, `expired_taken`; `walsender_terminated` counts the stale walsenders a new reader leader terminated) | `scope`, `event`; `walsender_terminated` also has `source` and `scope="readers"` |
+| `walle.cluster.rebalance.duration` | histogram, `s` (from the first round where this process holds something other than its target until it holds exactly its target)                      | `pipeline`                                                                       |
+| `walle.cluster.renew.duration`     | histogram, `s` (one renewal round trip, successful or failed)                                                                                         | none                                                                             |
+| `walle.reader.leader`              | gauge (1 on the process leading the source, also while that leader is halted; else 0)                                                                 | `source`                                                                         |
+| `walle.cluster.config_drift`       | gauge (1 when live members of the pipeline run different configs, else 0; workers scopes only)                                                        | `pipeline`                                                                       |
+| `walle.cluster.partition.halted`   | gauge, `{partition}` (partitions this process holds but has halted after a fatal error)                                                               | `pipeline`                                                                       |
+
+The gauges are sampled every `telemetry.sample_interval` (5 s by default), not on each event.
+Every process reports its own view, so aggregate: `sum by (source) (walle_reader_leader)` should
+be 1 for every source, and `sum by (scope) (walle_cluster_leases_held)` the number of leases.
+`expired_taken` means a lease was taken after its holder's expiry, so a burst of them marks a
+crash or a stall. Alert on `walle.cluster.partition.halted` above 0 and on a source whose
+`walle.reader.leader` sums to 0 for longer than two `lease_ttl`.
+
+In distributed mode every process also sets the resource attribute `service.instance.id` to its
+instance id (the one in `walle.instances` and in `walle cluster status`), so metrics and traces
+from different processes are told apart. Single mode does not set it, so a restart does not
+create new series.
+
+Traces add short `cluster.acquire` and `cluster.release` spans (`lease`, `epoch`; `cluster.acquire`
+also carries `event`, so a takeover of an expired lease shows as `expired_taken`) and a
+`walle.partition` span per held partition (`pipeline`, `partition`, `epoch`) with
+`partition.handover` events (`action`: `started` with reason `lease acquired`, `stopped` with
+`revoked`, `shutdown` or the reason it was lost). The span lives for the whole time the partition
+is held, so with sampling it is exported when the partition stops, and its `started` event goes out
+with it.
 
 ## Traces
 

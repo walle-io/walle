@@ -3,12 +3,13 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, MutexGuard, Notify};
 use walle_core::audit::{AuditEvent, AuditResult};
 use walle_core::log::{
     ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset, OffsetRange,
     ReplayWarnings, WriterLease,
 };
+use walle_core::parking::OwnerFence;
 use walle_core::retention::{
     BatchSpan, Discard, DiscardKind, FORGET_GROUP_ACTION, FloorRaise, ForgetBy, GroupUsage,
     LogRetention, LogUsage, PartitionUsage, Trimmed,
@@ -40,6 +41,10 @@ struct State {
     /// What `forget_group` audited.
     audit: Vec<AuditEvent>,
 }
+
+/// Holds a [`MemoryLog`]'s consumer epochs after a passed fence check (see
+/// [`MemoryLog::hold_fence`]).
+pub(crate) struct FenceGuard<'a>(#[allow(dead_code)] MutexGuard<'a, State>);
 
 /// One partition's retained batches, gap-free from `start` to `end`.
 #[derive(Clone, Default)]
@@ -136,6 +141,19 @@ impl MemoryLog {
         self.state.lock().await.audit.clone()
     }
 
+    /// Check `fence` against the consumer epochs this log recorded, holding them until the
+    /// returned guard drops, so no commit, join or claim records a newer epoch meanwhile: a
+    /// store that writes while holding the guard writes atomically with the check (what
+    /// `MemoryParking::fenced_by` does). `Err(current)` when the recorded epoch is above
+    /// `fence.epoch`.
+    pub(crate) async fn hold_fence(&self, fence: &OwnerFence) -> Result<FenceGuard<'_>, u64> {
+        let state = self.state.lock().await;
+        match state.fenced(fence) {
+            Some(current) => Err(current),
+            None => Ok(FenceGuard(state)),
+        }
+    }
+
     fn check(&self, partition: u32) -> Result<usize, LogError> {
         if partition < self.partitions {
             Ok(partition as usize)
@@ -146,6 +164,15 @@ impl MemoryLog {
 }
 
 impl State {
+    /// The epoch recorded for `fence`'s `(group, partition)` when it is above `fence.epoch`
+    /// (an owner-fenced write must not apply); `None` when there is none or it is not above.
+    fn fenced(&self, fence: &OwnerFence) -> Option<u64> {
+        self.consumer_epochs
+            .get(&(fence.group.clone(), fence.partition))
+            .copied()
+            .filter(|current| *current > fence.epoch)
+    }
+
     /// `max(committed, floor)` of `group` in `partition`.
     fn needs(&self, group: &ConsumerGroup, partition: u32, committed: Offset) -> Offset {
         let key = (group.clone(), partition);
@@ -427,6 +454,30 @@ impl LogStore for MemoryLog {
         Ok(start)
     }
 
+    async fn claim(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        let p = self.check(partition)?;
+        let mut state = self.state.lock().await;
+        let key = (group.clone(), partition);
+        let current = state.consumer_epochs.get(&key).copied().unwrap_or(0);
+        if lease.epoch < current {
+            return Err(LogError::ConsumerFenced {
+                group: group.0.clone(),
+                partition,
+                member: lease.member.clone(),
+                epoch: lease.epoch,
+                current,
+            });
+        }
+        state.consumer_epochs.insert(key.clone(), lease.epoch);
+        let start = Offset(state.data[p].start);
+        Ok(*state.commits.entry(key).or_insert(start))
+    }
+
     async fn floor(
         &self,
         group: &ConsumerGroup,
@@ -587,9 +638,25 @@ impl LogRetention for MemoryLog {
         Ok(Some(written))
     }
 
-    async fn record_skip(&self, discard: &Discard) -> Result<(), LogError> {
+    async fn record_skip(
+        &self,
+        discard: &Discard,
+        fence: Option<&OwnerFence>,
+    ) -> Result<(), LogError> {
         self.check(discard.partition)?;
-        self.state.lock().await.record(discard.clone());
+        let mut state = self.state.lock().await;
+        if let Some(fence) = fence
+            && let Some(current) = state.fenced(fence)
+        {
+            return Err(LogError::ConsumerFenced {
+                group: fence.group.0.clone(),
+                partition: fence.partition,
+                member: String::new(),
+                epoch: fence.epoch,
+                current,
+            });
+        }
+        state.record(discard.clone());
         Ok(())
     }
 

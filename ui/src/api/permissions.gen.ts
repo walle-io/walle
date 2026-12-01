@@ -10,6 +10,7 @@ export const OPERATIONS = {
   "POST /api/v1/backfills": { role: "operator", dataRead: "none" },
   "GET /api/v1/backfills/{id}": { role: "viewer", dataRead: "optional" },
   "POST /api/v1/backfills/{id}/cancel": { role: "operator", dataRead: "none" },
+  "GET /api/v1/cluster": { role: "viewer", dataRead: "none" },
   "GET /api/v1/instances": { role: "viewer", dataRead: "none" },
   "GET /api/v1/log": { role: "viewer", dataRead: "none" },
   "GET /api/v1/me": { role: "viewer", dataRead: "none" },

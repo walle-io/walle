@@ -23,6 +23,7 @@ fn worker(id: u128, paused: bool) -> walle_core::instances::Instance {
     i.report.readiness.components = vec![ComponentStatus {
         name: "worker:orders".into(),
         ready: true,
+        role_state: None,
     }];
     i.report.paused = BTreeMap::from([("orders".into(), paused)]);
     i

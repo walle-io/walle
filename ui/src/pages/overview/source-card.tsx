@@ -2,7 +2,7 @@ import { Link } from "@tanstack/react-router";
 import type { components } from "../../api/schema.gen";
 import { Badge } from "../../components/ui/badge";
 import { Card } from "../../components/ui/card";
-import { formatBytes } from "../../components/ui/format";
+import { formatAgo, formatBytes } from "../../components/ui/format";
 import { Sparkline } from "../../components/ui/sparkline";
 import { Stat, StatGroup } from "../../components/ui/stat";
 import { BlockedBanner } from "./log-card";
@@ -10,6 +10,29 @@ import { Rate } from "./rate";
 import { useRateHistory } from "./use-rate-history";
 
 type SourceStatus = components["schemas"]["SourceStatus"];
+
+/** Who reads the source in a cluster (D11): the leader and how many standbys wait. */
+function LeaderLine({ source: s }: { source: SourceStatus }) {
+  const standbys = s.standbys?.length ?? 0;
+  return (
+    <p className="mb-3 flex flex-wrap items-center gap-2 text-sm">
+      {s.leader ? (
+        <span>
+          leader: {s.leader.hostname ?? s.leader.instance} (since{" "}
+          <time dateTime={s.leader.since}>{formatAgo(s.leader.since)}</time>)
+        </span>
+      ) : (
+        <Badge tone="failing">no leader</Badge>
+      )}
+      {s.leader?.halted ? (
+        <Badge tone="failing">halted: {s.leader.halted}</Badge>
+      ) : null}
+      <span className="text-muted">
+        {standbys} standby{standbys === 1 ? "" : "s"}
+      </span>
+    </p>
+  );
+}
 
 /** One source: its slot, how far the slot lags, and the rate its readers read at. */
 export function SourceCard({
@@ -41,6 +64,7 @@ export function SourceCard({
       <p className="text-muted mb-3 truncate text-sm" title={s.connection}>
         {s.connection} · slot {s.slot} · publication {s.publication}
       </p>
+      {s.standbys === null ? null : <LeaderLine source={s} />}
       {s.blocked ? (
         <div className="mb-3">
           <BlockedBanner blocked={s.blocked} what="Reading is held" />

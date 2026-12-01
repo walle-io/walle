@@ -84,6 +84,7 @@ export function pipeline(
       backlog: { changes: 0, ingest_per_sec: null },
       warnings: [],
     },
+    assignment: null,
   };
 }
 
@@ -97,6 +98,8 @@ export function source(id: string): SourceStatus {
     initial_snapshot: false,
     readers: [],
     slot_stats: null,
+    leader: null,
+    standbys: null,
     rates: { changes_per_sec: null },
     blocked: null,
   };

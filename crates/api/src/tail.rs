@@ -543,6 +543,15 @@ mod tests {
             self.inner.join(group, lease, partition).await
         }
 
+        async fn claim(
+            &self,
+            group: &ConsumerGroup,
+            lease: &ConsumerLease,
+            partition: u32,
+        ) -> Result<Offset, LogError> {
+            self.inner.claim(group, lease, partition).await
+        }
+
         async fn floor(
             &self,
             group: &ConsumerGroup,

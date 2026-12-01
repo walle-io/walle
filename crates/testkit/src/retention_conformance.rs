@@ -10,6 +10,7 @@ use walle_core::audit::{AuditEvent, AuditResult};
 use walle_core::log::{
     ConsumerGroup, ConsumerLease, Floor, LogError, LogStore, Offset, WriterLease,
 };
+use walle_core::parking::OwnerFence;
 use walle_core::retention::{
     Discard, DiscardKind, FORGET_GROUP_ACTION, FloorRaise, ForgetBy, LimitKind, LogRetention,
     Trimmed,
@@ -337,7 +338,7 @@ pub async fn discards_list_by_pipeline_in_order<L: LogStore + LogRetention>(
         reason: LimitKind::Messages,
         at: 0,
     };
-    log.record_skip(&skip).await.unwrap();
+    log.record_skip(&skip, None).await.unwrap();
     let all = log.discards("g", None, 10).await.unwrap();
     assert_eq!(all.len(), 2);
     assert!(all[0].0 < all[1].0);
@@ -684,16 +685,19 @@ pub async fn read_only_views_report_orphans_skips_and_size<L: LogStore + LogRete
         "a raise is not a skip"
     );
     for (from, to) in [(0, 20), (20, 25)] {
-        log.record_skip(&Discard {
-            pipeline: "g".into(),
-            partition: 0,
-            from: Offset(from),
-            to: Offset(to),
-            entries: to - from,
-            kind: DiscardKind::Skipped,
-            reason: LimitKind::Messages,
-            at: 0,
-        })
+        log.record_skip(
+            &Discard {
+                pipeline: "g".into(),
+                partition: 0,
+                from: Offset(from),
+                to: Offset(to),
+                entries: to - from,
+                kind: DiscardKind::Skipped,
+                reason: LimitKind::Messages,
+                at: 0,
+            },
+            None,
+        )
         .await
         .unwrap();
     }
@@ -720,6 +724,51 @@ pub async fn vacuum_succeeds<L: LogRetention>(make: impl AsyncFn(u32) -> L) {
 
 /// Run every check that needs no backend view against fresh stores built by
 /// `make(partitions).await`.
+/// `record_skip` is owner-fenced: under a fence whose epoch is below the one recorded for its
+/// partition (here by a claim) it is `ConsumerFenced` and records nothing; the current owner's
+/// fence, a fence of another partition and no fence all record.
+pub async fn record_skip_is_owner_fenced<L: LogStore + LogRetention>(make: impl AsyncFn(u32) -> L) {
+    let log = make(2).await;
+    let mut lsn = 1;
+    log.append(&writer(), 0, batch(10, &mut lsn)).await.unwrap();
+    let g = group("g");
+    let lease = ConsumerLease {
+        member: "b".into(),
+        epoch: 6,
+    };
+    log.claim(&g, &lease, 0).await.unwrap();
+    let skip = |partition| Discard {
+        pipeline: "g".into(),
+        partition,
+        from: Offset(0),
+        to: Offset(4),
+        entries: 4,
+        kind: DiscardKind::Skipped,
+        reason: LimitKind::Messages,
+        at: 0,
+    };
+    let fence = |partition, epoch| OwnerFence {
+        group: g.clone(),
+        partition,
+        epoch,
+    };
+    match log.record_skip(&skip(0), Some(&fence(0, 5))).await {
+        Err(LogError::ConsumerFenced {
+            group,
+            partition: 0,
+            epoch: 5,
+            current: 6,
+            ..
+        }) => assert_eq!(group, "g"),
+        other => panic!("expected ConsumerFenced, got {other:?}"),
+    }
+    assert!(log.discards("g", None, 10).await.unwrap().is_empty());
+    log.record_skip(&skip(0), Some(&fence(0, 6))).await.unwrap();
+    log.record_skip(&skip(1), Some(&fence(1, 5))).await.unwrap();
+    log.record_skip(&skip(0), None).await.unwrap();
+    assert_eq!(log.discards("g", None, 10).await.unwrap().len(), 3);
+}
+
 pub async fn run_all<L: LogStore + LogRetention>(make: impl AsyncFn(u32) -> L) {
     trim_keeps_everything_a_group_needs(&make).await;
     trim_counts_floors(&make).await;
@@ -736,4 +785,5 @@ pub async fn run_all<L: LogStore + LogRetention>(make: impl AsyncFn(u32) -> L) {
     paused_group_holds_retention(&make).await;
     vacuum_succeeds(&make).await;
     read_only_views_report_orphans_skips_and_size(&make).await;
+    record_skip_is_owner_fenced(&make).await;
 }

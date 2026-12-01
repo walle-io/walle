@@ -2,10 +2,20 @@
 //! `walle.discarded`, migrations `0003_parking.sql`, `0004_parked_dead_since.sql` and
 //! `0012_parked_error_kind.sql`).
 //!
-//! Every write is a single statement, so each call is atomic without an explicit transaction:
-//! `park` inserts its whole batch with one `INSERT … SELECT FROM unnest(…)`, and every deleting
-//! call (`purge_oldest`, `expire_dead`, `remove`) deletes and writes the tombstones in one
-//! statement through a data-modifying CTE.
+//! Every write is a single statement, so each call is atomic: `park` inserts its whole batch
+//! with one `INSERT … SELECT FROM unnest(…)`, and every deleting call (`purge_oldest`,
+//! `expire_dead`, `remove`) deletes and writes the tombstones in one statement through a
+//! data-modifying CTE.
+//!
+//! **Owner fencing.** The owner-fenced writes (`park`, `delivered`, `failed`, `remove`,
+//! `tombstone`, `begin_redelivery`, `finish_redelivery`, `abandon_redelivery`) given a fence
+//! run a fenced form of the same single statement: a `fence` CTE reads the fence's
+//! `walle.consumer_offsets` row `FOR SHARE` (held to commit), the write's own WHERE carries a
+//! guard on it, and the statement also returns the stored epoch ([`fenced_write!`]). A fenced
+//! call that writes nothing (an empty batch) only reads the epoch. Without a fence (operators)
+//! the plain statement runs. See the `postgres.rs` module docs, "Owner fencing", for why a claim
+//! cannot slip in between and for the lock order (that row first, then the parking rows, and no
+//! path the other way round).
 //!
 //! Times are `bigint` unix microseconds from the caller; no statement uses the database clock.
 //! Rows written by one statement get ascending ids (`parked`) or sequence numbers (`discarded`)
@@ -22,12 +32,14 @@ use std::collections::HashSet;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
+use sqlx::Postgres;
+use sqlx::postgres::{PgArguments, PgPool, PgPoolOptions, PgRow};
+use sqlx::query::Query;
 use sqlx::{Connection, Row};
 use walle_core::log::Offset;
 use walle_core::parking::{
-    Blocking, ErrorInfo, ErrorKind, NewParked, ParkError, Parked, ParkedFilter, ParkedId,
-    ParkedStats, ParkedStatus, ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
+    Blocking, ErrorInfo, ErrorKind, NewParked, OwnerFence, ParkError, Parked, ParkedFilter,
+    ParkedId, ParkedStats, ParkedStatus, ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
     change_bytes,
 };
 
@@ -49,10 +61,30 @@ macro_rules! columns {
 /// `condition` is the DELETE's own WHERE clause, so under READ COMMITTED a row changed by a
 /// transaction that commits while the DELETE waits on its lock is re-tested against it
 /// (EvalPlanQual); a predicate inside a subquery would not be.
+///
+/// The `fenced` form is owner-fenced (module docs, "Owner fencing"): it adds the `fence` CTE on
+/// `$g`/`$p` (`condition` must include its guard) and returns the fence row's epoch before the
+/// count, as [`fenced_write!`] does.
 macro_rules! delete_with_tombstones {
     ($condition:literal $(,)?) => {
         concat!(
-            "WITH victims AS ( \
+            "WITH ",
+            delete_with_tombstones!(@ctes $condition),
+            " SELECT count(*) FROM written"
+        )
+    };
+    (fenced $g:literal, $p:literal, $condition:literal $(,)?) => {
+        concat!(
+            "WITH ",
+            fence_cte!($g, $p),
+            ", ",
+            delete_with_tombstones!(@ctes $condition),
+            " SELECT (SELECT epoch FROM fence), (SELECT count(*) FROM written)"
+        )
+    };
+    (@ctes $condition:literal) => {
+        concat!(
+            "victims AS ( \
                  DELETE FROM walle.parked WHERE ",
             $condition,
             " \
@@ -63,8 +95,77 @@ macro_rules! delete_with_tombstones {
                  SELECT pipeline, partition, log_offset, group_key, $1, $2 \
                  FROM victims ORDER BY id \
                  RETURNING 1 \
-             ) \
-             SELECT count(*) FROM written"
+             )"
+        )
+    };
+}
+
+/// The CTE `fence` of an owner-fenced statement (module docs, "Owner fencing"): the fence's
+/// `consumer_offsets` row (group `$g`, partition `$p`) read `FOR SHARE`. `MATERIALIZED`, so it
+/// is read and locked once, before the write it guards gets past its guard.
+macro_rules! fence_cte {
+    ($g:literal, $p:literal) => {
+        concat!(
+            "fence AS MATERIALIZED (SELECT epoch FROM walle.consumer_offsets \
+             WHERE grp = ",
+            $g,
+            " AND partition = ",
+            $p,
+            " FOR SHARE)"
+        )
+    };
+}
+
+/// An owner-fenced single-statement write: the `fence` CTE on `$g`/`$p`, then the write as a CTE.
+/// The write's own WHERE must include the guard `NOT EXISTS (SELECT 1 FROM fence WHERE
+/// fence.epoch > $e)`. Returns one row: the fence row's epoch (`NULL` without a row) and the
+/// number of rows written.
+macro_rules! fenced_write {
+    ($g:literal, $p:literal, $($write:tt)+) => {
+        concat!(
+            "WITH ",
+            fence_cte!($g, $p),
+            ", written AS (",
+            $($write)+,
+            " RETURNING 1) SELECT (SELECT epoch FROM fence), (SELECT count(*) FROM written)"
+        )
+    };
+}
+
+/// `park`'s insert; `$guard` is empty or the fence guard (on `$16`).
+macro_rules! park_insert {
+    ($guard:literal) => {
+        concat!(
+            "INSERT INTO walle.parked (pipeline, partition, log_offset, group_key, change, status, \
+                                       attempts, next_attempt_at, last_error, error_kind, \
+                                       error_status, created_at, dead_since, bytes) \
+             SELECT $1, e.partition, e.log_offset, e.group_key, e.change, e.status, e.attempts, \
+                    e.next_attempt_at, e.last_error, e.error_kind, e.error_status, $2, \
+                    CASE WHEN e.status = 'dead' THEN $2 END, e.bytes \
+             FROM unnest($3::bigint[], $4::bigint[], $5::bytea[], $6::bytea[], $7::text[], \
+                         $8::bigint[], $9::bigint[], $10::text[], $11::text[], $12::smallint[], \
+                         $13::bigint[]) \
+                  WITH ORDINALITY AS e(partition, log_offset, group_key, change, status, attempts, \
+                                       next_attempt_at, last_error, error_kind, error_status, \
+                                       bytes, ord) ",
+            $guard,
+            " ORDER BY e.ord \
+             ON CONFLICT (pipeline, partition, log_offset) DO NOTHING"
+        )
+    };
+}
+
+/// `tombstone`'s insert; `$guard` is empty or the fence guard (on `$9`).
+macro_rules! tombstone_insert {
+    ($guard:literal) => {
+        concat!(
+            "INSERT INTO walle.discarded (pipeline, partition, log_offset, group_key, reason, at) \
+             SELECT t.pipeline, t.partition, t.log_offset, t.group_key, t.reason, t.at \
+             FROM unnest($1::text[], $2::bigint[], $3::bigint[], $4::bytea[], $5::text[], \
+                         $6::bigint[]) \
+                  WITH ORDINALITY AS t(pipeline, partition, log_offset, group_key, reason, at, ord) ",
+            $guard,
+            " ORDER BY t.ord"
         )
     };
 }
@@ -96,6 +197,43 @@ impl PgParking {
 
 fn backend(e: impl std::error::Error + Send + Sync + 'static) -> ParkError {
     ParkError::Backend(Box::new(e))
+}
+
+/// Bind the fence's group, partition and epoch, in that order, after `query`'s own parameters.
+fn bind_fence<'q>(
+    query: Query<'q, Postgres, PgArguments>,
+    fence: &'q OwnerFence,
+) -> Result<Query<'q, Postgres, PgArguments>, ParkError> {
+    Ok(query
+        .bind(&fence.group.0)
+        .bind(i32::try_from(fence.partition).map_err(backend)?)
+        // A fence epoch beyond i64 is above every stored one, as i64::MAX is.
+        .bind(clamp(fence.epoch)))
+}
+
+/// `Fenced` when the stored epoch `current` is above the fence's; a missing row is not fenced.
+fn check_fence(fence: &OwnerFence, current: Option<i64>) -> Result<(), ParkError> {
+    // Stored epochs are never negative.
+    match current.map(|c| c as u64) {
+        Some(current) if current > fence.epoch => Err(ParkError::Fenced {
+            group: fence.group.0.clone(),
+            partition: fence.partition,
+            epoch: fence.epoch,
+            current,
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Debug check that `park`/`tombstone` entries belong to the fence's partition.
+fn debug_assert_partitions(fence: Option<&OwnerFence>, mut partitions: impl Iterator<Item = u32>) {
+    if let Some(fence) = fence {
+        debug_assert!(
+            partitions.all(|p| p == fence.partition),
+            "an owner-fenced write of partition {} holds entries of another partition",
+            fence.partition
+        );
+    }
 }
 
 fn offset_param(offset: Offset) -> Result<i64, ParkError> {
@@ -204,6 +342,39 @@ fn tombstone_row(row: &PgRow) -> Result<Tombstone, ParkError> {
 }
 
 impl PgParking {
+    /// Run an owner-fenced statement (`fenced_write!` or a hand-written equivalent returning the
+    /// fence row's epoch and a count), binding the fence's group, partition and epoch after
+    /// `query`'s own parameters. A stored epoch above the fence's → `Fenced` (the guard kept the
+    /// write from writing anything); otherwise the count.
+    async fn fenced<'q>(
+        &self,
+        query: Query<'q, Postgres, PgArguments>,
+        fence: &'q OwnerFence,
+    ) -> Result<u64, ParkError> {
+        let row = bind_fence(query, fence)?
+            .fetch_one(&self.pool)
+            .await
+            .map_err(backend)?;
+        let current: Option<i64> = row.try_get(0).map_err(backend)?;
+        check_fence(fence, current)?;
+        let count: i64 = row.try_get(1).map_err(backend)?;
+        Ok(count as u64)
+    }
+
+    /// The fence check of a fenced write that writes nothing (an empty batch): read the stored
+    /// epoch; nothing needs locking.
+    async fn check_only(&self, fence: &OwnerFence) -> Result<(), ParkError> {
+        let current: Option<i64> = sqlx::query_scalar(
+            "SELECT epoch FROM walle.consumer_offsets WHERE grp = $1 AND partition = $2",
+        )
+        .bind(&fence.group.0)
+        .bind(i32::try_from(fence.partition).map_err(backend)?)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(backend)?;
+        check_fence(fence, current)
+    }
+
     /// Run a `delete_with_tombstones!` query in a transaction that first takes the pipeline's
     /// purge lock, so concurrent `purge_oldest`/`expire_dead` calls of one pipeline (e.g. from
     /// several partition tasks) run one after another, each on what the previous one left.
@@ -231,7 +402,9 @@ impl ParkingStore for PgParking {
         pipeline: &str,
         entries: Vec<NewParked>,
         now: i64,
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
+        debug_assert_partitions(fence, entries.iter().map(|e| e.partition));
         // Within the batch the first of each (partition, offset) wins; against stored entries,
         // ON CONFLICT keeps the stored one.
         let mut seen = HashSet::new();
@@ -240,7 +413,10 @@ impl ParkingStore for PgParking {
             .filter(|e| seen.insert((e.partition, e.log_offset)))
             .collect();
         if entries.is_empty() {
-            return Ok(());
+            return match fence {
+                Some(fence) => self.check_only(fence).await,
+                None => Ok(()),
+            };
         }
 
         let n = entries.len();
@@ -272,38 +448,34 @@ impl ParkingStore for PgParking {
             error_statuses.push(status);
         }
 
-        sqlx::query(
-            "INSERT INTO walle.parked (pipeline, partition, log_offset, group_key, change, status, \
-                                       attempts, next_attempt_at, last_error, error_kind, \
-                                       error_status, created_at, dead_since, bytes) \
-             SELECT $1, e.partition, e.log_offset, e.group_key, e.change, e.status, e.attempts, \
-                    e.next_attempt_at, e.last_error, e.error_kind, e.error_status, $2, \
-                    CASE WHEN e.status = 'dead' THEN $2 END, e.bytes \
-             FROM unnest($3::bigint[], $4::bigint[], $5::bytea[], $6::bytea[], $7::text[], \
-                         $8::bigint[], $9::bigint[], $10::text[], $11::text[], $12::smallint[], \
-                         $13::bigint[]) \
-                  WITH ORDINALITY AS e(partition, log_offset, group_key, change, status, attempts, \
-                                       next_attempt_at, last_error, error_kind, error_status, \
-                                       bytes, ord) \
-             ORDER BY e.ord \
-             ON CONFLICT (pipeline, partition, log_offset) DO NOTHING",
-        )
-        .bind(pipeline)
-        .bind(now)
-        .bind(partitions)
-        .bind(offsets)
-        .bind(keys)
-        .bind(changes)
-        .bind(statuses)
-        .bind(attempts)
-        .bind(next_attempts)
-        .bind(errors)
-        .bind(kinds)
-        .bind(error_statuses)
-        .bind(sizes)
-        .execute(&self.pool)
-        .await
-        .map_err(backend)?;
+        const PLAIN: &str = park_insert!("");
+        const FENCED: &str = fenced_write!(
+            "$14",
+            "$15",
+            park_insert!("WHERE NOT EXISTS (SELECT 1 FROM fence WHERE fence.epoch > $16)")
+        );
+        let query = sqlx::query(if fence.is_some() { FENCED } else { PLAIN })
+            .bind(pipeline)
+            .bind(now)
+            .bind(partitions)
+            .bind(offsets)
+            .bind(keys)
+            .bind(changes)
+            .bind(statuses)
+            .bind(attempts)
+            .bind(next_attempts)
+            .bind(errors)
+            .bind(kinds)
+            .bind(error_statuses)
+            .bind(sizes);
+        match fence {
+            Some(fence) => {
+                self.fenced(query, fence).await?;
+            }
+            None => {
+                query.execute(&self.pool).await.map_err(backend)?;
+            }
+        }
         Ok(())
     }
 
@@ -440,13 +612,24 @@ impl ParkingStore for PgParking {
         Ok(runs)
     }
 
-    async fn delivered(&self, id: ParkedId) -> Result<(), ParkError> {
-        let done = sqlx::query("DELETE FROM walle.parked WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(backend)?;
-        if done.rows_affected() == 0 {
+    async fn delivered(&self, id: ParkedId, fence: Option<&OwnerFence>) -> Result<(), ParkError> {
+        const PLAIN: &str = "DELETE FROM walle.parked WHERE id = $1";
+        const FENCED: &str = fenced_write!(
+            "$2",
+            "$3",
+            "DELETE FROM walle.parked \
+             WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM fence WHERE fence.epoch > $4)"
+        );
+        let query = sqlx::query(if fence.is_some() { FENCED } else { PLAIN }).bind(id);
+        let deleted = match fence {
+            Some(fence) => self.fenced(query, fence).await?,
+            None => query
+                .execute(&self.pool)
+                .await
+                .map_err(backend)?
+                .rows_affected(),
+        };
+        if deleted == 0 {
             return Err(ParkError::NotFound(id));
         }
         Ok(())
@@ -461,31 +644,49 @@ impl ParkingStore for PgParking {
         error: String,
         info: ErrorInfo,
         now: i64,
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
         let (kind, error_status) = error_params(info);
         // The right-hand sides see the row as it was, so an entry already dead keeps its
         // `dead_since`.
-        let done = sqlx::query(
-            "UPDATE walle.parked \
-             SET status = $2, attempts = $3, next_attempt_at = $4, last_error = $5, \
-                 error_kind = $7, error_status = $8, \
-                 dead_since = CASE WHEN $2 = 'retrying' THEN NULL \
-                                   WHEN status = 'dead' THEN dead_since \
-                                   ELSE $6 END \
-             WHERE id = $1",
-        )
-        .bind(id)
-        .bind(status_text(status))
-        .bind(i64::from(attempts))
-        .bind(next_attempt_at)
-        .bind(error)
-        .bind(now)
-        .bind(kind)
-        .bind(error_status)
-        .execute(&self.pool)
-        .await
-        .map_err(backend)?;
-        if done.rows_affected() == 0 {
+        macro_rules! update {
+            ($guard:literal) => {
+                concat!(
+                    "UPDATE walle.parked \
+                     SET status = $2, attempts = $3, next_attempt_at = $4, last_error = $5, \
+                         error_kind = $7, error_status = $8, \
+                         dead_since = CASE WHEN $2 = 'retrying' THEN NULL \
+                                           WHEN status = 'dead' THEN dead_since \
+                                           ELSE $6 END \
+                     WHERE id = $1",
+                    $guard
+                )
+            };
+        }
+        const PLAIN: &str = update!("");
+        const FENCED: &str = fenced_write!(
+            "$9",
+            "$10",
+            update!(" AND NOT EXISTS (SELECT 1 FROM fence WHERE fence.epoch > $11)")
+        );
+        let query = sqlx::query(if fence.is_some() { FENCED } else { PLAIN })
+            .bind(id)
+            .bind(status_text(status))
+            .bind(i64::from(attempts))
+            .bind(next_attempt_at)
+            .bind(error)
+            .bind(now)
+            .bind(kind)
+            .bind(error_status);
+        let updated = match fence {
+            Some(fence) => self.fenced(query, fence).await?,
+            None => query
+                .execute(&self.pool)
+                .await
+                .map_err(backend)?
+                .rows_affected(),
+        };
+        if updated == 0 {
             return Err(ParkError::NotFound(id));
         }
         Ok(())
@@ -645,15 +846,28 @@ impl ParkingStore for PgParking {
         ids: &[ParkedId],
         reason: &str,
         now: i64,
+        fence: Option<&OwnerFence>,
     ) -> Result<u64, ParkError> {
-        const SQL: &str = delete_with_tombstones!("pipeline = $3 AND id = ANY($4)");
-        let query = sqlx::query_scalar::<_, i64>(SQL)
+        const PLAIN: &str = delete_with_tombstones!("pipeline = $3 AND id = ANY($4)");
+        const FENCED: &str = delete_with_tombstones!(
+            fenced "$5",
+            "$6",
+            "pipeline = $3 AND id = ANY($4) \
+             AND NOT EXISTS (SELECT 1 FROM fence WHERE fence.epoch > $7)"
+        );
+        let query = sqlx::query(if fence.is_some() { FENCED } else { PLAIN })
             .bind(reason)
             .bind(now)
             .bind(pipeline)
             .bind(ids);
-        let deleted: i64 = query.fetch_one(&self.pool).await.map_err(backend)?;
-        Ok(deleted as u64)
+        match fence {
+            Some(fence) => self.fenced(query, fence).await,
+            None => {
+                let row = query.fetch_one(&self.pool).await.map_err(backend)?;
+                let deleted: i64 = row.try_get(0).map_err(backend)?;
+                Ok(deleted as u64)
+            }
+        }
     }
 
     async fn remove_where(
@@ -674,9 +888,17 @@ impl ParkingStore for PgParking {
         Ok(deleted as u64)
     }
 
-    async fn tombstone(&self, entries: Vec<Tombstone>) -> Result<(), ParkError> {
+    async fn tombstone(
+        &self,
+        entries: Vec<Tombstone>,
+        fence: Option<&OwnerFence>,
+    ) -> Result<(), ParkError> {
+        debug_assert_partitions(fence, entries.iter().map(|t| t.partition));
         if entries.is_empty() {
-            return Ok(());
+            return match fence {
+                Some(fence) => self.check_only(fence).await,
+                None => Ok(()),
+            };
         }
         let n = entries.len();
         let mut pipelines = Vec::with_capacity(n);
@@ -693,23 +915,27 @@ impl ParkingStore for PgParking {
             reasons.push(t.reason);
             ats.push(t.at);
         }
-        sqlx::query(
-            "INSERT INTO walle.discarded (pipeline, partition, log_offset, group_key, reason, at) \
-             SELECT t.pipeline, t.partition, t.log_offset, t.group_key, t.reason, t.at \
-             FROM unnest($1::text[], $2::bigint[], $3::bigint[], $4::bytea[], $5::text[], \
-                         $6::bigint[]) \
-                  WITH ORDINALITY AS t(pipeline, partition, log_offset, group_key, reason, at, ord) \
-             ORDER BY t.ord",
-        )
-        .bind(pipelines)
-        .bind(partitions)
-        .bind(offsets)
-        .bind(keys)
-        .bind(reasons)
-        .bind(ats)
-        .execute(&self.pool)
-        .await
-        .map_err(backend)?;
+        const PLAIN: &str = tombstone_insert!("");
+        const FENCED: &str = fenced_write!(
+            "$7",
+            "$8",
+            tombstone_insert!("WHERE NOT EXISTS (SELECT 1 FROM fence WHERE fence.epoch > $9)")
+        );
+        let query = sqlx::query(if fence.is_some() { FENCED } else { PLAIN })
+            .bind(pipelines)
+            .bind(partitions)
+            .bind(offsets)
+            .bind(keys)
+            .bind(reasons)
+            .bind(ats);
+        match fence {
+            Some(fence) => {
+                self.fenced(query, fence).await?;
+            }
+            None => {
+                query.execute(&self.pool).await.map_err(backend)?;
+            }
+        }
         Ok(())
     }
 
@@ -735,27 +961,59 @@ impl ParkingStore for PgParking {
         seq: u64,
         epoch: u64,
         ids: &[ParkedId],
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
         let seq = offset_param(Offset(seq))?;
         let epoch = epoch_param(epoch)?;
         // One statement. On conflict the existing row is locked by DO UPDATE (a no-op write) and
         // returned, so a concurrent begin that commits meanwhile is reported reliably;
         // `xmax = 0` tells a fresh insert from a conflict.
-        let (stored, inserted): (i64, bool) = sqlx::query_as(
-            "INSERT INTO walle.parked_redelivery (pipeline, partition, seq, epoch, ids) \
+        const PLAIN: &str = "INSERT INTO walle.parked_redelivery (pipeline, partition, seq, epoch, ids) \
              VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT (pipeline, partition) \
              DO UPDATE SET seq = walle.parked_redelivery.seq \
-             RETURNING seq, (xmax = 0) AS inserted",
-        )
-        .bind(pipeline)
-        .bind(i64::from(partition))
-        .bind(seq)
-        .bind(epoch)
-        .bind(ids)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(backend)?;
+             RETURNING seq, (xmax = 0) AS inserted";
+        // The same, owner-fenced: a fenced begin inserts nothing and returns no `w` row.
+        const FENCED: &str = concat!(
+            "WITH ",
+            fence_cte!("$6", "$7"),
+            ", w AS ( \
+                 INSERT INTO walle.parked_redelivery (pipeline, partition, seq, epoch, ids) \
+                 SELECT $1, $2, $3, $4, $5 \
+                 WHERE NOT EXISTS (SELECT 1 FROM fence WHERE fence.epoch > $8) \
+                 ON CONFLICT (pipeline, partition) \
+                 DO UPDATE SET seq = walle.parked_redelivery.seq \
+                 RETURNING seq, (xmax = 0) AS inserted \
+             ) \
+             SELECT (SELECT epoch FROM fence), w.seq, w.inserted \
+             FROM (SELECT 1) AS one LEFT JOIN w ON true"
+        );
+        let query = sqlx::query(if fence.is_some() { FENCED } else { PLAIN })
+            .bind(pipeline)
+            .bind(i64::from(partition))
+            .bind(seq)
+            .bind(epoch)
+            .bind(ids);
+        let (stored, inserted): (i64, bool) = match fence {
+            Some(fence) => {
+                let row = bind_fence(query, fence)?
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(backend)?;
+                check_fence(fence, row.try_get(0).map_err(backend)?)?;
+                (
+                    row.try_get(1).map_err(backend)?,
+                    row.try_get(2).map_err(backend)?,
+                )
+            }
+            None => {
+                let row = query.fetch_one(&self.pool).await.map_err(backend)?;
+                (
+                    row.try_get(0).map_err(backend)?,
+                    row.try_get(1).map_err(backend)?,
+                )
+            }
+        };
         let existing = (!inserted).then_some(stored);
         match existing {
             None => Ok(()),
@@ -795,32 +1053,51 @@ impl ParkingStore for PgParking {
         partition: u32,
         seq: u64,
         epoch: u64,
+        fence: Option<&OwnerFence>,
     ) -> Result<u64, ParkError> {
         let seq = offset_param(Offset(seq))?;
         let epoch = epoch_param(epoch)?;
         // The deletes are in the DELETE's own WHERE, so an id an operator removes concurrently
-        // is simply not counted (see `delete_with_tombstones!`).
-        let deleted: i64 = sqlx::query_scalar(
-            "WITH rec AS ( \
-                 DELETE FROM walle.parked_redelivery \
-                 WHERE pipeline = $1 AND partition = $2 AND seq = $3 AND epoch = $4 \
-                 RETURNING ids \
-             ), gone AS ( \
-                 DELETE FROM walle.parked \
-                 WHERE pipeline = $1 AND partition = $2 \
-                   AND id = ANY (SELECT unnest(ids) FROM rec) \
-                 RETURNING 1 \
-             ) \
-             SELECT count(*) FROM gone",
-        )
-        .bind(pipeline)
-        .bind(i64::from(partition))
-        .bind(seq)
-        .bind(epoch)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(backend)?;
-        Ok(deleted as u64)
+        // is simply not counted (see `delete_with_tombstones!`). Fenced, the guard on the record
+        // also guards the entries, which are only deleted through it.
+        macro_rules! finish {
+            ($guard:literal) => {
+                concat!(
+                    "rec AS ( \
+                         DELETE FROM walle.parked_redelivery \
+                         WHERE pipeline = $1 AND partition = $2 AND seq = $3 AND epoch = $4",
+                    $guard,
+                    " RETURNING ids \
+                     ), gone AS ( \
+                         DELETE FROM walle.parked \
+                         WHERE pipeline = $1 AND partition = $2 \
+                           AND id = ANY (SELECT unnest(ids) FROM rec) \
+                         RETURNING 1 \
+                     )"
+                )
+            };
+        }
+        const PLAIN: &str = concat!("WITH ", finish!(""), " SELECT count(*) FROM gone");
+        const FENCED: &str = concat!(
+            "WITH ",
+            fence_cte!("$5", "$6"),
+            ", ",
+            finish!(" AND NOT EXISTS (SELECT 1 FROM fence WHERE fence.epoch > $7)"),
+            " SELECT (SELECT epoch FROM fence), (SELECT count(*) FROM gone)"
+        );
+        let query = sqlx::query(if fence.is_some() { FENCED } else { PLAIN })
+            .bind(pipeline)
+            .bind(i64::from(partition))
+            .bind(seq)
+            .bind(epoch);
+        match fence {
+            Some(fence) => self.fenced(query, fence).await,
+            None => {
+                let row = query.fetch_one(&self.pool).await.map_err(backend)?;
+                let deleted: i64 = row.try_get(0).map_err(backend)?;
+                Ok(deleted as u64)
+            }
+        }
     }
 
     async fn abandon_redelivery(
@@ -829,20 +1106,32 @@ impl ParkingStore for PgParking {
         partition: u32,
         seq: u64,
         epoch: u64,
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
         let seq = offset_param(Offset(seq))?;
         let epoch = epoch_param(epoch)?;
-        sqlx::query(
+        const PLAIN: &str = "DELETE FROM walle.parked_redelivery \
+             WHERE pipeline = $1 AND partition = $2 AND seq = $3 AND epoch = $4";
+        const FENCED: &str = fenced_write!(
+            "$5",
+            "$6",
             "DELETE FROM walle.parked_redelivery \
-             WHERE pipeline = $1 AND partition = $2 AND seq = $3 AND epoch = $4",
-        )
-        .bind(pipeline)
-        .bind(i64::from(partition))
-        .bind(seq)
-        .bind(epoch)
-        .execute(&self.pool)
-        .await
-        .map_err(backend)?;
+             WHERE pipeline = $1 AND partition = $2 AND seq = $3 AND epoch = $4 \
+               AND NOT EXISTS (SELECT 1 FROM fence WHERE fence.epoch > $7)"
+        );
+        let query = sqlx::query(if fence.is_some() { FENCED } else { PLAIN })
+            .bind(pipeline)
+            .bind(i64::from(partition))
+            .bind(seq)
+            .bind(epoch);
+        match fence {
+            Some(fence) => {
+                self.fenced(query, fence).await?;
+            }
+            None => {
+                query.execute(&self.pool).await.map_err(backend)?;
+            }
+        }
         Ok(())
     }
 }

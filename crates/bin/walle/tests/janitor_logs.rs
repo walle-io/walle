@@ -87,6 +87,7 @@ async fn orphan_and_block_warnings() {
                 pipelines: vec!["live".into()],
                 blocked: None,
                 log: None,
+                cluster: None,
             },
         })
         .await

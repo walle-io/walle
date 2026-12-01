@@ -45,4 +45,49 @@ your own load with `walle-bench`.
   pool plus 2 where the API runs, when sizing `max_connections`. Measured at 16 partitions: in one window 10 and 10
   was slower than 20 and 24 (median p99 241 vs 139 ms), while an earlier measurement found the pool sizes indistinguishable; 32 and 40 was not faster.
 
+## System DB connections
+
+Distributed mode runs more processes against one system DB, so its `max_connections` needs a
+sum, not a guess. For each process add up:
+
+- the pool of every role it runs: `system_db_pool.reader` (default `log.partitions + 4`),
+  `system_db_pool.worker` (`log.partitions + 8`) and, with the API, `system_db_pool.api`
+  (`log.partitions + 4`);
+- about 5 more outside the pools (the `LISTEN` and notifier connections and the heartbeat), and 2
+  more where the API runs, as above;
+- **3 more in distributed mode**: the coordinator's pool of 2 (lease renewals and acquisitions)
+  and its `LISTEN` connection.
+
+Pools connect lazily, so this is an upper bound, not what an idle process holds. Count the
+processes you may have at once during a rollout, and add room for a stalled or killed process:
+its connections can stay open until the server notices, while its replacement opens new ones. A
+process that cannot connect refuses to start (`too many clients already`), which is the right
+failure but a bad one to meet during a failover.
+
+At 16 partitions a process with the reader and worker roles holds up to 20 + 24 + 5 + 3 = 52
+connections. In the chaos test, seven processes at 8 partitions overflowed the default
+`max_connections` of 100 and ran with 400. Raise the pools only with a measurement; lower
+`log.partitions` or the pools to fit instead of running a pooler in transaction mode, which
+breaks `LISTEN`.
+
+Other costs per process in distributed mode:
+
+- **Janitors.** Every process with the `reader` or `worker` role runs its own janitor, so N
+  processes make N usage reads per `log.retention.interval` (1 s by default). Trims and floor
+  raises take advisory try-locks, so only one process does each, and the janitors need no leader.
+  The usage read is one query; watch the system DB's CPU as you add processes.
+- **Renewals.** Each process renews all its leases and its memberships in one round trip every
+  `cluster.renew_interval` (2 s by default). That is one short statement per process every 2 s,
+  plus a wakeup for every release, join or leave.
+- **Timings.** `lease_ttl` (10 s), `renew_interval` (2 s) and `safety_margin` (2 s) trade failover
+  time for tolerance of a slow system DB: a crash costs up to `lease_ttl + renew_interval`, but a
+  `lease_ttl` that is too small makes holders stop on a slow renewal. `renew_interval * 3` must not
+  exceed `lease_ttl`; `safety_margin` must be at least `lease_ttl / 10` and leave two renewals
+  (`lease_ttl - safety_margin >= 2 * renew_interval`). See
+  [Failover times](/walle/concepts/scaling/#failover-times).
+- **Cold start of a large deployment.** A process acquires the leases targeted to it one at a
+  time, and renews them only after the last one. With very large partition × pipeline counts and
+  a remote system DB, that round can approach `lease_ttl - safety_margin`; such deployments may
+  need a longer `lease_ttl`.
+
 `walle-bench` takes `--fill-ms`, `--in-flight`, `--reader-pool` and `--worker-pool` to try values.

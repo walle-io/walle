@@ -177,6 +177,7 @@ pub const ROUTES: &[(&str, &str, Action)] = &[
     ("GET", "/api/v1/openapi.json", Action::ReadMeta),
     ("GET", "/api/v1/audit", Action::ReadAudit),
     ("GET", "/api/v1/instances", Action::ReadStatus),
+    ("GET", "/api/v1/cluster", Action::ReadStatus),
     ("GET", "/api/v1/sources", Action::ReadStatus),
     ("GET", "/api/v1/sources/{source}", Action::ReadStatus),
     ("GET", "/api/v1/pipelines", Action::ReadStatus),

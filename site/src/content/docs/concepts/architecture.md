@@ -35,6 +35,19 @@ the [CLI reference](/walle/reference/cli/#walle):
 Every process with the `reader` or `worker` role also runs a janitor that trims the log (see
 [Retention and backlog limits](/walle/concepts/retention/)).
 
+In the default `single` mode each role runs as one process: the reader of a source, and the worker
+of a pipeline, are whichever process starts. With `cluster.mode: distributed` several processes
+can run the same role, and leases decide who does what:
+
+| Role         | In distributed mode                                                                        |
+| ------------ | ------------------------------------------------------------------------------------------ |
+| `reader`     | one process leads each source; the others of the role stand by and take over if it stops   |
+| `worker`     | each pipeline's partitions are spread over its workers, one worker per partition at a time |
+| `backfiller` | no separate process yet: the process that leads a source runs its backfills                |
+| `api`, `ui`  | any number of processes; they take no lease                                                |
+
+See [Scaling out](/walle/concepts/scaling/).
+
 ## Sources, pipelines and sinks
 
 - A **source** is one Postgres database and its publication. walle creates nothing in it except
@@ -65,4 +78,5 @@ Every process with the `reader` or `worker` role also runs a janitor that trims 
 All of walle's state is in the system DB, under two migration sets: its own (schema `walle`) and
 etl's state store (schema `etl`). That includes the log, every pipeline's committed offsets,
 parked changes, backfills, the schema history the reader seeds from, and the management API's
-audit log and sessions.
+audit log and sessions. In distributed mode it also holds the leases and the members that share
+the work (see [Scaling out](/walle/concepts/scaling/)).

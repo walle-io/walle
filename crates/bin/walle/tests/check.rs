@@ -114,6 +114,17 @@ async fn pending_migration_reported() {
         out.contains("ok    system_db: migrations: etl: up to date"),
         "{out}"
     );
+    // With current migrations the cluster is read too: no instance runs, nothing to report.
+    assert!(
+        out.contains("ok    cluster: status: single mode; no instance runs distributed"),
+        "{out}"
+    );
+    let (ok, out) = check(&config(&sys, &src, "cluster: { mode: distributed }")).await;
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("ok    cluster: status: distributed mode; 0 live members, 0 leases held"),
+        "{out}"
+    );
 
     sqlx::raw_sql(
         "delete from walle._sqlx_migrations

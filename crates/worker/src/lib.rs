@@ -31,17 +31,20 @@
 //! WARN, at most once a minute per partition. The identity transform (no transform fields set)
 //! is short-circuited: no runner call, no extra clone, no `transform` phase sample.
 
+mod assignment;
 mod partition;
 mod policy;
 mod recorder;
 pub mod schemas;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry::metrics::noop::NoopMeterProvider;
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use walle_core::SourceId;
@@ -55,12 +58,15 @@ use walle_core::sink::{DeliveryGuarantee, Sink, TransactionalSink};
 use walle_telemetry::WorkerMetrics;
 use walle_transform::Transform;
 
+pub use assignment::{Assignment, PartitionStatus};
 pub use policy::{
     Clock, Discard, Exhausted, FailurePolicy, INFRA_RETRY, ParkLimits, RetryPolicy, backoff,
     system_clock,
 };
+/// Re-exported from walle-core, where it lives so readers can use it too.
+pub use walle_core::cluster::LeaseHandback;
 
-use partition::PartitionWorker;
+use partition::{PartitionLease, PartitionWorker};
 use policy::Jitter;
 use recorder::Recorder;
 pub use schemas::SchemaCache;
@@ -70,9 +76,9 @@ pub struct WorkerConfig {
     /// The pipeline this worker delivers for; scopes its parked changes and tombstones.
     pub pipeline: String,
     pub group: ConsumerGroup,
-    pub lease: ConsumerLease,
-    /// Static assignment (spike): the partitions this worker consumes.
-    pub partitions: Vec<u32>,
+    /// Which partitions this worker consumes, and under which consumer lease: a fixed list with
+    /// one lease (`cluster.mode: single`), or the partitions this member holds leases for.
+    pub assignment: Assignment,
     pub max_batch: usize,
     /// Deliver only changes of this source. Other sources' changes in the same partitions are
     /// skipped (never delivered) and committed past. `None` delivers every change.
@@ -93,8 +99,9 @@ pub struct WorkerConfig {
 impl WorkerConfig {
     pub const DEFAULT_MAX_BATCH: usize = 500;
 
-    /// All of `partitions`, every source, `at_least_once`, default batch size and failure
-    /// policy, a sink with per-message outcomes, and the identity transform.
+    /// All of `partitions` under `lease` ([`Assignment::Static`]), every source,
+    /// `at_least_once`, default batch size and failure policy, a sink with per-message outcomes,
+    /// and the identity transform.
     pub fn new(
         pipeline: impl Into<String>,
         group: ConsumerGroup,
@@ -104,8 +111,7 @@ impl WorkerConfig {
         Self {
             pipeline: pipeline.into(),
             group,
-            lease,
-            partitions,
+            assignment: Assignment::Static { partitions, lease },
             max_batch: Self::DEFAULT_MAX_BATCH,
             source: None,
             delivery: DeliveryGuarantee::AtLeastOnce,
@@ -131,7 +137,8 @@ pub enum WorkerError {
     /// partition now).
     #[error(transparent)]
     Log(#[from] LogError),
-    /// A parking-store error that retrying cannot fix.
+    /// A parking-store error that retrying cannot fix, notably `Fenced` (a newer owner claimed
+    /// the partition; the write was refused in the store, like `ConsumerFenced` for commits).
     #[error("parking store: {0}")]
     Parking(#[from] ParkError),
     /// exactly_once: the sink's committed offset and walle's cannot both be right. Never resolved
@@ -162,6 +169,16 @@ pub enum WorkerError {
         offset: u64,
         start: u64,
     },
+    /// [`Assignment::Leased`] only: the partition's lease guard is no longer valid (its deadline
+    /// passed or the coordinator marked it lost), so this member must not act on the partition
+    /// any more. Never returned by [`Worker::run`]: the partition hands the lease back.
+    #[error("partition {partition}: the lease was lost")]
+    LeaseLost { partition: u32 },
+    /// [`Assignment::Leased`] only: the partition's task panicked. It halts like a fatal error
+    /// (the member keeps the lease and restarts it with backoff) instead of ending the process.
+    /// Never returned by [`Worker::run`]. In `cluster.mode: single` a panic still fails the run.
+    #[error("partition {partition}: the partition task panicked: {message}")]
+    Panicked { partition: u32, message: String },
 }
 
 /// The sink a worker delivers to: a plain sink (`at_least_once`, `at_most_once`) or a
@@ -188,7 +205,7 @@ pub(crate) struct StartGate {
 }
 
 impl StartGate {
-    fn new(partitions: usize, flag: ReadyFlag) -> Self {
+    pub(crate) fn new(partitions: usize, flag: ReadyFlag) -> Self {
         if partitions == 0 {
             flag.set(true);
         }
@@ -218,6 +235,7 @@ pub struct Worker {
     readiness: ReadyFlag,
     pause: PauseGate,
     retention: Option<Arc<dyn LogRetention>>,
+    status: watch::Sender<BTreeMap<u32, PartitionStatus>>,
 }
 
 impl Worker {
@@ -271,6 +289,7 @@ impl Worker {
             readiness: ReadyFlag::detached(),
             pause: PauseGate::never(),
             retention: None,
+            status: watch::channel(BTreeMap::new()).0,
         }
     }
 
@@ -282,6 +301,8 @@ impl Worker {
 
     /// Set `flag` once every partition has started (read its start offset, or opened its sink
     /// session under `exactly_once`). It is never cleared: a partition error stops the run.
+    /// Under [`Assignment::Leased`] it is set once the first guard map has been applied, whatever
+    /// the partitions it holds (none included).
     pub fn with_readiness(mut self, flag: ReadyFlag) -> Self {
         self.readiness = flag;
         self
@@ -321,13 +342,30 @@ impl Worker {
         self
     }
 
-    /// One task per partition. A partition that hits an error retrying cannot fix (a fenced or
-    /// otherwise invalid log operation, a non-backend parking error, a sink breaking its outcome
-    /// contract) stops the whole worker: the remaining partitions are cancelled and that first
-    /// error is returned once they have stopped. Sink errors never stop the run under
+    /// The partitions this worker runs under [`Assignment::Leased`], with their lease epochs and
+    /// whether each is halted (a fatal error it retries with backoff while it keeps the lease).
+    /// Updated as partitions start, halt, restart and stop. Stays empty under
+    /// [`Assignment::Static`], where a fatal error stops the run instead.
+    pub fn partition_status(&self) -> watch::Receiver<BTreeMap<u32, PartitionStatus>> {
+        self.status.subscribe()
+    }
+
+    /// One task per partition.
+    ///
+    /// Under [`Assignment::Static`], a partition that hits an error retrying cannot fix (a fenced
+    /// or otherwise invalid log operation, a non-backend parking error, a sink breaking its
+    /// outcome contract) stops the whole worker: the remaining partitions are cancelled and that
+    /// first error is returned once they have stopped. Sink errors never stop the run under
     /// `at_least_once`; they park. Under `exactly_once` a fenced session, a fatal open error and
     /// a disagreement between the sink's committed offset and walle's stop it too. Otherwise
     /// returns `Ok` after `shutdown` fires.
+    ///
+    /// Under [`Assignment::Leased`] the worker runs the partitions this member holds (see
+    /// `assignment`): it starts a partition when its guard appears, and each partition stops on
+    /// its own when its lease is revoked or lost, handing the lease back. Partition errors never
+    /// stop the run: they stop or halt that partition only. Readiness is set once the first guard
+    /// map has been applied (a member holding nothing is ready). Returns `Ok` after `shutdown`
+    /// fires and every partition has stopped.
     ///
     /// Returns [`WorkerError::Misconfigured`] at once, before touching any partition, when the
     /// delivery guarantee does not match the sink: `exactly_once` needs
@@ -350,31 +388,46 @@ impl Worker {
             }
             _ => {}
         }
+        match &self.config.assignment {
+            Assignment::Static { partitions, lease } => {
+                self.run_static(partitions, lease, shutdown).await
+            }
+            Assignment::Leased {
+                member,
+                guards,
+                handback,
+            } => {
+                assignment::run_leased(
+                    self,
+                    member,
+                    guards.clone(),
+                    Arc::clone(handback),
+                    shutdown,
+                )
+                .await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn run_static(
+        &self,
+        partitions: &[u32],
+        lease: &ConsumerLease,
+        shutdown: CancellationToken,
+    ) -> Result<(), WorkerError> {
         let shutdown = shutdown.child_token();
-        let gate = Arc::new(StartGate::new(
-            self.config.partitions.len(),
-            self.readiness.clone(),
-        ));
+        let gate = Arc::new(StartGate::new(partitions.len(), self.readiness.clone()));
         let mut tasks = JoinSet::new();
-        for &partition in &self.config.partitions {
-            let partition_worker = PartitionWorker::new(
-                Arc::clone(&self.log),
-                Arc::clone(&self.parking),
-                Arc::clone(&self.schemas),
-                self.sink.clone(),
-                self.config.clone(),
+        for &partition in partitions {
+            let partition_worker = self.factory().build(
                 partition,
+                PartitionLease {
+                    lease: lease.clone(),
+                    guard: None,
+                },
                 shutdown.clone(),
-                Arc::clone(&self.clock),
-                Jitter::new(self.jitter_seed ^ u64::from(partition).wrapping_mul(0x9E37_79B9)),
-                Recorder::new(
-                    self.metrics.clone(),
-                    &self.config.pipeline,
-                    &self.config.sink_kind,
-                ),
                 Arc::clone(&gate),
-                self.pause.clone(),
-                self.retention.clone(),
             );
             tasks.spawn(partition_worker.run());
         }
@@ -382,7 +435,7 @@ impl Worker {
         let mut first_error = None;
         while let Some(joined) = tasks.join_next().await {
             match joined {
-                Ok(Ok(())) => {}
+                Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
                     tracing::error!(error = %e, "partition stopped");
                     shutdown.cancel();
@@ -395,5 +448,72 @@ impl Worker {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// Builds this worker's partition tasks.
+    pub(crate) fn factory(&self) -> PartitionFactory {
+        PartitionFactory {
+            log: Arc::clone(&self.log),
+            parking: Arc::clone(&self.parking),
+            schemas: Arc::clone(&self.schemas),
+            sink: self.sink.clone(),
+            config: self.config.clone(),
+            clock: Arc::clone(&self.clock),
+            jitter_seed: self.jitter_seed,
+            metrics: self.metrics.clone(),
+            pause: self.pause.clone(),
+            retention: self.retention.clone(),
+        }
+    }
+}
+
+/// Everything a partition task is built from, owned (a leased partition restarts its task).
+#[derive(Clone)]
+pub(crate) struct PartitionFactory {
+    log: Arc<dyn LogStore>,
+    parking: Arc<dyn ParkingStore>,
+    schemas: Arc<SchemaCache>,
+    sink: SinkHandle,
+    config: WorkerConfig,
+    clock: Clock,
+    jitter_seed: u64,
+    metrics: WorkerMetrics,
+    pause: PauseGate,
+    retention: Option<Arc<dyn LogRetention>>,
+}
+
+impl PartitionFactory {
+    pub(crate) fn pipeline(&self) -> &str {
+        &self.config.pipeline
+    }
+
+    /// The task of one partition under `lease`, stopping when `shutdown` fires.
+    pub(crate) fn build(
+        &self,
+        partition: u32,
+        lease: PartitionLease,
+        shutdown: CancellationToken,
+        gate: Arc<StartGate>,
+    ) -> PartitionWorker {
+        PartitionWorker::new(
+            Arc::clone(&self.log),
+            Arc::clone(&self.parking),
+            Arc::clone(&self.schemas),
+            self.sink.clone(),
+            self.config.clone(),
+            partition,
+            lease,
+            shutdown,
+            Arc::clone(&self.clock),
+            Jitter::new(self.jitter_seed ^ u64::from(partition).wrapping_mul(0x9E37_79B9)),
+            Recorder::new(
+                self.metrics.clone(),
+                &self.config.pipeline,
+                &self.config.sink_kind,
+            ),
+            gate,
+            self.pause.clone(),
+            self.retention.clone(),
+        )
     }
 }

@@ -2051,3 +2051,141 @@ not a cheap one). Refresh them with the demo compose and the browser preview too
 - Minors from the ledger are in `progress.md` (port lock files are never cleaned; `redact_endpoint` and unencoded userinfo;
   chaos test janitor restart swallows a panic; `--retention-batch` ignored with `--retention off`; the pre-existing unused
   `BatchOutcome` import warning in the Kafka sink).
+
+## Distributed mode (plan 12a, 2026-12-06)
+
+Plan: `docs/superpowers/plans/2026-12-06-distributed-mode.md`; the decisions (D1 to D14, revision 2 holds the owner's
+approval of all of them) and the execution record (rulings R1 to R12, deviations, parked minors) are in
+`2026-12-06-distributed-mode-decisions.md`; the task briefs and reports are in
+`.superpowers/sdd/2026-12-06-distributed-mode/`. User-facing: the site's `concepts/scaling.md`, the Kubernetes "A
+distributed layout" (`site/examples/k8s/distributed.yaml`), Upgrades "Single to distributed, and back", Tuning "System DB
+connections", Monitoring "Cluster metrics" and the "Distributed mode" list in Known limitations. No push, tag, image or
+release was made. Sub-plans 12b (Helm), 12c (per-source log namespaces) and 12d (JetStream `LogStore`) are outlined at the end
+of the plan, not built.
+
+**Design.**
+- `cluster.mode: single | distributed` (default `single`; `lease_ttl 10s`, `renew_interval 2s`, `safety_margin 2s`;
+  `renew_interval * 3 <= lease_ttl`, `safety_margin >= lease_ttl / 10`, `lease_ttl - safety_margin >= 2 * renew_interval`). `single` is today's behaviour: no lease or member rows (asserted), no coordinator, static
+  partitions, newest-wins fencing, immediate restarts, no new telemetry attributes or `/readyz` fields, and an unchanged config
+  digest for a config without `cluster`. A mode guard refuses a start beside a live instance in the other mode (a crashed
+  single-mode process delays a distributed start until its heartbeat is stale, 30 s).
+- Leases (D3): `walle.leases` and `walle.members` (migration `0016_cluster`), on the system DB's clock. Names: `reader:<source>`
+  and `partition:<pipeline>:<n>`. An epoch is `greatest(stored + 1, unix millis, floor + 1)` where the floor is the highest epoch
+  recorded in `writer_epochs` or `consumer_offsets`, so epochs only rise, across modes and across loss of the lease table.
+  Single mode's epoch became `max(local millis, max recorded epoch + 1)` (R1) so a switch back is not fenced.
+- Guards (D4): a holder's deadline is `t_send + lease_ttl - safety_margin` on its monotonic clock; every sink call, commit, park,
+  tombstone, redelivery record and append checks it, and sink calls race `guard.lost()`. Safety does not rest on this: a stale
+  holder's commits are fenced by `claim`, its parking writes by D14 (`OwnerFence`, owner-fenced in both modes), its appends by
+  writer epochs and its exactly-once transactions by the sink session.
+- Coordinator (`walle-core::cluster::coordinator`): one per process, one renewal round trip per `renew_interval` (sooner on a
+  release, join or leave through `LISTEN walle_cluster`), balanced sticky assignment (`assign`: quotas `floor(P/M)` or `ceil(P/M)`,
+  rendezvous hashing, property-tested; an item whose eligible members are all full goes to its best eligible member anyway, so
+  none is stranded), readers sticky (a live leader never gives a source back). A stop withdraws the memberships first
+  (`LeaseStore::withdraw`), so the others take released items at once. Items whose task is still
+  stopping are not re-acquired until it acknowledges, or for `lease_ttl`. Guards are adopted by one consumer (a CAS fresh,
+  adopted, abandoned; R5), so a lease granted as the stop fires is handed back at once.
+- Workers (D5): `Assignment::Static` (the old list) or `Leased`. A leased partition runs `claim` (join plus the epoch fence) before
+  any sink open; a lost partition stops and `relinquish`es; fatal partition errors halt the partition (backoff 30 s to 5 min)
+  instead of the process. Maintenance (`purge_oldest`, `expire_dead`) runs on every held partition, guard-checked (R4, amends D5).
+- Readers (D6, D7): a `ReaderSupervisor` per source: standby until granted the lease, then fence `reader:<src>` and
+  `backfill:<src>`, start the source (slot resume, position dedupe), run its backfills. Takeover with `takeover_terminate`:
+  `pg_terminate_backend` of the slot's stale walsender after the same pid held it for `lease_ttl` of holding the lease. Busy slot
+  retries back off 1 s to 30 s; the slot wait is max(60 s, `lease_ttl` + 5 s); persistent busy halts the source (60 s +
+  2 `lease_ttl`, 180 s without takeover). `/readyz` is 200 for a standby and carries `role_state`.
+- Visibility (D11): metrics `walle.cluster.{members,leases.held,lease.events,rebalance.duration,renew.duration,config_drift,
+  partition.halted}` and `walle.reader.leader`, spans `cluster.acquire`, `cluster.release` and `walle.partition`, resource
+  attribute `service.instance.id` (distributed only); `GET /api/v1/cluster`, `SourceStatus.leader` and `standbys`,
+  `PipelineStatus.assignment`; UI cluster card, source leader, assignment table; `walle cluster status [--json]`;
+  `walle check --connect` cluster finding.
+
+**Decisions that are not obvious.**
+- **D1 Postgres log first.** The coordination layer is needed for any backend; the Postgres log keeps every guarantee's existing
+  proof. JetStream is 12d, Kafka only on demand. The ceiling is the system DB's write rate.
+- **D2 two paths.** Single mode keeps today's code; the only single-path changes are the mode guard read, the epoch floor and D14's
+  fenced parking writes (which also close plan 5b's overlapping-instances duplicate).
+- **R4 maintenance on every held partition.** D5's "partition 0 only" let the parked store grow unbounded while partition 0 was
+  halted or unheld.
+- **R5 adoption CAS.** The first design left a lease granted in the coordinator's last tick orphaned at stop: the drain renewed it
+  for up to 20 s. Stops now take 23 to 156 ms.
+- **Busy-slot and takeover rules (R6)** are state kept across runs, because a `lease_ttl` of 60 s or more otherwise never reaches
+  its terminate point; "busy" needs a start that never streamed, with an escalation backstop.
+- **Backfill `fail` is fenced in SQL (R7).** `chunk_done` keeps a guard check whose residual is re-copied rows only.
+- **The residual (D4).** Under `at_least_once` a stalled holder's already-sent sink request can reorder one key after a
+  takeover; walle cannot bound the sink side. Exactly-once has none. 7 chaos runs did not observe it.
+- **The mutant (R10).** Dropping only the pre-deliver check survives the chaos test (two other defences cover it); dropping all
+  three fails it with 24 D10 violations.
+- **The system DB must run at READ COMMITTED.** The fenced statements are single statements relying on it; under stricter levels a
+  race is a serialization error (safe, noisy).
+- **`/readyz` is not leadership.** A standby is ready (D6), and the reader lease is taken before etl creates the slot, so a test
+  that inserts after `ready` and `held` can write before the slot exists. Tests wait for `role_state: leader`.
+- **Connections.** +3 per process in distributed mode (coordinator pool of 2 plus a listener). Seven processes overflowed the default
+  `max_connections` of 100 in the chaos test; the system DB there ran with 400.
+- **The coordinator shares `stop`** (it drains for 4/5 of `shutdown_timeout`), otherwise a still-balancing coordinator re-acquires
+  what its own item just released.
+
+**Suites** (all Docker tests `#[ignore]`; PG 17 unless noted; laptop, Apple M2 Pro, Docker Desktop).
+- Unit and testkit (in `just ci`): `assign` property tests, lease conformance for `MemoryLeases`, coordinator tests on a paused
+  clock, leased worker supervision on `MemoryLog`/`MemoryLeases`, the D10 order checkers, run.rs and `cluster status` units.
+- `leases_postgres` 16 tests, `instances_postgres` 7, log-sql suites 55/49/24 on PG 15 and 19 (Task 4).
+- `reader_failover` (5 tests), `worker_handover` (4 tests; 62 to 72 s parallel, 83 to 90 s sequential), distributed e2e
+  (8 tests), whole `e2e` suite 66 passed in 244 s (Task 8).
+- `distributed_chaos` (`crates/bin/walle/tests/distributed_chaos.rs`, Kafka feature): 2 readers, 3 workers, 1 API, an
+  `at_least_once` webhook pipeline (2 % random 500s) and an `exactly_once` Kafka pipeline, 8 writers, 120 s of load (about 37k
+  changes), a kill, stall (`SIGSTOP` for `lease_ttl` + 3 s), join or leave every 5 to 10 s (15 to 17 events). 7 of 7 runs passed
+  (5 on PG 17, one each on 15 and 19), 143 to 159 s each including container start, 0 D10 violations, 0 exactly-once violations,
+  0 duplicate log entries. `WALLE_CHAOS_SEED` replays a run; process logs are kept in `$TMPDIR`.
+
+**Measurements** (PG 17, laptop, Docker Desktop; `lease_ttl 5s`, `renew_interval 1s`, `safety_margin 1s`; indicative).
+- Reader killed (`kill -9`): standby leading and streaming in 5.7 s. Reader SIGTERM: 0.5 to 0.8 s. Stalled reader (`SIGSTOP`), stale
+  walsender terminated: 10.6 s.
+- Worker killed: partitions held by others in 4.3 to 5.5 s (bound `lease_ttl + renew_interval + 5 s` = 11 s). Worker SIGTERM:
+  partitions moved in about 25 ms; the worker's own stop took 23 to 156 ms. Scale out to 3 workers balanced 0.8 to 0.95 s after
+  the first spawn.
+- No duplicates at all in the worker-handover webhook runs (10.7k to 14k deliveries equal to distinct changes).
+
+**Scale-out bench: deferred, host not quiet.** `walle-bench` gained `--distributed`, `--workers <n>` (n walle instances in the
+bench process, each with its own instance id, coordinator and leases; more than 1 needs `--distributed`, and the bench's own system
+DB then runs with `max_connections=400`) and `--receiver-latency-ms <ms>` (delays every receiver response; the receiver's p50 and
+p99 stay commit-to-arrival). Without `--distributed` and with one worker the bench is unchanged. The planned matrix (500k rows,
+16 partitions, 20 ms receiver latency, workers 1/2/4, `--repeat 3`) was not completed: the 1-minute load was 19 right after the
+build, 2.7 to 2.9 when two runs started, then 3.8, so the remaining 7 of 9 runs were skipped by the load gate. Not results, only
+what two gated runs printed (1 run each, 20 ms): 1 worker 72,158 rows/s delivered, 2 workers 68,457 rows/s; no scale-out visible,
+and the unpaced burst is limited by the log append path (about 70k rows/s into the log in both), not the sink delay. A sink-bound
+measurement wants a larger `--receiver-latency-ms` or a paced run on a quiet machine, with a wait between runs.
+
+**Verification** (final).
+
+Run at HEAD of the branch before the docs commit (Apple M2 Pro, Docker Desktop; the host was shared with other sessions, load
+5 to 127, which matters for the PG 15 row):
+
+| Check | Result | Time |
+| --- | --- | --- |
+| `just ci` (fmt, clippy `-D warnings`, tests) | green | 154 s |
+| `cargo deny check advisories licenses sources` | ok | 3 s |
+| `cargo +1.95 check --workspace --locked` | ok | 80 s |
+| `just ui-check` | green (95 UI licenses allowed) | 9 s |
+| `just docs-check` (lint, schema, coverage, build, links) | green (71 pages) | 10 s |
+| kubeconform `-strict` on `site/examples/k8s` (pinned CI image) | 9 resources valid | seconds |
+| `cargo test --workspace --no-fail-fast -- --ignored`, PG 17 | 432 passed, 0 failed | 1,080 s |
+| same, PG 19 | 432 passed, 0 failed | 1,078 s |
+| same, PG 15 | first run 415 passed, 17 failed (load average up to 127: `walle never became ready`, a Kafka/NATS outage test and `prune_only_stale`, whose 500 ms prune window is wall-clock); the four failing targets rerun alone: 67 + 7 + 11 + 17 passed, 0 failed | 2,386 s, rerun 316 s |
+
+`prune_only_stale` (`instances_conformance.rs`) heartbeats, then expects a 500 ms prune to leave a just-refreshed instance alone,
+so it fails when the host stalls for half a second; it predates plan 12a. No product failure appeared on any version.
+
+**Final review fix wave** (R12 in the decisions file; eight fixes, each with a test that failed first). Verified after it:
+`just ci` green (149 s), coordinator suite 5 of 5 runs, `walle-worker` tests, `just ui-check` and `just docs-check` green;
+PG 17: `leases_postgres` 17 passed (the new `withdraw` check included), `reader_failover` 5 and `worker_handover` 4 passed
+(90 s), one `distributed_chaos` run passed (143 s, 16 events, 37,760 changes, 0 violations).
+
+**Deferred.**
+- The Helm chart (12b), per-source log namespaces (12c), the JetStream `LogStore` (12d), all outlined at the end of the plan.
+- The scale-out measurement on a quiet host (above).
+- Network partitions made with a proxy (toxiproxy) between a member and the system DB; `SIGSTOP` models the dangerous case and is
+  tested.
+- A separate backfiller deployment (D7: backfills follow the reader leader; `--roles=backfiller` adds nothing).
+- Abandoning a FRESH guard lost while running: today it waits `lease_ttl` in the pending gate before the item is re-acquired (R5
+  handles only the stop).
+- An `AdoptedGuard` type, so that `adopt()` before use is enforced at compile time.
+- Source primary failover (PG 17 failover slots) stays out of scope (v1.0 roadmap).
+- The parked minors of each task are listed in the decisions file's execution record.

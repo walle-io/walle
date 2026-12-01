@@ -7,10 +7,12 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use uuid::Uuid;
+use walle_core::cluster::ClusterMode;
 use walle_core::emit::Blocked;
 use walle_core::health::{ComponentStatus, ReadinessReport};
 use walle_core::instances::{
-    Instance, InstanceRegistry, InstanceReport, LogSummary, PipelineTotals, SlotReport, Totals,
+    ClusterReport, Instance, InstanceRegistry, InstanceReport, LogSummary, PipelineTotals,
+    SlotReport, Totals,
 };
 use walle_core::retention::LimitKind;
 
@@ -33,10 +35,12 @@ pub fn instance(id: u128) -> Instance {
                     ComponentStatus {
                         name: "reader:main".into(),
                         ready: true,
+                        role_state: None,
                     },
                     ComponentStatus {
                         name: "worker:orders".into(),
                         ready: false,
+                        role_state: None,
                     },
                 ],
                 blocked: None,
@@ -71,6 +75,16 @@ pub fn instance(id: u128) -> Instance {
                 bytes: 1 << 40,
                 entries: 12,
                 oldest_age_secs: Some(90),
+            }),
+            cluster: Some(ClusterReport {
+                mode: ClusterMode::Distributed,
+                leads: vec!["main".into()],
+                partitions: BTreeMap::from([("orders".into(), vec![0, 2])]),
+                halted_sources: BTreeMap::new(),
+                halted_partitions: BTreeMap::from([(
+                    "orders".into(),
+                    BTreeMap::from([(2, "sink diverged".into())]),
+                )]),
             }),
         },
     }

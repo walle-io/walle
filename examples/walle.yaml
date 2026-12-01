@@ -29,11 +29,22 @@ log: { partitions: 16 }
 # Optional: auto applies pending system DB migrations at start; verify refuses to start with any
 # pending (run `walle migrate` first).
 # system_db_migrations: auto  # auto | verify; WALLE_SYSTEM_DB_MIGRATIONS overrides
+# Optional: several walle processes on one system DB. `single` (the default) runs everything a
+# process is told to; `distributed` shares the work through leases. All processes on one system DB
+# must use the same mode; a process refuses to start beside one in the other mode.
+# cluster:
+#   mode: single          # single | distributed
+#   lease_ttl: 10s        # 3s to 5min (distributed only)
+#   renew_interval: 2s    # renew_interval * 3 <= lease_ttl
+#   safety_margin: 2s     # >= lease_ttl / 10; lease_ttl - safety_margin >= 2 * renew_interval
 sources:
   - id: main
     kind: postgres
     connection: postgres://replicator:secret@localhost:5433/app
     publication: walle_pub
+    # Optional: in distributed mode, terminate a dead reader's walsender holding this source's
+    # slot so a new reader takes over at once. Ignored in single mode. Default true.
+    # takeover_terminate: true
     # Optional: pause reading while memory use is at or above pause_ratio of capacity, resume
     # below resume_ratio. Capacity is the cgroup limit on Linux when one applies, otherwise the
     # whole host's memory (always on macOS). Omitted: never pause.

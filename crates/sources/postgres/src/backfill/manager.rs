@@ -59,6 +59,13 @@
 //!   source unreachable) never does.
 //! - A table that is not published, has no primary key, or a filter that fails fails the
 //!   backfill with the reason.
+//! - Distributed mode: once the reader's lease is gone ([`Reconciler::holds_lease`]) a table task
+//!   records neither a cursor nor a failure and ends; the new leader owns the backfill. A failure
+//!   is also fenced in the store ([`BackfillStore::fail`] with `backfill:<source>` at the
+//!   reader's epoch), so a stale leader can never fail a backfill a newer leader runs. The cursor
+//!   is guarded by the check alone, which runs right before the write: only a write stalled past
+//!   the guard's safety margin can land after a takeover, a cursor behind the new leader's, which
+//!   re-copies rows (never skips one).
 //!
 //! The manager never holds the reconciler's lock across an `.await` (every reconciler call is
 //! synchronous) and never waits for the stream: stream dispatch only ever takes that lock.
@@ -827,9 +834,21 @@ fn failure_class(e: &sqlx::Error) -> Option<String> {
 }
 
 async fn fail(parts: &ManagerParts, id: &str, reason: &str) -> TableEnd {
+    if !parts.reconciler.holds_lease() {
+        // A stale leader (distributed mode) must not end a backfill the new leader runs.
+        tracing::warn!(backfill = %id, reason, "backfill failure not recorded: the reader lost its lease");
+        return TableEnd::Shutdown;
+    }
     tracing::warn!(backfill = %id, reason, "backfill failed");
-    match parts.store.fail(id, reason).await {
+    // Distributed mode: fenced in the store too, so a stale leader that passed the check above
+    // and stalled cannot fail it after a newer leader fenced `backfill:<source>`.
+    let fence = parts.reconciler.backfill_fence();
+    match parts.store.fail(id, reason, fence.as_ref()).await {
         Ok(_) => TableEnd::Failed,
+        Err(e @ BackfillError::Fenced { .. }) => {
+            tracing::warn!(backfill = %id, error = %e, "backfill failure not recorded: a newer reader leads the source");
+            TableEnd::Shutdown
+        }
         Err(BackfillError::InvalidTransition { .. } | BackfillError::NotFound(_)) => {
             TableEnd::Stopped
         }
@@ -1307,6 +1326,13 @@ impl Chunks {
                 evicted,
                 last: head.last,
             };
+            if !self.ctx.parts.reconciler.holds_lease() {
+                // A stale leader (distributed mode): its emits were durable, but recording the
+                // cursor now could move the new leader's cursor back under it (D6 audit).
+                tracing::warn!(backfill = %self.backfill.id, "cursor not recorded: the reader lost its lease");
+                self.drop_pending().await;
+                return Some(TableEnd::Shutdown);
+            }
             match self
                 .ctx
                 .parts

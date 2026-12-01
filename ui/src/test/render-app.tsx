@@ -44,6 +44,8 @@ export async function renderApp({
       "GET /api/v1/pipelines": () => json([]),
       "GET /api/v1/sources": () => json([]),
       "GET /api/v1/instances": () => json([]),
+      "GET /api/v1/cluster": () =>
+        json({ mode: "single", members: [], leases: [] }),
       "GET /api/v1/log": () => json(logStatus()),
       ...routes,
     })

@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Database, Workflow } from "lucide-react";
 import { useEffect } from "react";
 import {
+  clusterQuery,
   instancesQuery,
   logQuery,
   pipelinesQuery,
@@ -11,6 +12,7 @@ import { Card } from "../../components/ui/card";
 import { EmptyState } from "../../components/ui/empty-state";
 import { Skeleton } from "../../components/ui/skeleton";
 import { Table, TBody, THead, Th, Tr } from "../../components/ui/table";
+import { ClusterCard } from "./cluster-card";
 import { InstancesPanel } from "./instances-panel";
 import { LogCard } from "./log-card";
 import { PipelineRow } from "./pipeline-row";
@@ -129,6 +131,18 @@ function InstancesSection() {
   ) : null;
 }
 
+function ClusterSection() {
+  const q = useQuery(clusterQuery);
+  if (q.data) {
+    return <ClusterCard cluster={q.data} />;
+  }
+  return q.isError ? (
+    <Card title="Cluster">
+      <Failed what="the cluster" />
+    </Card>
+  ) : null;
+}
+
 function LogSection() {
   const q = useQuery(logQuery);
   if (q.data) {
@@ -150,6 +164,7 @@ export function OverviewPage() {
       <LogSection />
       <SourcesSection />
       <InstancesSection />
+      <ClusterSection />
     </div>
   );
 }

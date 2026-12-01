@@ -570,7 +570,7 @@ async fn discard_block_stall_counted_once_per_episode() {
         .id;
     harness
         .parking
-        .remove(PIPELINE, &[first], "skipped", 0)
+        .remove(PIPELINE, &[first], "skipped", 0, None)
         .await
         .unwrap();
     wait_until("advances", async || {

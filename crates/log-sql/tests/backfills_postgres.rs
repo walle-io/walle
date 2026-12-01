@@ -154,3 +154,32 @@ async fn shares_migrations_with_pg_log() {
         .unwrap();
     assert!(!path.contains("walle"), "search_path leaked: {path}");
 }
+
+/// The fenced `fail` against the real `walle.writer_epochs`, where epochs are recorded the way a
+/// reader's fence records them (an empty `PgLog` append).
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn fenced_fail_is_refused_once_a_newer_epoch_is_recorded() {
+    use walle_core::log::{LogStore, WriterLease};
+    let pg = PgContainer::start().await;
+    let url = std::sync::Mutex::new(String::new());
+    c::fenced_fail_is_refused_once_a_newer_epoch_is_recorded(
+        async || {
+            let fresh = fresh_db(&pg).await;
+            *url.lock().unwrap() = fresh.clone();
+            PgBackfills::connect(&fresh)
+                .await
+                .expect("connect PgBackfills")
+        },
+        async |_: &PgBackfills, writer: &str, epoch: u64| {
+            let url = url.lock().unwrap().clone();
+            let log = PgLog::connect(&url, 1).await.expect("log");
+            let lease = WriterLease {
+                writer: writer.into(),
+                epoch,
+            };
+            log.append(&lease, 0, Vec::new()).await.expect("fence");
+        },
+    )
+    .await;
+}

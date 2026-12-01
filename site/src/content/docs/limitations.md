@@ -40,6 +40,48 @@ walle is an early prerelease. These are the limitations known today, grouped by 
   quote an interpolated value that the log line would have masked. Send traces only to a
   collector you trust with that, or keep `telemetry.traces.sample_ratio` at 0.
 
+## Distributed mode
+
+See [Scaling out](/walle/concepts/scaling/).
+
+- **One source is one walsender.** More processes do not make one source's ingest faster, and
+  every change is still written to the one system DB: its write rate is the ceiling.
+- **Parallelism per pipeline is `log.partitions`.** Workers beyond it stand by. The partition
+  count cannot be changed once the log exists, so choose it with headroom.
+- **A reordering window remains under `at_least_once`.** A holder that stalls or is cut off with a
+  sink request already sent can have it land after the new owner delivered newer changes of the
+  same key. walle fences everything it writes itself, but cannot bound what the sink does with a
+  request in flight. `exactly_once` is fenced at the sink and has no such window. The chaos test
+  did not observe it.
+- **Failover costs up to a `lease_ttl` after a crash** (`lease_ttl + renew_interval`, 12 s with the
+  defaults). A stalled or cut-off reader leader whose walsender still holds the slot is waited out
+  for `wal_sender_timeout` (60 s by default) with `sources[].takeover_terminate: false`.
+- **`takeover_terminate` (on by default) ends a backend on the source.** It is the only action walle
+  takes on a source besides reading it: `pg_terminate_backend` on the walsender that holds the
+  slot, after the new leader has held the lease for `lease_ttl` and found the same backend still
+  there.
+- **Backfills have no process of their own.** They run in the process that leads their source; a
+  `--roles=backfiller` process adds nothing. A failover resumes them from their stored progress,
+  and chunks in flight are redone.
+- **Fatal errors and panics halt a partition or a source** instead of ending the process (retry
+  after 30 s, backing off to 5 minutes). It stays held and reported in metrics, the API and the web UI, so
+  alert on `walle.cluster.partition.halted`; a process restart policy does not see it.
+- **Readers do not rebalance.** A live leader keeps its sources; sources are divided only when
+  first acquired, so after a rolling update one process may lead every source.
+- **`/readyz` is not leadership.** A standby reader is ready. Use `role_state`,
+  `walle cluster status` or `GET /api/v1/cluster` to see who leads.
+- **The system DB must run at READ COMMITTED**, its default. Under a stricter level a race between
+  an old and a new holder surfaces as a serialization error: safe, but noisy.
+- **Connections add up.** Each process opens its pools plus 3 in distributed mode; see
+  [Tuning](/walle/operations/tuning/#system-db-connections).
+- **The config is per process, and drift is reported, not blocked.** Processes of one pipeline
+  with different configs run side by side.
+- **A crashed single-mode process delays a distributed start** until its heartbeat is stale
+  (about 30 s). Every process on one system DB must use the same mode.
+- **Not tested:** network partitions made by a proxy between a member and the system DB (a stalled
+  process, `SIGSTOP`, is tested), a source primary failover (failover slots), and scale-out
+  throughput on a quiet host: a measurement was started and deferred.
+
 ## Log retention and backlog limits
 
 See [Retention and backlog limits](/walle/concepts/retention/).

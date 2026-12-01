@@ -190,7 +190,9 @@ fn backfill_error(error: BackfillError) -> ApiError {
             kind: "backfill",
             id,
         },
-        BackfillError::InvalidTransition { .. } => ApiError::Conflict(error.to_string()),
+        BackfillError::InvalidTransition { .. } | BackfillError::Fenced { .. } => {
+            ApiError::Conflict(error.to_string())
+        }
         BackfillError::Backend(_) => store_unavailable(&error),
     }
 }

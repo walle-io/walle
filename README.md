@@ -1,10 +1,10 @@
 # walle
 
 Postgres change data capture to webhooks, Kafka and NATS, with per-sink delivery guarantees, built
-to scale out (distributed mode is on the roadmap).
+to scale out.
 Open-source, built in Rust on top of [supabase/etl](https://github.com/supabase/etl):
-Postgres → durable internal log → workers → sinks. Today the API scales out, and readers and
-workers run one replica (see the [FAQ](https://walle-io.github.io/walle/faq/#can-i-run-several-replicas)).
+Postgres → durable internal log → workers → sinks. With `cluster.mode: distributed`, readers fail
+over and workers scale out (see [Scaling out](https://walle-io.github.io/walle/concepts/scaling/)).
 
 walle streams every change of a Postgres publication into a durable log in its own Postgres
 database, then delivers it to stdout, a webhook, Kafka or NATS JetStream, with per-key order,

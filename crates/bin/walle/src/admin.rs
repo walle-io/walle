@@ -225,6 +225,59 @@ mod tests {
         server.stop().await;
     }
 
+    /// Single mode: the body is exactly what it was before distributed mode (no `role_state`).
+    #[tokio::test]
+    async fn readyz_body_in_single_mode_has_no_role_state() {
+        let (server, readiness, base) = start(None).await;
+        readiness.register("reader:main").set(true);
+        readiness.register("worker:p").set(true);
+        readiness.set_started();
+        let body: serde_json::Value = reqwest::get(format!("{base}/readyz"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "ready": true,
+                "starting": false,
+                "shutting_down": false,
+                "components": [
+                    { "name": "reader:main", "ready": true },
+                    { "name": "worker:p", "ready": true },
+                ],
+                "blocked": null,
+            })
+        );
+        server.stop().await;
+    }
+
+    /// Distributed mode: a standby reader is ready (200) and each reader names its role.
+    #[tokio::test]
+    async fn readyz_names_reader_roles_and_a_standby_is_ready() {
+        let (server, readiness, base) = start(None).await;
+        readiness.register("reader:a").set_standby();
+        let leader = readiness.register("reader:b");
+        leader.set_leader();
+        leader.set(true);
+        readiness.register("worker:p").set(true);
+        readiness.set_started();
+        let response = reqwest::get(format!("{base}/readyz")).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(
+            body["components"],
+            serde_json::json!([
+                { "name": "reader:a", "ready": true, "role_state": "standby" },
+                { "name": "reader:b", "ready": true, "role_state": "leader" },
+                { "name": "worker:p", "ready": true },
+            ])
+        );
+        server.stop().await;
+    }
+
     #[tokio::test]
     async fn readyz_503_when_shutting_down() {
         let (server, readiness, base) = start(None).await;

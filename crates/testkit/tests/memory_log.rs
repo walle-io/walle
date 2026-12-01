@@ -141,6 +141,21 @@ async fn join_is_fenced_like_commit() {
 }
 
 #[tokio::test]
+async fn claim_records_epoch_for_committed_group() {
+    c::claim_records_epoch_for_committed_group(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn claim_with_lower_epoch_is_fenced_and_records_nothing() {
+    c::claim_with_lower_epoch_is_fenced_and_records_nothing(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
+async fn claim_fresh_group_starts_at_log_start() {
+    c::claim_fresh_group_starts_at_log_start(async |n| MemoryLog::new(n)).await;
+}
+
+#[tokio::test]
 async fn floor_is_none_until_raised() {
     c::floor_is_none_until_raised(async |n| MemoryLog::new(n)).await;
 }

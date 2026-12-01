@@ -39,3 +39,14 @@ async fn note_error_records_until_the_next_chunk() {
 async fn run_all() {
     c::run_all(async || MemoryBackfills::new()).await;
 }
+
+#[tokio::test]
+async fn fenced_fail_is_refused_once_a_newer_epoch_is_recorded() {
+    c::fenced_fail_is_refused_once_a_newer_epoch_is_recorded(
+        async || MemoryBackfills::new(),
+        async |store: &MemoryBackfills, writer: &str, epoch: u64| {
+            store.record_epoch(writer, epoch).await;
+        },
+    )
+    .await;
+}

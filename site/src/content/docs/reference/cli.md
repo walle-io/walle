@@ -19,6 +19,7 @@ Commands:
   log          Show what the internal log holds, or forget a removed pipeline's consumer group
   schemas      Act on a source's registered table schema history
   backfill     Copy tables of a source to its pipelines, and watch or cancel those copies
+  cluster      Show the cluster of walle processes on this system DB: modes, members, leases
   health       Probe the admin listener's `/readyz` (or `/livez`) and exit 0 or 1; for images without curl
   token        Make API tokens; needs no config
   session-key  Print a new `api.session.key` (64 random bytes, base64) alone on stdout, so `WALLE_API_SESSION_KEY=$(walle session-key)` works; needs no config
@@ -35,9 +36,9 @@ Options:
           - all:        Every role below in one process
           - api:        Management API (served when the config has an `api` section)
           - ui:         Web console
-          - reader:     Postgres reader (one active per slot)
+          - reader:     Postgres reader (one active per slot; in `cluster.mode: distributed` one process leads each source and the others stand by)
           - worker:     Filter / transform / deliver
-          - backfiller: Table backfills
+          - backfiller: Table backfills. Part of the reader for now: the process leading a source runs its backfills, so this role adds nothing on its own
           
           [default: all]
 
@@ -751,6 +752,85 @@ Arguments:
           
 
 Options:
+      --config <CONFIG>
+          Path to the YAML config file
+          
+          [env: WALLE_CONFIG]
+          [default: walle.yaml]
+
+      --log <LOG>
+          Log filter (tracing EnvFilter syntax)
+          
+          [env: WALLE_LOG]
+          [default: info]
+
+      --log-format <LOG_FORMAT>
+          Log line format on stdout (stderr for operator commands)
+
+          Possible values:
+          - text: Human-readable lines
+          - json: One JSON object per line
+          
+          [env: WALLE_LOG_FORMAT]
+          [default: text]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `walle cluster`
+
+Show the cluster of walle processes on this system DB: modes, members, leases
+
+```text
+Show the cluster of walle processes on this system DB: modes, members, leases
+
+Usage: walle cluster [OPTIONS] <COMMAND>
+
+Commands:
+  status  The mode of each instance, the members of each scope, every lease and what needs attention (read-only)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --config <CONFIG>
+          Path to the YAML config file
+          
+          [env: WALLE_CONFIG]
+          [default: walle.yaml]
+
+      --log <LOG>
+          Log filter (tracing EnvFilter syntax)
+          
+          [env: WALLE_LOG]
+          [default: info]
+
+      --log-format <LOG_FORMAT>
+          Log line format on stdout (stderr for operator commands)
+
+          Possible values:
+          - text: Human-readable lines
+          - json: One JSON object per line
+          
+          [env: WALLE_LOG_FORMAT]
+          [default: text]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `walle cluster status`
+
+The mode of each instance, the members of each scope, every lease and what needs attention (read-only)
+
+```text
+The mode of each instance, the members of each scope, every lease and what needs attention (read-only)
+
+Usage: walle cluster status [OPTIONS]
+
+Options:
+      --json
+          Print the status as JSON
+
       --config <CONFIG>
           Path to the YAML config file
           

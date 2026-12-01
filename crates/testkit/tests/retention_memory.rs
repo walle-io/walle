@@ -25,6 +25,7 @@ conformance!(
     paused_group_holds_retention,
     vacuum_succeeds,
     read_only_views_report_orphans_skips_and_size,
+    record_skip_is_owner_fenced,
 );
 
 #[tokio::test]

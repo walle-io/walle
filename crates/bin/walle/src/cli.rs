@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use crate::backfill::BackfillArgs;
+use crate::cluster_cmd::ClusterArgs;
 use crate::dlq::DlqArgs;
 use crate::health::HealthArgs;
 use crate::log_cmd::LogArgs;
@@ -19,11 +20,13 @@ pub enum Role {
     Api,
     /// Web console.
     Ui,
-    /// Postgres reader (one active per slot).
+    /// Postgres reader (one active per slot; in `cluster.mode: distributed` one process leads
+    /// each source and the others stand by).
     Reader,
     /// Filter / transform / deliver.
     Worker,
-    /// Table backfills.
+    /// Table backfills. Part of the reader for now: the process leading a source runs its
+    /// backfills, so this role adds nothing on its own.
     Backfiller,
 }
 
@@ -101,6 +104,8 @@ pub enum Command {
     Schemas(SchemasArgs),
     /// Copy tables of a source to its pipelines, and watch or cancel those copies.
     Backfill(BackfillArgs),
+    /// Show the cluster of walle processes on this system DB: modes, members, leases.
+    Cluster(ClusterArgs),
     /// Probe the admin listener's `/readyz` (or `/livez`) and exit 0 or 1; for images without curl.
     Health(HealthArgs),
     /// Make API tokens; needs no config.
@@ -244,6 +249,32 @@ mod tests {
         .unwrap();
         assert_eq!(cli.log_format, LogFormat::Json);
         assert!(Cli::try_parse_from(["walle", "--log-format", "xml"]).is_err());
+    }
+
+    #[test]
+    fn cluster_status_parses() {
+        use crate::cluster_cmd::ClusterAction;
+        let cli = Cli::try_parse_from(["walle", "cluster", "status", "--json"]).unwrap();
+        let Some(Command::Cluster(args)) = cli.command else {
+            panic!("{:?}", cli.command);
+        };
+        assert_eq!(args.action, ClusterAction::Status { json: true });
+        let cli = Cli::try_parse_from(["walle", "cluster", "status"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cluster(ClusterArgs {
+                action: ClusterAction::Status { json: false }
+            }))
+        ));
+        assert!(Cli::try_parse_from(["walle", "cluster"]).is_err());
+    }
+
+    #[test]
+    fn backfiller_help_says_it_is_part_of_the_reader() {
+        let help = clap::ValueEnum::to_possible_value(&Role::Backfiller)
+            .and_then(|v| v.get_help().map(ToString::to_string))
+            .unwrap_or_default();
+        assert!(help.contains("Part of the reader for now"), "{help}");
     }
 
     #[test]

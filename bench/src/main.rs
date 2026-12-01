@@ -117,6 +117,18 @@ struct Args {
     /// `log.retention.interval` (default: walle's default); only with `--retention on`.
     #[arg(long, value_parser = humantime::parse_duration)]
     retention_interval: Option<Duration>,
+    /// Run walle in `cluster.mode: distributed` (leases and a coordinator) instead of `single`.
+    #[arg(long)]
+    distributed: bool,
+    /// How many walle instances to run inside the bench process, each with its own instance id
+    /// and coordinator, sharing the partitions through leases. More than one needs
+    /// `--distributed`.
+    #[arg(long, default_value_t = 1)]
+    workers: u32,
+    /// Delay every receiver response by this many milliseconds, to model a slow sink. The
+    /// receiver's latency histogram stays commit-to-arrival, so it excludes the delay itself.
+    #[arg(long, default_value_t = 0)]
+    receiver_latency_ms: u64,
 }
 
 /// Pipeline stage histograms (seconds), in pipeline order.
@@ -529,6 +541,15 @@ impl LogStore for TimedLog {
         self.inner.join(group, lease, partition).await
     }
 
+    async fn claim(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        self.inner.claim(group, lease, partition).await
+    }
+
     async fn floor(
         &self,
         group: &ConsumerGroup,
@@ -654,13 +675,15 @@ struct Delivery {
 /// so the receiver itself stays cheap.
 struct Receiver {
     queue: mpsc::UnboundedSender<(i64, Vec<u8>)>,
+    /// Added to every response (zero: answer at once).
+    delay: Duration,
 }
 
 impl Respond for Receiver {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let received_at = unix_micros();
         let _ = self.queue.send((received_at, request.body.clone()));
-        ResponseTemplate::new(200)
+        ResponseTemplate::new(200).set_delay(self.delay)
     }
 }
 
@@ -705,14 +728,14 @@ struct Server {
 }
 
 impl Server {
-    async fn start(url: Option<&str>) -> Server {
+    async fn start(url: Option<&str>, settings: &[(&str, &str)]) -> Server {
         match url {
             Some(url) => Server {
                 _container: None,
                 admin_url: url.to_owned(),
             },
             None => {
-                let pg = PgContainer::start().await;
+                let pg = PgContainer::start_with(settings).await;
                 Server {
                     admin_url: pg.url("postgres"),
                     _container: Some(pg),
@@ -825,14 +848,25 @@ async fn sample(src_url: String, peak_lag: Arc<AtomicI64>, stop: CancellationTok
 
 async fn run_bench(args: Args) -> Report {
     assert!(args.rows > 0 && args.writers > 0 && args.batch > 0 && args.partitions > 0);
-    let src_server = Server::start(args.pg_url.as_deref()).await;
+    assert!(
+        args.workers > 0 && (args.workers == 1 || args.distributed),
+        "--workers above 1 needs --distributed"
+    );
+    // Every instance holds its own pools (a worker's is partitions + 8, a reader's the same
+    // order), so several instances outgrow Postgres' default of 100 connections.
+    let sys_settings: &[(&str, &str)] = if args.workers > 1 {
+        &[("max_connections", "400")]
+    } else {
+        &[]
+    };
+    let src_server = Server::start(args.pg_url.as_deref(), &[]).await;
     let sys_server = match (&args.sys_pg_url, &args.pg_url) {
-        (Some(url), _) => Server::start(Some(url)).await,
+        (Some(url), _) => Server::start(Some(url), &[]).await,
         (None, Some(_)) => Server {
             _container: None,
             admin_url: src_server.admin_url.clone(),
         },
-        (None, None) => Server::start(None).await,
+        (None, None) => Server::start(None, sys_settings).await,
     };
     let src_url = src_server.fresh_db(SOURCE_DB).await;
     let sys_url = sys_server.fresh_db(SYSTEM_DB).await;
@@ -862,20 +896,28 @@ async fn run_bench(args: Args) -> Report {
         .start()
         .await;
     Mock::given(method("POST"))
-        .respond_with(Receiver { queue })
+        .respond_with(Receiver {
+            queue,
+            delay: Duration::from_millis(args.receiver_latency_ms),
+        })
         .mount(&server)
         .await;
 
     let yaml = format!(
         r#"
 system_db: "{sys_url}"
-{log}sources:
+{cluster}{log}sources:
   - {{ id: bench, kind: postgres, connection: "{src_url}", publication: bench_pub{fill} }}
 {pools}{telemetry}pipelines:
   - id: hook
     source: bench
     sink: {{ kind: webhook, config: {{ url: "{uri}/hook" }} }}
 "#,
+        cluster = if args.distributed {
+            "cluster: { mode: distributed }\n"
+        } else {
+            ""
+        },
         log = log_yaml(&args),
         uri = server.uri(),
         fill = args
@@ -898,43 +940,52 @@ system_db: "{sys_url}"
     );
     let config = Config::parse_with_env(&yaml, |_| None).expect("valid config");
     let shutdown = CancellationToken::new();
-    let roles = BTreeSet::from([Role::Reader, Role::Worker]);
-    let token = shutdown.clone();
     let capture = (args.stages || args.sampler.is_some()).then(|| Arc::new(MetricsCapture::new()));
     let sampler_interval = args.sampler;
-    let run_capture = capture.clone();
     let appends = Arc::new(Samples::default());
     let reads = Arc::new(Samples::default());
-    let (layer_appends, layer_reads) = (Arc::clone(&appends), Arc::clone(&reads));
-    let hooks = RunHooks {
-        log_layer: Some(LogLayer(Arc::new(move |inner| {
-            Arc::new(TimedLog {
-                inner,
-                appends: Arc::clone(&layer_appends),
-                reads: Arc::clone(&layer_reads),
-            })
-        }))),
-        ..RunHooks::default()
-    };
-    let mut walle = tokio::spawn(async move {
-        let telemetry = match &run_capture {
-            Some(capture) => match sampler_interval {
-                Some(interval) => capture.telemetry_sampled(interval),
-                None => capture.telemetry(),
-            },
-            None => Telemetry::start(None).await.expect("no-op telemetry"),
+    // Instance 0 reports into the capture; the others run with no-op telemetry. Each instance
+    // gets its own instance id (a fresh one at startup) and, in distributed mode, its own
+    // coordinator and leases.
+    let mut instances = Vec::new();
+    for index in 0..args.workers {
+        let config = config.clone();
+        let roles = BTreeSet::from([Role::Reader, Role::Worker]);
+        let token = shutdown.clone();
+        let run_capture = capture.clone().filter(|_| index == 0);
+        let (layer_appends, layer_reads) = (Arc::clone(&appends), Arc::clone(&reads));
+        let hooks = RunHooks {
+            log_layer: Some(LogLayer(Arc::new(move |inner| {
+                Arc::new(TimedLog {
+                    inner,
+                    appends: Arc::clone(&layer_appends),
+                    reads: Arc::clone(&layer_reads),
+                })
+            }))),
+            ..RunHooks::default()
         };
-        run_with_hooks(
-            config,
-            roles,
-            None,
-            token,
-            &telemetry,
-            &Readiness::new(),
-            hooks,
-        )
-        .await
-    });
+        instances.push(tokio::spawn(async move {
+            let telemetry = match &run_capture {
+                Some(capture) => match sampler_interval {
+                    Some(interval) => capture.telemetry_sampled(interval),
+                    None => capture.telemetry(),
+                },
+                None => Telemetry::start(None).await.expect("no-op telemetry"),
+            };
+            run_with_hooks(
+                config,
+                roles,
+                None,
+                token,
+                &telemetry,
+                &Readiness::new(),
+                hooks,
+            )
+            .await
+        }));
+    }
+    // The first instance stands for the process while waiting for the slot and delivery.
+    let mut walle = instances.remove(0);
 
     wait_for_active_slot(&src_url, &mut walle).await;
 
@@ -963,6 +1014,12 @@ system_db: "{sys_url}"
                 (&mut walle).await
             );
         }
+        if let Some(done) = instances.iter_mut().find(|i| i.is_finished()) {
+            panic!(
+                "a walle instance exited before delivering every row: {:?}",
+                done.await
+            );
+        }
         assert!(
             Instant::now() < deadline,
             "timed out: delivered {} of {} rows",
@@ -982,11 +1039,13 @@ system_db: "{sys_url}"
     stop_sizes.cancel();
     let sizes = sizes.await.expect("size sampler task");
     shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(60), walle)
-        .await
-        .expect("walle stops after shutdown")
-        .expect("walle task")
-        .expect("walle returns Ok after shutdown");
+    for instance in std::iter::once(walle).chain(instances) {
+        tokio::time::timeout(Duration::from_secs(60), instance)
+            .await
+            .expect("walle stops after shutdown")
+            .expect("walle task")
+            .expect("walle returns Ok after shutdown");
+    }
     drop(server);
     decoder.abort();
 

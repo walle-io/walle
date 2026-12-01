@@ -503,7 +503,7 @@ mod tests {
     async fn status_of_failed_backfill_shows_the_error_and_unknown_id_is_an_error() {
         let store = MemoryBackfills::new();
         run(&store, start(&["public.orders"])).await;
-        store.fail("bf-1", "no primary key").await.unwrap();
+        store.fail("bf-1", "no primary key", None).await.unwrap();
         let out = run(
             &store,
             BackfillAction::Status {
@@ -536,7 +536,7 @@ mod tests {
         let out = run(&store, BackfillAction::Cancel { id: "bf-1".into() }).await;
         assert_eq!(out, "bf-1\tcancelled\n");
         // Already terminal: cancelled, and failed.
-        store.fail("bf-2", "boom").await.unwrap();
+        store.fail("bf-2", "boom", None).await.unwrap();
         for id in ["bf-1", "bf-2"] {
             assert!(matches!(
                 fails(&store, BackfillAction::Cancel { id: id.into() }).await,
@@ -651,8 +651,13 @@ mod tests {
         async fn note_error(&self, id: &str, e: &str) -> Result<Backfill, BackfillError> {
             self.inner.note_error(id, e).await
         }
-        async fn fail(&self, id: &str, e: &str) -> Result<Backfill, BackfillError> {
-            self.inner.fail(id, e).await
+        async fn fail(
+            &self,
+            id: &str,
+            e: &str,
+            fence: Option<&walle_core::log::WriterLease>,
+        ) -> Result<Backfill, BackfillError> {
+            self.inner.fail(id, e, fence).await
         }
         async fn cancel(&self, id: &str) -> Result<Backfill, BackfillError> {
             self.inner.cancel(id).await

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,7 @@ use walle_core::{
     source::{Source, SourceError},
 };
 
-use walle_telemetry::SourceMetrics;
+use walle_telemetry::{ClusterMetrics, SourceMetrics};
 
 use crate::backfill::manager::{
     BackfillConfig, BackfillRecorder, Manager, ManagerParts, PgSourceDb, SeededSchemas,
@@ -105,6 +105,8 @@ pub struct PostgresSource {
     backfill_positions: Arc<AtomicU64>,
     /// Set while a pipeline is streaming.
     readiness: ReadyFlag,
+    /// `takeover_terminate` (distributed mode): terminate a stale walsender holding the slot.
+    takeover: Option<TakeoverPolicy>,
 }
 
 /// What one run of the reader shares with the backfill manager. Created once per `run`, after the
@@ -151,7 +153,18 @@ impl PostgresSource {
             link: Mutex::new(None),
             backfill_positions: Arc::default(),
             readiness: ReadyFlag::detached(),
+            takeover: None,
         }
+    }
+
+    /// Distributed mode with `takeover_terminate`: before a pipeline starts, a walsender that has
+    /// held the slot for `policy.terminate_after` of the wait, while the run's emitter
+    /// [holds its lease](Emitter::holds_lease), is terminated with `pg_terminate_backend` on the
+    /// source (logged at WARN with its pid, counted in `walle.cluster.lease.events`). Without it
+    /// the reader waits for the slot as before.
+    pub fn with_takeover(mut self, policy: TakeoverPolicy) -> Self {
+        self.takeover = Some(policy);
+        self
     }
 
     /// Run the backfill manager inside the reader: it picks up this source's backfills from
@@ -198,7 +211,14 @@ impl PostgresSource {
     pub fn with_metrics(mut self, metrics: SourceMetrics) -> Self {
         self.backfill_recorder =
             BackfillRecorder::new(metrics.backfill.clone(), &self.config.source_id);
-        self.recorder = Recorder::new(metrics, &self.config.source_id);
+        let cluster = self.recorder.cluster().clone();
+        self.recorder = Recorder::new(metrics, &self.config.source_id).with_cluster(cluster);
+        self
+    }
+
+    /// Record cluster events (`walsender_terminated`) into `metrics`; distributed mode only.
+    pub fn with_cluster_metrics(mut self, metrics: ClusterMetrics) -> Self {
+        self.recorder = self.recorder.with_cluster(metrics);
         self
     }
 
@@ -332,6 +352,40 @@ const SCHEMA_RESTART_WINDOW: Duration = Duration::from_secs(60);
 /// stored schema: DDL on a published table that a re-seed picks up.
 fn is_schema_change(err: &etl::error::EtlError) -> bool {
     err.kinds().contains(&ErrorKind::CorruptedTableSchema)
+}
+
+/// Whether a pipeline failure may be a start on a slot another walsender holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusyHint {
+    /// etl says the slot is in use.
+    Busy,
+    /// `InvalidState`, which is what Postgres' "replication slot is active for PID" (55006,
+    /// object in use) becomes in etl: busy if the slot is held by a walsender right now.
+    IfHeld,
+    No,
+}
+
+fn slot_busy_hint(err: &EtlError) -> BusyHint {
+    let kinds = err.kinds();
+    if kinds.contains(&ErrorKind::ReplicationSlotInUse) {
+        BusyHint::Busy
+    } else if kinds.contains(&ErrorKind::InvalidState) {
+        BusyHint::IfHeld
+    } else {
+        BusyHint::No
+    }
+}
+
+/// [`slot_busy_hint`] for a pipeline that failed: `No` once its slot streamed in this run (the
+/// failure is not a start on a busy slot, whatever the slot looks like now: our own walsender may
+/// still hold it), and `IfHeld` only in distributed mode (`leased`), where the slot is read;
+/// single mode reads nothing more on its failure path.
+fn busy_check(err: &EtlError, streamed: bool, leased: bool) -> BusyHint {
+    match slot_busy_hint(err) {
+        _ if streamed => BusyHint::No,
+        BusyHint::IfHeld if !leased => BusyHint::No,
+        hint => hint,
+    }
 }
 
 /// Whether a schema-change failure now restarts the pipeline in-process, given when the previous
@@ -485,12 +539,107 @@ async fn sample_slot(conn: &mut Option<PgConnection>, connection_url: &str, slot
 /// etl fails a start on a slot in use without retrying, which would end the run.
 const SLOT_RELEASE_WAIT: Duration = Duration::from_secs(60);
 
+/// `sources[].takeover_terminate` (D6), distributed mode only: a reader leader that finds its
+/// slot held by another walsender for `terminate_after` (the cluster's `lease_ttl`) while it holds
+/// the lease terminates that walsender (`pg_terminate_backend`) instead of waiting for the
+/// server's `wal_sender_timeout`. The holder is a stale leader cut off from the system DB: its
+/// appends are already fenced at the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TakeoverPolicy {
+    pub terminate_after: Duration,
+}
+
+/// Terminates the walsender `$2` if it still holds slot `$1`; returns whether it signalled one.
+const TERMINATE_WALSENDER: &str = "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots \
+     WHERE slot_name = $1 AND active_pid = $2";
+
+/// What the slot wait does after one sample of the slot's walsender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotStep {
+    /// No walsender holds the slot: start.
+    Released,
+    /// Another walsender holds it: poll again.
+    Wait,
+    /// Terminate this walsender (the one observed holding the slot), then poll again.
+    Terminate(i32),
+}
+
+/// The takeover decision of the slot wait: when a walsender has held the slot, under one pid,
+/// for [`TakeoverPolicy::terminate_after`] of polls made while this process held the lease.
+#[derive(Debug, Default)]
+struct Takeover {
+    /// The pid seen holding the slot, and since when (while holding the lease).
+    observed: Option<(i32, tokio::time::Instant)>,
+}
+
+impl Takeover {
+    /// One sample: `active_pid` holds the slot (`None`: nobody); `lease` is the run's lease right
+    /// now ([`Emitter::holds_lease`]): only `Some(true)` (a valid guard) counts, so without a
+    /// guard (single mode) nothing is ever terminated.
+    fn step(
+        &mut self,
+        policy: Option<&TakeoverPolicy>,
+        now: tokio::time::Instant,
+        active_pid: Option<i32>,
+        lease: Option<bool>,
+    ) -> SlotStep {
+        let holding = lease == Some(true);
+        let Some(pid) = active_pid else {
+            self.observed = None;
+            return SlotStep::Released;
+        };
+        let Some(policy) = policy.filter(|_| holding) else {
+            // Only time spent holding the lease counts.
+            self.observed = None;
+            return SlotStep::Wait;
+        };
+        let since = match self.observed {
+            Some((observed, since)) if observed == pid => since,
+            _ => {
+                self.observed = Some((pid, now));
+                now
+            }
+        };
+        if now.duration_since(since) >= policy.terminate_after {
+            // A walsender that takes the slot next (after this one is gone) waits a full period.
+            self.observed = None;
+            SlotStep::Terminate(pid)
+        } else {
+            SlotStep::Wait
+        }
+    }
+}
+
+/// Margin over [`TakeoverPolicy::terminate_after`] in [`release_wait`]: polls, the terminate
+/// statement and the walsender's exit.
+const TAKEOVER_MARGIN: Duration = Duration::from_secs(5);
+
+/// How long [`slot_released`] waits: [`SLOT_RELEASE_WAIT`], or with a takeover policy at least
+/// `terminate_after` plus [`TAKEOVER_MARGIN`], so one wait always reaches the termination
+/// whatever `lease_ttl` is (each wait starts its observation afresh).
+fn release_wait(takeover: Option<&TakeoverPolicy>) -> Duration {
+    takeover.map_or(SLOT_RELEASE_WAIT, |policy| {
+        SLOT_RELEASE_WAIT.max(policy.terminate_after + TAKEOVER_MARGIN)
+    })
+}
+
 /// Resolve once `slot` has no walsender attached (or does not exist yet), or after
-/// [`SLOT_RELEASE_WAIT`] with a warning: then etl's start fails as before, naming the holder.
-async fn slot_released(connection_url: &str, slot: &str) {
-    let deadline = tokio::time::Instant::now() + SLOT_RELEASE_WAIT;
+/// [`release_wait`] with a warning: then etl's start fails as before, naming the holder.
+///
+/// With a [`TakeoverPolicy`], a walsender that held the slot for its `terminate_after` while
+/// `lease()` stayed `Some(true)` (a guard, valid: never in single mode) is terminated (only that pid, see [`Takeover`]) and the wait goes on.
+async fn slot_released(
+    connection_url: &str,
+    slot: &str,
+    takeover: Option<&TakeoverPolicy>,
+    lease: &(dyn Fn() -> Option<bool> + Sync),
+    recorder: &Recorder,
+) {
+    let wait = release_wait(takeover);
+    let deadline = tokio::time::Instant::now() + wait;
     let mut conn: Option<PgConnection> = None;
     let mut waited = false;
+    let mut decision = Takeover::default();
     loop {
         if conn.is_none() {
             match tokio::time::timeout(SLOT_CONNECT_TIMEOUT, PgConnection::connect(connection_url))
@@ -512,8 +661,14 @@ async fn slot_released(connection_url: &str, slot: &str) {
                 .fetch_one(&mut *c),
             )
             .await;
+            let held = held.map(|r| {
+                r.map(|pid| {
+                    let step = decision.step(takeover, tokio::time::Instant::now(), pid, lease());
+                    (pid, step)
+                })
+            });
             match held {
-                Ok(Ok(None)) => {
+                Ok(Ok((_, SlotStep::Released))) => {
                     if waited {
                         tracing::info!(slot, "replication slot released");
                     }
@@ -522,7 +677,10 @@ async fn slot_released(connection_url: &str, slot: &str) {
                     }
                     return;
                 }
-                Ok(Ok(Some(pid))) if !waited => {
+                Ok(Ok((_, SlotStep::Terminate(pid)))) => {
+                    terminate_walsender(c, slot, pid, recorder).await;
+                }
+                Ok(Ok((Some(pid), SlotStep::Wait))) if !waited => {
                     tracing::info!(
                         slot,
                         pid,
@@ -530,7 +688,7 @@ async fn slot_released(connection_url: &str, slot: &str) {
                     );
                     waited = true;
                 }
-                Ok(Ok(Some(_))) => {}
+                Ok(Ok((_, SlotStep::Wait))) => {}
                 Ok(Err(error)) => {
                     tracing::debug!(%error, slot, "slot poll failed");
                     conn = None;
@@ -544,7 +702,7 @@ async fn slot_released(connection_url: &str, slot: &str) {
         if tokio::time::Instant::now() >= deadline {
             tracing::warn!(
                 slot,
-                wait = ?SLOT_RELEASE_WAIT,
+                ?wait,
                 "replication slot still in use; starting anyway"
             );
             return;
@@ -553,17 +711,80 @@ async fn slot_released(connection_url: &str, slot: &str) {
     }
 }
 
+/// Terminate walsender `pid` if it still holds `slot` ([`TERMINATE_WALSENDER`], on the source).
+async fn terminate_walsender(conn: &mut PgConnection, slot: &str, pid: i32, recorder: &Recorder) {
+    let terminated = tokio::time::timeout(
+        SLOT_CONNECT_TIMEOUT,
+        sqlx::query_scalar::<_, bool>(TERMINATE_WALSENDER)
+            .bind(slot)
+            .bind(pid)
+            .fetch_optional(&mut *conn),
+    )
+    .await;
+    match terminated {
+        Ok(Ok(Some(true))) => {
+            tracing::warn!(
+                slot,
+                pid,
+                "terminated the walsender holding the replication slot (takeover_terminate): \
+                 it outlived its reader's lease"
+            );
+            recorder.walsender_terminated();
+        }
+        // It let go meanwhile; the next poll sees the slot free.
+        Ok(Ok(None)) => {}
+        Ok(Ok(Some(false))) => {
+            tracing::warn!(
+                slot,
+                pid,
+                "pg_terminate_backend did not signal the walsender"
+            );
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, slot, pid, "terminating the walsender failed");
+        }
+        Err(_) => tracing::warn!(slot, pid, "terminating the walsender timed out"),
+    }
+}
+
+/// Whether a walsender holds `slot` right now; `false` when that cannot be read.
+async fn slot_held(connection_url: &str, slot: &str) -> bool {
+    let query = async {
+        let mut conn = PgConnection::connect(connection_url).await?;
+        let held = sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from pg_replication_slots where slot_name = $1 and active)",
+        )
+        .bind(slot)
+        .fetch_one(&mut conn)
+        .await;
+        let _ = conn.close().await;
+        held
+    };
+    matches!(
+        tokio::time::timeout(SLOT_CONNECT_TIMEOUT * 2, query).await,
+        Ok(Ok(true))
+    )
+}
+
 /// Keep `flag` following whether `slot` is streaming, debounced by [`SlotHysteresis`]. Reads
 /// `pg_replication_slots` only, over one connection (reopened after an error); never returns, so
 /// the caller races it with the pipeline. A change committed before the slot has its consistent
 /// point is never streamed, and while no walsender is attached (etl reconnecting in-process
 /// after an error) nothing streams, so the flag is down in both.
-async fn track_slot(connection_url: &str, slot: &str, flag: &ReadyFlag) -> Infallible {
+async fn track_slot(
+    connection_url: &str,
+    slot: &str,
+    flag: &ReadyFlag,
+    streamed: &AtomicBool,
+) -> Infallible {
     let mut conn: Option<PgConnection> = None;
     let mut hysteresis = SlotHysteresis::default();
     loop {
         let streaming = sample_slot(&mut conn, connection_url, slot).await;
         let ready = hysteresis.observe(streaming);
+        if ready {
+            streamed.store(true, Ordering::Relaxed);
+        }
         if ready != flag.is_ready() {
             match ready {
                 true => tracing::info!(slot, "replication slot streaming: reader ready"),
@@ -612,6 +833,7 @@ impl PostgresSource {
         text_fallback: HashMap<TableId, BTreeSet<String>>,
         run: &RunShared,
         shutdown: &CancellationToken,
+        streamed: &AtomicBool,
     ) -> etl::error::EtlResult<()> {
         // The last pipeline may have left emits in flight, or failed ones; this one replays from
         // etl's last durable checkpoint, so its first write waits for them and resets the emitter.
@@ -633,9 +855,17 @@ impl PostgresSource {
         // etl does not retry a start on a slot another walsender holds (the last pipeline's, until
         // it notices its client is gone), so wait for its release first.
         let slot = self.slot_name();
+        let emitter = Arc::clone(&run.emitter);
+        let lease = move || emitter.holds_lease();
         tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
-            () = slot_released(&self.config.connection_url, &slot) => {}
+            () = slot_released(
+                &self.config.connection_url,
+                &slot,
+                self.takeover.as_ref(),
+                &lease,
+                &self.recorder,
+            ) => {}
         }
         let mut pipeline = Pipeline::new(config, store, destination);
         pipeline.start().await?;
@@ -654,7 +884,7 @@ impl PostgresSource {
                 pipeline.shutdown();
                 wait.await
             }
-            never = track_slot(&self.config.connection_url, &slot, &self.readiness) => match never {},
+            never = track_slot(&self.config.connection_url, &slot, &self.readiness, streamed) => match never {},
         }
     }
 }
@@ -804,6 +1034,29 @@ impl PostgresSource {
         Ok(())
     }
 
+    /// The error a pipeline failure ends `run` with: [`SourceError::SlotBusy`] when the pipeline
+    /// could not start because another walsender holds the slot (same message as `Other`). See
+    /// [`busy_check`]: only a pipeline that never streamed, and the slot read only in distributed
+    /// mode (`leased`), so single mode's failure path is unchanged.
+    async fn pipeline_failure(
+        &self,
+        err: EtlError,
+        shutdown: &CancellationToken,
+        streamed: bool,
+        leased: bool,
+    ) -> SourceError {
+        let busy = !shutdown.is_cancelled()
+            && match busy_check(&err, streamed, leased) {
+                BusyHint::Busy => true,
+                BusyHint::IfHeld => slot_held(&self.config.connection_url, &self.slot_name()).await,
+                BusyHint::No => false,
+            };
+        match etl_failure(err) {
+            SourceError::Other(message) if busy => SourceError::SlotBusy(message),
+            other => other,
+        }
+    }
+
     /// Runs pipelines until one ends for good: in-process restarts on schema changes.
     async fn run_pipelines(
         &self,
@@ -823,9 +1076,19 @@ impl PostgresSource {
             }
             let schemas = seeded.schemas;
             run.link.seeded.replace(&schemas);
+            // Whether this pipeline's slot ever streamed: a failure after that is not a busy start.
+            let streamed = AtomicBool::new(false);
             let result = self
-                .run_pipeline(config, store, seeded.text_fallback, run, shutdown)
+                .run_pipeline(
+                    config,
+                    store,
+                    seeded.text_fallback,
+                    run,
+                    shutdown,
+                    &streamed,
+                )
                 .await;
+            let streamed = streamed.load(Ordering::Relaxed);
             let err = match result {
                 Ok(()) => return Ok(()),
                 Err(err) => err,
@@ -835,7 +1098,8 @@ impl PostgresSource {
                 || !is_schema_change(&err)
                 || !restart_allowed(last_restart, now)
             {
-                return Err(etl_failure(err));
+                let leased = run.emitter.holds_lease().is_some();
+                return Err(self.pipeline_failure(err, shutdown, streamed, leased).await);
             }
             tracing::warn!(
                 source = %self.config.source_id,
@@ -870,6 +1134,186 @@ mod tests {
         assert!(!h.observe(false));
         assert!(!h.observe(true));
         assert!(h.observe(true));
+    }
+
+    const AFTER: Duration = Duration::from_secs(10);
+    const POLICY: TakeoverPolicy = TakeoverPolicy {
+        terminate_after: AFTER,
+    };
+
+    #[test]
+    fn takeover_terminates_only_after_terminate_after() {
+        let t0 = tokio::time::Instant::now();
+        let mut t = Takeover::default();
+        assert_eq!(
+            t.step(Some(&POLICY), t0, Some(7), Some(true)),
+            SlotStep::Wait
+        );
+        let almost = t0 + AFTER - Duration::from_millis(1);
+        assert_eq!(
+            t.step(Some(&POLICY), almost, Some(7), Some(true)),
+            SlotStep::Wait
+        );
+        assert_eq!(
+            t.step(Some(&POLICY), t0 + AFTER, Some(7), Some(true)),
+            SlotStep::Terminate(7)
+        );
+        // The next holder (the stale leader grabbing the slot again) waits a full period.
+        let t1 = t0 + AFTER + Duration::from_millis(200);
+        assert_eq!(
+            t.step(Some(&POLICY), t1, Some(7), Some(true)),
+            SlotStep::Wait
+        );
+        assert_eq!(
+            t.step(Some(&POLICY), t1 + AFTER, Some(7), Some(true)),
+            SlotStep::Terminate(7)
+        );
+        assert_eq!(
+            t.step(Some(&POLICY), t1 + AFTER, None, Some(true)),
+            SlotStep::Released
+        );
+    }
+
+    #[test]
+    fn takeover_terminates_only_the_observed_pid() {
+        let t0 = tokio::time::Instant::now();
+        let mut t = Takeover::default();
+        assert_eq!(
+            t.step(Some(&POLICY), t0, Some(7), Some(true)),
+            SlotStep::Wait
+        );
+        // Another walsender took the slot: its own period starts now, and only it is named.
+        let t1 = t0 + AFTER;
+        assert_eq!(
+            t.step(Some(&POLICY), t1, Some(8), Some(true)),
+            SlotStep::Wait
+        );
+        assert_eq!(
+            t.step(Some(&POLICY), t1 + AFTER, Some(8), Some(true)),
+            SlotStep::Terminate(8)
+        );
+    }
+
+    #[test]
+    fn takeover_terminates_only_while_holding_the_lease() {
+        let t0 = tokio::time::Instant::now();
+        let mut t = Takeover::default();
+        assert_eq!(
+            t.step(Some(&POLICY), t0, Some(7), Some(false)),
+            SlotStep::Wait
+        );
+        assert_eq!(
+            t.step(Some(&POLICY), t0 + AFTER * 3, Some(7), Some(false)),
+            SlotStep::Wait
+        );
+        // Time without the lease does not count.
+        let t1 = t0 + AFTER * 3;
+        assert_eq!(
+            t.step(Some(&POLICY), t1, Some(7), Some(true)),
+            SlotStep::Wait
+        );
+        assert_eq!(
+            t.step(Some(&POLICY), t1 + AFTER / 2, Some(7), Some(false)),
+            SlotStep::Wait
+        );
+        assert_eq!(
+            t.step(Some(&POLICY), t1 + AFTER, Some(7), Some(true)),
+            SlotStep::Wait
+        );
+        assert_eq!(
+            t.step(Some(&POLICY), t1 + AFTER * 2, Some(7), Some(true)),
+            SlotStep::Terminate(7)
+        );
+    }
+
+    #[test]
+    fn without_a_takeover_policy_the_wait_never_terminates() {
+        let t0 = tokio::time::Instant::now();
+        let mut t = Takeover::default();
+        for n in 0..10 {
+            assert_eq!(
+                t.step(None, t0 + AFTER * n, Some(7), Some(true)),
+                SlotStep::Wait
+            );
+        }
+        assert_eq!(t.step(None, t0, None, Some(true)), SlotStep::Released);
+    }
+
+    /// Fix round 1: with `lease_ttl` (= `terminate_after`) beyond the 60 s wait, one wait still
+    /// reaches the termination: polled every `SLOT_POLL` from the wait's start, the decision
+    /// terminates before the wait's deadline.
+    #[test]
+    fn takeover_beyond_sixty_seconds_terminates_within_one_wait() {
+        let long = TakeoverPolicy {
+            terminate_after: Duration::from_secs(90),
+        };
+        let wait = release_wait(Some(&long));
+        assert!(
+            wait >= Duration::from_secs(90) + TAKEOVER_MARGIN,
+            "{wait:?}"
+        );
+        assert_eq!(release_wait(Some(&POLICY)), SLOT_RELEASE_WAIT);
+        assert_eq!(release_wait(None), SLOT_RELEASE_WAIT);
+        let t0 = tokio::time::Instant::now();
+        let mut t = Takeover::default();
+        let mut at = Duration::ZERO;
+        let terminated = loop {
+            assert!(at < wait, "no termination within the wait");
+            if let SlotStep::Terminate(7) = t.step(Some(&long), t0 + at, Some(7), Some(true)) {
+                break at;
+            }
+            at += SLOT_POLL;
+        };
+        assert!(terminated >= Duration::from_secs(90) && terminated < wait);
+    }
+
+    /// M1: without a guard (single mode) the slot wait never terminates, whatever the policy.
+    #[test]
+    fn takeover_never_terminates_without_a_lease() {
+        let t0 = tokio::time::Instant::now();
+        let mut t = Takeover::default();
+        for n in 0..10 {
+            assert_eq!(
+                t.step(Some(&POLICY), t0 + AFTER * n, Some(7), None),
+                SlotStep::Wait
+            );
+        }
+    }
+
+    /// Fix round 1: a failure after the slot streamed is never a busy start, and the slot is read
+    /// (`IfHeld`) only in distributed mode.
+    #[test]
+    fn busy_check_needs_a_pipeline_that_never_streamed() {
+        use etl::etl_error;
+        let in_use = etl_error!(ErrorKind::ReplicationSlotInUse, "temporary slot in use");
+        let invalid = etl_error!(ErrorKind::InvalidState, "PostgreSQL object in use");
+        let other = etl_error!(ErrorKind::SourceSchemaError, "other");
+        assert_eq!(busy_check(&in_use, false, true), BusyHint::Busy);
+        assert_eq!(busy_check(&in_use, true, true), BusyHint::No);
+        assert_eq!(busy_check(&invalid, false, true), BusyHint::IfHeld);
+        assert_eq!(busy_check(&invalid, true, true), BusyHint::No);
+        // Single mode: no extra read on the failure path.
+        assert_eq!(busy_check(&invalid, false, false), BusyHint::No);
+        assert_eq!(busy_check(&in_use, false, false), BusyHint::Busy);
+        assert_eq!(busy_check(&other, false, true), BusyHint::No);
+    }
+
+    #[test]
+    fn slot_in_use_failures_are_slot_busy_candidates() {
+        use etl::etl_error;
+        let in_use = etl_error!(ErrorKind::ReplicationSlotInUse, "temporary slot in use");
+        assert_eq!(slot_busy_hint(&in_use), BusyHint::Busy);
+        // 55006 (object in use) maps to InvalidState: busy only if the slot is held right now.
+        let invalid = etl_error!(ErrorKind::InvalidState, "PostgreSQL object in use");
+        assert_eq!(slot_busy_hint(&invalid), BusyHint::IfHeld);
+        let many: EtlError = vec![
+            etl_error!(ErrorKind::SourceSchemaError, "other"),
+            etl_error!(ErrorKind::InvalidState, "PostgreSQL object in use"),
+        ]
+        .into();
+        assert_eq!(slot_busy_hint(&many), BusyHint::IfHeld);
+        let other = etl_error!(ErrorKind::SourceSchemaError, "other");
+        assert_eq!(slot_busy_hint(&other), BusyHint::No);
     }
 
     fn config() -> PostgresSourceConfig {

@@ -56,6 +56,7 @@ conformance!(
     paused_group_holds_retention,
     vacuum_succeeds,
     read_only_views_report_orphans_skips_and_size,
+    record_skip_is_owner_fenced,
 );
 
 /// The audit rows in `walle.audit`, oldest first, read through the audit store.
@@ -388,6 +389,73 @@ async fn join_races_trim_without_truncation() {
             Err(e) => panic!("round {round}: {e}"),
         }
         // Done with it: forget it, so it does not hold the next rounds' trims.
+        one.forget_group(&fresh.0, ForgetBy::Grace).await.unwrap();
+    }
+    eprintln!("{trimmed_rounds} of 200 rounds trimmed something");
+}
+
+/// `join_races_trim_without_truncation` for `claim`: 200 rounds of a fresh group's claim racing
+/// a trim of everything, while an existing group commits the end and is claimed again with the
+/// same, rising epoch (a claim that updates an existing row, holding `log_starts` shared while
+/// it locks the `consumer_offsets` row). Nothing deadlocks, the claimed offset is never
+/// truncated, and the log start never passes it.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn claim_races_trim_without_truncation() {
+    let pg = PgContainer::start().await;
+    let url = fresh_url(&pg).await;
+    let one = PgLog::connect(&url, 1).await.unwrap();
+    let two = PgLog::connect(&url, 1).await.unwrap();
+    let a = ConsumerGroup("a".into());
+    one.claim(&a, &consumer(), 0).await.unwrap();
+    let mut lsn = 1;
+    let mut trimmed_rounds = 0;
+    for round in 0..200u64 {
+        one.append(&writer(), 0, batch(3, &mut lsn)).await.unwrap();
+        let end = one.end(0).await.unwrap();
+        let fresh = ConsumerGroup(format!("c{round}"));
+        let owner = ConsumerLease {
+            member: "m".into(),
+            epoch: round + 2,
+        };
+        let stagger = Duration::from_micros(500 * (round % 5));
+        let (committed, reclaimed, claimed, trimmed) = tokio::join!(
+            one.commit(&a, &owner, 0, end),
+            two.claim(&a, &owner, 0),
+            async {
+                tokio::time::sleep(stagger).await;
+                one.claim(&fresh, &consumer(), 0).await
+            },
+            two.trim(0, Duration::ZERO, u32::MAX),
+        );
+        committed.unwrap();
+        reclaimed.unwrap();
+        let claimed = claimed.unwrap();
+        if trimmed.unwrap().is_some_and(|t| t.entries > 0) {
+            trimmed_rounds += 1;
+        }
+        let start = start(&one, 0).await;
+        assert!(
+            start <= claimed,
+            "round {round}: start {start:?} passed {claimed:?}"
+        );
+        match one.read(0, claimed, 1).await {
+            Ok(entries) => assert!(
+                claimed == end || entries[0].offset == claimed,
+                "round {round}: {entries:?}"
+            ),
+            Err(LogError::Truncated { .. }) => panic!("round {round}: {claimed:?} truncated"),
+            Err(e) => panic!("round {round}: {e}"),
+        }
+        // The re-claim recorded its epoch: the previous round's is fenced.
+        let stale = ConsumerLease {
+            member: "m".into(),
+            epoch: round + 1,
+        };
+        assert!(matches!(
+            one.commit(&a, &stale, 0, end).await,
+            Err(LogError::ConsumerFenced { .. })
+        ));
         one.forget_group(&fresh.0, ForgetBy::Grace).await.unwrap();
     }
     eprintln!("{trimmed_rounds} of 200 rounds trimmed something");

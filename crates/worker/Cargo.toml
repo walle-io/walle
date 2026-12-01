@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+futures.workspace = true
 opentelemetry.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -23,6 +24,7 @@ walle-transform.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
+uuid.workspace = true
 walle-telemetry = { workspace = true, features = ["testing"] }
 walle-testkit.workspace = true
 

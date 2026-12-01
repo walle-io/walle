@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use walle_core::cluster::ClusterView;
 use walle_core::control::{ControlStore, PipelineControl};
 use walle_core::instances::{InstanceListing, InstanceRegistry, Totals};
 use walle_core::log::{ConsumerGroup, LogStore};
@@ -23,11 +24,12 @@ use walle_core::retention::{
 };
 
 use crate::catalog::{Catalog, PipelineEntry, SourceEntry};
+use crate::cluster::{self, ClusterSource};
 use crate::dto::{
-    Backlog, BacklogState, BacklogView, ComponentState, DiscardView, LimitsView, LogLag, LogStatus,
-    ManagedBy, ObservedPause, ParkedSummary, PartitionLag, PauseView, PipelineRates, PipelineState,
-    PipelineStatus, SinkView, SlotStats, SourceRates, SourceStatus, TablesView, Usage,
-    pause_growth_warning,
+    Backlog, BacklogState, BacklogView, ClusterViewBody, ComponentState, DiscardView, LimitsView,
+    LogLag, LogStatus, ManagedBy, ObservedPause, ParkedSummary, PartitionLag, PauseView,
+    PipelineRates, PipelineState, PipelineStatus, SinkView, SlotStats, SourceRates, SourceStatus,
+    TablesView, Usage, pause_growth_warning,
 };
 use crate::error::ApiError;
 use crate::ops::log::{live, merge_blocked};
@@ -51,6 +53,8 @@ pub struct StatusService {
     instances: Arc<dyn InstanceRegistry>,
     controls: Arc<dyn ControlStore>,
     catalog: Arc<Catalog>,
+    /// The member and lease tables; `None` in `single` mode.
+    cluster: Option<Arc<dyn ClusterSource>>,
     lag_cache: Mutex<HashMap<String, (Instant, LogLag)>>,
     /// The log's usage as last read, shared by every pipeline's backlog.
     usage_cache: Mutex<Option<(Instant, LogUsage)>>,
@@ -101,11 +105,40 @@ impl StatusService {
             instances,
             controls,
             catalog,
+            cluster: None,
             lag_cache: Mutex::default(),
             usage_cache: Mutex::default(),
             backlog_cache: Mutex::default(),
             samples: Mutex::default(),
         }
+    }
+
+    /// Serves the cluster view (D11) from `cluster`: a `distributed` process.
+    #[must_use]
+    pub fn with_cluster(mut self, cluster: Option<Arc<dyn ClusterSource>>) -> Self {
+        self.cluster = cluster;
+        self
+    }
+
+    /// The member and lease tables as of now; `None` in `single` mode.
+    async fn cluster_view(&self) -> Result<Option<ClusterView>, ApiError> {
+        match &self.cluster {
+            Some(cluster) => cluster
+                .view()
+                .await
+                .map(Some)
+                .map_err(|e| unavailable("cluster tables")(&e)),
+            None => Ok(None),
+        }
+    }
+
+    /// `GET /api/v1/cluster`: empty in `single` mode.
+    pub async fn cluster(&self) -> Result<ClusterViewBody, ApiError> {
+        let Some(view) = self.cluster_view().await? else {
+            return Ok(cluster::single_body());
+        };
+        let listing = self.listing().await?;
+        Ok(cluster::body("distributed", &view, &listing))
     }
 
     /// Reads the heartbeats at once and then every [`SAMPLE_EVERY`], until `shutdown` fires
@@ -367,9 +400,10 @@ impl StatusService {
     /// Every pipeline, in config order.
     pub async fn pipelines(&self) -> Result<Vec<PipelineStatus>, ApiError> {
         let listing = self.listing().await?;
+        let view = self.cluster_view().await?;
         let mut statuses = Vec::with_capacity(self.catalog.pipelines.len());
         for entry in &self.catalog.pipelines {
-            statuses.push(self.pipeline_status(entry, &listing).await?);
+            statuses.push(self.pipeline_status(entry, &listing, view.as_ref()).await?);
         }
         Ok(statuses)
     }
@@ -378,7 +412,8 @@ impl StatusService {
     pub async fn pipeline(&self, id: &str) -> Result<PipelineStatus, ApiError> {
         let entry = self.pipeline_entry(id)?;
         let listing = self.listing().await?;
-        self.pipeline_status(entry, &listing).await
+        let view = self.cluster_view().await?;
+        self.pipeline_status(entry, &listing, view.as_ref()).await
     }
 
     /// The pause state of the pipeline `id`, with `control` as its stored control row (what the
@@ -413,11 +448,12 @@ impl StatusService {
     /// Every source, in config order.
     pub async fn sources(&self) -> Result<Vec<SourceStatus>, ApiError> {
         let listing = self.listing().await?;
+        let view = self.cluster_view().await?;
         Ok(self
             .catalog
             .sources
             .iter()
-            .map(|entry| self.source_from(entry, &listing))
+            .map(|entry| self.source_from(entry, &listing, view.as_ref()))
             .collect())
     }
 
@@ -433,18 +469,24 @@ impl StatusService {
                 id: id.to_owned(),
             })?;
         let listing = self.listing().await?;
-        Ok(self.source_from(entry, &listing))
+        let view = self.cluster_view().await?;
+        Ok(self.source_from(entry, &listing, view.as_ref()))
     }
 
     async fn pipeline_status(
         &self,
         entry: &PipelineEntry,
         listing: &InstanceListing,
+        view: Option<&ClusterView>,
     ) -> Result<PipelineStatus, ApiError> {
         let id = &entry.description.id;
         let control = self.control(id).await?;
         let mut status = self.pipeline_from(entry, listing, control.as_ref());
         status.lag = self.lag(id).await?;
+        status.assignment = view.map(|view| {
+            let partitions = u32::try_from(status.lag.partitions.len()).unwrap_or(u32::MAX);
+            cluster::assignment(id, partitions, view, listing)
+        });
         status.backlog = self.backlog(entry).await?;
         status.paused.backlog.changes = status.lag.changes;
         let stats = self
@@ -522,6 +564,7 @@ impl StatusService {
             },
             rates: self.pipeline_rates(&d.id),
             paused,
+            assignment: None,
         }
     }
 
@@ -561,8 +604,20 @@ impl StatusService {
         }
     }
 
-    fn source_from(&self, entry: &SourceEntry, listing: &InstanceListing) -> SourceStatus {
+    fn source_from(
+        &self,
+        entry: &SourceEntry,
+        listing: &InstanceListing,
+        view: Option<&ClusterView>,
+    ) -> SourceStatus {
         let d = &entry.description;
+        let (leader, standbys) = match view {
+            Some(view) => {
+                let (leader, standbys) = cluster::leader_and_standbys(&d.id, view, listing);
+                (leader, Some(standbys))
+            }
+            None => (None, None),
+        };
         let slot_stats = live(listing)
             .filter_map(|i| {
                 let slot = i.report.slots.iter().find(|s| s.source == d.id)?;
@@ -584,6 +639,8 @@ impl StatusService {
             initial_snapshot: d.initial_snapshot,
             readers: components(listing, &format!("reader:{}", d.id)),
             slot_stats,
+            leader,
+            standbys,
             rates: self.source_rates(&d.id),
             blocked: merge_blocked(
                 live(listing)
@@ -775,6 +832,7 @@ mod tests {
         i.report.readiness.components = vec![ComponentStatus {
             name: "worker:orders".into(),
             ready,
+            role_state: None,
         }];
         i.report.totals.sources = BTreeMap::from([("main".into(), delivered * 2)]);
         i.report.totals.pipelines = BTreeMap::from([(
@@ -962,6 +1020,7 @@ mod tests {
         reader.report.readiness.components = vec![ComponentStatus {
             name: "reader:main".into(),
             ready: true,
+            role_state: None,
         }];
         f.instances.heartbeat(&reader).await.unwrap();
         let status = f.status.pipeline("orders").await.unwrap();
@@ -1011,7 +1070,9 @@ mod tests {
         assert_eq!(status.paused.observed[0].hostname, "host-2");
         assert!(!status.paused.observed[0].paused);
 
-        let source = f.status.source_from(&f.status.catalog.sources[0], &listed);
+        let source = f
+            .status
+            .source_from(&f.status.catalog.sources[0], &listed, None);
         assert_eq!(source.readers.len(), 0, "no reader components");
         let slot = source.slot_stats.unwrap();
         assert_eq!(slot.lag_bytes, Some(4), "the freshest non-stale sample");
@@ -1025,7 +1086,7 @@ mod tests {
         assert_eq!(status.state, PipelineState::Stopped);
         let source = f
             .status
-            .source_from(&f.status.catalog.sources[0], &only_stale);
+            .source_from(&f.status.catalog.sources[0], &only_stale, None);
         assert!(source.slot_stats.is_none());
 
         // A stale instance's samples do not count toward rates, nor make them null.

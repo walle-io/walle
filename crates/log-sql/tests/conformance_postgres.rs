@@ -77,11 +77,14 @@ conformance!(
     join_returns_existing_commit,
     join_fresh_group_on_untrimmed_log_starts_at_zero,
     join_is_fenced_like_commit,
+    claim_records_epoch_for_committed_group,
+    claim_with_lower_epoch_is_fenced_and_records_nothing,
     floor_is_none_until_raised,
 );
 
 conformance!(
     join_fresh_group_starts_at_log_start,
+    claim_fresh_group_starts_at_log_start,
     read_below_start_is_truncated,
     read_of_fully_trimmed_partition_is_truncated,
 );

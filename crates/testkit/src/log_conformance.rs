@@ -485,6 +485,79 @@ pub async fn join_is_fenced_like_commit<L: LogStore>(make: impl AsyncFn(u32) -> 
     assert_eq!(log.join(&g, &consumer(5), 0).await.unwrap(), Offset(2));
 }
 
+fn member(name: &str, epoch: u64) -> ConsumerLease {
+    ConsumerLease {
+        member: name.into(),
+        epoch,
+    }
+}
+
+/// `claim` records its epoch also for a group that has committed (where `join` records nothing),
+/// so an older owner's next commit is fenced before the new owner first commits. The committed
+/// offset is unchanged, and claiming again with the same epoch is fine.
+pub async fn claim_records_epoch_for_committed_group<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+    let log = make(2).await;
+    log.append(&lease(1), 0, batch(5, 1)).await.unwrap();
+    let g = ConsumerGroup("g".into());
+    log.commit(&g, &member("a", 5), 0, Offset(2)).await.unwrap();
+    assert_eq!(log.claim(&g, &member("b", 7), 0).await.unwrap(), Offset(2));
+    assert_eq!(log.committed(&g, 0).await.unwrap(), Some(Offset(2)));
+    match log.commit(&g, &member("a", 6), 0, Offset(3)).await {
+        Err(LogError::ConsumerFenced {
+            partition: 0,
+            epoch: 6,
+            current: 7,
+            ..
+        }) => {}
+        other => panic!("expected ConsumerFenced, got {other:?}"),
+    }
+    assert!(matches!(
+        log.join(&g, &member("a", 6), 0).await,
+        Err(LogError::ConsumerFenced { current: 7, .. })
+    ));
+    assert_eq!(log.committed(&g, 0).await.unwrap(), Some(Offset(2)));
+    // The new owner commits and claims again at its epoch.
+    log.commit(&g, &member("b", 7), 0, Offset(4)).await.unwrap();
+    assert_eq!(log.claim(&g, &member("b", 7), 0).await.unwrap(), Offset(4));
+    // Other partitions are untouched: the old epoch still commits there.
+    log.commit(&g, &member("a", 5), 1, Offset(0)).await.unwrap();
+}
+
+/// A claim with an epoch below the stored one is `ConsumerFenced` and records nothing: the
+/// stored epoch still fences lower ones, and still admits itself.
+pub async fn claim_with_lower_epoch_is_fenced_and_records_nothing<L: LogStore>(
+    make: impl AsyncFn(u32) -> L,
+) {
+    let log = make(1).await;
+    log.append(&lease(1), 0, batch(3, 1)).await.unwrap();
+    let g = ConsumerGroup("g".into());
+    assert_eq!(log.claim(&g, &member("b", 7), 0).await.unwrap(), Offset(0));
+    match log.claim(&g, &member("a", 6), 0).await {
+        Err(LogError::ConsumerFenced {
+            group,
+            partition: 0,
+            member,
+            epoch: 6,
+            current: 7,
+        }) => {
+            assert_eq!(group, "g");
+            assert_eq!(member, "a");
+        }
+        other => panic!("expected ConsumerFenced, got {other:?}"),
+    }
+    assert!(matches!(
+        log.commit(&g, &member("a", 6), 0, Offset(1)).await,
+        Err(LogError::ConsumerFenced { current: 7, .. })
+    ));
+    assert_eq!(log.committed(&g, 0).await.unwrap(), Some(Offset(0)));
+    log.commit(&g, &member("b", 7), 0, Offset(1)).await.unwrap();
+    // A claim on an unknown partition is refused like a join.
+    assert!(matches!(
+        log.claim(&g, &member("b", 7), 9).await,
+        Err(LogError::NoSuchPartition(9))
+    ));
+}
+
 /// No group has a floor before one is raised (raising arrives with retention).
 pub async fn floor_is_none_until_raised<L: LogStore>(make: impl AsyncFn(u32) -> L) {
     let log = make(1).await;
@@ -523,6 +596,26 @@ pub async fn join_fresh_group_starts_at_log_start<L: LogStore + LogRetention>(
     let g = ConsumerGroup("g".into());
     assert_eq!(log.join(&g, &consumer(1), 0).await.unwrap(), Offset(4));
     assert_eq!(log.committed(&g, 0).await.unwrap(), Some(Offset(4)));
+    let read = log.read(0, Offset(4), 1).await.unwrap();
+    assert_eq!(read[0].offset, Offset(4));
+}
+
+/// A fresh group's claim, like its join, starts at the log start and is committed there; it
+/// records the claim's epoch.
+pub async fn claim_fresh_group_starts_at_log_start<L: LogStore + LogRetention>(
+    make: impl AsyncFn(u32) -> L,
+) {
+    let log = make(1).await;
+    log.append(&lease(1), 0, batch(4, 1)).await.unwrap();
+    log.append(&lease(1), 0, batch(6, 10)).await.unwrap();
+    trim_to(&log, 0, Offset(4)).await;
+    let g = ConsumerGroup("g".into());
+    assert_eq!(log.claim(&g, &consumer(3), 0).await.unwrap(), Offset(4));
+    assert_eq!(log.committed(&g, 0).await.unwrap(), Some(Offset(4)));
+    assert!(matches!(
+        log.commit(&g, &consumer(2), 0, Offset(5)).await,
+        Err(LogError::ConsumerFenced { current: 3, .. })
+    ));
     let read = log.read(0, Offset(4), 1).await.unwrap();
     assert_eq!(read[0].offset, Offset(4));
 }
@@ -595,6 +688,7 @@ pub async fn read_of_fully_trimmed_partition_is_truncated<L: LogStore + LogReten
 /// Run every check that trims (`LogRetention::trim`).
 pub async fn run_trimmed<L: LogStore + LogRetention + 'static>(make: impl AsyncFn(u32) -> L) {
     join_fresh_group_starts_at_log_start(&make).await;
+    claim_fresh_group_starts_at_log_start(&make).await;
     read_below_start_is_truncated(&make).await;
     read_of_fully_trimmed_partition_is_truncated(&make).await;
 }
@@ -630,5 +724,7 @@ pub async fn run_all<L: LogStore + 'static>(make: impl AsyncFn(u32) -> L) {
     join_returns_existing_commit(&make).await;
     join_fresh_group_on_untrimmed_log_starts_at_zero(&make).await;
     join_is_fenced_like_commit(&make).await;
+    claim_records_epoch_for_committed_group(&make).await;
+    claim_with_lower_epoch_is_fenced_and_records_nothing(&make).await;
     floor_is_none_until_raised(&make).await;
 }

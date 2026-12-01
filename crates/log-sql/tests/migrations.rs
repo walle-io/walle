@@ -15,7 +15,7 @@ use walle_log_sql::{PgLog, PgLogPools};
 use walle_testkit::pg::PgContainer;
 
 const WAIT: Duration = Duration::from_secs(60);
-const KNOWN: usize = 15;
+const KNOWN: usize = 16;
 const FUTURE: i64 = 99_991_231_000_000;
 
 static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
@@ -304,7 +304,7 @@ async fn migration_backfills_start_byte() {
     assert!(apply(&url, WAIT).await.expect("apply 0015").is_current());
     assert_eq!(
         applied_versions(&mut conn).await,
-        (1..=15).collect::<Vec<_>>()
+        (1..=i64::try_from(KNOWN).unwrap()).collect::<Vec<_>>()
     );
 
     let batches: Vec<(i32, i64, i64)> = sqlx::query_as(
@@ -371,6 +371,79 @@ async fn migration_backfills_start_byte() {
     .await
     .unwrap();
     assert_eq!((start_byte, next_byte), (0, length));
+}
+
+/// 0016 creates the lease and member tables with their keys, and `members_by_member`.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn migration_0016_creates_cluster_tables() {
+    let pg = PgContainer::start().await;
+    let url = fresh_db(&pg).await;
+    migrate_to(&url, 15).await;
+    assert!(apply(&url, WAIT).await.expect("apply 0016").is_current());
+    let mut conn = PgConnection::connect(&url).await.expect("connect");
+    for table in ["leases", "members"] {
+        let rows: i64 =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM walle.{table}")))
+                .fetch_one(&mut conn)
+                .await
+                .unwrap_or_else(|e| panic!("{table}: {e}"));
+        assert_eq!(rows, 0, "{table}");
+    }
+    let columns: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT table_name::text, column_name::text, data_type::text, is_nullable::text \
+         FROM information_schema.columns \
+         WHERE table_schema = 'walle' AND table_name IN ('leases', 'members') \
+         ORDER BY table_name, ordinal_position",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let columns: Vec<String> = columns
+        .iter()
+        .map(|(t, c, ty, null)| format!("{t}.{c} {ty} {null}"))
+        .collect();
+    assert_eq!(
+        columns,
+        [
+            "leases.name text NO",
+            "leases.holder uuid YES",
+            "leases.epoch bigint NO",
+            "leases.acquired_at timestamp with time zone NO",
+            "leases.expires_at timestamp with time zone NO",
+            "members.scope text NO",
+            "members.member uuid NO",
+            "members.joined_at timestamp with time zone NO",
+            "members.expires_at timestamp with time zone NO",
+            "members.items ARRAY NO",
+            "members.digest text NO",
+        ]
+    );
+    let keys: Vec<(String, String)> = sqlx::query_as(
+        "SELECT conrelid::regclass::text, pg_get_constraintdef(oid) FROM pg_constraint \
+         WHERE contype = 'p' AND conrelid IN ('walle.leases'::regclass, 'walle.members'::regclass) \
+         ORDER BY 1",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        keys,
+        [
+            ("walle.leases".to_string(), "PRIMARY KEY (name)".to_string()),
+            (
+                "walle.members".to_string(),
+                "PRIMARY KEY (scope, member)".to_string()
+            ),
+        ]
+    );
+    let index: String = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE schemaname = 'walle' AND indexname = 'members_by_member'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert!(index.ends_with("(member)"), "{index}");
 }
 
 /// 0015 on a database with an empty log (or none at all) creates its tables and seeds nothing

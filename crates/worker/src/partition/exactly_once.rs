@@ -60,6 +60,17 @@
 //!   record and the transaction cover only the entries left to deliver; with none left, neither
 //!   is written. The pending-redelivery protocol itself is unchanged. Under the identity
 //!   transform neither path calls the runner or clones anything extra.
+//! - **Leased partitions** (D5). The start claims the partition ([`LogStore::claim`]) before
+//!   the session open, so a stale owner's log commits and owner-fenced parking writes (redelivery
+//!   records included) are refused in the system DB before this owner opens the sink; *W* is the
+//!   claimed offset (joined when the group had none). Every `open` (the start's, its retries,
+//!   `resolve_unknown`'s reopen) and every `write` checks the guard and is raced against its
+//!   loss. Losing that race, or finding the guard invalid before a write or a reopen, stops the
+//!   partition at once as lost: it never reopens or resolves an `Unknown` outcome, and it leaves
+//!   its pending redelivery record, if any, for the new owner's open to settle (a transaction of
+//!   this epoch that the new owner's open fenced never commits; one that committed is matched by
+//!   seq and epoch). The lease epoch here is the partition's lease epoch, in every `SinkCommit`
+//!   and redelivery record.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -79,6 +90,7 @@ use walle_transform::OnTransformError;
 
 use super::{
     FilteredCount, Interrupt, PartitionWorker, Plan, REASON_TRANSFORM_SKIPPED, Step, Wanted,
+    race_lost,
 };
 use crate::recorder::Outcome;
 use crate::{SinkHandle, WorkerError};
@@ -130,9 +142,9 @@ impl PartitionWorker {
         }
     }
 
-    /// This worker's lease epoch: recorded with every sink commit and redelivery record.
+    /// This partition's lease epoch: recorded with every sink commit and redelivery record.
     fn lease_epoch(&self) -> u64 {
-        self.config.lease.epoch
+        self.lease.lease.epoch
     }
 
     fn eos(&mut self) -> &mut Eos {
@@ -144,16 +156,32 @@ impl PartitionWorker {
     /// Open the session, read *W*, reconcile, and settle a pending redelivery. Returns where the
     /// log path starts (*K*), or `None` if shutdown fired first.
     pub(super) async fn eos_start(&mut self) -> Result<Option<Offset>, WorkerError> {
+        // Leased: claim before the sink open (D5). *W* is the claimed offset; `joined` when the
+        // group had none before the claim.
+        let claimed = if self.lease.guard.is_some() {
+            let Some(before) = self.read_committed().await? else {
+                return Ok(None);
+            };
+            let Some(start) = self.load_committed().await? else {
+                return Ok(None);
+            };
+            Some((start, before.is_none()))
+        } else {
+            None
+        };
         let Some((session, sink)) = self.open_session().await? else {
             return Ok(None);
         };
         // *W*: walle's committed offset, or, for a group with none, the log start it joins at.
-        let (walle, joined) = match self.read_committed().await? {
-            None => return Ok(None),
-            Some(Some(walle)) => (walle, false),
-            Some(None) => match self.load_committed().await? {
+        let (walle, joined) = match claimed {
+            Some(claimed) => claimed,
+            None => match self.read_committed().await? {
                 None => return Ok(None),
-                Some(start) => (start, true),
+                Some(Some(walle)) => (walle, false),
+                Some(None) => match self.load_committed().await? {
+                    None => return Ok(None),
+                    Some(start) => (start, true),
+                },
             },
         };
         let sink_absent = sink.is_none();
@@ -167,6 +195,7 @@ impl PartitionWorker {
         });
         let mut attempt = 0;
         loop {
+            self.guard_ok()?;
             match self.settle_redelivery(Settling::Open { sink_absent }).await {
                 Ok(()) => return Ok(Some(committed.next)),
                 Err(Interrupt::Stop(e)) => return Err(e),
@@ -180,22 +209,29 @@ impl PartitionWorker {
             }
             attempt += 1;
             let delay = self.infra_delay(attempt);
-            self.sleep(delay).await;
-            if self.shutdown.is_cancelled() {
+            self.sleep_between_ticks(delay).await;
+            if self.start_interrupted() {
                 return Ok(None);
             }
         }
     }
 
     /// `sink.open`, retrying retryable errors with the infrastructure backoff until shutdown
-    /// (`None`). A fatal error stops the run.
+    /// (`None`). A fatal error stops the run. Leased: every attempt checks the guard and is raced
+    /// against its loss (`LeaseLost`).
     async fn open_session(&mut self) -> Result<Option<Opened>, WorkerError> {
         let sink = self.txn_sink();
         let mut attempt = 0;
         loop {
+            self.guard_ok()?;
+            if self.start_interrupted() {
+                return Ok(None);
+            }
             let opened = tokio::select! {
                 () = self.shutdown.cancelled() => return Ok(None),
-                opened = sink.open(self.partition) => opened,
+                opened = self.race_guard(sink.open(self.partition)) => {
+                    opened.ok_or_else(|| self.lease_lost())?
+                }
             };
             let error = match opened {
                 Ok(opened) => return Ok(Some(opened)),
@@ -210,7 +246,7 @@ impl PartitionWorker {
             tracing::warn!(partition = self.partition, %error, "opening the sink failed, retrying");
             attempt += 1;
             let delay = self.infra_delay(attempt);
-            self.sleep(delay).await;
+            self.sleep_between_ticks(delay).await;
         }
     }
 
@@ -274,7 +310,7 @@ impl PartitionWorker {
     async fn commit_walle(&self, next: Offset) -> Result<bool, WorkerError> {
         let committed = self
             .log
-            .commit(&self.config.group, &self.config.lease, self.partition, next)
+            .commit(&self.config.group, self.lease()?, self.partition, next)
             .await;
         match committed.map_err(Interrupt::from) {
             Ok(()) => Ok(false),
@@ -365,7 +401,13 @@ impl PartitionWorker {
         if finish {
             let deleted = self
                 .parking
-                .finish_redelivery(&self.config.pipeline, self.partition, row.seq, row.epoch)
+                .finish_redelivery(
+                    &self.config.pipeline,
+                    self.partition,
+                    row.seq,
+                    row.epoch,
+                    Some(&self.fence()?),
+                )
                 .await?;
             if let Settling::Open { .. } = settling {
                 // Delivered by the earlier run, which could not record it.
@@ -381,7 +423,13 @@ impl PartitionWorker {
             }
         } else {
             self.parking
-                .abandon_redelivery(&self.config.pipeline, self.partition, row.seq, row.epoch)
+                .abandon_redelivery(
+                    &self.config.pipeline,
+                    self.partition,
+                    row.seq,
+                    row.epoch,
+                    Some(&self.fence()?),
+                )
                 .await?;
         }
         self.eos().pending = false;
@@ -399,7 +447,14 @@ impl PartitionWorker {
         loop {
             let begun = self
                 .parking
-                .begin_redelivery(&self.config.pipeline, self.partition, seq, epoch, ids)
+                .begin_redelivery(
+                    &self.config.pipeline,
+                    self.partition,
+                    seq,
+                    epoch,
+                    ids,
+                    Some(&self.fence()?),
+                )
                 .await;
             let error = match begun {
                 Ok(()) => return Ok(()),
@@ -427,6 +482,7 @@ impl PartitionWorker {
                             self.partition,
                             row.seq,
                             row.epoch,
+                            Some(&self.fence()?),
                         )
                         .await?;
                 }
@@ -452,7 +508,7 @@ impl PartitionWorker {
     async fn eos_lease_check(&mut self) -> Result<(), Interrupt> {
         let k = self.eos().committed.next;
         self.log
-            .commit(&self.config.group, &self.config.lease, self.partition, k)
+            .commit(&self.config.group, self.lease()?, self.partition, k)
             .await?;
         self.eos().walle_behind = false;
         Ok(())
@@ -528,7 +584,7 @@ impl PartitionWorker {
             self.eos().pending = true;
             self.begin_redelivery(commit.seq, &ids).await?;
             let started = Instant::now();
-            let outcome = self.write_txn(&changes, commit).await;
+            let outcome = self.write_txn(&changes, commit).await?;
             self.recorder.phase("deliver", started.elapsed());
             match outcome {
                 TxnOutcome::Committed => {
@@ -579,15 +635,21 @@ impl PartitionWorker {
                     self.recorder.transaction("retry", "fenced");
                     // A fenced transaction never commits: drop this worker's record so the newer
                     // worker does not find it in its way. Best effort: it settles it otherwise.
-                    let abandoned = self
-                        .parking
-                        .abandon_redelivery(
-                            &self.config.pipeline,
-                            self.partition,
-                            commit.seq,
-                            commit.epoch,
-                        )
-                        .await;
+                    // Skipped once the lease guard is invalid (the new owner's open settles it).
+                    let abandoned = match self.fence() {
+                        Ok(fence) => {
+                            self.parking
+                                .abandon_redelivery(
+                                    &self.config.pipeline,
+                                    self.partition,
+                                    commit.seq,
+                                    commit.epoch,
+                                    Some(&fence),
+                                )
+                                .await
+                        }
+                        Err(_) => Ok(()),
+                    };
                     if let Err(error) = abandoned {
                         tracing::warn!(
                             partition = self.partition,
@@ -663,7 +725,7 @@ impl PartitionWorker {
                     plan => {
                         progressed = true;
                         let (written, stop) =
-                            self.retry_unsent(&entry, plan, now, &mut filtered).await;
+                            self.retry_unsent(&entry, plan, now, &mut filtered).await?;
                         self.entry_written(written)?;
                         if stop {
                             break;
@@ -695,6 +757,7 @@ impl PartitionWorker {
                 self.partition,
                 commit.seq,
                 commit.epoch,
+                Some(&self.fence()?),
             )
             .await?;
         self.eos().pending = false;
@@ -705,7 +768,13 @@ impl PartitionWorker {
     async fn abandon(&mut self, seq: u64) -> Result<(), Interrupt> {
         let epoch = self.lease_epoch();
         self.parking
-            .abandon_redelivery(&self.config.pipeline, self.partition, seq, epoch)
+            .abandon_redelivery(
+                &self.config.pipeline,
+                self.partition,
+                seq,
+                epoch,
+                Some(&self.fence()?),
+            )
             .await?;
         self.eos().pending = false;
         Ok(())
@@ -769,6 +838,7 @@ impl PartitionWorker {
                     error.message.clone(),
                     ErrorInfo::sink(&error),
                     now,
+                    Some(&self.fence()?),
                 )
                 .await;
             self.entry_written(written)?;
@@ -999,7 +1069,7 @@ impl PartitionWorker {
         let mut failures = 0;
         loop {
             let started = Instant::now();
-            let outcome = self.write_txn(&changes, commit).await;
+            let outcome = self.write_txn(&changes, commit).await?;
             self.recorder.phase("deliver", started.elapsed());
             match outcome {
                 TxnOutcome::Committed => {
@@ -1090,22 +1160,34 @@ impl PartitionWorker {
         }
     }
 
-    /// One timed `write` of the session, in a `walle.deliver` span.
-    async fn write_txn(&mut self, changes: &[Change], commit: SinkCommit) -> TxnOutcome {
+    /// One timed `write` of the session, in a `walle.deliver` span. Leased: checks the guard
+    /// first and races the write against its loss; either failing stops the partition at once
+    /// (`LeaseLost`), with the write's outcome left to the new owner's open.
+    async fn write_txn(
+        &mut self,
+        changes: &[Change],
+        commit: SinkCommit,
+    ) -> Result<TxnOutcome, Interrupt> {
         debug_assert!(
             !self.eos().unresolved,
             "no write on a session whose last outcome is unresolved"
         );
+        self.check_guard()?;
         let span = self.deliver_span(changes);
+        let guard = self.lease.guard.clone();
         let started = Instant::now();
         let session = self
             .eos()
             .session
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
-        let outcome = session.write(changes, commit).instrument(span).await;
+        let write = session.write(changes, commit).instrument(span);
+        let outcome = match &guard {
+            None => Some(write.await),
+            Some(guard) => race_lost(guard, write).await,
+        };
         self.recorder.call(started.elapsed().as_secs_f64());
-        outcome
+        outcome.ok_or_else(|| Interrupt::Stop(self.lease_lost()))
     }
 
     /// Record one write's delivery outcome for each of `changes` (by index).

@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::cluster::ClusterMode;
 use crate::emit::Blocked;
 use crate::health::ReadinessReport;
 
@@ -84,6 +85,59 @@ pub struct InstanceReport {
     /// measurement.
     #[serde(default)]
     pub log: Option<LogSummary>,
+    /// The cluster mode and what this process leads. `None`: a `single` process, or a walle
+    /// older than distributed mode; both are treated as `single`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<ClusterReport>,
+}
+
+/// What a process reports about its place in the cluster.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterReport {
+    pub mode: ClusterMode,
+    /// The sources whose reader this process leads.
+    #[serde(default)]
+    pub leads: Vec<String>,
+    /// The partitions this process holds, by pipeline id.
+    #[serde(default)]
+    pub partitions: BTreeMap<String, Vec<u32>>,
+    /// Sources this process leads whose reader is halted (it keeps the lease and restarts with
+    /// backoff), with the error that halted it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub halted_sources: BTreeMap<String, String>,
+    /// Partitions this process holds that are halted, by pipeline id then partition, with the
+    /// error that halted each.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub halted_partitions: BTreeMap<String, BTreeMap<u32, String>>,
+}
+
+impl Instance {
+    /// The mode this instance runs in: `single` unless its report says otherwise.
+    pub fn cluster_mode(&self) -> ClusterMode {
+        self.report
+            .cluster
+            .as_ref()
+            .map_or(ClusterMode::Single, |c| c.mode)
+    }
+
+    /// Whether it runs a reader or a worker, the roles that conflict across modes.
+    pub fn does_work(&self) -> bool {
+        self.roles.iter().any(|r| r == "reader" || r == "worker")
+    }
+}
+
+/// The instance that stops `ours` from starting beside it.
+pub fn mode_conflict(
+    ours: ClusterMode,
+    own_id: Uuid,
+    listing: &InstanceListing,
+) -> Option<&Instance> {
+    listing.instances.iter().find(|i| {
+        i.id != own_id
+            && i.does_work()
+            && !is_stale(listing.now, i.last_seen)
+            && i.cluster_mode() != ours
+    })
 }
 
 /// The whole log, summed over partitions.
@@ -186,6 +240,16 @@ mod tests {
                 entries: 2,
                 oldest_age_secs: Some(3),
             }),
+            cluster: Some(ClusterReport {
+                mode: ClusterMode::Distributed,
+                leads: vec!["main".into()],
+                partitions: BTreeMap::from([("orders".into(), vec![0, 3])]),
+                halted_sources: BTreeMap::from([("main".into(), "boom".into())]),
+                halted_partitions: BTreeMap::from([(
+                    "orders".into(),
+                    BTreeMap::from([(3, "sink diverged".into())]),
+                )]),
+            }),
         };
         let json = serde_json::to_string(&report).unwrap();
         assert_eq!(
@@ -206,6 +270,60 @@ mod tests {
         let report: InstanceReport = serde_json::from_value(json).unwrap();
         assert!(report.pipelines.is_empty());
         assert_eq!((report.blocked, report.log), (None, None));
+        assert_eq!(report.cluster, None, "an older walle is treated as single");
+    }
+
+    fn worker(id: u128, mode: Option<ClusterMode>, roles: &[&str], last_seen: i64) -> Instance {
+        let mut report: InstanceReport = serde_json::from_value(serde_json::json!({
+            "readiness": crate::health::Readiness::new().report(),
+            "totals": Totals::default(), "slots": [], "paused": {},
+        }))
+        .unwrap();
+        report.cluster = mode.map(|mode| ClusterReport {
+            mode,
+            ..ClusterReport::default()
+        });
+        Instance {
+            id: Uuid::from_u128(id),
+            hostname: "h".into(),
+            version: "0".into(),
+            roles: roles.iter().map(|r| (*r).into()).collect(),
+            started_at: 0,
+            last_seen,
+            config_digest: String::new(),
+            report,
+        }
+    }
+
+    #[test]
+    fn mode_conflict_rules() {
+        let now = 1_000_000_000;
+        let listing = |instances| InstanceListing { now, instances };
+        let me = Uuid::from_u128(99);
+        let live = now - 1;
+        let stale = now - 31_000_000;
+        let single = worker(1, None, &["reader", "worker"], live);
+        let dist = worker(2, Some(ClusterMode::Distributed), &["worker"], live);
+        // Distributed refuses a live single (or no `cluster`), single refuses a live distributed.
+        let l = listing(vec![single.clone()]);
+        assert_eq!(
+            mode_conflict(ClusterMode::Distributed, me, &l).map(|i| i.id),
+            Some(single.id)
+        );
+        assert!(mode_conflict(ClusterMode::Single, me, &l).is_none());
+        let l = listing(vec![dist.clone()]);
+        assert_eq!(
+            mode_conflict(ClusterMode::Single, me, &l).map(|i| i.id),
+            Some(dist.id)
+        );
+        assert!(mode_conflict(ClusterMode::Distributed, me, &l).is_none());
+        // Stale rows, api-only rows and our own row never conflict.
+        let l = listing(vec![
+            worker(3, None, &["reader"], stale),
+            worker(4, None, &["api"], live),
+            worker(99, None, &["worker"], live),
+        ]);
+        assert!(mode_conflict(ClusterMode::Distributed, me, &l).is_none());
     }
 
     #[test]

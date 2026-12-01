@@ -445,6 +445,7 @@ mod tests {
                     entry(0, 2, b"k3", ParkedStatus::Dead),
                 ],
                 NOW,
+                None,
             )
             .await
             .unwrap();
@@ -526,7 +527,7 @@ mod tests {
         let store = MemoryParking::new();
         let mut e = entry(0, 0, &[0x11; 40], ParkedStatus::Dead);
         e.last_error = Some(format!("first line\n{}", "x".repeat(200)));
-        store.park("users", vec![e], NOW).await.unwrap();
+        store.park("users", vec![e], NOW, None).await.unwrap();
         let out = run(&store, false, list(false)).await;
         let row = out.lines().nth(1).unwrap();
         assert!(!row.contains(&"11".repeat(40)), "{row}");

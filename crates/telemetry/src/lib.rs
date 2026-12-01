@@ -4,6 +4,7 @@
 //! Telemetry never blocks or fails the data path: exporter errors are logged by the SDK,
 //! never returned to the recording call sites.
 
+mod cluster;
 mod config;
 mod encoder;
 mod instruments;
@@ -16,6 +17,7 @@ pub mod trace;
 
 use std::time::Duration;
 
+use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Meter, MeterProvider as _};
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{Protocol, WithExportConfig};
@@ -24,7 +26,9 @@ use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use opentelemetry_sdk::trace::{Sampler, SdkTracer, SdkTracerProvider};
 use tracing_subscriber::Layer;
 use tracing_subscriber::registry::LookupSpan;
+use uuid::Uuid;
 
+pub use cluster::ClusterMetrics;
 pub use config::{OtlpConfig, OtlpProtocol, TelemetryConfig, TraceConfig};
 pub use encoder::MetricsEncoder;
 pub use instruments::{
@@ -61,6 +65,7 @@ pub struct Telemetry {
     tracer: Option<SdkTracer>,
     encoder: Option<MetricsEncoder>,
     sample_interval: Duration,
+    instance: Option<Uuid>,
 }
 
 impl Telemetry {
@@ -72,6 +77,17 @@ impl Telemetry {
     /// [`Telemetry::metrics_encoder`]. OTLP exporters connect lazily, so an unreachable
     /// collector never delays startup. Must run inside a tokio runtime.
     pub async fn start(config: Option<&TelemetryConfig>) -> Result<Self, TelemetryError> {
+        Self::start_instance(config, None).await
+    }
+
+    /// [`start`](Self::start) for a process with instance id `instance`: in distributed mode the
+    /// metric and trace resource carries `service.instance.id = <instance>` (single mode passes
+    /// `None`: a new id per restart would only churn series). The id is kept for
+    /// [`Telemetry::instance_id`], so the process registers under the same id.
+    pub async fn start_instance(
+        config: Option<&TelemetryConfig>,
+        instance: Option<Uuid>,
+    ) -> Result<Self, TelemetryError> {
         let (totals, totals_reader) = TotalsReader::new();
         let Some(config) = config else {
             let meter_provider = SdkMeterProvider::builder()
@@ -80,13 +96,12 @@ impl Telemetry {
             let mut telemetry = Self::with_meter(meter_provider.meter(METER_NAME));
             telemetry.meter_provider = Some(meter_provider);
             telemetry.totals = totals;
+            telemetry.instance = instance;
             return Ok(telemetry);
         };
         config.validate()?;
 
-        let resource = Resource::builder()
-            .with_service_name(config.service_name.clone())
-            .build();
+        let resource = resource(config, instance);
         let mut meters = SdkMeterProvider::builder()
             .with_resource(resource.clone())
             .with_reader(totals_reader);
@@ -131,6 +146,7 @@ impl Telemetry {
             tracer,
             encoder,
             sample_interval: config.sample_interval,
+            instance,
         })
     }
 
@@ -145,7 +161,13 @@ impl Telemetry {
             tracer: None,
             encoder: None,
             sample_interval: Duration::from_secs(5),
+            instance: None,
         }
+    }
+
+    /// The instance id given to [`Telemetry::start_instance`] (distributed mode).
+    pub fn instance_id(&self) -> Option<Uuid> {
+        self.instance
     }
 
     pub fn meter(&self) -> Meter {
@@ -207,6 +229,17 @@ impl Telemetry {
             }
         }
     }
+}
+
+/// The OpenTelemetry resource of the metric and trace providers: `service.name`, plus
+/// `service.instance.id` when `instance` is given (distributed mode only).
+pub fn resource(config: &TelemetryConfig, instance: Option<Uuid>) -> Resource {
+    let mut builder = Resource::builder().with_service_name(config.service_name.clone());
+    if let Some(instance) = instance {
+        builder =
+            builder.with_attribute(KeyValue::new("service.instance.id", instance.to_string()));
+    }
+    builder.build()
 }
 
 /// Samples `ratio` of new traces and follows the parent's decision for continued ones.

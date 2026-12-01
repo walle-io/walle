@@ -90,7 +90,7 @@ use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
 use tokio::sync::Notify;
 use walle_core::emit::{EmitFuture, Emitter};
-use walle_core::log::LogError;
+use walle_core::log::{LogError, WriterLease};
 use walle_core::{Change, Op, Position, SourceId};
 
 use super::snapshot::{DEFAULT_HISTORY_CAP, PgSnapshot, XidHistory, widen};
@@ -327,6 +327,21 @@ impl Reconciler {
             advanced: Notify::new(),
             counter,
         }
+    }
+
+    /// Whether the reader may still write as the source's owner: `false` only once its lease is
+    /// gone (distributed mode, [`Emitter::holds_lease`]); always `true` in single mode.
+    pub fn holds_lease(&self) -> bool {
+        self.emitter.holds_lease() != Some(false)
+    }
+
+    /// The fence a distributed-mode reader's backfill writes carry: `backfill:<source>` at its
+    /// emitter's epoch. `None` in single mode (no lease), where writes stay unconditional.
+    pub fn backfill_fence(&self) -> Option<WriterLease> {
+        self.emitter.holds_lease().map(|_| WriterLease {
+            writer: self.writer.clone(),
+            epoch: self.emitter.epoch(),
+        })
     }
 
     /// The position counter this reconciler shares.

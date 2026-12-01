@@ -8,7 +8,7 @@ use etl::schema::{ColumnSchema, TableId, TableName, Type};
 use futures::channel::oneshot;
 use walle_core::backfill::NewBackfill;
 use walle_core::emit::{EmitFuture, Emitter};
-use walle_core::log::LogError;
+use walle_core::log::{LogError, WriterLease};
 use walle_core::{Txn, Value};
 use walle_telemetry::testing::MetricsCapture;
 use walle_testkit::{MemoryBackfills, MemorySchemaRegistry};
@@ -276,6 +276,10 @@ struct Emits {
     plan: Mutex<VecDeque<Plan>>,
     poisoned: Arc<std::sync::atomic::AtomicBool>,
     resets: std::sync::atomic::AtomicUsize,
+    /// The reader's lease is gone (distributed mode): `holds_lease` is false.
+    lost: Arc<std::sync::atomic::AtomicBool>,
+    /// No lease at all (single mode): `holds_lease` is `None`.
+    single: std::sync::atomic::AtomicBool,
 }
 
 fn poisoned() -> LogError {
@@ -338,6 +342,13 @@ impl Emitter for Emits {
         self.poisoned
             .store(false, std::sync::atomic::Ordering::SeqCst);
     }
+
+    fn holds_lease(&self) -> Option<bool> {
+        if self.single.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        Some(!self.lost.load(std::sync::atomic::Ordering::SeqCst))
+    }
 }
 
 impl Emits {
@@ -371,6 +382,11 @@ struct Recording {
     done: Mutex<Vec<ChunkDone>>,
     /// Every `note_error`, in order.
     noted: Mutex<Vec<String>>,
+    /// The fence of every `fail`, in order.
+    fences: Mutex<Vec<Option<WriterLease>>>,
+    /// Record a newer epoch for the fenced writer right before a fenced `fail` runs, and then
+    /// mark this lease (the emitter's) lost: the stale reader is stopping.
+    newer_leader_before_fail: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 impl Recording {
@@ -427,8 +443,24 @@ impl BackfillStore for Recording {
         self.inner.note_error(id, error).await
     }
 
-    async fn fail(&self, id: &str, error: &str) -> Result<Backfill, BackfillError> {
-        self.inner.fail(id, error).await
+    async fn fail(
+        &self,
+        id: &str,
+        error: &str,
+        fence: Option<&WriterLease>,
+    ) -> Result<Backfill, BackfillError> {
+        self.fences.lock().unwrap().push(fence.cloned());
+        let newer = self.newer_leader_before_fail.lock().unwrap().clone();
+        if let (Some(fence), Some(lost)) = (fence, newer) {
+            // A newer leader fenced the writer after the guard check passed.
+            self.inner
+                .record_epoch(&fence.writer, fence.epoch + 1)
+                .await;
+            let result = self.inner.fail(id, error, Some(fence)).await;
+            lost.store(true, std::sync::atomic::Ordering::SeqCst);
+            return result;
+        }
+        self.inner.fail(id, error, fence).await
     }
 
     async fn cancel(&self, id: &str) -> Result<Backfill, BackfillError> {
@@ -1126,5 +1158,93 @@ async fn connection_errors_never_fail_the_backfill() {
     let b = h.until_state(BackfillState::Completed).await;
     assert_eq!(b.rows, 5);
     assert_eq!(h.store.noted.lock().unwrap().len(), 15);
+    h.stop().await;
+}
+
+/// Audit (D6): a stale leader whose chunk emit committed before the new leader's fence must not
+/// record the cursor after it lost its lease; the new leader's cursor would move back under it.
+#[tokio::test(start_paused = true)]
+async fn stale_leader_records_no_cursor_after_losing_its_lease() {
+    let (tx, rx) = oneshot::channel();
+    let h = start(config(), 10, |_| {}, |e| e.plan(Plan::Hold(rx)), None).await;
+    until("chunk 1 dispatched", || !h.emits.chunks().is_empty()).await;
+    h.emits
+        .lost
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    tx.send(()).unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(h.store.done().is_empty(), "{:?}", h.store.done());
+    let b = h.backfill().await;
+    assert_eq!((b.state, b.cursor), (BackfillState::Running, None));
+    h.stop().await;
+}
+
+/// Audit (D6): a stale leader does not fail a backfill the new leader runs.
+#[tokio::test(start_paused = true)]
+async fn stale_leader_does_not_fail_a_backfill() {
+    let h = start(
+        config(),
+        10,
+        |w| w.script.extend(std::iter::repeat_n(Script::Decode, 6)),
+        |e| e.lost.store(true, std::sync::atomic::Ordering::SeqCst),
+        None,
+    )
+    .await;
+    until("six reads", || h.fake.reads().len() >= 6).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let b = h.backfill().await;
+    assert_eq!(b.state, BackfillState::Running, "{b:?}");
+    assert_eq!(b.error, None);
+    h.stop().await;
+}
+
+/// The guard check passed, then a newer leader fenced the writer before the write: the store
+/// refuses the failure (`Fenced`) and the backfill is unchanged.
+#[tokio::test(start_paused = true)]
+async fn fenced_fail_after_a_takeover_leaves_the_backfill_unchanged() {
+    let h = start(
+        config(),
+        10,
+        |w| w.script.extend(std::iter::repeat_n(Script::Decode, 6)),
+        |_| {},
+        None,
+    )
+    .await;
+    *h.store.newer_leader_before_fail.lock().unwrap() = Some(Arc::clone(&h.emits.lost));
+    until("the fenced fail", || {
+        !h.store.fences.lock().unwrap().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let fences = h.store.fences.lock().unwrap().clone();
+    assert_eq!(
+        fences,
+        [Some(WriterLease {
+            writer: "backfill:src".into(),
+            epoch: 7
+        })]
+    );
+    let b = h.backfill().await;
+    assert_eq!(
+        (b.state, b.error.as_deref()),
+        (BackfillState::Running, None),
+        "{b:?}"
+    );
+    h.stop().await;
+}
+
+/// Single mode (no lease): the failure is recorded unfenced, as before.
+#[tokio::test(start_paused = true)]
+async fn single_mode_fail_is_unfenced() {
+    let h = start(
+        config(),
+        10,
+        |w| w.script.extend(std::iter::repeat_n(Script::Decode, 6)),
+        |e| e.single.store(true, std::sync::atomic::Ordering::SeqCst),
+        None,
+    )
+    .await;
+    h.until_state(BackfillState::Failed).await;
+    assert_eq!(*h.store.fences.lock().unwrap(), [None]);
     h.stop().await;
 }

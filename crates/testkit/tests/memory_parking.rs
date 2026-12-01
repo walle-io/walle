@@ -1,4 +1,13 @@
-use walle_testkit::{MemoryParking, parking_conformance as c};
+use std::sync::Arc;
+
+use walle_testkit::{MemoryLog, MemoryParking, parking_conformance as c};
+
+/// A log and a parking store fenced by its consumer epochs.
+async fn fenced() -> (Arc<MemoryLog>, MemoryParking) {
+    let log = Arc::new(MemoryLog::new(2));
+    let parking = MemoryParking::fenced_by(log.clone());
+    (log, parking)
+}
 
 #[tokio::test]
 async fn park_is_idempotent_on_offset() {
@@ -133,4 +142,34 @@ async fn list_after_cursor() {
 #[tokio::test]
 async fn error_kind_and_status_round_trip() {
     c::error_kind_and_status_round_trip(async || MemoryParking::new()).await;
+}
+
+#[tokio::test]
+async fn fenced_park_is_rejected_and_writes_nothing() {
+    c::fenced_park_is_rejected_and_writes_nothing(fenced).await;
+}
+
+#[tokio::test]
+async fn fenced_writes_are_rejected_and_change_nothing() {
+    c::fenced_writes_are_rejected_and_change_nothing(fenced).await;
+}
+
+#[tokio::test]
+async fn fenced_redelivery_begin_is_rejected() {
+    c::fenced_redelivery_begin_is_rejected(fenced).await;
+}
+
+#[tokio::test]
+async fn unfenced_operator_calls_still_work() {
+    c::unfenced_operator_calls_still_work(fenced).await;
+}
+
+#[tokio::test]
+async fn stale_park_after_takeover_is_fenced() {
+    c::stale_park_after_takeover_is_fenced(fenced).await;
+}
+
+#[tokio::test]
+async fn run_fenced() {
+    c::run_fenced(fenced).await;
 }

@@ -35,6 +35,40 @@
 //!
 //! Under `exactly_once` the tick is [`exactly_once`]'s: same phases, but every advance of the
 //! offset goes through a sink transaction.
+//!
+//! **Leases** (D4, D5). A partition runs under a [`PartitionLease`]: its consumer lease and, in
+//! leased mode ([`Assignment::Leased`](crate::Assignment)), the lease guard whose epoch that
+//! consumer lease carries. With a guard:
+//! - The partition starts with [`LogStore::claim`] instead of `join` (under `exactly_once`
+//!   before the sink open), so every older owner's commit and owner-fenced parking write is
+//!   fenced in the system DB from then on.
+//! - Every log commit and claim takes the consumer lease through [`PartitionWorker::lease`], and
+//!   every parking write (and skip record) its owner fence through [`PartitionWorker::fence`];
+//!   both check the guard first, so neither can be reached with an invalid guard. Every sink
+//!   call (`deliver`, `open` and every reopen, `write`) checks it too, and pipeline-wide
+//!   maintenance (`expire_dead`, `purge_oldest`) checks it before each call. An invalid guard
+//!   stops the partition with [`WorkerError::LeaseLost`].
+//! - Every sink call is raced against [`LeaseGuard::lost`]. Under `at_least_once` losing the race
+//!   is a transient failure of the batch: nothing is committed or parked for it, and the retry
+//!   finds the guard invalid and stops. Under `at_most_once` (committed before delivery) the
+//!   batch is lost without tombstones, which the guarantee allows. Under `exactly_once` it stops
+//!   the partition at once (`LeaseLost`), without reopening or resolving anything: a write whose
+//!   outcome is unknown is the new owner's to reconcile at its open.
+//! - A revoke is honoured at the top of the loop, where nothing is open ([`Exit::Revoked`]), and
+//!   between the retries of the start-up (and reload) steps: claim, reading *W*, the sink open
+//!   and settling. The loop's waits (idle, pause, stall, transient backoff) and the start-up
+//!   retry backoffs end early on a revoke or a loss; the waits inside a tick end early on a
+//!   loss.
+//! - Pipeline-wide parking maintenance (`expire_dead` on its schedule, `purge_oldest` when a
+//!   park needs room under `discard: old`) runs in every partition task, leased or not, exactly
+//!   as without leases; the guard check right before each call keeps a stale member from
+//!   running it. Concurrent purges from several members are safe (as from several tasks of one
+//!   process), and limits and expiry never depend on one partition being healthy.
+//!
+//! The checks are a fast path: what makes a stale holder harmless is the claim (log commits),
+//! the owner fence (parking writes, D14) and the sink session (exactly-once transactions).
+//! Without a guard (`cluster.mode: single`) none of this applies and the partition behaves as
+//! before leases existed.
 
 mod exactly_once;
 
@@ -46,11 +80,12 @@ use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 use walle_core::Change;
+use walle_core::cluster::LeaseGuard;
 use walle_core::control::PauseGate;
-use walle_core::log::{LogError, LogStore, Offset};
+use walle_core::log::{ConsumerLease, LogError, LogStore, Offset};
 use walle_core::parking::{
-    Blocking, ErrorInfo, NewParked, ParkError, Parked, ParkedStatus, ParkingStore, Tombstone,
-    change_bytes,
+    Blocking, ErrorInfo, NewParked, OwnerFence, ParkError, Parked, ParkedStatus, ParkingStore,
+    Tombstone, change_bytes,
 };
 use walle_core::retention::{Discard as LogDiscard, DiscardKind, LogRetention};
 use walle_core::schema::SchemaError;
@@ -80,6 +115,24 @@ const REASON_AT_MOST_ONCE_FAILED: &str = "at_most_once_failed";
 const REASON_TRANSFORM_FAILED: &str = "transform_failed";
 const REASON_TRANSFORM_SKIPPED: &str = "transform_skipped";
 
+/// The consumer lease a partition commits, claims and fences its parking writes with, and, in
+/// leased mode, the guard of the partition's lease (whose epoch `lease` carries).
+#[derive(Debug, Clone)]
+pub(crate) struct PartitionLease {
+    pub(crate) lease: ConsumerLease,
+    pub(crate) guard: Option<LeaseGuard>,
+}
+
+/// How a partition's run ended without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Exit {
+    /// Shutdown fired.
+    Shutdown,
+    /// Leased only: the coordinator asked for the lease back; the partition stopped at the top of
+    /// its loop, with nothing open.
+    Revoked,
+}
+
 /// What a tick leaves the loop to do next.
 enum Step {
     /// More work may be ready: tick again now.
@@ -103,7 +156,9 @@ impl From<LogError> for Interrupt {
         match e {
             LogError::Backend(e) => Self::Transient(format!("log: {e}")),
             // Only emitters return it; transient wherever it surfaces.
-            e @ LogError::Poisoned { .. } => Self::Transient(format!("log: {e}")),
+            e @ (LogError::Poisoned { .. } | LogError::LeaseLost { .. }) => {
+                Self::Transient(format!("log: {e}"))
+            }
             e => Self::Stop(e.into()),
         }
     }
@@ -114,6 +169,12 @@ impl From<SchemaError> for Interrupt {
         match e {
             SchemaError::Backend(e) => Self::Transient(format!("schema registry: {e}")),
         }
+    }
+}
+
+impl From<WorkerError> for Interrupt {
+    fn from(e: WorkerError) -> Self {
+        Self::Stop(e)
     }
 }
 
@@ -227,6 +288,8 @@ pub(crate) struct PartitionWorker {
     sink: SinkHandle,
     config: WorkerConfig,
     partition: u32,
+    /// The consumer lease (and, leased, the guard) of this partition.
+    lease: PartitionLease,
     shutdown: CancellationToken,
     clock: Clock,
     jitter: Jitter,
@@ -242,8 +305,9 @@ pub(crate) struct PartitionWorker {
     /// [`Self::park`] (before the park) and by [`Self::load_committed`].
     ///
     /// Why a known-empty partition stays empty without this worker's `park`:
-    /// - Only this worker parks in its `(pipeline, partition)`: a lease takeover fences the old
-    ///   worker out at its next commit, and `load_committed` (every lease (re)load) clears this.
+    /// - Only this worker parks in its `(pipeline, partition)`: every park carries its owner
+    ///   fence, so after a takeover the old worker's parks are refused in the store (D14), and
+    ///   `load_committed` (every lease (re)load) clears this.
     /// - Operators (`walle dlq retry` / `skip` / `discard`) reach the store only through
     ///   `retry_now` and `remove`, which update or delete existing entries and never insert one.
     ///   `purge_oldest` and `expire_dead` also only delete.
@@ -293,6 +357,7 @@ impl PartitionWorker {
         sink: SinkHandle,
         config: WorkerConfig,
         partition: u32,
+        lease: PartitionLease,
         shutdown: CancellationToken,
         clock: Clock,
         jitter: Jitter,
@@ -310,6 +375,7 @@ impl PartitionWorker {
             sink,
             config,
             partition,
+            lease,
             shutdown,
             clock,
             jitter,
@@ -335,7 +401,7 @@ impl PartitionWorker {
         }
     }
 
-    pub(crate) async fn run(mut self) -> Result<(), WorkerError> {
+    pub(crate) async fn run(mut self) -> Result<Exit, WorkerError> {
         let exactly_once = matches!(self.sink, SinkHandle::Transactional(_));
         let start = if exactly_once {
             self.eos_start().await?
@@ -343,10 +409,19 @@ impl PartitionWorker {
             self.load_committed().await?
         };
         let Some(mut from) = start else {
-            return Ok(());
+            return Ok(self.stopped());
         };
         self.gate.started();
         while !self.shutdown.is_cancelled() {
+            // The lease boundary: between ticks, where nothing is in flight (leased only).
+            if let Some(guard) = &self.lease.guard {
+                if !guard.is_valid() {
+                    return Err(self.lease_lost());
+                }
+                if guard.revoke_requested() {
+                    return Ok(Exit::Revoked);
+                }
+            }
             // The pause gate: between ticks, where nothing is in flight (see `Worker::with_pause`).
             if self.pause.is_paused() {
                 self.paused().await;
@@ -368,7 +443,7 @@ impl PartitionWorker {
                     tracing::warn!(partition = self.partition, %error, "transient error, retrying");
                     self.failures = self.failures.saturating_add(1);
                     let delay = self.infra_delay(self.failures);
-                    self.sleep(delay).await;
+                    self.sleep_between_ticks(delay).await;
                     if exactly_once {
                         // `from` is the open session's K; walle's offset may be behind it, so a
                         // reload could move it back and redo committed batches.
@@ -382,7 +457,33 @@ impl PartitionWorker {
                 }
             }
         }
-        Ok(())
+        Ok(self.stopped())
+    }
+
+    /// Why the run stops without an error: a revoke (leased; nothing is open where this is
+    /// asked) or shutdown.
+    fn stopped(&self) -> Exit {
+        let revoked = self
+            .lease
+            .guard
+            .as_ref()
+            .is_some_and(LeaseGuard::revoke_requested);
+        if revoked && !self.shutdown.is_cancelled() {
+            Exit::Revoked
+        } else {
+            Exit::Shutdown
+        }
+    }
+
+    /// A start-up (or reload) retry loop gives up: shutdown fired, or (leased) the lease was
+    /// revoked, so the partition stops at that boundary and releases.
+    fn start_interrupted(&self) -> bool {
+        self.shutdown.is_cancelled()
+            || self
+                .lease
+                .guard
+                .as_ref()
+                .is_some_and(LeaseGuard::revoke_requested)
     }
 
     async fn tick(&mut self, from: &mut Offset) -> Result<Step, Interrupt> {
@@ -467,6 +568,7 @@ impl PartitionWorker {
             return Ok(());
         }
         let before = now.saturating_sub(micros(max_age));
+        self.check_guard()?;
         let expired = self
             .parking
             .expire_dead(&self.config.pipeline, before, now)
@@ -518,12 +620,7 @@ impl PartitionWorker {
         };
         let first_offset = first.log_offset;
         self.log
-            .commit(
-                &self.config.group,
-                &self.config.lease,
-                self.partition,
-                committed,
-            )
+            .commit(&self.config.group, self.lease()?, self.partition, committed)
             .await?;
         let due: Vec<&Parked> = runs.iter().flatten().collect();
         let mut changes: Vec<Change> = due.iter().map(|e| e.change.clone()).collect();
@@ -571,7 +668,8 @@ impl PartitionWorker {
                         Attempt::Delivered => {
                             progressed = true;
                             self.recorder.retry(Outcome::Ok);
-                            (self.parking.delivered(entry.id).await, false)
+                            let fence = self.fence()?;
+                            (self.parking.delivered(entry.id, Some(&fence)).await, false)
                         }
                         Attempt::Failed(error) => {
                             self.recorder.retry(Outcome::failed(&error));
@@ -585,6 +683,7 @@ impl PartitionWorker {
                                 %error,
                                 "redelivery failed"
                             );
+                            let fence = self.fence()?;
                             let written = self
                                 .parking
                                 .failed(
@@ -595,6 +694,7 @@ impl PartitionWorker {
                                     error.message.clone(),
                                     ErrorInfo::sink(&error),
                                     now,
+                                    Some(&fence),
                                 )
                                 .await;
                             (written, true)
@@ -602,7 +702,7 @@ impl PartitionWorker {
                     },
                     plan => {
                         progressed = true;
-                        self.retry_unsent(entry, plan, now, &mut filtered).await
+                        self.retry_unsent(entry, plan, now, &mut filtered).await?
                     }
                 };
                 self.entry_written(written)?;
@@ -655,21 +755,23 @@ impl PartitionWorker {
     /// Retry path: act on a due entry the transform kept from the sink. `Filtered` is removed
     /// and counted in `filtered`; `Failed` is handled per `on_transform_error`: removed with a
     /// `transform_skipped` tombstone (`skip`), or marked dead with one more attempt and
-    /// `last_error` "<stage>: <message>" (`dead`), which stops its run (the `bool`).
+    /// `last_error` "<stage>: <message>" (`dead`), which stops its run (the `bool`). Fails only
+    /// when the lease guard is invalid (nothing written).
     async fn retry_unsent(
         &mut self,
         entry: &Parked,
         plan: Plan,
         now: i64,
         filtered: &mut FilteredCount,
-    ) -> (Result<(), ParkError>, bool) {
-        match plan {
+    ) -> Result<(Result<(), ParkError>, bool), Interrupt> {
+        let fence = self.fence()?;
+        Ok(match plan {
             Plan::Filtered(reason) => {
                 filtered.add(reason);
-                (self.parking.delivered(entry.id).await, false)
+                (self.parking.delivered(entry.id, Some(&fence)).await, false)
             }
             Plan::Failed(error) => match self.transform_failed(entry.log_offset, &error) {
-                OnTransformError::Skip => (self.remove_skipped(entry, now).await, false),
+                OnTransformError::Skip => (self.remove_skipped(entry, now, &fence).await, false),
                 OnTransformError::Dead => {
                     let written = self
                         .parking
@@ -681,13 +783,14 @@ impl PartitionWorker {
                             error.to_string(),
                             ErrorInfo::transform(),
                             now,
+                            Some(&fence),
                         )
                         .await;
                     (written, true)
                 }
             },
             Plan::Send | Plan::Hold => unreachable!("sent and held entries are not settled here"),
-        }
+        })
     }
 
     /// The result of updating a parked entry on the retry path: an entry an operator removed (or
@@ -711,14 +814,21 @@ impl PartitionWorker {
             return Ok(());
         }
         let count = skipped.len() as u64;
-        self.parking.tombstone(skipped).await?;
+        self.parking
+            .tombstone(skipped, Some(&self.fence()?))
+            .await?;
         self.recorder.tombstones(Reason::TransformSkipped, count);
         Ok(())
     }
 
     /// Remove a parked entry whose transform failed under `on_transform_error: skip`, with a
     /// `transform_skipped` tombstone.
-    async fn remove_skipped(&self, entry: &Parked, now: i64) -> Result<(), ParkError> {
+    async fn remove_skipped(
+        &self,
+        entry: &Parked,
+        now: i64,
+        fence: &OwnerFence,
+    ) -> Result<(), ParkError> {
         let removed = self
             .parking
             .remove(
@@ -726,6 +836,7 @@ impl PartitionWorker {
                 &[entry.id],
                 REASON_TRANSFORM_SKIPPED,
                 now,
+                Some(fence),
             )
             .await?;
         self.recorder.tombstones(Reason::TransformSkipped, removed);
@@ -981,7 +1092,7 @@ impl PartitionWorker {
             return Ok(Step::Busy);
         };
         let started = Instant::now();
-        let outcome = self.call_sink(&changes).await;
+        let outcome = self.call_sink(&changes).await?;
         self.recorder.phase("deliver", started.elapsed());
         let now = (self.clock)();
         let stones = |failed: &mut dyn Iterator<Item = (&Offset, &Bytes)>| -> Vec<Tombstone> {
@@ -1054,7 +1165,7 @@ impl PartitionWorker {
         loop {
             let error = match self
                 .log
-                .commit(&self.config.group, &self.config.lease, self.partition, next)
+                .commit(&self.config.group, self.lease()?, self.partition, next)
                 .await
             {
                 Ok(()) => return Ok(true),
@@ -1082,12 +1193,7 @@ impl PartitionWorker {
         // The lease check (a no-op commit): a worker another one took over must not record a
         // skip.
         self.log
-            .commit(
-                &self.config.group,
-                &self.config.lease,
-                self.partition,
-                *from,
-            )
+            .commit(&self.config.group, self.lease()?, self.partition, *from)
             .await?;
         let Some(floor) = self.discard_to_floor(*from, start).await? else {
             return Ok(Step::Busy); // shutdown
@@ -1143,7 +1249,7 @@ impl PartitionWorker {
         };
         let mut attempt = 0;
         loop {
-            match retention.record_skip(&discard).await {
+            match retention.record_skip(&discard, Some(&self.fence()?)).await {
                 Ok(()) => break,
                 Err(LogError::Backend(error)) => {
                     tracing::warn!(partition = self.partition, %error, "recording a skip failed, retrying");
@@ -1192,7 +1298,11 @@ impl PartitionWorker {
     ) -> Result<(), Interrupt> {
         let mut attempt = 0;
         loop {
-            match self.parking.tombstone(stones.clone()).await {
+            match self
+                .parking
+                .tombstone(stones.clone(), Some(&self.fence()?))
+                .await
+            {
                 Ok(()) => {
                     self.recorder.tombstones(reason, stones.len() as u64);
                     return Ok(());
@@ -1452,17 +1562,34 @@ impl PartitionWorker {
     }
 
     /// One timed sink call, in a `walle.deliver` span continuing the batch's sampled traces.
-    async fn call_sink(&self, batch: &[Change]) -> BatchOutcome {
+    /// Leased: the guard is checked first and the call is raced against its loss; losing the race
+    /// is a transient failure of the batch (nothing of it is committed or parked, and the retry
+    /// finds the guard invalid).
+    async fn call_sink(&self, batch: &[Change]) -> Result<BatchOutcome, Interrupt> {
         let SinkHandle::Plain(sink) = &self.sink else {
             unreachable!("exactly_once delivers through its session, never `deliver`");
         };
+        self.check_guard()?;
         let started = Instant::now();
-        let outcome = sink
-            .deliver(batch)
-            .instrument(self.deliver_span(batch))
+        let outcome = self
+            .race_guard(sink.deliver(batch).instrument(self.deliver_span(batch)))
             .await;
         self.recorder.call(started.elapsed().as_secs_f64());
-        outcome
+        outcome.ok_or_else(|| {
+            Interrupt::Transient(format!(
+                "partition {}: the lease was lost during a sink call",
+                self.partition
+            ))
+        })
+    }
+
+    /// `call`, raced against the loss of the lease guard (see [`race_lost`]). Without a guard,
+    /// just `call`.
+    async fn race_guard<T>(&self, call: impl Future<Output = T>) -> Option<T> {
+        match &self.lease.guard {
+            Some(guard) => race_lost(guard, call).await,
+            None => Some(call.await),
+        }
     }
 
     /// A `walle.deliver` span continuing the sampled traces of `batch`.
@@ -1483,7 +1610,7 @@ impl PartitionWorker {
         keys: &[Bytes],
         first_offset: Offset,
     ) -> Result<Vec<Attempt>, Interrupt> {
-        let outcome = self.call_sink(changes).await;
+        let outcome = self.call_sink(changes).await?;
         if outcome.len() != changes.len() {
             return Err(Interrupt::Stop(self.wrong_length(
                 first_offset,
@@ -1516,7 +1643,7 @@ impl PartitionWorker {
                 continue;
             }
             let batch: Vec<Change> = run.iter().map(|&i| changes[i].clone()).collect();
-            let results = self.call_sink(&batch).await;
+            let results = self.call_sink(&batch).await?;
             if results.len() != batch.len() {
                 return Err(Interrupt::Stop(self.wrong_length(
                     first_offset,
@@ -1575,8 +1702,9 @@ impl PartitionWorker {
             .filter(|e| e.status == ParkedStatus::Retrying)
             .count();
         let dead = entries.len() - retrying;
+        let fence = self.fence()?;
         self.parking
-            .park(&self.config.pipeline, entries, (self.clock)())
+            .park(&self.config.pipeline, entries, (self.clock)(), Some(&fence))
             .await?;
         self.recorder.parked(ParkedStatus::Retrying, retrying);
         self.recorder.parked(ParkedStatus::Dead, dead);
@@ -1618,6 +1746,7 @@ impl PartitionWorker {
         }
         match self.config.failure.discard {
             Discard::Old => {
+                self.check_guard()?;
                 let purged = self
                     .parking
                     .purge_oldest(
@@ -1660,7 +1789,7 @@ impl PartitionWorker {
     async fn commit(&self, from: &mut Offset, next: Offset) -> Result<(), Interrupt> {
         if next > *from {
             self.log
-                .commit(&self.config.group, &self.config.lease, self.partition, next)
+                .commit(&self.config.group, self.lease()?, self.partition, next)
                 .await?;
             *from = next;
         }
@@ -1676,6 +1805,7 @@ impl PartitionWorker {
         let started = Instant::now();
         let result = tokio::select! {
             () = self.shutdown.cancelled() => Ok(()),
+            () = self.lease_changed() => Ok(()),
             waited = self.log.wait_for(self.partition, from, timeout) => waited.map(drop).map_err(Interrupt::from),
         };
         self.recorder.phase("wait", started.elapsed());
@@ -1687,7 +1817,12 @@ impl PartitionWorker {
     async fn paused(&mut self) {
         tracing::debug!(partition = self.partition, "paused");
         let started = Instant::now();
-        self.pause.wait_resumed(&self.shutdown).await;
+        let guard = self.lease.guard.clone();
+        tokio::select! {
+            () = self.pause.wait_resumed(&self.shutdown) => {}
+            // Back to the top of the loop, which stops on a revoke or a loss.
+            () = revoked_or_lost(guard.as_ref()) => return,
+        }
         if !self.shutdown.is_cancelled() {
             tracing::debug!(partition = self.partition, paused_for = ?started.elapsed(), "resumed");
         }
@@ -1699,7 +1834,7 @@ impl PartitionWorker {
         self.stalls = self.stalls.saturating_add(1);
         let delay = self.stall_delay(self.stalls).min(IDLE_WAIT);
         if let Some(delay) = self.until_next_due(delay) {
-            self.sleep(delay).await;
+            self.sleep_between_ticks(delay).await;
         }
     }
 
@@ -1717,6 +1852,59 @@ impl PartitionWorker {
         Some(cap.min(Duration::from_micros(left as u64)))
     }
 
+    /// The owner fence of this worker's partition writes to the parking store and its skip
+    /// records (D14): its group, partition and lease epoch. A newer owner's claim (or commit)
+    /// fences every such write of this worker in the store, whatever its local checks saw.
+    /// Leased: checks the guard first ([`WorkerError::LeaseLost`]), so no parking write is made
+    /// with an invalid guard.
+    fn fence(&self) -> Result<OwnerFence, WorkerError> {
+        self.guard_ok()?;
+        Ok(OwnerFence {
+            group: self.config.group.clone(),
+            partition: self.partition,
+            epoch: self.lease.lease.epoch,
+        })
+    }
+
+    /// The consumer lease of this partition's log commits and claims. Leased: checks the guard
+    /// first ([`WorkerError::LeaseLost`]), so no commit or claim is made with an invalid guard.
+    fn lease(&self) -> Result<&ConsumerLease, WorkerError> {
+        self.guard_ok()?;
+        Ok(&self.lease.lease)
+    }
+
+    /// `Err(LeaseLost)` when the partition runs under a guard that is no longer valid.
+    fn guard_ok(&self) -> Result<(), WorkerError> {
+        match &self.lease.guard {
+            Some(guard) if !guard.is_valid() => Err(self.lease_lost()),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::guard_ok`] for a tick.
+    fn check_guard(&self) -> Result<(), Interrupt> {
+        Ok(self.guard_ok()?)
+    }
+
+    fn lease_lost(&self) -> WorkerError {
+        WorkerError::LeaseLost {
+            partition: self.partition,
+        }
+    }
+
+    /// Resolves when the lease guard is revoked or lost; never without a guard.
+    async fn lease_changed(&self) {
+        revoked_or_lost(self.lease.guard.as_ref()).await;
+    }
+
+    /// Resolves when the lease guard is lost; never without a guard.
+    async fn lease_lost_event(&self) {
+        match &self.lease.guard {
+            Some(guard) => guard.lost().await,
+            None => std::future::pending().await,
+        }
+    }
+
     /// Backoff after the `attempt`-th consecutive transient infrastructure error.
     fn infra_delay(&mut self, attempt: u32) -> Duration {
         backoff(&INFRA_RETRY, attempt, self.jitter.next_unit())
@@ -1728,36 +1916,54 @@ impl PartitionWorker {
         backoff(&self.config.failure.retry, attempt, self.jitter.next_unit())
     }
 
-    /// Sleep `delay`, cut short by shutdown.
+    /// Sleep `delay`, cut short by shutdown or the loss of the lease guard (every retry loop
+    /// checks the guard before its next attempt).
     async fn sleep(&self, delay: Duration) {
         tokio::select! {
             () = self.shutdown.cancelled() => {}
+            () = self.lease_lost_event() => {}
+            () = tokio::time::sleep(delay) => {}
+        }
+    }
+
+    /// [`Self::sleep`] between ticks: also cut short by a revoke (the top of the loop stops).
+    async fn sleep_between_ticks(&self, delay: Duration) {
+        tokio::select! {
+            () = self.shutdown.cancelled() => {}
+            () = self.lease_changed() => {}
             () = tokio::time::sleep(delay) => {}
         }
     }
 
     /// Where this partition starts: the group's committed offset, or, for a group with none,
-    /// the log start, registered for it ([`LogStore::join`], D5). Retries backend errors with
-    /// backoff. `None` if shutdown fired first.
+    /// the log start, registered for it ([`LogStore::join`], D5). Leased, it claims the partition
+    /// instead ([`LogStore::claim`]: also records this lease's epoch, fencing every older owner).
+    /// Retries backend errors with backoff. `None` if shutdown fired first.
     async fn load_committed(&mut self) -> Result<Option<Offset>, WorkerError> {
         // A lease (re)load: whatever was known about the parked store is stale.
         self.nothing_parked_until = None;
         let mut attempt = 0;
         loop {
-            if self.shutdown.is_cancelled() {
+            if self.start_interrupted() {
                 return Ok(None);
             }
-            match self
-                .log
-                .join(&self.config.group, &self.config.lease, self.partition)
-                .await
-            {
+            let lease = self.lease()?;
+            let joined = if self.lease.guard.is_some() {
+                self.log
+                    .claim(&self.config.group, lease, self.partition)
+                    .await
+            } else {
+                self.log
+                    .join(&self.config.group, lease, self.partition)
+                    .await
+            };
+            match joined {
                 Ok(start) => return Ok(Some(start)),
                 Err(LogError::Backend(error)) => {
                     tracing::warn!(partition = self.partition, %error, "joining the consumer group failed, retrying");
                     attempt += 1;
                     let delay = self.infra_delay(attempt);
-                    self.sleep(delay).await;
+                    self.sleep_between_ticks(delay).await;
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -1771,19 +1977,105 @@ impl PartitionWorker {
         self.nothing_parked_until = None;
         let mut attempt = 0;
         loop {
-            if self.shutdown.is_cancelled() {
+            if self.start_interrupted() {
                 return Ok(None);
             }
+            self.guard_ok()?;
             match self.log.committed(&self.config.group, self.partition).await {
                 Ok(committed) => return Ok(Some(committed)),
                 Err(LogError::Backend(error)) => {
                     tracing::warn!(partition = self.partition, %error, "reading committed offset failed, retrying");
                     attempt += 1;
                     let delay = self.infra_delay(attempt);
-                    self.sleep(delay).await;
+                    self.sleep_between_ticks(delay).await;
                 }
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+}
+
+/// `call` raced against the loss of `guard`: `None` if the guard is lost first. The loss is
+/// polled first, so a holder whose deadline passed after its last guard check (a stall between
+/// the check and the call) never starts the call: no request leaves without a valid guard.
+pub(crate) async fn race_lost<T>(guard: &LeaseGuard, call: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = guard.lost() => None,
+        out = call => Some(out),
+    }
+}
+
+/// Resolves when `guard` is revoked or lost; never without a guard.
+async fn revoked_or_lost(guard: Option<&LeaseGuard>) {
+    match guard {
+        Some(guard) => tokio::select! {
+            () = guard.revoked() => {}
+            () = guard.lost() => {}
+        },
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod race_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use walle_core::cluster::{GuardClock, LeaseGuard, LeaseName, ManualClock};
+
+    use super::race_lost;
+
+    fn guard() -> (
+        walle_core::cluster::GuardControl,
+        LeaseGuard,
+        Arc<ManualClock>,
+    ) {
+        let clock = Arc::new(ManualClock::new());
+        let name = LeaseName::Partition {
+            pipeline: "p".into(),
+            partition: 0,
+        };
+        let dyn_clock: Arc<dyn GuardClock> = clock.clone();
+        let deadline = dyn_clock.now() + Duration::from_secs(10);
+        let (control, guard) = LeaseGuard::issue(name, 1, deadline, dyn_clock);
+        (control, guard, clock)
+    }
+
+    /// A call that would be ready at once is not even started once the deadline passed.
+    #[tokio::test]
+    async fn a_call_never_starts_once_the_deadline_passed() {
+        let (_control, guard, clock) = guard();
+        clock.advance(Duration::from_secs(11));
+        let started = AtomicBool::new(false);
+        let out = race_lost(&guard, async {
+            started.store(true, Ordering::SeqCst);
+            7
+        })
+        .await;
+        assert_eq!(out, None);
+        assert!(!started.load(Ordering::SeqCst), "the call was started");
+    }
+
+    /// With a valid guard the call runs as before.
+    #[tokio::test]
+    async fn a_valid_guard_lets_the_call_through() {
+        let (_control, guard, _clock) = guard();
+        assert_eq!(race_lost(&guard, async { 7 }).await, Some(7));
+    }
+
+    /// A guard marked lost stops the call too.
+    #[tokio::test]
+    async fn a_guard_marked_lost_stops_the_call() {
+        let (control, guard, _clock) = guard();
+        control.mark_lost();
+        let started = AtomicBool::new(false);
+        let out = race_lost(&guard, async {
+            started.store(true, Ordering::SeqCst);
+        })
+        .await;
+        assert_eq!(out, None);
+        assert!(!started.load(Ordering::SeqCst));
     }
 }

@@ -92,6 +92,7 @@ async fn app() -> Router {
                 error_info: Default::default(),
             }],
             1,
+            None,
         )
         .await
         .unwrap();
@@ -101,14 +102,17 @@ async fn app() -> Router {
         ComponentStatus {
             name: "reader:main".into(),
             ready: true,
+            role_state: None,
         },
         ComponentStatus {
             name: "worker:orders".into(),
             ready: true,
+            role_state: None,
         },
         ComponentStatus {
             name: "worker:audit-log".into(),
             ready: false,
+            role_state: None,
         },
     ];
     instances.heartbeat(&running).await.unwrap();

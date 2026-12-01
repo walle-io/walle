@@ -178,6 +178,7 @@ async fn registry() -> Arc<dyn InstanceRegistry> {
                 pipelines: PIPELINES.iter().map(|p| (*p).to_owned()).collect(),
                 blocked: None,
                 log: None,
+                cluster: None,
             },
         })
         .await

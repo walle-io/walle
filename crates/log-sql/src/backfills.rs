@@ -20,6 +20,7 @@ use walle_core::SourceId;
 use walle_core::backfill::{
     Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, NewBackfill,
 };
+use walle_core::log::WriterLease;
 
 use crate::postgres::migrate;
 
@@ -335,24 +336,66 @@ impl BackfillStore for PgBackfills {
         }
     }
 
-    async fn fail(&self, id: &str, error: &str) -> Result<Backfill, BackfillError> {
+    async fn fail(
+        &self,
+        id: &str,
+        error: &str,
+        fence: Option<&WriterLease>,
+    ) -> Result<Backfill, BackfillError> {
         let at = now();
-        let row = sqlx::query(concat!(
-            "UPDATE walle.backfills \
-             SET state = 'failed', error = $2, updated_at = $3, finished_at = $3 \
-             WHERE id = $1 AND state = ANY(ARRAY['pending', 'running']) \
-             RETURNING ",
-            columns!()
-        ))
-        .bind(id)
-        .bind(error)
-        .bind(at)
-        .fetch_optional(&self.pool)
-        .await
+        let row = match fence {
+            None => {
+                sqlx::query(concat!(
+                    "UPDATE walle.backfills \
+                     SET state = 'failed', error = $2, updated_at = $3, finished_at = $3 \
+                     WHERE id = $1 AND state = ANY(ARRAY['pending', 'running']) \
+                     RETURNING ",
+                    columns!()
+                ))
+                .bind(id)
+                .bind(error)
+                .bind(at)
+                .fetch_optional(&self.pool)
+                .await
+            }
+            Some(fence) => {
+                let epoch = i64::try_from(fence.epoch).map_err(|_| {
+                    BackfillError::Backend(format!("epoch {} exceeds i64", fence.epoch).into())
+                })?;
+                sqlx::query(concat!(
+                    "UPDATE walle.backfills \
+                     SET state = 'failed', error = $2, updated_at = $3, finished_at = $3 \
+                     WHERE id = $1 AND state = ANY(ARRAY['pending', 'running']) \
+                     AND COALESCE((SELECT epoch FROM walle.writer_epochs WHERE writer = $4), 0) \
+                         <= $5 \
+                     RETURNING ",
+                    columns!()
+                ))
+                .bind(id)
+                .bind(error)
+                .bind(at)
+                .bind(&fence.writer)
+                .bind(epoch)
+                .fetch_optional(&self.pool)
+                .await
+            }
+        }
         .map_err(backend)?;
         match row {
             Some(row) => backfill_row(&row),
-            None => Err(self.refused(id, BackfillState::Failed).await),
+            None => match (fence, self.refused(id, BackfillState::Failed).await) {
+                // Still Pending/Running: the fence refused it.
+                (Some(fence), BackfillError::InvalidTransition { from, .. })
+                    if !from.is_terminal() =>
+                {
+                    Err(BackfillError::Fenced {
+                        id: id.into(),
+                        writer: fence.writer.clone(),
+                        epoch: fence.epoch,
+                    })
+                }
+                (_, other) => Err(other),
+            },
         }
     }
 

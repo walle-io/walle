@@ -10,6 +10,7 @@ import configmap from "../../../../examples/k8s/configmap.yaml?raw";
 import deployment from "../../../../examples/k8s/deployment.yaml?raw";
 import secret from "../../../../examples/k8s/secret.example.yaml?raw";
 import service from "../../../../examples/k8s/service.yaml?raw";
+import distributed from "../../../../examples/k8s/distributed.yaml?raw";
 
 The repository holds example manifests in
 [`site/examples/k8s/`](https://github.com/walle-io/walle/tree/main/site/examples/k8s): one
@@ -90,17 +91,50 @@ Service, with an Ingress or a reverse proxy; walle can also serve TLS itself wit
 
 Every walle process runs the roles `--roles` names (default `all`): `reader`, `worker`,
 `backfiller`, `api` and `ui` (see [Architecture](/walle/concepts/architecture/#roles)). The
-example runs them all in one replica, which is the layout to start with.
+example above runs them all in one replica, which is the layout to start with.
 
 - **The API scales on its own.** `--roles=api` runs only the management API. It reads the system
   DB and never connects to a source, so it can run as a separate Deployment with several replicas
-  behind one Service. Each API process answers from the system DB, so every replica serves the
-  same status and operations. Give every replica the same `api.session.key` (a session made by one
-  is read by the others) and the same config; rate limits and live tail limits are per process.
-- **Readers and workers: start with one replica.** A replication slot allows one active reader,
-  and two processes for the same source must not run at the same time. Under `delivery: exactly_once`,
-  run at most one walle instance per pipeline (see
-  [Overlapping instances](/walle/sinks/kafka/#overlapping-instances-of-one-pipeline)). Start with
-  them in one Deployment with `replicas: 1` and `Recreate`.
+  behind one Service, in either mode. Each API process answers from the system DB, so every replica
+  serves the same status and operations. Give every replica the same `api.session.key` (a session
+  made by one is read by the others) and the same config; rate limits and live tail limits are per
+  process.
+- **Readers and workers scale in distributed mode.** With
+  [`cluster.mode: distributed`](/walle/concepts/scaling/) in the config, several reader processes
+  run at once: one leads each source and the others stand by. Worker processes divide each
+  pipeline's partitions, up to `log.partitions` workers. Without it, run one replica of each, with
+  `Recreate`: two processes for the same source must not run at the same time.
 - **Pool sizes.** Every process counts against the system DB's `max_connections`; see
-  [Tuning](/walle/operations/tuning/) for how many connections each role opens.
+  [Tuning](/walle/operations/tuning/#system-db-connections) for how many connections each role
+  opens.
+
+### A distributed layout
+
+`distributed.yaml` holds one ConfigMap with `cluster.mode: distributed` and three Deployments
+that mount it: `reader` ×2, `worker` ×2 and `api` ×2 (`--roles=api,ui`), with a Service for the
+API. It reuses the Secret above. Raise `worker` up to `log.partitions` replicas to spread
+delivery; scale `reader` for availability, not speed (one process leads a source). CI validates
+it with `kubeconform -strict` like the other manifests.
+
+<Code code={distributed} lang="yaml" title="distributed.yaml" />
+
+- **`RollingUpdate`.** Leases make an overlap safe, so these Deployments roll one pod at a time.
+  A pod that is stopped hands its leases back at once, and another process takes them within a
+  second or so. A pod that is killed costs one `lease_ttl` (see
+  [Failover times](/walle/concepts/scaling/#failover-times)).
+- **Grace period.** Keep `terminationGracePeriodSeconds` above
+  [`shutdown_timeout`](/walle/reference/configuration/#shutdown_timeout), so a stop finishes and
+  hands its leases back instead of being killed.
+- **Readiness.** `/readyz` is `200` for a standby reader, so a standby stays ready and a rolling
+  update is not stuck behind it. It does not tell you who leads: see
+  [Seeing the cluster](/walle/concepts/scaling/#seeing-the-cluster).
+- **Spread the readers.** The reader Deployment asks the scheduler to spread its pods over nodes
+  (`topologySpreadConstraints`, `ScheduleAnyway`), so one node failure does not take the leader
+  and its standby together.
+- **Migrations.** Processes that apply migrations take turns on one lock, so `auto` works with
+  several pods, but they wait for each other at start. To migrate once, run `walle migrate` as a
+  Job or an init container and set `WALLE_SYSTEM_DB_MIGRATIONS=verify` on the Deployments (see
+  [Migrations](/walle/operations/migrations/)). A Helm chart that does this is planned (see
+  [Helm](/walle/deployment/helm/)).
+- **Switching modes.** See
+  [Single to distributed, and back](/walle/operations/upgrades/#single-to-distributed-and-back).

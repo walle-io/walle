@@ -569,6 +569,7 @@ pipelines:
                 pipelines: vec!["gone".into()],
                 blocked: None,
                 log: None,
+                cluster: None,
             },
         };
         let forget_with = async |instances: Listed| {

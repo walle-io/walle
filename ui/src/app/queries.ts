@@ -22,6 +22,13 @@ export const instancesQuery = queryOptions({
   refetchInterval: 5000,
 });
 
+/** The cluster's members and leases (empty in single mode), polled every 5 s (D11). */
+export const clusterQuery = queryOptions({
+  queryKey: ["cluster"],
+  queryFn: async () => unwrap(await api.GET("/api/v1/cluster")),
+  refetchInterval: 5000,
+});
+
 /** One pipeline's full status, polled every 5 s (D20). A missing pipeline (404) is not retried. */
 export const pipelineQuery = (id: string) =>
   queryOptions({

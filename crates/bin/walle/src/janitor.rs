@@ -793,8 +793,12 @@ mod tests {
             self.inner.raise_floors(group, raises).await
         }
 
-        async fn record_skip(&self, discard: &Discard) -> Result<(), LogError> {
-            self.inner.record_skip(discard).await
+        async fn record_skip(
+            &self,
+            discard: &Discard,
+            fence: Option<&walle_core::parking::OwnerFence>,
+        ) -> Result<(), LogError> {
+            self.inner.record_skip(discard, fence).await
         }
 
         async fn discards(
@@ -891,6 +895,7 @@ mod tests {
                     pipelines: pipelines.iter().map(|p| (*p).to_owned()).collect(),
                     blocked: None,
                     log: None,
+                    cluster: None,
                 },
             });
         }

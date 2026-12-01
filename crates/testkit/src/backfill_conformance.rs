@@ -7,6 +7,7 @@ use walle_core::SourceId;
 use walle_core::backfill::{
     Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, NewBackfill,
 };
+use walle_core::log::WriterLease;
 
 fn new(source: &str, table: &str) -> NewBackfill {
     NewBackfill {
@@ -161,7 +162,7 @@ pub async fn transitions_follow_the_state_machine<S: BackfillStore>(make: impl A
         Err(BackfillError::NotFound(_))
     ));
     assert!(matches!(
-        store.fail("bf-0", "x").await,
+        store.fail("bf-0", "x", None).await,
         Err(BackfillError::NotFound(_))
     ));
     assert!(matches!(
@@ -223,7 +224,7 @@ pub async fn transitions_follow_the_state_machine<S: BackfillStore>(make: impl A
 
     // Pending → Failed and Running → Failed, recording the error.
     let e = store.create(new("s", "d")).await.unwrap();
-    let e = store.fail(&e.id, "no such table").await.unwrap();
+    let e = store.fail(&e.id, "no such table", None).await.unwrap();
     assert_eq!(e.state, BackfillState::Failed);
     assert_eq!(e.error.as_deref(), Some("no such table"));
     assert!(e.finished_at.is_some());
@@ -231,13 +232,13 @@ pub async fn transitions_follow_the_state_machine<S: BackfillStore>(make: impl A
 
     let f = store.create(new("s", "e")).await.unwrap();
     store.start(&f.id, None).await.unwrap();
-    let f = store.fail(&f.id, "boom").await.unwrap();
+    let f = store.fail(&f.id, "boom", None).await.unwrap();
     assert_eq!(f.state, BackfillState::Failed);
     assert_eq!(f.error.as_deref(), Some("boom"));
     assert_terminal(&store, &f.id, BackfillState::Failed).await;
 
     // A refused transition changes nothing, error text included.
-    let after = store.fail(&f.id, "other").await;
+    let after = store.fail(&f.id, "other", None).await;
     assert!(is_invalid(after, BackfillState::Failed));
     assert_eq!(
         store.get(&f.id).await.unwrap().unwrap().error.as_deref(),
@@ -251,7 +252,7 @@ async fn assert_terminal<S: BackfillStore>(store: &S, id: &str, state: BackfillS
     assert_eq!(before.state, state);
     assert!(is_invalid(store.start(id, Some(1)).await, state), "start");
     assert!(is_invalid(store.cancel(id).await, state), "cancel");
-    assert!(is_invalid(store.fail(id, "x").await, state), "fail");
+    assert!(is_invalid(store.fail(id, "x", None).await, state), "fail");
     assert!(
         is_invalid(store.note_error(id, "x").await, state),
         "note_error"
@@ -421,13 +422,67 @@ pub async fn note_error_records_until_the_next_chunk<S: BackfillStore>(make: imp
     assert_eq!(done.error, None, "a durable chunk clears it");
 
     store.note_error(&b.id, "again").await.unwrap();
-    let failed = store.fail(&b.id, "gave up").await.unwrap();
+    let failed = store.fail(&b.id, "gave up", None).await.unwrap();
     assert_eq!(failed.error.as_deref(), Some("gave up"));
     assert_terminal(&store, &b.id, BackfillState::Failed).await;
 
     assert!(matches!(
         store.note_error("bf-0", "x").await,
         Err(BackfillError::NotFound(_))
+    ));
+}
+
+/// A fenced `fail` (distributed mode) applies while the writer's recorded epoch is at most the
+/// fence's (absent counts as 0), and is refused with `Fenced`, changing nothing, once a newer
+/// epoch was recorded. `record(store, writer, epoch)` records an epoch as a reader's fence does.
+/// An unfenced `fail` stays unconditional.
+pub async fn fenced_fail_is_refused_once_a_newer_epoch_is_recorded<S: BackfillStore>(
+    make: impl AsyncFn() -> S,
+    record: impl AsyncFn(&S, &str, u64),
+) {
+    let fence = |epoch| WriterLease {
+        writer: "backfill:s".into(),
+        epoch,
+    };
+    let store = make().await;
+    // No epoch recorded yet: the fence passes.
+    let a = store.create(new("s", "a")).await.unwrap();
+    let failed = store.fail(&a.id, "boom", Some(&fence(5))).await.unwrap();
+    assert_eq!(failed.state, BackfillState::Failed);
+
+    record(&store, "backfill:s", 5).await;
+    let b = store.create(new("s", "b")).await.unwrap();
+    store.start(&b.id, None).await.unwrap();
+    // Equal epoch: the current leader.
+    let c = store.create(new("s", "c")).await.unwrap();
+    assert_eq!(
+        store.fail(&c.id, "x", Some(&fence(5))).await.unwrap().state,
+        BackfillState::Failed
+    );
+    // A stale leader's fence: refused, nothing changed.
+    let r = store.fail(&b.id, "stale", Some(&fence(4))).await;
+    assert!(
+        matches!(&r, Err(BackfillError::Fenced { id, writer, epoch: 4 }) if *id == b.id && writer == "backfill:s"),
+        "{r:?}"
+    );
+    let after = store.get(&b.id).await.unwrap().unwrap();
+    assert_eq!((after.state, after.error), (BackfillState::Running, None));
+    // Another writer's epoch does not fence this one.
+    record(&store, "backfill:other", 99).await;
+    let d = store.create(new("s", "d")).await.unwrap();
+    assert_eq!(
+        store.fail(&d.id, "y", Some(&fence(5))).await.unwrap().state,
+        BackfillState::Failed
+    );
+    // Unfenced: unconditional.
+    assert_eq!(
+        store.fail(&b.id, "operator", None).await.unwrap().state,
+        BackfillState::Failed
+    );
+    // A terminal backfill stays an invalid transition, fenced or not.
+    assert!(is_invalid(
+        store.fail(&b.id, "again", Some(&fence(4))).await,
+        BackfillState::Failed
     ));
 }
 

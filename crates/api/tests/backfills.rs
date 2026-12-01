@@ -207,7 +207,7 @@ async fn cancel_completed_409() {
     )
     .await;
     app.backfills.cancel("bf-1").await.unwrap();
-    app.backfills.fail("bf-2", "boom").await.unwrap();
+    app.backfills.fail("bf-2", "boom", None).await.unwrap();
     for id in ["bf-1", "bf-2"] {
         let reply = app
             .post(OPERATOR, &format!("/api/v1/backfills/{id}/cancel"), "{}")

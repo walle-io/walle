@@ -11,6 +11,7 @@ use futures::future::{BoxFuture, Shared};
 use tokio::sync::watch;
 
 use crate::Change;
+use crate::cluster::LeaseGuard;
 use crate::log::{LogError, LogStore, WriterLease};
 use crate::partition_for;
 use crate::retention::LimitKind;
@@ -42,6 +43,15 @@ pub trait Emitter: Send + Sync {
 
     /// Clear a failure. Only valid when every dispatched future has resolved.
     fn reset(&self);
+
+    /// Whether this emitter's writer still holds the lease it appends under: `None` when it
+    /// appends under no lease (`cluster.mode: single`), else the guard's validity. In distributed
+    /// mode a reader checks it right before a system-DB write a stale leader must not make, and
+    /// only `Some(true)` allows an action that exists in distributed mode only (terminating a
+    /// stale walsender), so single mode can never take it (see `LogEmitter::with_guard`).
+    fn holds_lease(&self) -> Option<bool> {
+        None
+    }
 }
 
 impl dyn Emitter {
@@ -116,6 +126,8 @@ pub struct LogEmitter {
     tails: Mutex<HashMap<u32, Tail>>,
     poisoned: Arc<AtomicBool>,
     gate: AppendGate,
+    /// The lease the writer appends under (distributed mode), checked before every append.
+    guard: Option<LeaseGuard>,
 }
 
 impl LogEmitter {
@@ -126,7 +138,20 @@ impl LogEmitter {
             tails: Mutex::default(),
             poisoned: Arc::default(),
             gate: AppendGate::open(),
+            guard: None,
         }
+    }
+
+    /// Run every append (fences included) only while `guard` is valid: one started after its
+    /// deadline, or after the coordinator marked it lost, fails with [`LogError::LeaseLost`]
+    /// without reaching the store, and poisons the emitter like any failed append, so nothing
+    /// later runs and the source acknowledges nothing past it. An append already in the store
+    /// when the guard expires is not interrupted: a newer leader's fence settles it (it commits
+    /// before the fence, or is `Fenced`). Distributed mode only.
+    #[must_use]
+    pub fn with_guard(mut self, guard: LeaseGuard) -> Self {
+        self.guard = Some(guard);
+        self
     }
 
     /// Hold every non-empty append while `gate` is closed. An append waiting at the gate keeps its
@@ -160,6 +185,7 @@ impl LogEmitter {
                 let log = Arc::clone(&self.log);
                 let poisoned = Arc::clone(&self.poisoned);
                 let mut gate = self.gate.clone();
+                let guard = self.guard.clone();
                 tokio::spawn(async move {
                     let previous_ok = match previous {
                         Some(previous) => previous.await.unwrap_or(false),
@@ -176,6 +202,17 @@ impl LogEmitter {
                             let _ = done.send(false);
                             return Err(Self::poisoned_error(&lease.writer));
                         }
+                    }
+                    if let Some(guard) = &guard
+                        && !guard.is_valid()
+                    {
+                        // Like a failed append: it poisons before its cell resolves.
+                        poisoned.store(true, Ordering::SeqCst);
+                        let _ = done.send(false);
+                        return Err(LogError::LeaseLost {
+                            writer: lease.writer.clone(),
+                            epoch: lease.epoch,
+                        });
                     }
                     // A panicking append fails like any other, so it poisons before its cell
                     // resolves.
@@ -275,6 +312,10 @@ impl Emitter for LogEmitter {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
         self.poisoned.store(false, Ordering::SeqCst);
+    }
+
+    fn holds_lease(&self) -> Option<bool> {
+        self.guard.as_ref().map(LeaseGuard::is_valid)
     }
 }
 
@@ -452,6 +493,15 @@ mod tests {
         }
 
         async fn join(
+            &self,
+            _: &ConsumerGroup,
+            _: &ConsumerLease,
+            _: u32,
+        ) -> Result<Offset, LogError> {
+            unimplemented!()
+        }
+
+        async fn claim(
             &self,
             _: &ConsumerGroup,
             _: &ConsumerLease,
@@ -828,6 +878,50 @@ mod tests {
                 ("backfill:s".to_owned(), 1, 0, 2),
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn append_after_the_guard_deadline_is_lease_lost_and_poisons() {
+        use crate::cluster::{LeaseName, TokioClock};
+        let log = Arc::new(TestLog::new(2));
+        let (_control, guard) = LeaseGuard::issue(
+            LeaseName::Reader {
+                source: "src".into(),
+            },
+            1,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Arc::new(TokioClock),
+        );
+        let emitter = LogEmitter::new(log.clone(), lease()).with_guard(guard);
+        assert_eq!(emitter.holds_lease(), Some(true));
+        emitter.dispatch(batch(1)).await.unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(emitter.holds_lease(), Some(false));
+        let before = log.appends().len();
+        let first = emitter.dispatch(batch(2));
+        let second = emitter.dispatch(batch(3));
+        assert!(
+            matches!(first.await, Err(LogError::LeaseLost { ref writer, epoch: 1 }) if writer == "reader:src"),
+        );
+        assert!(second.await.is_err());
+        // Nothing reached the store, fences neither; the emitter stays poisoned.
+        assert!(matches!(
+            emitter.fence(&["backfill:src"]).await,
+            Err(LogError::Poisoned { .. })
+        ));
+        assert_eq!(log.appends().len(), before, "{:?}", log.appends());
+        emitter.reset();
+        assert!(matches!(
+            emitter.fence(&["backfill:src"]).await,
+            Err(LogError::LeaseLost { .. })
+        ));
+        assert_eq!(log.appends().len(), before);
+    }
+
+    #[test]
+    fn emitter_without_a_guard_has_no_lease() {
+        let emitter = LogEmitter::new(Arc::new(TestLog::new(1)), lease());
+        assert_eq!(emitter.holds_lease(), None);
     }
 
     #[tokio::test]

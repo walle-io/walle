@@ -9,6 +9,7 @@ use std::time::Duration;
 use bytesize::ByteSize;
 use serde::{Deserialize, Deserializer};
 use walle_api::config::ApiConfig;
+use walle_core::cluster::ClusterMode;
 use walle_core::retention::{BacklogDiscard, BacklogLimits};
 use walle_core::sink::{DeliveryGuarantee, SinkRegistry};
 use walle_core::{Op, RouteField};
@@ -65,12 +66,101 @@ pub struct Config {
     /// variable `WALLE_SYSTEM_DB_MIGRATIONS` (set and non-empty) overrides it.
     #[serde(default)]
     pub system_db_migrations: SystemDbMigrations,
+    /// How walle processes sharing this system DB divide the work. Omitted: `mode: single`.
+    #[serde(default)]
+    pub cluster: Option<ClusterConfig>,
     /// The `${NAME}` values interpolated into this config, masked in its errors.
     #[serde(skip)]
     pub interpolated: Arc<Interpolated>,
     /// The literal session keys written in the file, masked like `interpolated`.
     #[serde(skip)]
     literal_keys: Arc<LiteralKeys>,
+}
+
+/// `cluster`: single or distributed mode and the lease timings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ClusterConfig {
+    /// `single`: every process runs what it is told, with no leases. `distributed`: processes
+    /// share the work through leases. All processes on one system DB must use the same mode;
+    /// a process refuses to start beside one in the other mode.
+    pub mode: ClusterMode,
+    /// How long a lease lasts without renewal (3s to 5min). A humantime duration. Used only in
+    /// `distributed` mode.
+    #[serde(
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
+    pub lease_ttl: Duration,
+    /// How often a holder renews its leases. `renew_interval * 3` must not exceed `lease_ttl`.
+    /// A humantime duration.
+    #[serde(
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
+    pub renew_interval: Duration,
+    /// How long before its lease expires a holder stops acting on it. Must be at least
+    /// `lease_ttl / 10`, and leave at least two renewals: `lease_ttl - safety_margin >= 2 *
+    /// renew_interval`. A humantime duration.
+    #[serde(
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
+    pub safety_margin: Duration,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            mode: ClusterMode::Single,
+            lease_ttl: Duration::from_secs(10),
+            renew_interval: Duration::from_secs(2),
+            safety_margin: Duration::from_secs(2),
+        }
+    }
+}
+
+impl ClusterConfig {
+    const MIN_LEASE_TTL: Duration = Duration::from_secs(3);
+    const MAX_LEASE_TTL: Duration = Duration::from_secs(300);
+
+    /// Names the offending field.
+    fn validate(&self) -> Result<(), String> {
+        if !(Self::MIN_LEASE_TTL..=Self::MAX_LEASE_TTL).contains(&self.lease_ttl) {
+            return Err("cluster.lease_ttl must be within 3s and 5min".into());
+        }
+        if self.renew_interval.is_zero() || self.renew_interval * 3 > self.lease_ttl {
+            return Err(
+                "cluster.renew_interval must be greater than 0 and at most a third of \
+                 cluster.lease_ttl"
+                    .into(),
+            );
+        }
+        // The margin absorbs the clock drift and pause a holder may have; a tenth of the ttl
+        // is the least that is meaningful.
+        if self.safety_margin * 10 < self.lease_ttl {
+            return Err(
+                "cluster.safety_margin must be at least a tenth of cluster.lease_ttl".into(),
+            );
+        }
+        // A guard lasts `lease_ttl - safety_margin` from each renewal's send: room for two
+        // renewals, so one failed or slow renewal does not fence a healthy holder.
+        if self
+            .lease_ttl
+            .checked_sub(self.safety_margin)
+            .is_none_or(|guard| guard < self.renew_interval * 2)
+        {
+            return Err(
+                "cluster.safety_margin must leave at least two renewals: cluster.lease_ttl - \
+                 cluster.safety_margin must be at least 2 * cluster.renew_interval"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// `system_db_migrations`: see [`Config::system_db_migrations`].
@@ -505,6 +595,13 @@ pub struct SourceConfig {
     /// starts with this set. Later starts (and later tables) copy nothing.
     #[serde(default)]
     pub initial_snapshot: bool,
+    /// `distributed` mode only (ignored in `single`): when this source's replication slot is
+    /// still held by a walsender of a previous reader that is no longer alive, terminate that
+    /// backend (`pg_terminate_backend`) so the new reader can take the slot at once, instead of
+    /// waiting for the source's TCP timeouts. The only action walle ever takes on a source
+    /// besides reading it.
+    #[serde(default = "SourceConfig::default_takeover_terminate")]
+    pub takeover_terminate: bool,
     /// How this source's backfills are paced. Omitted: all defaults.
     #[serde(default)]
     pub backfill: BackfillSettings,
@@ -584,6 +681,10 @@ impl BackfillSettings {
 }
 
 impl SourceConfig {
+    fn default_takeover_terminate() -> bool {
+        true
+    }
+
     /// The backfill manager's config: these knobs, the manager's own timings by default.
     pub fn backfill_config(&self) -> BackfillConfig {
         BackfillConfig {
@@ -1205,8 +1306,21 @@ impl Config {
         }
     }
 
+    /// The mode this config runs in; `single` when `cluster` is omitted.
+    pub fn cluster_mode(&self) -> ClusterMode {
+        self.cluster.map_or(ClusterMode::Single, |c| c.mode)
+    }
+
+    /// `cluster` with its defaults filled in.
+    pub fn cluster_settings(&self) -> ClusterConfig {
+        self.cluster.unwrap_or_default()
+    }
+
     fn validate(&self, registry: &SinkRegistry) -> Result<(), ConfigError> {
         let invalid = |msg: String| Err(ConfigError::Invalid(msg));
+        if let Some(why) = self.cluster.and_then(|c| c.validate().err()) {
+            return invalid(why);
+        }
         if self.log.partitions == 0 {
             return invalid("log.partitions must be greater than 0".into());
         }
@@ -1360,6 +1474,7 @@ impl std::fmt::Debug for Config {
             .field("shutdown_timeout", &self.shutdown_timeout)
             .field("system_db_pool", &self.system_db_pool)
             .field("system_db_migrations", &self.system_db_migrations)
+            .field("cluster", &self.cluster)
             .field("interpolated", &self.interpolated)
             .finish()
     }
@@ -1376,6 +1491,7 @@ impl std::fmt::Debug for SourceConfig {
             .field("batch_max_fill", &self.batch_max_fill)
             .field("max_in_flight_batches", &self.max_in_flight_batches)
             .field("initial_snapshot", &self.initial_snapshot)
+            .field("takeover_terminate", &self.takeover_terminate)
             .field("backfill", &self.backfill)
             .finish()
     }
@@ -2098,6 +2214,100 @@ pipelines:
         let yaml = format!("{MINIMAL}telemetry: {{ traces: {{ sample_ratio: 0.5 }} }}\n");
         let error = parse(&yaml).unwrap_err().to_string();
         assert!(error.contains("sample_ratio"), "{error}");
+    }
+
+    #[test]
+    fn cluster_defaults_to_single() {
+        let config = parse(MINIMAL).unwrap();
+        assert!(config.cluster.is_none());
+        assert_eq!(
+            config.cluster_mode(),
+            walle_core::cluster::ClusterMode::Single
+        );
+        let settings = config.cluster_settings();
+        assert_eq!(settings.lease_ttl, Duration::from_secs(10));
+        assert_eq!(settings.renew_interval, Duration::from_secs(2));
+        assert_eq!(settings.safety_margin, Duration::from_secs(2));
+        let config = parse(&format!("{MINIMAL}cluster: {{ mode: distributed }}\n")).unwrap();
+        assert_eq!(
+            config.cluster_mode(),
+            walle_core::cluster::ClusterMode::Distributed
+        );
+    }
+
+    #[test]
+    fn cluster_rejects_renew_interval_too_long() {
+        // 4s * 3 > 10s
+        let err = parse(&format!("{MINIMAL}cluster: {{ renew_interval: 4s }}\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cluster.renew_interval"), "{err}");
+        // 3s * 3 <= 10s is fine
+        parse(&format!("{MINIMAL}cluster: {{ renew_interval: 3s }}\n")).unwrap();
+    }
+
+    #[test]
+    fn cluster_rejects_safety_margin_too_large() {
+        // lease_ttl - safety_margin must be at least 2 * renew_interval = 4s.
+        for margin in ["7s", "10s", "11s"] {
+            let err = parse(&format!(
+                "{MINIMAL}cluster: {{ safety_margin: {margin} }}\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("cluster.safety_margin"), "{err}");
+            assert!(err.contains("two renewals"), "{err}");
+        }
+        parse(&format!("{MINIMAL}cluster: {{ safety_margin: 6s }}\n")).unwrap();
+    }
+
+    #[test]
+    fn cluster_rejects_safety_margin_too_small() {
+        // At least lease_ttl / 10 = 1s.
+        let err = parse(&format!("{MINIMAL}cluster: {{ safety_margin: 999ms }}\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("a tenth of cluster.lease_ttl"), "{err}");
+        parse(&format!("{MINIMAL}cluster: {{ safety_margin: 1s }}\n")).unwrap();
+        let err = parse(&format!(
+            "{MINIMAL}cluster: {{ lease_ttl: 60s, renew_interval: 5s, safety_margin: 5s }}\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("a tenth"), "{err}");
+        parse(&format!(
+            "{MINIMAL}cluster: {{ lease_ttl: 60s, renew_interval: 5s, safety_margin: 6s }}\n"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn cluster_rejects_lease_ttl_out_of_range() {
+        for ttl in ["2s", "6min"] {
+            let err = parse(&format!(
+                "{MINIMAL}cluster: {{ lease_ttl: {ttl}, renew_interval: 500ms, safety_margin: 0s }}\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("cluster.lease_ttl"), "{err}");
+        }
+    }
+
+    #[test]
+    fn cluster_rejects_unknown_mode_and_key() {
+        assert!(parse(&format!("{MINIMAL}cluster: {{ mode: ring }}\n")).is_err());
+        assert!(parse(&format!("{MINIMAL}cluster: {{ nope: 1 }}\n")).is_err());
+    }
+
+    #[test]
+    fn takeover_terminate_defaults_true() {
+        let config = parse(MINIMAL).unwrap();
+        assert!(config.sources[0].takeover_terminate);
+        let off = MINIMAL.replace(
+            "publication: pub",
+            "publication: pub, takeover_terminate: false",
+        );
+        assert!(!parse(&off).unwrap().sources[0].takeover_terminate);
     }
 
     #[test]

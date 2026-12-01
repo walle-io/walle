@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
 use serde_json::json;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use tokio::task::JoinHandle;
@@ -38,248 +37,12 @@ use walle_telemetry::testing::{MetricsCapture, Snapshot};
 use walle_telemetry::{MetricsEncoder, Telemetry};
 use walle_testkit::pg::PgContainer;
 use wiremock::matchers::method;
-use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+use wiremock::{Mock, MockServer};
 
-/// Upper bound for any single wait in these tests.
-const WAIT: Duration = Duration::from_secs(30);
+mod common;
+use common::*;
+
 const SOURCE_DB: &str = "src";
-
-#[derive(Deserialize)]
-struct Body {
-    version: u32,
-    changes: Vec<Element>,
-}
-
-/// A JSON object whose entries keep their wire order (a `serde_json::Map` may sort them).
-struct Ordered(Vec<(String, Value)>);
-
-impl<'de> Deserialize<'de> for Ordered {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = Ordered;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an object of tagged values")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Ordered, A::Error> {
-                let mut entries = Vec::new();
-                while let Some(entry) = map.next_entry::<String, Value>()? {
-                    entries.push(entry);
-                }
-                Ok(Ordered(entries))
-            }
-        }
-        d.deserialize_map(Visitor)
-    }
-}
-
-impl Ordered {
-    fn row(&self) -> Row {
-        Row(self.0.iter().map(|(_, v)| v.clone()).collect())
-    }
-
-    fn names(&self) -> Vec<String> {
-        self.0.iter().map(|(n, _)| n.clone()).collect()
-    }
-}
-
-/// One payload v1 element. Deliberately strict: an unknown field fails the decode.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Element {
-    idempotency_key: String,
-    source_id: walle_core::SourceId,
-    namespace: String,
-    table: String,
-    op: Op,
-    schema_version: u32,
-    key: Ordered,
-    before: Option<Ordered>,
-    after: Option<Ordered>,
-    changed: Option<Vec<String>>,
-    position: walle_core::Position,
-    txn: Option<walle_core::Txn>,
-    origin: walle_core::Origin,
-    message: Option<walle_core::LogicalMessage>,
-}
-
-/// A decoded webhook element: the change with positional rows (values in column order), and the
-/// column names the body gave its `after` row (its `key` row for a delete).
-struct Decoded {
-    change: Change,
-    names: Vec<String>,
-}
-
-/// Decodes a payload v1 element; its `idempotency_key` must match the key computed from the
-/// change, and `changed` must name columns of the row.
-fn decode_element(element: Element) -> Result<Decoded, String> {
-    let names = element
-        .after
-        .as_ref()
-        .or(element.before.as_ref())
-        .map_or_else(|| element.key.names(), Ordered::names);
-    let changed_cols = element
-        .changed
-        .as_ref()
-        .map(|changed| {
-            changed
-                .iter()
-                .map(|n| {
-                    names
-                        .iter()
-                        .position(|x| x == n)
-                        .and_then(|i| u16::try_from(i).ok())
-                        .ok_or_else(|| format!("changed column {n} not in {names:?}"))
-                })
-                .collect::<Result<Vec<u16>, String>>()
-        })
-        .transpose()?;
-    let change = Change {
-        source_id: element.source_id,
-        namespace: element.namespace,
-        table: element.table,
-        op: element.op,
-        key: element.key.row(),
-        before: element.before.as_ref().map(Ordered::row),
-        after: element.after.as_ref().map(Ordered::row),
-        changed_cols,
-        schema_version: element.schema_version,
-        position: element.position,
-        txn: element.txn,
-        origin: element.origin,
-        message: element.message,
-        schema: None,
-        trace: None,
-        route: None,
-    };
-    let expected: String = change
-        .idempotency_key()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    if element.idempotency_key != expected {
-        return Err(format!(
-            "idempotency_key {} != {expected}",
-            element.idempotency_key
-        ));
-    }
-    Ok(Decoded { change, names })
-}
-
-/// What the receiver has seen, in arrival order.
-#[derive(Default)]
-struct Received {
-    /// Changes of accepted batches.
-    changes: Mutex<Vec<Change>>,
-    /// Changes of every decodable batch, accepted or rejected by the [`Verdict`].
-    attempted: Mutex<Vec<Change>>,
-    /// The column names of the first delivery of each change, by idempotency key.
-    names: Mutex<HashMap<[u8; 16], Vec<String>>>,
-    /// Requests answered with 503 because of the simulated outage.
-    rejected: AtomicUsize,
-    /// When the first request arrived (the outage window starts there).
-    first_request: Mutex<Option<Instant>>,
-}
-
-impl Received {
-    fn snapshot(&self) -> Vec<Change> {
-        self.changes.lock().unwrap().clone()
-    }
-
-    /// The column names the body gave `change`'s row.
-    fn names_of(&self, change: &Change) -> Vec<String> {
-        self.names
-            .lock()
-            .unwrap()
-            .get(&change.idempotency_key())
-            .cloned()
-            .expect("change was delivered")
-    }
-
-    fn attempted(&self) -> Vec<Change> {
-        self.attempted.lock().unwrap().clone()
-    }
-}
-
-/// How the receiver answers a decoded batch: `None` accepts it, `Some(status)` rejects the whole
-/// batch with that status.
-type Verdict = Arc<dyn Fn(&[Change]) -> Option<u16> + Send + Sync>;
-
-/// A verdict rejecting, with `status`, every batch holding a change of int key `key` while
-/// `failing` is set.
-fn reject_key(key: i64, status: u16, failing: &Arc<AtomicBool>) -> Verdict {
-    let failing = Arc::clone(failing);
-    Arc::new(move |changes| {
-        (failing.load(Ordering::SeqCst) && changes.iter().any(|c| int_key(c) == key))
-            .then_some(status)
-    })
-}
-
-/// Records every accepted batch; during the outage window answers 503 without recording, and
-/// rejects the batches its verdict refuses (recording them as attempted only).
-struct Recorder {
-    received: Arc<Received>,
-    outage: Option<Duration>,
-    verdict: Option<Verdict>,
-    /// Hold every accepted answer this long (after recording the request).
-    delay: Option<Duration>,
-}
-
-impl Respond for Recorder {
-    fn respond(&self, request: &Request) -> ResponseTemplate {
-        if let Some(outage) = self.outage {
-            let first = *self
-                .received
-                .first_request
-                .lock()
-                .unwrap()
-                .get_or_insert_with(Instant::now);
-            if first.elapsed() < outage {
-                self.received.rejected.fetch_add(1, Ordering::SeqCst);
-                return ResponseTemplate::new(503);
-            }
-        }
-        let decoded: Result<Vec<Decoded>, String> = serde_json::from_slice::<Body>(&request.body)
-            .map_err(|e| e.to_string())
-            .and_then(|body| {
-                if body.version != 1 {
-                    return Err(format!("payload version {}", body.version));
-                }
-                body.changes.into_iter().map(decode_element).collect()
-            });
-        match decoded {
-            Ok(decoded) => {
-                let mut names = self.received.names.lock().unwrap();
-                for d in &decoded {
-                    names
-                        .entry(d.change.idempotency_key())
-                        .or_insert_with(|| d.names.clone());
-                }
-                drop(names);
-                let changes: Vec<Change> = decoded.into_iter().map(|d| d.change).collect();
-                self.received
-                    .attempted
-                    .lock()
-                    .unwrap()
-                    .extend(changes.iter().cloned());
-                if let Some(status) = self.verdict.as_ref().and_then(|v| v(&changes)) {
-                    return ResponseTemplate::new(status);
-                }
-                self.received.changes.lock().unwrap().extend(changes);
-                match self.delay {
-                    Some(delay) => ResponseTemplate::new(200).set_delay(delay),
-                    None => ResponseTemplate::new(200),
-                }
-            }
-            // A 4xx is fatal to the sink: the worker parks the change as dead, so the test never
-            // sees it and fails waiting for it.
-            Err(e) => ResponseTemplate::new(400).set_body_string(format!("undecodable body: {e}")),
-        }
-    }
-}
 
 /// Pipeline id in every harness config.
 const PIPELINE: &str = "hook";
@@ -724,60 +487,6 @@ impl Running {
     }
 }
 
-/// Logs from `run` when `WALLE_LOG` is set (tracing EnvFilter syntax), e.g. `WALLE_LOG=debug`.
-fn init_tracing() {
-    if let Ok(filter) = std::env::var("WALLE_LOG") {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
-            .with_test_writer()
-            .try_init();
-    }
-}
-
-async fn exec(url: &str, sql: &str) {
-    let mut conn = PgConnection::connect(url).await.expect("connect");
-    sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
-        .execute(&mut conn)
-        .await
-        .unwrap_or_else(|e| panic!("{sql}: {e}"));
-}
-
-/// First delivery of each change (by idempotency key), in arrival order.
-fn distinct(changes: &[Change]) -> Vec<&Change> {
-    let mut seen = HashSet::new();
-    changes
-        .iter()
-        .filter(|c| seen.insert(c.idempotency_key()))
-        .collect()
-}
-
-/// Per group key, positions strictly increase in arrival order once duplicates are dropped.
-fn assert_per_key_order(changes: &[Change]) {
-    let mut last: HashMap<_, (u64, u64)> = HashMap::new();
-    for change in distinct(changes) {
-        let position = change.position.as_postgres().expect("postgres position");
-        if let Some(previous) = last.insert(change.group_key(), position) {
-            assert!(
-                position > previous,
-                "key {:?}: position {position:?} delivered after {previous:?}",
-                change.key
-            );
-        }
-    }
-}
-
-/// The integer primary key of a change on a single-int-key table.
-fn int_key(change: &Change) -> i64 {
-    match change.key.0.as_slice() {
-        [Value::Int(id)] => *id,
-        other => panic!("unexpected key {other:?}"),
-    }
-}
-
-fn ids_seen(changes: &[Change]) -> HashSet<i64> {
-    changes.iter().map(int_key).collect()
-}
-
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_insert_update_delete_in_order() {
@@ -967,7 +676,7 @@ async fn e2e_auto_migrates_on_start() {
     );
     let out = String::from_utf8(out).expect("utf-8 output");
     assert!(
-        out.starts_with("walle: up to date (15)\netl: up to date ("),
+        out.starts_with("walle: up to date (16)\netl: up to date ("),
         "{out}"
     );
 }
@@ -2050,20 +1759,6 @@ async fn e2e_reader_replay_does_not_duplicate_log() {
     assert_histories(&logged, KEYS, ROUNDS);
 }
 
-/// Every change in the log, partition by partition, in offset order.
-async fn read_log(sys: &mut PgConnection) -> Vec<Change> {
-    let payloads: Vec<Vec<u8>> = sqlx::query_scalar(
-        "select payload from walle.log_batches order by partition, start_offset",
-    )
-    .fetch_all(sys)
-    .await
-    .expect("read log");
-    payloads
-        .iter()
-        .flat_map(|p| serde_json::from_slice::<Vec<Change>>(p).expect("decode log batch"))
-        .collect()
-}
-
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_discard_old_tombstones() {
@@ -2471,27 +2166,6 @@ async fn resume_pipeline(api: &str, pipeline: &str) {
     let url = format!("{api}/api/v1/pipelines/{pipeline}/resume");
     let (status, body) = api_post(&url, "{}").await;
     assert_eq!(status, 200, "{body}");
-}
-
-/// Every retained log entry: `(partition, offset, change)`, by partition then offset.
-async fn read_log_entries(sys: &mut PgConnection) -> Vec<(u32, u64, Change)> {
-    let rows: Vec<(i32, i64, Vec<u8>)> = sqlx::query_as(
-        "select partition, start_offset, payload from walle.log_batches \
-         order by partition, start_offset",
-    )
-    .fetch_all(sys)
-    .await
-    .expect("read log");
-    rows.into_iter()
-        .flat_map(|(p, start, payload)| {
-            let changes: Vec<Change> = serde_json::from_slice(&payload).expect("decode batch");
-            let (p, start) = (u32::try_from(p).unwrap(), u64::try_from(start).unwrap());
-            changes
-                .into_iter()
-                .zip(start..)
-                .map(move |(c, o)| (p, o, c))
-        })
-        .collect()
 }
 
 /// [`PIPELINE`]'s discards of `kind`: `(partition, from, to, entries)`, in record order.
@@ -6047,173 +5721,6 @@ pipelines:
 
 // ---- The real binary: signals, the shutdown deadline, exit codes ----
 
-/// A spawned `walle` process; killed on drop so a failing test leaves nothing behind, and its
-/// output (kept in a file) is printed when the test fails.
-struct Proc {
-    child: std::process::Child,
-    /// The admin listener's bound address, read from the process's log once known.
-    admin: Option<String>,
-    config_path: std::path::PathBuf,
-    log_path: std::path::PathBuf,
-}
-
-impl Proc {
-    /// Spawn the binary on `yaml` plus an admin listener on loopback port 0 and
-    /// `shutdown_timeout`, logging JSON so the bound address can be read back.
-    fn spawn(yaml: &str, shutdown_timeout: &str) -> Proc {
-        // Unique per spawn: parallel tests may read the clock within its resolution.
-        static SPAWNED: AtomicUsize = AtomicUsize::new(0);
-        let n = SPAWNED.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir().join(format!("walle-e2e-{}-{n}", std::process::id()));
-        let config_path = base.with_extension("yaml");
-        let log_path = base.with_extension("log");
-        std::fs::write(
-            &config_path,
-            format!(
-                "{yaml}\nadmin: {{ listen: \"127.0.0.1:0\" }}\nshutdown_timeout: {shutdown_timeout}\n"
-            ),
-        )
-        .expect("write config");
-        let log = std::fs::File::create(&log_path).expect("create log file");
-        let child = std::process::Command::new(env!("CARGO_BIN_EXE_walle"))
-            .arg("--config")
-            .arg(&config_path)
-            .args(["--log-format", "json"])
-            .stdout(log.try_clone().expect("clone log file"))
-            .stderr(log)
-            .spawn()
-            .expect("spawn walle");
-        Proc {
-            child,
-            admin: None,
-            config_path,
-            log_path,
-        }
-    }
-
-    fn signal(&self, name: &str) {
-        let status = std::process::Command::new("kill")
-            .args([format!("-{name}"), self.child.id().to_string()])
-            .status()
-            .expect("run kill");
-        assert!(status.success(), "kill -{name} failed");
-    }
-
-    /// The address from this process's "admin listener up" log line, once it is written.
-    fn admin_from_log(&self) -> Option<String> {
-        let log = std::fs::read_to_string(&self.log_path).ok()?;
-        log.lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|entry| entry["fields"]["message"] == "admin listener up")
-            .and_then(|entry| entry["fields"]["addr"].as_str().map(str::to_owned))
-    }
-
-    /// `/readyz` status and body, or `None` when the address is not known yet or the
-    /// connection fails.
-    async fn readyz_report(&self) -> Option<(u16, serde_json::Value)> {
-        let admin = self.admin.as_ref()?;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()
-            .expect("client");
-        let response = client
-            .get(format!("http://{admin}/readyz"))
-            .send()
-            .await
-            .ok()?;
-        let status = response.status().as_u16();
-        let body = response.json().await.unwrap_or(serde_json::Value::Null);
-        Some((status, body))
-    }
-
-    /// `/readyz` status, or `None` when the connection fails.
-    async fn readyz(&self) -> Option<u16> {
-        self.readyz_report().await.map(|(status, _)| status)
-    }
-
-    /// Wait for this process's `/readyz` to answer 200 with a report naming `reader:<source>`.
-    async fn wait_ready(&mut self, source: &str) {
-        let reader = format!("reader:{source}");
-        let deadline = Instant::now() + WAIT;
-        loop {
-            assert!(
-                self.child.try_wait().expect("try_wait").is_none(),
-                "walle exited before it was ready"
-            );
-            if self.admin.is_none() {
-                self.admin = self.admin_from_log();
-            }
-            if let Some((200, report)) = self.readyz_report().await {
-                let names: Vec<&str> = report["components"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|c| c["name"].as_str())
-                    .collect();
-                assert!(
-                    names.contains(&reader.as_str()),
-                    "a ready /readyz without {reader}: {report}"
-                );
-                return;
-            }
-            assert!(Instant::now() < deadline, "walle never became ready");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    /// The exit code, once the process has exited within `within`.
-    async fn exit_code(&mut self, within: Duration) -> Option<i32> {
-        let deadline = Instant::now() + within;
-        loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                return status.code();
-            }
-            assert!(
-                Instant::now() < deadline,
-                "walle still running after {within:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-}
-
-impl Drop for Proc {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if std::thread::panicking() {
-            let log = std::fs::read_to_string(&self.log_path).unwrap_or_default();
-            eprintln!(
-                "---- walle output ({}) ----\n{log}",
-                self.log_path.display()
-            );
-        }
-        let _ = std::fs::remove_file(&self.config_path);
-        let _ = std::fs::remove_file(&self.log_path);
-    }
-}
-
-/// Wait until the receiver holds `n` accepted or attempted changes.
-async fn wait_received(received: &Received, n: usize, attempted: bool) {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let seen = if attempted {
-            received.attempted().len()
-        } else {
-            received.snapshot().len()
-        };
-        if seen >= n {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "receiver saw {seen} of {n} changes"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_sigterm_exits_cleanly() {
@@ -6338,4 +5845,326 @@ async fn e2e_operator_command_refuses_pending_migrations() {
             .await
             .expect("query");
     assert_eq!(schemas, 0, "an operator command migrated the system DB");
+}
+
+// ---- Cluster mode guard (single and distributed processes never mix) ----
+
+/// How long a refused start waits for the other mode's instance (`STALE_AFTER + 5 s`), plus slack.
+const MODE_GUARD_WAIT: Duration = Duration::from_secs(50);
+
+/// `yaml` with `cluster.mode` set.
+fn in_mode(yaml: &str, mode: &str) -> String {
+    format!("{yaml}\ncluster: {{ mode: {mode} }}\n")
+}
+
+/// A refused start exits 1 and names the instance that blocks it and the way out.
+fn assert_refused(walle: &Proc, ours: &str, theirs: &str) {
+    let log = walle.output();
+    assert!(
+        log.contains(&format!("cannot start in {ours} mode"))
+            && log.contains(&format!("runs in {theirs} mode"))
+            && log.contains("stop it first"),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn distributed_refuses_to_start_beside_single() {
+    let h = Harness::new(ITEMS_DDL, None).await;
+    let mut single = Proc::spawn(&h.yaml, "25s");
+    single.wait_ready("e2e").await;
+
+    let mut distributed = Proc::spawn(&in_mode(&h.yaml, "distributed"), "25s");
+    assert_eq!(distributed.exit_code(MODE_GUARD_WAIT).await, Some(1));
+    assert_refused(&distributed, "distributed", "single");
+    assert!(
+        single.running(),
+        "the refused start disturbed the running one"
+    );
+    single.signal("TERM");
+    assert_eq!(single.exit_code(WAIT).await, Some(0));
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn single_refuses_to_start_beside_distributed() {
+    let h = Harness::new(ITEMS_DDL, None).await;
+    let mut distributed = Proc::spawn(&in_mode(&h.yaml, "distributed"), "25s");
+    distributed.wait_ready("e2e").await;
+
+    let mut single = Proc::spawn(&h.yaml, "25s");
+    assert_eq!(single.exit_code(MODE_GUARD_WAIT).await, Some(1));
+    assert_refused(&single, "single", "distributed");
+    assert!(
+        distributed.running(),
+        "the refused start disturbed the running one"
+    );
+    distributed.terminate().await;
+}
+
+/// Two processes of different modes starting together: the registration lock lets exactly one
+/// pass, the other refuses.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn simultaneous_starts_in_both_modes_one_refuses() {
+    let h = Harness::new(ITEMS_DDL, None).await;
+    let mut procs = [
+        Proc::spawn(&h.yaml, "25s"),
+        Proc::spawn(&in_mode(&h.yaml, "distributed"), "25s"),
+    ];
+    let deadline = Instant::now() + MODE_GUARD_WAIT;
+    let loser = loop {
+        if let Some(i) = (0..2).find(|&i| !procs[i].running()) {
+            break i;
+        }
+        assert!(Instant::now() < deadline, "neither process refused");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let winner = 1 - loser;
+    assert_eq!(procs[loser].exit_code(WAIT).await, Some(1));
+    let (ours, theirs) = if loser == 0 {
+        ("single", "distributed")
+    } else {
+        ("distributed", "single")
+    };
+    assert_refused(&procs[loser], ours, theirs);
+    assert!(procs[winner].running(), "both processes stopped");
+    procs[winner].wait_ready("e2e").await;
+    procs[winner].signal("TERM");
+    assert_eq!(procs[winner].exit_code(WAIT).await, Some(0));
+}
+
+/// A single instance killed without a clean shutdown leaves its row until it goes stale: a
+/// distributed start waits for that instead of failing, then starts.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn crashed_single_instance_delays_distributed_start_until_stale() {
+    let h = Harness::new(ITEMS_DDL, None).await;
+    let mut single = Proc::spawn(&h.yaml, "25s");
+    single.wait_ready("e2e").await;
+    single.child.kill().expect("kill -9");
+    let killed = Instant::now();
+    single.exit_code(WAIT).await;
+    h.wait_for_inactive_slot().await;
+
+    let mut distributed = Proc::spawn(&in_mode(&h.yaml, "distributed"), "25s");
+    // Still waiting, not failed, well before the row can be 30 s old.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(distributed.running(), "{}", distributed.output());
+    assert!(
+        distributed.output().contains("waiting for it to stop"),
+        "{}",
+        distributed.output()
+    );
+    // Then it starts, no earlier than the row going stale (last written at most 5 s before the
+    // kill, stale after 30 s).
+    let deadline = Instant::now() + MODE_GUARD_WAIT;
+    loop {
+        assert!(distributed.running(), "{}", distributed.output());
+        if distributed.admin.is_none() {
+            distributed.admin = distributed.admin_from_log();
+        }
+        if distributed.readyz().await == Some(200) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "distributed never started");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        killed.elapsed() >= Duration::from_secs(20),
+        "started after only {:?}",
+        killed.elapsed()
+    );
+    distributed.terminate().await;
+}
+
+// ---- Distributed mode wiring (leases, members, `walle cluster status`) ----
+
+/// `(name, holder, epoch)` of every row of `walle.leases`, by name.
+async fn lease_rows(sys: &str) -> Vec<(String, Option<String>, i64)> {
+    let mut conn = PgConnection::connect(sys).await.expect("connect sys");
+    sqlx::query_as("SELECT name, holder::text, epoch FROM walle.leases ORDER BY name")
+        .fetch_all(&mut conn)
+        .await
+        .expect("read leases")
+}
+
+/// `(scope, member)` of every row of `walle.members`, by scope.
+async fn member_rows(sys: &str) -> Vec<(String, String)> {
+    let mut conn = PgConnection::connect(sys).await.expect("connect sys");
+    sqlx::query_as("SELECT scope, member::text FROM walle.members ORDER BY scope, member")
+        .fetch_all(&mut conn)
+        .await
+        .expect("read members")
+}
+
+/// The lease names held by anyone, once `want` of them are held (within [`WAIT`]).
+async fn wait_held(sys: &str, want: usize) -> Vec<(String, Option<String>, i64)> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let rows = lease_rows(sys).await;
+        if rows
+            .iter()
+            .filter(|(_, holder, _)| holder.is_some())
+            .count()
+            >= want
+        {
+            return rows;
+        }
+        assert!(Instant::now() < deadline, "leases never held: {rows:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Inserts, updates and deletes 20 keys of `items` and waits for all of it.
+async fn deliver_items(h: &Harness) {
+    exec(
+        &h.src,
+        "insert into items select g, 0 from generate_series(1, 20) g",
+    )
+    .await;
+    exec(&h.src, "update items set v = 1").await;
+    exec(&h.src, "delete from items where id <= 5").await;
+    wait_received(&h.received, 45, false).await;
+    let changes = h.received.snapshot();
+    assert_per_key_order(&changes);
+    let ops: Vec<Op> = distinct(&changes).iter().map(|c| c.op).collect();
+    assert_eq!(ops.iter().filter(|op| **op == Op::Insert).count(), 20);
+    assert_eq!(ops.iter().filter(|op| **op == Op::Update).count(), 20);
+    assert_eq!(ops.iter().filter(|op| **op == Op::Delete).count(), 5);
+}
+
+/// A `single` process (`--roles=all`, no `cluster` block) never writes a lease or member row.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn single_mode_writes_no_cluster_rows() {
+    let h = Harness::new(ITEMS_DDL, None).await;
+    let mut walle = Proc::spawn(&h.yaml, "25s");
+    walle.wait_ready("e2e").await;
+    deliver_items(&h).await;
+    assert_eq!(lease_rows(&h.sys).await, vec![]);
+    assert_eq!(member_rows(&h.sys).await, vec![]);
+    walle.signal("TERM");
+    assert_eq!(walle.exit_code(WAIT).await, Some(0));
+    assert_eq!(lease_rows(&h.sys).await, vec![]);
+    assert_eq!(member_rows(&h.sys).await, vec![]);
+}
+
+/// One `distributed` process with every role leads its source and holds every partition, and
+/// delivers what `single` delivers.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn distributed_all_roles_single_process_delivers() {
+    let h = Harness::new(ITEMS_DDL, None).await;
+    let mut walle = Proc::spawn(&in_mode(&h.yaml, "distributed"), "25s");
+    walle.wait_ready("e2e").await;
+    let leases = wait_held(&h.sys, 5).await;
+    let names: Vec<&str> = leases.iter().map(|(name, _, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "partition:hook:0",
+            "partition:hook:1",
+            "partition:hook:2",
+            "partition:hook:3",
+            "reader:e2e"
+        ]
+    );
+    let holders: BTreeSet<&Option<String>> = leases.iter().map(|(_, h, _)| h).collect();
+    assert_eq!(holders.len(), 1, "one member holds everything: {leases:?}");
+    let scopes: Vec<String> = member_rows(&h.sys)
+        .await
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+    assert_eq!(scopes, ["readers", "workers:hook"]);
+    // `/readyz` is 200 for a standby too (D6), and the reader lease is taken before the slot
+    // exists: changes made before the leader streams would never reach the slot.
+    walle.wait_role("e2e", WAIT, ReaderRole::leads).await;
+    deliver_items(&h).await;
+    walle.terminate().await;
+}
+
+/// `walle cluster status --json` lists the members of each scope and every lease with its
+/// holder's hostname, epoch, age and expiry.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn cluster_status_lists_leases_json() {
+    let h = Harness::new(ITEMS_DDL, None).await;
+    let yaml = in_mode(&h.yaml, "distributed");
+    let mut walle = Proc::spawn(&yaml, "25s");
+    walle.wait_ready("e2e").await;
+    wait_held(&h.sys, 5).await;
+
+    let config_path = std::env::temp_dir().join(format!(
+        "walle-e2e-{}-cluster-status.yaml",
+        std::process::id()
+    ));
+    std::fs::write(&config_path, &yaml).expect("write config");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_walle"))
+        .arg("--config")
+        .arg(&config_path)
+        .args(["cluster", "status", "--json"])
+        .output()
+        .expect("run walle cluster status");
+    let _ = std::fs::remove_file(&config_path);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let status: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {stderr}"));
+
+    let instances = status["instances"].as_array().expect("instances");
+    assert_eq!(instances.len(), 1, "{status}");
+    assert_eq!(instances[0]["mode"], "distributed", "{status}");
+    let hostname = instances[0]["hostname"].as_str().expect("hostname");
+    let id = instances[0]["id"].as_str().expect("id");
+
+    let scopes: Vec<&str> = status["members"]
+        .as_array()
+        .expect("members")
+        .iter()
+        .map(|m| m["scope"].as_str().expect("scope"))
+        .collect();
+    assert_eq!(scopes, ["readers", "workers:hook"], "{status}");
+
+    let leases = status["leases"].as_array().expect("leases");
+    assert_eq!(leases.len(), 5, "{status}");
+    for lease in leases {
+        assert_eq!(lease["holder"], id, "{status}");
+        assert_eq!(lease["holder_hostname"], hostname, "{status}");
+        assert!(lease["epoch"].as_u64().is_some_and(|e| e > 0), "{status}");
+        assert!(
+            lease["age_secs"].as_f64().is_some_and(|a| a >= 0.0),
+            "{status}"
+        );
+        assert!(
+            lease["expires_in_secs"].as_f64().is_some_and(|e| e > 0.0),
+            "{status}"
+        );
+    }
+    assert_eq!(status["warnings"], serde_json::json!([]), "{status}");
+
+    walle.terminate().await;
+}
+
+/// A clean stop releases every lease and removes the process from every scope.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn clean_stop_leaves_no_members() {
+    let h = Harness::new(ITEMS_DDL, None).await;
+    let mut walle = Proc::spawn(&in_mode(&h.yaml, "distributed"), "25s");
+    walle.wait_ready("e2e").await;
+    wait_held(&h.sys, 5).await;
+    assert_eq!(member_rows(&h.sys).await.len(), 2);
+    walle.signal("TERM");
+    // Well under the coordinator's drain (4/5 of 25 s): every lease was handed back at once.
+    assert_eq!(walle.exit_code(Duration::from_secs(5)).await, Some(0));
+    assert_eq!(member_rows(&h.sys).await, vec![]);
+    let leases = lease_rows(&h.sys).await;
+    assert_eq!(leases.len(), 5, "the rows (and their epochs) stay");
+    assert!(
+        leases.iter().all(|(_, holder, _)| holder.is_none()),
+        "{leases:?}"
+    );
 }

@@ -187,16 +187,19 @@ async fn pipeline_status_reports_backlog_and_limits() {
     let (app, log) = app(Some(Duration::from_secs(60)), false).await;
     // What a worker skipped counts, what the janitor raised does not.
     for (kind, entries) in [(DiscardKind::Skipped, 3), (DiscardKind::FloorRaised, 4)] {
-        log.record_skip(&Discard {
-            pipeline: "audit-log".into(),
-            partition: 1,
-            from: Offset(0),
-            to: Offset(entries),
-            entries,
-            kind,
-            reason: LimitKind::Age,
-            at: 0,
-        })
+        log.record_skip(
+            &Discard {
+                pipeline: "audit-log".into(),
+                partition: 1,
+                from: Offset(0),
+                to: Offset(entries),
+                entries,
+                kind,
+                reason: LimitKind::Age,
+                at: 0,
+            },
+            None,
+        )
         .await
         .unwrap();
     }
@@ -317,16 +320,19 @@ async fn log_status_has_no_forget_time_without_a_grace_and_no_block_when_free() 
 async fn discards_page_by_seq() {
     let (app, log) = app(None, false).await;
     for n in 0..3u64 {
-        log.record_skip(&Discard {
-            pipeline: "orders".into(),
-            partition: 1,
-            from: Offset(n * 2),
-            to: Offset(n * 2 + 2),
-            entries: 2,
-            kind: DiscardKind::Skipped,
-            reason: LimitKind::Bytes,
-            at: 0,
-        })
+        log.record_skip(
+            &Discard {
+                pipeline: "orders".into(),
+                partition: 1,
+                from: Offset(n * 2),
+                to: Offset(n * 2 + 2),
+                entries: 2,
+                kind: DiscardKind::Skipped,
+                reason: LimitKind::Bytes,
+                at: 0,
+            },
+            None,
+        )
         .await
         .unwrap();
     }

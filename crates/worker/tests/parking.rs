@@ -15,16 +15,16 @@ use walle_core::log::{
     WriterLease,
 };
 use walle_core::parking::{
-    Blocking, ErrorInfo, ErrorKind, NewParked, ParkError, Parked, ParkedFilter, ParkedId,
-    ParkedStats, ParkedStatus, ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
+    Blocking, ErrorInfo, ErrorKind, NewParked, OwnerFence, ParkError, Parked, ParkedFilter,
+    ParkedId, ParkedStats, ParkedStatus, ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
 };
 use walle_core::schema::SchemaRegistry as _;
 use walle_core::sink::{BatchOutcome, DeliveryGuarantee, Sink, SinkError};
 use walle_core::{Change, Value};
 use walle_testkit::{MemoryLog, MemoryParking, MemorySchemaRegistry, change};
 use walle_worker::{
-    Clock, Discard, Exhausted, FailurePolicy, ParkLimits, RetryPolicy, Worker, WorkerConfig,
-    WorkerError, backoff,
+    Assignment, Clock, Discard, Exhausted, FailurePolicy, ParkLimits, RetryPolicy, Worker,
+    WorkerConfig, WorkerError, backoff,
 };
 
 const PIPELINE: &str = "p";
@@ -183,7 +183,10 @@ impl Sink for ScriptedSink {
                 .iter()
                 .map(|e| e.id)
                 .collect::<Vec<_>>();
-            parking.remove(PIPELINE, &ids, "skipped", 0).await.unwrap();
+            parking
+                .remove(PIPELINE, &ids, "skipped", 0, None)
+                .await
+                .unwrap();
         }
         let results: Vec<Option<SinkError>> = {
             let mut attempts = self.attempts.lock().unwrap();
@@ -701,6 +704,15 @@ impl LogStore for FencedOnceLog {
         self.inner.join(group, lease, partition).await
     }
 
+    async fn claim(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        self.inner.claim(group, lease, partition).await
+    }
+
     async fn floor(
         &self,
         group: &ConsumerGroup,
@@ -727,7 +739,7 @@ async fn fenced_worker_with_idle_log_does_not_redeliver_parked() {
         last_error: Some("down".into()),
         error_info: Default::default(),
     };
-    parking.park(PIPELINE, vec![head], 0).await.unwrap();
+    parking.park(PIPELINE, vec![head], 0, None).await.unwrap();
     // A newer owner (epoch 2) has committed for the partition.
     log.commit(&group(), &lease(2), 0, Offset(0)).await.unwrap();
 
@@ -751,6 +763,61 @@ async fn fenced_worker_with_idle_log_does_not_redeliver_parked() {
     );
     assert_eq!(sink.calls(), 0, "nothing redelivered by the fenced worker");
     assert_eq!(all_parked(&parking).await.len(), 1);
+}
+
+/// Fails every change, but first lets a newer owner (epoch 2) claim partition 0: a takeover
+/// that lands while this worker is past its lease check and inside a delivery.
+struct TakeoverSink {
+    log: Arc<MemoryLog>,
+}
+
+#[async_trait]
+impl Sink for TakeoverSink {
+    fn kind(&self) -> &'static str {
+        "takeover"
+    }
+
+    async fn deliver(&self, batch: &[Change]) -> BatchOutcome {
+        self.log.claim(&group(), &lease(2), 0).await.unwrap();
+        batch
+            .iter()
+            .map(|_| Err(SinkError::retryable("down")))
+            .collect()
+    }
+}
+
+/// D14: a worker taken over after its lease check, while it delivers, cannot park what failed:
+/// the park itself is fenced in the store (`ParkError::Fenced`, fatal in single mode, like
+/// `ConsumerFenced`) and nothing is stored, so the new owner never redelivers a stale change.
+#[tokio::test]
+async fn park_after_takeover_is_fenced_in_the_store() {
+    let log = Arc::new(MemoryLog::new(1));
+    let parking = Arc::new(MemoryParking::fenced_by(log.clone()));
+    fill(log.as_ref(), &[7]).await;
+    let worker = Worker::new(
+        log.clone(),
+        parking.clone(),
+        Arc::new(MemorySchemaRegistry::new()),
+        Arc::new(TakeoverSink { log: log.clone() }),
+        config(),
+    );
+    let result = tokio::time::timeout(Duration::from_secs(2), worker.run(CancellationToken::new()))
+        .await
+        .expect("a fenced park ends the run");
+    assert!(
+        matches!(
+            &result,
+            Err(WorkerError::Parking(ParkError::Fenced {
+                group,
+                partition: 0,
+                epoch: 1,
+                current: 2,
+            })) if group == "g"
+        ),
+        "got {result:?}"
+    );
+    assert!(all_parked(&parking).await.is_empty());
+    assert_eq!(log.committed(&group(), 0).await.unwrap(), Some(Offset(0)));
 }
 
 #[tokio::test]
@@ -792,7 +859,10 @@ async fn crash_between_park_and_commit_is_idempotent() {
     // A new owner with a higher epoch re-reads the batch and parks it again.
     let healthy = ScriptedSink::new(|_, _| None);
     let cfg = WorkerConfig {
-        lease: lease(2),
+        assignment: Assignment::Static {
+            partitions: vec![0],
+            lease: lease(2),
+        },
         ..config()
     };
     let (shutdown, handle) = spawn(Worker::new(
@@ -995,7 +1065,7 @@ async fn retry_tick_delivers_at_most_max_batch_changes() {
             }
         })
         .collect();
-    parking.park(PIPELINE, parked, 0).await.unwrap();
+    parking.park(PIPELINE, parked, 0, None).await.unwrap();
     let sink = ScriptedSink::new(|_, _| None);
     let cfg = WorkerConfig {
         max_batch: 500,
@@ -1047,7 +1117,7 @@ async fn retry_run_charges_only_the_first_failure() {
                 error_info: Default::default(),
             })
             .collect();
-        parking.park(PIPELINE, run, 0).await.unwrap();
+        parking.park(PIPELINE, run, 0, None).await.unwrap();
         let before = all_parked(&parking).await;
         // Change 2 fails (an all-or-nothing sink then fails the whole run).
         let sink = Arc::new(ScriptedSink {
@@ -1119,7 +1189,7 @@ async fn shutdown_during_retry_split_leaves_unsent_heads_untouched() {
             error_info: Default::default(),
         })
         .collect();
-    parking.park(PIPELINE, heads, 0).await.unwrap();
+    parking.park(PIPELINE, heads, 0, None).await.unwrap();
     let before = all_parked(&parking).await;
     let sink = Arc::new(ScriptedSink {
         all_or_nothing: true,
@@ -1194,7 +1264,7 @@ async fn discard_block_holds_at_limit() {
     // An operator frees space: the held batch is parked and committed.
     let first = all_parked(&parking).await[0].id;
     parking
-        .remove(PIPELINE, &[first], "skipped", 0)
+        .remove(PIPELINE, &[first], "skipped", 0, None)
         .await
         .unwrap();
     wait_until("advances", Duration::from_secs(3), async || {
@@ -1415,7 +1485,7 @@ async fn operator_remove_unblocks_running_worker() {
 
     let dead = all_parked(&parking).await[0].id;
     parking
-        .remove(PIPELINE, &[dead], "skipped", 0)
+        .remove(PIPELINE, &[dead], "skipped", 0, None)
         .await
         .unwrap();
     wait_until("key 7 delivered", Duration::from_secs(2), async || {
@@ -1527,9 +1597,15 @@ impl FlakyParking {
 
 #[async_trait]
 impl ParkingStore for FlakyParking {
-    async fn park(&self, p: &str, e: Vec<NewParked>, now: i64) -> Result<(), ParkError> {
+    async fn park(
+        &self,
+        p: &str,
+        e: Vec<NewParked>,
+        now: i64,
+        fence: Option<&OwnerFence>,
+    ) -> Result<(), ParkError> {
         self.check()?;
-        self.inner.park(p, e, now).await
+        self.inner.park(p, e, now, fence).await
     }
     async fn any_parked(&self, p: &str, partition: u32) -> Result<bool, ParkError> {
         self.check()?;
@@ -1561,9 +1637,9 @@ impl ParkingStore for FlakyParking {
             .due(p, partition, now, b, max_keys, run_len, max_total)
             .await
     }
-    async fn delivered(&self, id: ParkedId) -> Result<(), ParkError> {
+    async fn delivered(&self, id: ParkedId, fence: Option<&OwnerFence>) -> Result<(), ParkError> {
         self.check()?;
-        self.inner.delivered(id).await
+        self.inner.delivered(id, fence).await
     }
     async fn failed(
         &self,
@@ -1574,10 +1650,11 @@ impl ParkingStore for FlakyParking {
         error: String,
         info: ErrorInfo,
         now: i64,
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
         self.check()?;
         self.inner
-            .failed(id, s, attempts, next, error, info, now)
+            .failed(id, s, attempts, next, error, info, now, fence)
             .await
     }
     async fn usage(&self, p: &str) -> Result<ParkedUsage, ParkError> {
@@ -1626,9 +1703,10 @@ impl ParkingStore for FlakyParking {
         ids: &[ParkedId],
         reason: &str,
         now: i64,
+        fence: Option<&OwnerFence>,
     ) -> Result<u64, ParkError> {
         self.check()?;
-        self.inner.remove(p, ids, reason, now).await
+        self.inner.remove(p, ids, reason, now, fence).await
     }
     async fn remove_where(
         &self,
@@ -1640,9 +1718,13 @@ impl ParkingStore for FlakyParking {
         self.check()?;
         self.inner.remove_where(p, status, reason, now).await
     }
-    async fn tombstone(&self, e: Vec<Tombstone>) -> Result<(), ParkError> {
+    async fn tombstone(
+        &self,
+        e: Vec<Tombstone>,
+        fence: Option<&OwnerFence>,
+    ) -> Result<(), ParkError> {
         self.check()?;
-        self.inner.tombstone(e).await
+        self.inner.tombstone(e, fence).await
     }
     async fn tombstones(&self, p: &str, limit: usize) -> Result<Vec<Tombstone>, ParkError> {
         self.check()?;
@@ -1655,10 +1737,11 @@ impl ParkingStore for FlakyParking {
         seq: u64,
         epoch: u64,
         ids: &[ParkedId],
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
         self.check()?;
         self.inner
-            .begin_redelivery(p, partition, seq, epoch, ids)
+            .begin_redelivery(p, partition, seq, epoch, ids, fence)
             .await
     }
     async fn pending_redelivery(
@@ -1675,9 +1758,12 @@ impl ParkingStore for FlakyParking {
         partition: u32,
         seq: u64,
         epoch: u64,
+        fence: Option<&OwnerFence>,
     ) -> Result<u64, ParkError> {
         self.check()?;
-        self.inner.finish_redelivery(p, partition, seq, epoch).await
+        self.inner
+            .finish_redelivery(p, partition, seq, epoch, fence)
+            .await
     }
     async fn abandon_redelivery(
         &self,
@@ -1685,10 +1771,11 @@ impl ParkingStore for FlakyParking {
         partition: u32,
         seq: u64,
         epoch: u64,
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
         self.check()?;
         self.inner
-            .abandon_redelivery(p, partition, seq, epoch)
+            .abandon_redelivery(p, partition, seq, epoch, fence)
             .await
     }
 }
@@ -1837,8 +1924,14 @@ impl CountingParking {
 
 #[async_trait]
 impl ParkingStore for CountingParking {
-    async fn park(&self, p: &str, e: Vec<NewParked>, now: i64) -> Result<(), ParkError> {
-        self.inner.park(p, e, now).await?;
+    async fn park(
+        &self,
+        p: &str,
+        e: Vec<NewParked>,
+        now: i64,
+        fence: Option<&OwnerFence>,
+    ) -> Result<(), ParkError> {
+        self.inner.park(p, e, now, fence).await?;
         if self.fail_next_park.swap(false, Ordering::SeqCst) {
             return Err(ParkError::Backend("reply lost".into()));
         }
@@ -1874,8 +1967,8 @@ impl ParkingStore for CountingParking {
             .due(p, partition, now, b, max_keys, run_len, max_total)
             .await
     }
-    async fn delivered(&self, id: ParkedId) -> Result<(), ParkError> {
-        self.inner.delivered(id).await
+    async fn delivered(&self, id: ParkedId, fence: Option<&OwnerFence>) -> Result<(), ParkError> {
+        self.inner.delivered(id, fence).await
     }
     async fn failed(
         &self,
@@ -1886,9 +1979,10 @@ impl ParkingStore for CountingParking {
         error: String,
         info: ErrorInfo,
         now: i64,
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
         self.inner
-            .failed(id, s, attempts, next, error, info, now)
+            .failed(id, s, attempts, next, error, info, now, fence)
             .await
     }
     async fn usage(&self, p: &str) -> Result<ParkedUsage, ParkError> {
@@ -1930,8 +2024,9 @@ impl ParkingStore for CountingParking {
         ids: &[ParkedId],
         reason: &str,
         now: i64,
+        fence: Option<&OwnerFence>,
     ) -> Result<u64, ParkError> {
-        self.inner.remove(p, ids, reason, now).await
+        self.inner.remove(p, ids, reason, now, fence).await
     }
     async fn remove_where(
         &self,
@@ -1942,8 +2037,12 @@ impl ParkingStore for CountingParking {
     ) -> Result<u64, ParkError> {
         self.inner.remove_where(p, status, reason, now).await
     }
-    async fn tombstone(&self, e: Vec<Tombstone>) -> Result<(), ParkError> {
-        self.inner.tombstone(e).await
+    async fn tombstone(
+        &self,
+        e: Vec<Tombstone>,
+        fence: Option<&OwnerFence>,
+    ) -> Result<(), ParkError> {
+        self.inner.tombstone(e, fence).await
     }
     async fn tombstones(&self, p: &str, limit: usize) -> Result<Vec<Tombstone>, ParkError> {
         self.inner.tombstones(p, limit).await
@@ -1955,9 +2054,10 @@ impl ParkingStore for CountingParking {
         seq: u64,
         epoch: u64,
         ids: &[ParkedId],
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
         self.inner
-            .begin_redelivery(p, partition, seq, epoch, ids)
+            .begin_redelivery(p, partition, seq, epoch, ids, fence)
             .await
     }
     async fn pending_redelivery(
@@ -1973,8 +2073,11 @@ impl ParkingStore for CountingParking {
         partition: u32,
         seq: u64,
         epoch: u64,
+        fence: Option<&OwnerFence>,
     ) -> Result<u64, ParkError> {
-        self.inner.finish_redelivery(p, partition, seq, epoch).await
+        self.inner
+            .finish_redelivery(p, partition, seq, epoch, fence)
+            .await
     }
     async fn abandon_redelivery(
         &self,
@@ -1982,9 +2085,10 @@ impl ParkingStore for CountingParking {
         partition: u32,
         seq: u64,
         epoch: u64,
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
         self.inner
-            .abandon_redelivery(p, partition, seq, epoch)
+            .abandon_redelivery(p, partition, seq, epoch, fence)
             .await
     }
 }
@@ -2148,6 +2252,15 @@ impl LogStore for ReadFailOnceLog {
         partition: u32,
     ) -> Result<Offset, LogError> {
         self.inner.join(group, lease, partition).await
+    }
+
+    async fn claim(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        self.inner.claim(group, lease, partition).await
     }
 
     async fn floor(

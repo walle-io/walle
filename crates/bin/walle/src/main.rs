@@ -8,6 +8,7 @@ use tracing_subscriber::{EnvFilter, Layer as _};
 use walle::{
     admin, backfill, check,
     cli::{Cli, Command, LogFormat, Role},
+    cluster_cmd,
     config::{Config, LogMasker},
     describe, dlq, health, log_cmd,
     masking::MaskingMakeWriter,
@@ -75,7 +76,13 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     // the system DB's schemas, so these refuse a system DB that is not current.
     if matches!(
         cli.command,
-        Some(Command::Dlq(_) | Command::Log(_) | Command::Backfill(_) | Command::Schemas(_))
+        Some(
+            Command::Dlq(_)
+                | Command::Log(_)
+                | Command::Backfill(_)
+                | Command::Schemas(_)
+                | Command::Cluster(_)
+        )
     ) && let Err(e) = migrate::require_current(&config).await
     {
         let e = config.interpolated.mask(e.to_string());
@@ -97,6 +104,15 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(e) = log_cmd::connect_and_run_log(&config, args.action, &mut out).await {
             let e = config.interpolated.mask(e.to_string());
             tracing::error!(error = %e, "log command failed");
+            return Err(e.into());
+        }
+        return Ok(());
+    }
+    if let Some(Command::Cluster(args)) = cli.command {
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = cluster_cmd::connect_and_run_cluster(&config, args.action, &mut out).await {
+            let e = config.interpolated.mask(e.to_string());
+            tracing::error!(error = %e, "cluster command failed");
             return Err(e.into());
         }
         return Ok(());
@@ -164,7 +180,10 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         _ => None,
     };
-    let telemetry = Telemetry::start(config.telemetry.as_ref())
+    // Distributed mode: `service.instance.id` is the instance id the process registers under.
+    let instance = (config.cluster_mode() == walle_core::cluster::ClusterMode::Distributed)
+        .then(uuid::Uuid::now_v7);
+    let telemetry = Telemetry::start_instance(config.telemetry.as_ref(), instance)
         .await
         .map_err(|e| mask(&e))?;
     init_logging(

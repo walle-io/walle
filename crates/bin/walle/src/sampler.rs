@@ -340,6 +340,7 @@ mod tests {
                     parked(2, ParkedStatus::Dead),
                 ],
                 0,
+                None,
             )
             .await
             .unwrap();

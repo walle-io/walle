@@ -19,13 +19,27 @@
 //! `DeadSkips`), starting at the head, in which every entry is due: it stops at the first entry
 //! that is `Dead` or not yet due, so it is empty when the head itself is not due. Delivering a run
 //! in order keeps the key's log order, because nothing of the key precedes it.
+//!
+//! **Owner fencing (D14).** The partition-scoped writes a worker makes (`park`, `delivered`,
+//! `failed`, `remove`, `tombstone`, `begin_redelivery`, `finish_redelivery`,
+//! `abandon_redelivery`) take `fence: Option<&OwnerFence>`. With `Some`, the store checks,
+//! atomically with the write, that the epoch stored for the fence's `(group, partition)` (what
+//! [`LogStore`](crate::log::LogStore) commits, joins and claims record) is not above
+//! `fence.epoch`; above it, the call fails with [`ParkError::Fenced`] and writes nothing. A
+//! missing record is not fenced. The check comes first: a fenced call fails even when it would
+//! have written nothing (an empty batch, an unknown id). Until the write commits, no newer epoch
+//! can be recorded for that pair, so a stale owner that passed its local checks and then stalled
+//! can never land a write after a newer owner claimed the partition. Workers always pass `Some`;
+//! operators (the DLQ CLI and API) pass `None`. Pipeline-wide maintenance (`purge_oldest`,
+//! `expire_dead`), operator-only writes (`retry_now`, `remove_where`) and reads take no fence.
+//! `park` and `tombstone` expect entries of the fence's partition only (debug-asserted).
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::Change;
-use crate::log::Offset;
+use crate::log::{ConsumerGroup, Offset};
 
 pub type ParkedId = i64;
 
@@ -192,6 +206,19 @@ pub struct PendingRedelivery {
     pub ids: Vec<ParkedId>,
 }
 
+/// Proof that a worker owns `partition` of consumer group `group` (its pipeline) at lease
+/// `epoch`, checked by owner-fenced writes (see the module docs, "Owner fencing").
+///
+/// In production `group` is always `ConsumerGroup(<pipeline id>)`, the group the pipeline's
+/// worker commits with, and the parking store is keyed by that same pipeline id: the fence of a
+/// write to pipeline `p` reads the epoch the log records for group `p`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerFence {
+    pub group: ConsumerGroup,
+    pub partition: u32,
+    pub epoch: u64,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ParkError {
     #[error("parked entry {0} not found")]
@@ -201,6 +228,15 @@ pub enum ParkError {
         pipeline: String,
         partition: u32,
         seq: u64,
+    },
+    /// An owner-fenced write whose fence `epoch` is below the epoch `current` recorded for its
+    /// `(group, partition)`: a newer owner claimed the partition. Nothing was written.
+    #[error("parking write on {group}/{partition} fenced: epoch {epoch} < {current}")]
+    Fenced {
+        group: String,
+        partition: u32,
+        epoch: u64,
+        current: u64,
     },
     #[error(transparent)]
     Backend(Box<dyn std::error::Error + Send + Sync>),
@@ -220,11 +256,14 @@ pub trait ParkingStore: Send + Sync {
     ///
     /// Idempotent on `(pipeline, partition, log_offset)`: an entry whose triple already exists
     /// (stored earlier or earlier in the same batch) is skipped and the stored one is unchanged.
+    ///
+    /// Owner-fenced (module docs).
     async fn park(
         &self,
         pipeline: &str,
         entries: Vec<NewParked>,
         now: i64,
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError>;
 
     /// Whether `partition` of `pipeline` holds any entry, of any status. A cheap existence probe
@@ -267,12 +306,13 @@ pub trait ParkingStore: Send + Sync {
     ) -> Result<Vec<Vec<Parked>>, ParkError>;
 
     /// The entry was delivered: remove it without a tombstone. Unknown `id` → `NotFound`.
-    async fn delivered(&self, id: ParkedId) -> Result<(), ParkError>;
+    /// Owner-fenced (module docs).
+    async fn delivered(&self, id: ParkedId, fence: Option<&OwnerFence>) -> Result<(), ParkError>;
 
     /// A delivery attempt failed at `now`: set `status`, `attempts`, `next_attempt_at`,
     /// `last_error = Some(error)` and `error_info = info`. `dead_since` becomes `now` when the entry turns `Dead` (an
     /// entry already `Dead` keeps its `dead_since`) and `None` when `status` is `Retrying`.
-    /// Unknown `id` → `NotFound`.
+    /// Unknown `id` → `NotFound`. Owner-fenced (module docs).
     #[allow(clippy::too_many_arguments)]
     async fn failed(
         &self,
@@ -283,6 +323,7 @@ pub trait ParkingStore: Send + Sync {
         error: String,
         info: ErrorInfo,
         now: i64,
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError>;
 
     /// Count and total [`Parked::bytes`] of the pipeline's entries, both statuses.
@@ -330,13 +371,15 @@ pub trait ParkingStore: Send + Sync {
     ) -> Result<u64, ParkError>;
 
     /// Delete the given entries of the pipeline (skip/discard); tombstone each with `reason` at
-    /// `now`. Ids not in the pipeline are ignored. Returns the number deleted.
+    /// `now`. Ids not in the pipeline are ignored. Returns the number deleted. Owner-fenced
+    /// (module docs).
     async fn remove(
         &self,
         pipeline: &str,
         ids: &[ParkedId],
         reason: &str,
         now: i64,
+        fence: Option<&OwnerFence>,
     ) -> Result<u64, ParkError>;
 
     /// Delete every entry of the pipeline with `status` (any status when `None`) and tombstone
@@ -351,8 +394,12 @@ pub trait ParkingStore: Send + Sync {
     ) -> Result<u64, ParkError>;
 
     /// Write tombstones directly, for changes dropped without ever being parked
-    /// (e.g. `at_most_once` delivery failures).
-    async fn tombstone(&self, entries: Vec<Tombstone>) -> Result<(), ParkError>;
+    /// (e.g. `at_most_once` delivery failures). Owner-fenced (module docs).
+    async fn tombstone(
+        &self,
+        entries: Vec<Tombstone>,
+        fence: Option<&OwnerFence>,
+    ) -> Result<(), ParkError>;
 
     /// The pipeline's tombstones, most recently written first, at most `limit`.
     async fn tombstones(&self, pipeline: &str, limit: usize) -> Result<Vec<Tombstone>, ParkError>;
@@ -360,7 +407,8 @@ pub trait ParkingStore: Send + Sync {
     /// Record that a transaction with sequence `seq`, written by the worker with lease `epoch`,
     /// carries `ids`. At most one per `(pipeline, partition)`: an existing record →
     /// `RedeliveryPending` (nothing written). The record keeps no reference to the entries, so
-    /// removing one never fails.
+    /// removing one never fails. Owner-fenced (module docs).
+    #[allow(clippy::too_many_arguments)]
     async fn begin_redelivery(
         &self,
         pipeline: &str,
@@ -368,6 +416,7 @@ pub trait ParkingStore: Send + Sync {
         seq: u64,
         epoch: u64,
         ids: &[ParkedId],
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError>;
 
     /// The record [`ParkingStore::begin_redelivery`] wrote for `partition`, if still unsettled.
@@ -381,22 +430,26 @@ pub trait ParkingStore: Send + Sync {
     /// ids that still exist (ids an operator removed meanwhile are ignored), without tombstones.
     /// Returns the number of entries deleted. No record, or a record with another `seq` or
     /// `epoch` → `Ok(0)` and nothing changes: a record is only ever settled by the pair it was
-    /// begun with, so one worker never settles another's record by mistake.
+    /// begun with, so one worker never settles another's record by mistake. Owner-fenced (module
+    /// docs).
     async fn finish_redelivery(
         &self,
         pipeline: &str,
         partition: u32,
         seq: u64,
         epoch: u64,
+        fence: Option<&OwnerFence>,
     ) -> Result<u64, ParkError>;
 
     /// The transaction `seq` of the worker with lease `epoch` did not commit: delete the record
-    /// only. Another `seq` or `epoch`, or no record, is a no-op.
+    /// only. Another `seq` or `epoch`, or no record, is a no-op. Owner-fenced (module
+    /// docs).
     async fn abandon_redelivery(
         &self,
         pipeline: &str,
         partition: u32,
         seq: u64,
         epoch: u64,
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError>;
 }

@@ -25,7 +25,11 @@ fn counter(meter: &Meter, name: &'static str, description: &'static str) -> Coun
         .build()
 }
 
-fn seconds(meter: &Meter, name: &'static str, description: &'static str) -> Histogram<f64> {
+pub(crate) fn seconds(
+    meter: &Meter,
+    name: &'static str,
+    description: &'static str,
+) -> Histogram<f64> {
     meter
         .f64_histogram(name)
         .with_unit("s")
@@ -34,7 +38,7 @@ fn seconds(meter: &Meter, name: &'static str, description: &'static str) -> Hist
         .build()
 }
 
-fn gauge(meter: &Meter, name: &'static str, description: &'static str) -> Gauge<i64> {
+pub(crate) fn gauge(meter: &Meter, name: &'static str, description: &'static str) -> Gauge<i64> {
     meter.i64_gauge(name).with_description(description).build()
 }
 

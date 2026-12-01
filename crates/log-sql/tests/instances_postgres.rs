@@ -43,3 +43,46 @@ conformance!(
     prune_only_stale,
     list_reports_registry_clock,
 );
+
+/// `register_exclusive` writes the row unless the closure finds a conflict, and the writes of
+/// concurrent registrations are serialized: of two that each conflict with the other's row,
+/// exactly one wins.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn register_exclusive_admits_exactly_one_of_two_conflicting() {
+    use walle_core::instances::InstanceRegistry as _;
+    let pg = PgContainer::start().await;
+    let registry = std::sync::Arc::new(fresh_registry(&pg).await);
+    let (a, b) = (c::instance(1), c::instance(2));
+    let conflicts = |me: uuid::Uuid| {
+        move |listing: &walle_core::instances::InstanceListing| {
+            listing.instances.iter().any(|i| i.id != me).then_some(())
+        }
+    };
+    let (ra, rb) = tokio::join!(
+        registry.register_exclusive(&a, conflicts(a.id)),
+        registry.register_exclusive(&b, conflicts(b.id)),
+    );
+    let refused = [ra.unwrap(), rb.unwrap()]
+        .iter()
+        .filter(|r| r.is_some())
+        .count();
+    assert_eq!(refused, 1);
+    assert_eq!(registry.list().await.unwrap().instances.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn max_recorded_epoch_is_zero_when_empty() {
+    let pg = PgContainer::start().await;
+    let name = "epochs_empty";
+    pg.create_db(name).await;
+    let pool = PgPoolOptions::new().connect(&pg.url(name)).await.unwrap();
+    PgInstances::from_pool(pool.clone()).await.unwrap();
+    assert_eq!(walle_log_sql::max_recorded_epoch(&pool).await.unwrap(), 0);
+    sqlx::query("INSERT INTO walle.writer_epochs (writer, epoch) VALUES ('w', 41)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(walle_log_sql::max_recorded_epoch(&pool).await.unwrap(), 41);
+}

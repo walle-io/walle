@@ -292,8 +292,13 @@ impl BackfillStore for FailingCreate {
     async fn note_error(&self, id: &str, e: &str) -> Result<Backfill, BackfillError> {
         self.inner.note_error(id, e).await
     }
-    async fn fail(&self, id: &str, e: &str) -> Result<Backfill, BackfillError> {
-        self.inner.fail(id, e).await
+    async fn fail(
+        &self,
+        id: &str,
+        e: &str,
+        fence: Option<&walle_core::log::WriterLease>,
+    ) -> Result<Backfill, BackfillError> {
+        self.inner.fail(id, e, fence).await
     }
     async fn cancel(&self, id: &str) -> Result<Backfill, BackfillError> {
         self.inner.cancel(id).await

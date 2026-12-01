@@ -15,8 +15,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use walle_core::cluster::{ClusterMode, ClusterView, LeaseName, MemberId};
 use walle_core::health::Readiness;
-use walle_core::instances::{Instance, InstanceRegistry, InstanceReport, Totals};
+use walle_core::instances::{ClusterReport, Instance, InstanceRegistry, InstanceReport, Totals};
 use walle_source_postgres::SlotStatsHandle;
 use walle_telemetry::TotalsReader;
 
@@ -51,8 +52,51 @@ pub fn instance(config: &Config, id: Uuid, roles: Vec<String>) -> Result<Instanc
             pipelines: config.pipelines.iter().map(|p| p.id.clone()).collect(),
             blocked: None,
             log: None,
+            // A `single` process reports none, like a walle older than distributed mode.
+            cluster: (config.cluster_mode() == ClusterMode::Distributed).then(|| ClusterReport {
+                mode: ClusterMode::Distributed,
+                ..ClusterReport::default()
+            }),
         },
     })
+}
+
+/// What a distributed process reports from its coordinator's last `view`: the sources it leads
+/// and the partitions it holds (its unexpired leases), with the halted ones given.
+pub fn cluster_report(
+    view: &ClusterView,
+    member: MemberId,
+    halted_sources: BTreeMap<String, String>,
+    halted_partitions: BTreeMap<String, BTreeMap<u32, String>>,
+) -> ClusterReport {
+    let mut report = ClusterReport {
+        mode: ClusterMode::Distributed,
+        halted_sources,
+        halted_partitions,
+        ..ClusterReport::default()
+    };
+    let held = view
+        .leases
+        .iter()
+        .filter(|l| l.holder == Some(member) && l.expires_at >= view.now);
+    for lease in held {
+        match LeaseName::from_key(&lease.name) {
+            Some(LeaseName::Reader { source }) => report.leads.push(source),
+            Some(LeaseName::Partition {
+                pipeline,
+                partition,
+            }) => report
+                .partitions
+                .entry(pipeline)
+                .or_default()
+                .push(partition),
+            None => {}
+        }
+    }
+    for partitions in report.partitions.values_mut() {
+        partitions.sort_unstable();
+    }
+    report
 }
 
 /// Where the host name is looked up, in order, after `$HOSTNAME` (usually not exported, and
@@ -96,6 +140,10 @@ fn unix_micros() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
 }
 
+/// What a distributed process reports as its place in the cluster, read at each beat (from the
+/// coordinator's view and the readers' and workers' halted states).
+pub type ClusterProbe = Arc<dyn Fn() -> ClusterReport + Send + Sync>;
+
 /// What a heartbeat reports as `paused`: each pipeline whose workers run here, and whether their
 /// gates see it paused (`ControlWatcher::subscribe`). `None` in a process without workers.
 pub type PausedReader = Option<watch::Receiver<BTreeMap<String, bool>>>;
@@ -103,7 +151,8 @@ pub type PausedReader = Option<watch::Receiver<BTreeMap<String, bool>>>;
 /// Writes `instance` to `registry` at once and then every `interval`, each time with the current
 /// readiness, totals, slot stats and `paused` states, why its readers are blocked (from
 /// `readiness`) and the log as its `janitor` last measured it, until `shutdown` fires; then
-/// removes it. The `pipelines` of `instance`'s report are kept as given.
+/// removes it. The `pipelines` of `instance`'s report are kept as given, and so is its
+/// `cluster`, unless a `cluster` probe gives the report at each beat.
 /// A change of `paused` is written at once, without waiting for the next tick, so the status
 /// shows a pause applied as soon as the workers' gates have it.
 #[allow(clippy::too_many_arguments)]
@@ -115,6 +164,7 @@ pub fn spawn(
     slots: SlotStatsHandle,
     mut paused: PausedReader,
     janitor: Option<watch::Receiver<JanitorReport>>,
+    cluster: Option<ClusterProbe>,
     interval: Duration,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
@@ -140,6 +190,10 @@ pub fn spawn(
                     .unwrap_or_default(),
                 pipelines: std::mem::take(&mut instance.report.pipelines),
                 log: janitor.as_ref().and_then(|j| j.borrow().log_summary()),
+                cluster: match &cluster {
+                    Some(probe) => Some(probe()),
+                    None => instance.report.cluster.take(),
+                },
             };
             // Not cancelled by `shutdown`: an upsert landing after the removal below would
             // leave a row behind. Bounded by `interval` instead.
@@ -251,6 +305,7 @@ mod tests {
             SlotStatsHandle::new(),
             Some(paused.subscribe()),
             None,
+            None,
             INTERVAL,
             shutdown.clone(),
         );
@@ -355,6 +410,7 @@ mod tests {
             SlotStatsHandle::new(),
             None,
             Some(janitor),
+            None,
             INTERVAL,
             shutdown.clone(),
         );
@@ -372,6 +428,85 @@ mod tests {
             })
         );
         assert_eq!(report.pipelines, ["orders"]);
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn cluster_report_lists_this_members_unexpired_leases() {
+        use walle_core::cluster::{ChangeSignal, LeaseRow};
+        let me = MemberId(Uuid::from_u128(1));
+        let other = MemberId(Uuid::from_u128(2));
+        let row = |name: &str, holder: Option<MemberId>, expires_at: i64| LeaseRow {
+            name: name.into(),
+            holder,
+            epoch: 3,
+            acquired_at: 0,
+            expires_at,
+        };
+        let view = ClusterView {
+            token: ChangeSignal::new().token(),
+            members: Vec::new(),
+            leases: vec![
+                row("partition:orders:2", Some(me), 200),
+                row("partition:orders:0", Some(me), 200),
+                row("partition:orders:1", Some(other), 200),
+                row("partition:audit:0", Some(me), 50),
+                row("reader:main", Some(me), 100),
+                row("reader:other", None, 200),
+            ],
+            now: 100,
+        };
+        let halted = BTreeMap::from([("orders".to_owned(), BTreeMap::from([(2, "x".to_owned())]))]);
+        let report = cluster_report(&view, me, BTreeMap::new(), halted.clone());
+        assert_eq!(report.mode, ClusterMode::Distributed);
+        assert_eq!(report.leads, ["main"]);
+        assert_eq!(
+            report.partitions,
+            BTreeMap::from([("orders".to_owned(), vec![0, 2])]),
+            "expired leases are not held"
+        );
+        assert_eq!(report.halted_partitions, halted);
+        assert!(report.halted_sources.is_empty());
+    }
+
+    /// A distributed process reports what its cluster probe says at each beat.
+    #[tokio::test(start_paused = true)]
+    async fn reports_the_cluster_probe_at_each_beat() {
+        let registry = Arc::new(Counting::default());
+        let leads = Arc::new(Mutex::new(Vec::<String>::new()));
+        let probe_leads = Arc::clone(&leads);
+        let probe: ClusterProbe = Arc::new(move || ClusterReport {
+            mode: ClusterMode::Distributed,
+            leads: probe_leads.lock().unwrap().clone(),
+            ..ClusterReport::default()
+        });
+        let shutdown = CancellationToken::new();
+        let task = spawn(
+            registry.clone(),
+            instance(&config(), Uuid::from_u128(9), vec!["reader".into()]).unwrap(),
+            Readiness::new(),
+            TotalsReader::default(),
+            SlotStatsHandle::new(),
+            None,
+            None,
+            Some(probe),
+            INTERVAL,
+            shutdown.clone(),
+        );
+        settle().await;
+        let listed = registry.list().await.unwrap().instances;
+        assert_eq!(
+            listed[0].report.cluster.clone().map(|c| c.leads),
+            Some(Vec::new())
+        );
+        leads.lock().unwrap().push("main".into());
+        tokio::time::advance(INTERVAL).await;
+        settle().await;
+        let listed = registry.list().await.unwrap().instances;
+        let report = listed[0].report.cluster.clone().expect("a cluster report");
+        assert_eq!(report.mode, ClusterMode::Distributed);
+        assert_eq!(report.leads, ["main"]);
         shutdown.cancel();
         task.await.unwrap();
     }

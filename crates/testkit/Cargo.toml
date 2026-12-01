@@ -35,3 +35,5 @@ workspace = true
 futures.workspace = true
 proptest.workspace = true
 testcontainers.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tokio-util.workspace = true

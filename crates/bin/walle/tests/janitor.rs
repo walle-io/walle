@@ -78,8 +78,12 @@ impl LogRetention for Checked {
         self.count(self.inner.raise_floors(group, raises).await)
     }
 
-    async fn record_skip(&self, discard: &Discard) -> Result<(), LogError> {
-        self.count(self.inner.record_skip(discard).await)
+    async fn record_skip(
+        &self,
+        discard: &Discard,
+        fence: Option<&walle_core::parking::OwnerFence>,
+    ) -> Result<(), LogError> {
+        self.count(self.inner.record_skip(discard, fence).await)
     }
 
     async fn discards(
@@ -140,6 +144,7 @@ async fn registry(pipelines: &[&str]) -> Arc<dyn InstanceRegistry> {
                 pipelines: pipelines.iter().map(|p| (*p).to_owned()).collect(),
                 blocked: None,
                 log: None,
+                cluster: None,
             },
         })
         .await

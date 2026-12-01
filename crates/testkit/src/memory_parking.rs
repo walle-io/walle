@@ -1,17 +1,24 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::sync::Mutex;
 use walle_core::parking::{
-    Blocking, ErrorInfo, NewParked, ParkError, Parked, ParkedFilter, ParkedId, ParkedStats,
-    ParkedStatus, ParkedUsage, ParkingStore, PendingRedelivery, Tombstone, change_bytes,
+    Blocking, ErrorInfo, NewParked, OwnerFence, ParkError, Parked, ParkedFilter, ParkedId,
+    ParkedStats, ParkedStatus, ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
+    change_bytes,
 };
+
+use crate::MemoryLog;
+use crate::memory_log::FenceGuard;
 
 /// In-memory `ParkingStore` for tests. Not durable.
 pub struct MemoryParking {
     state: Mutex<State>,
+    /// Whose consumer epochs owner-fenced writes check; `None` fences nothing.
+    log: Option<Arc<MemoryLog>>,
 }
 
 struct State {
@@ -32,6 +39,39 @@ impl MemoryParking {
                 tombstones: Vec::new(),
                 redeliveries: BTreeMap::new(),
             }),
+            log: None,
+        }
+    }
+
+    /// With a `fence` and a log: hold the log's consumer epochs after checking the fence
+    /// against them; `Fenced` when a newer epoch is recorded.
+    async fn check_fence(
+        &self,
+        fence: Option<&OwnerFence>,
+    ) -> Result<Option<FenceGuard<'_>>, ParkError> {
+        let (Some(fence), Some(log)) = (fence, &self.log) else {
+            return Ok(None);
+        };
+        log.hold_fence(fence)
+            .await
+            .map(Some)
+            .map_err(|current| ParkError::Fenced {
+                group: fence.group.0.clone(),
+                partition: fence.partition,
+                epoch: fence.epoch,
+                current,
+            })
+    }
+}
+
+impl MemoryParking {
+    /// A store whose owner-fenced writes check the consumer epochs `log` records, as a SQL
+    /// store checks the ones in its system DB. [`MemoryParking::new`] fences nothing (it has no
+    /// record of any epoch).
+    pub fn fenced_by(log: Arc<MemoryLog>) -> Self {
+        Self {
+            log: Some(log),
+            ..Self::new()
         }
     }
 }
@@ -120,7 +160,15 @@ impl ParkingStore for MemoryParking {
         pipeline: &str,
         entries: Vec<NewParked>,
         now: i64,
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
+        // Held until the write is done: checked and written atomically (lock order: log, then
+        // parking).
+        let _fenced = self.check_fence(fence).await?;
+        debug_assert!(
+            fence.is_none_or(|f| entries.iter().all(|e| e.partition == f.partition)),
+            "an owner-fenced write holds entries of another partition"
+        );
         let mut state = self.state.lock().await;
         let mut seen: HashSet<_> = state
             .entries
@@ -225,7 +273,10 @@ impl ParkingStore for MemoryParking {
         Ok(runs)
     }
 
-    async fn delivered(&self, id: ParkedId) -> Result<(), ParkError> {
+    async fn delivered(&self, id: ParkedId, fence: Option<&OwnerFence>) -> Result<(), ParkError> {
+        // Held until the write is done: checked and written atomically (lock order: log, then
+        // parking).
+        let _fenced = self.check_fence(fence).await?;
         let mut state = self.state.lock().await;
         state
             .entries
@@ -243,7 +294,11 @@ impl ParkingStore for MemoryParking {
         error: String,
         info: ErrorInfo,
         now: i64,
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
+        // Held until the write is done: checked and written atomically (lock order: log, then
+        // parking).
+        let _fenced = self.check_fence(fence).await?;
         let mut state = self.state.lock().await;
         let e = state.get_mut(id)?;
         e.dead_since = match status {
@@ -365,7 +420,11 @@ impl ParkingStore for MemoryParking {
         ids: &[ParkedId],
         reason: &str,
         now: i64,
+        fence: Option<&OwnerFence>,
     ) -> Result<u64, ParkError> {
+        // Held until the write is done: checked and written atomically (lock order: log, then
+        // parking).
+        let _fenced = self.check_fence(fence).await?;
         let mut state = self.state.lock().await;
         let victims = state
             .entries
@@ -393,7 +452,18 @@ impl ParkingStore for MemoryParking {
         Ok(state.delete(victims, reason, now))
     }
 
-    async fn tombstone(&self, entries: Vec<Tombstone>) -> Result<(), ParkError> {
+    async fn tombstone(
+        &self,
+        entries: Vec<Tombstone>,
+        fence: Option<&OwnerFence>,
+    ) -> Result<(), ParkError> {
+        // Held until the write is done: checked and written atomically (lock order: log, then
+        // parking).
+        let _fenced = self.check_fence(fence).await?;
+        debug_assert!(
+            fence.is_none_or(|f| entries.iter().all(|t| t.partition == f.partition)),
+            "an owner-fenced write holds entries of another partition"
+        );
         self.state.lock().await.tombstones.extend(entries);
         Ok(())
     }
@@ -417,7 +487,11 @@ impl ParkingStore for MemoryParking {
         seq: u64,
         epoch: u64,
         ids: &[ParkedId],
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
+        // Held until the write is done: checked and written atomically (lock order: log, then
+        // parking).
+        let _fenced = self.check_fence(fence).await?;
         let mut state = self.state.lock().await;
         if let Some(existing) = state.redeliveries.get(&(pipeline.to_owned(), partition)) {
             return Err(ParkError::RedeliveryPending {
@@ -456,7 +530,11 @@ impl ParkingStore for MemoryParking {
         partition: u32,
         seq: u64,
         epoch: u64,
+        fence: Option<&OwnerFence>,
     ) -> Result<u64, ParkError> {
+        // Held until the write is done: checked and written atomically (lock order: log, then
+        // parking).
+        let _fenced = self.check_fence(fence).await?;
         let mut state = self.state.lock().await;
         let key = (pipeline.to_owned(), partition);
         if state
@@ -487,7 +565,11 @@ impl ParkingStore for MemoryParking {
         partition: u32,
         seq: u64,
         epoch: u64,
+        fence: Option<&OwnerFence>,
     ) -> Result<(), ParkError> {
+        // Held until the write is done: checked and written atomically (lock order: log, then
+        // parking).
+        let _fenced = self.check_fence(fence).await?;
         let mut state = self.state.lock().await;
         let key = (pipeline.to_owned(), partition);
         if state

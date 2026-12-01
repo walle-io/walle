@@ -33,6 +33,38 @@ restart policy (see [Known limitations](/walle/limitations/#running-walle)).
 - **The log's fencing change needs every process stopped first.** See
   [Known limitations](/walle/limitations/#running-walle).
 
+## Single to distributed, and back
+
+Distributed mode (`cluster.mode: distributed`, see [Scaling out](/walle/concepts/scaling/)) needs
+the migration `0016_cluster`, which adds the lease and member tables. They stay empty in single
+mode, and a config without a `cluster` block runs exactly as before.
+
+To go **from single to distributed**:
+
+1. Upgrade as usual (see [System DB migrations](/walle/operations/migrations/#upgrading-to-a-new-version)):
+   stop every process, back up, migrate.
+2. Add `cluster: { mode: distributed }` to the config every process uses, and size the system DB's
+   `max_connections` for the processes you will run (see
+   [Tuning](/walle/operations/tuning/#system-db-connections)).
+3. Start the processes: for example `--roles=reader` ×2, `--roles=worker` ×N and `--roles=api`
+   ×N (see [Splitting roles](/walle/deployment/kubernetes/#splitting-roles)). Nothing moves: the
+   log, the offsets, parked changes and backfills are the same tables.
+
+The modes guard each other. A distributed process refuses to start (exit code 1) while a live
+single-mode process with the reader or worker role is listed, and a single-mode process refuses
+while a distributed one is live. A single-mode process that crashed is listed until its
+heartbeat is stale, about 30 s, so a distributed start right after such a crash waits for that.
+Do not run two single-mode processes at once: they keep their newest-wins behaviour.
+
+To go **back to single**, stop every distributed process, remove the `cluster` block (or set
+`mode: single`) and start one process. Epochs stay increasing across the switch, so the
+single process is not fenced by leases the distributed ones left. `walle cluster status` and
+`walle check --connect` show which mode each instance runs.
+
+**Rolling upgrades.** In distributed mode, processes can be replaced one at a time within a
+version, but an upgrade that adds a migration follows the stop-everything procedure above.
+Mixed config versions are reported as drift (`walle.cluster.config_drift`), not blocked.
+
 ## Upgrading to a version with retention
 
 Migration `0015_log_retention` adds the byte accounting and the retention tables (see

@@ -65,6 +65,16 @@
 //!   its new `consumer_offsets` row; `ON CONFLICT DO NOTHING` on an existing row locks nothing.
 //!   It is one statement, and while it waits for a trim's `log_starts` lock it holds no
 //!   `consumer_offsets` row yet.
+//! - A *claim* is a join whose `ON CONFLICT DO UPDATE` records its epoch and member on an
+//!   existing row (`WHERE consumer_offsets.epoch <= excluded.epoch`), so it locks the group's
+//!   `consumer_offsets` row, fresh or existing (a refused update locks it too), while holding its
+//!   partition's `log_starts` row shared. It is one statement and takes them in that order:
+//!   `log_starts` (shared), then the `consumer_offsets` row. Trims take `log_starts`
+//!   exclusively and never lock `consumer_offsets`; commits lock `consumer_offsets` and never
+//!   `log_starts`; forgets lock `consumer_offsets` rows after the limits lock and never
+//!   `log_starts`; owner-fenced writes (below) hold a `consumer_offsets` row shared and then
+//!   parking rows, never `log_starts`. Nothing holds a `consumer_offsets` row while it waits
+//!   for `log_starts`, so a claim waiting for either lock closes no cycle.
 //! - A *trim* takes, in this order, the partition's trim lock (`TRIM_LOCK_CLASS`, a transaction
 //!   try-lock, which never waits), the `log_starts` row (exclusive) and the batch rows it
 //!   deletes. It reads `consumer_offsets` and `log_floors` without locking and never touches a
@@ -118,7 +128,38 @@
 //!   conflicts with a trim's `FOR UPDATE`: a trim that committed first is seen (the join starts
 //!   at its new start), and one that comes later waits for the join's insert to commit and then
 //!   counts the new group when it decides how far it may delete. So a trim racing a join never
-//!   deletes the offset the join chose.
+//!   deletes the offset the join chose. A *claim* runs the same insert (its `ON CONFLICT` only
+//!   updates the epoch and member of an existing row, never its offset), so the same holds.
+//!
+//! **Owner fencing (D14).** An owner-fenced parking write (`parking.rs`) is one autocommit
+//! statement whose first CTE, `fence AS MATERIALIZED (SELECT epoch FROM consumer_offsets ...
+//! FOR SHARE)`, reads the writer's row, and whose write carries the guard `NOT EXISTS (SELECT 1
+//! FROM fence WHERE fence.epoch > <fence epoch>)` in its own WHERE; the statement returns the
+//! row's epoch, so the caller tells `Fenced` (the guard wrote nothing) from a no-op. The guard
+//! refers to no row of the write, so it is evaluated, and the fence row read and locked, before
+//! the write produces or locks any row of its own. `record_skip` (`retention.rs`) does the same
+//! in a READ COMMITTED transaction of two statements: [`fenced_by`], then its insert. A missing
+//! row is not fenced (every owner joins or claims, which inserts it, before it writes).
+//!
+//! Why a claim cannot slip in between: the share lock is held to commit and conflicts with the
+//! row lock of every commit, fresh join, claim and forget. A claim that committed before the
+//! fenced statement's lock is seen (at READ COMMITTED a row lock always lands on the latest
+//! committed row version, also when it first waits for an in-flight claim, so the epoch the
+//! guard reads is the newest one); a claim that comes later waits until the write has
+//! committed, so the write precedes the claim and the new owner, which acts only after its
+//! claim, sees it. A stale owner that stalled between its local checks and the write can
+//! therefore never land the write after a takeover.
+//!
+//! Lock order of a fenced write: (1) the `consumer_offsets` row, shared, (2) the rows it writes
+//! (`parked`, `discarded`, `parked_redelivery`, or a `log_discards` insert). No path takes them
+//! the other way round: commits, joins, claims and forgets touch no parking row or
+//! `log_discards`, and purges and expiries (the pipeline's advisory lock, then `parked` rows) and
+//! unfenced (operator) writes, which are plain single statements again, read no
+//! `consumer_offsets`. Share holders do not conflict with each other. So the waits are: a
+//! commit, claim or forget waits for fenced writes, a fenced write waits for the holders of
+//! parking rows (other fenced writes, purges, expiries, operator writes), and none of those
+//! waits for a lock a commit, claim or forget holds (a forget's limits lock is taken by floor
+//! raises and forgets only). No cycle.
 //!
 //! **Wakeups.** Workers block in `wait_for` on a per-partition [`Notify`], re-checking the head
 //! at least every `FALLBACK_POLL` in case a wakeup was missed. An append that committed
@@ -161,6 +202,7 @@ use walle_core::log::{
     Offset, OffsetRange, ReplayWarnings, WriterLease,
 };
 use walle_core::migrations::MigrationError;
+use walle_core::parking::OwnerFence;
 use walle_core::retention::LimitKind;
 use walle_core::{Change, Position};
 
@@ -195,6 +237,29 @@ pub(crate) const LIMITS_LOCK_CLASS: i32 = 0x776c_696d; // "wlim"
 pub const VACUUM_LOCK_CLASS: i64 = 0x7761_6c6c_655f_7661; // "walle_va"
 /// Appends and bumps rely on READ COMMITTED (see module docs), whatever the database's default.
 pub(crate) const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+
+/// The owner-fence check of a write in `tx` (module docs, "Owner fencing"): read the fence's
+/// `consumer_offsets` row `FOR SHARE`, which holds it until `tx` ends, so no commit, join or
+/// claim records a newer epoch before the write commits. `Some(current)` when the stored epoch
+/// is above `fence.epoch` (the write must not apply); `None` when it is not, or there is no row.
+/// `tx` must run at READ COMMITTED (see [`BEGIN`]), so the read sees the latest committed epoch.
+pub(crate) async fn fenced_by(
+    tx: &mut PgConnection,
+    fence: &OwnerFence,
+) -> Result<Option<u64>, Box<dyn std::error::Error + Send + Sync>> {
+    let partition = i32::try_from(fence.partition)?;
+    let current: Option<i64> = sqlx::query_scalar(
+        "SELECT epoch FROM walle.consumer_offsets WHERE grp = $1 AND partition = $2 FOR SHARE",
+    )
+    .bind(&fence.group.0)
+    .bind(partition)
+    .fetch_optional(tx)
+    .await?;
+    // Stored epochs are never negative; a fence epoch beyond i64 is above all of them.
+    Ok(current
+        .map(|c| c as u64)
+        .filter(|current| *current > fence.epoch))
+}
 
 /// Postgres-backed `LogStore`.
 pub struct PgLog {
@@ -1294,6 +1359,72 @@ impl LogStore for PgLog {
                 }
                 // The group was forgotten between the two statements: join it afresh.
                 None => {}
+            }
+        }
+    }
+
+    async fn claim(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        let p = self.check(partition)?;
+        let epoch = epoch_param(lease.epoch)?;
+        loop {
+            // `join`'s statement (a fresh group is committed at the log start, read `FOR SHARE`
+            // against trims), and on an existing row the epoch and member are recorded unless
+            // the stored epoch is higher. The conflicting row is locked either way (module docs,
+            // "Lock order"). The offset is never changed.
+            let recorded = sqlx::query(
+                "INSERT INTO walle.consumer_offsets (grp, partition, next_offset, epoch, member) \
+                 SELECT $1, $2, s.start_offset, $3, $4 FROM walle.log_starts s \
+                 WHERE s.partition = $2 FOR SHARE \
+                 ON CONFLICT (grp, partition) DO UPDATE \
+                   SET epoch = excluded.epoch, member = excluded.member \
+                   WHERE consumer_offsets.epoch <= excluded.epoch",
+            )
+            .bind(&group.0)
+            .bind(p)
+            .bind(epoch)
+            .bind(&lease.member)
+            .execute(&self.read_pool)
+            .await
+            .map_err(backend)?
+            .rows_affected();
+            let stored: Option<(i64, i64)> = sqlx::query_as(
+                "SELECT next_offset, epoch FROM walle.consumer_offsets \
+                 WHERE grp = $1 AND partition = $2",
+            )
+            .bind(&group.0)
+            .bind(p)
+            .fetch_optional(&self.read_pool)
+            .await
+            .map_err(backend)?;
+            match stored {
+                // Epochs only grow: refused, or a newer claim committed since.
+                Some((_, current)) if epoch < current => {
+                    return Err(LogError::ConsumerFenced {
+                        group: group.0.clone(),
+                        partition,
+                        member: lease.member.clone(),
+                        epoch: lease.epoch,
+                        current: current as u64,
+                    });
+                }
+                // Recorded; an operator's forget-group between the two statements can only have
+                // deleted the row, which the read would have shown as `None`.
+                Some((next, _)) if recorded > 0 => return Ok(offset(next)),
+                // Nothing recorded and not fenced: without a log start the insert selects
+                // nothing (so its conflict never fires), and retrying would loop forever.
+                _ if recorded == 0 && !self.has_log_start(p).await? => {
+                    return Err(LogError::Backend(
+                        format!("partition {partition} has no log start").into(),
+                    ));
+                }
+                // The row changed between the two statements (the group was forgotten, and
+                // perhaps joined again): claim afresh.
+                _ => {}
             }
         }
     }

@@ -46,9 +46,10 @@ pub async fn run_check(path: &Path, connect: bool, json: bool, out: &mut dyn Wri
                 "config",
                 Severity::Ok,
                 format!(
-                    "{} sources, {} pipelines",
+                    "{} sources, {} pipelines, cluster mode {}",
                     config.sources.len(),
-                    config.pipelines.len()
+                    config.pipelines.len(),
+                    config.cluster_mode()
                 ),
             ));
             findings.extend(offline_findings(&config));
@@ -192,6 +193,7 @@ async fn connected_findings(config: &Config) -> Vec<Finding> {
                     .all(|s| s.guard().is_ok() && s.pending.is_empty())
                 {
                     findings.extend(log_findings(config).await);
+                    findings.extend(cluster_findings(config).await);
                 }
             }
             Ok(Err(e)) => findings.push(finding(Severity::Fail, e.to_string())),
@@ -361,6 +363,110 @@ async fn log_findings(config: &Config) -> Vec<Finding> {
             findings
         }
     }
+}
+
+/// Upper bound for reading the instance registry and the cluster tables.
+const CLUSTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The `cluster` finding: a live instance doing work in the other mode than this config is a
+/// Fail (this config could not start beside it); in `distributed`, items no member has held for
+/// two `lease_ttl`s are a Warn. Only reads.
+async fn cluster_findings(config: &Config) -> Vec<Finding> {
+    let read = async {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&config.system_db)
+            .await
+            .map_err(|e| e.to_string())?;
+        // The migrations are current, so this changes nothing.
+        let instances = walle_log_sql::PgInstances::from_pool(pool.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        let listing = walle_core::instances::InstanceRegistry::list(&instances)
+            .await
+            .map_err(|e| e.to_string())?;
+        let view = walle_log_sql::cluster_view(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        pool.close().await;
+        Ok::<_, String>((listing, view))
+    };
+    let finding = |severity, message: String| Finding::new("cluster", "status", severity, message);
+    match tokio::time::timeout(CLUSTER_TIMEOUT, read).await {
+        Err(_) => vec![finding(
+            Severity::Fail,
+            format!("timed out after {CLUSTER_TIMEOUT:?} reading the cluster"),
+        )],
+        Ok(Err(e)) => vec![finding(Severity::Fail, e)],
+        Ok(Ok((listing, view))) => vec![cluster_finding(config, &listing, &view)],
+    }
+}
+
+/// [`cluster_findings`] on what was read.
+fn cluster_finding(
+    config: &Config,
+    listing: &walle_core::instances::InstanceListing,
+    view: &walle_core::cluster::ClusterView,
+) -> Finding {
+    let ours = config.cluster_mode();
+    let finding = |severity, message: String| Finding::new("cluster", "status", severity, message);
+    // Our own id is not registered: nothing here is this config's process.
+    if let Some(other) = walle_core::instances::mode_conflict(ours, uuid::Uuid::nil(), listing) {
+        return finding(
+            Severity::Fail,
+            format!(
+                "instance {} on {} runs in {} mode; this config ({ours}) cannot start beside it \
+                 (see Upgrades -> single to distributed)",
+                other.id,
+                other.hostname,
+                other.cluster_mode()
+            ),
+        );
+    }
+    if ours == walle_core::cluster::ClusterMode::Single {
+        return finding(
+            Severity::Ok,
+            "single mode; no instance runs distributed".into(),
+        );
+    }
+    let unheld = crate::cluster_cmd::unheld(view, config.cluster_settings().lease_ttl);
+    if !unheld.is_empty() {
+        let items: Vec<String> = unheld
+            .iter()
+            .map(|(name, since)| {
+                format!(
+                    "{name} ({})",
+                    humantime::format_duration(std::time::Duration::from_secs(since.as_secs()))
+                )
+            })
+            .collect();
+        return finding(
+            Severity::Warn,
+            format!(
+                "{} items have had no holder for over two lease_ttls: {}",
+                unheld.len(),
+                items.join(", ")
+            ),
+        );
+    }
+    let live: std::collections::BTreeSet<_> = view
+        .members
+        .iter()
+        .filter(|m| m.expires_at >= view.now)
+        .map(|m| m.member)
+        .collect();
+    let held = view
+        .leases
+        .iter()
+        .filter(|l| l.holder.is_some() && l.expires_at >= view.now)
+        .count();
+    finding(
+        Severity::Ok,
+        format!(
+            "distributed mode; {} live members, {held} leases held",
+            live.len()
+        ),
+    )
 }
 
 /// One finding per consumer group in the log, with its backlog: at a `block` limit (Fail), at
@@ -1010,5 +1116,113 @@ pipelines:
         load(&format!(
             "{MINIMAL}log: {{ backlog: {{ max_bytes: 1MiB }} }}\n"
         ))
+    }
+
+    mod cluster {
+        use std::collections::BTreeMap;
+
+        use walle_core::cluster::{ChangeSignal, ClusterMode, ClusterView, MemberId, MemberRow};
+        use walle_core::health::Readiness;
+        use walle_core::instances::{
+            ClusterReport, Instance, InstanceListing, InstanceReport, Totals,
+        };
+
+        use super::*;
+
+        const S: i64 = 1_000_000;
+        const NOW: i64 = 1_000_000 * S;
+
+        fn config(cluster: &str) -> Config {
+            Config::parse_with_env(&format!("{MINIMAL}{cluster}"), |_| None).unwrap()
+        }
+
+        fn listing(modes: &[Option<ClusterMode>]) -> InstanceListing {
+            let instances = modes
+                .iter()
+                .enumerate()
+                .map(|(n, mode)| Instance {
+                    id: uuid::Uuid::from_u128(n as u128 + 1),
+                    hostname: format!("h{n}"),
+                    version: "0".into(),
+                    roles: vec!["worker".into()],
+                    started_at: 0,
+                    last_seen: NOW - S,
+                    config_digest: String::new(),
+                    report: InstanceReport {
+                        readiness: Readiness::new().report(),
+                        totals: Totals::default(),
+                        slots: Vec::new(),
+                        paused: BTreeMap::new(),
+                        pipelines: Vec::new(),
+                        blocked: None,
+                        log: None,
+                        cluster: mode.map(|mode| ClusterReport {
+                            mode,
+                            ..ClusterReport::default()
+                        }),
+                    },
+                })
+                .collect();
+            InstanceListing {
+                now: NOW,
+                instances,
+            }
+        }
+
+        fn view(members: Vec<MemberRow>) -> ClusterView {
+            ClusterView {
+                token: ChangeSignal::new().token(),
+                members,
+                leases: Vec::new(),
+                now: NOW,
+            }
+        }
+
+        #[test]
+        fn mode_conflict_fails() {
+            let distributed = config("cluster: { mode: distributed }\n");
+            let f = cluster_finding(&distributed, &listing(&[None]), &view(Vec::new()));
+            assert_eq!(f.severity, Severity::Fail, "{f:?}");
+            // Printed as `fail  cluster: status: ...`.
+            assert_eq!((f.subject.as_str(), f.check), ("cluster", "status"));
+            assert!(
+                f.message.contains("runs in single mode")
+                    && f.message.contains("this config (distributed)"),
+                "{f:?}"
+            );
+            let single = config("");
+            let f = cluster_finding(
+                &single,
+                &listing(&[Some(ClusterMode::Distributed)]),
+                &view(Vec::new()),
+            );
+            assert_eq!(f.severity, Severity::Fail, "{f:?}");
+            let f = cluster_finding(&single, &listing(&[None]), &view(Vec::new()));
+            assert_eq!(f.severity, Severity::Ok, "{f:?}");
+        }
+
+        #[test]
+        fn unheld_items_warn() {
+            let distributed = config("cluster: { mode: distributed, lease_ttl: 10s }\n");
+            let member = MemberRow {
+                scope: "workers:p1".into(),
+                member: MemberId(uuid::Uuid::from_u128(1)),
+                joined_at: NOW - 60 * S,
+                expires_at: NOW + 10 * S,
+                items: vec!["0".into()],
+                digest: "d".into(),
+            };
+            let live = listing(&[Some(ClusterMode::Distributed)]);
+            let f = cluster_finding(&distributed, &live, &view(vec![member.clone()]));
+            assert_eq!(f.severity, Severity::Warn, "{f:?}");
+            assert!(f.message.contains("partition:p1:0 (1m)"), "{f:?}");
+            let fresh = MemberRow {
+                joined_at: NOW - 5 * S,
+                ..member
+            };
+            let f = cluster_finding(&distributed, &live, &view(vec![fresh]));
+            assert_eq!(f.severity, Severity::Ok, "{f:?}");
+            assert!(f.message.contains("1 live members, 0 leases held"), "{f:?}");
+        }
     }
 }

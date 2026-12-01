@@ -15,14 +15,15 @@ use sqlx::postgres::Postgres;
 use sqlx::types::Json;
 use tokio::sync::oneshot;
 use walle_core::log::{LogError, Offset};
+use walle_core::parking::OwnerFence;
 use walle_core::retention::{
     BatchSpan, Discard, DiscardKind, FORGET_GROUP_ACTION, FloorRaise, ForgetBy, GroupUsage,
     LimitKind, LogRetention, LogUsage, PartitionUsage, Trimmed,
 };
 
 use crate::postgres::{
-    BEGIN, LIMITS_LOCK_CLASS, PgLog, TRIM_LOCK_CLASS, VACUUM_LOCK_CLASS, backend, offset,
-    offset_param,
+    BEGIN, LIMITS_LOCK_CLASS, PgLog, TRIM_LOCK_CLASS, VACUUM_LOCK_CLASS, backend, fenced_by,
+    offset, offset_param,
 };
 
 /// `timestamptz` column `$t` as unix microseconds.
@@ -487,20 +488,40 @@ impl LogRetention for PgLog {
         Ok(Some(written))
     }
 
-    async fn record_skip(&self, discard: &Discard) -> Result<(), LogError> {
+    async fn record_skip(
+        &self,
+        discard: &Discard,
+        fence: Option<&OwnerFence>,
+    ) -> Result<(), LogError> {
         let p = self.check(discard.partition)?;
         let entries = i64::try_from(discard.entries).unwrap_or(i64::MAX);
-        sqlx::query_as::<_, DiscardRow>(INSERT_DISCARD)
+        let insert = sqlx::query_as::<_, DiscardRow>(INSERT_DISCARD)
             .bind(&discard.pipeline)
             .bind(p)
             .bind(offset_param(discard.from))
             .bind(offset_param(discard.to))
             .bind(entries)
             .bind(discard.kind.as_str())
-            .bind(discard.reason.as_str())
-            .fetch_one(self.read_pool())
-            .await
-            .map_err(backend)?;
+            .bind(discard.reason.as_str());
+        let Some(fence) = fence else {
+            insert.fetch_one(self.read_pool()).await.map_err(backend)?;
+            return Ok(());
+        };
+        // Owner-fenced (`postgres.rs` module docs, "Owner fencing"): the check, holding the
+        // fence's row shared, and the insert share one transaction. Skips are rare, so this
+        // write keeps the two statements rather than folding the check into the insert.
+        let mut tx = self.read_pool().begin_with(BEGIN).await.map_err(backend)?;
+        if let Some(current) = fenced_by(&mut tx, fence).await.map_err(LogError::Backend)? {
+            return Err(LogError::ConsumerFenced {
+                group: fence.group.0.clone(),
+                partition: fence.partition,
+                member: String::new(),
+                epoch: fence.epoch,
+                current,
+            });
+        }
+        insert.fetch_one(&mut *tx).await.map_err(backend)?;
+        tx.commit().await.map_err(backend)?;
         Ok(())
     }
 

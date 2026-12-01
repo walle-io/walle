@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::SourceId;
+use crate::log::WriterLease;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -95,6 +96,14 @@ pub enum BackfillError {
         from: BackfillState,
         to: BackfillState,
     },
+    /// A fenced write (distributed mode) was refused: `writer` has a newer epoch than `epoch` in
+    /// `walle.writer_epochs`, so a newer reader leader owns the source. Nothing was changed.
+    #[error("backfill {id}: writer {writer} at epoch {epoch} is fenced by a newer epoch")]
+    Fenced {
+        id: String,
+        writer: String,
+        epoch: u64,
+    },
     #[error("backfill store: {0}")]
     Backend(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -142,7 +151,17 @@ pub trait BackfillStore: Send + Sync {
     async fn note_error(&self, id: &str, error: &str) -> Result<Backfill, BackfillError>;
 
     /// Pending | Running → Failed, recording `error`.
-    async fn fail(&self, id: &str, error: &str) -> Result<Backfill, BackfillError>;
+    ///
+    /// With `fence` (a distributed-mode reader leader: `backfill:<source>` at its epoch), only
+    /// while the writer's recorded epoch (`walle.writer_epochs`, 0 if absent) is at most
+    /// `fence.epoch`, in the same statement: otherwise `Err(Fenced)`, leaving the backfill
+    /// unchanged. `None` (single mode, operators) is unconditional.
+    async fn fail(
+        &self,
+        id: &str,
+        error: &str,
+        fence: Option<&WriterLease>,
+    ) -> Result<Backfill, BackfillError>;
 
     /// Pending | Running → Cancelled.
     async fn cancel(&self, id: &str) -> Result<Backfill, BackfillError>;

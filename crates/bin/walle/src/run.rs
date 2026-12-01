@@ -1,6 +1,11 @@
-//! Single-process run: readers, log and workers wired from a `Config`.
+//! A walle process: readers, log and workers wired from a `Config`.
+//!
+//! In `cluster.mode: single` every reader and worker runs here. In `distributed` (D4-D6) one
+//! [`Coordinator`] per process holds leases in the system DB: readers run through a
+//! [`ReaderSupervisor`] (the source runs only while this process leads it) and workers run the
+//! partitions they hold ([`Assignment::Leased`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,15 +15,20 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use walle_api::server::{ApiBound, ApiServer};
 use walle_api::state::{ApiState, InstanceInfo, Stores};
 use walle_core::SourceId;
 use walle_core::audit::AuditError;
 use walle_core::backfill::{BackfillError, BackfillStore};
+use walle_core::cluster::{
+    ClusterMode, ClusterSettings, Coordinator, CoordinatorHandle, CoordinatorObserver,
+    CoordinatorStatus, LeaseError, LeaseStore, MemberId, ScopeKind, ScopeSpec, TokioClock,
+};
 use walle_core::control::{ControlError, PauseGate};
 use walle_core::emit::{AppendGate, Emitter, LogEmitter};
 use walle_core::health::Readiness;
-use walle_core::instances::{InstanceError, InstanceRegistry};
+use walle_core::instances::{InstanceError, InstanceRegistry, STALE_AFTER};
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore, WriterLease};
 use walle_core::migrations::MigrationError;
 use walle_core::parking::{ParkError, ParkingStore};
@@ -27,19 +37,24 @@ use walle_core::schema::{SchemaError, SchemaRegistry};
 use walle_core::sink::{DeliveryGuarantee, Sink, SinkError, SinkRegistry, TransactionalSink};
 use walle_core::source::{Source, SourceError};
 use walle_log_sql::{
-    ControlWatcher, PgAudit, PgBackfills, PgControls, PgInstances, PgLog, PgLogPools, PgParking,
-    PgSchemaRegistry, PgSessions,
+    ControlWatcher, PgAudit, PgBackfills, PgControls, PgInstances, PgLeases, PgLog, PgLogPools,
+    PgParking, PgSchemaRegistry, PgSessions,
 };
 use walle_source_postgres::{
     InitialSnapshot, MemoryBackpressure, PostgresSource, PostgresSourceConfig, SlotStatsHandle,
+    TakeoverPolicy,
 };
-use walle_telemetry::{LogMetrics, MeteredLog, SourceMetrics, Telemetry, WorkerMetrics};
+use walle_telemetry::{
+    ClusterMetrics, LogMetrics, MeteredLog, SourceMetrics, Telemetry, WorkerMetrics,
+};
 use walle_transform::Transform;
-use walle_worker::{FailurePolicy, Worker, WorkerConfig, WorkerError};
+use walle_worker::{Assignment, FailurePolicy, PartitionStatus, Worker, WorkerConfig, WorkerError};
 
 use crate::cli::Role;
-use crate::config::{Config, Interpolated, PipelineConfig};
+use crate::config::{Config, Interpolated, PipelineConfig, SourceConfig};
+use crate::heartbeat::ClusterProbe;
 use crate::janitor::{JanitorReport, JanitorSettings};
+use crate::reader_ha::{ReaderState, ReaderSupervisor, busy_limit, leased_emitter};
 use crate::registry::sink_registry;
 use crate::sampler::{self, SamplerContext, SlotSamplerContext, SlotTarget};
 
@@ -59,6 +74,8 @@ pub enum RunError {
     Instances(#[from] InstanceError),
     #[error("pipeline controls: {0}")]
     Controls(#[from] ControlError),
+    #[error("cluster leases: {0}")]
+    Leases(#[from] LeaseError),
     #[error("pipeline {pipeline}: cannot build sink: {source}")]
     Sink { pipeline: String, source: SinkError },
     #[error("source {id}: {source}")]
@@ -76,6 +93,17 @@ pub enum RunError {
     SystemDbPool {
         purpose: &'static str,
         source: sqlx::Error,
+    },
+    /// Another walle process on this system DB runs in the other cluster mode.
+    #[error(
+        "cannot start in {ours} mode: instance {instance} on {hostname} runs in {theirs} mode; \
+         stop it first (see Upgrades -> single to distributed)"
+    )]
+    ClusterModeConflict {
+        ours: ClusterMode,
+        theirs: ClusterMode,
+        instance: uuid::Uuid,
+        hostname: String,
     },
     #[error("{0}")]
     Config(String),
@@ -155,6 +183,9 @@ pub struct RunHooks {
     /// walle's own metering), e.g. to time each operation exactly. The janitor and the workers'
     /// skip records use the unwrapped store.
     pub log_layer: Option<LogLayer>,
+    /// Wraps the lease store of a `distributed` process's coordinator, e.g. to cut it off from
+    /// the system DB's leases. Unused in `single` mode.
+    pub lease_layer: Option<LeaseLayer>,
 }
 
 /// A [`RunHooks::log_layer`]: given the process's log store, returns the one to use instead.
@@ -167,6 +198,20 @@ pub type WrapLog = dyn Fn(Arc<dyn LogStore>) -> Arc<dyn LogStore> + Send + Sync;
 impl std::fmt::Debug for LogLayer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("LogLayer")
+    }
+}
+
+/// A [`RunHooks::lease_layer`]: given the coordinator's lease store, returns the one to use
+/// instead.
+#[derive(Clone)]
+pub struct LeaseLayer(pub Arc<WrapLeases>);
+
+/// The function of a [`LeaseLayer`].
+pub type WrapLeases = dyn Fn(Arc<dyn LeaseStore>) -> Arc<dyn LeaseStore> + Send + Sync;
+
+impl std::fmt::Debug for LeaseLayer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LeaseLayer")
     }
 }
 
@@ -228,11 +273,46 @@ async fn run_unmasked(
         .filter_map(|role| role.to_possible_value())
         .map(|value| value.get_name().to_owned())
         .collect();
-    let instance = crate::heartbeat::instance(&config, uuid::Uuid::now_v7(), role_names)
-        .map_err(RunError::Config)?;
+    let instance = crate::heartbeat::instance(
+        &config,
+        // Distributed mode: the id `service.instance.id` carries, so traces and metrics join
+        // `walle.instances`.
+        telemetry.instance_id().unwrap_or_else(uuid::Uuid::now_v7),
+        role_names,
+    )
+    .map_err(RunError::Config)?;
 
     // Refuse a system DB this binary must not run on, and apply or verify its migrations.
     crate::migrate::prepare(&config).await?;
+    // Refuse to run beside a process in the other cluster mode, and register this one in the
+    // same transaction so two processes starting together cannot both pass.
+    if run_readers || run_workers {
+        let ours = config.cluster_mode();
+        let registry = PgInstances::from_pool(lazy_pool(&config, 1, "cluster mode guard")?).await?;
+        let admitted = admit_mode(
+            ours,
+            || async {
+                registry
+                    .register_exclusive(&instance, |listing| {
+                        walle_core::instances::mode_conflict(ours, instance.id, listing).map(|i| {
+                            ModeBlocker {
+                                instance: i.id,
+                                hostname: i.hostname.clone(),
+                                mode: i.cluster_mode(),
+                            }
+                        })
+                    })
+                    .await
+            },
+            MODE_GUARD_WAIT,
+            MODE_GUARD_POLL,
+            &shutdown,
+        )
+        .await?;
+        if !admitted {
+            return Ok(());
+        }
+    }
     let api_state = match api_catalog {
         Some(catalog) => Some(api_state(&config, &instance, telemetry, catalog).await?),
         None => None,
@@ -245,6 +325,7 @@ async fn run_unmasked(
     let slots = SlotStatsHandle::new();
     let heartbeat = |paused: crate::heartbeat::PausedReader,
                      janitor: Option<watch::Receiver<JanitorReport>>,
+                     cluster: Option<ClusterProbe>,
                      stop: CancellationToken| {
         crate::heartbeat::spawn(
             Arc::clone(&instances),
@@ -254,6 +335,7 @@ async fn run_unmasked(
             slots.clone(),
             paused,
             janitor,
+            cluster,
             crate::heartbeat::INTERVAL,
             stop,
         )
@@ -264,7 +346,7 @@ async fn run_unmasked(
         let server = api
             .zip(api_state)
             .map(|(bound, state)| serve_api(&config, bound, state, shutdown.clone()));
-        let heartbeat = heartbeat(None, None, shutdown.clone());
+        let heartbeat = heartbeat(None, None, None, shutdown.clone());
         readiness.set_started();
         shutdown.cancelled().await;
         let _ = heartbeat.await;
@@ -309,12 +391,14 @@ async fn run_unmasked(
     };
     // Every reader runs its source's backfills; their state lives in the same system DB.
     let backfills: Option<Arc<dyn BackfillStore>> = if run_readers {
-        Some(Arc::new(PgBackfills::from_pool(reader_pool).await?))
+        Some(Arc::new(PgBackfills::from_pool(reader_pool.clone()).await?))
     } else {
         None
     };
     let worker_schemas: Option<Arc<dyn SchemaRegistry>> = if run_workers {
-        Some(Arc::new(PgSchemaRegistry::from_pool(worker_pool).await?))
+        Some(Arc::new(
+            PgSchemaRegistry::from_pool(worker_pool.clone()).await?,
+        ))
     } else {
         None
     };
@@ -322,13 +406,32 @@ async fn run_unmasked(
     let log_metrics = LogMetrics::new(&meter);
     let source_metrics = SourceMetrics::new(&meter);
     let worker_metrics = WorkerMetrics::new(&meter);
+    // Distributed mode only: single mode registers no cluster instruments at all.
+    let cluster_metrics = match config.cluster_mode() {
+        ClusterMode::Single => None,
+        ClusterMode::Distributed => Some(ClusterMetrics::new(&meter)),
+    };
     let pg_log = Arc::new(pg_log.with_observer(Arc::new(log_metrics.clone())));
     let log: Arc<dyn LogStore> = Arc::new(MeteredLog::new(pg_log.clone(), log_metrics.clone()));
     let log = match &hooks.log_layer {
         Some(layer) => (layer.0)(log),
         None => log,
     };
-    let epoch = unix_millis();
+    // `single`: past every epoch a previous run (in any mode) recorded, so a restart after a
+    // distributed period, or with the clock set back, is not fenced by its own history.
+    // `distributed` leases carry their own epochs; this one only seeds what is not leased.
+    let epoch = match config.cluster_mode() {
+        ClusterMode::Single => {
+            // On the pool of a role this process runs, so no other role's pool opens a connection.
+            let pool = if run_readers {
+                &reader_pool
+            } else {
+                &worker_pool
+            };
+            single_epoch(unix_millis(), walle_log_sql::max_recorded_epoch(pool)).await?
+        }
+        ClusterMode::Distributed => unix_millis(),
+    };
     let stop = shutdown.child_token();
     // Watched only where workers run; the API reads and writes the rows on its own pool.
     let controls: Option<ControlWatcher> = if run_workers {
@@ -337,6 +440,27 @@ async fn run_unmasked(
         Some(store.watch(&pipelines, CONTROL_POLL, stop.clone()).await?)
     } else {
         None
+    };
+    // `distributed`: one coordinator holds this process's leases. It stops with `stop`: it asks
+    // for every lease back, waits for the readers and workers to stop at a boundary and hand
+    // theirs back, then leaves. Started after the last fallible step, so an error
+    // return never leaves it running.
+    let cluster = match config.cluster_mode() {
+        ClusterMode::Single => None,
+        ClusterMode::Distributed => Some(
+            start_cluster(
+                &config,
+                MemberId(instance.id),
+                run_readers,
+                run_workers,
+                hooks.lease_layer.as_ref(),
+                cluster_metrics
+                    .clone()
+                    .map(|m| Arc::new(m) as Arc<dyn CoordinatorObserver>),
+                stop.clone(),
+            )
+            .await?,
+        ),
     };
     let mut tasks: JoinSet<(String, Result<(), RunError>)> = JoinSet::new();
     let mut slot_targets = Vec::new();
@@ -364,29 +488,30 @@ async fn run_unmasked(
     // Workers record their skips to a `discard: old` floor (D9, D10) in the store the janitor
     // raises floors in.
     let retention: Arc<dyn LogRetention> = pg_log.clone();
+    // `distributed`: the janitor stops after the coordinator left, so the order of a stop is
+    // readers and workers, then the coordinator, then the janitor.
+    let janitor_stop = match &cluster {
+        Some(_) => CancellationToken::new(),
+        None => stop.clone(),
+    };
     let (janitor, janitor_report) = crate::janitor::spawn(
         pg_log,
         JanitorSettings::from_config(&config, Arc::clone(&instances), sources),
         crate::janitor::limits(&config),
         block_tx,
         log_metrics.clone(),
-        stop.clone(),
+        janitor_stop.clone(),
     );
     tasks.spawn(supervised_janitor(janitor));
+    // What a distributed heartbeat reports besides the coordinator's view.
+    let mut reader_states: Vec<(String, watch::Receiver<ReaderState>)> = Vec::new();
+    let mut partition_states: Vec<(String, watch::Receiver<BTreeMap<u32, PartitionStatus>>)> =
+        Vec::new();
 
     if let (Some(schemas), Some(backfills)) = (&reader_schemas, &backfills) {
         for source in &config.sources {
             let id = source.id.clone();
-            let emitter: Arc<dyn Emitter> = Arc::new(
-                LogEmitter::new(
-                    Arc::clone(&log),
-                    WriterLease {
-                        writer: format!("reader:{id}"),
-                        epoch,
-                    },
-                )
-                .with_gate(append_gate.clone()),
-            );
+            let flag = readiness.register(format!("reader:{id}"));
             let reader = PostgresSource::new(
                 PostgresSourceConfig {
                     source_id: SourceId(id.clone()),
@@ -407,12 +532,51 @@ async fn run_unmasked(
             .with_metrics(source_metrics.clone())
             .with_backfills(Arc::clone(backfills), source.backfill_config())
             .with_initial_snapshots(initial_snapshots(&config, &source.id))
-            .with_readiness(readiness.register(format!("reader:{id}")));
+            .with_readiness(flag.clone());
             slot_targets.push(SlotTarget {
                 source: id.clone(),
                 slot: reader.slot_name(),
                 connection_url: source.connection.clone(),
             });
+            if let Some(cluster) = &cluster {
+                // `distributed`: the source runs while this process leads it (D6).
+                let reader = match &cluster_metrics {
+                    Some(metrics) => reader.with_cluster_metrics(metrics.clone()),
+                    None => reader,
+                };
+                let takeover = ReaderTakeover::of(source, cluster.settings.lease_ttl);
+                let reader = match takeover.policy {
+                    Some(policy) => reader.with_takeover(policy),
+                    None => reader,
+                };
+                let supervisor = ReaderSupervisor::new(
+                    id.clone(),
+                    Arc::new(reader),
+                    leased_emitter(Arc::clone(&log), append_gate.clone(), &id),
+                    cluster.handle.subscribe(READERS_SCOPE),
+                    Arc::new(cluster.handle.clone()),
+                    flag,
+                )
+                .with_busy_limit(takeover.busy_limit);
+                reader_states.push((id.clone(), supervisor.state()));
+                let stop = stop.clone();
+                tasks.spawn(async move {
+                    tracing::info!(source = %id, "reader starting (leader or standby)");
+                    supervisor.run(stop).await;
+                    (format!("reader:{id}"), Ok(()))
+                });
+                continue;
+            }
+            let emitter: Arc<dyn Emitter> = Arc::new(
+                LogEmitter::new(
+                    Arc::clone(&log),
+                    WriterLease {
+                        writer: format!("reader:{id}"),
+                        epoch,
+                    },
+                )
+                .with_gate(append_gate.clone()),
+            );
             let stop = stop.clone();
             tasks.spawn(async move {
                 tracing::info!(source = %id, "reader starting");
@@ -433,7 +597,15 @@ async fn run_unmasked(
     if let (Some(parking), Some(schemas)) = (parking, &worker_schemas) {
         for (pipeline, sink, transform) in sinks {
             let pipeline_id = pipeline.id.clone();
-            let config = worker_config(pipeline, transform, log.partitions(), epoch);
+            let mut config = worker_config(pipeline, transform, log.partitions(), epoch);
+            if let Some(cluster) = &cluster {
+                // `distributed`: the partitions this process holds (D5).
+                config.assignment = Assignment::Leased {
+                    member: instance.id.to_string(),
+                    guards: cluster.handle.subscribe(&workers_scope(&pipeline_id)),
+                    handback: Arc::new(cluster.handle.clone()),
+                };
+            }
             let (log, parking, schemas) =
                 (Arc::clone(&log), Arc::clone(&parking), Arc::clone(schemas));
             let worker = match sink {
@@ -459,6 +631,9 @@ async fn run_unmasked(
                     .as_ref()
                     .map_or_else(PauseGate::never, |c| c.gate(&pipeline_id)),
             );
+            if cluster.is_some() {
+                partition_states.push((pipeline_id.clone(), worker.partition_status()));
+            }
             sampled_pipelines.push(pipeline_id.clone());
             let stop = stop.clone();
             tasks.spawn(async move {
@@ -483,8 +658,35 @@ async fn run_unmasked(
     // the rest. The slot sampler runs whether or not telemetry is configured: the heartbeat
     // reports its samples (D15).
     let paused = controls.as_ref().map(|c| c.subscribe());
+    let probe = cluster.as_ref().map(|cluster| {
+        cluster_probe(
+            cluster.handle.clone(),
+            reader_states.clone(),
+            partition_states.clone(),
+        )
+    });
+    let cluster_sampler = cluster_metrics
+        .zip(cluster.as_ref())
+        .map(|(metrics, cluster)| ClusterSampler {
+            metrics,
+            handle: cluster.handle.clone(),
+            scopes: cluster_scopes(&config, run_readers, run_workers)
+                .into_iter()
+                .map(|spec| spec.scope)
+                .collect(),
+            readers: reader_states,
+            partitions: partition_states,
+        });
+    if let Some(cluster) = cluster {
+        tasks.spawn(supervised_cluster(cluster, stop.clone(), janitor_stop));
+    }
     let mut background: Vec<JoinHandle<()>> =
-        vec![heartbeat(paused, Some(janitor_report), stop.clone())];
+        vec![heartbeat(paused, Some(janitor_report), probe, stop.clone())];
+    if let Some(cluster_sampler) = cluster_sampler {
+        background.push(tokio::spawn(
+            cluster_sampler.run(telemetry.sample_interval(), stop.clone()),
+        ));
+    }
     if !slot_targets.is_empty() {
         background.push(tokio::spawn(sampler::run_slots(
             SlotSamplerContext {
@@ -567,7 +769,13 @@ async fn api_state(
         )
         .await?,
     );
+    // Read straight from the tables (the API may run without a coordinator): only a
+    // `distributed` config has a cluster view.
+    let cluster: Option<Arc<dyn walle_api::cluster::ClusterSource>> = (config.cluster_mode()
+        == walle_core::cluster::ClusterMode::Distributed)
+        .then(|| Arc::new(PoolClusterView(pool.clone())) as _);
     let stores = Stores {
+        cluster,
         audit: Arc::new(PgAudit::from_pool(pool.clone()).await?),
         instances: Arc::new(PgInstances::from_pool(pool.clone()).await?),
         retention: pg_log.clone(),
@@ -593,6 +801,18 @@ async fn api_state(
     )
     .map_err(|e| RunError::Config(e.to_string()))?;
     Ok((state, sessions))
+}
+
+/// [`walle_log_sql::cluster_view`] on the API's pool.
+struct PoolClusterView(sqlx::PgPool);
+
+#[async_trait::async_trait]
+impl walle_api::cluster::ClusterSource for PoolClusterView {
+    async fn view(
+        &self,
+    ) -> Result<walle_core::cluster::ClusterView, walle_core::cluster::LeaseError> {
+        walle_log_sql::cluster_view(&self.0).await
+    }
 }
 
 /// The API listener, its audit pruner, its rate sampler and, with sessions, the deletion of
@@ -746,6 +966,353 @@ async fn supervised_janitor(janitor: JoinHandle<()>) -> (String, Result<(), RunE
     (JANITOR.to_owned(), result)
 }
 
+/// The scope of every reader process (D6); items are the source ids it has configured.
+pub const READERS_SCOPE: &str = "readers";
+
+/// The scope of `pipeline`'s workers (D5); items are its partitions, `"0"` to `"P-1"`.
+pub fn workers_scope(pipeline: &str) -> String {
+    format!("workers:{pipeline}")
+}
+
+/// The coordinator task's name, in errors.
+const COORDINATOR: &str = "cluster coordinator";
+
+/// A `distributed` process's coordinator.
+struct Cluster {
+    handle: CoordinatorHandle,
+    /// Aborts the coordinator when dropped: a run future that is dropped (its task aborted)
+    /// never leaves a coordinator renewing leases nothing runs under.
+    join: AbortOnDropHandle<()>,
+    settings: ClusterSettings,
+}
+
+/// The coordinator's settings from `cluster.*`. Its drain at a stop (waiting for the readers and
+/// workers to hand their leases back) gets four fifths of `shutdown_timeout`, so it leaves and the
+/// janitor and telemetry still stop within the process's deadline.
+fn cluster_settings(config: &Config) -> ClusterSettings {
+    let cluster = config.cluster_settings();
+    ClusterSettings {
+        lease_ttl: cluster.lease_ttl,
+        renew_interval: cluster.renew_interval,
+        safety_margin: cluster.safety_margin,
+        shutdown_timeout: config.shutdown_timeout.mul_f64(0.8),
+    }
+}
+
+/// The scopes this process takes part in: `readers` with its sources (when it runs readers and
+/// has any), and `workers:<pipeline>` with every partition per pipeline (when it runs workers).
+/// Each membership carries the digest of the config it runs that scope with.
+fn cluster_scopes(config: &Config, run_readers: bool, run_workers: bool) -> Vec<ScopeSpec> {
+    let mut scopes = Vec::new();
+    if run_readers && !config.sources.is_empty() {
+        scopes.push(ScopeSpec {
+            scope: READERS_SCOPE.to_owned(),
+            items: config.sources.iter().map(|s| s.id.clone()).collect(),
+            kind: ScopeKind::Readers,
+            digest: crate::describe::readers_digest(config),
+        });
+    }
+    if run_workers {
+        for pipeline in &config.pipelines {
+            scopes.push(ScopeSpec {
+                scope: workers_scope(&pipeline.id),
+                items: (0..config.log.partitions).map(|p| p.to_string()).collect(),
+                kind: ScopeKind::Partitions {
+                    pipeline: pipeline.id.clone(),
+                },
+                digest: crate::describe::pipeline_digest(config, pipeline),
+            });
+        }
+    }
+    scopes
+}
+
+/// Starts the coordinator of `member` on a lease store with a pool of 2 connections (renewals
+/// and acquisitions) plus its listener's own connection.
+async fn start_cluster(
+    config: &Config,
+    member: MemberId,
+    run_readers: bool,
+    run_workers: bool,
+    layer: Option<&LeaseLayer>,
+    observer: Option<Arc<dyn CoordinatorObserver>>,
+    stop: CancellationToken,
+) -> Result<Cluster, RunError> {
+    let pool = lazy_pool(config, 2, "cluster leases")?;
+    let store: Arc<dyn LeaseStore> = Arc::new(PgLeases::from_pool(pool).await?);
+    let store = match layer {
+        Some(layer) => (layer.0)(store),
+        None => store,
+    };
+    let settings = cluster_settings(config);
+    let scopes = cluster_scopes(config, run_readers, run_workers);
+    let (handle, join) = match observer {
+        Some(observer) => Coordinator::spawn_observed(
+            store,
+            member,
+            settings,
+            scopes,
+            stop,
+            Arc::new(TokioClock),
+            observer,
+        )?,
+        None => Coordinator::spawn(store, member, settings, scopes, stop)?,
+    };
+    tracing::info!(
+        %member,
+        lease_ttl = %humantime::format_duration(settings.lease_ttl),
+        "cluster coordinator started (distributed mode)"
+    );
+    Ok(Cluster {
+        handle,
+        join: AbortOnDropHandle::new(join),
+        settings,
+    })
+}
+
+/// How a source's reader takes over a slot a stale leader's walsender still holds
+/// (`takeover_terminate`, D6): the terminate policy and the busy-start limit are both derived
+/// from `lease_ttl` here, so they cannot drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReaderTakeover {
+    policy: Option<TakeoverPolicy>,
+    busy_limit: Duration,
+}
+
+impl ReaderTakeover {
+    fn of(source: &SourceConfig, lease_ttl: Duration) -> Self {
+        if source.takeover_terminate {
+            ReaderTakeover {
+                policy: Some(TakeoverPolicy {
+                    terminate_after: lease_ttl,
+                }),
+                busy_limit: busy_limit(Some(lease_ttl)),
+            }
+        } else {
+            ReaderTakeover {
+                policy: None,
+                busy_limit: busy_limit(None),
+            }
+        }
+    }
+}
+
+/// The heartbeat's cluster report: the leases the coordinator's last view shows this member
+/// holding, and which of its sources and partitions are halted.
+fn cluster_probe(
+    handle: CoordinatorHandle,
+    readers: Vec<(String, watch::Receiver<ReaderState>)>,
+    partitions: Vec<(String, watch::Receiver<BTreeMap<u32, PartitionStatus>>)>,
+) -> ClusterProbe {
+    Arc::new(move || {
+        let halted_sources = readers
+            .iter()
+            .filter_map(|(source, state)| match &*state.borrow() {
+                ReaderState::Halted { error, .. } => Some((source.clone(), error.clone())),
+                _ => None,
+            })
+            .collect();
+        let halted_partitions = partitions
+            .iter()
+            .filter_map(|(pipeline, status)| {
+                let halted: BTreeMap<u32, String> = status
+                    .borrow()
+                    .iter()
+                    .filter_map(|(p, s)| s.halted.clone().map(|e| (*p, e)))
+                    .collect();
+                (!halted.is_empty()).then(|| (pipeline.clone(), halted))
+            })
+            .collect();
+        crate::heartbeat::cluster_report(
+            &handle.view(),
+            handle.member(),
+            halted_sources,
+            halted_partitions,
+        )
+    })
+}
+
+/// What the cluster gauges are sampled from: the coordinator's last view and guards, the reader
+/// supervisors' states and the workers' partition statuses.
+struct ClusterSampler {
+    metrics: ClusterMetrics,
+    handle: CoordinatorHandle,
+    /// Every scope this process takes part in.
+    scopes: Vec<String>,
+    readers: Vec<(String, watch::Receiver<ReaderState>)>,
+    partitions: Vec<(String, watch::Receiver<BTreeMap<u32, PartitionStatus>>)>,
+}
+
+impl ClusterSampler {
+    fn sample(&self) {
+        let held: BTreeMap<String, usize> = self
+            .scopes
+            .iter()
+            .map(|scope| (scope.clone(), self.handle.subscribe(scope).borrow().len()))
+            .collect();
+        self.metrics.record_view(&self.handle.view(), &held);
+        sample_states(&self.metrics, &self.readers, &self.partitions);
+    }
+
+    async fn run(self, every: Duration, stop: CancellationToken) {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                _ = tick.tick() => self.sample(),
+            }
+        }
+    }
+}
+
+/// `walle.reader.leader{source}` (1 while this process leads the source, a halted leader
+/// included) and `walle.cluster.partition.halted{pipeline}`.
+fn sample_states(
+    metrics: &ClusterMetrics,
+    readers: &[(String, watch::Receiver<ReaderState>)],
+    partitions: &[(String, watch::Receiver<BTreeMap<u32, PartitionStatus>>)],
+) {
+    for (source, state) in readers {
+        let leading = !matches!(*state.borrow(), ReaderState::Standby);
+        metrics.set_reader_leader(source, leading);
+    }
+    for (pipeline, status) in partitions {
+        let halted = status
+            .borrow()
+            .values()
+            .filter(|s| s.halted.is_some())
+            .count();
+        metrics.set_partitions_halted(pipeline, halted);
+    }
+}
+
+/// The coordinator as a supervised task: its store errors are logged (rate-limited) while it
+/// runs; a panic or an exit before `stop` fails the run. Once `stop` fires, the coordinator asks
+/// for every lease back, waits for the releases (bounded by its drain) and leaves; then
+/// `janitor_stop` fires.
+async fn supervised_cluster(
+    cluster: Cluster,
+    stop: CancellationToken,
+    janitor_stop: CancellationToken,
+) -> (String, Result<(), RunError>) {
+    let Cluster {
+        handle,
+        mut join,
+        settings,
+    } = cluster;
+    let mut log = CoordinatorLog::default();
+    let mut tick = tokio::time::interval(settings.renew_interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let result = loop {
+        tokio::select! {
+            () = stop.cancelled() => break Ok(()),
+            joined = &mut join => break Err(match joined {
+                Err(join) if join.is_panic() => RunError::Panicked { task: COORDINATOR.into() },
+                _ => RunError::Exited { task: COORDINATOR.into() },
+            }),
+            _ = tick.tick() => log.observe(&handle.status(), tokio::time::Instant::now()),
+        }
+    };
+    let result = match result {
+        Ok(()) => match (&mut join).await {
+            Ok(()) => {
+                log.observe(&handle.status(), tokio::time::Instant::now());
+                tracing::info!("cluster coordinator left");
+                Ok(())
+            }
+            Err(joined) if joined.is_panic() => Err(RunError::Panicked {
+                task: COORDINATOR.into(),
+            }),
+            Err(_) => Err(RunError::Exited {
+                task: COORDINATOR.into(),
+            }),
+        },
+        failed => failed,
+    };
+    janitor_stop.cancel();
+    (COORDINATOR.to_owned(), result)
+}
+
+/// Minimum time between two warnings about a failing coordinator.
+const COORDINATOR_WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// Turns [`CoordinatorStatus`] changes into log lines: failing renewals and store errors at
+/// most once a minute, their recovery once, and every lost lease handed back.
+#[derive(Debug, Default)]
+struct CoordinatorLog {
+    last_warned: Option<tokio::time::Instant>,
+    failing: bool,
+    last_error: Option<String>,
+    relinquished: u64,
+}
+
+impl CoordinatorLog {
+    fn observe(&mut self, status: &CoordinatorStatus, now: tokio::time::Instant) {
+        for line in self.lines(status, now) {
+            match line {
+                CoordinatorLine::Warn(message) => tracing::warn!("{message}"),
+                CoordinatorLine::Info(message) => tracing::info!("{message}"),
+            }
+        }
+    }
+
+    fn lines(
+        &mut self,
+        status: &CoordinatorStatus,
+        now: tokio::time::Instant,
+    ) -> Vec<CoordinatorLine> {
+        let mut lines = Vec::new();
+        if status.relinquished > self.relinquished {
+            let (lease, reason) = status
+                .last_relinquish
+                .clone()
+                .unwrap_or_else(|| ("?".into(), "?".into()));
+            lines.push(CoordinatorLine::Warn(format!(
+                "lost lease {lease} handed back ({} since the start): {reason}",
+                status.relinquished
+            )));
+            self.relinquished = status.relinquished;
+        }
+        let may_warn = self
+            .last_warned
+            .is_none_or(|last| now.duration_since(last) >= COORDINATOR_WARN_EVERY);
+        let error = status.last_error.as_deref().unwrap_or("unknown error");
+        if status.renew_failures > 0 {
+            if may_warn {
+                lines.push(CoordinatorLine::Warn(format!(
+                    "cannot renew the cluster leases ({} failures in a row): {error}; held \
+                     leases stop at their deadline",
+                    status.renew_failures
+                )));
+                self.last_warned = Some(now);
+            }
+            self.failing = true;
+        } else {
+            if self.failing {
+                lines.push(CoordinatorLine::Info(
+                    "cluster lease renewals recovered".to_owned(),
+                ));
+                self.failing = false;
+            }
+            if status.last_error != self.last_error && status.last_error.is_some() && may_warn {
+                lines.push(CoordinatorLine::Warn(format!(
+                    "cluster lease store: {error}"
+                )));
+                self.last_warned = Some(now);
+            }
+        }
+        self.last_error = status.last_error.clone();
+        lines
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CoordinatorLine {
+    Warn(String),
+    Info(String),
+}
+
 /// Wait for all `tasks`. The first failure cancels `stop` (so the others wind down) and is the
 /// error returned. A task that returns `Ok` while `shutdown` has not fired exited without being
 /// asked to, which is also a failure.
@@ -819,6 +1386,69 @@ fn worker_config(
             },
             (0..partitions).collect(),
         )
+    }
+}
+
+/// How long a start waits for an instance in the other cluster mode to go away (stale rows
+/// included) before it refuses to start.
+const MODE_GUARD_WAIT: Duration = Duration::from_secs(STALE_AFTER.as_secs() + 5);
+/// How often the wait looks again.
+const MODE_GUARD_POLL: Duration = Duration::from_secs(1);
+
+/// The instance whose mode stops this process from starting.
+struct ModeBlocker {
+    instance: uuid::Uuid,
+    hostname: String,
+    mode: ClusterMode,
+}
+
+/// The `single` epoch (D2, D3): the clock in unix milliseconds, or one past the highest epoch
+/// recorded in the log's fencing state, whichever is greater. `recorded` is read once.
+async fn single_epoch<E>(
+    now_ms: u64,
+    recorded: impl std::future::Future<Output = Result<u64, E>>,
+) -> Result<u64, E> {
+    Ok(now_ms.max(recorded.await?.saturating_add(1)))
+}
+
+/// Registers this process through `attempt` (which, under a lock, finds a blocker or writes the
+/// instance row), retrying every `poll` for up to `wait` so that a crashed instance's row going
+/// stale does not make a restart fail. `Ok(false)` when `shutdown` fired while waiting.
+async fn admit_mode<F, Fut>(
+    ours: ClusterMode,
+    mut attempt: F,
+    wait: Duration,
+    poll: Duration,
+    shutdown: &CancellationToken,
+) -> Result<bool, RunError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<ModeBlocker>, InstanceError>>,
+{
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let Some(blocker) = attempt().await? else {
+            return Ok(true);
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(RunError::ClusterModeConflict {
+                ours,
+                theirs: blocker.mode,
+                instance: blocker.instance,
+                hostname: blocker.hostname,
+            });
+        }
+        tracing::warn!(
+            %ours,
+            instance = %blocker.instance,
+            hostname = %blocker.hostname,
+            theirs = %blocker.mode,
+            "an instance in the other cluster mode is running; waiting for it to stop",
+        );
+        tokio::select! {
+            () = shutdown.cancelled() => return Ok(false),
+            () = tokio::time::sleep(poll) => {}
+        }
     }
 }
 
@@ -930,13 +1560,109 @@ sources:
         assert_eq!(config.pipeline, "hook");
         assert_eq!(config.source, Some(SourceId::from("orders_db")));
         assert_eq!(config.group, ConsumerGroup("hook".into()));
-        assert_eq!(config.lease.epoch, 7);
-        assert_eq!(config.partitions, vec![0, 1, 2]);
+        let walle_worker::Assignment::Static { partitions, lease } = &config.assignment else {
+            panic!(
+                "single mode builds a static assignment: {:?}",
+                config.assignment
+            );
+        };
+        assert_eq!(lease.epoch, 7);
+        assert_eq!(partitions, &vec![0, 1, 2]);
         assert_eq!(config.delivery, DeliveryGuarantee::AtMostOnce);
         assert_eq!(config.failure, FailurePolicy::from(&pipeline.on_failure));
         assert_eq!(config.failure.exhausted, walle_worker::Exhausted::Skip);
         assert_eq!(config.failure.discard, walle_worker::Discard::Old);
         assert!(Arc::ptr_eq(&config.transform, &transform));
+    }
+
+    #[tokio::test]
+    async fn single_epoch_exceeds_recorded_epochs() {
+        let ok = |recorded: u64| async move { Ok::<u64, ()>(recorded) };
+        // The clock wins when it is ahead of everything recorded.
+        assert_eq!(single_epoch(1_000, ok(5)).await, Ok(1_000));
+        assert_eq!(single_epoch(1_000, ok(0)).await, Ok(1_000));
+        // A recorded epoch at or past the clock (a distributed run, a clock set back) wins.
+        assert_eq!(single_epoch(1_000, ok(1_000)).await, Ok(1_001));
+        assert_eq!(single_epoch(1_000, ok(9_999)).await, Ok(10_000));
+        assert_eq!(single_epoch(1_000, ok(u64::MAX)).await, Ok(u64::MAX));
+        // The query's error is the caller's.
+        assert_eq!(
+            single_epoch(1, async { Err::<u64, _>("down") }).await,
+            Err("down")
+        );
+    }
+
+    fn blocker() -> ModeBlocker {
+        ModeBlocker {
+            instance: uuid::Uuid::from_u128(7),
+            hostname: "other".into(),
+            mode: ClusterMode::Single,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mode_guard_retries_until_the_blocker_is_gone() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let admitted = admit_mode(
+            ClusterMode::Distributed,
+            || async {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok::<_, InstanceError>((n < 3).then(blocker))
+            },
+            Duration::from_secs(35),
+            Duration::from_secs(1),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(admitted);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mode_guard_fails_naming_the_blocker_after_the_wait() {
+        let started = tokio::time::Instant::now();
+        let err = admit_mode(
+            ClusterMode::Distributed,
+            || async { Ok::<_, InstanceError>(Some(blocker())) },
+            Duration::from_secs(35),
+            Duration::from_secs(1),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() >= Duration::from_secs(35));
+        let message = err.to_string();
+        assert!(
+            message.contains("distributed") && message.contains("single"),
+            "{message}"
+        );
+        assert!(message.contains("other"), "{message}");
+        assert!(message.contains("single to distributed"), "{message}");
+        assert!(matches!(
+            err,
+            RunError::ClusterModeConflict {
+                ours: ClusterMode::Distributed,
+                theirs: ClusterMode::Single,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mode_guard_stops_waiting_on_shutdown() {
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let admitted = admit_mode(
+            ClusterMode::Single,
+            || async { Ok::<_, InstanceError>(Some(blocker())) },
+            Duration::from_secs(35),
+            Duration::from_secs(1),
+            &shutdown,
+        )
+        .await
+        .unwrap();
+        assert!(!admitted);
     }
 
     #[tokio::test]
@@ -1428,5 +2154,256 @@ pipelines:
             other => panic!("expected Exited, got {other:?}"),
         }
         assert!(stop.is_cancelled());
+    }
+
+    fn distributed_config() -> Config {
+        Config::parse_with_env(
+            "
+system_db: postgres://sys
+log: { partitions: 3 }
+sources:
+  - { id: main, kind: postgres, connection: 'postgres://src/app', publication: pub }
+  - { id: other, kind: postgres, connection: 'postgres://src/b', publication: pub, takeover_terminate: false }
+pipelines:
+  - { id: orders, source: main, sink: { kind: stdout } }
+  - { id: audit, source: other, sink: { kind: stdout } }
+cluster: { mode: distributed, lease_ttl: 20s, renew_interval: 5s, safety_margin: 3s }
+shutdown_timeout: 30s
+",
+            |_| None,
+        )
+        .unwrap()
+    }
+
+    /// `takeover_terminate` sets the terminate policy and the matching busy limit together,
+    /// both from `lease_ttl`; without it neither is set.
+    #[test]
+    fn takeover_policy_and_busy_limit_come_from_one_place() {
+        let config = distributed_config();
+        let ttl = Duration::from_secs(20);
+        assert_eq!(
+            ReaderTakeover::of(&config.sources[0], ttl),
+            ReaderTakeover {
+                policy: Some(TakeoverPolicy {
+                    terminate_after: ttl
+                }),
+                busy_limit: busy_limit(Some(ttl)),
+            }
+        );
+        assert_eq!(busy_limit(Some(ttl)), Duration::from_secs(100));
+        assert_eq!(
+            ReaderTakeover::of(&config.sources[1], ttl),
+            ReaderTakeover {
+                policy: None,
+                busy_limit: busy_limit(None),
+            }
+        );
+    }
+
+    #[test]
+    fn scopes_follow_roles_sources_and_pipelines() {
+        let config = distributed_config();
+        let scopes = cluster_scopes(&config, true, true);
+        let names: Vec<&str> = scopes.iter().map(|s| s.scope.as_str()).collect();
+        assert_eq!(names, ["readers", "workers:orders", "workers:audit"]);
+        assert_eq!(scopes[0].items, ["main", "other"]);
+        assert_eq!(scopes[0].kind, ScopeKind::Readers);
+        assert_eq!(scopes[1].items, ["0", "1", "2"]);
+        assert_eq!(
+            scopes[1].kind,
+            ScopeKind::Partitions {
+                pipeline: "orders".into()
+            }
+        );
+        // Each pipeline's digest is its own; the readers' covers the sources.
+        assert_ne!(scopes[1].digest, scopes[2].digest);
+        assert_eq!(scopes[0].digest, crate::describe::readers_digest(&config));
+        let names = |r, w| -> Vec<String> {
+            cluster_scopes(&config, r, w)
+                .into_iter()
+                .map(|s| s.scope)
+                .collect()
+        };
+        assert_eq!(names(true, false), ["readers"]);
+        assert_eq!(names(false, true), ["workers:orders", "workers:audit"]);
+        assert!(names(false, false).is_empty());
+    }
+
+    #[test]
+    fn coordinator_settings_from_the_cluster_block() {
+        let settings = cluster_settings(&distributed_config());
+        assert_eq!(
+            settings,
+            ClusterSettings {
+                lease_ttl: Duration::from_secs(20),
+                renew_interval: Duration::from_secs(5),
+                safety_margin: Duration::from_secs(3),
+                shutdown_timeout: Duration::from_secs(24),
+            }
+        );
+    }
+
+    #[test]
+    fn coordinator_errors_are_logged_rate_limited() {
+        let mut log = CoordinatorLog::default();
+        let t0 = tokio::time::Instant::now();
+        let failing = |n| CoordinatorStatus {
+            renew_failures: n,
+            last_error: Some("lease store: connection refused".into()),
+            ..CoordinatorStatus::default()
+        };
+        assert_eq!(log.lines(&CoordinatorStatus::default(), t0), vec![]);
+        let lines = log.lines(&failing(1), t0);
+        assert!(
+            matches!(&lines[..], [CoordinatorLine::Warn(m)] if m.contains("1 failures") && m.contains("connection refused")),
+            "{lines:?}"
+        );
+        assert_eq!(log.lines(&failing(5), t0 + Duration::from_secs(30)), vec![]);
+        assert_eq!(
+            log.lines(&failing(9), t0 + Duration::from_secs(60)).len(),
+            1
+        );
+        let recovered = CoordinatorStatus {
+            last_error: Some("lease store: connection refused".into()),
+            ..CoordinatorStatus::default()
+        };
+        assert_eq!(
+            log.lines(&recovered, t0 + Duration::from_secs(61)),
+            vec![CoordinatorLine::Info(
+                "cluster lease renewals recovered".into()
+            )]
+        );
+        let lost = CoordinatorStatus {
+            relinquished: 1,
+            last_relinquish: Some(("partition:orders:1".into(), "the lease was lost".into())),
+            ..recovered.clone()
+        };
+        let lines = log.lines(&lost, t0 + Duration::from_secs(62));
+        assert!(
+            matches!(&lines[..], [CoordinatorLine::Warn(m)] if m.contains("partition:orders:1") && m.contains("the lease was lost")),
+            "{lines:?}"
+        );
+        assert_eq!(log.lines(&lost, t0 + Duration::from_secs(63)), vec![]);
+    }
+
+    /// `walle.reader.leader` is 1 on a leader (halted or not) and 0 on a standby, and
+    /// `walle.cluster.partition.halted` counts a pipeline's halted partitions.
+    #[tokio::test]
+    async fn cluster_states_feed_leader_and_halted_gauges() {
+        let capture = walle_telemetry::testing::MetricsCapture::new();
+        let metrics = ClusterMetrics::new(&capture.meter());
+        let readers = vec![
+            (
+                "leading".to_owned(),
+                watch::channel(ReaderState::Leading { epoch: 3 }).1,
+            ),
+            ("standby".to_owned(), watch::channel(ReaderState::Standby).1),
+            (
+                "halted".to_owned(),
+                watch::channel(ReaderState::Halted {
+                    epoch: 3,
+                    error: "boom".into(),
+                })
+                .1,
+            ),
+        ];
+        let status = |halted: Option<&str>| PartitionStatus {
+            epoch: 1,
+            halted: halted.map(str::to_owned),
+        };
+        let partitions = vec![(
+            "orders".to_owned(),
+            watch::channel(BTreeMap::from([
+                (0, status(None)),
+                (1, status(Some("sink"))),
+                (2, status(Some("sink"))),
+            ]))
+            .1,
+        )];
+        sample_states(&metrics, &readers, &partitions);
+        let snapshot = capture.collect().await;
+        let leader = |s: &str| snapshot.gauge("walle.reader.leader", &[("source", s)]);
+        assert_eq!(leader("leading"), Some(1.0));
+        assert_eq!(leader("halted"), Some(1.0));
+        assert_eq!(leader("standby"), Some(0.0));
+        assert_eq!(
+            snapshot.gauge("walle.cluster.partition.halted", &[("pipeline", "orders")]),
+            Some(2.0)
+        );
+    }
+
+    /// A cluster whose coordinator is replaced by `join` (the real one is stopped).
+    fn fake_cluster(join: JoinHandle<()>) -> Cluster {
+        let (handle, real) = Coordinator::spawn(
+            Arc::new(walle_testkit::MemoryLeases::new()),
+            MemberId(uuid::Uuid::from_u128(1)),
+            ClusterSettings::default(),
+            Vec::new(),
+            CancellationToken::new(),
+        )
+        .unwrap();
+        real.abort();
+        Cluster {
+            handle,
+            join: AbortOnDropHandle::new(join),
+            settings: ClusterSettings::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn coordinator_panic_during_the_drain_is_reported() {
+        let stop = CancellationToken::new();
+        let drain = stop.clone();
+        let cluster = fake_cluster(tokio::spawn(async move {
+            drain.cancelled().await;
+            // After `stop` was seen: the panic happens in the drain.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            panic!("the drain panicked");
+        }));
+        let janitor = CancellationToken::new();
+        let task = tokio::spawn(supervised_cluster(cluster, stop.clone(), janitor.clone()));
+        stop.cancel();
+        let (name, result) = task.await.unwrap();
+        assert_eq!(name, COORDINATOR);
+        assert!(
+            matches!(result, Err(RunError::Panicked { ref task }) if task == COORDINATOR),
+            "{result:?}"
+        );
+        assert!(janitor.is_cancelled(), "the janitor stops anyway");
+    }
+
+    #[tokio::test]
+    async fn coordinator_exiting_before_stop_fails_the_run() {
+        let janitor = CancellationToken::new();
+        let (_, result) = supervised_cluster(
+            fake_cluster(tokio::spawn(async {})),
+            CancellationToken::new(),
+            janitor.clone(),
+        )
+        .await;
+        assert!(matches!(result, Err(RunError::Exited { .. })), "{result:?}");
+        assert!(janitor.is_cancelled());
+    }
+
+    /// Dropping the supervising future aborts the coordinator.
+    #[tokio::test]
+    async fn dropping_the_cluster_task_aborts_the_coordinator() {
+        let (alive_tx, mut alive) = tokio::sync::mpsc::channel::<()>(1);
+        let cluster = fake_cluster(tokio::spawn(async move {
+            let _alive = alive_tx;
+            std::future::pending::<()>().await;
+        }));
+        let task = tokio::spawn(supervised_cluster(
+            cluster,
+            CancellationToken::new(),
+            CancellationToken::new(),
+        ));
+        tokio::task::yield_now().await;
+        task.abort();
+        let _ = task.await;
+        // The coordinator task was aborted: its sender is gone.
+        tokio::time::timeout(Duration::from_secs(2), alive.recv())
+            .await
+            .expect("the coordinator stops");
     }
 }

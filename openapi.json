@@ -599,6 +599,77 @@
         "x-walle-data-read": "none"
       }
     },
+    "/api/v1/cluster": {
+      "get": {
+        "tags": [
+          "status"
+        ],
+        "summary": "The cluster of walle processes sharing this system DB: members per scope and every lease.\nEmpty in `single` mode.",
+        "operationId": "get_cluster",
+        "responses": {
+          "200": {
+            "description": "The members and leases; empty in `single` mode",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClusterViewBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "none"
+      }
+    },
     "/api/v1/instances": {
       "get": {
         "tags": [
@@ -2944,6 +3015,159 @@
           }
         }
       },
+      "ClusterLease": {
+        "type": "object",
+        "description": "One lease row.",
+        "required": [
+          "name",
+          "kind",
+          "source",
+          "pipeline",
+          "partition",
+          "holder",
+          "hostname",
+          "epoch",
+          "acquired_at",
+          "expires_in_ms"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "`reader:<source>` or `partition:<pipeline>:<n>`."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`reader` or `partition`."
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pipeline": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "partition": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "holder": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "`null` once released."
+          },
+          "hostname": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "acquired_at": {
+            "type": "string",
+            "description": "RFC 3339, UTC."
+          },
+          "expires_in_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Until the lease expires, on the store's clock; zero or negative once expired (then\nnobody holds it, whatever `holder` says)."
+          }
+        }
+      },
+      "ClusterMember": {
+        "type": "object",
+        "description": "One instance's membership in one scope.",
+        "required": [
+          "scope",
+          "instance",
+          "hostname",
+          "roles",
+          "joined_at",
+          "expires_in_ms",
+          "digest"
+        ],
+        "properties": {
+          "scope": {
+            "type": "string",
+            "description": "`readers` or `workers:<pipeline>`."
+          },
+          "instance": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "hostname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` when the instance has no heartbeat row."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`reader`, `worker`, `api`."
+          },
+          "joined_at": {
+            "type": "string",
+            "description": "RFC 3339, UTC."
+          },
+          "expires_in_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Until the membership expires, on the store's clock; negative once expired."
+          },
+          "digest": {
+            "type": "string",
+            "description": "The digest of the config it runs this scope with."
+          }
+        }
+      },
+      "ClusterViewBody": {
+        "type": "object",
+        "description": "`GET /api/v1/cluster` (D11).",
+        "required": [
+          "mode",
+          "members",
+          "leases"
+        ],
+        "properties": {
+          "mode": {
+            "type": "string",
+            "description": "`single` or `distributed`; `single` has no members or leases."
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClusterMember"
+            },
+            "description": "Every membership row, by scope then instance, expired ones not yet cleaned up included."
+          },
+          "leases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClusterLease"
+            },
+            "description": "Every lease row, by name."
+          }
+        }
+      },
       "ColumnView": {
         "type": "object",
         "description": "One column of a schema version.",
@@ -3235,6 +3459,46 @@
           },
           "readiness": {
             "$ref": "#/components/schemas/Readiness"
+          }
+        }
+      },
+      "LeaderView": {
+        "type": "object",
+        "description": "The holder of a source's reader lease.",
+        "required": [
+          "instance",
+          "hostname",
+          "since",
+          "epoch",
+          "halted"
+        ],
+        "properties": {
+          "instance": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "hostname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` when the instance has no heartbeat row."
+          },
+          "since": {
+            "type": "string",
+            "description": "When it acquired the lease (RFC 3339, UTC)."
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "halted": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The error that halted its reader (it keeps the lease and restarts with backoff); `null`\nwhile it runs."
           }
         }
       },
@@ -3561,6 +3825,54 @@
           }
         }
       },
+      "PartitionAssignment": {
+        "type": "object",
+        "description": "Who holds one partition of a pipeline's log.",
+        "required": [
+          "partition",
+          "instance",
+          "hostname",
+          "epoch",
+          "halted"
+        ],
+        "properties": {
+          "partition": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "instance": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The holder; `null` when nobody holds it (released, expired or never taken)."
+          },
+          "hostname": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "epoch": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The holder's lease epoch.",
+            "minimum": 0
+          },
+          "halted": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The error that halted the partition on its holder; `null` while it runs."
+          }
+        }
+      },
       "PartitionLag": {
         "type": "object",
         "description": "One log partition.",
@@ -3790,7 +4102,8 @@
           "backlog",
           "parked",
           "rates",
-          "paused"
+          "paused",
+          "assignment"
         ],
         "properties": {
           "id": {
@@ -3868,6 +4181,16 @@
           },
           "paused": {
             "$ref": "#/components/schemas/PauseView"
+          },
+          "assignment": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/PartitionAssignment"
+            },
+            "description": "Which instance holds each partition of the log (D11), by partition; `null` in `single`\nmode."
           }
         }
       },
@@ -4266,6 +4589,8 @@
           "initial_snapshot",
           "readers",
           "slot_stats",
+          "leader",
+          "standbys",
           "rates",
           "blocked"
         ],
@@ -4308,6 +4633,27 @@
               }
             ]
           },
+          "leader": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LeaderView",
+                "description": "The reader leader (D11); `null` in `single` mode and while nobody holds the lease."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "standbys": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/StandbyView"
+            },
+            "description": "The members that can lead this source and do not; `null` in `single` mode."
+          },
           "rates": {
             "$ref": "#/components/schemas/SourceRates"
           },
@@ -4320,6 +4666,26 @@
               {
                 "type": "null"
               }
+            ]
+          }
+        }
+      },
+      "StandbyView": {
+        "type": "object",
+        "description": "A member that can lead a source and does not.",
+        "required": [
+          "instance",
+          "hostname"
+        ],
+        "properties": {
+          "instance": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "hostname": {
+            "type": [
+              "string",
+              "null"
             ]
           }
         }

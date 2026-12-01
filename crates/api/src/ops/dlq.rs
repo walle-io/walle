@@ -82,7 +82,9 @@ pub async fn skip(
     ids: &[ParkedId],
     now: i64,
 ) -> Result<u64, OpError> {
-    Ok(store.remove(&pipeline.id, ids, SKIPPED_REASON, now).await?)
+    Ok(store
+        .remove(&pipeline.id, ids, SKIPPED_REASON, now, None)
+        .await?)
 }
 
 /// Delete the target entries, each leaving a `discarded_by_operator` tombstone. Returns the
@@ -96,7 +98,7 @@ pub async fn discard(
     let id = pipeline.id.as_str();
     // The whole-pipeline targets delete in the store: no entry, and no payload, is read.
     let removed = match target {
-        Target::Ids(ids) => store.remove(id, &ids, DISCARDED_REASON, now).await?,
+        Target::Ids(ids) => store.remove(id, &ids, DISCARDED_REASON, now, None).await?,
         Target::AllDead => {
             let dead = Some(ParkedStatus::Dead);
             store.remove_where(id, dead, DISCARDED_REASON, now).await?

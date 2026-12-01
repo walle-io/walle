@@ -37,6 +37,12 @@ pub struct SourceStatus {
     /// reader runs.
     #[schema(required = true)]
     pub slot_stats: Option<SlotStats>,
+    /// The reader leader (D11); `null` in `single` mode and while nobody holds the lease.
+    #[schema(required = true)]
+    pub leader: Option<LeaderView>,
+    /// The members that can lead this source and do not; `null` in `single` mode.
+    #[schema(required = true)]
+    pub standbys: Option<Vec<StandbyView>>,
     pub rates: SourceRates,
     /// Why its readers' appends are held, while they are (D7): the pipelines whose backlog is
     /// full under `discard: block`; `null` otherwise.
@@ -107,6 +113,110 @@ pub struct PipelineStatus {
     pub parked: ParkedSummary,
     pub rates: PipelineRates,
     pub paused: PauseView,
+    /// Which instance holds each partition of the log (D11), by partition; `null` in `single`
+    /// mode.
+    #[schema(required = true)]
+    pub assignment: Option<Vec<PartitionAssignment>>,
+}
+
+/// The holder of a source's reader lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct LeaderView {
+    #[schema(value_type = String, format = "uuid")]
+    pub instance: Uuid,
+    /// `null` when the instance has no heartbeat row.
+    #[schema(required = true)]
+    pub hostname: Option<String>,
+    /// When it acquired the lease (RFC 3339, UTC).
+    pub since: String,
+    pub epoch: u64,
+    /// The error that halted its reader (it keeps the lease and restarts with backoff); `null`
+    /// while it runs.
+    #[schema(required = true)]
+    pub halted: Option<String>,
+}
+
+/// A member that can lead a source and does not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct StandbyView {
+    #[schema(value_type = String, format = "uuid")]
+    pub instance: Uuid,
+    #[schema(required = true)]
+    pub hostname: Option<String>,
+}
+
+/// Who holds one partition of a pipeline's log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct PartitionAssignment {
+    pub partition: u32,
+    /// The holder; `null` when nobody holds it (released, expired or never taken).
+    #[schema(value_type = Option<String>, format = "uuid", required = true)]
+    pub instance: Option<Uuid>,
+    #[schema(required = true)]
+    pub hostname: Option<String>,
+    /// The holder's lease epoch.
+    #[schema(required = true)]
+    pub epoch: Option<u64>,
+    /// The error that halted the partition on its holder; `null` while it runs.
+    #[schema(required = true)]
+    pub halted: Option<String>,
+}
+
+/// `GET /api/v1/cluster` (D11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ClusterViewBody {
+    /// `single` or `distributed`; `single` has no members or leases.
+    pub mode: String,
+    /// Every membership row, by scope then instance, expired ones not yet cleaned up included.
+    pub members: Vec<ClusterMember>,
+    /// Every lease row, by name.
+    pub leases: Vec<ClusterLease>,
+}
+
+/// One instance's membership in one scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ClusterMember {
+    /// `readers` or `workers:<pipeline>`.
+    pub scope: String,
+    #[schema(value_type = String, format = "uuid")]
+    pub instance: Uuid,
+    /// `null` when the instance has no heartbeat row.
+    #[schema(required = true)]
+    pub hostname: Option<String>,
+    /// `reader`, `worker`, `api`.
+    pub roles: Vec<String>,
+    /// RFC 3339, UTC.
+    pub joined_at: String,
+    /// Until the membership expires, on the store's clock; negative once expired.
+    pub expires_in_ms: i64,
+    /// The digest of the config it runs this scope with.
+    pub digest: String,
+}
+
+/// One lease row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ClusterLease {
+    /// `reader:<source>` or `partition:<pipeline>:<n>`.
+    pub name: String,
+    /// `reader` or `partition`.
+    pub kind: String,
+    #[schema(required = true)]
+    pub source: Option<String>,
+    #[schema(required = true)]
+    pub pipeline: Option<String>,
+    #[schema(required = true)]
+    pub partition: Option<u32>,
+    /// `null` once released.
+    #[schema(value_type = Option<String>, format = "uuid", required = true)]
+    pub holder: Option<Uuid>,
+    #[schema(required = true)]
+    pub hostname: Option<String>,
+    pub epoch: u64,
+    /// RFC 3339, UTC.
+    pub acquired_at: String,
+    /// Until the lease expires, on the store's clock; zero or negative once expired (then
+    /// nobody holds it, whatever `holder` says).
+    pub expires_in_ms: i64,
 }
 
 /// A pipeline's sink (D16): its kind and delivery, never its config.

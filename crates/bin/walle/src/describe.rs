@@ -6,6 +6,7 @@
 //! their `${NAME}` references uninterpolated. `--connect` reads `pg_publication_tables` and nothing
 //! else.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 
 use serde::Serialize;
@@ -48,6 +49,22 @@ pub struct Description {
     pub system_db_migrations: String,
     pub sources: Vec<SourceDescription>,
     pub pipelines: Vec<PipelineDescription>,
+    /// The `cluster` block as written; absent when the config has none, so a `single` user's
+    /// digest does not change on upgrade.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<ClusterDescription>,
+}
+
+/// `cluster`, with its defaults filled in, and each source's `takeover_terminate`.
+#[derive(Debug, Serialize)]
+pub struct ClusterDescription {
+    /// `single` or `distributed`.
+    pub mode: String,
+    pub lease_ttl: String,
+    pub renew_interval: String,
+    pub safety_margin: String,
+    /// By source id; used in `distributed` mode only.
+    pub takeover_terminate: BTreeMap<String, bool>,
 }
 
 /// Describe `config` and print it to `out`: text, or with `json` one JSON object. With `connect`,
@@ -109,6 +126,17 @@ pub fn describe(config: &Config) -> Description {
             .iter()
             .map(|pipeline| describe_pipeline(config, pipeline))
             .collect(),
+        cluster: config.cluster.map(|cluster| ClusterDescription {
+            mode: cluster.mode.to_string(),
+            lease_ttl: humantime::format_duration(cluster.lease_ttl).to_string(),
+            renew_interval: humantime::format_duration(cluster.renew_interval).to_string(),
+            safety_margin: humantime::format_duration(cluster.safety_margin).to_string(),
+            takeover_terminate: config
+                .sources
+                .iter()
+                .map(|s| (s.id.clone(), s.takeover_terminate))
+                .collect(),
+        }),
     }
 }
 
@@ -123,6 +151,27 @@ pub fn digest(config: &Config) -> Result<String, String> {
     let json =
         json_text(&describe(config)).map_err(|e| format!("cannot encode the description: {e}"))?;
     Ok(walle_api::catalog::digest(json.as_bytes()))
+}
+
+/// The digest a worker publishes in its `workers:<pipeline>` membership (D5): the blake3 hex
+/// hash of `pipeline`'s description (as `walle describe --json` prints it) and the log's
+/// partition count. Members of one scope whose digests differ run different configs of it.
+pub fn pipeline_digest(config: &Config, pipeline: &PipelineConfig) -> String {
+    let scoped = (config.log.partitions, describe_pipeline(config, pipeline));
+    let json = serde_json::to_vec(&scoped).expect("a description encodes");
+    walle_api::catalog::digest(&json)
+}
+
+/// The digest a reader publishes in its `readers` membership (D6): the blake3 hex hash of the
+/// descriptions of `config`'s sources, each with its `takeover_terminate`.
+pub fn readers_digest(config: &Config) -> String {
+    let sources: Vec<(SourceDescription, bool)> = describe(config)
+        .sources
+        .into_iter()
+        .zip(config.sources.iter().map(|s| s.takeover_terminate))
+        .collect();
+    let json = serde_json::to_vec(&sources).expect("a description encodes");
+    walle_api::catalog::digest(&json)
 }
 
 /// The API's view of `config`: the offline description, each pipeline's compiled transform, and
@@ -354,6 +403,18 @@ fn render(d: &Description) -> String {
     line("", "log_backlog", &d.log_backlog);
     line("", "admin", d.admin.as_deref().unwrap_or("disabled"));
     line("", "system_db_migrations", &d.system_db_migrations);
+    if let Some(cluster) = &d.cluster {
+        line("", "cluster", &cluster.mode);
+        line("  ", "lease_ttl", &cluster.lease_ttl);
+        line("  ", "renew_interval", &cluster.renew_interval);
+        line("  ", "safety_margin", &cluster.safety_margin);
+        let takeover: Vec<String> = cluster
+            .takeover_terminate
+            .iter()
+            .map(|(source, on)| format!("{source}={on}"))
+            .collect();
+        line("  ", "takeover_terminate", &list(&takeover));
+    }
     for source in &d.sources {
         line("", "source", &source.id);
         line("  ", "connection", &source.connection);
@@ -661,6 +722,7 @@ pipelines:
                 backfills: std::sync::Arc::new(walle_testkit::MemoryBackfills::new()),
                 schemas: std::sync::Arc::new(walle_testkit::MemorySchemaRegistry::new()),
                 controls: std::sync::Arc::new(walle_testkit::MemoryControls::new()),
+                cluster: None,
                 sessions: None,
             },
         )
@@ -702,5 +764,48 @@ pipelines:
         assert!(printed.ends_with("}\n"), "{printed}");
         let expected = blake3::hash(printed.as_bytes()).to_hex().to_string();
         assert_eq!(catalog(&config).unwrap().digest, expected);
+    }
+
+    const GOLDEN_YAML: &str = "
+system_db: postgres://walle:pw@localhost:5432/walle
+sources:
+  - id: main
+    kind: postgres
+    connection: postgres://r:pw@localhost:5433/app
+    publication: walle_pub
+pipelines:
+  - id: orders
+    source: main
+    sink: { kind: stdout, delivery: at_least_once }
+";
+
+    /// A config without `cluster` hashes exactly as it did before the key existed.
+    #[test]
+    fn config_digest_unchanged_without_cluster() {
+        let config = load(GOLDEN_YAML);
+        assert_eq!(
+            digest(&config).unwrap(),
+            "b56db4378e023ee7ae2fd770d74144d53d49f2b88bd4e4409b9b30348553fc55"
+        );
+    }
+
+    /// A `cluster` block is described, with its defaults and each source's `takeover_terminate`,
+    /// and changes the digest; a config without one prints no `cluster` key at all.
+    #[tokio::test]
+    async fn describe_shows_the_cluster_block_only_when_configured() {
+        let without = load(GOLDEN_YAML);
+        assert!(!text(&without, true).await.contains("cluster"));
+        assert!(!text(&without, false).await.contains("cluster"));
+        let with = load(&format!("{GOLDEN_YAML}cluster: {{ mode: distributed }}\n"));
+        let json: serde_json::Value = serde_json::from_str(&text(&with, true).await).unwrap();
+        assert_eq!(json["cluster"]["mode"], "distributed");
+        assert_eq!(json["cluster"]["lease_ttl"], "10s");
+        assert_eq!(json["cluster"]["takeover_terminate"]["main"], true);
+        assert!(
+            text(&with, false)
+                .await
+                .contains("cluster: distributed\n  lease_ttl: 10s")
+        );
+        assert_ne!(digest(&with).unwrap(), digest(&without).unwrap());
     }
 }

@@ -4,12 +4,18 @@
 //! backend: a fresh database or schema), not merely one used under pipeline names no other check
 //! uses. Checks assert on ids, tombstone order and store-wide state that only a fresh store makes
 //! deterministic.
+//!
+//! The owner-fencing checks (`run_fenced`) take a `make` that returns a log and a parking store
+//! sharing one system DB (the parking store sees the epochs the log records), the log with at
+//! least two partitions.
+
+use std::sync::Arc;
 
 use bytes::Bytes;
-use walle_core::log::Offset;
+use walle_core::log::{ConsumerGroup, ConsumerLease, LogStore, Offset};
 use walle_core::parking::{
-    Blocking, ErrorInfo, ErrorKind, NewParked, ParkError, Parked, ParkedFilter, ParkedId,
-    ParkedStats, ParkedStatus, ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
+    Blocking, ErrorInfo, ErrorKind, NewParked, OwnerFence, ParkError, Parked, ParkedFilter,
+    ParkedId, ParkedStats, ParkedStatus, ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
     change_bytes,
 };
 
@@ -123,7 +129,7 @@ fn tombstone_summary(ts: &[Tombstone]) -> Vec<(u32, u64, Bytes, String, i64)> {
 pub async fn park_is_idempotent_on_offset<S: ParkingStore>(make: impl AsyncFn() -> S) {
     let store = make().await;
     let first = retrying(0, 5, "a");
-    store.park(P, vec![first.clone()], 100).await.unwrap();
+    store.park(P, vec![first.clone()], 100, None).await.unwrap();
 
     let stored = list_all(&store, P).await;
     assert_eq!(stored.len(), 1);
@@ -150,7 +156,7 @@ pub async fn park_is_idempotent_on_offset<S: ParkingStore>(make: impl AsyncFn() 
         ..first.clone()
     };
     store
-        .park(P, vec![again.clone(), again], 200)
+        .park(P, vec![again.clone(), again], 200, None)
         .await
         .unwrap();
     assert_eq!(list_all(&store, P).await, stored);
@@ -161,7 +167,7 @@ pub async fn park_is_idempotent_on_offset<S: ParkingStore>(make: impl AsyncFn() 
         ..retrying(0, 6, "a")
     };
     store
-        .park(P, vec![retrying(0, 6, "a"), dup], 300)
+        .park(P, vec![retrying(0, 6, "a"), dup], 300, None)
         .await
         .unwrap();
     let stored = list_all(&store, P).await;
@@ -178,7 +184,7 @@ pub async fn blocked_keys_reflects_retrying_entries<S: ParkingStore>(make: impl 
     let store = make().await;
     let (a, b, c) = (key("a"), key("b"), key("c"));
     store
-        .park(P, vec![retrying(0, 1, "c"), retrying(0, 2, "a")], 0)
+        .park(P, vec![retrying(0, 1, "c"), retrying(0, 2, "a")], 0, None)
         .await
         .unwrap();
     for blocking in [Blocking::DeadBlocks, Blocking::DeadSkips] {
@@ -202,7 +208,7 @@ pub async fn blocked_keys_reflects_retrying_entries<S: ParkingStore>(make: impl 
     }
 
     let a_id = find(&store, P, 0, 2).await.id;
-    store.delivered(a_id).await.unwrap();
+    store.delivered(a_id, None).await.unwrap();
     let got = store
         .blocked_keys(P, 0, &[a.clone(), c.clone()], Blocking::DeadBlocks)
         .await
@@ -214,7 +220,7 @@ pub async fn dead_blocks_under_deadblocks_only<S: ParkingStore>(make: impl Async
     let store = make().await;
     let a = key("a");
     store
-        .park(P, vec![dead(0, 5, "a"), retrying(0, 7, "a")], 0)
+        .park(P, vec![dead(0, 5, "a"), retrying(0, 7, "a")], 0, None)
         .await
         .unwrap();
 
@@ -240,7 +246,7 @@ pub async fn dead_blocks_under_deadblocks_only<S: ParkingStore>(make: impl Async
     assert_eq!(runs(&due), vec![vec![7]]);
 
     // With only the dead entry left, the key is blocked under DeadBlocks only.
-    store.delivered(due[0][0].id).await.unwrap();
+    store.delivered(due[0][0].id, None).await.unwrap();
     let got = store
         .blocked_keys(P, 0, std::slice::from_ref(&a), Blocking::DeadBlocks)
         .await
@@ -289,6 +295,7 @@ pub async fn due_returns_runs_in_head_order<S: ParkingStore>(make: impl AsyncFn(
                 retrying(0, 9, "k"),
             ],
             0,
+            None,
         )
         .await
         .unwrap();
@@ -308,7 +315,7 @@ pub async fn due_returns_runs_in_head_order<S: ParkingStore>(make: impl AsyncFn(
     }
 
     let five = find(&store, P, 0, 5).await.id;
-    store.delivered(five).await.unwrap();
+    store.delivered(five, None).await.unwrap();
     assert_eq!(
         due_all(&store, P, 0, 0, Blocking::DeadBlocks).await,
         vec![vec![6], vec![7, 9]]
@@ -336,6 +343,7 @@ pub async fn due_run_stops_at_dead_or_not_due<S: ParkingStore>(make: impl AsyncF
                 retrying(0, 22, "m"),
             ],
             0,
+            None,
         )
         .await
         .unwrap();
@@ -368,6 +376,7 @@ pub async fn due_run_len_caps_each_run<S: ParkingStore>(make: impl AsyncFn() -> 
                 retrying(0, 5, "l"),
             ],
             0,
+            None,
         )
         .await
         .unwrap();
@@ -413,6 +422,7 @@ pub async fn due_respects_next_attempt_at<S: ParkingStore>(make: impl AsyncFn() 
                 retrying(0, 5, "d"),
             ],
             0,
+            None,
         )
         .await
         .unwrap();
@@ -426,7 +436,10 @@ pub async fn due_respects_next_attempt_at<S: ParkingStore>(make: impl AsyncFn() 
 
 pub async fn failed_updates_attempts_and_schedule<S: ParkingStore>(make: impl AsyncFn() -> S) {
     let store = make().await;
-    store.park(P, vec![retrying(0, 1, "a")], 10).await.unwrap();
+    store
+        .park(P, vec![retrying(0, 1, "a")], 10, None)
+        .await
+        .unwrap();
     let before = find(&store, P, 0, 1).await;
 
     store
@@ -441,6 +454,7 @@ pub async fn failed_updates_attempts_and_schedule<S: ParkingStore>(make: impl As
                 status: Some(503),
             },
             20,
+            None,
         )
         .await
         .unwrap();
@@ -480,6 +494,7 @@ pub async fn failed_updates_attempts_and_schedule<S: ParkingStore>(make: impl As
                 status: Some(400),
             },
             30,
+            None,
         )
         .await
         .unwrap();
@@ -503,13 +518,13 @@ pub async fn failed_updates_attempts_and_schedule<S: ParkingStore>(make: impl As
     let missing: ParkedId = MISSING;
     assert!(matches!(
         store
-            .failed(missing, ParkedStatus::Dead, 1, None, "x".into(), ErrorInfo::default(), 0)
+            .failed(missing, ParkedStatus::Dead, 1, None, "x".into(), ErrorInfo::default(), 0, None)
             .await,
         Err(ParkError::NotFound(id)) if id == missing
     ));
-    store.delivered(before.id).await.unwrap();
+    store.delivered(before.id, None).await.unwrap();
     assert!(matches!(
-        store.delivered(before.id).await,
+        store.delivered(before.id, None).await,
         Err(ParkError::NotFound(id)) if id == before.id
     ));
 }
@@ -520,7 +535,7 @@ pub async fn usage_counts_messages_and_bytes<S: ParkingStore>(make: impl AsyncFn
 
     let (r, d) = (retrying(0, 1, "a"), dead(1, 22, "b"));
     let (rb, db) = (change_bytes(&r.change), change_bytes(&d.change));
-    store.park(P, vec![r, d], 0).await.unwrap();
+    store.park(P, vec![r, d], 0, None).await.unwrap();
     assert_eq!(
         store.usage(P).await.unwrap(),
         ParkedUsage {
@@ -530,7 +545,7 @@ pub async fn usage_counts_messages_and_bytes<S: ParkingStore>(make: impl AsyncFn
     );
 
     let id = find(&store, P, 0, 1).await.id;
-    store.delivered(id).await.unwrap();
+    store.delivered(id, None).await.unwrap();
     assert_eq!(
         store.usage(P).await.unwrap(),
         ParkedUsage {
@@ -550,8 +565,11 @@ pub async fn stats_split_by_status<S: ParkingStore>(make: impl AsyncFn() -> S) {
         change_bytes(&r1.change),
         change_bytes(&d.change),
     );
-    store.park(P, vec![r0, r1, d], 0).await.unwrap();
-    store.park(Q, vec![retrying(0, 4, "z")], 0).await.unwrap();
+    store.park(P, vec![r0, r1, d], 0, None).await.unwrap();
+    store
+        .park(Q, vec![retrying(0, 4, "z")], 0, None)
+        .await
+        .unwrap();
     assert_eq!(
         store.stats(P).await.unwrap(),
         ParkedStats {
@@ -578,6 +596,7 @@ pub async fn stats_split_by_status<S: ParkingStore>(make: impl AsyncFn() -> S) {
             "boom".into(),
             ErrorInfo::default(),
             10,
+            None,
         )
         .await
         .unwrap();
@@ -592,10 +611,22 @@ pub async fn stats_split_by_status<S: ParkingStore>(make: impl AsyncFn() -> S) {
 pub async fn purge_oldest_tombstones_and_fits_limits<S: ParkingStore>(make: impl AsyncFn() -> S) {
     let store = make().await;
     // Parked in this order, so ids ascend with it; offsets deliberately do not.
-    store.park(P, vec![retrying(0, 40, "a")], 0).await.unwrap();
-    store.park(P, vec![dead(1, 10, "b")], 0).await.unwrap();
-    store.park(P, vec![retrying(0, 30, "c")], 0).await.unwrap();
-    store.park(P, vec![dead(0, 20, "d")], 0).await.unwrap();
+    store
+        .park(P, vec![retrying(0, 40, "a")], 0, None)
+        .await
+        .unwrap();
+    store
+        .park(P, vec![dead(1, 10, "b")], 0, None)
+        .await
+        .unwrap();
+    store
+        .park(P, vec![retrying(0, 30, "c")], 0, None)
+        .await
+        .unwrap();
+    store
+        .park(P, vec![dead(0, 20, "d")], 0, None)
+        .await
+        .unwrap();
 
     // Within limits: nothing happens.
     assert_eq!(
@@ -661,10 +692,13 @@ pub async fn purge_oldest_tombstones_and_fits_limits<S: ParkingStore>(make: impl
 pub async fn expire_dead_only_touches_old_dead<S: ParkingStore>(make: impl AsyncFn() -> S) {
     let store = make().await;
     store
-        .park(P, vec![dead(0, 1, "a"), retrying(0, 3, "c")], 100)
+        .park(P, vec![dead(0, 1, "a"), retrying(0, 3, "c")], 100, None)
         .await
         .unwrap();
-    store.park(P, vec![dead(1, 2, "b")], 300).await.unwrap();
+    store
+        .park(P, vec![dead(1, 2, "b")], 300, None)
+        .await
+        .unwrap();
 
     assert_eq!(store.expire_dead(P, 100, 1000).await.unwrap(), 0);
     assert_eq!(store.expire_dead(P, 200, 1000).await.unwrap(), 1);
@@ -694,7 +728,7 @@ pub async fn expire_dead_only_touches_old_dead<S: ParkingStore>(make: impl Async
 pub async fn expire_dead_counts_from_death_not_park<S: ParkingStore>(make: impl AsyncFn() -> S) {
     let store = make().await;
     store
-        .park(P, vec![retrying(0, 1, "a"), dead(0, 2, "b")], 100)
+        .park(P, vec![retrying(0, 1, "a"), dead(0, 2, "b")], 100, None)
         .await
         .unwrap();
     assert_eq!(find(&store, P, 0, 2).await.dead_since, Some(100));
@@ -709,6 +743,7 @@ pub async fn expire_dead_counts_from_death_not_park<S: ParkingStore>(make: impl 
             "fatal".into(),
             ErrorInfo::default(),
             5000,
+            None,
         )
         .await
         .unwrap();
@@ -723,6 +758,7 @@ pub async fn expire_dead_counts_from_death_not_park<S: ParkingStore>(make: impl 
             "again".into(),
             ErrorInfo::default(),
             6000,
+            None,
         )
         .await
         .unwrap();
@@ -745,6 +781,7 @@ pub async fn expire_dead_counts_from_death_not_park<S: ParkingStore>(make: impl 
             "down".into(),
             ErrorInfo::default(),
             8500,
+            None,
         )
         .await
         .unwrap();
@@ -758,6 +795,7 @@ pub async fn expire_dead_counts_from_death_not_park<S: ParkingStore>(make: impl 
             "fatal".into(),
             ErrorInfo::default(),
             9000,
+            None,
         )
         .await
         .unwrap();
@@ -780,6 +818,7 @@ pub async fn retry_now_revives_dead<S: ParkingStore>(make: impl AsyncFn() -> S) 
                 dead(1, 3, "c"),
             ],
             0,
+            None,
         )
         .await
         .unwrap();
@@ -811,6 +850,7 @@ pub async fn retry_now_revives_dead<S: ParkingStore>(make: impl AsyncFn() -> S) 
             "again".into(),
             ErrorInfo::default(),
             55,
+            None,
         )
         .await
         .unwrap();
@@ -839,6 +879,7 @@ pub async fn remove_tombstones_with_reason<S: ParkingStore>(make: impl AsyncFn()
             P,
             vec![retrying(0, 1, "a"), dead(0, 2, "b"), dead(3, 3, "c")],
             0,
+            None,
         )
         .await
         .unwrap();
@@ -847,7 +888,7 @@ pub async fn remove_tombstones_with_reason<S: ParkingStore>(make: impl AsyncFn()
 
     assert_eq!(
         store
-            .remove(P, &[ids[0], ids[2], missing], "skipped", 77)
+            .remove(P, &[ids[0], ids[2], missing], "skipped", 77, None)
             .await
             .unwrap(),
         2
@@ -862,7 +903,13 @@ pub async fn remove_tombstones_with_reason<S: ParkingStore>(make: impl AsyncFn()
             (3, 3, key("c"), "skipped".into(), 77),
         ]
     );
-    assert_eq!(store.remove(P, &[ids[0]], "skipped", 78).await.unwrap(), 0);
+    assert_eq!(
+        store
+            .remove(P, &[ids[0]], "skipped", 78, None)
+            .await
+            .unwrap(),
+        0
+    );
     assert_eq!(store.tombstones(P, 10).await.unwrap().len(), 2);
 }
 
@@ -873,10 +920,11 @@ pub async fn remove_where_tombstones_by_status<S: ParkingStore>(make: impl Async
             P,
             vec![retrying(0, 1, "a"), dead(0, 2, "b"), dead(3, 3, "c")],
             0,
+            None,
         )
         .await
         .unwrap();
-    store.park(Q, vec![dead(0, 9, "q")], 0).await.unwrap();
+    store.park(Q, vec![dead(0, 9, "q")], 0, None).await.unwrap();
 
     let dead = Some(ParkedStatus::Dead);
     assert_eq!(
@@ -924,11 +972,11 @@ pub async fn tombstone_is_listed<S: ParkingStore>(make: impl AsyncFn() -> S) {
     };
     assert!(store.tombstones(P, 10).await.unwrap().is_empty());
     store
-        .tombstone(vec![t(P, 1, 10), t(Q, 2, 10), t(P, 3, 5)])
+        .tombstone(vec![t(P, 1, 10), t(Q, 2, 10), t(P, 3, 5)], None)
         .await
         .unwrap();
-    store.tombstone(vec![t(P, 4, 1)]).await.unwrap();
-    store.tombstone(vec![]).await.unwrap();
+    store.tombstone(vec![t(P, 4, 1)], None).await.unwrap();
+    store.tombstone(vec![], None).await.unwrap();
 
     // Most recently written first: by write order, not by `at` or offset.
     assert_eq!(
@@ -949,10 +997,10 @@ pub async fn pipelines_are_isolated<S: ParkingStore>(make: impl AsyncFn() -> S) 
     let x = key("x");
     // The same (partition, offset) in two pipelines are distinct entries.
     store
-        .park(P, vec![retrying(0, 1, "x"), dead(0, 2, "y")], 0)
+        .park(P, vec![retrying(0, 1, "x"), dead(0, 2, "y")], 0, None)
         .await
         .unwrap();
-    store.park(Q, vec![dead(0, 1, "z")], 0).await.unwrap();
+    store.park(Q, vec![dead(0, 1, "z")], 0, None).await.unwrap();
     assert_eq!(list_all(&store, P).await.len(), 2);
     let q = list_all(&store, Q).await;
     assert_eq!(q.len(), 1);
@@ -976,7 +1024,10 @@ pub async fn pipelines_are_isolated<S: ParkingStore>(make: impl AsyncFn() -> S) 
     // Operator operations stay within their pipeline.
     let p_ids: Vec<ParkedId> = list_all(&store, P).await.iter().map(|e| e.id).collect();
     assert_eq!(store.retry_now(Q, Some(&p_ids), 5).await.unwrap(), 0);
-    assert_eq!(store.remove(Q, &p_ids, "skipped", 5).await.unwrap(), 0);
+    assert_eq!(
+        store.remove(Q, &p_ids, "skipped", 5, None).await.unwrap(),
+        0
+    );
     assert_eq!(store.retry_now(P, None, 5).await.unwrap(), 1);
     assert_eq!(find(&store, Q, 0, 1).await.status, ParkedStatus::Dead);
     assert_eq!(store.expire_dead(P, i64::MAX, 5).await.unwrap(), 0);
@@ -993,7 +1044,7 @@ pub async fn partitions_are_isolated<S: ParkingStore>(make: impl AsyncFn() -> S)
     let k = key("k");
     // Key k has a lower offset in partition 1, which must not block partition 0.
     store
-        .park(P, vec![retrying(0, 5, "k"), retrying(1, 3, "k")], 0)
+        .park(P, vec![retrying(0, 5, "k"), retrying(1, 3, "k")], 0, None)
         .await
         .unwrap();
     assert_eq!(
@@ -1013,7 +1064,10 @@ pub async fn partitions_are_isolated<S: ParkingStore>(make: impl AsyncFn() -> S)
     );
 
     // The same offset in two partitions are distinct entries.
-    store.park(P, vec![retrying(1, 5, "j")], 0).await.unwrap();
+    store
+        .park(P, vec![retrying(1, 5, "j")], 0, None)
+        .await
+        .unwrap();
     let in_one = ParkedFilter {
         partition: Some(1),
         ..all()
@@ -1021,7 +1075,7 @@ pub async fn partitions_are_isolated<S: ParkingStore>(make: impl AsyncFn() -> S)
     assert_eq!(offsets(&store.list(P, in_one).await.unwrap()), vec![3, 5]);
 
     let one = find(&store, P, 1, 3).await.id;
-    store.delivered(one).await.unwrap();
+    store.delivered(one, None).await.unwrap();
     assert_eq!(
         store
             .blocked_keys(P, 0, std::slice::from_ref(&k), Blocking::DeadBlocks)
@@ -1052,6 +1106,7 @@ pub async fn due_limit_applies_after_head_selection<S: ParkingStore>(make: impl 
                 retrying(0, 4, "l"),
             ],
             0,
+            None,
         )
         .await
         .unwrap();
@@ -1069,7 +1124,7 @@ pub async fn due_limit_applies_after_head_selection<S: ParkingStore>(make: impl 
     }
     // A key whose head is not due does not take one of the `max_keys` places.
     store
-        .park(P, vec![scheduled(0, 0, "x", 1000)], 0)
+        .park(P, vec![scheduled(0, 0, "x", 1000)], 0, None)
         .await
         .unwrap();
     let due = store
@@ -1085,7 +1140,7 @@ pub async fn due_respects_total_budget<S: ParkingStore>(make: impl AsyncFn() -> 
     let store = make().await;
     let mut entries: Vec<_> = (1..=4).map(|o| retrying(0, o, "k")).collect();
     entries.extend((5..=7).map(|o| retrying(0, o, "l")));
-    store.park(P, entries, 0).await.unwrap();
+    store.park(P, entries, 0, None).await.unwrap();
     for blocking in [Blocking::DeadBlocks, Blocking::DeadSkips] {
         let due = store.due(P, 0, 0, blocking, 10, 10, 5).await.unwrap();
         assert_eq!(runs(&due), vec![vec![1, 2, 3, 4], vec![5]], "{blocking:?}");
@@ -1101,7 +1156,7 @@ pub async fn failed_to_dead_keeps_key_blocked_under_deadblocks<S: ParkingStore>(
     let store = make().await;
     let k = key("k");
     store
-        .park(P, vec![retrying(0, 1, "k"), retrying(0, 2, "k")], 0)
+        .park(P, vec![retrying(0, 1, "k"), retrying(0, 2, "k")], 0, None)
         .await
         .unwrap();
     let head = find(&store, P, 0, 1).await.id;
@@ -1114,6 +1169,7 @@ pub async fn failed_to_dead_keeps_key_blocked_under_deadblocks<S: ParkingStore>(
             "fatal".into(),
             ErrorInfo::default(),
             0,
+            None,
         )
         .await
         .unwrap();
@@ -1142,7 +1198,12 @@ pub async fn retry_now_on_non_head_does_not_make_it_due<S: ParkingStore>(
 ) {
     let store = make().await;
     store
-        .park(P, vec![scheduled(0, 1, "k", 10_000), dead(0, 2, "k")], 0)
+        .park(
+            P,
+            vec![scheduled(0, 1, "k", 10_000), dead(0, 2, "k")],
+            0,
+            None,
+        )
         .await
         .unwrap();
     let behind = find(&store, P, 0, 2).await.id;
@@ -1160,7 +1221,7 @@ pub async fn any_parked_reflects_entries<S: ParkingStore>(make: impl AsyncFn() -
     let store = make().await;
     assert!(!store.any_parked(P, 0).await.unwrap(), "empty store");
     store
-        .park(P, vec![retrying(0, 1, "k"), dead(0, 2, "d")], 0)
+        .park(P, vec![retrying(0, 1, "k"), dead(0, 2, "d")], 0, None)
         .await
         .unwrap();
     assert!(store.any_parked(P, 0).await.unwrap(), "parked entries");
@@ -1169,12 +1230,18 @@ pub async fn any_parked_reflects_entries<S: ParkingStore>(make: impl AsyncFn() -
 
     // A dead entry alone counts (it may still block its key or be retried by an operator).
     let retrying_id = find(&store, P, 0, 1).await.id;
-    store.remove(P, &[retrying_id], "skipped", 0).await.unwrap();
+    store
+        .remove(P, &[retrying_id], "skipped", 0, None)
+        .await
+        .unwrap();
     assert!(store.any_parked(P, 0).await.unwrap(), "only a dead entry");
 
     let dead_id = find(&store, P, 0, 2).await.id;
     assert_eq!(
-        store.remove(P, &[dead_id], "discarded", 0).await.unwrap(),
+        store
+            .remove(P, &[dead_id], "discarded", 0, None)
+            .await
+            .unwrap(),
         1
     );
     assert!(!store.any_parked(P, 0).await.unwrap(), "all discarded");
@@ -1191,6 +1258,7 @@ async fn park_abc<S: ParkingStore>(store: &S) -> (ParkedId, ParkedId, ParkedId) 
                 retrying(0, 3, "c"),
             ],
             0,
+            None,
         )
         .await
         .unwrap();
@@ -1206,7 +1274,10 @@ pub async fn begin_and_pending_redelivery_round_trip<S: ParkingStore>(make: impl
     let store = make().await;
     let (a, b, _) = park_abc(&store).await;
     assert_eq!(store.pending_redelivery(P, 0).await.unwrap(), None);
-    store.begin_redelivery(P, 0, 7, E, &[a, b]).await.unwrap();
+    store
+        .begin_redelivery(P, 0, 7, E, &[a, b], None)
+        .await
+        .unwrap();
     assert_eq!(
         store.pending_redelivery(P, 0).await.unwrap(),
         Some(PendingRedelivery {
@@ -1226,8 +1297,14 @@ pub async fn begin_and_pending_redelivery_round_trip<S: ParkingStore>(make: impl
 pub async fn second_begin_is_rejected<S: ParkingStore>(make: impl AsyncFn() -> S) {
     let store = make().await;
     let (a, b, c) = park_abc(&store).await;
-    store.begin_redelivery(P, 0, 7, E, &[a, b]).await.unwrap();
-    let err = store.begin_redelivery(P, 0, 8, E, &[c]).await.unwrap_err();
+    store
+        .begin_redelivery(P, 0, 7, E, &[a, b], None)
+        .await
+        .unwrap();
+    let err = store
+        .begin_redelivery(P, 0, 8, E, &[c], None)
+        .await
+        .unwrap_err();
     match err {
         ParkError::RedeliveryPending {
             pipeline,
@@ -1246,33 +1323,42 @@ pub async fn second_begin_is_rejected<S: ParkingStore>(make: impl AsyncFn() -> S
         })
     );
     // Other partitions and pipelines take their own record.
-    store.begin_redelivery(P, 1, 8, E, &[c]).await.unwrap();
-    store.begin_redelivery(Q, 0, 8, E, &[]).await.unwrap();
+    store
+        .begin_redelivery(P, 1, 8, E, &[c], None)
+        .await
+        .unwrap();
+    store.begin_redelivery(Q, 0, 8, E, &[], None).await.unwrap();
 }
 
 /// Finish deletes the carried entries (no tombstones) and the record.
 pub async fn finish_redelivery_deletes_ids_and_record<S: ParkingStore>(make: impl AsyncFn() -> S) {
     let store = make().await;
     let (a, b, c) = park_abc(&store).await;
-    store.begin_redelivery(P, 0, 7, E, &[a, b]).await.unwrap();
+    store
+        .begin_redelivery(P, 0, 7, E, &[a, b], None)
+        .await
+        .unwrap();
     // Another pipeline's finish touches nothing here.
-    assert_eq!(store.finish_redelivery(Q, 0, 7, E).await.unwrap(), 0);
-    assert_eq!(store.finish_redelivery(P, 0, 7, E).await.unwrap(), 2);
+    assert_eq!(store.finish_redelivery(Q, 0, 7, E, None).await.unwrap(), 0);
+    assert_eq!(store.finish_redelivery(P, 0, 7, E, None).await.unwrap(), 2);
     let left = list_all(&store, P).await;
     assert_eq!(left.iter().map(|e| e.id).collect::<Vec<_>>(), vec![c]);
     assert_eq!(store.pending_redelivery(P, 0).await.unwrap(), None);
     assert!(store.tombstones(P, 10).await.unwrap().is_empty());
     // A second finish finds no record.
-    assert_eq!(store.finish_redelivery(P, 0, 7, E).await.unwrap(), 0);
+    assert_eq!(store.finish_redelivery(P, 0, 7, E, None).await.unwrap(), 0);
 }
 
 /// Ids an operator removed meanwhile are not an error and are not counted.
 pub async fn finish_redelivery_ignores_removed_ids<S: ParkingStore>(make: impl AsyncFn() -> S) {
     let store = make().await;
     let (a, b, _) = park_abc(&store).await;
-    store.begin_redelivery(P, 0, 7, E, &[a, b]).await.unwrap();
-    assert_eq!(store.remove(P, &[a], "skipped", 5).await.unwrap(), 1);
-    assert_eq!(store.finish_redelivery(P, 0, 7, E).await.unwrap(), 1);
+    store
+        .begin_redelivery(P, 0, 7, E, &[a, b], None)
+        .await
+        .unwrap();
+    assert_eq!(store.remove(P, &[a], "skipped", 5, None).await.unwrap(), 1);
+    assert_eq!(store.finish_redelivery(P, 0, 7, E, None).await.unwrap(), 1);
     assert_eq!(store.pending_redelivery(P, 0).await.unwrap(), None);
     assert_eq!(list_all(&store, P).await.len(), 1);
     // Only the operator's removal left a tombstone.
@@ -1283,8 +1369,11 @@ pub async fn finish_redelivery_ignores_removed_ids<S: ParkingStore>(make: impl A
 pub async fn finish_redelivery_with_other_seq_is_noop<S: ParkingStore>(make: impl AsyncFn() -> S) {
     let store = make().await;
     let (a, b, _) = park_abc(&store).await;
-    store.begin_redelivery(P, 0, 7, E, &[a, b]).await.unwrap();
-    assert_eq!(store.finish_redelivery(P, 0, 6, E).await.unwrap(), 0);
+    store
+        .begin_redelivery(P, 0, 7, E, &[a, b], None)
+        .await
+        .unwrap();
+    assert_eq!(store.finish_redelivery(P, 0, 6, E, None).await.unwrap(), 0);
     assert_eq!(
         store.pending_redelivery(P, 0).await.unwrap(),
         Some(PendingRedelivery {
@@ -1303,16 +1392,25 @@ pub async fn abandon_redelivery_keeps_entries<S: ParkingStore>(make: impl AsyncF
     let store = make().await;
     let (a, b, _) = park_abc(&store).await;
     let before = list_all(&store, P).await;
-    store.abandon_redelivery(P, 0, 7, E).await.unwrap(); // no record
-    store.begin_redelivery(P, 0, 7, E, &[a, b]).await.unwrap();
-    store.abandon_redelivery(P, 0, 6, E).await.unwrap(); // other seq
-    store.abandon_redelivery(P, 0, 7, E + 1).await.unwrap(); // other epoch
+    store.abandon_redelivery(P, 0, 7, E, None).await.unwrap(); // no record
+    store
+        .begin_redelivery(P, 0, 7, E, &[a, b], None)
+        .await
+        .unwrap();
+    store.abandon_redelivery(P, 0, 6, E, None).await.unwrap(); // other seq
+    store
+        .abandon_redelivery(P, 0, 7, E + 1, None)
+        .await
+        .unwrap(); // other epoch
     assert!(store.pending_redelivery(P, 0).await.unwrap().is_some());
-    store.abandon_redelivery(P, 0, 7, E).await.unwrap();
+    store.abandon_redelivery(P, 0, 7, E, None).await.unwrap();
     assert_eq!(store.pending_redelivery(P, 0).await.unwrap(), None);
     assert_eq!(list_all(&store, P).await, before);
     // The slot is free again.
-    store.begin_redelivery(P, 0, 8, E, &[a]).await.unwrap();
+    store
+        .begin_redelivery(P, 0, 8, E, &[a], None)
+        .await
+        .unwrap();
 }
 
 /// Finish with the record's seq but another epoch (another worker's record) changes nothing.
@@ -1321,8 +1419,14 @@ pub async fn finish_redelivery_with_other_epoch_is_noop<S: ParkingStore>(
 ) {
     let store = make().await;
     let (a, b, _) = park_abc(&store).await;
-    store.begin_redelivery(P, 0, 7, E, &[a, b]).await.unwrap();
-    assert_eq!(store.finish_redelivery(P, 0, 7, E + 1).await.unwrap(), 0);
+    store
+        .begin_redelivery(P, 0, 7, E, &[a, b], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.finish_redelivery(P, 0, 7, E + 1, None).await.unwrap(),
+        0
+    );
     assert_eq!(
         store.pending_redelivery(P, 0).await.unwrap(),
         Some(PendingRedelivery {
@@ -1339,10 +1443,13 @@ pub async fn finish_redelivery_with_other_epoch_is_noop<S: ParkingStore>(
 pub async fn get_returns_entry_of_pipeline_only<S: ParkingStore>(make: impl AsyncFn() -> S) {
     let store = make().await;
     store
-        .park(P, vec![retrying(0, 1, "a"), dead(1, 2, "b")], 10)
+        .park(P, vec![retrying(0, 1, "a"), dead(1, 2, "b")], 10, None)
         .await
         .unwrap();
-    store.park(Q, vec![retrying(0, 1, "a")], 10).await.unwrap();
+    store
+        .park(Q, vec![retrying(0, 1, "a")], 10, None)
+        .await
+        .unwrap();
     let in_p = list_all(&store, P).await;
     let in_q = list_all(&store, Q).await;
 
@@ -1357,7 +1464,7 @@ pub async fn get_returns_entry_of_pipeline_only<S: ParkingStore>(make: impl Asyn
     assert_eq!(store.get(P, in_q[0].id).await.unwrap(), None);
     assert_eq!(store.get(P, MISSING).await.unwrap(), None);
 
-    store.delivered(in_p[0].id).await.unwrap();
+    store.delivered(in_p[0].id, None).await.unwrap();
     assert_eq!(store.get(P, in_p[0].id).await.unwrap(), None);
 }
 
@@ -1370,10 +1477,14 @@ pub async fn list_after_cursor<S: ParkingStore>(make: impl AsyncFn() -> S) {
             P,
             (0..5).map(|o| retrying(o as u32 % 2, o, "k")).collect(),
             0,
+            None,
         )
         .await
         .unwrap();
-    store.park(Q, vec![retrying(0, 0, "k")], 0).await.unwrap();
+    store
+        .park(Q, vec![retrying(0, 0, "k")], 0, None)
+        .await
+        .unwrap();
     let ids: Vec<ParkedId> = list_all(&store, P).await.iter().map(|e| e.id).collect();
     assert_eq!(ids.len(), 5);
 
@@ -1440,6 +1551,7 @@ pub async fn error_kind_and_status_round_trip<S: ParkingStore>(make: impl AsyncF
                 },
             ],
             0,
+            None,
         )
         .await
         .unwrap();
@@ -1482,6 +1594,7 @@ pub async fn error_kind_and_status_round_trip<S: ParkingStore>(make: impl AsyncF
             "gone".into(),
             info,
             1,
+            None,
         )
         .await
         .unwrap();
@@ -1496,6 +1609,7 @@ pub async fn error_kind_and_status_round_trip<S: ParkingStore>(make: impl AsyncF
             "bad".into(),
             ErrorInfo::transform(),
             2,
+            None,
         )
         .await
         .unwrap();
@@ -1503,6 +1617,318 @@ pub async fn error_kind_and_status_round_trip<S: ParkingStore>(make: impl AsyncF
         store.get(P, fifth.id).await.unwrap().unwrap().error_info,
         ErrorInfo::transform()
     );
+}
+
+/// The consumer group of pipeline `P`.
+fn group() -> ConsumerGroup {
+    ConsumerGroup(P.into())
+}
+
+fn owner(epoch: u64) -> ConsumerLease {
+    ConsumerLease {
+        member: format!("m{epoch}"),
+        epoch,
+    }
+}
+
+fn fence(partition: u32, epoch: u64) -> OwnerFence {
+    OwnerFence {
+        group: group(),
+        partition,
+        epoch,
+    }
+}
+
+#[track_caller]
+fn assert_fenced<T: std::fmt::Debug>(
+    result: Result<T, ParkError>,
+    partition: u32,
+    epoch: u64,
+    current: u64,
+) {
+    match result {
+        Err(ParkError::Fenced {
+            group: g,
+            partition: p,
+            epoch: e,
+            current: c,
+        }) if g == P && (p, e, c) == (partition, epoch, current) => {}
+        other => panic!("expected Fenced {{ {partition}, {epoch}, {current} }}, got {other:?}"),
+    }
+}
+
+/// A park whose fence epoch is below the one the log recorded for its partition (here by a
+/// claim) is `Fenced` and stores nothing. An equal or higher epoch parks, and so does a fence
+/// on a partition with no recorded epoch.
+pub async fn fenced_park_is_rejected_and_writes_nothing<L: LogStore, S: ParkingStore>(
+    make: impl AsyncFn() -> (Arc<L>, S),
+) {
+    let (log, store) = make().await;
+    log.claim(&group(), &owner(6), 0).await.unwrap();
+
+    assert_fenced(
+        store
+            .park(P, vec![retrying(0, 1, "a")], 10, Some(&fence(0, 5)))
+            .await,
+        0,
+        5,
+        6,
+    );
+    assert!(list_all(&store, P).await.is_empty());
+    assert_eq!(store.usage(P).await.unwrap(), ParkedUsage::default());
+    assert!(!store.any_parked(P, 0).await.unwrap());
+
+    store
+        .park(P, vec![retrying(0, 1, "a")], 10, Some(&fence(0, 6)))
+        .await
+        .unwrap();
+    store
+        .park(P, vec![retrying(0, 2, "a")], 10, Some(&fence(0, 7)))
+        .await
+        .unwrap();
+    // Partition 1 has no recorded epoch: not fenced.
+    store
+        .park(P, vec![retrying(1, 1, "a")], 10, Some(&fence(1, 5)))
+        .await
+        .unwrap();
+    assert_eq!(list_all(&store, P).await.len(), 3);
+}
+
+/// Every other owner-fenced write is `Fenced` under a stale fence and changes nothing.
+pub async fn fenced_writes_are_rejected_and_change_nothing<L: LogStore, S: ParkingStore>(
+    make: impl AsyncFn() -> (Arc<L>, S),
+) {
+    let (log, store) = make().await;
+    log.claim(&group(), &owner(6), 0).await.unwrap();
+    let current = Some(&fence(0, 6));
+    store
+        .park(
+            P,
+            vec![retrying(0, 1, "a"), retrying(0, 2, "b")],
+            10,
+            current,
+        )
+        .await
+        .unwrap();
+    let before = list_all(&store, P).await;
+    let (a, b) = (before[0].id, before[1].id);
+    store
+        .begin_redelivery(P, 0, 3, 6, &[a], current)
+        .await
+        .unwrap();
+    let stale = Some(&fence(0, 5));
+
+    assert_fenced(store.delivered(a, stale).await, 0, 5, 6);
+    assert_fenced(
+        store
+            .failed(
+                a,
+                ParkedStatus::Dead,
+                9,
+                None,
+                "stale".into(),
+                ErrorInfo::default(),
+                20,
+                stale,
+            )
+            .await,
+        0,
+        5,
+        6,
+    );
+    assert_fenced(store.remove(P, &[b], "skipped", 20, stale).await, 0, 5, 6);
+    let stone = Tombstone {
+        pipeline: P.into(),
+        partition: 0,
+        log_offset: Offset(9),
+        group_key: key("c"),
+        reason: "at_most_once_failed".into(),
+        at: 20,
+    };
+    assert_fenced(store.tombstone(vec![stone.clone()], stale).await, 0, 5, 6);
+    assert_fenced(store.finish_redelivery(P, 0, 3, 6, stale).await, 0, 5, 6);
+    assert_fenced(store.abandon_redelivery(P, 0, 3, 6, stale).await, 0, 5, 6);
+
+    assert_eq!(list_all(&store, P).await, before);
+    assert!(store.tombstones(P, 10).await.unwrap().is_empty());
+    assert_eq!(
+        store.pending_redelivery(P, 0).await.unwrap(),
+        Some(PendingRedelivery {
+            partition: 0,
+            seq: 3,
+            epoch: 6,
+            ids: vec![a],
+        })
+    );
+
+    // The current owner's writes go through.
+    assert_eq!(
+        store.finish_redelivery(P, 0, 3, 6, current).await.unwrap(),
+        1
+    );
+    store.tombstone(vec![stone], current).await.unwrap();
+    store
+        .failed(
+            b,
+            ParkedStatus::Dead,
+            2,
+            None,
+            "boom".into(),
+            ErrorInfo::default(),
+            20,
+            current,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.remove(P, &[b], "skipped", 20, current).await.unwrap(),
+        1
+    );
+    assert!(list_all(&store, P).await.is_empty());
+}
+
+/// A redelivery record under a stale fence is `Fenced` and records nothing.
+pub async fn fenced_redelivery_begin_is_rejected<L: LogStore, S: ParkingStore>(
+    make: impl AsyncFn() -> (Arc<L>, S),
+) {
+    let (log, store) = make().await;
+    log.claim(&group(), &owner(6), 0).await.unwrap();
+    store
+        .park(P, vec![retrying(0, 1, "a")], 10, Some(&fence(0, 6)))
+        .await
+        .unwrap();
+    let id = list_all(&store, P).await[0].id;
+    assert_fenced(
+        store
+            .begin_redelivery(P, 0, 1, 5, &[id], Some(&fence(0, 5)))
+            .await,
+        0,
+        5,
+        6,
+    );
+    assert_eq!(store.pending_redelivery(P, 0).await.unwrap(), None);
+    store
+        .begin_redelivery(P, 0, 1, 6, &[id], Some(&fence(0, 6)))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .pending_redelivery(P, 0)
+            .await
+            .unwrap()
+            .map(|r| r.epoch),
+        Some(6)
+    );
+}
+
+/// Operator calls pass no fence and work whatever epoch the log recorded.
+pub async fn unfenced_operator_calls_still_work<L: LogStore, S: ParkingStore>(
+    make: impl AsyncFn() -> (Arc<L>, S),
+) {
+    let (log, store) = make().await;
+    log.claim(&group(), &owner(u64::from(u32::MAX)), 0)
+        .await
+        .unwrap();
+    store
+        .park(
+            P,
+            vec![dead(0, 1, "a"), dead(0, 2, "b"), retrying(0, 3, "c")],
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+    let ids: Vec<_> = list_all(&store, P).await.iter().map(|e| e.id).collect();
+    assert_eq!(store.retry_now(P, Some(&ids[..1]), 20).await.unwrap(), 1);
+    assert_eq!(
+        store
+            .remove(P, &ids[1..2], "discarded", 20, None)
+            .await
+            .unwrap(),
+        1
+    );
+    store
+        .failed(
+            ids[2],
+            ParkedStatus::Dead,
+            1,
+            None,
+            "x".into(),
+            ErrorInfo::default(),
+            20,
+            None,
+        )
+        .await
+        .unwrap();
+    store.delivered(ids[0], None).await.unwrap();
+    store
+        .begin_redelivery(P, 0, 1, 1, &[ids[2]], None)
+        .await
+        .unwrap();
+    store.abandon_redelivery(P, 0, 1, 1, None).await.unwrap();
+    store
+        .tombstone(
+            vec![Tombstone {
+                pipeline: P.into(),
+                partition: 0,
+                log_offset: Offset(7),
+                group_key: key("d"),
+                reason: "at_most_once_failed".into(),
+                at: 20,
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .remove_where(P, Some(ParkedStatus::Dead), "discarded", 30)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(list_all(&store, P).await.is_empty());
+    assert_eq!(store.tombstones(P, 10).await.unwrap().len(), 3);
+}
+
+/// D14: owner A (epoch 5) parks; B takes the partition over and claims it with epoch 6, before
+/// it commits anything; A, stalled past its local checks, then parks a newer offset: `Fenced`,
+/// nothing stored. B's park of that offset succeeds.
+pub async fn stale_park_after_takeover_is_fenced<L: LogStore, S: ParkingStore>(
+    make: impl AsyncFn() -> (Arc<L>, S),
+) {
+    let (log, store) = make().await;
+    let a = fence(0, 5);
+    log.claim(&group(), &owner(5), 0).await.unwrap();
+    store
+        .park(P, vec![retrying(0, 1, "k")], 10, Some(&a))
+        .await
+        .unwrap();
+
+    log.claim(&group(), &owner(6), 0).await.unwrap();
+    assert_fenced(
+        store.park(P, vec![retrying(0, 2, "k")], 11, Some(&a)).await,
+        0,
+        5,
+        6,
+    );
+    store
+        .park(P, vec![dead(0, 2, "k")], 12, Some(&fence(0, 6)))
+        .await
+        .unwrap();
+    let stored = list_all(&store, P).await;
+    assert_eq!(offsets(&stored), [1, 2]);
+    assert_eq!(stored[1].status, ParkedStatus::Dead);
+    assert_eq!(stored[1].created_at, 12);
+}
+
+/// Run every owner-fencing check.
+pub async fn run_fenced<L: LogStore, S: ParkingStore>(make: impl AsyncFn() -> (Arc<L>, S)) {
+    fenced_park_is_rejected_and_writes_nothing(&make).await;
+    fenced_writes_are_rejected_and_change_nothing(&make).await;
+    fenced_redelivery_begin_is_rejected(&make).await;
+    unfenced_operator_calls_still_work(&make).await;
+    stale_park_after_takeover_is_fenced(&make).await;
 }
 
 pub async fn run_all<S: ParkingStore>(make: impl AsyncFn() -> S) {

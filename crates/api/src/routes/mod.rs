@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod auth;
 pub mod backfills;
+pub mod cluster;
 pub mod controls;
 pub mod dlq;
 pub mod instances;

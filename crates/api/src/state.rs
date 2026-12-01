@@ -18,6 +18,7 @@ use crate::auth::AuthChain;
 use crate::auth::tokens::TokenAuthenticator;
 use crate::authz::{Authorizer, RoleAuthorizer};
 use crate::catalog::Catalog;
+use crate::cluster::ClusterSource;
 use crate::config::{ApiConfig, ApiConfigError, AuthMethod, TailConfig, UiConfig};
 use crate::guard::GuardConfig;
 use crate::limit::Limits;
@@ -98,6 +99,9 @@ pub struct Stores {
     pub backfills: Arc<dyn BackfillStore>,
     pub schemas: Arc<dyn SchemaRegistry>,
     pub controls: Arc<dyn ControlStore>,
+    /// The member and lease tables, read only; `Some` exactly when `cluster.mode` is
+    /// `distributed` (D11).
+    pub cluster: Option<Arc<dyn ClusterSource>>,
     /// Where browser sessions live (`walle.sessions`); needed when `api.session` is set.
     pub sessions: Option<Arc<dyn tower_sessions::SessionStore>>,
 }
@@ -172,14 +176,17 @@ impl ApiState {
         stores: Stores,
     ) -> Result<Self, ApiConfigError> {
         let catalog = Arc::new(catalog);
-        let status = Arc::new(StatusService::new(
-            Arc::clone(&stores.log),
-            Arc::clone(&stores.retention),
-            Arc::clone(&stores.parking),
-            Arc::clone(&stores.instances),
-            Arc::clone(&stores.controls),
-            Arc::clone(&catalog),
-        ));
+        let status = Arc::new(
+            StatusService::new(
+                Arc::clone(&stores.log),
+                Arc::clone(&stores.retention),
+                Arc::clone(&stores.parking),
+                Arc::clone(&stores.instances),
+                Arc::clone(&stores.controls),
+                Arc::clone(&catalog),
+            )
+            .with_cluster(stores.cluster.clone()),
+        );
         let tail = TailHub::new(
             Arc::clone(&stores.log),
             Arc::new(walle_worker::SchemaCache::new(Arc::clone(&stores.schemas))),
@@ -311,6 +318,7 @@ impl Stores {
             backfills: Arc::new(walle_testkit::MemoryBackfills::new()),
             schemas: Arc::new(walle_testkit::MemorySchemaRegistry::new()),
             controls: Arc::new(walle_testkit::MemoryControls::new()),
+            cluster: None,
             sessions: None,
         }
     }
