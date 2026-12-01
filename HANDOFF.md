@@ -1478,6 +1478,43 @@ containers left. The ignored count went from 200 to 202: new `pg_ports` (testkit
 
 **Open:** the Kafka restart flake. Read the diagnostics from the next CI failure and fix the cause.
 
+**Kafka initial start "container is not ready: container startup timeout"** (Linux CI only; old-repo runs
+46169054512 on PG 16, `eos_newer_session_fences_older`, and 46534912968 on PG 17,
+`eos_kafka_outage_blocks_then_delivers_exactly_once`; both passed on re-run). Root cause not confirmed.
+- What CI shows: the panic came from testcontainers' own start, which waited for the log line
+  `Kafka Server started` under a 60 s startup timeout. The timer fired at 60.0 s, so the test's runtime was
+  alive. The message said nothing about the container (no state, no logs). Both failures were the last test of
+  the `exactly_once` binary, and each started when `eos_crash_mid_transaction_aborts_and_resumes_exactly`
+  finished.
+- Ruled out locally (Apple M2 Pro, Docker Desktop 29.9.3): CPU contention (16 brokers at `--cpus=0.05` each
+  ready in at most 5.3 s; 320 starts at 0.3 CPU in 8-way parallel rounds, worst 1.3 s), parallel starts with
+  libtest's shape (one current-thread runtime per test, 8 threads x 40 rounds, 320/320, worst 1.6 s), another
+  runtime that stops polling while it holds testcontainers' shared Docker client (no stall), and the real
+  `exactly_once` suite (8/8 runs). Several starts in *one* multi-thread runtime do hang, but because
+  testcontainers' drop (`block_in_place` + `block_on`) wedges that runtime; even our own deadlines stop firing.
+  That is an artifact of the harness, not CI's shape.
+- Fix (`crates/testkit/src/kafka.rs`): readiness is our `ApiVersions` probe only (`WaitFor::Nothing`;
+  testcontainers just creates and starts the container, `START_TIMEOUT` 60 s). A start timeout, or a broker
+  that runs but does not answer within `READY_TIMEOUT` (60 s), is described, removed and retried on a fresh
+  port, up to 3 attempts, each logged with its reason. The description for a timed-out start comes from the
+  `docker` CLI by label (`labelled::describe_labelled`: status, exit code, OOM, start and finish times, port
+  bindings, last 150 log lines per stream), so it does not depend on testcontainers' client. A broker that
+  exits twice before answering fails the first start at once (the crash-loop check in
+  `supervised::try_wait_until_answering` now also covers `Waiting::Start`, baseline 0, for Kafka and NATS),
+  and so does any other Docker error.
+- Evidence: `start_reports_a_broker_that_cannot_start` (sink-kafka; `KAFKA_LOG_RETENTION_MS=notanumber`) was
+  RED with the CI message after 60.6 s and is GREEN in about 2 s, with the exits, time waited and the broker's
+  `ConfigException`. `labelled::tests::describes_an_exited_container_by_label` (testkit, feature `kafka`) checks
+  the CLI description. The retry after a start or answer timeout is checked by code reading only: nothing here
+  makes Docker or the broker hang on demand.
+- If it recurs, the panic now says which phase timed out and what the container was doing.
+- Results: `just ci` green (1384 passed, 0 failed). `WALLE_TEST_PG=17 cargo test --workspace --no-fail-fast --
+  --ignored`: 379 passed, 2 failed, neither from this change. `sasl_plain_authenticates`: Docker Hub answered
+  401 when pulling `apache/kafka:4.3.2` (the new message said so). The NATS
+  `atomic_restart_before_commit_is_not_stored_or_unknown` panicked with "no batch committed before the stop"
+  (its own 100 ms head start; 3/3 alone afterwards; open). Sink-kafka `exactly_once` and `kafka` suites looped
+  5 times each: all green, no start retries. No `walle.test.kafka` or `walle.test.pg` containers left.
+
 ## Packaging (plan 7, 2026-11-28)
 
 Plan: `docs/superpowers/plans/2026-11-30-packaging.md`; the decisions and the execution record (rulings, deferred

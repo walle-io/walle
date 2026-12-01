@@ -441,6 +441,45 @@ async fn restart_reports_a_broker_that_cannot_start() {
 
 #[tokio::test]
 #[ignore = "needs Docker"]
+async fn start_reports_a_broker_that_cannot_start() {
+    use futures::FutureExt;
+    let started = Instant::now();
+    // The broker rejects the value at launch ("Invalid value notanumber for configuration
+    // log.retention.ms") and exits; the supervisor relaunches it.
+    let outcome = std::panic::AssertUnwindSafe(KafkaContainer::start_with_env(&[(
+        "KAFKA_LOG_RETENTION_MS",
+        "notanumber",
+    )]))
+    .catch_unwind()
+    .await;
+    let elapsed = started.elapsed();
+    let payload = match outcome {
+        Ok(_) => panic!("start of a broker that cannot start returned"),
+        Err(payload) => payload,
+    };
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default();
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "start panicked after {elapsed:?}: {message}"
+    );
+    assert!(message.contains("broker exited"), "{message}");
+    assert!(message.contains("exit 1"), "no exit status in: {message}");
+    assert!(
+        message.contains("--- waited"),
+        "no time waited in: {message}"
+    );
+    assert!(
+        message.contains("Invalid value notanumber"),
+        "no broker output in: {message}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
 async fn broker_outage_is_retryable_then_recovers() {
     let kafka = container_with_topic("outage").await;
     let sink = sink(

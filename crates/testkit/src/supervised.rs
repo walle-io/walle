@@ -14,7 +14,7 @@ const CRASH_LOOP_EXITS: usize = 2;
 /// How often the wait reads the exits file (each read is a `docker exec`).
 const EXITS_POLL: Duration = Duration::from_millis(500);
 /// Container log lines carried by a wait's panic message.
-const LOG_TAIL: &str = "150";
+pub(crate) const LOG_TAIL: &str = "150";
 
 /// How one helper's server is supervised and probed.
 pub(crate) struct Spec {
@@ -53,6 +53,14 @@ pub(crate) enum Waiting {
         /// What the diagnostics call the event, after "after ": e.g. `a restart`.
         event: &'static str,
     },
+}
+
+/// Why a wait for the server to answer failed.
+pub(crate) struct WaitFailure {
+    /// The server kept exiting (a crash loop) rather than running without answering.
+    pub crash_loop: bool,
+    /// What failed, with [`Supervised::diagnostics`].
+    pub message: String,
 }
 
 /// A supervised server in a running container.
@@ -111,11 +119,19 @@ impl Supervised<'_> {
             .await
     }
 
-    /// Wait until the probe succeeds. After a start-again, [`CRASH_LOOP_EXITS`] server exits end
-    /// the wait at once; that check needs a readable exit count before and now, so it is skipped
-    /// without the first and for a poll that cannot read the second. Every panic carries
-    /// [`diagnostics`](Self::diagnostics).
+    /// Wait until the probe succeeds; panics with [`WaitFailure::message`] if it does not.
     pub async fn wait_until_answering(&self, waiting: Waiting) {
+        if let Err(failure) = self.try_wait_until_answering(waiting).await {
+            panic!("{}", failure.message);
+        }
+    }
+
+    /// Wait until the probe succeeds. [`CRASH_LOOP_EXITS`] server exits since the wait's
+    /// baseline end it at once (a first start's baseline is 0: the supervisor empties the exits
+    /// file when the container starts); that check needs a readable exit count before and now,
+    /// so after a start-again it is skipped without the first and for a poll that cannot read
+    /// the second. Every failure carries [`diagnostics`](Self::diagnostics).
+    pub async fn try_wait_until_answering(&self, waiting: Waiting) -> Result<(), WaitFailure> {
         let Spec {
             noun,
             process,
@@ -124,6 +140,14 @@ impl Supervised<'_> {
             probe,
             ..
         } = *self.spec;
+        let (baseline, since_what) = match &waiting {
+            Waiting::Start => (Some(0), "start"),
+            Waiting::Again {
+                exits_before: Ok(before),
+                ..
+            } => (Some(*before), again),
+            Waiting::Again { .. } => (None, again),
+        };
         let started = Instant::now();
         let deadline = started + ready_timeout;
         let mut exits_read = started;
@@ -132,17 +156,17 @@ impl Supervised<'_> {
             let answered = tokio::task::spawn_blocking(move || probe(port))
                 .await
                 .expect("probe task");
-            let Err(e) = answered else { return };
+            let Err(e) = answered else { return Ok(()) };
             if Instant::now() >= deadline {
                 let diagnostics = self.diagnostics(started, &waiting).await;
-                panic!(
-                    "{noun} on port {port} never answered within {ready_timeout:?}: {e}\n{diagnostics}"
-                );
+                return Err(WaitFailure {
+                    crash_loop: false,
+                    message: format!(
+                        "{noun} on port {port} never answered within {ready_timeout:?}: {e}\n{diagnostics}"
+                    ),
+                });
             }
-            if let Waiting::Again {
-                exits_before: Ok(before),
-                ..
-            } = &waiting
+            if let Some(before) = baseline
                 && exits_read.elapsed() >= EXITS_POLL
             {
                 exits_read = Instant::now();
@@ -151,15 +175,18 @@ impl Supervised<'_> {
                     .exits()
                     .await
                     .ok()
-                    .map(|exits| exits.lines().count().saturating_sub(*before));
+                    .map(|exits| exits.lines().count().saturating_sub(before));
                 if let Some(since) = since
                     && since >= CRASH_LOOP_EXITS
                 {
                     let diagnostics = self.diagnostics(started, &waiting).await;
-                    panic!(
-                        "{noun} on port {port} not answering ({e}): {process} exited {since} \
-                         times since {again}\n{diagnostics}"
-                    );
+                    return Err(WaitFailure {
+                        crash_loop: true,
+                        message: format!(
+                            "{noun} on port {port} not answering ({e}): {process} exited {since} \
+                             times since {since_what}\n{diagnostics}"
+                        ),
+                    });
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;

@@ -21,20 +21,29 @@
 //!
 //! Every container carries the label [`LABEL`] with a value unique to the process and call; a
 //! container whose start fails (Docker created it but could not start it, or it never became
-//! ready) is removed with `docker rm -f` by that label before the panic.
+//! ready) is removed with `docker rm -f` by that label.
+//!
+//! The broker is ready when it answers an `ApiVersions` request on its host port; testcontainers
+//! only creates and starts the container (no log-line wait, whose timeout says nothing about
+//! why). A start that does not finish within [`START_TIMEOUT`], or a broker that runs but never
+//! answers within [`READY_TIMEOUT`], is described (state, exit code, time waited, last log lines),
+//! removed and retried on a fresh port, up to [`ATTEMPTS`] in all, each retry logged with its
+//! reason. A broker that keeps exiting fails the start at once: that is its configuration, not
+//! chance.
 
 use crate::supervised::{Spec, Supervised, Waiting};
 use std::time::{Duration, Instant};
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use testcontainers::core::wait::LogWaitStrategy;
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
-const READY: &str = "Kafka Server started";
+/// How long the broker has to answer once its container runs.
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long testcontainers has to create and start the container (no readiness wait).
+const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// Start attempts (each on a fresh host port) before giving up.
 const ATTEMPTS: u32 = 3;
 
@@ -161,8 +170,10 @@ impl KafkaContainer {
         );
     }
 
-    /// One attempt on the leased host port. `Err` means Docker could not bind the port; the
-    /// container is removed. Any other failure panics.
+    /// One attempt on the leased host port. `Err` means this attempt failed in a way another
+    /// may not (Docker could not bind the port, the start or the broker's first answer timed
+    /// out); the container is removed and the reason carries its diagnostics. A broker that
+    /// keeps exiting, or any other Docker error, panics.
     async fn try_start(
         sasl: Option<(&str, &str)>,
         env: &[(&str, &str)],
@@ -185,7 +196,7 @@ impl KafkaContainer {
             "apache/kafka-native"
         };
         let mut request = GenericImage::new(image, version.as_str())
-            .with_wait_for(WaitFor::log(LogWaitStrategy::stdout(READY)))
+            .with_wait_for(WaitFor::Nothing)
             .with_mapped_port(port, 9092.tcp())
             .with_env_var("KAFKA_NODE_ID", "1")
             .with_env_var("KAFKA_PROCESS_ROLES", "broker,controller")
@@ -215,7 +226,7 @@ impl KafkaContainer {
             .with_env_var("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0")
             .with_env_var("KAFKA_NUM_PARTITIONS", "4")
             .with_env_var("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "true")
-            .with_startup_timeout(READY_TIMEOUT)
+            .with_startup_timeout(START_TIMEOUT)
             .with_cmd(["bash", "-c", supervisor().as_str()])
             .with_label(LABEL, label.as_str());
         if let Some((user, password)) = sasl {
@@ -232,17 +243,30 @@ impl KafkaContainer {
         for (name, value) in env {
             request = request.with_env_var(*name, *value);
         }
+        let starting = Instant::now();
         let container = match request.start().await {
             Ok(container) => container,
             Err(e) => {
-                crate::labelled::remove_labelled(LABEL, &label);
                 let reason = e.to_string();
+                let state =
+                    crate::labelled::describe_labelled(LABEL, &label, crate::supervised::LOG_TAIL);
+                crate::labelled::remove_labelled(LABEL, &label);
+                let report = format!(
+                    "start {image}:{version} failed after {:?}: {reason}\n{state}",
+                    starting.elapsed()
+                );
                 if reason.contains("address already in use")
                     || reason.contains("port is already allocated")
+                    || matches!(
+                        e,
+                        testcontainers::TestcontainersError::WaitContainer(
+                            testcontainers::core::error::WaitContainerError::StartupTimeout
+                        )
+                    )
                 {
-                    return Err(format!("start failed: {reason}"));
+                    return Err(report);
                 }
-                panic!("start {image}:{version}: {e}");
+                panic!("{report}");
             }
         };
         let kafka = KafkaContainer {
@@ -250,11 +274,16 @@ impl KafkaContainer {
             port,
             _lease: lease,
         };
-        kafka
+        match kafka
             .supervised()
-            .wait_until_answering(Waiting::Start)
-            .await;
-        Ok(kafka)
+            .try_wait_until_answering(Waiting::Start)
+            .await
+        {
+            Ok(()) => Ok(kafka),
+            Err(failure) if failure.crash_loop => panic!("{}", failure.message),
+            // Dropping `kafka` removes the container.
+            Err(failure) => Err(failure.message),
+        }
     }
 
     /// `127.0.0.1:<port>`, the broker's advertised client address.
