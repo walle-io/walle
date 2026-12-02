@@ -534,6 +534,6 @@ Delivery: `at_most_once`, `at_least_once`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `pipelines[].sink.config.headers` | map of string | `{}` | Headers sent with every request. Names starting with `walle-` are reserved, and so are `content-type`, `content-length`, `transfer-encoding`, `host`, `connection`, `idempotency-key` and `traceparent` (walle sets them). |
+| `pipelines[].sink.config.headers` | map of string | `{}` | Headers sent with every request. Names starting with `walle-` are reserved, and so are `content-type`, `content-length`, `transfer-encoding`, `connection`, `idempotency-key` and `traceparent` (walle sets them). `host` may be set here to override the URL's host (a route may not set it). |
 | `pipelines[].sink.config.timeout_ms` | integer | `10000` | Request timeout; greater than 0. |
 | `pipelines[].sink.config.url` | string | required | The `http` or `https` URL batches are posted to; a route's `path` is appended to it. |

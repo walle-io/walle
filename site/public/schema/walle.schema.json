@@ -1985,7 +1985,7 @@
             "type": "string"
           },
           "default": {},
-          "description": "Headers sent with every request. Names starting with `walle-` are reserved, and so are\n`content-type`, `content-length`, `transfer-encoding`, `host`, `connection`,\n`idempotency-key` and `traceparent` (walle sets them).",
+          "description": "Headers sent with every request. Names starting with `walle-` are reserved, and so are\n`content-type`, `content-length`, `transfer-encoding`, `connection`, `idempotency-key`\nand `traceparent` (walle sets them). `host` may be set here to override the URL's host\n(a route may not set it).",
           "type": "object"
         },
         "timeout_ms": {

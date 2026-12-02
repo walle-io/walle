@@ -103,8 +103,10 @@ deliveries.
 
 `walle-` is a reserved prefix, and walle also sets `idempotency-key`, `traceparent`,
 `content-type`, `content-length`, `transfer-encoding`, `host` and `connection`. A header in
-`config.headers` with one of these names stops walle at startup. A route header with one of them
-fails the batch with a fatal delivery error (see [Routing](#routing)).
+`config.headers` with one of these names stops walle at startup, except `host`: the sink config may
+set it to override the URL's host (virtual hosts, a proxy in front of the receiver). A route header
+with any of these names, `host` included, fails the batch with a fatal delivery error (see
+[Routing](#routing)).
 
 ## Lease loss during a request
 

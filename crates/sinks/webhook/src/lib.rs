@@ -18,8 +18,8 @@
 //! fence is invalid (or the delivery is dropped) the request is cut off mid-body, so the receiver
 //! never gets it complete, and the batch fails retryable. A body of at most 64 KiB is one chunk,
 //! checked once, before it is sent. Headers starting with `walle-`, and the others walle sets
-//! ([`is_denied`]), are walle's own: a configured one stops the sink at startup, a route one fails
-//! the batch fatally.
+//! ([`is_denied`]), are walle's own: a configured one stops the sink at startup (except `host`, which
+//! the config may override), a route one fails the batch fatally.
 
 mod fenced;
 
@@ -70,6 +70,13 @@ fn is_denied(name: &str) -> bool {
         .any(|denied| denied.eq_ignore_ascii_case(name))
 }
 
+/// Whether `config.headers` may not set `name`: everything [`is_denied`] refuses except `host`,
+/// which a configured sink may override (virtual hosts, routing through a proxy). Routes still
+/// may not set it per change.
+fn is_denied_in_config(name: &str) -> bool {
+    is_denied(name) && !name.eq_ignore_ascii_case("host")
+}
+
 /// `sink.config` of a `kind: webhook` sink: one HTTP POST per delivered batch.
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -77,8 +84,9 @@ pub struct WebhookConfig {
     /// The `http` or `https` URL batches are posted to; a route's `path` is appended to it.
     pub url: String,
     /// Headers sent with every request. Names starting with `walle-` are reserved, and so are
-    /// `content-type`, `content-length`, `transfer-encoding`, `host`, `connection`,
-    /// `idempotency-key` and `traceparent` (walle sets them).
+    /// `content-type`, `content-length`, `transfer-encoding`, `connection`, `idempotency-key`
+    /// and `traceparent` (walle sets them). `host` may be set here to override the URL's host
+    /// (a route may not set it).
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     /// Request timeout; greater than 0.
@@ -145,7 +153,7 @@ impl WebhookSink {
                     "webhook header {name:?} is reserved: walle sets the {RESERVED_PREFIX}* headers"
                 )));
             }
-            if is_denied(name) {
+            if is_denied_in_config(name) {
                 return Err(SinkError::fatal(format!(
                     "webhook header {name:?} is set by walle"
                 )));

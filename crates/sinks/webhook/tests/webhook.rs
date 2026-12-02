@@ -564,3 +564,21 @@ async fn dot_segments_in_route_path_are_fatal() {
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests[0].url.path(), "/hook/a%20b");
 }
+
+/// `host` may be overridden in the sink config (virtual hosts, a proxy in front of the receiver),
+/// and the request carries the configured value instead of the URL's host.
+#[tokio::test]
+async fn configured_host_header_overrides_the_url_host() {
+    let server = server_with(200).await;
+    let config: WebhookConfig = serde_json::from_value(json!({
+        "url": server.uri(),
+        "headers": { "Host": "hooks.example.test" }
+    }))
+    .unwrap();
+    let sink = WebhookSink::new(config).unwrap();
+    let outcome = sink.deliver(&sample_changes()[..1]).await;
+    assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].headers["host"], "hooks.example.test");
+}

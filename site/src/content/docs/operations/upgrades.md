@@ -80,8 +80,9 @@ All of it is additive, in single and distributed mode:
   `max_payload` or its header limit, or Kafka's `message.max.bytes`, can now be rejected as too
   large.
 - **Webhook config headers.** A `config.headers` name that walle sets (`walle-*`,
-  `idempotency-key`, `traceparent`, `content-type`, `content-length`, `transfer-encoding`, `host`,
-  `connection`) now stops walle at startup; remove it from the config before upgrading.
+  `idempotency-key`, `traceparent`, `content-type`, `content-length`, `transfer-encoding`,
+  `connection`) now stops walle at startup; remove it from the config before upgrading. A
+  configured `host` override keeps working.
 
 ## Upgrading to a version with retention
 

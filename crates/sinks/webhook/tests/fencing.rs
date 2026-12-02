@@ -531,7 +531,6 @@ fn headers_walle_sets_are_rejected_in_the_config() {
     for name in [
         "content-length",
         "Transfer-Encoding",
-        "host",
         "Connection",
         "idempotency-key",
         "traceparent",
