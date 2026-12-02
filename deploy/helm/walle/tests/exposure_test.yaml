@@ -1,0 +1,158 @@
+suite: ingress and httproute
+templates:
+  - templates/ingress.yaml
+  - templates/httproute.yaml
+release:
+  name: walle
+set:
+  config.system_db: ${WALLE_SYSTEM_DB}
+  config.api.auth.methods: [tokens]
+  secrets.existingSecret: walle
+tests:
+  - it: nothing by default
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/ingress.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/httproute.yaml
+
+  - it: ingress routes to the api service
+    template: templates/ingress.yaml
+    set:
+      ingress.enabled: true
+      ingress.className: nginx
+      ingress.annotations:
+        example.com/a: b
+      ingress.hosts:
+        - host: walle.example.com
+      ingress.tls:
+        - secretName: walle-tls
+          hosts: [walle.example.com]
+    asserts:
+      - equal:
+          path: apiVersion
+          value: networking.k8s.io/v1
+      - isKind:
+          of: Ingress
+      - equal:
+          path: metadata.name
+          value: walle
+      - equal:
+          path: metadata.annotations["example.com/a"]
+          value: b
+      - equal:
+          path: spec.ingressClassName
+          value: nginx
+      - equal:
+          path: spec.rules[0].host
+          value: walle.example.com
+      - equal:
+          path: spec.rules[0].http.paths[0]
+          value:
+            path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: walle
+                port:
+                  name: api
+      - equal:
+          path: spec.tls[0].secretName
+          value: walle-tls
+
+  - it: ingress in distributed mode still targets the api service
+    template: templates/ingress.yaml
+    set:
+      mode: distributed
+      ingress.enabled: true
+      ingress.hosts:
+        - host: walle.example.com
+    asserts:
+      - equal:
+          path: spec.rules[0].http.paths[0].backend.service.name
+          value: walle
+
+  - it: httproute routes to the api service
+    template: templates/httproute.yaml
+    set:
+      httpRoute.enabled: true
+      httpRoute.annotations:
+        example.com/a: b
+      httpRoute.parentRefs:
+        - name: gw
+          namespace: infra
+      httpRoute.hostnames: [walle.example.com]
+    asserts:
+      - equal:
+          path: apiVersion
+          value: gateway.networking.k8s.io/v1
+      - isKind:
+          of: HTTPRoute
+      - equal:
+          path: spec.parentRefs
+          value:
+            - name: gw
+              namespace: infra
+      - equal:
+          path: spec.hostnames
+          value: [walle.example.com]
+      - equal:
+          path: spec.rules[0].backendRefs
+          value:
+            - name: walle
+              port: 8464
+      - equal:
+          path: metadata.annotations["example.com/a"]
+          value: b
+
+  - it: ingress without config.api fails
+    template: templates/ingress.yaml
+    set:
+      config.api: null
+      ingress.enabled: true
+      ingress.hosts:
+        - host: walle.example.com
+    asserts:
+      - failedTemplate:
+          errorMessage: "ingress.enabled needs the management API: set config.api"
+
+  - it: httpRoute without config.api fails
+    template: templates/httproute.yaml
+    set:
+      config.api: null
+      httpRoute.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: "httpRoute.enabled needs the management API: set config.api"
+
+  - it: ingress with no API pods fails
+    template: templates/ingress.yaml
+    set:
+      mode: distributed
+      api.replicas: 0
+      ingress.enabled: true
+      ingress.hosts:
+        - host: walle.example.com
+    asserts:
+      - failedTemplate:
+          errorMessage: "ingress.enabled needs API pods: set api.replicas above 0, or disable the ingress"
+
+  - it: httpRoute with no API pods fails
+    template: templates/httproute.yaml
+    set:
+      mode: distributed
+      api.replicas: 0
+      httpRoute.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: "httpRoute.enabled needs API pods: set api.replicas above 0, or disable the HTTPRoute"
+
+  - it: ingress without hosts fails
+    template: templates/ingress.yaml
+    set:
+      ingress.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: ingress.enabled needs at least one entry in ingress.hosts

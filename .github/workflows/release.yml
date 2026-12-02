@@ -19,6 +19,8 @@ permissions:
 
 env:
   GHCR_IMAGE: ghcr.io/walle-io/walle
+  # The chart is pushed to oci://$GHCR_CHARTS/walle (ghcr.io/walle-io/charts/walle).
+  GHCR_CHARTS: ghcr.io/walle-io/charts
 
 jobs:
   version:
@@ -48,6 +50,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "walle") | .version')
+          # The chart's version and appVersion move with the workspace (decision H10).
+          for key in version appVersion; do
+            chart=$(awk -v k="$key" -F': *' '$1 == k { sub(/ *#.*/, "", $2); gsub(/["\047 \r]/, "", $2); print $2; exit }' deploy/helm/walle/Chart.yaml)
+            if [ "$chart" != "$version" ]; then
+              echo "::error::deploy/helm/walle/Chart.yaml $key is '$chart', the workspace is $version"
+              exit 1
+            fi
+          done
           if [ "$EVENT" = push ]; then
             tag="$GITHUB_REF_NAME"
             if [ "$tag" != "v$version" ]; then
@@ -393,8 +403,66 @@ jobs:
           DIGEST: ${{ steps.digest.outputs.digest }}
         run: cosign sign --yes --recursive "$GHCR_IMAGE@$DIGEST"
 
+  # The chart goes up after the image: its default image tag is the appVersion, which must exist
+  # before the chart does (decision H16). Pushed like the image whatever the repository's
+  # visibility; signed only for public repositories, under the same gate as `sign`.
+  chart:
+    needs: [version, image]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5.1.0
+        with:
+          version: v4.3.2
+      - name: Package the chart
+        run: |
+          helm package deploy/helm/walle
+          ls "walle-$VERSION.tgz" || { echo "::error::helm package did not produce walle-$VERSION.tgz"; exit 1; }
+      # cosign reads Docker's credential store, not Helm's registry config, so both log in.
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to GHCR (Helm)
+        env:
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: helm registry login ghcr.io --username "$GH_ACTOR" --password-stdin <<< "$GH_TOKEN"
+      - name: Push the chart
+        id: push
+        run: |
+          out=$(helm push "walle-$VERSION.tgz" "oci://$GHCR_CHARTS" 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          digest=$(sed -n 's/^Digest: *//p' <<< "$out" | tail -n 1)
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::cannot read the pushed digest of $GHCR_CHARTS/walle:$VERSION (got '$digest')"
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@v4.1.4
+        if: ${{ toJSON(github.event.repository.private) == 'false' }}
+      - name: Sign with cosign (keyless)
+        if: ${{ toJSON(github.event.repository.private) == 'false' }}
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "$GHCR_CHARTS/walle@$DIGEST"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chart
+          path: walle-*.tgz
+          if-no-files-found: error
+
   release:
-    needs: [version, linux, macos, image]
+    needs: [version, linux, macos, image, chart]
     if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -404,11 +472,12 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.version.outputs.tag }}
       PRERELEASE: ${{ needs.version.outputs.prerelease }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: tarball-*
+          pattern: '{tarball,chart}*'
           merge-multiple: true
       - name: Draft release
         working-directory: dist
@@ -416,8 +485,9 @@ jobs:
           for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
             ls walle-*-"$t".tar.gz >/dev/null || { echo "::error::missing tarball for $t"; exit 1; }
           done
-          sha256sum walle-*.tar.gz > SHA256SUMS
+          ls "walle-$VERSION.tgz" >/dev/null || { echo "::error::missing the chart walle-$VERSION.tgz"; exit 1; }
+          sha256sum walle-*.tar.gz "walle-$VERSION.tgz" > SHA256SUMS
           cat SHA256SUMS
           flags=(--draft --generate-notes --target "$GITHUB_SHA")
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
-          gh release create "$TAG" "${flags[@]}" walle-*.tar.gz SHA256SUMS
+          gh release create "$TAG" "${flags[@]}" walle-*.tar.gz "walle-$VERSION.tgz" SHA256SUMS

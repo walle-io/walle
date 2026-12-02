@@ -1,0 +1,111 @@
+suite: horizontal pod autoscalers
+templates:
+  - templates/hpa.yaml
+  - templates/deployments.yaml
+release:
+  name: walle
+set:
+  mode: distributed
+  config.system_db: ${WALLE_SYSTEM_DB}
+  config.api.auth.methods: [tokens]
+  secrets.existingSecret: walle
+tests:
+  - it: no hpa by default
+    template: templates/hpa.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: worker hpa on cpu with scale-down stabilization 300
+    template: templates/hpa.yaml
+    set:
+      worker.autoscaling.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: apiVersion
+          value: autoscaling/v2
+      - equal:
+          path: metadata.name
+          value: walle-worker
+      - equal:
+          path: spec.scaleTargetRef
+          value:
+            apiVersion: apps/v1
+            kind: Deployment
+            name: walle-worker
+      - equal:
+          path: spec.minReplicas
+          value: 2
+      - equal:
+          path: spec.maxReplicas
+          value: 4
+      - equal:
+          path: spec.metrics
+          value:
+            - type: Resource
+              resource:
+                name: cpu
+                target:
+                  type: Utilization
+                  averageUtilization: 70
+      - equal:
+          path: spec.behavior.scaleDown.stabilizationWindowSeconds
+          value: 300
+
+  - it: worker deployment omits replicas when its hpa is enabled
+    template: templates/deployments.yaml
+    set:
+      worker.autoscaling.enabled: true
+    asserts:
+      - notExists:
+          path: spec.replicas
+        documentIndex: 1
+      - equal:
+          path: spec.replicas
+          value: 2
+        documentIndex: 0
+
+  - it: fails when worker autoscaling maxReplicas exceeds log.partitions
+    template: templates/hpa.yaml
+    set:
+      worker.autoscaling.enabled: true
+      worker.autoscaling.maxReplicas: 17
+    asserts:
+      - failedTemplate:
+          errorPattern: 'worker.autoscaling.maxReplicas \(17\) exceeds log.partitions \(16\)'
+
+  - it: worker autoscaling renders up to a larger log.partitions
+    template: templates/hpa.yaml
+    set:
+      worker.autoscaling.enabled: true
+      worker.autoscaling.maxReplicas: 17
+      config.log.partitions: 32
+    asserts:
+      - equal:
+          path: spec.maxReplicas
+          value: 17
+
+  - it: api hpa on cpu
+    template: templates/hpa.yaml
+    set:
+      api.autoscaling.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: metadata.name
+          value: walle-api
+      - equal:
+          path: spec.maxReplicas
+          value: 6
+      - notExists:
+          path: spec.behavior
+
+  - it: no reader hpa value exists
+    template: templates/hpa.yaml
+    set:
+      reader.autoscaling.enabled: true
+    asserts:
+      - failedTemplate: {}

@@ -1,0 +1,39 @@
+suite: api service
+templates:
+  - templates/service.yaml
+release:
+  name: walle
+set:
+  config.system_db: ${WALLE_SYSTEM_DB}
+  secrets.existingSecret: walle
+tests:
+  - it: api service only exposes api port
+    set:
+      config.api.auth.methods: [tokens]
+    asserts:
+      - isKind:
+          of: Service
+      - equal:
+          path: metadata.name
+          value: walle
+      - equal:
+          path: spec.type
+          value: ClusterIP
+      - equal:
+          path: spec.ports
+          value:
+            - name: api
+              port: 8464
+              targetPort: api
+              protocol: TCP
+      - equal:
+          path: spec.selector
+          value:
+            app.kubernetes.io/name: walle
+            app.kubernetes.io/instance: walle
+            app.kubernetes.io/component: single
+
+  - it: no api service without config.api
+    asserts:
+      - hasDocuments:
+          count: 0

@@ -1,0 +1,35 @@
+{{ template "chart.header" . }}
+{{ template "chart.deprecationWarning" . }}
+
+{{ template "chart.badgesSection" . }}
+
+{{ template "chart.description" . }}
+
+walle is a change-data-capture tool: it streams a source database's changes to sinks (webhooks, Kafka,
+NATS and more) with a durable log in between. This chart runs it on Kubernetes in one of two modes:
+`single` (one Deployment with every role) and `distributed` (a Deployment per role, `reader`, `worker`
+and `api`, with leader election between replicas).
+
+{{ template "chart.requirementsSection" . }}
+
+## Install
+
+The chart is not published to a registry yet. From a checkout of the repository:
+
+```sh
+helm install walle deploy/helm/walle \
+  --set-file configYaml=walle.yaml \
+  --set secrets.existingSecret=walle \
+  --set image.tag=edge
+```
+
+The chart's default image tag is its version (`0.0.1`), which no image has until the first release,
+so name a tag that exists: `edge` is the image CI builds from `main`.
+
+`secrets.existingSecret` names a Secret whose keys are environment variables (`WALLE_SYSTEM_DB` and
+the ones `walle.yaml` references as `${NAME}`). Secrets never go into the config.
+
+The guide to the chart (modes, migrations, upgrades, exposure and monitoring) is on the documentation
+site: <https://walle-io.github.io/walle/deployment/helm/>.
+
+{{ template "chart.valuesSection" . }}

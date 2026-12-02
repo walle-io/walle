@@ -1,0 +1,357 @@
+suite: distributed mode
+templates:
+  - templates/deployments.yaml
+  - templates/deployment-single.yaml
+  - templates/configmap.yaml
+  - templates/service.yaml
+  - templates/pdb.yaml
+  - templates/hpa.yaml
+  - templates/NOTES.txt
+release:
+  name: walle
+set:
+  mode: distributed
+  config.system_db: ${WALLE_SYSTEM_DB}
+  config.api.auth.methods: [tokens]
+  config.cluster.lease_ttl: 20s
+  secrets.existingSecret: walle
+tests:
+  - it: renders three deployments
+    template: templates/deployments.yaml
+    asserts:
+      - hasDocuments:
+          count: 3
+      - equal:
+          path: metadata.name
+          value: walle-reader
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: walle-worker
+        documentIndex: 1
+      - equal:
+          path: metadata.name
+          value: walle-api
+        documentIndex: 2
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: ['--roles=reader']
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: ['--roles=worker']
+        documentIndex: 1
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: ['--roles=api,ui']
+        documentIndex: 2
+      - equal:
+          path: spec.replicas
+          value: 2
+        documentIndex: 0
+      - equal:
+          path: spec.replicas
+          value: 2
+        documentIndex: 1
+      - equal:
+          path: spec.replicas
+          value: 2
+        documentIndex: 2
+      - equal:
+          path: metadata.labels["app.kubernetes.io/component"]
+          value: reader
+        documentIndex: 0
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: walle
+            app.kubernetes.io/instance: walle
+            app.kubernetes.io/component: worker
+        documentIndex: 1
+
+  - it: renders no single deployment
+    template: templates/deployment-single.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: rolling update everywhere
+    template: templates/deployments.yaml
+    asserts:
+      - equal:
+          path: spec.strategy
+          value:
+            type: RollingUpdate
+            rollingUpdate:
+              maxSurge: 1
+              maxUnavailable: 0
+        documentIndex: 0
+      - equal:
+          path: spec.strategy.type
+          value: RollingUpdate
+        documentIndex: 1
+      - equal:
+          path: spec.strategy.rollingUpdate.maxUnavailable
+          value: 0
+        documentIndex: 2
+
+  - it: config is distributed
+    template: templates/configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["walle.yaml"]
+          pattern: 'mode: distributed'
+      - matchRegex:
+          path: data["walle.yaml"]
+          pattern: 'lease_ttl: 20s'
+
+  - it: all roles mount one config map
+    template: templates/deployments.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[0].configMap.name
+          value: walle
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.volumes[0].configMap.name
+          value: walle
+        documentIndex: 1
+      - equal:
+          path: spec.template.spec.volumes[0].configMap.name
+          value: walle
+        documentIndex: 2
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/config"]
+          pattern: '^[0-9a-f]{64}$'
+        documentIndex: 0
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/config"]
+          pattern: '^[0-9a-f]{64}$'
+        documentIndex: 1
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/config"]
+          pattern: '^[0-9a-f]{64}$'
+        documentIndex: 2
+
+  - it: only api pods expose the api port
+    template: templates/deployments.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].ports
+          value:
+            - name: admin
+              containerPort: 9464
+              protocol: TCP
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].ports
+          value:
+            - name: admin
+              containerPort: 9464
+              protocol: TCP
+        documentIndex: 1
+      - equal:
+          path: spec.template.spec.containers[0].ports[1].name
+          value: api
+        documentIndex: 2
+
+  - it: default topology spread per role
+    template: templates/deployments.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints
+          value:
+            - maxSkew: 1
+              topologyKey: kubernetes.io/hostname
+              whenUnsatisfiable: ScheduleAnyway
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: walle
+                  app.kubernetes.io/instance: walle
+                  app.kubernetes.io/component: worker
+              matchLabelKeys:
+                - pod-template-hash
+        documentIndex: 1
+
+  - it: a topologySpreadConstraints value replaces the default
+    template: templates/deployments.yaml
+    set:
+      topologySpreadConstraints:
+        - maxSkew: 2
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: walle
+    asserts:
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].maxSkew
+          value: 2
+        documentIndex: 0
+      - lengthEqual:
+          path: spec.template.spec.topologySpreadConstraints
+          count: 1
+        documentIndex: 2
+
+  - it: role overrides apply to that role only
+    template: templates/deployments.yaml
+    set:
+      worker.resources:
+        requests:
+          cpu: "1"
+      reader.nodeSelector:
+        disk: ssd
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: "1"
+        documentIndex: 1
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.memory
+          value: 512Mi
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            disk: ssd
+        documentIndex: 0
+      - notExists:
+          path: spec.template.spec.nodeSelector
+        documentIndex: 1
+
+  - it: api.replicas 0 with config.api renders no service
+    set:
+      api.replicas: 0
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/service.yaml
+
+  - it: service selects the api pods
+    template: templates/service.yaml
+    asserts:
+      - equal:
+          path: spec.selector["app.kubernetes.io/component"]
+          value: api
+      - equal:
+          path: metadata.labels["app.kubernetes.io/component"]
+          value: api
+
+  - it: suspend scales every role to zero
+    template: templates/deployments.yaml
+    set:
+      suspend: true
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 0
+        documentIndex: 0
+      - equal:
+          path: spec.replicas
+          value: 0
+        documentIndex: 1
+      - equal:
+          path: spec.replicas
+          value: 0
+        documentIndex: 2
+
+  - it: suspend renders no autoscalers
+    template: templates/hpa.yaml
+    set:
+      suspend: true
+      worker.autoscaling.enabled: true
+      api.autoscaling.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: notes warn when worker replicas exceed log.partitions
+    template: templates/NOTES.txt
+    set:
+      worker.replicas: 20
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: 'only 16 can hold partitions'
+
+  - it: notes stay quiet within log.partitions
+    template: templates/NOTES.txt
+    asserts:
+      - notMatchRegex:
+          path: raw
+          pattern: 'can hold partitions'
+
+  - it: podLabels cannot override selector labels
+    template: templates/deployments.yaml
+    set:
+      podLabels:
+        app.kubernetes.io/component: custom
+        team: data
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/component"]
+          value: reader
+        documentIndex: 0
+      - equal:
+          path: spec.template.metadata.labels.team
+          value: data
+        documentIndex: 0
+
+  - it: notes exec into the api Deployment
+    template: templates/NOTES.txt
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: 'exec deploy/walle-api -- walle cluster status'
+
+  - it: notes exec into the reader Deployment without API pods
+    template: templates/NOTES.txt
+    set:
+      api.replicas: 0
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: 'exec deploy/walle-reader -- walle cluster status'
+      - notMatchRegex:
+          path: raw
+          pattern: 'walle-api'
+
+---
+suite: distributed mode without config.api
+templates:
+  - templates/deployments.yaml
+  - templates/service.yaml
+  - templates/pdb.yaml
+  - templates/hpa.yaml
+release:
+  name: walle
+set:
+  mode: distributed
+  config.system_db: ${WALLE_SYSTEM_DB}
+  secrets.existingSecret: walle
+tests:
+  - it: api role needs config.api
+    template: templates/deployments.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: 'distributed mode runs API pods; set config.api or api.replicas: 0'
+
+  - it: api.replicas 0 renders no api resources
+    set:
+      api.replicas: 0
+      api.autoscaling.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 2
+        template: templates/deployments.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/service.yaml
+      - hasDocuments:
+          count: 2
+        template: templates/pdb.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/hpa.yaml

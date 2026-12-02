@@ -1,0 +1,38 @@
+{{- if .Values.networkPolicy.enabled }}
+# Ingress: the API port from apiFrom (anywhere when empty), the admin port only from metricsFrom
+# (nobody when empty; the kubelet's probes are not blocked by policies). Egress is open unless set.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "walle.fullname" . }}
+  labels:
+    {{- include "walle.labels" (dict "root" .) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "walle.selectorLabels" (dict "root" .) | nindent 6 }}
+  policyTypes:
+    - Ingress
+    {{- if .Values.networkPolicy.egress }}
+    - Egress
+    {{- end }}
+  ingress:
+    - ports:
+        - port: {{ .Values.ports.api }}
+          protocol: TCP
+      {{- with .Values.networkPolicy.apiFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- with .Values.networkPolicy.metricsFrom }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - port: {{ $.Values.ports.admin }}
+          protocol: TCP
+    {{- end }}
+  {{- with .Values.networkPolicy.egress }}
+  egress:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}

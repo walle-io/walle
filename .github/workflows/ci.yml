@@ -178,6 +178,20 @@ jobs:
           orhunp/git-cliff:2.14.2@sha256:1e696a381a1b0366bb6ccbb6bd4e50e73473fda88eab3a757b95e0d0d66c9531
           --unreleased --output /dev/null
 
+  # The Helm chart (deploy/helm/walle): helm lint --strict on Helm 3.8 and 4.x, helm-unittest,
+  # kubeconform over every ci/*-values.yaml, the values reference drift check and the chart version.
+  # All of it is deploy/helm/check.sh (`just helm-check`), with every tool from a pinned image. This
+  # job's name is a candidate required check (H11).
+  helm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Helm chart checks
+        run: deploy/helm/check.sh
+
   # gitleaks over the commits this event adds, with .gitleaks.toml. The full history is scanned
   # weekly by secrets.yml. Run from the pinned image, never gitleaks-action, which needs a paid
   # license for organization accounts. `just secrets` uses the same image; keep both in step. This

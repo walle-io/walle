@@ -1,0 +1,24 @@
+{{- if .Values.metrics.podMonitor.enabled }}
+# Scrapes the pods' admin port directly, so no Service exposes it. The migrate Job's pods are excluded.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "walle.fullname" . }}
+  labels:
+    {{- include "walle.labels" (dict "root" .) | nindent 4 }}
+    {{- with .Values.metrics.podMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "walle.selectorLabels" (dict "root" .) | nindent 6 }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: NotIn
+        values: [migrate]
+  podMetricsEndpoints:
+    - port: admin
+      path: /metrics
+      interval: {{ .Values.metrics.podMonitor.interval }}
+{{- end }}

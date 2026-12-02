@@ -1,0 +1,15 @@
+# Not packaged with the chart.
+.DS_Store
+.git/
+.gitignore
+*.swp
+*.bak
+*.tmp
+*.orig
+*~
+.idea/
+.vscode/
+tests/
+ci/
+README.md.gotmpl
+site.md.gotmpl

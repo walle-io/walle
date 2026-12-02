@@ -1,0 +1,37 @@
+{{- if eq (include "walle.migrationsStrategy" .) "hook" }}
+{{- /*
+Helm runs pre-install hooks before it creates the release's own ConfigMap and Secret, so the Job
+mounts and reads these hook copies (weight -10, before the Job's 0).
+*/}}
+# A copy of the release's config for the pre-install migration Job.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "walle.fullname" . }}-migrate
+  labels:
+    {{- include "walle.labels" (dict "root" . "component" "migrate") | nindent 4 }}
+  annotations:
+    {{- include "walle.hookAnnotations" (dict "weight" "-10") | nindent 4 }}
+data:
+  walle.yaml: |
+    {{- include "walle.configYaml" . | nindent 4 }}
+{{- if .Values.secrets.create }}
+---
+# A copy of the chart-created Secret for the pre-install migration Job.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "walle.fullname" . }}-migrate
+  labels:
+    {{- include "walle.labels" (dict "root" . "component" "migrate") | nindent 4 }}
+  annotations:
+    {{- include "walle.hookAnnotations" (dict "weight" "-10") | nindent 4 }}
+type: Opaque
+{{- with .Values.secrets.env }}
+data:
+  {{- range $name, $value := . }}
+  {{ $name }}: {{ toString $value | b64enc | quote }}
+  {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

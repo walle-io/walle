@@ -1,0 +1,19 @@
+{{- if .Values.metrics.serviceMonitor.enabled }}
+# Headless, only for the ServiceMonitor to discover pod IPs. It exists only while the ServiceMonitor
+# does: the admin port is unauthenticated, and no other Service exposes it (decision H5).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "walle.fullname" . }}-metrics
+  labels:
+    {{- include "walle.labels" (dict "root" . "component" "metrics") | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "walle.selectorLabels" (dict "root" .) | nindent 4 }}
+  ports:
+    - name: admin
+      port: {{ .Values.ports.admin }}
+      targetPort: admin
+      protocol: TCP
+{{- end }}

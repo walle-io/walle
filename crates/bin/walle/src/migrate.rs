@@ -5,6 +5,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use walle_core::instances::STALE_AFTER;
 use walle_core::migrations::{MigrationError, MigrationStatus};
 
 use crate::config::{Config, SystemDbMigrations};
@@ -128,16 +129,22 @@ pub async fn require_current(config: &Config) -> Result<(), RunError> {
 
 /// `walle migrate`: apply both sets (or with `dry_run` only report them) and print the result,
 /// as text or with `json` as the statuses. `Ok(true)` when both sets are current afterwards (for a
-/// dry run: already).
+/// dry run: already). With `require_stopped`, pending migrations and a live walle instance (a
+/// heartbeat within [`STALE_AFTER`]) apply nothing and fail with
+/// [`MigrationError::LiveInstances`].
 pub async fn run_migrate(
     config: &Config,
     dry_run: bool,
     json: bool,
+    require_stopped: bool,
     out: &mut dyn Write,
 ) -> Result<bool, MigrationError> {
     let before = status_all(&config.system_db).await?;
     for status in &before {
         status.guard()?;
+    }
+    if require_stopped && !dry_run && before.iter().any(|s| !s.pending.is_empty()) {
+        require_no_live_instances(&config.system_db).await?;
     }
     let after = match dry_run {
         true => before.clone(),
@@ -179,6 +186,39 @@ pub async fn run_migrate(
     };
     print(out).map_err(|e| MigrationError::Backend(format!("cannot write the output: {e}")))?;
     Ok(after.iter().all(MigrationStatus::is_current))
+}
+
+/// Fail with [`MigrationError::LiveInstances`] when any walle instance in the system DB at `url`
+/// is not stale: the mode guard's test (`last_seen` within [`STALE_AFTER`] of the database's
+/// clock), asked in SQL so a `report` written by another walle version is never parsed. Read-only;
+/// no instances table yet means none runs.
+async fn require_no_live_instances(url: &str) -> Result<(), MigrationError> {
+    let backend = |e: sqlx::Error| MigrationError::Backend(e.to_string());
+    let mut conn = PgConnection::connect(url).await.map_err(backend)?;
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('walle.instances') IS NOT NULL")
+        .fetch_one(&mut conn)
+        .await
+        .map_err(backend)?;
+    let hostnames: Vec<String> = match exists {
+        false => Vec::new(),
+        true => sqlx::query_scalar(
+            "SELECT hostname FROM walle.instances \
+             WHERE last_seen >= clock_timestamp() - $1 * interval '1 microsecond' \
+             ORDER BY hostname",
+        )
+        .bind(i64::try_from(STALE_AFTER.as_micros()).unwrap_or(i64::MAX))
+        .fetch_all(&mut conn)
+        .await
+        .map_err(backend)?,
+    };
+    conn.close().await.map_err(backend)?;
+    if hostnames.is_empty() {
+        return Ok(());
+    }
+    Err(MigrationError::LiveInstances {
+        count: hostnames.len(),
+        hostnames: hostnames.join(", "),
+    })
 }
 
 /// The pending migrations of `statuses`, comma-separated: `0010 <description>`, prefixed with the
@@ -378,6 +418,99 @@ mod postgres {
         require_current(&config(&url, "verify"))
             .await
             .expect("current system DB passes");
+    }
+
+    /// Insert an instance row whose heartbeat is `age_secs` old and whose `report` is `{}`: not
+    /// an `InstanceReport`, as a row of another walle version may be; the check must not parse it.
+    async fn insert_instance(url: &str, hostname: &str, age_secs: i64) {
+        let mut conn = PgConnection::connect(url).await.expect("connect");
+        sqlx::query(
+            "INSERT INTO walle.instances \
+             (id, hostname, version, roles, started_at, last_seen, config_digest, report) \
+             SELECT gen_random_uuid(), $1, 'test', ARRAY['reader', 'worker'], now(), \
+                    now() - $2 * interval '1 second', 'digest', \
+                    '{}'::jsonb",
+        )
+        .bind(hostname)
+        .bind(age_secs)
+        .execute(&mut conn)
+        .await
+        .expect("insert instance");
+    }
+
+    /// Make etl's whole set pending again. (Deleting a walle row would not do: a migration
+    /// is not idempotent, so it could not be applied a second time.)
+    async fn unapply_etl(url: &str) {
+        exec(url, "DROP SCHEMA etl CASCADE").await;
+    }
+
+    async fn etl_pending(url: &str) -> usize {
+        walle_source_postgres::etl_store::status(url)
+            .await
+            .expect("status")
+            .pending
+            .len()
+    }
+
+    async fn migrate_with(url: &str, require_stopped: bool) -> Result<bool, MigrationError> {
+        let mut out = Vec::new();
+        run_migrate(
+            &config(url, "verify"),
+            false,
+            false,
+            require_stopped,
+            &mut out,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn migrate_require_stopped_refuses_pending_with_live_instance() {
+        let pg = PgContainer::start().await;
+        let url = fresh_db(&pg).await;
+        apply_all(&url).await.expect("apply_all");
+        insert_instance(&url, "old-pod", 0).await;
+        unapply_etl(&url).await;
+        let error = migrate_with(&url, true).await.unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("still running (old-pod)") && message.contains("suspend=true"),
+            "{message}"
+        );
+        assert!(etl_pending(&url).await > 0, "applied despite the refusal");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn migrate_require_stopped_allows_no_pending_with_live_instance() {
+        let pg = PgContainer::start().await;
+        let url = fresh_db(&pg).await;
+        apply_all(&url).await.expect("apply_all");
+        insert_instance(&url, "old-pod", 0).await;
+        assert!(migrate_with(&url, true).await.expect("migrate"));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn migrate_require_stopped_ignores_stale_instance() {
+        let pg = PgContainer::start().await;
+        let url = fresh_db(&pg).await;
+        apply_all(&url).await.expect("apply_all");
+        let stale = i64::try_from(walle_core::instances::STALE_AFTER.as_secs()).unwrap() + 5;
+        insert_instance(&url, "gone-pod", stale).await;
+        unapply_etl(&url).await;
+        assert!(migrate_with(&url, true).await.expect("migrate"));
+        assert_eq!(etl_pending(&url).await, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn migrate_require_stopped_on_fresh_db() {
+        let pg = PgContainer::start().await;
+        let url = fresh_db(&pg).await;
+        assert!(migrate_with(&url, true).await.expect("migrate"));
+        assert_eq!(etl_pending(&url).await, 0);
     }
 
     async fn assert_prepare_refuses(url: &str, set: &'static str) {

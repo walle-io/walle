@@ -1,0 +1,632 @@
+suite: migrations
+templates:
+  - templates/deployments.yaml
+  - templates/deployment-single.yaml
+  - templates/configmap.yaml
+  - templates/secret.yaml
+  - templates/migrate-job.yaml
+  - templates/migrate-hook-config.yaml
+  - templates/NOTES.txt
+release:
+  name: walle
+set:
+  config.system_db: ${WALLE_SYSTEM_DB}
+  secrets.existingSecret: walle
+tests:
+  - it: single mode defaults to auto, with no Job and no migrations variable
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/migrate-job.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/migrate-hook-config.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WALLE_SYSTEM_DB_MIGRATIONS
+            value: verify
+        template: templates/deployment-single.yaml
+      - notExists:
+          path: spec.template.spec.initContainers
+        template: templates/deployment-single.yaml
+
+  - it: distributed mode defaults to the hook, and the pods verify
+    set:
+      mode: distributed
+      config.api.auth.methods: [tokens]
+    asserts:
+      - isKind:
+          of: Job
+        template: templates/migrate-job.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WALLE_SYSTEM_DB_MIGRATIONS
+            value: verify
+        template: templates/deployments.yaml
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WALLE_SYSTEM_DB_MIGRATIONS
+            value: verify
+        template: templates/deployments.yaml
+        documentIndex: 1
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WALLE_SYSTEM_DB_MIGRATIONS
+            value: verify
+        template: templates/deployments.yaml
+        documentIndex: 2
+
+  - it: hook job runs migrate --require-stopped
+    set:
+      migrations.strategy: hook
+      image.tag: "1.2.3"
+    template: templates/migrate-job.yaml
+    asserts:
+      - equal:
+          path: metadata.name
+          value: walle-migrate
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: [migrate, --require-stopped]
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/walle-io/walle:1.2.3
+      - equal:
+          path: spec.template.spec.restartPolicy
+          value: Never
+      - equal:
+          path: spec.backoffLimit
+          value: 3
+      - equal:
+          path: spec.activeDeadlineSeconds
+          value: 600
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - notExists:
+          path: spec.template.spec.containers[0].livenessProbe
+      - equal:
+          path: spec.template.spec.volumes[0].configMap.name
+          value: walle-migrate
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: config
+            mountPath: /etc/walle
+            readOnly: true
+
+  - it: requireStopped false drops the flag
+    set:
+      migrations.strategy: hook
+      migrations.requireStopped: false
+    template: templates/migrate-job.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: [migrate]
+
+  - it: job settings and resources are values
+    set:
+      migrations.strategy: hook
+      migrations.job.backoffLimit: 5
+      migrations.job.activeDeadlineSeconds: 120
+      migrations.job.annotations:
+        example.com/note: hi
+      migrations.job.resources:
+        limits:
+          memory: 64Mi
+    template: templates/migrate-job.yaml
+    asserts:
+      - equal:
+          path: spec.backoffLimit
+          value: 5
+      - equal:
+          path: spec.activeDeadlineSeconds
+          value: 120
+      - equal:
+          path: metadata.annotations["example.com/note"]
+          value: hi
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            limits:
+              memory: 64Mi
+
+  - it: job resources default to the pod default
+    set:
+      migrations.strategy: hook
+    template: templates/migrate-job.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+
+  - it: hook resources carry hook annotations and weights
+    set:
+      migrations.strategy: hook
+      secrets.existingSecret: ""
+      secrets.create: true
+      secrets.env.WALLE_SYSTEM_DB: postgres://walle:pw@db/walle
+    asserts:
+      - equal:
+          path: metadata.annotations["helm.sh/hook"]
+          value: pre-install,pre-upgrade
+        template: templates/migrate-job.yaml
+      - equal:
+          path: metadata.annotations["helm.sh/hook-weight"]
+          value: "0"
+        template: templates/migrate-job.yaml
+      - equal:
+          path: metadata.annotations["helm.sh/hook-delete-policy"]
+          value: before-hook-creation,hook-succeeded
+        template: templates/migrate-job.yaml
+      - equal:
+          path: metadata.name
+          value: walle-migrate
+        template: templates/migrate-hook-config.yaml
+        documentIndex: 0
+      - isKind:
+          of: ConfigMap
+        template: templates/migrate-hook-config.yaml
+        documentIndex: 0
+      - isKind:
+          of: Secret
+        template: templates/migrate-hook-config.yaml
+        documentIndex: 1
+      - equal:
+          path: metadata.name
+          value: walle-migrate
+        template: templates/migrate-hook-config.yaml
+        documentIndex: 1
+      - equal:
+          path: metadata.annotations["helm.sh/hook"]
+          value: pre-install,pre-upgrade
+        template: templates/migrate-hook-config.yaml
+        documentIndex: 0
+      - equal:
+          path: metadata.annotations["helm.sh/hook-weight"]
+          value: "-10"
+        template: templates/migrate-hook-config.yaml
+        documentIndex: 0
+      - equal:
+          path: metadata.annotations["helm.sh/hook-delete-policy"]
+          value: before-hook-creation,hook-succeeded
+        template: templates/migrate-hook-config.yaml
+        documentIndex: 0
+      - equal:
+          path: metadata.annotations["helm.sh/hook"]
+          value: pre-install,pre-upgrade
+        template: templates/migrate-hook-config.yaml
+        documentIndex: 1
+      - equal:
+          path: metadata.annotations["helm.sh/hook-weight"]
+          value: "-10"
+        template: templates/migrate-hook-config.yaml
+        documentIndex: 1
+      - equal:
+          path: metadata.annotations["helm.sh/hook-delete-policy"]
+          value: before-hook-creation,hook-succeeded
+        template: templates/migrate-hook-config.yaml
+        documentIndex: 1
+      - equal:
+          path: data.WALLE_SYSTEM_DB
+          value: cG9zdGdyZXM6Ly93YWxsZTpwd0BkYi93YWxsZQ==
+        template: templates/migrate-hook-config.yaml
+        documentIndex: 1
+
+  - it: no hook Secret without secrets.create
+    set:
+      migrations.strategy: hook
+    template: templates/migrate-hook-config.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: ConfigMap
+
+  - it: hook config equals release config
+    set:
+      migrations.strategy: hook
+      config.sources:
+        - id: main
+          kind: postgres
+          connection: ${WALLE_SOURCE_DB}
+          publication: walle_pub
+    asserts:
+      - matchRegex:
+          path: data["walle.yaml"]
+          pattern: "system_db: \\$\\{WALLE_SYSTEM_DB\\}"
+        template: templates/migrate-hook-config.yaml
+        documentIndex: 0
+      - matchRegex:
+          path: data["walle.yaml"]
+          pattern: "publication: walle_pub"
+        template: templates/migrate-hook-config.yaml
+        documentIndex: 0
+      - matchRegex:
+          path: data["walle.yaml"]
+          pattern: "publication: walle_pub"
+        template: templates/configmap.yaml
+
+  - it: job env equals pod env
+    set:
+      migrations.strategy: hook
+      extraEnv:
+        - name: PGSSLMODE
+          value: require
+        - name: EXTRA_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: other
+              key: pw
+      extraEnvFrom:
+        - configMapRef:
+            name: extra
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: WALLE_LOG_FORMAT
+              value: json
+            - name: WALLE_LOG
+              value: info
+            - name: PGSSLMODE
+              value: require
+            - name: EXTRA_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: other
+                  key: pw
+        template: templates/migrate-job.yaml
+      - equal:
+          path: spec.template.spec.containers[0].envFrom
+          value:
+            - secretRef:
+                name: walle
+            - configMapRef:
+                name: extra
+        template: templates/migrate-job.yaml
+      - equal:
+          path: spec.template.spec.containers[0].envFrom
+          value:
+            - secretRef:
+                name: walle
+            - configMapRef:
+                name: extra
+        template: templates/deployment-single.yaml
+
+  - it: job reads the hook Secret with secrets.create
+    set:
+      migrations.strategy: hook
+      secrets.existingSecret: ""
+      secrets.create: true
+      secrets.env.WALLE_SYSTEM_DB: postgres://walle:pw@db/walle
+      extraEnvFrom:
+        - configMapRef:
+            name: extra
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].envFrom
+          value:
+            - secretRef:
+                name: walle-migrate
+            - configMapRef:
+                name: extra
+        template: templates/migrate-job.yaml
+      - equal:
+          path: spec.template.spec.containers[0].envFrom[0].secretRef.name
+          value: walle
+        template: templates/deployment-single.yaml
+
+  - it: job does not use the chart ServiceAccount, which a first install has not created yet
+    set:
+      migrations.strategy: hook
+    template: templates/migrate-job.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: default
+
+  - it: job uses a named ServiceAccount that exists already
+    set:
+      migrations.strategy: hook
+      serviceAccount.create: false
+      serviceAccount.name: walle-existing
+    template: templates/migrate-job.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: walle-existing
+
+  - it: initContainer strategy has no Job and an init container per Deployment
+    set:
+      mode: distributed
+      config.api.auth.methods: [tokens]
+      migrations.strategy: initContainer
+      extraEnv:
+        - name: PGSSLMODE
+          value: require
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/migrate-job.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/migrate-hook-config.yaml
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: migrate
+        template: templates/deployments.yaml
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: migrate
+        template: templates/deployments.yaml
+        documentIndex: 2
+      - equal:
+          path: spec.template.spec.initContainers[0].args
+          value: [migrate, --require-stopped]
+        template: templates/deployments.yaml
+        documentIndex: 1
+      - equal:
+          path: spec.template.spec.initContainers[0].image
+          value: ghcr.io/walle-io/walle:0.0.1
+        template: templates/deployments.yaml
+        documentIndex: 1
+      - equal:
+          path: spec.template.spec.initContainers[0].env
+          value:
+            - name: WALLE_LOG_FORMAT
+              value: json
+            - name: WALLE_LOG
+              value: info
+            - name: PGSSLMODE
+              value: require
+        template: templates/deployments.yaml
+        documentIndex: 1
+      - equal:
+          path: spec.template.spec.initContainers[0].envFrom
+          value:
+            - secretRef:
+                name: walle
+        template: templates/deployments.yaml
+        documentIndex: 1
+      - equal:
+          path: spec.template.spec.initContainers[0].volumeMounts
+          value:
+            - name: config
+              mountPath: /etc/walle
+              readOnly: true
+        template: templates/deployments.yaml
+        documentIndex: 1
+      - equal:
+          path: spec.template.spec.initContainers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+        template: templates/deployments.yaml
+        documentIndex: 1
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WALLE_SYSTEM_DB_MIGRATIONS
+            value: verify
+        template: templates/deployments.yaml
+        documentIndex: 1
+
+  - it: initContainer without requireStopped runs plain migrate, in single mode too
+    set:
+      migrations.strategy: initContainer
+      migrations.requireStopped: false
+    template: templates/deployment-single.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].args
+          value: [migrate]
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WALLE_SYSTEM_DB_MIGRATIONS
+            value: verify
+
+  - it: hook strategy in single mode renders the Job and verifying pods
+    set:
+      migrations.strategy: hook
+    asserts:
+      - isKind:
+          of: Job
+        template: templates/migrate-job.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WALLE_SYSTEM_DB_MIGRATIONS
+            value: verify
+        template: templates/deployment-single.yaml
+
+  - it: auto strategy in distributed mode has no Job and no init container
+    set:
+      mode: distributed
+      config.api.auth.methods: [tokens]
+      migrations.strategy: auto
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/migrate-job.yaml
+      - notExists:
+          path: spec.template.spec.initContainers
+        template: templates/deployments.yaml
+        documentIndex: 0
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WALLE_SYSTEM_DB_MIGRATIONS
+            value: verify
+        template: templates/deployments.yaml
+        documentIndex: 0
+
+  - it: notes explain the upgrade procedure with the hook
+    set:
+      mode: distributed
+      config.api.auth.methods: [tokens]
+    template: templates/NOTES.txt
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: "suspend=true"
+      - matchRegex:
+          path: raw
+          pattern: "hook"
+
+  - it: notes explain the upgrade procedure with the init container
+    set:
+      migrations.strategy: initContainer
+    template: templates/NOTES.txt
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: "suspend=true"
+
+  - it: notes stay quiet about suspend with the auto strategy
+    template: templates/NOTES.txt
+    asserts:
+      - notMatchRegex:
+          path: raw
+          pattern: "suspend=true"
+
+  - it: distributed hook job ignores a leftover single block
+    set:
+      mode: distributed
+      config.api.auth.methods: [tokens]
+      single.nodeSelector:
+        disk: ssd
+      nodeSelector:
+        pool: walle
+    template: templates/migrate-job.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            pool: walle
+
+  - it: single mode hook job uses the single block
+    set:
+      migrations.strategy: hook
+      single.nodeSelector:
+        disk: ssd
+    template: templates/migrate-job.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            disk: ssd
+
+  - it: notes say the rolling update waits on the failing init container
+    set:
+      migrations.strategy: initContainer
+    template: templates/NOTES.txt
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: "rolling update then waits on the failing init container"
+
+  - it: hook job pod gets podLabels and podAnnotations in distributed mode
+    set:
+      mode: distributed
+      config.api.auth.methods: [tokens]
+      podLabels:
+        team: data
+        app.kubernetes.io/component: evil
+      podAnnotations:
+        sidecar.istio.io/inject: "false"
+        example.com/a: pod
+      migrations.job.podAnnotations:
+        example.com/a: job
+        example.com/b: only
+    template: templates/migrate-job.yaml
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels.team
+          value: data
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/component"]
+          value: migrate
+      - equal:
+          path: spec.template.metadata.annotations
+          value:
+            sidecar.istio.io/inject: "false"
+            example.com/a: job
+            example.com/b: only
+      - notExists:
+          path: metadata.annotations["sidecar.istio.io/inject"]
+
+  - it: hook job pod uses the single block's labels and annotations in single mode
+    set:
+      migrations.strategy: hook
+      podLabels:
+        team: top
+      single.podLabels:
+        team: single
+      single.podAnnotations:
+        example.com/s: "1"
+    template: templates/migrate-job.yaml
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels.team
+          value: single
+      - equal:
+          path: spec.template.metadata.annotations
+          value:
+            example.com/s: "1"
+
+  - it: hook job pod has no annotations without any
+    set:
+      migrations.strategy: hook
+    template: templates/migrate-job.yaml
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations
+
+  - it: notes warn about distributed mode with auto migrations
+    set:
+      mode: distributed
+      config.api.auth.methods: [tokens]
+      migrations.strategy: auto
+    template: templates/NOTES.txt
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: "strategy is auto in distributed mode"
+
+  - it: notes do not warn about auto in single mode or about distributed hook
+    template: templates/NOTES.txt
+    asserts:
+      - notMatchRegex:
+          path: raw
+          pattern: "strategy is auto in distributed mode"

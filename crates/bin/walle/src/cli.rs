@@ -122,6 +122,10 @@ pub enum Command {
         /// Print the migration status as JSON.
         #[arg(long)]
         json: bool,
+        /// Apply nothing and exit 1 while anything is pending and a walle process on the system DB
+        /// is still running (heartbeat within 30 s): migrate only with everything stopped.
+        #[arg(long)]
+        require_stopped: bool,
     },
     /// Validate the config, every pipeline's transform and sink; exit 1 on any failure.
     Check {
@@ -557,6 +561,27 @@ mod tests {
         let cli = Cli::try_parse_from(["walle", "session-key"]).unwrap();
         assert!(matches!(cli.command, Some(Command::SessionKey)));
         assert!(Cli::try_parse_from(["walle", "session-key", "extra"]).is_err());
+    }
+
+    #[test]
+    fn migrate_require_stopped_parses() {
+        let cli = Cli::try_parse_from(["walle", "migrate"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Migrate {
+                require_stopped: false,
+                ..
+            })
+        ));
+        let cli = Cli::try_parse_from(["walle", "migrate", "--require-stopped"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Migrate {
+                require_stopped: true,
+                dry_run: false,
+                json: false
+            })
+        ));
     }
 
     #[test]

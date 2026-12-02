@@ -126,9 +126,14 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    if let Some(Command::Migrate { dry_run, json }) = cli.command {
+    if let Some(Command::Migrate {
+        dry_run,
+        json,
+        require_stopped,
+    }) = cli.command
+    {
         let mut out = std::io::stdout().lock();
-        return match migrate::run_migrate(&config, dry_run, json, &mut out).await {
+        return match migrate::run_migrate(&config, dry_run, json, require_stopped, &mut out).await {
             Ok(true) => Ok(()),
             Ok(false) => std::process::exit(1),
             Err(e) => {

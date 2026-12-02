@@ -1,7 +1,8 @@
 name: docker
 
-# Builds the image locally on the runner (never pushes), smoke-tests it, scans it with grype and
-# runs the compose example against it. The weekly schedule catches new CVEs in the pinned base digests.
+# Builds the image locally on the runner (never pushes), smoke-tests it, scans it with grype, runs
+# the compose example against it and (job helm-e2e) the Helm chart's end-to-end test on kind. The
+# weekly schedule catches new CVEs in the pinned base digests.
 # Main pushes are built, scanned and pushed by edge.yml instead.
 on:
   pull_request:
@@ -71,6 +72,40 @@ jobs:
           path: ${{ steps.scan.outputs.sarif }}
       - name: Compose smoke
         run: WALLE_IMAGE="$IMAGE" deploy/compose/smoke.sh
+      # helm-e2e tests the chart with this image instead of building it again.
+      - name: Save the image
+        run: docker save "$IMAGE" | gzip > walle-image.tar.gz
+      - name: Upload the image
+        uses: actions/upload-artifact@v4
+        with:
+          name: walle-image
+          path: walle-image.tar.gz
+          retention-days: 1
+
+  # The chart end to end on kind (deploy/helm/e2e/e2e.sh) with the image job's image (decision H12).
+  helm-e2e:
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: walle-image
+      - name: Load the image
+        run: gunzip -c walle-image.tar.gz | docker load
+      # e2e.sh creates the cluster itself, with a node image pinned by digest.
+      - uses: helm/kind-action@v1.15.2
+        with:
+          install_only: true
+          # The kind release whose node image e2e.sh pins, and that image's Kubernetes version.
+          version: v0.27.0
+          kubectl_version: v1.33.0
+      - uses: azure/setup-helm@v5.1.0
+        with:
+          version: v4.3.2
+      - name: End to end
+        run: WALLE_IMAGE="$IMAGE" deploy/helm/e2e/e2e.sh
 
   tarball:
     runs-on: ubuntu-24.04

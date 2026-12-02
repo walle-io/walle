@@ -622,7 +622,7 @@ async fn e2e_verify_refuses_then_starts_after_migrate() {
     assert!(system_schemas(&h.sys).await.is_empty(), "verify migrated");
 
     let mut out = Vec::new();
-    let current = run_migrate(&h.config, false, false, &mut out)
+    let current = run_migrate(&h.config, false, false, false, &mut out)
         .await
         .expect("walle migrate");
     let out = String::from_utf8(out).expect("utf-8 output");
@@ -670,7 +670,7 @@ async fn e2e_auto_migrates_on_start() {
     // `walle migrate` then finds nothing to do.
     let mut out = Vec::new();
     assert!(
-        run_migrate(&h.config, true, false, &mut out)
+        run_migrate(&h.config, true, false, false, &mut out)
             .await
             .expect("walle migrate --dry-run")
     );

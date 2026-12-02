@@ -1,0 +1,17 @@
+apiVersion: v2
+name: walle
+description: Change data capture from Postgres to webhooks, Kafka and NATS, through a durable Postgres-backed log.
+type: application
+# version and appVersion equal the workspace version (Cargo.toml); deploy/helm/check.sh fails otherwise.
+version: 0.0.1
+appVersion: "0.0.1"
+kubeVersion: ">=1.28.0-0"
+home: https://github.com/walle-io/walle
+sources:
+  - https://github.com/walle-io/walle
+keywords:
+  - cdc
+  - postgres
+  - webhook
+  - kafka
+  - nats

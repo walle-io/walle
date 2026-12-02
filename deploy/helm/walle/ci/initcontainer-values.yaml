@@ -1,0 +1,21 @@
+# Distributed mode with migrations in an init container of every pod, secrets created by the chart.
+mode: distributed
+migrations:
+  strategy: initContainer
+secrets:
+  create: true
+  env:
+    WALLE_SYSTEM_DB: postgres://walle:walle@postgres:5432/walle
+    WALLE_API_TOKEN_OPS: "$argon2id$v=19$m=19456,t=2,p=1$ZXhhbXBsZXNhbHQ$ZXhhbXBsZWhhc2g"
+    WALLE_API_SESSION_KEY: "MsE0XIaAFdhdqDvcTeZIaQe5Zm2xtFnS5CtEC3lQuuJn0T8Yo5kNYYQHMaJD7dv3/5JfBQuhOXyrALxFDuMdUA=="
+config:
+  system_db: ${WALLE_SYSTEM_DB}
+  api:
+    auth:
+      methods: [tokens]
+      tokens:
+        - id: ops
+          hash: "${WALLE_API_TOKEN_OPS}"
+          role: operator
+    session:
+      key: "${WALLE_API_SESSION_KEY}"

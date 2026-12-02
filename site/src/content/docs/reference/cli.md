@@ -1056,6 +1056,9 @@ Options:
           [env: WALLE_LOG]
           [default: info]
 
+      --require-stopped
+          Apply nothing and exit 1 while anything is pending and a walle process on the system DB is still running (heartbeat within 30 s): migrate only with everything stopped
+
       --log-format <LOG_FORMAT>
           Log line format on stdout (stderr for operator commands)
 

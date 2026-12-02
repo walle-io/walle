@@ -1,0 +1,38 @@
+{{- if eq .Values.mode "distributed" }}
+{{- /* One Deployment per role. No backfiller Deployment: backfills follow the reader leader (H7). */}}
+{{- if and (include "walle.apiPods" .) (not (include "walle.apiEnabled" .)) }}
+{{- fail "distributed mode runs API pods; set config.api or api.replicas: 0" }}
+{{- end }}
+{{- $roles := list (dict "role" "reader" "roles" "reader") (dict "role" "worker" "roles" "worker") }}
+{{- if include "walle.apiPods" . }}
+{{- $roles = append $roles (dict "role" "api" "roles" .Values.api.roles) }}
+{{- end }}
+{{- range $r := $roles }}
+{{- $block := index $.Values $r.role }}
+{{- $hpa := and (get ($block.autoscaling | default dict) "enabled") (not $.Values.suspend) }}
+{{- $values := include "walle.roleValues" (dict "root" $ "role" $r.role) | fromYaml }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "walle.fullname" $ }}-{{ $r.role }}
+  labels:
+    {{- include "walle.labels" (dict "root" $ "component" $r.role) | nindent 4 }}
+spec:
+  {{- if $.Values.suspend }}
+  replicas: 0
+  {{- else if not $hpa }}
+  replicas: {{ $block.replicas }}
+  {{- end }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: {{ $.Values.rollingUpdate.maxSurge }}
+      maxUnavailable: {{ $.Values.rollingUpdate.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "walle.selectorLabels" (dict "root" $ "component" $r.role) | nindent 6 }}
+  template:
+    {{- include "walle.pod" (dict "root" $ "role" $r.role "roles" $r.roles "values" $values) | nindent 4 }}
+{{- end }}
+{{- end }}

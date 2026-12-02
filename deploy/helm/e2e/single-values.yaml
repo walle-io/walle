@@ -1,0 +1,26 @@
+# e2e.sh, phase "single": one pod with every role, migrations applied by the pre-install hook Job
+# (the single default is auto; hook here puts the install-time hook path under test), and the
+# chart-created Secret (development only) with the fixture's URLs.
+mode: single
+migrations:
+  strategy: hook
+secrets:
+  create: true
+  env:
+    WALLE_SYSTEM_DB: postgres://walle:walle@postgres:5432/walle
+    WALLE_SOURCE_DB: postgres://walle_replicator:walle@postgres:5432/app
+config:
+  system_db: ${WALLE_SYSTEM_DB}
+  sources:
+    - id: main
+      kind: postgres
+      connection: ${WALLE_SOURCE_DB}
+      publication: walle_pub
+  pipelines:
+    - id: orders-to-hook
+      source: main
+      sink:
+        kind: webhook
+        delivery: at_least_once
+        config:
+          url: http://webhook-receiver:8080/hook

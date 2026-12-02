@@ -1,0 +1,298 @@
+suite: single mode
+templates:
+  - templates/deployment-single.yaml
+  - templates/configmap.yaml
+  - templates/secret.yaml
+release:
+  name: walle
+set:
+  config.system_db: ${WALLE_SYSTEM_DB}
+  secrets.existingSecret: walle
+tests:
+  - it: single deployment shape
+    template: templates/deployment-single.yaml
+    asserts:
+      - isKind:
+          of: Deployment
+      - equal:
+          path: metadata.name
+          value: walle
+      - equal:
+          path: metadata.labels["app.kubernetes.io/component"]
+          value: single
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: walle
+            app.kubernetes.io/instance: walle
+            app.kubernetes.io/component: single
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+      - notExists:
+          path: spec.template.spec.containers[0].args
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 40
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: walle
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/walle-io/walle:0.0.1
+      - equal:
+          path: spec.template.spec.containers[0].ports
+          value:
+            - name: admin
+              containerPort: 9464
+              protocol: TCP
+            - name: api
+              containerPort: 8464
+              protocol: TCP
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet
+          value:
+            path: /livez
+            port: admin
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet
+          value:
+            path: /readyz
+            port: admin
+      - notExists:
+          path: spec.template.spec.containers[0].startupProbe
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WALLE_LOG_FORMAT
+            value: json
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WALLE_LOG
+            value: info
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WALLE_SYSTEM_DB_MIGRATIONS
+          any: true
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: walle
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: config
+            mountPath: /etc/walle
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: config
+            configMap:
+              name: walle
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints
+          value:
+            - maxSkew: 1
+              topologyKey: kubernetes.io/hostname
+              whenUnsatisfiable: ScheduleAnyway
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: walle
+                  app.kubernetes.io/instance: walle
+                  app.kubernetes.io/component: single
+              matchLabelKeys:
+                - pod-template-hash
+
+  - it: grace period follows shutdownTimeoutSeconds
+    template: templates/deployment-single.yaml
+    set:
+      shutdownTimeoutSeconds: 60
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 75
+
+  - it: shutdown_timeout follows shutdownTimeoutSeconds
+    template: templates/configmap.yaml
+    set:
+      shutdownTimeoutSeconds: 60
+    asserts:
+      - matchRegex:
+          path: data["walle.yaml"]
+          pattern: '(?m)^shutdown_timeout: 60s$'
+
+  - it: an explicit grace period at shutdownTimeoutSeconds + 10 is kept
+    template: templates/deployment-single.yaml
+    set:
+      shutdownTimeoutSeconds: 55
+      terminationGracePeriodSeconds: 65
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 65
+
+  - it: a grace period below shutdownTimeoutSeconds + 10 fails
+    template: templates/deployment-single.yaml
+    set:
+      shutdownTimeoutSeconds: 60
+      terminationGracePeriodSeconds: 69
+    asserts:
+      - failedTemplate:
+          errorPattern: 'must be at least shutdownTimeoutSeconds \+ 10'
+
+  - it: image digest wins over tag
+    template: templates/deployment-single.yaml
+    set:
+      image.tag: edge
+      image.digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/walle-io/walle@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+  - it: image tag overrides appVersion
+    template: templates/deployment-single.yaml
+    set:
+      image.tag: edge
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/walle-io/walle:edge
+
+  - it: checksum annotation changes with config
+    template: templates/deployment-single.yaml
+    asserts:
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/config"]
+          pattern: '^[0-9a-f]{64}$'
+      - notEqual:
+          path: spec.template.metadata.annotations["checksum/config"]
+          value: 73865689765f0686559f44b20c0af009e88461ba396df31cd41c70f94671b07f
+
+  - it: checksum annotation for another config
+    template: templates/deployment-single.yaml
+    set:
+      config.log.partitions: 8
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/config"]
+          value: 73865689765f0686559f44b20c0af009e88461ba396df31cd41c70f94671b07f
+
+  - it: no checksum/secret for an existing Secret
+    template: templates/deployment-single.yaml
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations["checksum/secret"]
+
+  - it: suspend scales to zero
+    template: templates/deployment-single.yaml
+    set:
+      suspend: true
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 0
+
+  - it: startup probe when enabled
+    template: templates/deployment-single.yaml
+    set:
+      startupProbe.enabled: true
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe
+          value:
+            httpGet:
+              path: /livez
+              port: admin
+            periodSeconds: 2
+            failureThreshold: 30
+
+  - it: single overrides pod defaults
+    template: templates/deployment-single.yaml
+    set:
+      single.resources:
+        limits:
+          memory: 1Gi
+      single.nodeSelector:
+        disk: ssd
+      nodeSelector:
+        zone: a
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            limits:
+              memory: 1Gi
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            disk: ssd
+
+  - it: pod labels and annotations are added
+    template: templates/deployment-single.yaml
+    set:
+      podLabels.team: data
+      podAnnotations.note: hello
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels.team
+          value: data
+      - equal:
+          path: spec.template.metadata.annotations.note
+          value: hello
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/component"]
+          value: single
+
+  - it: no deployment in distributed mode
+    template: templates/deployment-single.yaml
+    set:
+      mode: distributed
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: podLabels cannot override selector labels
+    template: templates/deployment-single.yaml
+    set:
+      podLabels:
+        app.kubernetes.io/component: custom
+        team: data
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/component"]
+          value: single
+      - equal:
+          path: spec.template.metadata.labels.team
+          value: data

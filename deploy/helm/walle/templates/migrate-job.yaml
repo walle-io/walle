@@ -1,0 +1,69 @@
+{{- if eq (include "walle.migrationsStrategy" .) "hook" }}
+{{- /* single mode runs the Job like the single pod; distributed mode uses the top-level pod defaults. */}}
+{{- $v := include "walle.roleValues" (dict "root" . "role" (ternary "single" "" (eq .Values.mode "single"))) | fromYaml }}
+# Applies the system DB's migrations before an install or upgrade. With --require-stopped it fails,
+# and applies nothing, while migrations are pending and a walle process still runs.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "walle.fullname" . }}-migrate
+  labels:
+    {{- include "walle.labels" (dict "root" . "component" "migrate") | nindent 4 }}
+  annotations:
+    {{- include "walle.hookAnnotations" (dict "weight" "0") | nindent 4 }}
+    {{- with .Values.migrations.job.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  backoffLimit: {{ .Values.migrations.job.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migrations.job.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "walle.labels" (dict "root" . "component" "migrate") | nindent 8 }}
+        {{- with include "walle.userPodLabels" $v.podLabels }}
+        {{- . | nindent 8 }}
+        {{- end }}
+      {{- /* The pod annotations of the Deployments (sidecar injection, ...), then the Job-only ones over them. */}}
+      {{- with mergeOverwrite (deepCopy ($v.podAnnotations | default dict)) (deepCopy (.Values.migrations.job.podAnnotations | default dict)) }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      restartPolicy: Never
+      # The chart's ServiceAccount does not exist yet on a first install (hooks run first), and walle
+      # never calls the Kubernetes API, so a chart-created one is replaced by the namespace default.
+      serviceAccountName: {{ ternary "default" (include "walle.serviceAccountName" .) .Values.serviceAccount.create }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with $v.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with $v.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $v.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $v.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: migrate
+          {{- include "walle.migrateContainer" (dict "root" . "env" (include "walle.migrateEnv" . | fromYaml) "resources" (.Values.migrations.job.resources | default $v.resources) "mounts" $v.extraVolumeMounts) | nindent 10 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "walle.fullname" . }}-migrate
+        {{- with $v.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+{{- end }}

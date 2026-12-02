@@ -106,6 +106,14 @@ sum by (pipeline) (walle_log_lag)
 
 On Kubernetes, the probes use the admin port: see [Kubernetes](/walle/deployment/kubernetes/#the-deployment).
 
+### Monitors on Kubernetes
+
+With the Prometheus Operator, the [Helm chart](/walle/deployment/helm/#monitoring) creates the
+scrape config. `metrics.podMonitor.enabled` (preferred) scrapes the pods' admin port directly.
+`metrics.serviceMonitor.enabled` adds a headless `<fullname>-metrics` Service (the chart's [full name](/walle/deployment/helm/), `<release>-walle` unless the release name contains `walle`) for a ServiceMonitor,
+because no other Service exposes the unauthenticated admin port. Either one turns on
+`telemetry.prometheus`. Restrict who can reach the port with `networkPolicy.metricsFrom`.
+
 ## Metrics
 
 Durations are in seconds (`s`), sizes in bytes (`By`). Latency histograms use the boundaries

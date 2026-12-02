@@ -17,7 +17,9 @@ The repository holds example manifests in
 Deployment running every role in a single replica, its config in a ConfigMap, its secrets in a
 Secret, and a Service for the management API and web UI. CI validates them with `kubeconform
 -strict`. They are a starting point: change the image tag, the config and the secrets for your
-cluster.
+cluster. For production, the [Helm chart](/walle/deployment/helm/) renders the same layout (and the
+role-split one below) from values, runs the migrations as a hook and adds monitors, autoscaling and
+a PodDisruptionBudget; these manifests stay as plain documentation for `kubectl apply`.
 
 ```bash
 kubectl create secret generic walle \
@@ -134,7 +136,7 @@ it with `kubeconform -strict` like the other manifests.
 - **Migrations.** Processes that apply migrations take turns on one lock, so `auto` works with
   several pods, but they wait for each other at start. To migrate once, run `walle migrate` as a
   Job or an init container and set `WALLE_SYSTEM_DB_MIGRATIONS=verify` on the Deployments (see
-  [Migrations](/walle/operations/migrations/)). A Helm chart that does this is planned (see
-  [Helm](/walle/deployment/helm/)).
+  [Migrations](/walle/operations/migrations/)). The [Helm chart](/walle/deployment/helm/) does
+  this with a hook Job.
 - **Switching modes.** See
   [Single to distributed, and back](/walle/operations/upgrades/#single-to-distributed-and-back).

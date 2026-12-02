@@ -1,0 +1,152 @@
+suite: monitoring
+templates:
+  - templates/podmonitor.yaml
+  - templates/servicemonitor.yaml
+  - templates/metrics-service.yaml
+  - templates/configmap.yaml
+release:
+  name: walle
+set:
+  config.system_db: ${WALLE_SYSTEM_DB}
+  secrets.existingSecret: walle
+tests:
+  - it: nothing by default
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/podmonitor.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/servicemonitor.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/metrics-service.yaml
+
+  - it: podmonitor scrapes the admin port of every walle pod
+    template: templates/podmonitor.yaml
+    set:
+      metrics.podMonitor.enabled: true
+      metrics.podMonitor.interval: 15s
+      metrics.podMonitor.labels:
+        release: prom
+    asserts:
+      - equal:
+          path: apiVersion
+          value: monitoring.coreos.com/v1
+      - isKind:
+          of: PodMonitor
+      - equal:
+          path: metadata.labels.release
+          value: prom
+      - equal:
+          path: spec.podMetricsEndpoints
+          value:
+            - port: admin
+              path: /metrics
+              interval: 15s
+      - equal:
+          path: spec.selector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: walle
+              app.kubernetes.io/instance: walle
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: NotIn
+                values: [migrate]
+
+  - it: servicemonitor uses a headless metrics service
+    set:
+      metrics.serviceMonitor.enabled: true
+    asserts:
+      - isKind:
+          of: Service
+        template: templates/metrics-service.yaml
+      - equal:
+          path: metadata.name
+          value: walle-metrics
+        template: templates/metrics-service.yaml
+      - equal:
+          path: spec.clusterIP
+          value: None
+        template: templates/metrics-service.yaml
+      - equal:
+          path: spec.ports
+          value:
+            - name: admin
+              port: 9464
+              targetPort: admin
+              protocol: TCP
+        template: templates/metrics-service.yaml
+      - equal:
+          path: spec.selector
+          value:
+            app.kubernetes.io/name: walle
+            app.kubernetes.io/instance: walle
+        template: templates/metrics-service.yaml
+      - isKind:
+          of: ServiceMonitor
+        template: templates/servicemonitor.yaml
+      - equal:
+          path: spec.endpoints
+          value:
+            - port: admin
+              path: /metrics
+              interval: 30s
+        template: templates/servicemonitor.yaml
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: walle
+            app.kubernetes.io/instance: walle
+            app.kubernetes.io/component: metrics
+        template: templates/servicemonitor.yaml
+
+  - it: no metrics service without servicemonitor
+    set:
+      metrics.podMonitor.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/metrics-service.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/servicemonitor.yaml
+
+  - it: monitors turn on telemetry.prometheus
+    template: templates/configmap.yaml
+    set:
+      metrics.podMonitor.enabled: true
+    asserts:
+      - matchRegex:
+          path: data["walle.yaml"]
+          pattern: "telemetry:\n  prometheus: true"
+
+  - it: telemetry.prometheus false with a monitor fails
+    template: templates/configmap.yaml
+    set:
+      metrics.podMonitor.enabled: true
+      config.telemetry.prometheus: false
+    asserts:
+      - failedTemplate:
+          errorMessage: config.telemetry.prometheus must be true while metrics.podMonitor or metrics.serviceMonitor is enabled; remove it
+
+  - it: no telemetry without a monitor
+    template: templates/configmap.yaml
+    asserts:
+      - notMatchRegex:
+          path: data["walle.yaml"]
+          pattern: "telemetry"
+
+  - it: a user telemetry block is kept
+    template: templates/configmap.yaml
+    set:
+      metrics.serviceMonitor.enabled: true
+      config.telemetry.service_name: walle-prod
+    asserts:
+      - matchRegex:
+          path: data["walle.yaml"]
+          pattern: "service_name: walle-prod"
+      - matchRegex:
+          path: data["walle.yaml"]
+          pattern: "prometheus: true"

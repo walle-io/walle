@@ -1,0 +1,180 @@
+suite: config
+templates:
+  - templates/configmap.yaml
+release:
+  name: walle
+tests:
+  - it: renders config map values into walle.yaml
+    set:
+      config.system_db: ${WALLE_SYSTEM_DB}
+    asserts:
+      - isKind:
+          of: ConfigMap
+      - equal:
+          path: metadata.name
+          value: walle
+      - equal:
+          path: data["walle.yaml"]
+          value: |
+            admin:
+              enabled: true
+              listen: 0.0.0.0:9464
+            shutdown_timeout: 25s
+            system_db: ${WALLE_SYSTEM_DB}
+      - notMatchRegex:
+          path: data["walle.yaml"]
+          pattern: '(?m)^cluster:'
+
+  - it: renders configYaml text
+    set:
+      configYaml: |
+        system_db: ${WALLE_SYSTEM_DB}
+    asserts:
+      - equal:
+          path: data["walle.yaml"]
+          value: |
+            admin:
+              enabled: true
+              listen: 0.0.0.0:9464
+            shutdown_timeout: 25s
+            system_db: ${WALLE_SYSTEM_DB}
+
+  - it: fails when both config and configYaml are set
+    set:
+      config.system_db: ${WALLE_SYSTEM_DB}
+      configYaml: |
+        system_db: ${WALLE_SYSTEM_DB}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'set either config or configYaml, not both'
+
+  - it: fails without system_db
+    set:
+      config.log.partitions: 8
+    asserts:
+      - failedTemplate:
+          errorPattern: 'config.system_db is required'
+
+  - it: fails when config.cluster.mode conflicts with mode
+    set:
+      config.system_db: ${WALLE_SYSTEM_DB}
+      config.cluster.mode: distributed
+    asserts:
+      - failedTemplate:
+          errorPattern: 'config.cluster.mode .*set mode'
+
+  - it: fails when config.admin.enabled is false
+    set:
+      config.system_db: ${WALLE_SYSTEM_DB}
+      config.admin.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: 'config.admin.enabled .*ports.admin'
+
+  - it: fails when config.admin.listen differs
+    set:
+      config.system_db: ${WALLE_SYSTEM_DB}
+      config.admin.listen: 0.0.0.0:9999
+    asserts:
+      - failedTemplate:
+          errorPattern: 'config.admin.listen .*ports.admin'
+
+  - it: fails when config.shutdown_timeout is set
+    set:
+      config.system_db: ${WALLE_SYSTEM_DB}
+      config.shutdown_timeout: 30s
+    asserts:
+      - failedTemplate:
+          errorPattern: 'config.shutdown_timeout .*shutdownTimeoutSeconds'
+
+  - it: accepts a chart-owned key equal to the chart's value
+    set:
+      config.system_db: ${WALLE_SYSTEM_DB}
+      config.shutdown_timeout: 25s
+      config.admin.listen: 0.0.0.0:9464
+      config.cluster.mode: single
+    asserts:
+      - matchRegex:
+          path: data["walle.yaml"]
+          pattern: '(?m)^shutdown_timeout: 25s$'
+
+  - it: keeps large integers
+    set:
+      config.system_db: ${WALLE_SYSTEM_DB}
+      config.log.retention.max_bytes: 10737418240
+    asserts:
+      - matchRegex:
+          path: data["walle.yaml"]
+          pattern: '(?m)^    max_bytes: 10737418240$'
+
+  - it: keeps large integers from configYaml
+    set:
+      configYaml: |
+        system_db: ${WALLE_SYSTEM_DB}
+        log:
+          retention:
+            max_bytes: 10737418240
+    asserts:
+      - matchRegex:
+          path: data["walle.yaml"]
+          pattern: '(?m)^    max_bytes: 10737418240$'
+
+  - it: api listen follows ports.api
+    set:
+      config.system_db: ${WALLE_SYSTEM_DB}
+      config.api.auth.methods: [tokens]
+    asserts:
+      - matchRegex:
+          path: data["walle.yaml"]
+          pattern: '(?m)^api:\n  auth:\n    methods:\n    - tokens\n  listen: 0\.0\.0\.0:8464$'
+
+  - it: api listen follows a custom ports.api
+    set:
+      config.system_db: ${WALLE_SYSTEM_DB}
+      config.api.auth.methods: [tokens]
+      ports.api: 9000
+    asserts:
+      - matchRegex:
+          path: data["walle.yaml"]
+          pattern: '(?m)^  listen: 0\.0\.0\.0:9000$'
+
+  - it: fails when config.api.listen differs
+    set:
+      config.system_db: ${WALLE_SYSTEM_DB}
+      config.api.listen: 127.0.0.1:8464
+    asserts:
+      - failedTemplate:
+          errorPattern: 'config.api.listen .*ports.api'
+
+  - it: admin listen follows ports.admin
+    set:
+      config.system_db: ${WALLE_SYSTEM_DB}
+      ports.admin: 9500
+    asserts:
+      - matchRegex:
+          path: data["walle.yaml"]
+          pattern: '(?m)^  listen: 0\.0\.0\.0:9500$'
+
+  - it: fails when config.admin is not a map
+    set:
+      config.system_db: ${WALLE_SYSTEM_DB}
+      config.admin: x
+    asserts:
+      - failedTemplate:
+          errorPattern: 'config.admin must be a map'
+
+  - it: fails when config.cluster is not a map
+    set:
+      config.system_db: ${WALLE_SYSTEM_DB}
+      config.cluster: x
+    asserts:
+      - failedTemplate:
+          errorPattern: 'config.cluster must be a map'
+
+  - it: fails when config.api is not a map
+    set:
+      config.system_db: ${WALLE_SYSTEM_DB}
+      config.api: x
+    asserts:
+      - failedTemplate:
+          errorPattern: 'config.api must be a map'

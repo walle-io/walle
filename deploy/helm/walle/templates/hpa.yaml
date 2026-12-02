@@ -1,0 +1,41 @@
+{{- if eq .Values.mode "distributed" }}
+{{- /* CPU autoscaling for the workers and the API; no reader HPA (H9). */}}
+{{- if .Values.worker.autoscaling.enabled }}
+{{- if gt (int .Values.worker.autoscaling.maxReplicas) (int (include "walle.partitions" .)) }}
+{{- fail (printf "worker.autoscaling.maxReplicas (%d) exceeds log.partitions (%s): more workers than partitions would idle; raise config.log.partitions or lower maxReplicas" (int .Values.worker.autoscaling.maxReplicas) (include "walle.partitions" .)) }}
+{{- end }}
+{{- end }}
+{{- if not .Values.suspend }}
+{{- range $role := list "worker" "api" }}
+{{- $a := (index $.Values $role).autoscaling }}
+{{- if and $a.enabled (or (ne $role "api") (include "walle.apiPods" $)) }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "walle.fullname" $ }}-{{ $role }}
+  labels:
+    {{- include "walle.labels" (dict "root" $ "component" $role) | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "walle.fullname" $ }}-{{ $role }}
+  minReplicas: {{ $a.minReplicas }}
+  maxReplicas: {{ $a.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $a.targetCPUUtilizationPercentage }}
+  {{- if $a.scaleDownStabilizationSeconds }}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: {{ $a.scaleDownStabilizationSeconds }}
+  {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

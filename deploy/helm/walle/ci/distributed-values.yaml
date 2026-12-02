@@ -1,0 +1,36 @@
+# Distributed mode: readers, workers and the API, secrets from an existing Secret.
+mode: distributed
+secrets:
+  existingSecret: walle
+config:
+  system_db: ${WALLE_SYSTEM_DB}
+  cluster:
+    lease_ttl: 20s
+  sources:
+    - id: main
+      kind: postgres
+      connection: ${WALLE_SOURCE_DB}
+      publication: walle_pub
+  pipelines:
+    - id: orders-to-hook
+      source: main
+      sink:
+        kind: webhook
+        delivery: at_least_once
+        config:
+          url: http://webhook-receiver:8080/hook
+  api:
+    auth:
+      methods: [tokens]
+      tokens:
+        - id: ops
+          hash: "${WALLE_API_TOKEN_OPS}"
+          role: operator
+    session:
+      key: "${WALLE_API_SESSION_KEY}"
+worker:
+  autoscaling:
+    enabled: true
+api:
+  autoscaling:
+    enabled: true

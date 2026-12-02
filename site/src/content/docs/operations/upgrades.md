@@ -10,6 +10,14 @@ Every upgrade follows the procedure under
 process, back up the system DB, apply the migrations, start the new version. This page collects
 what the process reports when it stops, and the notes for specific versions.
 
+## With Helm
+
+The chart follows the same procedure with `suspend`: within a version a plain `helm upgrade`
+works, and to a version with migrations you upgrade the old chart version with `--set suspend=true`,
+wait until no walle pod remains, back up the system DB, then upgrade to the new version with
+`--set suspend=false` (pass your values file both times). A forgotten suspend fails the hook and
+changes nothing. See [Helm](/walle/deployment/helm/#upgrades).
+
 ## Exit codes
 
 | Exit code | When                                                                                                                                                                                           |

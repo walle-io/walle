@@ -64,6 +64,9 @@ its connections can stay open until the server notices, while its replacement op
 process that cannot connect refuses to start (`too many clients already`), which is the right
 failure but a bad one to meet during a failover.
 
+For the Helm chart's default replica counts, with the rollout surge and the migration hook added,
+see the worked example in [Helm](/walle/deployment/helm/#sizing-max_connections).
+
 At 16 partitions a process with the reader and worker roles holds up to 20 + 24 + 5 + 3 = 52
 connections. In the chaos test, seven processes at 8 partitions overflowed the default
 `max_connections` of 100 and ran with 400. Raise the pools only with a measurement; lower

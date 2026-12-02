@@ -1,0 +1,265 @@
+# -- `single`: one Deployment with every role (`--roles=all`, one replica, `Recreate`).
+# `distributed`: one Deployment per role (`reader`, `worker`, `api`) with `cluster.mode: distributed`.
+mode: single
+
+image:
+  # -- The walle image.
+  repository: ghcr.io/walle-io/walle
+  # -- Image tag; empty means the chart's appVersion.
+  tag: ""
+  # -- Image digest (`sha256:...`); when set it wins over the tag.
+  digest: ""
+  # -- Image pull policy.
+  pullPolicy: IfNotPresent
+
+# -- Secrets for pulling the image.
+imagePullSecrets: []
+# -- Overrides the chart name in resource names and labels.
+nameOverride: ""
+# -- Overrides the full resource name prefix.
+fullnameOverride: ""
+
+# -- walle.yaml as a map (system_db, sources, pipelines, api, ...). Secrets stay out of it: reference
+# them as `${NAME}` and provide NAME through `secrets`, `extraEnv` or `extraEnvFrom`.
+config: {}
+# -- The same as text, e.g. `--set-file configYaml=walle.yaml`. Set `config` or `configYaml`, not both.
+configYaml: ""
+
+secrets:
+  # -- An existing Secret loaded with `envFrom`: its keys are env var names (`WALLE_SYSTEM_DB`, ...).
+  existingSecret: ""
+  # -- Create a Secret from `secrets.env` (development only: the values sit in the release history).
+  create: false
+  # -- Env var names to values for the chart-created Secret.
+  env: {}
+
+# -- Extra container env entries, e.g. `valueFrom.secretKeyRef` with other key names.
+extraEnv: []
+# -- Extra `envFrom` sources, e.g. a Secret made by an external secrets operator.
+extraEnvFrom: []
+# -- `WALLE_LOG_FORMAT`.
+logFormat: json
+# -- `WALLE_LOG`.
+logLevel: info
+# -- How long a stop may take, in seconds; rendered as the config's `shutdown_timeout`.
+shutdownTimeoutSeconds: 25
+# -- (int) The pods' grace period in seconds. Must be at least `shutdownTimeoutSeconds + 10`.
+# @default -- `shutdownTimeoutSeconds + 15`
+terminationGracePeriodSeconds: null
+
+ports:
+  # -- The admin listener (`/livez`, `/readyz`, `/metrics`); never exposed by a Service.
+  admin: 9464
+  # -- The management API and web UI listener (used when `config.api` is set).
+  api: 8464
+
+migrations:
+  # -- `hook`, `initContainer` or `auto`; empty means `auto` in single mode and `hook` in distributed mode.
+  strategy: ""
+  # -- The hook Job and init container refuse to migrate while any instance runs (`walle migrate` with `require-stopped`).
+  requireStopped: true
+  job:
+    # -- Retries of the migration Job.
+    backoffLimit: 3
+    # -- Deadline of the migration Job, in seconds.
+    activeDeadlineSeconds: 600
+    # -- Extra annotations on the migration Job.
+    annotations: {}
+    # -- Extra annotations on the migration Job's pod, merged over `podAnnotations` (for example `sidecar.istio.io/inject: "false"`, which the Job needs in a mesh to complete). The Job's pod also gets `podLabels`.
+    podAnnotations: {}
+    # -- Resources of the migration Job.
+    resources: {}
+
+# -- Scale every Deployment to 0 replicas (the upgrade procedure for pending migrations).
+suspend: false
+
+serviceAccount:
+  # -- Create a ServiceAccount (its token is never mounted).
+  create: true
+  # -- Its name; empty means the full name.
+  name: ""
+  # -- Its annotations, e.g. a cloud identity.
+  annotations: {}
+
+# -- The pod security context (Pod Security Standard "restricted").
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+# -- The container security context.
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+# -- Liveness probe on the admin port.
+livenessProbe:
+  httpGet:
+    path: /livez
+    port: admin
+  periodSeconds: 10
+  failureThreshold: 3
+
+# -- Readiness probe on the admin port.
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: admin
+  periodSeconds: 5
+  failureThreshold: 3
+
+# -- Startup probe; off by default (the admin listener answers before walle connects).
+startupProbe:
+  enabled: false
+  httpGet:
+    path: /livez
+    port: admin
+  periodSeconds: 2
+  failureThreshold: 30
+
+# Pod defaults; each role block below (`single`, `reader`, `worker`, `api`) may override any of them.
+
+# -- Container resources (unmeasured defaults; size from the `walle.process.*` metrics).
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+# -- Extra pod annotations.
+podAnnotations: {}
+# -- Extra pod labels.
+podLabels: {}
+# -- Pod node selector.
+nodeSelector: {}
+# -- Pod tolerations.
+tolerations: []
+# -- Pod affinity.
+affinity: {}
+# -- Pod topology spread; empty means the chart default (hostname, maxSkew 1, ScheduleAnyway, matchLabelKeys pod-template-hash).
+topologySpreadConstraints: []
+# -- Pod priority class.
+priorityClassName: ""
+# -- Extra pod volumes.
+extraVolumes: []
+# -- Extra container volume mounts.
+extraVolumeMounts: []
+
+# -- Overrides of the pod defaults for the single Deployment.
+single: {}
+
+reader:
+  # -- Reader replicas (one leads each source, the others stand by).
+  replicas: 2
+  pdb:
+    # -- A PodDisruptionBudget for the readers.
+    enabled: true
+    # -- Its maxUnavailable.
+    maxUnavailable: 1
+
+worker:
+  # -- Worker replicas (at most `log.partitions` do work).
+  replicas: 2
+  pdb:
+    # -- A PodDisruptionBudget for the workers.
+    enabled: true
+    # -- Its maxUnavailable.
+    maxUnavailable: 1
+  autoscaling:
+    # -- A CPU HorizontalPodAutoscaler for the workers.
+    enabled: false
+    # -- Its minimum replicas.
+    minReplicas: 2
+    # -- Its maximum replicas (at most `log.partitions`).
+    maxReplicas: 4
+    # -- Its CPU target.
+    targetCPUUtilizationPercentage: 70
+    # -- Its scale-down stabilization window (every scale event moves partitions).
+    scaleDownStabilizationSeconds: 300
+
+api:
+  # -- API replicas.
+  replicas: 2
+  # -- The `--roles` of the api Deployment (`api` alone drops the web UI).
+  roles: "api,ui"
+  pdb:
+    # -- A PodDisruptionBudget for the API.
+    enabled: true
+    # -- Its maxUnavailable.
+    maxUnavailable: 1
+  autoscaling:
+    # -- A CPU HorizontalPodAutoscaler for the API.
+    enabled: false
+    # -- Its minimum replicas.
+    minReplicas: 2
+    # -- Its maximum replicas.
+    maxReplicas: 6
+    # -- Its CPU target.
+    targetCPUUtilizationPercentage: 70
+
+# The distributed Deployments' rolling update.
+rollingUpdate:
+  # -- Extra pods allowed during a rollout.
+  maxSurge: 1
+  # -- Pods that may be unavailable during a rollout.
+  maxUnavailable: 0
+
+service:
+  # -- The API Service type (it exposes only the `api` port).
+  type: ClusterIP
+  # -- The API Service port.
+  port: 8464
+  # -- The API Service annotations.
+  annotations: {}
+
+ingress:
+  # -- An Ingress for the API Service.
+  enabled: false
+  # -- Its class.
+  className: ""
+  # -- Its annotations.
+  annotations: {}
+  # -- Its hosts.
+  hosts: []
+  # -- Its TLS entries.
+  tls: []
+
+httpRoute:
+  # -- A Gateway API HTTPRoute for the API Service.
+  enabled: false
+  # -- Its annotations.
+  annotations: {}
+  # -- Its parent Gateways.
+  parentRefs: []
+  # -- Its hostnames.
+  hostnames: []
+
+metrics:
+  podMonitor:
+    # -- A PodMonitor scraping the admin port (forces `telemetry.prometheus: true`).
+    enabled: false
+    # -- Its scrape interval.
+    interval: 30s
+    # -- Its extra labels.
+    labels: {}
+  serviceMonitor:
+    # -- A ServiceMonitor with a headless `<fullname>-metrics` Service (forces `telemetry.prometheus: true`).
+    enabled: false
+    # -- Its scrape interval.
+    interval: 30s
+    # -- Its extra labels.
+    labels: {}
+
+networkPolicy:
+  # -- A NetworkPolicy for the pods.
+  enabled: false
+  # -- Peers allowed to the API port.
+  apiFrom: []
+  # -- Peers allowed to the admin port.
+  metricsFrom: []
+  # -- Egress rules.
+  egress: []

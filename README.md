@@ -47,7 +47,7 @@ UI on <http://localhost:8464>.
   [concepts](https://walle-io.github.io/walle/concepts/architecture/)
 - [Sources](https://walle-io.github.io/walle/sources/postgres/) and
   [sinks](https://walle-io.github.io/walle/sinks/webhook/)
-- [Deployment](https://walle-io.github.io/walle/deployment/docker/) (Docker, Compose, Kubernetes)
+- [Deployment](https://walle-io.github.io/walle/deployment/docker/) (Docker, Compose, Kubernetes, Helm)
   and [operations](https://walle-io.github.io/walle/operations/monitoring/) (monitoring, API, web
   UI, OIDC, backfills, upgrades)
 - Reference: [configuration](https://walle-io.github.io/walle/reference/configuration/),

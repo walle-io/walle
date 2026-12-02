@@ -1,0 +1,42 @@
+# e2e.sh, phase "distributed" (an in-place upgrade from single-values.yaml): a Deployment per role,
+# migrations in the pre-upgrade hook Job, the fixture's existing Secret walle-db, and short lease
+# timings so a failover takes seconds (lease_ttl - safety_margin >= 2 * renew_interval).
+mode: distributed
+secrets:
+  existingSecret: walle-db
+migrations:
+  strategy: hook
+reader:
+  replicas: 2
+worker:
+  replicas: 2
+api:
+  replicas: 1
+config:
+  system_db: ${WALLE_SYSTEM_DB}
+  cluster:
+    lease_ttl: 6s
+    renew_interval: 1s
+    safety_margin: 1s
+  sources:
+    - id: main
+      kind: postgres
+      connection: ${WALLE_SOURCE_DB}
+      publication: walle_pub
+  pipelines:
+    - id: orders-to-hook
+      source: main
+      sink:
+        kind: webhook
+        delivery: at_least_once
+        config:
+          url: http://webhook-receiver:8080/hook
+  api:
+    auth:
+      methods: [tokens]
+      tokens:
+        - id: demo
+          hash: "${WALLE_API_TOKEN_DEMO}"
+          role: operator
+    session:
+      key: "${WALLE_API_SESSION_KEY}"

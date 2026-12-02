@@ -64,6 +64,20 @@ docker-smoke:
 docker-scan:
     docker run --rm -v /var/run/docker.sock:/var/run/docker.sock anchore/grype:v0.122.1@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c walle:dev --only-fixed --fail-on high
 
+# Helm chart checks: lint on Helm 3.8 and 4.x, helm-unittest, kubeconform, helm-docs drift and the
+# chart version (needs Docker only; every tool runs from a pinned image).
+helm-check:
+    deploy/helm/check.sh
+
+# End-to-end test of the chart on kind (needs kind, kubectl, helm and jq): single mode, an upgrade to
+# distributed mode, a reader failover and a config roll. Keep the cluster with WALLE_E2E_KEEP=1.
+helm-e2e: docker
+    deploy/helm/e2e/e2e.sh
+
+# Regenerates the Helm values reference (the chart README.md and the site page) from values.yaml.
+helm-docs:
+    deploy/helm/check.sh docs
+
 # Smoke test of deploy/compose (needs `just docker`). Extra args are compose flags, e.g.
 # `just compose-smoke -f docker-compose.yml -f docker-compose.separate-db.yml`.
 compose-smoke *args:

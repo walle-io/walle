@@ -1,0 +1,100 @@
+# Fixtures of the chart's end-to-end test (e2e.sh, decision H13): a Postgres holding both the system
+# DB and the source, set up with the documented source setup only (deploy/compose/init/01-source.sql,
+# from the ConfigMap postgres-init that e2e.sh creates), the compose webhook receiver (receiver.py,
+# from the ConfigMap webhook-receiver), and the Secret walle-db that distributed-values.yaml loads.
+# Test data only: every password and the API token hash below are public demo values.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: { app: postgres }
+  template:
+    metadata:
+      labels: { app: postgres }
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+          args: ["-c", "wal_level=logical", "-c", "max_connections=300"]
+          env:
+            - { name: POSTGRES_PASSWORD, value: postgres }
+            - { name: WALLE_REPLICATOR_PASSWORD, value: walle }
+          ports:
+            - { name: postgres, containerPort: 5432 }
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+            periodSeconds: 2
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true }
+      volumes:
+        - { name: data, emptyDir: {} }
+        - name: init
+          configMap:
+            name: postgres-init
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  selector: { app: postgres }
+  ports:
+    - { name: postgres, port: 5432, targetPort: postgres }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: webhook-receiver
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: webhook-receiver }
+  template:
+    metadata:
+      labels: { app: webhook-receiver }
+    spec:
+      containers:
+        - name: receiver
+          image: python:3.14-alpine@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+          command: ["python", "-u", "/app/receiver.py"]
+          ports:
+            - { name: http, containerPort: 8080 }
+          readinessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 2
+          volumeMounts:
+            - { name: app, mountPath: /app, readOnly: true }
+      volumes:
+        - name: app
+          configMap:
+            name: webhook-receiver
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: webhook-receiver
+spec:
+  selector: { app: webhook-receiver }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+# The existing Secret of distributed-values.yaml; its keys are env var names.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: walle-db
+type: Opaque
+stringData:
+  WALLE_SYSTEM_DB: postgres://walle:walle@postgres:5432/walle
+  WALLE_SOURCE_DB: postgres://walle_replicator:walle@postgres:5432/app
+  # The hash of the public demo token of deploy/compose/docker-compose.yml.
+  WALLE_API_TOKEN_DEMO: $argon2id$v=19$m=19456,t=2,p=1$GH1XAJRPpzV+VM3tYgJcjw$GKZ68ojfnbxCkpxlL57iYeYiROLMDoa3FqMW40POzxU
+  # The public demo session key of deploy/compose/docker-compose.yml.
+  WALLE_API_SESSION_KEY: MsE0XIaAFdhdqDvcTeZIaQe5Zm2xtFnS5CtEC3lQuuJn0T8Yo5kNYYQHMaJD7dv3/5JfBQuhOXyrALxFDuMdUA==

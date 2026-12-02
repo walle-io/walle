@@ -76,6 +76,10 @@ pub enum MigrationError {
     },
     #[error("another process held the system DB migration lock for more than {0:?}")]
     LockTimeout(Duration),
+    #[error(
+        "system DB has pending migrations and {count} walle process(es) are still running ({hostnames}); stop them first (Helm: --set suspend=true)"
+    )]
+    LiveInstances { count: usize, hostnames: String },
     #[error("system DB: {0}")]
     Backend(String),
 }

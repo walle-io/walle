@@ -8,7 +8,8 @@
       "!.astro",
       "!public/schema",
       "!src/content/docs/reference/configuration.md",
-      "!src/content/docs/reference/cli.md"
+      "!src/content/docs/reference/cli.md",
+      "!src/content/docs/deployment/helm-values.md"
     ]
   },
   "extends": ["ultracite/biome/core", "ultracite/biome/astro"],

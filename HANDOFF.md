@@ -2286,3 +2286,68 @@ genuine-order mutant B; removing self-fencing now only yields stale lower-epoch 
 **Deferred.** A live test of a late Kafka/NATS flush after a resume (no fake client; the produce/publish fence is tested
 without a broker and with real ones); a second mutant that turns off the zombie's claim or commit fencing.
 
+
+## Helm chart (plan 12b, 2026-12-08)
+
+Plan: `docs/superpowers/plans/2026-12-08-helm-chart.md`; decisions H1 to H18 (all approved) in
+`docs/superpowers/plans/2026-12-08-helm-chart-decisions.md`; task briefs, reports, rulings and review diffs are in
+`.superpowers/sdd/2026-12-08-helm-chart/`. User-facing: the site's `deployment/helm.md` (guide) and `deployment/helm-values.md`
+(generated), `kubernetes.mdx`, `operations/{migrations,upgrades,tuning,monitoring}.md`. Branch `claude/plan-12b-helm-be9a48`;
+nothing was pushed, tagged or released.
+
+**Design.** `deploy/helm/walle` (no dependencies, no bundled Postgres). `mode: single` is one Deployment with `--roles=all`,
+`Recreate`, migrations `auto`; `mode: distributed` is a Deployment per role (`reader`, `worker`, `api`) with `RollingUpdate`
+(1 surge, 0 unavailable), a PDB each, a default hostname topology spread and `cluster.mode: distributed` in the config. The
+config is `config` (map) or `configYaml` (text), merged with chart-owned keys (`cluster.mode`, `admin.*`, `api.listen`,
+`shutdown_timeout`, `telemetry.prometheus`) into a ConfigMap; a conflicting user value fails the render. Secrets are env vars
+only (`secrets.existingSecret` through `envFrom`, `extraEnv`, `extraEnvFrom`, or `secrets.create` for development).
+`migrations.strategy` is `auto` (single default), `hook` (distributed default; a `pre-install,pre-upgrade` Job with its own
+ConfigMap and Secret copies at weight -10) or `initContainer`; the last two run the pods with
+`WALLE_SYSTEM_DB_MIGRATIONS=verify`. Probes on the admin port (`/livez`, `/readyz`). Optional: HPA (worker, api), Ingress,
+HTTPRoute, NetworkPolicy, PodMonitor, ServiceMonitor. `values.schema.json` rejects unknown keys (role blocks list the pod override
+keys explicitly) and `reader.autoscaling`.
+
+**Decisions that are not obvious.**
+- **H2, the migration guard.** Helm runs `pre-upgrade` hooks while the old pods still run, and nothing stopped walle from migrating
+  under them. `walle migrate --require-stopped` (plan Task 1, SQL liveness read of `walle.instances`, not the parsed report) applies
+  nothing and exits 1 when migrations are pending and an instance heartbeat is younger than 30 s; with nothing pending it exits 0.
+  The chart passes it by default (`migrations.requireStopped`) and adds `suspend` (every Deployment at 0). The upgrade across
+  migrations is `helm upgrade --namespace <ns> --version <old> -f my-values.yaml --set suspend=true`, `kubectl wait --namespace <ns> --for=delete pod -l
+  app.kubernetes.io/name=walle,app.kubernetes.io/instance=<release>` (without the namespace it finds no pods and the backup runs while walle does; helm returns before pods finish stopping), back up,
+  `helm upgrade --namespace <ns> --version <new> -f my-values.yaml --set suspend=false` (the values file again, since `--reuse-values` keeps old
+  defaults across versions; from a source checkout `git checkout` the revisions, `--version` is ignored); a forgotten suspend fails the hook and changes nothing. With `initContainer` the rollout
+  waits on failing init containers, so suspend there too. The check-then-apply is not a lock (a start between the two is possible).
+- **H5, no admin Service.** The admin port is unauthenticated. The PodMonitor scrapes pods directly; only an enabled ServiceMonitor
+  creates a headless `<fullname>-metrics` Service. `networkPolicy.metricsFrom` limits the port.
+- **Hook copies.** Pre-install hooks run before the release's ConfigMap and Secret exist, so the Job mounts `<fullname>-migrate`
+  copies (deleted `before-hook-creation,hook-succeeded`). A failed hook leaves them; the next install or upgrade replaces them.
+  The hook Job runs under the namespace default ServiceAccount when `serviceAccount.create` (the chart's does not exist yet on a
+  first install; the token is never mounted either way).
+- **H6, startup probe off.** The admin listener binds before walle connects or migrates, so a startup probe protects nothing.
+- **H7, no backfiller Deployment.** Backfills follow the reader leader (plan 12a D7).
+- **H10, one version.** Chart `version` and `appVersion` equal the workspace version; `check.sh` and the release `version` job
+  fail otherwise. The default image tag is the appVersion, so the first install is from source with `--set image.tag=edge`.
+- **H11, no `ct`.** `helm lint --strict` (Helm 3.8.2 and 4.3.2), helm-unittest, kubeconform (Kubernetes 1.28 and 1.37, CRD schemas
+  from a pinned datreeio commit), helm-docs drift and the version check, all in `deploy/helm/check.sh` from pinned images.
+- **H14, `site/examples/k8s` stays raw**; `kubernetes.mdx` points to the chart for production.
+- **kind pin.** CI uses kind v0.27.0 with node `v1.33.0`: node images from kind >= 0.32 carry containerd config version 4, which
+  older `kind load` cannot read.
+
+**Suites and measurements.** `just helm-check` green (116 helm-unittest cases in 12 suites; 16 kubeconform runs: 2 Helm images x 2
+Kubernetes versions x 4 values files; helm-docs and version checks). `just helm-e2e` (kind, in `docker.yml` job `helm-e2e` after
+`image`, reusing its image through an artifact): single install, in-place switch to distributed, SIGKILL of the reader leader from
+the kind node, a config roll; 72 s to 81 s over four local runs (Docker Desktop, 10 CPU, image cached), kind creation 45 s to
+54 s of it. The lease takeover after the kill took 6 s, equal to the e2e's `lease_ttl: 6s`, and the row inserted right after the
+kill arrived as soon as the takeover finished. The hook ran while the single pod still ran (nothing pending, so the guard let it
+pass). `release.yml` job `chart` (after `image`, publish runs only): `helm package`, `helm push oci://ghcr.io/walle-io/charts`, keyless
+`cosign sign` of the digest under the image's public-repository gate, the `.tgz` on the draft release and in `SHA256SUMS`. The
+`max_connections` arithmetic at the defaults (steady 180, rollout 270, plus a killed process 302) is in `deployment/helm.md`.
+
+**Deferred.** Pushing, CI and the release path are unrun on GitHub: the real `helm push` digest line, the `chart*` artifact glob and
+a GHCR push have never executed (first tag run). The e2e has no multi-node case (the failover reads the kind node's `crictl`) and
+no test of a mode switch after a crash (the 30 s stale-row path). Resource defaults are unmeasured (H17; no benchmarks on
+runners). The kubeconform core schemas come from the unpinned `master` branch of the schema repo and `KUBE_VERSIONS` hardcodes 1.37.0.
+Lag-based worker autoscaling (an external metrics adapter) and a chart version separate from the app version are left out. Minors
+from the reviews: `worker.autoscaling.minReplicas` above `log.partitions` is not flagged, and
+the metrics Service selector also matches migrate Job pods. The first release makes the registry package; its visibility is the
+owner's to set once (as for the image), and the chart `README.md` install section then needs the OCI command.

@@ -1,0 +1,28 @@
+# Single mode with the API, as in site/examples/k8s: secrets from an existing Secret.
+mode: single
+secrets:
+  existingSecret: walle
+config:
+  system_db: ${WALLE_SYSTEM_DB}
+  sources:
+    - id: main
+      kind: postgres
+      connection: ${WALLE_SOURCE_DB}
+      publication: walle_pub
+  pipelines:
+    - id: orders-to-hook
+      source: main
+      sink:
+        kind: webhook
+        delivery: at_least_once
+        config:
+          url: http://webhook-receiver:8080/hook
+  api:
+    auth:
+      methods: [tokens]
+      tokens:
+        - id: ops
+          hash: "${WALLE_API_TOKEN_OPS}"
+          role: operator
+    session:
+      key: "${WALLE_API_SESSION_KEY}"

@@ -1,0 +1,20 @@
+{{- if eq .Values.mode "single" }}
+# One walle process with every role. One replica, replaced and never overlapped (Recreate): two
+# processes for the same source must not run at the same time.
+{{- $values := include "walle.roleValues" (dict "root" . "role" "single") | fromYaml }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "walle.fullname" . }}
+  labels:
+    {{- include "walle.labels" (dict "root" . "component" "single") | nindent 4 }}
+spec:
+  replicas: {{ ternary 0 1 .Values.suspend }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "walle.selectorLabels" (dict "root" . "component" "single") | nindent 6 }}
+  template:
+    {{- include "walle.pod" (dict "root" . "role" "single" "roles" "all" "values" $values) | nindent 4 }}
+{{- end }}

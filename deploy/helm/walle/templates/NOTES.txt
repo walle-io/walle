@@ -1,0 +1,33 @@
+walle {{ .Chart.AppVersion }} is installed as {{ include "walle.fullname" . }} ({{ .Values.mode }} mode).
+{{- if and (eq .Values.mode "distributed") (gt (int .Values.worker.replicas) (int (include "walle.partitions" .))) }}
+
+worker.replicas is {{ .Values.worker.replicas }} but log.partitions is {{ include "walle.partitions" . }}: only {{ include "walle.partitions" . }} can hold partitions, the rest stand idle.
+{{- end }}
+{{- if .Values.suspend }}
+
+suspend is true: every Deployment runs 0 replicas. Set suspend=false to start walle again.
+{{- end }}
+{{- $strategy := include "walle.migrationsStrategy" . }}
+{{- if eq $strategy "hook" }}
+
+Migrations run in a pre-install and pre-upgrade hook Job ({{ include "walle.fullname" . }}-migrate){{ if .Values.migrations.requireStopped }}, which fails and applies nothing while migrations are pending and walle still runs{{ end }}. An upgrade that adds migrations needs every walle process stopped first: upgrade the old chart version with your values file and --set suspend=true, wait until no walle pod remains, back up the system DB, then upgrade to the new version with your values file and --set suspend=false.
+{{- else if eq $strategy "initContainer" }}
+
+Migrations run in an init container of every pod{{ if .Values.migrations.requireStopped }}, which fails while migrations are pending and old walle pods still run{{ end }}; the rolling update then waits on the failing init container. An upgrade that adds migrations needs every walle process stopped first: upgrade the old chart version with your values file and --set suspend=true, wait until no walle pod remains, back up the system DB, then upgrade to the new version with your values file and --set suspend=false.
+{{- end }}
+{{- if and (eq .Values.mode "distributed") (eq $strategy "auto") }}
+
+migrations.strategy is auto in distributed mode: every new pod applies pending migrations when it starts, while the old pods of a rolling update still run. Use hook or initContainer, which refuse to migrate under running processes (migrations.requireStopped), unless you suspend walle before every upgrade.
+{{- end }}
+{{- if and (include "walle.apiEnabled" .) (include "walle.apiPods" .) }}
+
+Reach the management API and the web UI:
+
+  kubectl --namespace {{ .Release.Namespace }} port-forward service/{{ include "walle.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
+
+then open http://127.0.0.1:{{ .Values.service.port }}.
+{{- end }}
+
+See the cluster's processes and leases:
+
+  kubectl --namespace {{ .Release.Namespace }} exec deploy/{{ include "walle.fullname" . }}{{ if eq .Values.mode "distributed" }}{{ if include "walle.apiPods" . }}-api{{ else }}-reader{{ end }}{{ end }} -- walle cluster status

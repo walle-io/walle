@@ -1,0 +1,10 @@
+# walle's config. Secrets stay out of it: each ${NAME} is read from the container's environment.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "walle.fullname" . }}
+  labels:
+    {{- include "walle.labels" (dict "root" . "component" "") | nindent 4 }}
+data:
+  walle.yaml: |
+    {{- include "walle.configYaml" . | nindent 4 }}

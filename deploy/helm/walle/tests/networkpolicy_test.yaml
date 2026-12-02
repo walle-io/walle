@@ -1,0 +1,99 @@
+suite: network policy
+templates:
+  - templates/networkpolicy.yaml
+release:
+  name: walle
+set:
+  config.system_db: ${WALLE_SYSTEM_DB}
+  secrets.existingSecret: walle
+  networkPolicy.enabled: true
+tests:
+  - it: off by default
+    set:
+      networkPolicy.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: selects every walle pod of the release
+    asserts:
+      - isKind:
+          of: NetworkPolicy
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: walle
+              app.kubernetes.io/instance: walle
+      - equal:
+          path: spec.policyTypes
+          value: [Ingress]
+
+  - it: api port open to apiFrom
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - ports:
+                - port: 8464
+                  protocol: TCP
+    set:
+      networkPolicy.metricsFrom: []
+
+  - it: api port restricted to apiFrom
+    set:
+      networkPolicy.apiFrom:
+        - podSelector:
+            matchLabels:
+              app: ingress
+    asserts:
+      - equal:
+          path: spec.ingress[0]
+          value:
+            from:
+              - podSelector:
+                  matchLabels:
+                    app: ingress
+            ports:
+              - port: 8464
+                protocol: TCP
+
+  - it: admin port only from metricsFrom
+    set:
+      networkPolicy.metricsFrom:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+    asserts:
+      - equal:
+          path: spec.ingress[1]
+          value:
+            from:
+              - namespaceSelector:
+                  matchLabels:
+                    name: monitoring
+            ports:
+              - port: 9464
+                protocol: TCP
+
+  - it: egress unrestricted unless egress is set
+    asserts:
+      - notContains:
+          path: spec.policyTypes
+          content: Egress
+      - notExists:
+          path: spec.egress
+
+  - it: egress rules restrict egress
+    set:
+      networkPolicy.egress:
+        - to:
+            - ipBlock:
+                cidr: 10.0.0.0/8
+    asserts:
+      - equal:
+          path: spec.policyTypes
+          value: [Ingress, Egress]
+      - equal:
+          path: spec.egress[0].to[0].ipBlock.cidr
+          value: 10.0.0.0/8

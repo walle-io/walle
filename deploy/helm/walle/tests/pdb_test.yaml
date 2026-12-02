@@ -1,0 +1,67 @@
+suite: pod disruption budgets
+templates:
+  - templates/pdb.yaml
+release:
+  name: walle
+set:
+  mode: distributed
+  config.system_db: ${WALLE_SYSTEM_DB}
+  config.api.auth.methods: [tokens]
+  secrets.existingSecret: walle
+tests:
+  - it: one pdb per role with maxUnavailable 1
+    asserts:
+      - hasDocuments:
+          count: 3
+      - isKind:
+          of: PodDisruptionBudget
+        documentIndex: 0
+      - equal:
+          path: apiVersion
+          value: policy/v1
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: walle-reader
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: walle-worker
+        documentIndex: 1
+      - equal:
+          path: metadata.name
+          value: walle-api
+        documentIndex: 2
+      - equal:
+          path: spec.maxUnavailable
+          value: 1
+        documentIndex: 1
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: walle
+            app.kubernetes.io/instance: walle
+            app.kubernetes.io/component: api
+        documentIndex: 2
+
+  - it: pdb disabled per role
+    set:
+      worker.pdb.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: metadata.name
+          value: walle-reader
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: walle-api
+        documentIndex: 1
+
+  - it: no pdb in single mode
+    set:
+      mode: single
+    asserts:
+      - hasDocuments:
+          count: 0

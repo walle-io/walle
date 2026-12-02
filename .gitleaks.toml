@@ -27,6 +27,8 @@ regexTarget = "secret"
 regexes = [
   # The public demo API token of the compose quickstart; its hash is the compose default.
   '''^walle\.demo\.IWtyXh4SvBHwnR30IMlx7XLTHglNqbkFr2MzmNYmyeQ$''',
+  # The public demo session key of the compose quickstart, reused by the Helm e2e fixtures.
+  '''^MsE0XIaAFdhdqDvcTeZIaQe5Zm2xtFnS5CtEC3lQuuJn0T8Yo5kNYYQHMaJD7dv3/5JfBQuhOXyrALxFDuMdUA==$''',
   # The idempotency_key in the webhook payload examples (README in history, docs site now).
   '''^3be738d67db0037a66d822c3ef322f4e$''',
   # key_token_golden in crates/sinks/nats/src/subject.rs.

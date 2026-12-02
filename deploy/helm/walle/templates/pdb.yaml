@@ -1,0 +1,19 @@
+{{- if eq .Values.mode "distributed" }}
+{{- range $role := list "reader" "worker" "api" }}
+{{- $block := index $.Values $role }}
+{{- if and $block.pdb.enabled (or (ne $role "api") (include "walle.apiPods" $)) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "walle.fullname" $ }}-{{ $role }}
+  labels:
+    {{- include "walle.labels" (dict "root" $ "component" $role) | nindent 4 }}
+spec:
+  maxUnavailable: {{ $block.pdb.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "walle.selectorLabels" (dict "root" $ "component" $role) | nindent 6 }}
+{{- end }}
+{{- end }}
+{{- end }}
