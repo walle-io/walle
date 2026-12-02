@@ -8,7 +8,7 @@ use walle_core::payload::{
     ChangeV1, HEADER_BACKFILL_ID, HEADER_IDEMPOTENCY_KEY, HEADER_OP, HEADER_ORIGIN,
     HEADER_PAYLOAD_VERSION, HEADER_SCHEMA_VERSION, HEADER_SOURCE, HEADER_TRACEPARENT, hex,
 };
-use walle_core::sink::SinkError;
+use walle_core::sink::{Fencing, SinkError};
 use walle_core::{Change, Op, Origin};
 
 use crate::subject::{SubjectTemplate, valid_subject};
@@ -32,6 +32,10 @@ pub(crate) struct EncodeOptions<'a> {
     pub reserved_prefix: Option<&'a str>,
     /// The server's `max_payload`: the encoded message must not exceed it.
     pub max_payload: usize,
+    /// The fencing headers (`walle-pipeline`, `walle-partition`, `walle-epoch`) and offset of a
+    /// fenced delivery. `None`: the message is exactly what it was before fencing (no fencing
+    /// headers, no `offset`).
+    pub fencing: Option<Fencing<'a>>,
 }
 
 fn fatal(message: impl Into<String>) -> SinkError {
@@ -108,8 +112,11 @@ pub(crate) fn encode(
         )));
     }
     let payload = Bytes::from(
-        serde_json::to_vec(&ChangeV1(c))
-            .map_err(|e| fatal(format!("cannot encode change as payload v1: {e}")))?,
+        serde_json::to_vec(&ChangeV1::with_offset(
+            c,
+            opts.fencing.and_then(|f| f.offset),
+        ))
+        .map_err(|e| fatal(format!("cannot encode change as payload v1: {e}")))?,
     );
 
     let idempotency_key = hex(&c.idempotency_key());
@@ -134,6 +141,11 @@ pub(crate) fn encode(
     }
     add(&mut headers, HEADER_SOURCE, c.source_id.0.clone())?;
     add(&mut headers, HEADER_PAYLOAD_VERSION, "1".into())?;
+    if let Some(f) = opts.fencing {
+        for (name, value) in f.headers() {
+            add(&mut headers, name, value)?;
+        }
+    }
     if opts.msg_id {
         headers.insert(NATS_MESSAGE_ID, idempotency_key.as_str());
     }
@@ -198,6 +210,7 @@ mod tests {
         expected_stream: None,
         reserved_prefix: None,
         max_payload: 1 << 20,
+        fencing: None,
     };
 
     fn fatal_msg(e: SinkError) -> String {
@@ -292,7 +305,7 @@ mod tests {
         let e = encode(&template(), &c, None, OPTS).unwrap();
         assert_eq!(
             e.payload.as_ref(),
-            serde_json::to_vec(&ChangeV1(&c)).unwrap()
+            serde_json::to_vec(&ChangeV1::new(&c)).unwrap()
         );
         let v: serde_json::Value = serde_json::from_slice(&e.payload).unwrap();
         assert!(v.is_object());
@@ -306,6 +319,54 @@ mod tests {
         assert_eq!(header(&e, "traceparent"), Some(tp));
         let e = encode(&template(), &c, None, OPTS).unwrap();
         assert_eq!(header(&e, "traceparent"), None);
+    }
+
+    #[test]
+    fn fenced_message_carries_pipeline_partition_epoch_and_offset() {
+        let c = change("main", 1, 7);
+        let plain = encode(&template(), &c, None, OPTS).unwrap();
+        assert_eq!(header(&plain, "walle-pipeline"), None);
+        assert_eq!(header(&plain, "walle-partition"), None);
+        assert_eq!(header(&plain, "walle-epoch"), None);
+        let v: serde_json::Value = serde_json::from_slice(&plain.payload).unwrap();
+        assert!(v.get("offset").is_none());
+
+        let opts = EncodeOptions {
+            fencing: Some(Fencing {
+                pipeline: "hooks",
+                partition: 3,
+                epoch: 9,
+                offset: Some(41),
+            }),
+            ..OPTS
+        };
+        let e = encode(&template(), &c, None, opts).unwrap();
+        assert_eq!(header(&e, "walle-pipeline"), Some("hooks"));
+        assert_eq!(header(&e, "walle-partition"), Some("3"));
+        assert_eq!(header(&e, "walle-epoch"), Some("9"));
+        let v: serde_json::Value = serde_json::from_slice(&e.payload).unwrap();
+        assert_eq!(
+            v,
+            serde_json::to_value(ChangeV1::with_offset(&c, Some(41))).unwrap()
+        );
+        assert_eq!(v["offset"], 41);
+        // Every other header is unchanged.
+        assert_eq!(e.headers.len(), plain.headers.len() + 3);
+
+        // A missing offset is omitted; the headers stay.
+        let opts = EncodeOptions {
+            fencing: Some(Fencing {
+                pipeline: "hooks",
+                partition: 3,
+                epoch: 9,
+                offset: None,
+            }),
+            ..OPTS
+        };
+        let e = encode(&template(), &c, None, opts).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&e.payload).unwrap();
+        assert!(v.get("offset").is_none());
+        assert_eq!(header(&e, "walle-epoch"), Some("9"));
     }
 
     #[test]
@@ -397,6 +458,23 @@ mod tests {
         ] {
             let c = routed(&[("headers", headers_map(&[(name, "x")]))]);
             fatal_msg(encode(&template(), &c, None, OPTS).unwrap_err());
+        }
+    }
+
+    #[test]
+    fn fencing_headers_are_reserved_for_routes() {
+        use walle_core::payload::{HEADER_EPOCH, HEADER_PARTITION, HEADER_PIPELINE};
+        for name in [
+            HEADER_PIPELINE,
+            HEADER_PARTITION,
+            HEADER_EPOCH,
+            "Walle-Pipeline",
+            "Walle-Partition",
+            "WALLE-EPOCH",
+        ] {
+            let c = routed(&[("headers", headers_map(&[(name, "1")]))]);
+            let msg = fatal_msg(encode(&template(), &c, None, OPTS).unwrap_err());
+            assert_eq!(msg, format!("header {name} is set by walle or NATS"));
         }
     }
 

@@ -8,8 +8,8 @@ use futures::future::BoxFuture;
 use opentelemetry::metrics::Meter;
 use walle_core::preflight::Finding;
 use walle_core::sink::{
-    BatchOutcome, DeliveryGuarantee, Sink, SinkCapabilities, SinkCheck, SinkError, SinkFactory,
-    TransactionalSink,
+    BatchOutcome, Delivery, DeliveryGuarantee, Sink, SinkCapabilities, SinkCheck, SinkError,
+    SinkFactory, TransactionalSink,
 };
 use walle_core::{Change, RouteField, RouteKind};
 use walle_telemetry::NatsMetrics;
@@ -87,6 +87,20 @@ impl Sink for NatsSink {
     }
 
     async fn deliver(&self, batch: &[Change]) -> BatchOutcome {
+        self.publish(batch, None).await
+    }
+
+    /// Like `deliver`, but every message carries `walle-pipeline`, `walle-partition`, `walle-epoch`
+    /// and its `offset`, and the fence is checked before each publish: once it is invalid the rest of the
+    /// batch is not published and is `Retryable`. Messages already handed to async-nats before the
+    /// loss can still be stored afterwards (see [`crate::publish::publish_with`]).
+    async fn deliver_fenced(&self, batch: &[Change], delivery: Delivery<'_>) -> BatchOutcome {
+        self.publish(batch, Some(delivery)).await
+    }
+}
+
+impl NatsSink {
+    async fn publish(&self, batch: &[Change], delivery: Option<Delivery<'_>>) -> BatchOutcome {
         if batch.is_empty() {
             return Vec::new();
         }
@@ -108,6 +122,7 @@ impl Sink for NatsSink {
                 max_in_flight: self.max_in_flight,
                 ack_timeout: self.ack_timeout,
                 metrics: &self.metrics,
+                delivery,
             },
         )
         .await

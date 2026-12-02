@@ -13,8 +13,8 @@ use serde_json::{Value as Json, json};
 use walle_core::log::Offset;
 use walle_core::payload::hex;
 use walle_core::sink::{
-    DeliveryGuarantee, ErrorClass, Sink, SinkCommit, SinkError, SinkFactory, SinkSession,
-    TransactionalSink, TxnOutcome,
+    AlwaysValid, Delivery, DeliveryGuarantee, ErrorClass, Sink, SinkCommit, SinkError, SinkFactory,
+    SinkSession, TransactionalSink, TxnOutcome,
 };
 use walle_core::{Change, Position, Row, Value};
 use walle_sink_kafka::testing::{
@@ -498,13 +498,24 @@ async fn eos_record_shape_matches_at_least_once() {
     create_topic(&bootstrap, "shape-eos", 1).await;
     let c = change("src", 1, 1);
 
+    // Both paths are fenced: the same partition, epoch and offsets give the same record.
+    let delivery = Delivery {
+        pipeline: "p",
+        partition: 0,
+        epoch: EPOCH,
+        offsets: &[41],
+        fence: &AlwaysValid,
+    };
     let plain = KafkaSink::new(config(&bootstrap, "shape-alo", json!({}))).unwrap();
-    let outcome = plain.deliver(std::slice::from_ref(&c)).await;
+    let outcome = plain
+        .deliver_fenced(std::slice::from_ref(&c), delivery)
+        .await;
     assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
     let txn = txn_sink(&bootstrap, "shape-eos", "p", json!({}));
     let (mut s, _) = txn.open(0).await.expect("open");
     assert_eq!(
-        s.write(std::slice::from_ref(&c), commit(1, 1)).await,
+        s.write_fenced(std::slice::from_ref(&c), delivery, commit(42, 1))
+            .await,
         TxnOutcome::Committed
     );
 
@@ -516,6 +527,179 @@ async fn eos_record_shape_matches_at_least_once() {
     let names = |r: &Received| r.headers.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
     assert_eq!(names(&alo[0]), names(&eos[0]));
     assert_eq!(alo[0].headers, eos[0].headers);
+    let header = |r: &Received, name: &str| {
+        r.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    for r in [&alo[0], &eos[0]] {
+        assert_eq!(header(r, "walle-pipeline"), Some(b"p".to_vec()));
+        assert_eq!(header(r, "walle-partition"), Some(b"0".to_vec()));
+        assert_eq!(
+            header(r, "walle-epoch"),
+            Some(EPOCH.to_string().into_bytes())
+        );
+        assert_eq!(r.value["offset"], 41);
+    }
+}
+
+struct Revoked;
+
+impl walle_core::sink::DeliveryFence for Revoked {
+    fn is_valid(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn eos_invalid_fence_aborts_and_shows_nothing() {
+    let kafka = KafkaContainer::start().await;
+    let bootstrap = kafka.bootstrap();
+    create_topic(&bootstrap, "walle-offsets", 1).await;
+    create_topic(&bootstrap, "lost", 1).await;
+    let sink = txn_sink(&bootstrap, "lost", "p", json!({}));
+    let (mut s, _) = sink.open(0).await.expect("open");
+    let batch: Vec<Change> = (1..=3).map(|i| change("src", i, i as i64)).collect();
+    let delivery = Delivery {
+        pipeline: "p",
+        partition: 0,
+        epoch: EPOCH,
+        offsets: &[0, 1, 2],
+        fence: &Revoked,
+    };
+    let outcome = s.write_fenced(&batch, delivery, commit(3, 1)).await;
+    assert!(matches!(outcome, TxnOutcome::Retry(_)), "{outcome:?}");
+    assert!(
+        read_topic(&bootstrap, "lost", usize::MAX, SETTLE)
+            .await
+            .is_empty()
+    );
+    // The session is still usable once the fence is valid again (a new delivery).
+    let delivery = Delivery {
+        fence: &AlwaysValid,
+        ..delivery
+    };
+    assert_eq!(
+        s.write_fenced(&batch, delivery, commit(3, 1)).await,
+        TxnOutcome::Committed
+    );
+}
+
+/// Valid for the first `valid` checks, invalid after.
+struct FlipAfter {
+    valid: usize,
+    checks: AtomicUsize,
+}
+
+impl FlipAfter {
+    fn new(valid: usize) -> Self {
+        Self {
+            valid,
+            checks: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl walle_core::sink::DeliveryFence for FlipAfter {
+    fn is_valid(&self) -> bool {
+        self.checks.fetch_add(1, Ordering::SeqCst) < self.valid
+    }
+}
+
+/// The fence turns invalid after the first record was produced into the open transaction: the
+/// transaction is aborted (`Retry`), the produced record never becomes visible to
+/// `read_committed`, and the session commits the batch on the next delivery.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn eos_fence_lost_mid_batch_aborts_and_session_is_reusable() {
+    let kafka = KafkaContainer::start().await;
+    let bootstrap = kafka.bootstrap();
+    create_topic(&bootstrap, "walle-offsets", 1).await;
+    create_topic(&bootstrap, "midway", 1).await;
+    let sink = txn_sink(&bootstrap, "midway", "p", json!({}));
+    let (mut s, _) = sink.open(0).await.expect("open");
+    let batch: Vec<Change> = (1..=3).map(|i| change("src", i, i as i64)).collect();
+    let fence = FlipAfter::new(1);
+    let delivery = Delivery {
+        pipeline: "p",
+        partition: 0,
+        epoch: EPOCH,
+        offsets: &[0, 1, 2],
+        fence: &fence,
+    };
+    match s.write_fenced(&batch, delivery, commit(3, 1)).await {
+        TxnOutcome::Retry(e) => {
+            assert_eq!(e.class, ErrorClass::Retryable, "{e:?}");
+            assert!(e.message.contains("delivery fence"), "{e:?}");
+        }
+        other => panic!("expected Retry, got {other:?}"),
+    }
+    // Before the first record (valid), before the second (invalid: the batch stops), and once
+    // more when the failed batch is settled (a lost fence makes it `Retry`).
+    assert_eq!(fence.checks.load(Ordering::SeqCst), 3);
+    // The first record reached the broker inside the transaction, which was aborted.
+    let uncommitted = read_topic_uncommitted(&bootstrap, "midway", 1, READ_TIMEOUT).await;
+    assert_eq!(uncommitted.len(), 1, "one record produced before the loss");
+    assert_eq!(decode(&uncommitted[0]), batch[0]);
+    assert!(
+        read_topic(&bootstrap, "midway", usize::MAX, SETTLE)
+            .await
+            .is_empty(),
+        "nothing visible to read_committed"
+    );
+
+    let delivery = Delivery {
+        fence: &AlwaysValid,
+        ..delivery
+    };
+    assert_eq!(
+        s.write_fenced(&batch, delivery, commit(3, 1)).await,
+        TxnOutcome::Committed
+    );
+    let records = read_topic(&bootstrap, "midway", usize::MAX, SETTLE).await;
+    assert_exactly(&records, &batch);
+}
+
+/// A record failed fatally before the fence was lost: the outcome is `Retry`, not `Rejected`,
+/// so a worker that lost its partition never drops (dead-parks) a change on the way out; the new
+/// owner meets the fatal record again and rejects it itself.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn eos_fence_lost_after_a_fatal_record_is_retry() {
+    let kafka = KafkaContainer::start().await;
+    let bootstrap = kafka.bootstrap();
+    create_topic(&bootstrap, "walle-offsets", 1).await;
+    create_topic(&bootstrap, "fatal-then-lost", 1).await;
+    let sink = txn_sink(
+        &bootstrap,
+        "fatal-then-lost",
+        "p",
+        json!({ "message_max_bytes": 1000 }),
+    );
+    let (mut s, _) = sink.open(0).await.expect("open");
+    let batch = [too_large(1, 1), change("src", 2, 2), change("src", 3, 3)];
+    let fence = FlipAfter::new(2);
+    let delivery = Delivery {
+        pipeline: "p",
+        partition: 0,
+        epoch: EPOCH,
+        offsets: &[0, 1, 2],
+        fence: &fence,
+    };
+    match s.write_fenced(&batch, delivery, commit(3, 1)).await {
+        TxnOutcome::Retry(e) => {
+            assert_eq!(e.class, ErrorClass::Retryable, "{e:?}");
+            assert!(e.message.contains("delivery fence"), "{e:?}");
+        }
+        other => panic!("expected Retry, got {other:?}"),
+    }
+    assert!(
+        read_topic(&bootstrap, "fatal-then-lost", usize::MAX, SETTLE)
+            .await
+            .is_empty()
+    );
 }
 
 #[test]

@@ -260,7 +260,7 @@ impl Stream {
                     match Event::default()
                         .event("change")
                         .id(id)
-                        .json_data(ChangeV1(&change))
+                        .json_data(ChangeV1::new(&change))
                     {
                         Ok(event) => (event, true),
                         Err(error) => {

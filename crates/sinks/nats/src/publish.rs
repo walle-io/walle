@@ -18,7 +18,7 @@ use futures::stream::FuturesUnordered;
 use opentelemetry::KeyValue;
 use tokio::time::Instant;
 use walle_core::Change;
-use walle_core::sink::{BatchOutcome, ErrorClass, SinkError};
+use walle_core::sink::{BatchOutcome, Delivery, ErrorClass, SinkError};
 use walle_telemetry::NatsMetrics;
 
 use crate::message::{EncodeOptions, encode};
@@ -26,6 +26,10 @@ use crate::subject::SubjectTemplate;
 
 /// Reported for a change after an earlier change of its key failed in the same batch.
 pub(crate) const EARLIER_KEY_FAILED: &str = "not delivered: an earlier change of its key failed";
+
+/// Reported for changes not published because the delivery fence became invalid first.
+pub(crate) const FENCE_LOST: &str =
+    "not published: the delivery fence is no longer valid (the partition lease was lost)";
 
 /// Error class of a JetStream publish error (the "Errors" table of the design). Anything not
 /// listed is `Retryable`.
@@ -108,6 +112,9 @@ pub(crate) struct PublishOptions<'a> {
     /// The longest a publish and its ack may take, from the publish on.
     pub ack_timeout: Duration,
     pub metrics: &'a NatsMetrics,
+    /// A fenced delivery: its context goes on every message and its fence is checked before each
+    /// publish (see [`publish_with`]). `None` for an unfenced `deliver`.
+    pub delivery: Option<Delivery<'a>>,
 }
 
 /// A sent change waiting for its ack.
@@ -181,6 +188,14 @@ pub(crate) async fn publish_all(
 ///   *k* round trips.
 /// - A change whose encode, publish or ack fails stops its key: its later changes in the batch are
 ///   not published and are `Retryable` ([`EARLIER_KEY_FAILED`]).
+/// - **Fencing.** With `opts.delivery`, each message carries `walle-pipeline`, `walle-partition`,
+///   `walle-epoch` and its offset, and the fence is checked immediately before each publish. The first invalid
+///   answer stops the batch: that change and every change not published yet are `Retryable`
+///   ([`FENCE_LOST`]); changes already sent keep their real ack outcomes. Residual: a message
+///   already handed to async-nats (its write buffer, or a publish async-nats resends after a
+///   reconnect) when the fence turned invalid is not recalled and can still be stored, also after
+///   the owner resumed; receivers must still reject by `walle-epoch` or deduplicate by `offset`
+///   (`Nats-Msg-Id` deduplicates within the stream's window).
 /// - A timed-out publish or ack, or a broken connection, stops the batch: the changes not
 ///   published yet are `Retryable` without being tried, so a down server costs about one ack
 ///   timeout per batch.
@@ -201,6 +216,7 @@ pub(crate) async fn publish_with<P: Publisher>(
         busy: HashMap::new(),
         failed: HashSet::new(),
         halted: None,
+        fence_lost: false,
     };
     let mut acks = FuturesUnordered::new();
 
@@ -254,12 +270,16 @@ struct Run<'a, P> {
     failed: HashSet<Bytes>,
     /// Why nothing more of the batch is published, once the connection looks unusable.
     halted: Option<String>,
+    /// The delivery fence was found invalid: nothing more of the batch is published.
+    fence_lost: bool,
 }
 
 impl<P: Publisher> Run<'_, P> {
     /// Give `index` its outcome without publishing it if its key failed or the batch halted.
     fn skipped(&mut self, index: usize) -> bool {
-        let outcome = if self.failed.contains(&self.keys[index]) {
+        let outcome = if self.fence_lost {
+            SinkError::retryable(FENCE_LOST)
+        } else if self.failed.contains(&self.keys[index]) {
             SinkError::retryable(EARLIER_KEY_FAILED)
         } else if let Some(reason) = &self.halted {
             SinkError::retryable(format!(
@@ -282,6 +302,7 @@ impl<P: Publisher> Run<'_, P> {
 
     /// Encode and publish `index`; `None` when it failed (its outcome is set).
     async fn dispatch(&mut self, index: usize) -> Option<InFlight<P::Ack>> {
+        let fencing = self.opts.delivery.map(|d| d.fencing(index));
         let encoded = match encode(
             self.template,
             &self.batch[index],
@@ -291,6 +312,7 @@ impl<P: Publisher> Run<'_, P> {
                 expected_stream: self.opts.expected_stream,
                 reserved_prefix: None,
                 max_payload: self.opts.max_payload,
+                fencing,
             },
         ) {
             Ok(e) => e,
@@ -299,6 +321,11 @@ impl<P: Publisher> Run<'_, P> {
                 return None;
             }
         };
+        if self.opts.delivery.is_some_and(|d| !d.fence.is_valid()) {
+            self.fence_lost = true;
+            self.fail(index, SinkError::retryable(FENCE_LOST), false);
+            return None;
+        }
         let deadline = Instant::now() + self.opts.ack_timeout;
         let subject = encoded.subject;
         let sent = tokio::time::timeout_at(
@@ -390,6 +417,8 @@ mod tests {
     struct Fake {
         scripts: HashMap<String, Script>,
         published: Mutex<Vec<String>>,
+        /// Headers and payload of every publish, in order.
+        sent: Mutex<Vec<(HeaderMap, Bytes)>>,
         outstanding: Arc<AtomicUsize>,
         max_outstanding: Arc<AtomicUsize>,
         /// `(true, id)` at each publish, `(false, id)` when its ack resolves.
@@ -421,7 +450,7 @@ mod tests {
             &self,
             _subject: String,
             headers: HeaderMap,
-            _payload: Bytes,
+            payload: Bytes,
         ) -> Result<Self::Ack, PublishError> {
             let id = headers
                 .get(walle_core::payload::HEADER_IDEMPOTENCY_KEY)
@@ -436,6 +465,7 @@ mod tests {
             if let Script::PublishError(kind) = script {
                 return Err(PublishError::new(kind));
             }
+            self.sent.lock().unwrap().push((headers, payload));
             self.published.lock().unwrap().push(id.clone());
             self.events.lock().unwrap().push((true, id.clone()));
             let events = self.events.clone();
@@ -464,6 +494,16 @@ mod tests {
         max_in_flight: usize,
         metrics: &NatsMetrics,
     ) -> BatchOutcome {
+        run_with(fake, batch, max_in_flight, metrics, None).await
+    }
+
+    async fn run_with(
+        fake: &Fake,
+        batch: &[Change],
+        max_in_flight: usize,
+        metrics: &NatsMetrics,
+        delivery: Option<Delivery<'_>>,
+    ) -> BatchOutcome {
         let template = SubjectTemplate::parse("cdc.{table}").unwrap();
         publish_with(
             fake,
@@ -476,6 +516,7 @@ mod tests {
                 max_in_flight,
                 ack_timeout: Duration::from_millis(200),
                 metrics,
+                delivery,
             },
         )
         .await
@@ -485,6 +526,147 @@ mod tests {
         let capture = MetricsCapture::new();
         let metrics = NatsMetrics::new(&capture.meter());
         (capture, metrics)
+    }
+
+    /// Valid for its first `valid` checks, invalid after; counts the checks.
+    struct FlipAfter {
+        valid: usize,
+        checks: AtomicUsize,
+    }
+
+    impl walle_core::sink::DeliveryFence for FlipAfter {
+        fn is_valid(&self) -> bool {
+            self.checks.fetch_add(1, Ordering::SeqCst) < self.valid
+        }
+    }
+
+    #[tokio::test]
+    async fn fence_lost_midway_stops_publishing_the_rest() {
+        // Keys 1..=5, all distinct: the fence turns invalid before the third publish.
+        let batch: Vec<Change> = (1..=5).map(|i| change("src", i, i as i64)).collect();
+        let fake = Fake::default();
+        let (_c, m) = metrics();
+        let fence = FlipAfter {
+            valid: 2,
+            checks: AtomicUsize::new(0),
+        };
+        let delivery = Delivery {
+            pipeline: "p",
+            partition: 1,
+            epoch: 4,
+            offsets: &[10, 11, 12, 13, 14],
+            fence: &fence,
+        };
+        let got = run_with(&fake, &batch, 4, &m, Some(delivery)).await;
+        assert!(got[0].is_ok() && got[1].is_ok(), "{got:?}");
+        for o in &got[2..] {
+            assert_eq!(o, &Err(SinkError::retryable(FENCE_LOST)));
+        }
+        assert_eq!(
+            *fake.published.lock().unwrap(),
+            vec![id(&batch[0]), id(&batch[1])]
+        );
+        // Not asked again after the first invalid answer.
+        assert_eq!(fence.checks.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn fence_lost_also_stops_later_changes_of_a_busy_key() {
+        // Keys 1, 1, 1: the fence turns invalid before the second change of key 1.
+        let batch: Vec<Change> = (1..=3).map(|i| change("src", i, 1)).collect();
+        let fake = Fake::default();
+        let (_c, m) = metrics();
+        let fence = FlipAfter {
+            valid: 1,
+            checks: AtomicUsize::new(0),
+        };
+        let delivery = Delivery {
+            pipeline: "p",
+            partition: 0,
+            epoch: 1,
+            offsets: &[1, 2, 3],
+            fence: &fence,
+        };
+        let got = run_with(&fake, &batch, 4, &m, Some(delivery)).await;
+        assert!(got[0].is_ok(), "{got:?}");
+        for o in &got[1..] {
+            assert_eq!(o, &Err(SinkError::retryable(FENCE_LOST)));
+        }
+        assert_eq!(fake.published.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_fence_publishes_nothing() {
+        let batch: Vec<Change> = (1..=3).map(|i| change("src", i, i as i64)).collect();
+        let fake = Fake::default();
+        let (_c, m) = metrics();
+        let fence = FlipAfter {
+            valid: 0,
+            checks: AtomicUsize::new(0),
+        };
+        let delivery = Delivery {
+            pipeline: "p",
+            partition: 0,
+            epoch: 1,
+            offsets: &[],
+            fence: &fence,
+        };
+        let got = run_with(&fake, &batch, 4, &m, Some(delivery)).await;
+        assert_eq!(got, vec![Err(SinkError::retryable(FENCE_LOST)); 3]);
+        assert!(fake.published.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fenced_messages_carry_headers_and_offsets_unfenced_do_not() {
+        let batch: Vec<Change> = (1..=3).map(|i| change("src", i, i as i64)).collect();
+        let (_c, m) = metrics();
+
+        let fake = Fake::default();
+        let delivery = Delivery {
+            pipeline: "p",
+            partition: 2,
+            epoch: 7,
+            // One offset short: the last change has none and must not panic.
+            offsets: &[100, 101],
+            fence: &walle_core::sink::AlwaysValid,
+        };
+        let got = run_with(&fake, &batch, 4, &m, Some(delivery)).await;
+        assert!(got.iter().all(Result::is_ok), "{got:?}");
+        {
+            let sent = fake.sent.lock().unwrap();
+            let by_id: HashMap<String, &(HeaderMap, Bytes)> = sent
+                .iter()
+                .map(|s| {
+                    (
+                        s.0.get("walle-idempotency-key")
+                            .unwrap()
+                            .as_str()
+                            .to_owned(),
+                        s,
+                    )
+                })
+                .collect();
+            for (i, c) in batch.iter().enumerate() {
+                let (headers, payload) = by_id[&id(c)];
+                assert_eq!(headers.get("walle-pipeline").unwrap().as_str(), "p");
+                assert_eq!(headers.get("walle-partition").unwrap().as_str(), "2");
+                assert_eq!(headers.get("walle-epoch").unwrap().as_str(), "7");
+                let v: serde_json::Value = serde_json::from_slice(payload).unwrap();
+                let want = [100u64, 101].get(i).map(|o| serde_json::json!(*o));
+                assert_eq!(v.get("offset").cloned(), want);
+            }
+        }
+
+        let fake = Fake::default();
+        let got = run(&fake, &batch, 4, &m).await;
+        assert!(got.iter().all(Result::is_ok), "{got:?}");
+        for (headers, payload) in fake.sent.lock().unwrap().iter() {
+            assert!(headers.get("walle-pipeline").is_none());
+            assert!(headers.get("walle-partition").is_none());
+            assert!(headers.get("walle-epoch").is_none());
+            let v: serde_json::Value = serde_json::from_slice(payload).unwrap();
+            assert!(v.get("offset").is_none());
+        }
     }
 
     #[tokio::test]

@@ -434,6 +434,9 @@ async fn eos_missing_sink_offsets_falls_back_to_walle() {
         .with_max_level(tracing::Level::WARN)
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
+    // Callsites already registered (by another test thread) cached their interest under the
+    // global default; recompute it so this thread's subscriber sees them.
+    tracing::callsite::rebuild_interest_cache();
 
     let log = Arc::new(MemoryLog::new(1));
     fill(log.as_ref(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).await;
@@ -486,6 +489,9 @@ async fn eos_fresh_pipeline_joins_at_log_start() {
         .with_max_level(tracing::Level::WARN)
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
+    // Callsites already registered (by another test thread) cached their interest under the
+    // global default; recompute it so this thread's subscriber sees them.
+    tracing::callsite::rebuild_interest_cache();
 
     let log = trimmed_log().await;
     let sink = Arc::new(MemoryTxnSink::new());
@@ -1890,6 +1896,9 @@ async fn eos_pending_redelivery_without_sink_offsets_warns_and_resends() {
         .with_max_level(tracing::Level::WARN)
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
+    // Callsites already registered (by another test thread) cached their interest under the
+    // global default; recompute it so this thread's subscriber sees them.
+    tracing::callsite::rebuild_interest_cache();
 
     let log = Arc::new(MemoryLog::new(1));
     fill(log.as_ref(), &[1]).await;

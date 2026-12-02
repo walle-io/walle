@@ -4,13 +4,18 @@
 //! (`kill -9`, restarted 1 to 3 s later) or stalled (`SIGSTOP` for longer than the lease, then
 //! `SIGCONT`), or a worker joins or leaves (`SIGTERM`).
 //!
-//! Two pipelines read the log: `hooks` (webhook, `at_least_once`, a receiver failing 2 % of its
-//! calls) and `eos` (Kafka, `exactly_once`). Once every change arrived, the test checks: (1) no
-//! change was lost; (2) `eos` holds each change once, per key in version order; (3) `hooks` keeps
-//! decision D10's per-key order (runs of consecutive versions, each starting at or below the
-//! highest delivered so far, the last delivery the key's last version); (4) the log holds every
-//! source change once; (5) no process exited other than by our hand; (6) `walle cluster status`
-//! shows every partition and the source held by a live instance.
+//! Two pipelines read the log: `hooks` (webhook, `at_least_once`, a fencing receiver failing 2 %
+//! of its calls) and `eos` (Kafka, `exactly_once`). The receiver keeps the highest `walle-epoch`
+//! per (`walle-pipeline`, `walle-partition`) and answers 409 to a lower one: a stalled owner's late request (plan
+//! 12a-F) is rejected, counted and printed, never a failure. Once every change arrived, the test
+//! checks: (1) no change was lost; (2) `eos` holds each change once, per key in version order;
+//! (3) `hooks` keeps decision D10's per-key order over the accepted requests (runs of consecutive
+//! versions, each starting at or below the highest delivered so far, the last delivery the key's
+//! last version), and (3b) over every request as a receiver that does not fence saw them, each
+//! delivery out of its run is a stale duplicate (a version already delivered, from a lower epoch;
+//! reported) and none a genuine violation; (4) the log holds every source change once; (5) no
+//! process exited other than by our hand; (6) `walle cluster status` shows every partition and
+//! the source held by a live instance.
 //!
 //! The schedule comes from a seed, printed at the start; `WALLE_CHAOS_SEED` fixes it. Every
 //! process's log is kept in the directory printed at the start. Run with
@@ -62,6 +67,10 @@ const ITEMS_DDL: &str = "create table items(id int primary key, v int not null);
                          create publication e2e_pub for table items;";
 /// The header naming the process (and incarnation) that sent a webhook request.
 const SENDER_HEADER: &str = "x-chaos-proc";
+/// The fencing headers of a delivery (plan 12a-F).
+const PIPELINE_HEADER: &str = walle_core::payload::HEADER_PIPELINE;
+const PARTITION_HEADER: &str = walle_core::payload::HEADER_PARTITION;
+const EPOCH_HEADER: &str = walle_core::payload::HEADER_EPOCH;
 
 /// xorshift64*: enough randomness for chaos, reproducible from the printed seed.
 struct Rng(u64);
@@ -106,21 +115,29 @@ fn seed() -> u64 {
 
 // ---- The webhook receiver ----
 
-/// One accepted webhook request.
-struct Delivery {
-    /// Since the test started.
-    at: Duration,
-    /// The [`SENDER_HEADER`] of the request: which process incarnation sent it.
-    sender: String,
-    /// `(key, version)` of its changes, in order.
-    versions: Vec<(i64, i64)>,
+/// What the receiver saw, in arrival order. Every request it did not fail with a 500 is in `raw`
+/// (what a receiver that does not fence would apply), and in exactly one of `accepted` and
+/// `stale`.
+#[derive(Default)]
+struct Seen {
+    raw: Vec<Arrival>,
+    /// Answered 200: the deliveries a fencing receiver applies.
+    accepted: Vec<Arrival>,
+    /// Answered 409: a `walle-epoch` lower than the highest its (`walle-pipeline`,
+    /// `walle-partition`) had shown (that highest epoch alongside).
+    stale: Vec<(Arrival, u64)>,
+    /// The highest `walle-epoch` per (`walle-pipeline`, `walle-partition`) so far: epochs are
+    /// per pipeline (only `hooks` posts here, but the receiver keys them as a real one must).
+    epochs: HashMap<(String, u32), u64>,
+    /// Requests without all three fencing headers (accepted unfenced; must stay 0).
+    headless: usize,
 }
 
-/// What the receiver saw.
+/// The receiver's state.
 struct HookLog {
     t0: Instant,
     rng: Mutex<Rng>,
-    accepted: Mutex<Vec<Delivery>>,
+    seen: Mutex<Seen>,
     calls: AtomicUsize,
     rejected: AtomicUsize,
 }
@@ -128,17 +145,25 @@ struct HookLog {
 impl HookLog {
     /// Every accepted `(key, version)` in arrival order.
     fn versions(&self) -> Vec<(i64, i64)> {
-        self.accepted
+        self.seen
             .lock()
             .unwrap()
+            .accepted
             .iter()
             .flat_map(|d| d.versions.iter().copied())
             .collect()
     }
 }
 
-/// Fails [`FLAKY_PERCENT`] of the calls with a 500 (nothing recorded), records the rest.
+/// A fencing receiver: answers 409 to a request whose `walle-epoch` is lower than the highest
+/// its (`walle-pipeline`, `walle-partition`) has shown (not applied), fails [`FLAKY_PERCENT`] of the calls with a
+/// 500 (nothing recorded), and applies the rest.
 struct Flaky(Arc<HookLog>);
+
+/// The value of header `name`, if it is valid UTF-8.
+fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request.headers.get(name).and_then(|v| v.to_str().ok())
+}
 
 impl Respond for Flaky {
     fn respond(&self, request: &Request) -> ResponseTemplate {
@@ -162,18 +187,34 @@ impl Respond for Flaky {
             self.0.rejected.fetch_add(1, Ordering::SeqCst);
             return ResponseTemplate::new(500);
         }
-        let sender = request
-            .headers
-            .get(SENDER_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("?")
-            .to_owned();
         let changes: Vec<_> = decoded.into_iter().map(|d| d.change).collect();
-        self.0.accepted.lock().unwrap().push(Delivery {
+        let arrival = Arrival {
             at: self.0.t0.elapsed(),
-            sender,
+            sender: header(request, SENDER_HEADER).unwrap_or("?").to_owned(),
+            pipeline: header(request, PIPELINE_HEADER).map(str::to_owned),
+            partition: header(request, PARTITION_HEADER).and_then(|v| v.parse().ok()),
+            epoch: header(request, EPOCH_HEADER).and_then(|v| v.parse().ok()),
             versions: item_versions(&changes),
-        });
+        };
+        // One lock: the fencing decision and the logs follow the arrival order.
+        let mut seen = self.0.seen.lock().unwrap();
+        seen.raw.push(arrival.clone());
+        let Some(((pipeline, partition), epoch)) = arrival.fencing() else {
+            seen.headless += 1;
+            seen.accepted.push(arrival);
+            return ResponseTemplate::new(200);
+        };
+        let scope = (pipeline.to_owned(), partition);
+        let highest = *seen.epochs.entry(scope.clone()).or_insert(epoch);
+        if epoch < highest {
+            let body = format!(
+                "stale: pipeline {pipeline} partition {partition} epoch {epoch} < {highest}"
+            );
+            seen.stale.push((arrival, highest));
+            return ResponseTemplate::new(409).set_body_string(body);
+        }
+        seen.epochs.insert(scope, epoch);
+        seen.accepted.push(arrival);
         ResponseTemplate::new(200)
     }
 }
@@ -522,7 +563,7 @@ fn last_versions(written: &BTreeSet<(i64, i64)>) -> BTreeMap<i64, i64> {
 /// Every delivery breaking decision D10's rule, with the deliveries of its key just before it
 /// (time, sender, versions), so a late request of a stalled holder (the D4 residual) can be told
 /// from a bug.
-fn describe_order_violations(accepted: &[Delivery], last: &BTreeMap<i64, i64>) -> Vec<String> {
+fn describe_order_violations(accepted: &[Arrival], last: &BTreeMap<i64, i64>) -> Vec<String> {
     // Per key: (at, sender, version) in arrival order.
     let mut keys: BTreeMap<i64, Vec<(Duration, &str, i64)>> = BTreeMap::new();
     for d in accepted {
@@ -564,6 +605,22 @@ fn describe_order_violations(accepted: &[Delivery], last: &BTreeMap<i64, i64>) -
         }
     }
     found
+}
+
+/// The versions of a request, per key, as `key: first..=last` ranges (`key: v` for one).
+fn summarize_versions(versions: &[(i64, i64)]) -> String {
+    let mut keys: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for (key, version) in versions {
+        keys.entry(*key).or_default().push(*version);
+    }
+    keys.iter()
+        .map(|(key, vs)| match (vs.first(), vs.last()) {
+            (Some(a), Some(b)) if a != b => format!("{key}: v{a}..=v{b}"),
+            (Some(a), _) => format!("{key}: v{a}"),
+            _ => format!("{key}: -"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Every record of [`TOPIC`] as `(key, version)`, in read order (per key, partition order).
@@ -654,7 +711,7 @@ async fn distributed_chaos_loses_nothing_and_keeps_order() {
     let hook_log = Arc::new(HookLog {
         t0,
         rng: Mutex::new(Rng::new(seed ^ 0x5eed)),
-        accepted: Mutex::default(),
+        seen: Mutex::default(),
         calls: AtomicUsize::new(0),
         rejected: AtomicUsize::new(0),
     });
@@ -865,8 +922,13 @@ async fn distributed_chaos_loses_nothing_and_keeps_order() {
 
     let last = last_versions(&written);
 
-    // (1) + (3) `hooks`: everything, in D10's per-key order.
-    let accepted = std::mem::take(&mut *hook_log.accepted.lock().unwrap());
+    // (1) + (3) `hooks`: everything, in D10's per-key order, at a fencing receiver.
+    let seen = std::mem::take(&mut *hook_log.seen.lock().unwrap());
+    assert_eq!(
+        seen.headless, 0,
+        "hooks: requests without {PIPELINE_HEADER}, {PARTITION_HEADER} and {EPOCH_HEADER}"
+    );
+    let accepted = seen.accepted;
     let hook_versions: Vec<(i64, i64)> = accepted
         .iter()
         .flat_map(|d| d.versions.iter().copied())
@@ -881,6 +943,52 @@ async fn distributed_chaos_loses_nothing_and_keeps_order() {
             violations.join("\n")
         );
     }
+
+    // Stale deliveries the fencing receiver rejected: reported, never a failure (a stalled
+    // owner can finish a request it started before its lease expired; plan 12a-F).
+    eprintln!(
+        "hooks: {} stale request(s) rejected with 409 ({} changes)",
+        seen.stale.len(),
+        seen.stale
+            .iter()
+            .map(|(a, _)| a.versions.len())
+            .sum::<usize>()
+    );
+    for (arrival, highest) in &seen.stale {
+        eprintln!(
+            "  stale: {} < highest {highest}: {} changes, {}",
+            arrival.describe(),
+            arrival.versions.len(),
+            summarize_versions(&arrival.versions)
+        );
+    }
+
+    // (3b) The same requests at a receiver that does not fence: every delivery out of its key's
+    // D10 run is a stale duplicate (reported) or a genuine ordering bug (a failure).
+    let classified = classify_out_of_run(&seen.raw, 0);
+    let (stale_dups, genuine): (Vec<_>, Vec<_>) = classified
+        .iter()
+        .partition(|c| c.kind == OutOfRun::StaleDuplicate);
+    eprintln!(
+        "hooks without fencing: {} stale duplicate(s), {} genuine violation(s) in {} requests",
+        stale_dups.len(),
+        genuine.len(),
+        seen.raw.len()
+    );
+    for c in stale_dups.iter().take(20) {
+        eprintln!("  {}", c.describe(&seen.raw));
+    }
+    assert!(
+        genuine.is_empty(),
+        "hooks without fencing: {} genuine order violation(s):\n{}",
+        genuine.len(),
+        genuine
+            .iter()
+            .take(40)
+            .map(|c| c.describe(&seen.raw))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
 
     // (1) + (2) `eos`: each change exactly once, per key in version order.
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -943,7 +1051,7 @@ async fn distributed_chaos_loses_nothing_and_keeps_order() {
         "chaos summary: seed {seed}, PG {pg}, total {total:?} (load {load_took:?}, drain \
          {drain_took:?}), events {events} {done:?}, processes started {processes}, changes \
          {changes}, hooks deliveries {deliveries} in {requests} accepted requests ({calls} calls, \
-         {rejected} failed by the receiver), eos records {eos_records}",
+         {rejected} failed by the receiver, {stale} rejected as stale), eos records {eos_records}",
         pg = std::env::var("WALLE_TEST_PG").unwrap_or_else(|_| "17".into()),
         total = t0.elapsed(),
         events = done.values().sum::<usize>(),
@@ -952,6 +1060,7 @@ async fn distributed_chaos_loses_nothing_and_keeps_order() {
         requests = accepted.len(),
         calls = hook_log.calls.load(Ordering::SeqCst),
         rejected = hook_log.rejected.load(Ordering::SeqCst),
+        stale = seen.stale.len(),
         eos_records = eos.len(),
     );
 }

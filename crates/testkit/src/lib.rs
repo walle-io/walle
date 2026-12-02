@@ -30,6 +30,7 @@ pub mod parking_conformance;
 pub mod pg;
 #[cfg(any(feature = "pg", feature = "kafka", feature = "dex", feature = "nats"))]
 pub mod ports;
+mod recording_sink;
 pub mod retention_conformance;
 pub mod schema_conformance;
 pub mod sink_conformance;
@@ -47,6 +48,7 @@ pub use memory_log::MemoryLog;
 pub use memory_parking::MemoryParking;
 pub use memory_schemas::MemorySchemaRegistry;
 pub use memory_txn_sink::{MemoryTxnSink, TxnScript};
+pub use recording_sink::{RecordedDelivery, RecordingSink};
 
 use walle_core::{Change, Op, Origin, Position, Row, SourceId, Value};
 

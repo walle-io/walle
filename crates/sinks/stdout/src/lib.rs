@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use walle_core::Change;
 use walle_core::payload::ChangeV1;
 use walle_core::sink::{
-    BatchOutcome, DeliveryGuarantee, Sink, SinkCapabilities, SinkError, SinkFactory,
+    BatchOutcome, Delivery, DeliveryGuarantee, Sink, SinkCapabilities, SinkError, SinkFactory,
 };
 
 pub struct StdoutSink {
@@ -33,7 +33,16 @@ impl Sink for StdoutSink {
     /// `Retryable`.
     async fn deliver(&self, batch: &[Change]) -> BatchOutcome {
         let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
-        write_lines(&mut **out, batch, encode)
+        write_lines(&mut **out, batch, |_, c| encode(c))
+    }
+
+    /// Like `deliver`, but each line carries the change's log `offset`, as the webhook sends it
+    /// (no fencing headers: stdout has none). A development sink: the fence is not checked.
+    async fn deliver_fenced(&self, batch: &[Change], delivery: Delivery<'_>) -> BatchOutcome {
+        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        write_lines(&mut **out, batch, |i, c| {
+            encode_with_offset(c, delivery.fencing(i).offset)
+        })
     }
 
     async fn flush(&self) -> Result<(), SinkError> {
@@ -47,7 +56,13 @@ impl Sink for StdoutSink {
 
 /// One payload v1 JSON line.
 fn encode(change: &Change) -> Result<Vec<u8>, SinkError> {
-    let mut line = serde_json::to_vec(&ChangeV1(change))
+    encode_with_offset(change, None)
+}
+
+/// One payload v1 JSON line with the change's log `offset` (`None`: omitted, the bytes of
+/// [`encode`]).
+fn encode_with_offset(change: &Change, offset: Option<u64>) -> Result<Vec<u8>, SinkError> {
+    let mut line = serde_json::to_vec(&ChangeV1::with_offset(change, offset))
         .map_err(|e| SinkError::fatal(format!("serialize change: {e}")))?;
     line.push(b'\n');
     Ok(line)
@@ -59,18 +74,18 @@ fn encode(change: &Change) -> Result<Vec<u8>, SinkError> {
 fn write_lines(
     out: &mut dyn Write,
     batch: &[Change],
-    encode: impl Fn(&Change) -> Result<Vec<u8>, SinkError>,
+    encode: impl Fn(usize, &Change) -> Result<Vec<u8>, SinkError>,
 ) -> BatchOutcome {
     let mut outcome = Vec::with_capacity(batch.len());
     let mut failed = false;
-    for change in batch {
+    for (index, change) in batch.iter().enumerate() {
         if failed {
             outcome.push(Err(SinkError::retryable(
                 "not attempted: an earlier change of the batch failed",
             )));
             continue;
         }
-        let result = encode(change).and_then(|line| {
+        let result = encode(index, change).and_then(|line| {
             out.write_all(&line)
                 .map_err(|e| SinkError::retryable(format!("write: {e}")))
         });
@@ -141,7 +156,7 @@ mod tests {
     fn stops_at_the_first_error_of_any_class() {
         let batch = [change("s", 1, 1), change("s", 2, 2), change("s", 3, 3)];
         let mut out = Vec::new();
-        let outcome = write_lines(&mut out, &batch, |c| {
+        let outcome = write_lines(&mut out, &batch, |_, c| {
             if c.position == batch[1].position {
                 return Err(SinkError::fatal("cannot encode"));
             }
@@ -158,5 +173,50 @@ mod tests {
             encode(&batch[0]).unwrap(),
             "only the first change is written"
         );
+    }
+
+    /// A writer whose bytes the test can read back.
+    #[derive(Clone, Default)]
+    struct Shared(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A fenced delivery prints each change's `offset`, as the webhook sends it; `deliver` prints
+    /// the bytes it always did.
+    #[tokio::test]
+    async fn fenced_lines_carry_the_offset() {
+        use walle_core::sink::{AlwaysValid, Delivery};
+        let batch = [change("s", 1, 1), change("s", 2, 2)];
+        let out = Shared::default();
+        let sink = StdoutSink::new(Box::new(out.clone()));
+        let delivery = Delivery {
+            pipeline: "p",
+            partition: 3,
+            epoch: 9,
+            offsets: &[40],
+            fence: &AlwaysValid,
+        };
+        let outcome = sink.deliver_fenced(&batch, delivery).await;
+        assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
+        let mut want = Vec::new();
+        for (c, offset) in batch.iter().zip([Some(40), None]) {
+            want.extend(serde_json::to_vec(&ChangeV1::with_offset(c, offset)).unwrap());
+            want.push(b'\n');
+        }
+        assert_eq!(*out.0.lock().unwrap(), want, "a missing offset is omitted");
+
+        out.0.lock().unwrap().clear();
+        let outcome = sink.deliver(&batch).await;
+        assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
+        let plain: Vec<u8> = batch.iter().flat_map(|c| encode(c).unwrap()).collect();
+        assert_eq!(*out.0.lock().unwrap(), plain);
     }
 }

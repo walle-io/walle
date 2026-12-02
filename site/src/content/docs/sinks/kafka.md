@@ -51,7 +51,25 @@ batch.
 | `walle-backfill-id`     | the backfill's id; only on backfill rows                                                   |
 | `walle-source`          | the source id                                                                              |
 | `walle-payload-version` | `1`; the version of the value's shape                                                      |
+| `walle-pipeline`        | the id of the pipeline delivering                                                          |
+| `walle-partition`       | the log partition the record comes from                                                    |
+| `walle-epoch`           | the delivering owner's lease epoch; it only rises per partition of the pipeline            |
 | `traceparent`           | W3C trace context; only when the delivery is traced                                        |
+
+The value has an `offset` field: the change's position in the log of its partition (see the
+[webhook payload](/walle/sinks/webhook/#payload)). `exactly_once` records have the same headers
+and `offset` as `at_least_once` records.
+
+**Stale records after a takeover.** Under `at_least_once` in distributed mode, walle checks the
+partition's lease before it produces each record. Once a worker has lost its lease, it hands
+librdkafka nothing more. Records already in librdkafka's buffers before the loss can still be
+flushed after the worker resumes, after the new owner has produced newer records of the same keys.
+Such a record is a duplicate, never a loss. Consumers that need exact per-key order keep the
+highest `walle-epoch` per (`walle-pipeline`, `walle-partition`) and ignore a record with a lower
+one, or apply a change only if its `offset` is greater than the last one applied for its
+(`walle-pipeline`, source, namespace, table, key). See
+[Per-key order and stale deliveries](/walle/concepts/delivery/#per-key-order-and-stale-deliveries).
+`exactly_once` is not affected.
 
 A pipeline's `route` can replace the topic per record and add headers (see
 [Filtering and routing](/walle/concepts/routing/#route)); the record key cannot be routed.
@@ -327,7 +345,7 @@ default), or when the offsets topic is new or on another cluster. Changes in the
 between a Kafka commit and walle's commit (the crash case in step 5, when the offsets are also
 gone) can then be sent again, and so can a parked-change redelivery that committed just before
 (the sequence restarts at 0): this fallback and the deleted-group case above are the cases where
-a `read_committed` consumer can see a duplicate (besides overlapping instances, below). Raise the
+a `read_committed` consumer can see a duplicate. Raise the
 broker's `offsets.retention.minutes`, or keep pipelines from sitting idle that long.
 
 **Switching an existing pipeline to `exactly_once`.** The sink has no offsets, so it takes the
@@ -345,9 +363,12 @@ instance whose transaction outcome is unknown, and whose reopen finds a commit w
 instance, stops with `partition N: fenced by a newer sink session: after an unknown commit
 outcome ... another worker owns the partition` and drops its own redelivery record; its changes
 stay parked. Its reopen may in turn fence the newer instance, which then stops too: restart one
-instance. One narrow window remains: an older instance that passes its lease check (a no-op
-commit in walle's log, made right before every park and before every redelivery) and then
-stalls before its parking-store write, while the newer instance works on the same key, can park
-a change the newer instance has already delivered, or have its redelivery record abandoned by
-it; that change is then delivered again. That is at most a duplicate of the changes of one
-batch per stall, never a loss.
+instance. Parking-store writes are fenced too: every park and every redelivery record checks, in
+the same transaction, that no newer instance has claimed the partition. An older instance that
+stalls after its lease check and before such a write has that write refused once the newer
+instance has claimed the partition, which it does before it delivers anything; a write that lands
+before the claim is one the newer instance then sees and delivers once.
+
+This is about `exactly_once` and the parking store. The stale `at_least_once` delivery of a worker
+that froze and then resumed after a takeover is a different case, described under
+[Records](#records).

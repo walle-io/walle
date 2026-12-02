@@ -9,7 +9,7 @@ pub use walle_core::payload::{
     HEADER_BACKFILL_ID, HEADER_IDEMPOTENCY_KEY, HEADER_OP, HEADER_ORIGIN, HEADER_PAYLOAD_VERSION,
     HEADER_SCHEMA_VERSION, HEADER_SOURCE, HEADER_TRACEPARENT,
 };
-use walle_core::sink::SinkError;
+use walle_core::sink::{Fencing, SinkError};
 use walle_core::{Change, Op, Origin};
 
 /// Kafka's topic name rule: 1 to 249 characters from `[A-Za-z0-9._-]`, not `.` or `..`.
@@ -170,18 +170,22 @@ fn op_name(op: Op) -> &'static str {
 }
 
 /// Map `c` to a record: topic from `template`, key = group key, value = payload v1 object, and
-/// the walle headers (plus `traceparent` when given, last).
+/// the walle headers (the fencing headers `walle-pipeline`, `walle-partition` and `walle-epoch`
+/// and the payload's `offset` when `fencing` is given, then `traceparent` when given, then the
+/// route's headers). Without `fencing` the record is exactly what it was before fencing: no
+/// fencing headers and no `offset`.
 pub(crate) fn encode(
     template: &TopicTemplate,
     c: &Change,
     traceparent: Option<&str>,
+    fencing: Option<Fencing<'_>>,
 ) -> Result<Encoded, SinkError> {
     let topic = match c.route.as_deref().and_then(|r| r.text("topic")) {
         Some(t) if valid_topic_name(t) => t.to_owned(),
         Some(t) => return Err(illegal_topic(t)),
         None => template.render(c)?.into_owned(),
     };
-    let value = serde_json::to_vec(&ChangeV1(c))
+    let value = serde_json::to_vec(&ChangeV1::with_offset(c, fencing.and_then(|f| f.offset)))
         .map_err(|e| fatal(format!("cannot encode change as payload v1: {e}")))?;
 
     let mut headers: Vec<(Cow<'static, str>, Vec<u8>)> = vec![
@@ -210,6 +214,11 @@ pub(crate) fn encode(
         c.source_id.0.clone().into_bytes(),
     ));
     headers.push((Cow::Borrowed(HEADER_PAYLOAD_VERSION), b"1".to_vec()));
+    if let Some(f) = fencing {
+        for (name, value) in f.headers() {
+            headers.push((Cow::Borrowed(name), value.into_bytes()));
+        }
+    }
     if let Some(tp) = traceparent {
         headers.push((Cow::Borrowed(HEADER_TRACEPARENT), tp.as_bytes().to_vec()));
     }
@@ -287,7 +296,7 @@ mod tests {
         let msg = fatal_msg(t.render(&c).unwrap_err());
         assert!(msg.contains("cdc.my table"), "{msg}");
         // encode propagates it.
-        assert!(encode(&t, &c, None).is_err());
+        assert!(encode(&t, &c, None, None).is_err());
     }
 
     #[test]
@@ -310,16 +319,16 @@ mod tests {
     fn key_is_group_key() {
         let t = TopicTemplate::parse("cdc").unwrap();
         let c = change("main", 1, 7);
-        assert_eq!(encode(&t, &c, None).unwrap().key, c.group_key());
+        assert_eq!(encode(&t, &c, None, None).unwrap().key, c.group_key());
     }
 
     #[test]
     fn value_is_payload_v1_object() {
         let t = TopicTemplate::parse("cdc").unwrap();
         let c = change("main", 1, 7);
-        let e = encode(&t, &c, None).unwrap();
+        let e = encode(&t, &c, None, None).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&e.value).unwrap();
-        assert_eq!(v, serde_json::to_value(ChangeV1(&c)).unwrap());
+        assert_eq!(v, serde_json::to_value(ChangeV1::new(&c)).unwrap());
         assert!(v.is_object());
     }
 
@@ -333,7 +342,7 @@ mod tests {
         let mut c = change("main", 1, 7);
         c.op = Op::Update;
         c.schema_version = 3;
-        let e = encode(&t, &c, None).unwrap();
+        let e = encode(&t, &c, None, None).unwrap();
         assert_eq!(
             e.headers,
             vec![
@@ -357,7 +366,7 @@ mod tests {
             backfill_id: "bf-1".into(),
             pipelines: None,
         };
-        let e = encode(&t, &c, None).unwrap();
+        let e = encode(&t, &c, None, None).unwrap();
         assert_eq!(
             e.headers,
             vec![
@@ -395,7 +404,7 @@ mod tests {
         let t = TopicTemplate::parse("cdc").unwrap();
         let c = change("main", 1, 7);
         let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-        let e = encode(&t, &c, Some(tp)).unwrap();
+        let e = encode(&t, &c, Some(tp), None).unwrap();
         assert_eq!(e.headers.last().unwrap(), &h(HEADER_TRACEPARENT, tp));
         assert_eq!(e.headers.len(), 7);
     }
@@ -424,17 +433,17 @@ mod tests {
     fn route_topic_overrides_template() {
         let t = TopicTemplate::parse("cdc.{table}").unwrap();
         let c = routed(&[("topic", RouteValue::Text("r6.a".into()))]);
-        assert_eq!(encode(&t, &c, None).unwrap().topic, "r6.a");
+        assert_eq!(encode(&t, &c, None, None).unwrap().topic, "r6.a");
         // A route without a topic uses the template.
         let c = routed(&[("headers", headers_map(&[("x", "1")]))]);
-        assert_eq!(encode(&t, &c, None).unwrap().topic, "cdc.t");
+        assert_eq!(encode(&t, &c, None, None).unwrap().topic, "cdc.t");
     }
 
     #[test]
     fn route_illegal_topic_is_fatal() {
         let t = TopicTemplate::parse("cdc").unwrap();
         let c = routed(&[("topic", RouteValue::Text("bad topic".into()))]);
-        let msg = fatal_msg(encode(&t, &c, None).err().unwrap());
+        let msg = fatal_msg(encode(&t, &c, None, None).err().unwrap());
         assert!(msg.contains("bad topic"), "{msg}");
     }
 
@@ -443,7 +452,7 @@ mod tests {
         let t = TopicTemplate::parse("cdc").unwrap();
         let c = routed(&[("headers", headers_map(&[("x-a", "1"), ("x-b", "2")]))]);
         let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-        let e = encode(&t, &c, Some(tp)).unwrap();
+        let e = encode(&t, &c, Some(tp), None).unwrap();
         let names: Vec<&str> = e.headers.iter().map(|(k, _)| k.as_ref()).collect();
         assert_eq!(&names[names.len() - 3..], ["traceparent", "x-a", "x-b"]);
         assert_eq!(e.headers.last().unwrap().1, b"2");
@@ -455,7 +464,85 @@ mod tests {
         let t = TopicTemplate::parse("cdc").unwrap();
         for name in ["walle-op", "Walle-Custom", "traceparent", "TraceParent"] {
             let c = routed(&[("headers", headers_map(&[(name, "x")]))]);
-            let msg = fatal_msg(encode(&t, &c, None).err().unwrap());
+            let msg = fatal_msg(encode(&t, &c, None, None).err().unwrap());
+            assert_eq!(msg, format!("header {name} is set by walle"));
+        }
+    }
+
+    #[test]
+    fn fenced_record_carries_pipeline_partition_epoch_and_offset() {
+        use walle_core::payload::{HEADER_EPOCH, HEADER_PARTITION, HEADER_PIPELINE};
+        let t = TopicTemplate::parse("cdc").unwrap();
+        let c = change("main", 1, 7);
+        let plain = encode(&t, &c, None, None).unwrap();
+        let f = Fencing {
+            pipeline: "hooks",
+            partition: 3,
+            epoch: 9,
+            offset: Some(41),
+        };
+        let e = encode(&t, &c, None, Some(f)).unwrap();
+        let mut expect = plain.headers.clone();
+        expect.push(h(HEADER_PIPELINE, "hooks"));
+        expect.push(h(HEADER_PARTITION, "3"));
+        expect.push(h(HEADER_EPOCH, "9"));
+        assert_eq!(e.headers, expect);
+        let v: serde_json::Value = serde_json::from_slice(&e.value).unwrap();
+        assert_eq!(
+            v,
+            serde_json::to_value(ChangeV1::with_offset(&c, Some(41))).unwrap()
+        );
+        assert_eq!(v["offset"], 41);
+        // The unfenced record is today's bytes: no offset.
+        let pv: serde_json::Value = serde_json::from_slice(&plain.value).unwrap();
+        assert!(pv.get("offset").is_none());
+        // A missing offset is omitted; the headers stay.
+        let f = Fencing { offset: None, ..f };
+        let e = encode(&t, &c, None, Some(f)).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&e.value).unwrap();
+        assert!(v.get("offset").is_none());
+        assert_eq!(e.headers.len(), plain.headers.len() + 3);
+    }
+
+    #[test]
+    fn fencing_headers_precede_traceparent_and_route_headers() {
+        let t = TopicTemplate::parse("cdc").unwrap();
+        let c = routed(&[("headers", headers_map(&[("x-a", "1")]))]);
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let f = Fencing {
+            pipeline: "p",
+            partition: 0,
+            epoch: 1,
+            offset: Some(0),
+        };
+        let e = encode(&t, &c, Some(tp), Some(f)).unwrap();
+        let names: Vec<&str> = e.headers.iter().map(|(k, _)| k.as_ref()).collect();
+        assert_eq!(
+            &names[names.len() - 5..],
+            [
+                "walle-pipeline",
+                "walle-partition",
+                "walle-epoch",
+                "traceparent",
+                "x-a"
+            ]
+        );
+    }
+
+    #[test]
+    fn fencing_headers_are_reserved_for_routes() {
+        use walle_core::payload::{HEADER_EPOCH, HEADER_PARTITION, HEADER_PIPELINE};
+        let t = TopicTemplate::parse("cdc").unwrap();
+        for name in [
+            HEADER_PIPELINE,
+            HEADER_PARTITION,
+            HEADER_EPOCH,
+            "Walle-Pipeline",
+            "Walle-Partition",
+            "WALLE-EPOCH",
+        ] {
+            let c = routed(&[("headers", headers_map(&[(name, "1")]))]);
+            let msg = fatal_msg(encode(&t, &c, None, None).err().unwrap());
             assert_eq!(msg, format!("header {name} is set by walle"));
         }
     }

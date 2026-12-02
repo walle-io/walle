@@ -64,9 +64,11 @@ cases where a committed reader can see a change twice are narrow:
   `offsets.retention.minutes` (7 days by default) or the group was deleted, or a NATS marker was
   removed by stream limits or a purge. walle then starts at _W_ with a warning, and the changes
   between the sink's last commit and walle's (at most one batch) can be stored twice; on Kafka, so
-  can a parked-change redelivery that committed just before;
-- overlapping instances of one pipeline, in one narrow window (at most a duplicate of one batch
-  per stall, never a loss).
+  can a parked-change redelivery that committed just before.
+
+Overlapping instances of one pipeline do not add a case: the newer instance fences the older one
+at the sink and in walle's log, and its parking-store writes (parks and redelivery records) are
+fenced against the newer instance's claim of the partition.
 
 Run at most one walle instance per pipeline at a time: deploy with stop-before-start (on
 Kubernetes, a Deployment with `strategy: Recreate` or `maxSurge: 0`, or a StatefulSet).

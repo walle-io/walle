@@ -11,7 +11,9 @@ use walle_core::payload::{
     ChangeV1, HEADER_IDEMPOTENCY_KEY, HEADER_OP, HEADER_ORIGIN, HEADER_PAYLOAD_VERSION,
     HEADER_SCHEMA_VERSION, HEADER_SOURCE, HEADER_TRACEPARENT, hex,
 };
-use walle_core::sink::{BatchOutcome, ErrorClass, Sink, SinkError, SinkFactory};
+use walle_core::sink::{
+    AlwaysValid, BatchOutcome, Delivery, ErrorClass, Sink, SinkError, SinkFactory,
+};
 use walle_core::{Change, Route, RouteValue, Row, Value};
 use walle_sink_nats::testing::{StoredMessage, StreamOpts, connect, create_stream, read_all};
 use walle_sink_nats::{NatsConfig, NatsSink, NatsSinkFactory, key_token};
@@ -136,10 +138,10 @@ async fn record_shape() {
             .expect("message of the change");
         assert_eq!(m.subject, "shape.src.t");
         let payload: Json = serde_json::from_slice(&m.payload).unwrap();
-        assert_eq!(payload, serde_json::to_value(ChangeV1(c)).unwrap());
+        assert_eq!(payload, serde_json::to_value(ChangeV1::new(c)).unwrap());
         assert_eq!(
             m.payload.as_ref(),
-            serde_json::to_vec(&ChangeV1(c)).unwrap()
+            serde_json::to_vec(&ChangeV1::new(c)).unwrap()
         );
         let op = serde_json::to_value(c.op).unwrap();
         let mut got: Vec<(String, String)> = m
@@ -170,6 +172,39 @@ async fn record_shape() {
         .collect();
         expected.sort();
         assert_eq!(got, expected);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn fenced_record_shape_carries_partition_epoch_and_offset() {
+    let nats = server_with_stream("FSHAPE", &["fshape.>"], StreamOpts::default()).await;
+    let sink = sink(&nats.url(), "fshape.{table}", json!({ "stream": "FSHAPE" }));
+    let batch = sample_changes();
+    let offsets: Vec<u64> = (0..batch.len() as u64).map(|i| 100 + i).collect();
+    let delivery = Delivery {
+        pipeline: "p",
+        partition: 2,
+        epoch: 7,
+        offsets: &offsets,
+        fence: &AlwaysValid,
+    };
+    assert_all_ok(&sink.deliver_fenced(&batch, delivery).await);
+
+    let messages = stored(&nats, "FSHAPE").await;
+    assert_eq!(messages.len(), batch.len());
+    for (c, offset) in batch.iter().zip(&offsets) {
+        let m = messages
+            .iter()
+            .find(|m| m.header(HEADER_IDEMPOTENCY_KEY) == Some(id(c).as_str()))
+            .expect("message of the change");
+        assert_eq!(
+            m.payload.as_ref(),
+            serde_json::to_vec(&ChangeV1::with_offset(c, Some(*offset))).unwrap()
+        );
+        assert_eq!(m.header("walle-pipeline"), Some("p"));
+        assert_eq!(m.header("walle-partition"), Some("2"));
+        assert_eq!(m.header("walle-epoch"), Some("7"));
     }
 }
 

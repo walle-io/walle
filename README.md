@@ -11,6 +11,8 @@ database, then delivers it to stdout, a webhook, Kafka or NATS JetStream, with p
 retries, a dead-letter queue, backfills, a management API and a web UI. Nothing runs next to it
 but Postgres.
 
+In distributed mode, a receiver that needs exact per-key order rejects stale deliveries by `walle-epoch` or `offset` (see [Delivery](https://walle-io.github.io/walle/concepts/delivery/#per-key-order-and-stale-deliveries)).
+
 Status: early prerelease (`0.1.0-alpha.N`). See the [known limitations](https://walle-io.github.io/walle/limitations/).
 
 **Documentation: <https://walle-io.github.io/walle/>**

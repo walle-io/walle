@@ -59,12 +59,116 @@ impl SinkError {
 /// as undelivered.
 pub type BatchOutcome = Vec<Result<(), SinkError>>;
 
+/// Whether the worker still owns the partition it is delivering for. A sink checks it as late as
+/// it can before an effect leaves the process (a request body chunk, a produce, a publish), so a
+/// worker that lost its partition mid-call stops writing. It never becomes valid again once
+/// invalid.
+pub trait DeliveryFence: Send + Sync {
+    fn is_valid(&self) -> bool;
+}
+
+/// The fence of a delivery that cannot lose its partition: `cluster.mode: single` (one process
+/// owns every partition) and tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AlwaysValid;
+
+impl DeliveryFence for AlwaysValid {
+    fn is_valid(&self) -> bool {
+        true
+    }
+}
+
+/// Leased mode: the partition's lease guard, valid while the lease is held.
+impl DeliveryFence for crate::cluster::LeaseGuard {
+    fn is_valid(&self) -> bool {
+        crate::cluster::LeaseGuard::is_valid(self)
+    }
+}
+
+/// What the worker knows about one sink call: the pipeline and partition the batch comes from,
+/// the epoch of the delivering owner, each change's log offset, and the fence of the owner's
+/// lease.
+///
+/// `epoch` is the partition's lease epoch in leased mode (strictly increasing per partition of a
+/// pipeline across owners: partition leases are per pipeline, so two pipelines' partition 3 have
+/// unrelated epochs) and the process's consumer lease epoch in single mode. `offsets` has exactly
+/// one entry per change of the batch, in the same order: the change's offset in the partition's
+/// log (unique per partition and increasing in log order; every source appends to the same
+/// partitions and every pipeline reads them). A receiver can reject a delivery whose epoch is
+/// below the highest it has seen for the (pipeline, partition), or apply a change only when its
+/// offset is above the last one applied for its (pipeline, source, namespace, table, key).
+#[derive(Clone, Copy)]
+pub struct Delivery<'a> {
+    /// The id of the pipeline delivering.
+    pub pipeline: &'a str,
+    pub partition: u32,
+    pub epoch: u64,
+    pub offsets: &'a [u64],
+    pub fence: &'a dyn DeliveryFence,
+}
+
+impl std::fmt::Debug for Delivery<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Delivery")
+            .field("pipeline", &self.pipeline)
+            .field("partition", &self.partition)
+            .field("epoch", &self.epoch)
+            .field("offsets", &self.offsets)
+            .field("valid", &self.fence.is_valid())
+            .finish()
+    }
+}
+
+impl<'a> Delivery<'a> {
+    /// What this delivery adds to the change at `index` of its batch. A missing offset (an
+    /// `offsets` shorter than the batch, a caller bug) is `None` rather than a panic.
+    pub fn fencing(&self, index: usize) -> Fencing<'a> {
+        Fencing {
+            pipeline: self.pipeline,
+            partition: self.partition,
+            epoch: self.epoch,
+            offset: self.offsets.get(index).copied(),
+        }
+    }
+}
+
+/// What a fenced delivery adds to one change on the wire: the `walle-pipeline`,
+/// `walle-partition` and `walle-epoch` headers ([`Self::headers`]) and the change's log `offset`
+/// in the payload (`None`: omitted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fencing<'a> {
+    pub pipeline: &'a str,
+    pub partition: u32,
+    pub epoch: u64,
+    pub offset: Option<u64>,
+}
+
+impl Fencing<'_> {
+    /// The fencing headers as `(name, value)`, in the order the sinks send them.
+    pub fn headers(&self) -> [(&'static str, String); 3] {
+        use crate::payload::{HEADER_EPOCH, HEADER_PARTITION, HEADER_PIPELINE};
+        [
+            (HEADER_PIPELINE, self.pipeline.to_owned()),
+            (HEADER_PARTITION, self.partition.to_string()),
+            (HEADER_EPOCH, self.epoch.to_string()),
+        ]
+    }
+}
+
 #[async_trait]
 pub trait Sink: Send + Sync {
     fn kind(&self) -> &'static str;
 
     /// Deliver `batch`; the outcome has exactly one entry per message, in order.
     async fn deliver(&self, batch: &[Change]) -> BatchOutcome;
+
+    /// [`Self::deliver`] with the delivery's context ([`Delivery`]): the worker always calls this
+    /// one. A sink that can stop writing once `delivery.fence` is invalid, or that passes the
+    /// partition, epoch and offsets on to its receiver, overrides it. Default: `deliver(batch)`.
+    async fn deliver_fenced(&self, batch: &[Change], delivery: Delivery<'_>) -> BatchOutcome {
+        let _ = delivery;
+        self.deliver(batch).await
+    }
 
     async fn flush(&self) -> Result<(), SinkError> {
         Ok(())
@@ -127,6 +231,18 @@ pub trait TransactionalSink: Send + Sync {
 pub trait SinkSession: Send {
     /// All of `batch` plus `commit`, atomically. `batch` may be empty (offset-only transaction).
     async fn write(&mut self, batch: &[Change], commit: SinkCommit) -> TxnOutcome;
+
+    /// [`Self::write`] with the delivery's context ([`Delivery`]): the worker always calls this
+    /// one. `delivery.epoch` equals `commit.epoch`. Default: `write(batch, commit)`.
+    async fn write_fenced(
+        &mut self,
+        batch: &[Change],
+        delivery: Delivery<'_>,
+        commit: SinkCommit,
+    ) -> TxnOutcome {
+        let _ = delivery;
+        self.write(batch, commit).await
+    }
 }
 
 /// What a pipeline promises about delivery to its sink.
@@ -519,6 +635,180 @@ mod tests {
             .expect("error");
         assert_eq!(err.class, ErrorClass::Fatal);
         assert_eq!(err.to_string(), "sink null does not support exactly_once");
+    }
+
+    /// Records what reached `deliver` (the batch length) so the default `deliver_fenced` can be
+    /// told apart from an override.
+    #[derive(Default)]
+    struct PlainOnly {
+        delivered: std::sync::Mutex<Vec<usize>>,
+    }
+
+    #[async_trait]
+    impl Sink for PlainOnly {
+        fn kind(&self) -> &'static str {
+            "plain"
+        }
+        async fn deliver(&self, batch: &[Change]) -> BatchOutcome {
+            self.delivered.lock().unwrap().push(batch.len());
+            batch
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    if i == 1 {
+                        Err(SinkError::retryable("second"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .collect()
+        }
+    }
+
+    fn two() -> Vec<Change> {
+        vec![sample_change(1), sample_change(2)]
+    }
+
+    fn sample_change(lsn: u64) -> Change {
+        Change {
+            source_id: crate::SourceId::from("s"),
+            namespace: "public".into(),
+            table: "t".into(),
+            op: crate::Op::Insert,
+            key: crate::Row(vec![crate::Value::Int(1)]),
+            before: None,
+            after: None,
+            changed_cols: None,
+            schema_version: 1,
+            position: crate::Position::postgres(lsn, 0),
+            txn: None,
+            origin: crate::Origin::Stream,
+            route: None,
+            message: None,
+            schema: None,
+            trace: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn default_deliver_fenced_delegates_to_deliver() {
+        let sink = PlainOnly::default();
+        let batch = two();
+        let plain = sink.deliver(&batch).await;
+        let delivery = Delivery {
+            pipeline: "p",
+            partition: 3,
+            epoch: 7,
+            offsets: &[10, 11],
+            fence: &AlwaysValid,
+        };
+        let fenced = sink.deliver_fenced(&batch, delivery).await;
+        assert_eq!(fenced, plain);
+        assert_eq!(*sink.delivered.lock().unwrap(), vec![2, 2]);
+    }
+
+    #[tokio::test]
+    async fn default_write_fenced_delegates_to_write() {
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut session = NullSession {
+            writes: std::sync::Arc::clone(&writes),
+        };
+        let commit = SinkCommit {
+            next: Offset(12),
+            seq: 4,
+            epoch: 7,
+        };
+        let delivery = Delivery {
+            pipeline: "p",
+            partition: 3,
+            epoch: 7,
+            offsets: &[10, 11],
+            fence: &AlwaysValid,
+        };
+        let outcome = session.write_fenced(&two(), delivery, commit).await;
+        assert_eq!(outcome, TxnOutcome::Committed);
+        assert_eq!(*writes.lock().unwrap(), vec![(2, commit)]);
+    }
+
+    #[test]
+    fn always_valid_fence_is_valid() {
+        assert!(AlwaysValid.is_valid());
+        let fence: &dyn DeliveryFence = &AlwaysValid;
+        assert!(fence.is_valid());
+    }
+
+    #[tokio::test]
+    async fn lease_guard_is_a_delivery_fence() {
+        use crate::cluster::{GuardClock, LeaseGuard, LeaseName, ManualClock};
+        let clock = std::sync::Arc::new(ManualClock::new());
+        let deadline = clock.now() + std::time::Duration::from_secs(5);
+        let name = LeaseName::Partition {
+            pipeline: "p".into(),
+            partition: 0,
+        };
+        let (_control, guard) = LeaseGuard::issue(name, 9, deadline, clock.clone());
+        let fence: &dyn DeliveryFence = &guard;
+        assert!(fence.is_valid());
+        clock.advance(std::time::Duration::from_secs(5));
+        assert!(!fence.is_valid());
+    }
+
+    #[test]
+    fn delivery_is_copy_and_debug_shows_context() {
+        let delivery = Delivery {
+            pipeline: "p",
+            partition: 2,
+            epoch: 5,
+            offsets: &[1, 2, 3],
+            fence: &AlwaysValid,
+        };
+        let copy = delivery;
+        assert_eq!(
+            (copy.partition, copy.epoch, copy.offsets),
+            (2, 5, &[1, 2, 3][..])
+        );
+        let debug = format!("{delivery:?}");
+        assert!(
+            debug.contains("pipeline: \"p\"")
+                && debug.contains("partition: 2")
+                && debug.contains("epoch: 5"),
+            "{debug}"
+        );
+        assert!(debug.contains("valid: true"), "{debug}");
+    }
+
+    #[test]
+    fn fencing_of_a_change_and_its_headers() {
+        let delivery = Delivery {
+            pipeline: "hooks",
+            partition: 3,
+            epoch: 9,
+            offsets: &[40, 41],
+            fence: &AlwaysValid,
+        };
+        let f = delivery.fencing(1);
+        assert_eq!(
+            f,
+            Fencing {
+                pipeline: "hooks",
+                partition: 3,
+                epoch: 9,
+                offset: Some(41),
+            }
+        );
+        assert_eq!(
+            delivery.fencing(2).offset,
+            None,
+            "a missing offset is omitted"
+        );
+        assert_eq!(
+            f.headers(),
+            [
+                ("walle-pipeline", "hooks".to_owned()),
+                ("walle-partition", "3".to_owned()),
+                ("walle-epoch", "9".to_owned()),
+            ]
+        );
     }
 
     #[test]

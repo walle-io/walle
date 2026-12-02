@@ -10,7 +10,10 @@ repository.workspace = true
 [dependencies]
 async-trait.workspace = true
 blake3.workspace = true
-reqwest.workspace = true
+bytes.workspace = true
+futures.workspace = true
+# `stream`: the fenced request body (`Body::wrap_stream`).
+reqwest = { workspace = true, features = ["stream"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -19,10 +22,12 @@ walle-core.workspace = true
 walle-telemetry.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+tokio-util.workspace = true
 tracing.workspace = true
 walle-telemetry = { workspace = true, features = ["testing"] }
 walle-testkit.workspace = true
+walle-worker.workspace = true
 wiremock.workspace = true
 
 [lints]

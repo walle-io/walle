@@ -48,11 +48,22 @@ See [Scaling out](/walle/concepts/scaling/).
   every change is still written to the one system DB: its write rate is the ceiling.
 - **Parallelism per pipeline is `log.partitions`.** Workers beyond it stand by. The partition
   count cannot be changed once the log exists, so choose it with headroom.
-- **A reordering window remains under `at_least_once`.** A holder that stalls or is cut off with a
-  sink request already sent can have it land after the new owner delivered newer changes of the
-  same key. walle fences everything it writes itself, but cannot bound what the sink does with a
-  request in flight. `exactly_once` is fenced at the sink and has no such window. The chaos test
-  did not observe it.
+- **A stale duplicate can arrive under `at_least_once` in distributed mode.** If a
+  worker freezes or is cut off for longer than `lease_ttl - safety_margin` while it is writing a
+  delivery, another worker takes over its partitions and redelivers from the last committed
+  offset. When the frozen worker resumes, it can finish the delivery it had started. The receiver
+  then gets a stale copy of changes it has already received, after newer changes of the same keys.
+  walle commits and parks nothing after losing a partition, so the late copy is always a
+  duplicate: no change is lost or invented. But a receiver that applies deliveries in arrival
+  order can be left holding the older version of a key until that key changes again, or for good
+  if it never does. walle aborts a webhook request when it notices the loss before the request
+  is complete, and checks the lease before each Kafka or NATS produce; it cannot recall bytes
+  already handed to the HTTP stack or the client's buffers. A receiver that must keep exact
+  per-key order rejects stale deliveries by `walle-epoch` per (`walle-pipeline`,
+  `walle-partition`), or applies a change only if its `offset` is greater than the last one
+  applied for its (`walle-pipeline`, source, namespace, table, key) (see
+  [Per-key order and stale deliveries](/walle/concepts/delivery/#per-key-order-and-stale-deliveries)).
+  Single mode and `exactly_once` are not affected by this case.
 - **Failover costs up to a `lease_ttl` after a crash** (`lease_ttl + renew_interval`, 12 s with the
   defaults). A stalled or cut-off reader leader whose walsender still holds the slot is waited out
   for `wal_sender_timeout` (60 s by default) with `sources[].takeover_terminate: false`.

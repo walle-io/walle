@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value as Json, json};
 use walle_core::payload::{ChangeV1, hex};
-use walle_core::sink::{ErrorClass, Sink, SinkFactory};
+use walle_core::sink::{AlwaysValid, Delivery, ErrorClass, Sink, SinkFactory};
 use walle_core::{Change, Row, Value};
 use walle_sink_kafka::testing::{Received, create_topic, read_topic};
 use walle_sink_kafka::{
@@ -113,7 +113,7 @@ async fn record_shape() {
             .find(|r| r.header(HEADER_IDEMPOTENCY_KEY) == Some(idem.as_slice()))
             .expect("record of the change");
         assert_eq!(r.key, c.group_key().to_vec());
-        assert_eq!(r.value, serde_json::to_value(ChangeV1(c)).unwrap());
+        assert_eq!(r.value, serde_json::to_value(ChangeV1::new(c)).unwrap());
         let op = serde_json::to_value(c.op).unwrap();
         let expected: Vec<(String, Vec<u8>)> = [
             (HEADER_IDEMPOTENCY_KEY, idem.clone()),
@@ -127,6 +127,46 @@ async fn record_shape() {
         .map(|(k, v)| (k.to_owned(), v))
         .collect();
         assert_eq!(r.headers, expected);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn fenced_record_shape_carries_pipeline_partition_epoch_and_offset() {
+    let kafka = container_with_topic("fenced-shape").await;
+    let sink = sink(&kafka.bootstrap(), "fenced-shape", json!({}));
+    let batch = sample_changes();
+    let offsets: Vec<u64> = (0..batch.len() as u64).map(|i| 100 + i).collect();
+    let delivery = Delivery {
+        pipeline: "p",
+        partition: 2,
+        epoch: 7,
+        offsets: &offsets,
+        fence: &AlwaysValid,
+    };
+    assert_all_ok(&sink.deliver_fenced(&batch, delivery).await);
+
+    let records = read_topic(
+        &kafka.bootstrap(),
+        "fenced-shape",
+        batch.len(),
+        READ_TIMEOUT,
+    )
+    .await;
+    assert_eq!(records.len(), batch.len());
+    for (c, offset) in batch.iter().zip(&offsets) {
+        let idem = idempotency_hex(c);
+        let r = records
+            .iter()
+            .find(|r| r.header(HEADER_IDEMPOTENCY_KEY) == Some(idem.as_slice()))
+            .expect("record of the change");
+        assert_eq!(
+            r.value,
+            serde_json::to_value(ChangeV1::with_offset(c, Some(*offset))).unwrap()
+        );
+        assert_eq!(r.header("walle-pipeline"), Some(b"p".as_slice()));
+        assert_eq!(r.header("walle-partition"), Some(b"2".as_slice()));
+        assert_eq!(r.header("walle-epoch"), Some(b"7".as_slice()));
     }
 }
 
@@ -287,7 +327,7 @@ async fn every_codec_round_trips() {
         let records = read_topic(&kafka.bootstrap(), &topic, batch.len(), READ_TIMEOUT).await;
         assert_eq!(records.len(), batch.len(), "{codec}");
         for c in &batch {
-            let value = serde_json::to_value(ChangeV1(c)).unwrap();
+            let value = serde_json::to_value(ChangeV1::new(c)).unwrap();
             assert!(records.iter().any(|r| r.value == value), "{codec}: {c:?}");
         }
     }

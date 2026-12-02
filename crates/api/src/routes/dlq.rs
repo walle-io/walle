@@ -137,7 +137,7 @@ impl ParkedView {
     fn new(entry: Parked, data: bool) -> Result<Self, ApiError> {
         let change = match data {
             true => Some(
-                serde_json::to_value(ChangeV1(&entry.change)).map_err(|error| {
+                serde_json::to_value(ChangeV1::new(&entry.change)).map_err(|error| {
                     tracing::error!(%error, id = entry.id, "cannot encode a parked change");
                     ApiError::Internal
                 })?,

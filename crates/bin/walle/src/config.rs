@@ -741,7 +741,9 @@ impl MemoryBackpressureConfig {
 #[derive(Clone, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PipelineConfig {
-    /// Unique; also names the pipeline's consumer group of the log.
+    /// Unique; also names the pipeline's consumer group of the log. Sent in the `walle-pipeline`
+    /// header of every delivery, so it must not be empty or contain control characters (CR, LF,
+    /// tab, NUL, DEL); letters of any script and spaces are fine.
     pub id: String,
     /// Id of one of `sources`.
     pub source: String,
@@ -1398,6 +1400,16 @@ impl Config {
         for pipeline in &self.pipelines {
             if !pipeline_ids.insert(pipeline.id.as_str()) {
                 return invalid(format!("duplicate pipeline id {:?}", pipeline.id));
+            }
+            // Every delivery carries the id in the `walle-pipeline` header, so it must be a valid
+            // HTTP and NATS header value: no control characters (CR, LF, tab, NUL, DEL, ...).
+            // Non-ASCII letters and spaces are fine.
+            if pipeline.id.is_empty() || pipeline.id.chars().any(char::is_control) {
+                return invalid(format!(
+                    "pipeline id {:?}: must be non-empty and contain no control characters (it is \
+                     sent in the walle-pipeline header of every delivery)",
+                    pipeline.id
+                ));
             }
             if !source_ids.contains(pipeline.source.as_str()) {
                 return invalid(format!(
@@ -2580,6 +2592,29 @@ pipelines:
     fn zero_partitions_rejected() {
         let err = parse(&format!("{MINIMAL}log: {{ partitions: 0 }}\n")).unwrap_err();
         assert!(err.to_string().contains("partitions"), "{err}");
+    }
+
+    #[test]
+    fn pipeline_ids_must_be_valid_header_values() {
+        let with_id = |id: &str| MINIMAL.replace("id: p1", &format!("id: {id}"));
+        for bad in [
+            r#""a\nb""#,
+            r#""a\rb""#,
+            r#""a\tb""#,
+            r#""a\u0000b""#,
+            r#""a\u007fb""#,
+            r#""""#,
+        ] {
+            let err = parse(&with_id(bad)).unwrap_err().to_string();
+            assert!(
+                err.contains("pipeline id") && err.contains("control characters"),
+                "{bad}: {err}"
+            );
+        }
+        for good in ["commandes-é", r#""my orders""#, "注文", "p1"] {
+            let config = parse(&with_id(good)).unwrap_or_else(|e| panic!("{good}: {e}"));
+            assert!(!config.pipelines[0].id.is_empty());
+        }
     }
 
     #[test]

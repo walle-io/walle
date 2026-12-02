@@ -89,8 +89,8 @@ use walle_core::sink::{
 use walle_transform::OnTransformError;
 
 use super::{
-    FilteredCount, Interrupt, PartitionWorker, Plan, REASON_TRANSFORM_SKIPPED, Step, Wanted,
-    race_lost,
+    FilteredCount, Interrupt, PartitionWorker, Plan, REASON_TRANSFORM_SKIPPED, Retried, Step,
+    Wanted, fence_of, race_lost, raw_offsets,
 };
 use crate::recorder::Outcome;
 use crate::{SinkHandle, WorkerError};
@@ -575,6 +575,7 @@ impl PartitionWorker {
             let first_offset = runs[0][0].0.log_offset;
             let ids: Vec<ParkedId> = runs.iter().flatten().map(|(e, _)| e.id).collect();
             let changes: Vec<Change> = runs.iter().flatten().map(|(_, c)| c.clone()).collect();
+            let offsets: Vec<Offset> = runs.iter().flatten().map(|(e, _)| e.log_offset).collect();
             let commit = SinkCommit {
                 next: k,
                 seq: self.eos().committed.seq + 1,
@@ -584,7 +585,7 @@ impl PartitionWorker {
             self.eos().pending = true;
             self.begin_redelivery(commit.seq, &ids).await?;
             let started = Instant::now();
-            let outcome = self.write_txn(&changes, commit).await?;
+            let outcome = self.write_txn(&changes, &offsets, commit).await?;
             self.recorder.phase("deliver", started.elapsed());
             match outcome {
                 TxnOutcome::Committed => {
@@ -706,7 +707,11 @@ impl PartitionWorker {
         runs: Vec<Vec<Parked>>,
         resolved: Vec<Change>,
     ) -> Result<(Vec<Vec<Redelivery>>, bool), Interrupt> {
-        let (plans, sent, _keys) = self.plan_retry(&runs, resolved);
+        let Retried {
+            plans,
+            changes: sent,
+            ..
+        } = self.plan_retry(&runs, resolved);
         let (mut plans, mut sent) = (plans.into_iter(), sent.into_iter());
         let now = (self.clock)();
         let mut filtered = FilteredCount::default();
@@ -1068,8 +1073,11 @@ impl PartitionWorker {
         let mut rejections = 0;
         let mut failures = 0;
         loop {
+            // `send` and `changes` stay aligned (a rejection splits both), so these are the log
+            // offsets of `changes`.
+            let offsets: Vec<Offset> = send.iter().map(|w| w.offset).collect();
             let started = Instant::now();
-            let outcome = self.write_txn(&changes, commit).await?;
+            let outcome = self.write_txn(&changes, &offsets, commit).await?;
             self.recorder.phase("deliver", started.elapsed());
             match outcome {
                 TxnOutcome::Committed => {
@@ -1160,12 +1168,14 @@ impl PartitionWorker {
         }
     }
 
-    /// One timed `write` of the session, in a `walle.deliver` span. Leased: checks the guard
-    /// first and races the write against its loss; either failing stops the partition at once
-    /// (`LeaseLost`), with the write's outcome left to the new owner's open.
+    /// One timed `write_fenced` of the session, in a `walle.deliver` span, with the batch's
+    /// delivery context (`offsets`: one per change; the epoch is `commit.epoch`). Leased: checks
+    /// the guard first and races the write against its loss; either failing stops the partition
+    /// at once (`LeaseLost`), with the write's outcome left to the new owner's open.
     async fn write_txn(
         &mut self,
         changes: &[Change],
+        offsets: &[Offset],
         commit: SinkCommit,
     ) -> Result<TxnOutcome, Interrupt> {
         debug_assert!(
@@ -1175,13 +1185,22 @@ impl PartitionWorker {
         self.check_guard()?;
         let span = self.deliver_span(changes);
         let guard = self.lease.guard.clone();
+        let offsets = raw_offsets(changes, offsets);
+        let pipeline = self.config.pipeline.clone();
+        let delivery = self.delivery(&pipeline, &offsets, fence_of(guard.as_ref()));
+        debug_assert_eq!(
+            delivery.epoch, commit.epoch,
+            "the commit carries this lease's epoch"
+        );
         let started = Instant::now();
         let session = self
             .eos()
             .session
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
-        let write = session.write(changes, commit).instrument(span);
+        let write = session
+            .write_fenced(changes, delivery, commit)
+            .instrument(span);
         let outcome = match &guard {
             None => Some(write.await),
             Some(guard) => race_lost(guard, write).await,

@@ -146,13 +146,20 @@ nothing else on any process stops.
 - `at_most_once`: a change committed but not yet delivered when the partition moves is lost, as
   the guarantee allows.
 
-**The residual.** Under `at_least_once`, a holder that stalls or is cut off with a sink request
-already sent can still have that request land after the new owner delivered newer changes of the
-same key. walle bounds what its own side does, but it cannot bound the sink's side, the same way
-a Kafka consumer group cannot. Receivers that need strict order across a failover should keep
-the highest version they have seen per key, or use `exactly_once`. The chaos test (seven runs with
-kills, stalls, joins and leaves, see [the design records](/walle/design/#the-design-records))
-never observed it.
+**The residual.** Under `at_least_once`, a worker that freezes or is cut off for longer than
+`lease_ttl - safety_margin` while it is writing a delivery can finish that write after another
+worker has taken over and delivered newer changes of the same keys. The receiver then gets one
+stale duplicate. Nothing is lost or invented, but a receiver that applies deliveries in arrival
+order can keep the older version of a key.
+
+walle narrows this. A webhook request is aborted mid-body when the lease is lost, and Kafka and
+NATS records are checked against the lease before each produce or publish. What is left is a
+request or record that was already handed to the HTTP stack or the client's buffers before the
+loss. To make per-key order exact, reject stale deliveries at the receiver: every delivery carries
+`walle-pipeline`, `walle-partition` and `walle-epoch` (the epoch is comparable only within one
+pipeline's partition) and every change an `offset`. See
+[Per-key order and stale deliveries](/walle/concepts/delivery/#per-key-order-and-stale-deliveries).
+`exactly_once` and single mode are not affected by this case.
 
 ## Seeing the cluster
 

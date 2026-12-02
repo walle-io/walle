@@ -10,7 +10,7 @@ use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::future_producer::OwnedDeliveryResult;
 use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord};
 use walle_core::Change;
-use walle_core::sink::{BatchOutcome, ErrorClass, SinkError};
+use walle_core::sink::{BatchOutcome, Delivery, ErrorClass, SinkError};
 
 use crate::record::{TopicTemplate, encode};
 use crate::sink::{WalleContext, classify};
@@ -20,6 +20,10 @@ const EARLIER_KEY_FAILED: &str = "not delivered: an earlier change of its key fa
 
 /// Reported for changes not enqueued because the local queue stayed full past the deadline.
 pub(crate) const QUEUE_FULL: &str = "kafka producer queue full";
+
+/// Reported for changes not produced because the delivery fence became invalid first.
+pub(crate) const FENCE_LOST: &str =
+    "not produced: the delivery fence is no longer valid (the partition lease was lost)";
 
 fn produce_error(topic: &str, e: &KafkaError) -> SinkError {
     SinkError {
@@ -61,12 +65,23 @@ impl InFlight {
 /// Produce every change of `batch` as one record and await every delivery report. A change waits
 /// at most `queue_full_timeout` for room in the local queue; after that it and the rest of the
 /// batch are `Retryable`.
+///
+/// With a `delivery`, every record carries `walle-pipeline`, `walle-partition`, `walle-epoch` and
+/// its offset, and `delivery.fence` is checked immediately before each record is handed to the
+/// producer. The first invalid answer stops the batch: that change and every later one are
+/// `Retryable` ([`FENCE_LOST`]) and were never produced; the changes before it keep their real
+/// outcomes.
+///
+/// Residual: a record already handed to librdkafka's queue before the fence turned invalid is not
+/// recalled. It can still be sent, also after the owner resumed or a new owner took over, so
+/// receivers must still reject by `walle-epoch` or deduplicate by `offset`.
 pub(crate) async fn produce_all(
     producer: &FutureProducer<WalleContext>,
     template: &TopicTemplate,
     batch: &[Change],
     traceparent: Option<&str>,
     queue_full_timeout: Duration,
+    delivery: Option<Delivery<'_>>,
 ) -> BatchOutcome {
     let mut outcomes: Vec<Option<Result<(), SinkError>>> = vec![None; batch.len()];
     let mut in_flight: VecDeque<InFlight> = VecDeque::new();
@@ -80,7 +95,8 @@ pub(crate) async fn produce_all(
             outcomes[index] = Some(Err(SinkError::retryable(EARLIER_KEY_FAILED)));
             continue;
         }
-        let encoded = match encode(template, change, traceparent) {
+        let fencing = delivery.map(|d| d.fencing(index));
+        let encoded = match encode(template, change, traceparent, fencing) {
             Ok(e) => e,
             Err(e) => {
                 outcomes[index] = Some(Err(e));
@@ -103,6 +119,14 @@ pub(crate) async fn produce_all(
             .headers(headers);
         let mut queue_full_since: Option<Instant> = None;
         loop {
+            if delivery.is_some_and(|d| !d.fence.is_valid()) {
+                for outcome in &mut outcomes[index..] {
+                    if outcome.is_none() {
+                        *outcome = Some(Err(SinkError::retryable(FENCE_LOST)));
+                    }
+                }
+                break 'changes;
+            }
             match producer.send_result(record) {
                 Ok(future) => {
                     in_flight.push_back(InFlight {
@@ -186,7 +210,125 @@ fn enforce_key_order(batch: &[Change], outcomes: BatchOutcome) -> BatchOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use walle_core::sink::{AlwaysValid, Delivery, DeliveryFence};
     use walle_testkit::change;
+
+    /// Valid for its first `valid` checks, invalid after; counts the checks.
+    struct FlipAfter {
+        valid: usize,
+        checks: AtomicUsize,
+    }
+
+    impl DeliveryFence for FlipAfter {
+        fn is_valid(&self) -> bool {
+            self.checks.fetch_add(1, Ordering::SeqCst) < self.valid
+        }
+    }
+
+    /// A producer with no broker: records queue and time out after 200 ms.
+    fn offline_producer() -> crate::sink::Producer {
+        let mut props = std::collections::BTreeMap::new();
+        props.insert("bootstrap.servers".to_owned(), "127.0.0.1:1".to_owned());
+        props.insert("message.timeout.ms".to_owned(), "200".to_owned());
+        crate::sink::build_producer(&props).unwrap()
+    }
+
+    fn distinct_keys(n: u64) -> Vec<Change> {
+        (1..=n).map(|i| change("main", i, i as i64)).collect()
+    }
+
+    #[tokio::test]
+    async fn fence_lost_midway_stops_producing_the_rest() {
+        let producer = offline_producer();
+        let template = TopicTemplate::parse("cdc").unwrap();
+        let batch = distinct_keys(5);
+        let fence = FlipAfter {
+            valid: 2,
+            checks: AtomicUsize::new(0),
+        };
+        let delivery = Delivery {
+            pipeline: "p",
+            partition: 1,
+            epoch: 4,
+            offsets: &[10, 11, 12, 13, 14],
+            fence: &fence,
+        };
+        let outcome = produce_all(
+            &producer,
+            &template,
+            &batch,
+            None,
+            Duration::from_secs(1),
+            Some(delivery),
+        )
+        .await;
+        assert_eq!(outcome.len(), 5);
+        // The two produced changes keep their real outcome (no broker: timed out).
+        for o in &outcome[..2] {
+            let e = o.as_ref().unwrap_err();
+            assert!(e.message.contains("kafka produce to"), "{}", e.message);
+        }
+        // The rest were never handed to the producer.
+        for o in &outcome[2..] {
+            assert_eq!(o, &Err(SinkError::retryable(FENCE_LOST)));
+        }
+        // Checked once per record, and not again after the first invalid answer.
+        assert_eq!(fence.checks.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn invalid_fence_produces_nothing() {
+        let producer = offline_producer();
+        let template = TopicTemplate::parse("cdc").unwrap();
+        let batch = distinct_keys(3);
+        let fence = FlipAfter {
+            valid: 0,
+            checks: AtomicUsize::new(0),
+        };
+        let delivery = Delivery {
+            pipeline: "p",
+            partition: 0,
+            epoch: 1,
+            offsets: &[],
+            fence: &fence,
+        };
+        let outcome = produce_all(
+            &producer,
+            &template,
+            &batch,
+            None,
+            Duration::from_secs(1),
+            Some(delivery),
+        )
+        .await;
+        assert_eq!(outcome, vec![Err(SinkError::retryable(FENCE_LOST)); 3]);
+        assert_eq!(rdkafka::producer::Producer::in_flight_count(&producer), 0);
+    }
+
+    #[tokio::test]
+    async fn short_offsets_never_panic() {
+        let producer = offline_producer();
+        let template = TopicTemplate::parse("cdc").unwrap();
+        let batch = distinct_keys(3);
+        let delivery = Delivery {
+            pipeline: "p",
+            partition: 0,
+            epoch: 1,
+            offsets: &[7],
+            fence: &AlwaysValid,
+        };
+        let outcome = produce_all(
+            &producer,
+            &template,
+            &batch,
+            None,
+            Duration::from_secs(1),
+            Some(delivery),
+        )
+        .await;
+        assert_eq!(outcome.len(), 3);
+    }
 
     #[test]
     fn canceled_delivery_is_retryable() {

@@ -42,6 +42,7 @@ The body is payload v1:
       },
       "changed": ["name"],
       "position": "...",
+      "offset": 1042,
       "txn": { "...": "..." },
       "origin": { "kind": "stream" },
       "message": null
@@ -65,6 +66,12 @@ from the table's schema at `schema_version`, as recorded by the reader (see `wal
 change written before schemas were recorded (`schema_version` 0) is still delivered, with
 positional names `"1"`, `"2"`, ... and a warning logged once per table.
 
+`offset` is the change's position in the log of its partition. It is there on every delivery from a
+worker (the normal case), and it is the key for "apply only if greater" at the receiver, see
+[Per-key order and stale deliveries](/walle/concepts/delivery/#per-key-order-and-stale-deliveries).
+It is an additive field of payload v1. Payload v1 grows only by adding fields: a consumer must
+ignore fields it does not know.
+
 The [stdout sink](/walle/sinks/stdout/) prints the same change objects, and the
 [Kafka](/walle/sinks/kafka/) and [NATS](/walle/sinks/nats/) sinks send them as record values.
 
@@ -75,6 +82,43 @@ The [stdout sink](/walle/sinks/stdout/) prints the same change objects, and the
   batch, which is retried under `on_failure` (see [Delivery](/walle/concepts/delivery/)); under
   `at_most_once` any failure drops the whole batch.
 
+## Request headers
+
+Besides `content-type: application/json` and `idempotency-key`, every request carries:
+
+| header            | value                                                                           |
+| ----------------- | ------------------------------------------------------------------------------- |
+| `walle-pipeline`  | the id of the pipeline delivering                                               |
+| `walle-partition` | the log partition the batch comes from                                          |
+| `walle-epoch`     | the delivering owner's lease epoch; it only rises per partition of the pipeline |
+| `traceparent`     | W3C trace context; only when the delivery is traced                             |
+
+A receiver that keeps the highest `walle-epoch` per (`walle-pipeline`, `walle-partition`) and
+rejects a lower one (HTTP 409 is the right answer) drops every stale delivery of a worker that
+came back after a takeover. Epochs of different pipelines are unrelated, so a receiver several
+pipelines post to must include `walle-pipeline` in the key. See
+[Per-key order and stale deliveries](/walle/concepts/delivery/#per-key-order-and-stale-deliveries).
+Single mode sends the same headers, with the process's own epoch; it is not affected by stale
+deliveries.
+
+`walle-` is a reserved prefix, and walle also sets `idempotency-key`, `traceparent`,
+`content-type`, `content-length`, `transfer-encoding`, `host` and `connection`. A header in
+`config.headers` with one of these names stops walle at startup. A route header with one of them
+fails the batch with a fatal delivery error (see [Routing](#routing)).
+
+## Lease loss during a request
+
+In distributed mode walle checks the partition's lease before every 64 KiB of the request body.
+The request has an explicit `Content-Length`. If the lease is lost before the body is complete,
+walle aborts the request and closes the connection: the receiver gets fewer bytes than announced
+and never sees a complete request. The batch is retried by whoever owns the partition now. A body
+of at most 64 KiB is one chunk: the lease is checked once, before it is sent.
+
+The residual is a request whose last chunk was handed to the HTTP stack before the loss. The stack
+buffers at most about 448 KiB, and the kernel's send and receive buffers come on top, so a small
+batch can still arrive late, after the new owner's deliveries. That copy is a duplicate, never a
+loss. The headers and `offset` above let the receiver drop it.
+
 ## Routing
 
 A pipeline's `route` can set two fields (see [Filtering and routing](/walle/concepts/routing/#route)):
@@ -83,7 +127,9 @@ A pipeline's `route` can set two fields (see [Filtering and routing](/walle/conc
   `#`, `\`, or `.`/`..` segments (also percent-encoded) and must stay under the base path, else
   the change fails with a fatal delivery error.
 - `headers`: merged over the configured headers (a route header replaces a configured one of the
-  same name); `idempotency-key`, `traceparent` and `content-type` are rejected.
+  same name); any name starting with `walle-`, `idempotency-key`, `traceparent`, `content-type`,
+  `content-length`, `transfer-encoding`, `host` and `connection` are rejected: the change fails
+  with a fatal delivery error. The same names in `config.headers` stop walle at startup.
 
 The webhook always POSTs; the method cannot be routed. A batch whose changes route differently is
 split into consecutive runs of equal route, posted in order as separate requests. A failed run

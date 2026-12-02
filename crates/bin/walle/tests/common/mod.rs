@@ -79,6 +79,8 @@ pub struct Element {
     pub after: Option<Ordered>,
     pub changed: Option<Vec<String>>,
     pub position: walle_core::Position,
+    /// The change's log offset in its partition (fenced deliveries; plan 12a-F).
+    pub offset: Option<u64>,
     pub txn: Option<walle_core::Txn>,
     pub origin: walle_core::Origin,
     pub message: Option<walle_core::LogicalMessage>,
@@ -767,6 +769,284 @@ pub fn check_exactly_once_order(
         }
     }
     Ok(())
+}
+
+/// One webhook request as it arrived at a receiver (before any fencing): when, from which
+/// process, its fencing headers (`walle-partition`, `walle-epoch`) and the `(key, version)` of
+/// its changes, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arrival {
+    /// Since the test started.
+    pub at: Duration,
+    /// Which process (incarnation) sent it.
+    pub sender: String,
+    /// The fencing headers (`walle-pipeline`, `walle-partition`, `walle-epoch`); an epoch is
+    /// comparable only within one (pipeline, partition).
+    pub pipeline: Option<String>,
+    pub partition: Option<u32>,
+    pub epoch: Option<u64>,
+    pub versions: Vec<(i64, i64)>,
+}
+
+impl Arrival {
+    /// `at`, `sender`, `pipeline`, `partition` and `epoch` as text, for failure messages.
+    pub fn describe(&self) -> String {
+        format!(
+            "{:.2}s {} pipeline {:?} partition {:?} epoch {:?}",
+            self.at.as_secs_f64(),
+            self.sender,
+            self.pipeline,
+            self.partition,
+            self.epoch
+        )
+    }
+
+    /// The fencing scope (pipeline, partition) and the epoch, when all three headers were sent.
+    pub fn fencing(&self) -> Option<((&str, u32), u64)> {
+        Some(((self.pipeline.as_deref()?, self.partition?), self.epoch?))
+    }
+}
+
+/// What a delivery that is not the next step of its key's run is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutOfRun {
+    /// A version already delivered for its key, sent with an epoch lower than the highest its
+    /// partition had shown by then: a stale owner's late copy (what a fencing receiver rejects).
+    StaleDuplicate,
+    /// Breaks decision D10's rule and is not a stale duplicate: an ordering bug.
+    Genuine,
+}
+
+/// One classified delivery of [`classify_out_of_run`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Classified {
+    pub kind: OutOfRun,
+    /// Index of its request in the arrivals.
+    pub arrival: usize,
+    pub key: i64,
+    pub version: i64,
+    /// The key's run before it: its last in-run version and the highest version (stale
+    /// duplicates set aside).
+    pub previous: Option<i64>,
+    pub highest: i64,
+    /// The highest epoch its (pipeline, partition) had shown before its request.
+    pub partition_epoch: Option<u64>,
+}
+
+impl Classified {
+    /// One line for a failure message or the summary.
+    pub fn describe(&self, arrivals: &[Arrival]) -> String {
+        format!(
+            "{:?}: key {} v{} after v{:?} (highest {}) from {} (partition's highest epoch {:?})",
+            self.kind,
+            self.key,
+            self.version,
+            self.previous,
+            self.highest,
+            arrivals[self.arrival].describe(),
+            self.partition_epoch
+        )
+    }
+}
+
+/// Classifies every delivery of a receiver that does not fence (`arrivals` in arrival order,
+/// every version of the first run starting at `first`) that is not the next step of decision
+/// D10's per-key run (see [`check_at_least_once_order`]).
+///
+/// A delivery of a version already delivered for its key, in a request whose `walle-epoch` is
+/// lower than the highest its (`walle-pipeline`, `walle-partition`) had shown before it, is a
+/// [`OutOfRun::StaleDuplicate`] and is set aside: it does not move its key's run. (Checked first,
+/// because a stale copy can fit D10 as a replay and break the run of the owner's next delivery
+/// instead: v370 of an older epoch after v410, then v411.) Every other delivery that breaks D10's
+/// rule is [`OutOfRun::Genuine`]. Requests without all three fencing headers are never stale.
+pub fn classify_out_of_run(arrivals: &[Arrival], first: i64) -> Vec<Classified> {
+    let mut partition_epoch: HashMap<(String, u32), u64> = HashMap::new();
+    // Per key: every version delivered, the last in-run version, the highest version.
+    let mut delivered: HashMap<i64, HashSet<i64>> = HashMap::new();
+    let mut runs: HashMap<i64, (Option<i64>, i64)> = HashMap::new();
+    let mut found = Vec::new();
+    for (index, arrival) in arrivals.iter().enumerate() {
+        let fencing = arrival.fencing();
+        let highest_epoch = fencing.and_then(|((pipeline, partition), _)| {
+            partition_epoch
+                .get(&(pipeline.to_owned(), partition))
+                .copied()
+        });
+        let stale = matches!(
+            (fencing, highest_epoch),
+            (Some((_, epoch)), Some(highest)) if epoch < highest
+        );
+        for (key, version) in arrival.versions.iter().copied() {
+            let seen = delivered.entry(key).or_default();
+            let (previous, highest) = runs.entry(key).or_insert((None, first - 1));
+            let classified = |kind| Classified {
+                kind,
+                arrival: index,
+                key,
+                version,
+                previous: *previous,
+                highest: *highest,
+                partition_epoch: highest_epoch,
+            };
+            if stale && seen.contains(&version) {
+                found.push(classified(OutOfRun::StaleDuplicate));
+                continue;
+            }
+            let in_run = match *previous {
+                None => version == first,
+                Some(p) => version == p + 1 || (version <= *highest && version >= first),
+            };
+            if !in_run {
+                found.push(classified(OutOfRun::Genuine));
+            }
+            seen.insert(version);
+            *previous = Some(version);
+            *highest = (*highest).max(version);
+        }
+        if let Some(((pipeline, partition), epoch)) = fencing {
+            let entry = partition_epoch
+                .entry((pipeline.to_owned(), partition))
+                .or_insert(epoch);
+            *entry = (*entry).max(epoch);
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod stale_classification {
+    use std::time::Duration;
+
+    use super::{Arrival, OutOfRun, classify_out_of_run};
+
+    /// A request for key 7 on pipeline `hooks`, partition 3 from `sender` with `epoch`.
+    fn req(sender: &str, epoch: u64, versions: impl IntoIterator<Item = i64>) -> Arrival {
+        Arrival {
+            at: Duration::ZERO,
+            sender: sender.to_owned(),
+            pipeline: Some("hooks".to_owned()),
+            partition: Some(3),
+            epoch: Some(epoch),
+            versions: versions.into_iter().map(|v| (7, v)).collect(),
+        }
+    }
+
+    fn kinds(arrivals: &[Arrival]) -> Vec<(OutOfRun, i64, usize)> {
+        classify_out_of_run(arrivals, 0)
+            .into_iter()
+            .map(|c| (c.kind, c.version, c.arrival))
+            .collect()
+    }
+
+    #[test]
+    fn in_order_and_replays_are_not_out_of_run() {
+        let arrivals = [
+            req("w1", 1, 0..=5),
+            // A retry of the same owner and a takeover replaying from the committed offset.
+            req("w1", 1, 4..=6),
+            req("w2", 2, 3..=9),
+        ];
+        assert_eq!(kinds(&arrivals), []);
+    }
+
+    #[test]
+    fn an_older_epochs_late_copy_is_a_stale_duplicate() {
+        // CI run 46774154053: worker-5.1 (epoch 1) stalled mid-request; worker-1.1 (epoch 2)
+        // replayed v370..v410; worker-5.1's v370 arrived on SIGCONT; then worker-1.1's v411.
+        let arrivals = [
+            req("worker-5.1", 1, 0..=369),
+            req("worker-1.1", 2, 370..=410),
+            req("worker-5.1", 1, [370]),
+            req("worker-1.1", 2, [411, 412]),
+        ];
+        assert_eq!(kinds(&arrivals), [(OutOfRun::StaleDuplicate, 370, 2)]);
+        // Plain D10 over the same arrivals blames v411.
+        let flat: Vec<(i64, i64)> = arrivals.iter().flat_map(|a| a.versions.clone()).collect();
+        let last = std::collections::BTreeMap::from([(7, 412)]);
+        assert!(super::check_at_least_once_order(&flat, 0, &last).is_err());
+    }
+
+    #[test]
+    fn a_reorder_from_the_current_epoch_is_genuine() {
+        // The same arrivals, but the late v370 carries the current epoch: not a stale owner's
+        // copy, so the run it starts is real and v411 breaks it.
+        let arrivals = [
+            req("worker-5.1", 1, 0..=369),
+            req("worker-1.1", 2, 370..=410),
+            req("worker-1.1", 2, [370]),
+            req("worker-1.1", 2, [411, 412]),
+        ];
+        assert_eq!(kinds(&arrivals), [(OutOfRun::Genuine, 411, 3)]);
+        // Within one request of the current owner.
+        let arrivals = [req("w1", 1, [0, 1, 2]), req("w1", 1, [4, 3])];
+        assert_eq!(kinds(&arrivals), [(OutOfRun::Genuine, 4, 1)]);
+    }
+
+    #[test]
+    fn a_skip_is_genuine() {
+        let arrivals = [req("w1", 1, [0, 1]), req("w1", 1, [3, 4])];
+        assert_eq!(kinds(&arrivals), [(OutOfRun::Genuine, 3, 1)]);
+        let arrivals = [req("w1", 1, [1, 2])];
+        assert_eq!(
+            kinds(&arrivals),
+            [(OutOfRun::Genuine, 1, 0)],
+            "the first run starts at the first version"
+        );
+    }
+
+    #[test]
+    fn an_older_epochs_new_version_is_not_a_duplicate() {
+        // A lower epoch sending a version never delivered and skipping ahead: genuine.
+        let arrivals = [req("w1", 1, 0..=3), req("w2", 2, 4..=5), req("w1", 1, [8])];
+        assert_eq!(kinds(&arrivals), [(OutOfRun::Genuine, 8, 2)]);
+    }
+
+    #[test]
+    fn epochs_are_per_partition_and_need_both_headers() {
+        let mut other = req("w9", 5, 0..=2);
+        other.versions = vec![(8, 0), (8, 1), (8, 2)];
+        other.partition = Some(4);
+        let mut headless = req("w1", 1, [2]);
+        headless.epoch = None;
+        let arrivals = [
+            // Partition 4's epoch 5 does not make partition 3's epoch 1 stale.
+            other,
+            req("w1", 1, 0..=4),
+            req("w2", 2, 2..=5),
+            // No epoch: never stale, so v2 after v5 starts a replay run that v9 breaks.
+            headless,
+            req("w2", 2, [9]),
+        ];
+        assert_eq!(kinds(&arrivals), [(OutOfRun::Genuine, 9, 4)]);
+    }
+
+    #[test]
+    fn epochs_are_per_pipeline() {
+        // Another pipeline's partition 3 at epoch 5 does not make `hooks`' partition 3 at epoch 1
+        // stale: partition leases, and so epochs, are per pipeline.
+        let mut other = req("w9", 5, 0..=2);
+        other.versions = vec![(8, 0), (8, 1), (8, 2)];
+        other.pipeline = Some("eos".to_owned());
+        let mut no_pipeline = req("w1", 1, [2]);
+        no_pipeline.pipeline = None;
+        let arrivals = [
+            other,
+            req("w1", 1, 0..=4),
+            req("w2", 2, 2..=5),
+            // No pipeline header: never stale, so v2 after v5 starts a replay run that v9 breaks.
+            no_pipeline,
+            req("w2", 2, [9]),
+        ];
+        assert_eq!(kinds(&arrivals), [(OutOfRun::Genuine, 9, 4)]);
+        // With the pipeline it is a stale duplicate.
+        let arrivals = [
+            req("w1", 1, 0..=4),
+            req("w2", 2, 2..=5),
+            req("w1", 1, [2]),
+            req("w2", 2, [6]),
+        ];
+        assert_eq!(kinds(&arrivals), [(OutOfRun::StaleDuplicate, 2, 2)]);
+    }
 }
 
 #[cfg(test)]

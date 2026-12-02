@@ -86,6 +86,66 @@ Every deleted change leaves a tombstone (no payload) in `walle.discarded`; the
 Parked changes are not part of the internal log and keep these limits of their own. The log
 itself is bounded separately, by [retention and backlog limits](/walle/concepts/retention/).
 
+## Per-key order and stale deliveries
+
+Under `at_least_once` a receiver sees every change of a key in order, with replays: after a
+failure, a retry or a restart, a change can come again. In distributed mode there is one more
+case. If a worker freezes or is cut off for longer than `lease_ttl - safety_margin` while it is
+writing a delivery, another worker takes over its partitions and redelivers from the last
+committed offset. When the frozen worker resumes, it can still finish the write it had started.
+The receiver then gets a stale copy of changes it already has, after newer changes of the same
+keys.
+
+walle commits and parks nothing after it loses a partition, so a stale copy is always a duplicate:
+no change is lost and none is invented. But a receiver that applies deliveries in arrival order
+can keep the older version of a key until that key changes again, or for good if it never does.
+
+What walle does about it:
+
+- **Webhook**: walle checks the partition's lease before every 64 KiB of the request body, and
+  the request has an explicit `Content-Length`. A request cut off by a lost lease is shorter than
+  it announced, so the receiver never sees a complete request. The residual is a request whose last
+  chunk was already handed to the HTTP stack before the loss: it can still complete late. The HTTP
+  stack buffers at most about 448 KiB, and the kernel's send and receive buffers add to that.
+- **Kafka and NATS, `at_least_once`**: walle checks the lease before each record is produced or
+  published. Records already in the client's buffers before the loss (librdkafka, async-nats) can
+  still be flushed after a resume.
+- **`exactly_once`** is not affected: the sink fences the stale writer.
+- **Single mode** is not affected by the stale-duplicate case: one process owns every partition.
+  It still gets what this section adds: the `walle-pipeline`, `walle-partition` and `walle-epoch`
+  headers (the epoch is the process's own), each change's `offset`, a webhook body streamed with
+  an explicit `Content-Length`, and webhook config headers that walle sets (`walle-*` and the
+  others listed under [Routing](/walle/sinks/webhook/#routing)) rejected at startup.
+
+### Make order exact at the receiver
+
+Every delivery carries its pipeline, its partition and the owner's epoch, and every change carries
+its log offset. Partition leases are per pipeline, so the epoch rises with every takeover of one
+pipeline's partition: a stale delivery always has a lower epoch than the one that replaced it, but
+epochs of different pipelines (or partitions) are unrelated. Use one of these:
+
+- **Reject by epoch.** Keep the highest `walle-epoch` seen per (`walle-pipeline`,
+  `walle-partition`). Reject a delivery whose epoch is lower, with HTTP 409 for a webhook. This
+  drops every stale delivery. Keyed by partition alone, it would reject genuine deliveries of a
+  second pipeline posting to the same receiver.
+- **Apply by offset.** Keep, per (`walle-pipeline`, key), the `offset` of the last change applied,
+  where the key is the change's `source_id`, `namespace`, `table` and primary `key`. Apply a change
+  only if its `offset` is greater. The offset is the change's position in the log of its partition
+  (from payload v1); every source writes to the same partitions and every pipeline reads them, so
+  the offset alone is not unique to a key, and the same offset reaches every pipeline. This also
+  makes ordinary `at_least_once` replays harmless.
+
+| sink        | pipeline                        | partition                        | epoch                        | offset                                |
+| ----------- | ------------------------------- | -------------------------------- | ---------------------------- | ------------------------------------- |
+| webhook     | `walle-pipeline` request header | `walle-partition` request header | `walle-epoch` request header | `offset` of each element of `changes` |
+| Kafka, NATS | `walle-pipeline` record header  | `walle-partition` record header  | `walle-epoch` record header  | `offset` in the value                 |
+
+A 409 does not hurt walle. The stale owner treats it as a fatal error but cannot park the change,
+because its lease is gone, so nothing changes. The new owner never sees the 409 from a receiver
+scoped this way: its epoch is the highest for its (pipeline, partition). See
+[Scaling out](/walle/concepts/scaling/#delivery-guarantees-across-a-handover) and
+[Known limitations](/walle/limitations/#distributed-mode).
+
 ## Values and checks
 
 Durations take `500ms`, `1s`, `10m`, `7d`; sizes take plain bytes or `64KiB`, `256MiB`.

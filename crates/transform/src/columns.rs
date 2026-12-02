@@ -368,7 +368,7 @@ mod tests {
     }
 
     fn v1(c: &Change) -> serde_json::Value {
-        serde_json::to_value(ChangeV1(c)).unwrap()
+        serde_json::to_value(ChangeV1::new(c)).unwrap()
     }
 
     #[test]

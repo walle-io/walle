@@ -89,7 +89,9 @@ use walle_core::parking::{
 };
 use walle_core::retention::{Discard as LogDiscard, DiscardKind, LogRetention};
 use walle_core::schema::SchemaError;
-use walle_core::sink::{BatchOutcome, DeliveryGuarantee, ErrorClass, SinkError};
+use walle_core::sink::{
+    AlwaysValid, BatchOutcome, Delivery, DeliveryFence, DeliveryGuarantee, ErrorClass, SinkError,
+};
 use walle_telemetry::trace::deliver_span;
 use walle_transform::{FilterReason, OnTransformError, Runner, TransformError, Verdict};
 
@@ -246,6 +248,15 @@ enum Plan {
 /// A batch of wanted changes, resolved and transformed: one [`Plan`] per change in log order, and
 /// the changes to send (in log order, with their group keys and log offsets).
 struct Prepared {
+    plans: Vec<Plan>,
+    changes: Vec<Change>,
+    keys: Vec<Bytes>,
+    offsets: Vec<Offset>,
+}
+
+/// The retry path's plan of its due entries, one [`Plan`] per entry in order, and the changes to
+/// send (transformed, in order, with their group keys and log offsets).
+struct Retried {
     plans: Vec<Plan>,
     changes: Vec<Change>,
     keys: Vec<Bytes>,
@@ -615,10 +626,9 @@ impl PartitionWorker {
                 self.config.max_batch,
             )
             .await?;
-        let Some(first) = runs.first().and_then(|run| run.first()) else {
+        if runs.first().and_then(|run| run.first()).is_none() {
             return Ok(false);
-        };
-        let first_offset = first.log_offset;
+        }
         self.log
             .commit(&self.config.group, self.lease()?, self.partition, committed)
             .await?;
@@ -626,19 +636,23 @@ impl PartitionWorker {
         let mut changes: Vec<Change> = due.iter().map(|e| e.change.clone()).collect();
         self.schemas.resolve(&mut changes).await?;
         // R4: parked entries hold the change as read, so the current transform decides now.
-        let (plans, changes, keys) = if self.config.transform.is_identity() {
+        let (plans, changes, keys, offsets) = if self.config.transform.is_identity() {
             let keys: Vec<Bytes> = due.iter().map(|e| e.group_key.clone()).collect();
-            (None, changes, keys)
+            let offsets: Vec<Offset> = due.iter().map(|e| e.log_offset).collect();
+            (None, changes, keys, offsets)
         } else {
-            let (plans, changes, keys) = self.plan_retry(&runs, changes);
-            (Some(plans), changes, keys)
+            let Retried {
+                plans,
+                changes,
+                keys,
+                offsets,
+            } = self.plan_retry(&runs, changes);
+            (Some(plans), changes, keys, offsets)
         };
         let mut outcome = if changes.is_empty() {
             Vec::new().into_iter()
         } else {
-            self.deliver(&changes, &keys, first_offset)
-                .await?
-                .into_iter()
+            self.deliver(&changes, &keys, &offsets).await?.into_iter()
         };
         let mut plans = plans.map(Vec::into_iter);
 
@@ -717,19 +731,16 @@ impl PartitionWorker {
     }
 
     /// Retry path, non-identity transform: the plan of each due entry (`changes`, resolved, one
-    /// per entry of `runs` in order) and the transformed changes to send with their group keys.
+    /// per entry of `runs` in order) and the transformed changes to send with their group keys
+    /// and log offsets.
     /// Per run, in order: a `Failed` entry whose pipeline parks it dead stops the run there (its
     /// later entries are [`Plan::Hold`], untouched this tick), so nothing of the key is sent past
     /// it.
-    fn plan_retry(
-        &mut self,
-        runs: &[Vec<Parked>],
-        changes: Vec<Change>,
-    ) -> (Vec<Plan>, Vec<Change>, Vec<Bytes>) {
+    fn plan_retry(&mut self, runs: &[Vec<Parked>], changes: Vec<Change>) -> Retried {
         let dead = self.config.transform.on_transform_error() == OnTransformError::Dead;
         let mut verdicts = self.transform(changes).into_iter();
         let mut plans = Vec::with_capacity(verdicts.len());
-        let (mut send, mut keys) = (Vec::new(), Vec::new());
+        let (mut send, mut keys, mut offsets) = (Vec::new(), Vec::new(), Vec::new());
         for run in runs {
             let mut stopped = false;
             for entry in run {
@@ -744,12 +755,18 @@ impl PartitionWorker {
                     Verdict::Deliver(change) => {
                         send.push(change);
                         keys.push(entry.group_key.clone());
+                        offsets.push(entry.log_offset);
                         Plan::Send
                     }
                 });
             }
         }
-        (plans, send, keys)
+        Retried {
+            plans,
+            changes: send,
+            keys,
+            offsets,
+        }
     }
 
     /// Retry path: act on a due entry the transform kept from the sink. `Filtered` is removed
@@ -873,10 +890,10 @@ impl PartitionWorker {
             let mut blocked = self.blocked(&wanted, may_be_parked).await?;
             let prepared = self.prepare(&wanted, &blocked, true).await?;
             let mut outcome: HashMap<Offset, Attempt> = HashMap::new();
-            if let Some(&first) = prepared.offsets.first() {
+            if !prepared.offsets.is_empty() {
                 let started = Instant::now();
                 let results = self
-                    .deliver(&prepared.changes, &prepared.keys, first)
+                    .deliver(&prepared.changes, &prepared.keys, &prepared.offsets)
                     .await?;
                 self.recorder.phase("deliver", started.elapsed());
                 outcome.extend(prepared.offsets.iter().copied().zip(results));
@@ -1092,7 +1109,7 @@ impl PartitionWorker {
             return Ok(Step::Busy);
         };
         let started = Instant::now();
-        let outcome = self.call_sink(&changes).await?;
+        let outcome = self.call_sink(&changes, &offsets).await?;
         self.recorder.phase("deliver", started.elapsed());
         let now = (self.clock)();
         let stones = |failed: &mut dyn Iterator<Item = (&Offset, &Bytes)>| -> Vec<Tombstone> {
@@ -1546,33 +1563,44 @@ impl PartitionWorker {
         (ParkedStatus::Retrying, Some(at))
     }
 
-    /// Deliver `changes` (with their group `keys`). A sink without per-message outcomes that
-    /// fails a batch of several keys gets it again one key at a time (each key's changes in log
-    /// order, keys in order of first appearance), so a failure is attributed to its key only.
+    /// Deliver `changes` (with their group `keys` and log `offsets`). A sink without per-message
+    /// outcomes that fails a batch of several keys gets it again one key at a time (each key's
+    /// changes in log order, keys in order of first appearance), so a failure is attributed to
+    /// its key only.
     async fn deliver(
         &self,
         changes: &[Change],
         keys: &[Bytes],
-        first_offset: Offset,
+        offsets: &[Offset],
     ) -> Result<Vec<Attempt>, Interrupt> {
-        let attempts = self.deliver_split(changes, keys, first_offset).await?;
+        let attempts = self.deliver_split(changes, keys, offsets).await?;
         self.recorder
             .deliveries(changes, attempts.iter().map(Attempt::outcome));
         Ok(attempts)
     }
 
-    /// One timed sink call, in a `walle.deliver` span continuing the batch's sampled traces.
+    /// One timed sink call, in a `walle.deliver` span continuing the batch's sampled traces, with
+    /// the batch's delivery context ([`Self::delivery`]; `offsets`: one per change of `batch`).
     /// Leased: the guard is checked first and the call is raced against its loss; losing the race
     /// is a transient failure of the batch (nothing of it is committed or parked, and the retry
     /// finds the guard invalid).
-    async fn call_sink(&self, batch: &[Change]) -> Result<BatchOutcome, Interrupt> {
+    async fn call_sink(
+        &self,
+        batch: &[Change],
+        offsets: &[Offset],
+    ) -> Result<BatchOutcome, Interrupt> {
         let SinkHandle::Plain(sink) = &self.sink else {
             unreachable!("exactly_once delivers through its session, never `deliver`");
         };
         self.check_guard()?;
+        let offsets = raw_offsets(batch, offsets);
+        let delivery = self.delivery(&self.config.pipeline, &offsets, self.delivery_fence());
         let started = Instant::now();
         let outcome = self
-            .race_guard(sink.deliver(batch).instrument(self.deliver_span(batch)))
+            .race_guard(
+                sink.deliver_fenced(batch, delivery)
+                    .instrument(self.deliver_span(batch)),
+            )
             .await;
         self.recorder.call(started.elapsed().as_secs_f64());
         outcome.ok_or_else(|| {
@@ -1581,6 +1609,31 @@ impl PartitionWorker {
                 self.partition
             ))
         })
+    }
+
+    /// The context of one sink call on this partition: the `pipeline` (this worker's id, passed in
+    /// so the context does not borrow `self`), the partition, this owner's lease epoch (leased:
+    /// the partition's lease epoch; static: the process's consumer lease epoch), the batch's log
+    /// `offsets` and `fence`.
+    fn delivery<'a>(
+        &self,
+        pipeline: &'a str,
+        offsets: &'a [u64],
+        fence: &'a dyn DeliveryFence,
+    ) -> Delivery<'a> {
+        Delivery {
+            pipeline,
+            partition: self.partition,
+            epoch: self.lease.lease.epoch,
+            offsets,
+            fence,
+        }
+    }
+
+    /// The fence of this partition's sink calls: its lease guard (leased), or always valid
+    /// (static: no other worker can take the partition).
+    fn delivery_fence(&self) -> &dyn DeliveryFence {
+        fence_of(self.lease.guard.as_ref())
     }
 
     /// `call`, raced against the loss of the lease guard (see [`race_lost`]). Without a guard,
@@ -1608,9 +1661,10 @@ impl PartitionWorker {
         &self,
         changes: &[Change],
         keys: &[Bytes],
-        first_offset: Offset,
+        offsets: &[Offset],
     ) -> Result<Vec<Attempt>, Interrupt> {
-        let outcome = self.call_sink(changes).await?;
+        let first_offset = offsets.first().copied().unwrap_or(Offset(0));
+        let outcome = self.call_sink(changes, offsets).await?;
         if outcome.len() != changes.len() {
             return Err(Interrupt::Stop(self.wrong_length(
                 first_offset,
@@ -1643,7 +1697,8 @@ impl PartitionWorker {
                 continue;
             }
             let batch: Vec<Change> = run.iter().map(|&i| changes[i].clone()).collect();
-            let results = self.call_sink(&batch).await?;
+            let run_offsets: Vec<Offset> = run.iter().map(|&i| offsets[i]).collect();
+            let results = self.call_sink(&batch, &run_offsets).await?;
             if results.len() != batch.len() {
                 return Err(Interrupt::Stop(self.wrong_length(
                     first_offset,
@@ -1993,6 +2048,24 @@ impl PartitionWorker {
             }
         }
     }
+}
+
+/// The fence of a sink call: `guard` (leased), or always valid without one (static).
+fn fence_of(guard: Option<&LeaseGuard>) -> &dyn DeliveryFence {
+    match guard {
+        Some(guard) => guard,
+        None => &AlwaysValid,
+    }
+}
+
+/// `offsets` as the sink sees them (one per change of `batch`, same order).
+fn raw_offsets(batch: &[Change], offsets: &[Offset]) -> Vec<u64> {
+    debug_assert_eq!(
+        batch.len(),
+        offsets.len(),
+        "one log offset per change of a sink call"
+    );
+    offsets.iter().map(|o| o.0).collect()
 }
 
 /// `call` raced against the loss of `guard`: `None` if the guard is lost first. The loss is

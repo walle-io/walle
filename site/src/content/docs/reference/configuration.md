@@ -97,7 +97,7 @@ Which changes of a source reach which sink.
 | `pipelines[].backlog` | object |  | Overrides of `log.backlog` for this pipeline, field by field. |
 | `pipelines[].columns` | array of object |  | Column projection: the first rule whose tables match a change applies. |
 | `pipelines[].filter` | string or null | `null` | CEL expression; a change reaches the sink only when it is `true`. Omitted: every change. |
-| `pipelines[].id` | string | required | Unique; also names the pipeline's consumer group of the log. |
+| `pipelines[].id` | string | required | Unique; also names the pipeline's consumer group of the log. Sent in the `walle-pipeline` header of every delivery, so it must not be empty or contain control characters (CR, LF, tab, NUL, DEL); letters of any script and spaces are fine. |
 | `pipelines[].initial_snapshot` | boolean | `false` | Copy every published table of `source` to this pipeline only, the first time the source starts with this set. Later starts copy nothing. |
 | `pipelines[].on_failure` | object |  | What to do with changes the sink fails to take. Omitted: all defaults. |
 | `pipelines[].on_transform_error` | string | `dead` | What a filter, route or column error does to the change. Omitted: `dead`. Values: `dead` (The change is parked dead), `skip` (The change is skipped, leaving a tombstone). |
@@ -534,6 +534,6 @@ Delivery: `at_most_once`, `at_least_once`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `pipelines[].sink.config.headers` | map of string | `{}` | Headers sent with every request. |
+| `pipelines[].sink.config.headers` | map of string | `{}` | Headers sent with every request. Names starting with `walle-` are reserved, and so are `content-type`, `content-length`, `transfer-encoding`, `host`, `connection`, `idempotency-key` and `traceparent` (walle sets them). |
 | `pipelines[].sink.config.timeout_ms` | integer | `10000` | Request timeout; greater than 0. |
 | `pipelines[].sink.config.url` | string | required | The `http` or `https` URL batches are posted to; a route's `path` is appended to it. |

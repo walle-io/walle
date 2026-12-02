@@ -464,3 +464,14 @@ From the ledger; none changes a guarantee.
   snapshot, a header-induced drift warning comment.
 - Final: the scale-out measurement (Task 13) and the verification matrix are recorded in HANDOFF.md.
 
+
+### Follow-up: delivery fencing (plan 12a-F, 2026-12-07)
+
+The residual in D4 (a stalled holder's already-sent sink request reordering one key after a takeover) was observed on CI
+(run 46774154053, `integration (15)`). Plan 12a-F (`docs/superpowers/plans/2026-12-07-delivery-fencing.md`) narrowed it as far
+as walle can, without closing it: a fenced webhook body that is aborted mid-request when the lease is lost (a request whose
+chunks were all approved before the freeze, e.g. any body of at most 64 KiB, can still complete late), a fence check before
+each Kafka and NATS produce, and `walle-pipeline`, `walle-partition`, `walle-epoch` and a per-change `offset` for receivers
+that need exact order (epochs scoped by pipeline and partition). The chaos test
+now has a fencing receiver and classifies out-of-run deliveries. The experimental label was removed after the chaos test passed
+on PG 15 (six runs), 17 and 19. See HANDOFF.md, "Delivery fencing (plan 12a-F)".

@@ -33,7 +33,9 @@ use opentelemetry::metrics::Meter;
 use serde::{Deserialize, Serialize};
 use walle_core::Change;
 use walle_core::log::Offset;
-use walle_core::sink::{SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome};
+use walle_core::sink::{
+    Delivery, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
+};
 use walle_telemetry::NatsMetrics;
 use walle_telemetry::trace::current_traceparent;
 
@@ -47,6 +49,10 @@ use crate::subject::{SubjectTemplate, subject_matches, valid_token};
 /// The most changes one `write` may carry: an atomic batch holds [`MAX_BATCH`] messages, and the
 /// marker takes one.
 pub const MAX_TXN_CHANGES: usize = MAX_BATCH - 1;
+
+/// `Retry` message of a write whose delivery fence was invalid before the batch was sent.
+const FENCE_LOST: &str =
+    "not sent: the delivery fence is no longer valid (the partition lease was lost)";
 
 /// The oldest server whose atomic batches walle relies on.
 const MIN_SERVER_VERSION: (u64, u64, u64) = (2, 12, 1);
@@ -473,6 +479,7 @@ impl NatsSession {
         &self,
         batch: &[Change],
         limit: usize,
+        delivery: Option<Delivery<'_>>,
     ) -> Result<Vec<AtomicMsg>, Vec<(usize, SinkError)>> {
         let traceparent = current_traceparent();
         let opts = EncodeOptions {
@@ -480,10 +487,15 @@ impl NatsSession {
             expected_stream: None,
             reserved_prefix: Some(&self.offsets_prefix),
             max_payload: limit.saturating_sub(BATCH_HEADER_OVERHEAD),
+            fencing: None,
         };
         let mut msgs = Vec::with_capacity(batch.len() + 1);
         let mut rejected = Vec::new();
         for (i, c) in batch.iter().enumerate() {
+            let opts = EncodeOptions {
+                fencing: delivery.map(|d| d.fencing(i)),
+                ..opts
+            };
             match self.encode_one(c, traceparent.as_deref(), opts) {
                 Ok(m) => msgs.push(m),
                 Err(e) => rejected.push((i, e)),
@@ -530,6 +542,32 @@ impl NatsSession {
 #[async_trait]
 impl SinkSession for NatsSession {
     async fn write(&mut self, batch: &[Change], commit: SinkCommit) -> TxnOutcome {
+        self.write_with(batch, commit, None).await
+    }
+
+    /// Like `write`, but the messages carry `walle-pipeline`, `walle-partition`, `walle-epoch` and
+    /// their `offset` (the same shape as at_least_once). The fence is checked once, right before the atomic
+    /// batch is sent: the batch is invisible until its commit message, so a lost fence before it
+    /// returns `Retry` and nothing is stored. A batch already handed to async-nats when the
+    /// fence turns invalid can still commit; the offset markers (`WrongLastSequence`) reject a
+    /// session a newer owner has fenced.
+    async fn write_fenced(
+        &mut self,
+        batch: &[Change],
+        delivery: Delivery<'_>,
+        commit: SinkCommit,
+    ) -> TxnOutcome {
+        self.write_with(batch, commit, Some(delivery)).await
+    }
+}
+
+impl NatsSession {
+    async fn write_with(
+        &mut self,
+        batch: &[Change],
+        commit: SinkCommit,
+        delivery: Option<Delivery<'_>>,
+    ) -> TxnOutcome {
         let connected = match self.conn.get().await {
             Ok(c) => c,
             Err(e) => return TxnOutcome::Retry(e),
@@ -547,7 +585,7 @@ impl SinkSession for NatsSession {
                 batch.len()
             )));
         }
-        let mut msgs = match self.encode_all(batch, limit) {
+        let mut msgs = match self.encode_all(batch, limit, delivery) {
             Ok(msgs) => msgs,
             Err(rejected) => return TxnOutcome::Rejected(rejected),
         };
@@ -557,6 +595,9 @@ impl SinkSession for NatsSession {
         };
         msgs.push(marker_msg(&self.subject, self.last_seq, marker));
 
+        if delivery.is_some_and(|d| !d.fence.is_valid()) {
+            return TxnOutcome::Retry(SinkError::retryable(FENCE_LOST));
+        }
         match publish_atomic(&connected.client, msgs, self.timeout).await {
             Ok(ack) => {
                 self.last_seq = ack.last_seq;
@@ -912,6 +953,7 @@ mod tests {
             expected_stream: None,
             reserved_prefix: Some("walle.offsets"),
             max_payload: usize::MAX,
+            fencing: None,
         };
         let sizes = |c: &Change| {
             let e = encode(&s.template, c, None, unlimited).unwrap();
@@ -922,9 +964,12 @@ mod tests {
         let (size, _) = sizes(&with_text(2, 100));
         let limit = size + BATCH_HEADER_OVERHEAD;
         let at = vec![small.clone(), with_text(2, 100), small.clone()];
-        assert_eq!(s.encode_all(&at, limit).map(|m| m.len()).ok(), Some(3));
+        assert_eq!(
+            s.encode_all(&at, limit, None).map(|m| m.len()).ok(),
+            Some(3)
+        );
         let over = vec![small.clone(), with_text(2, 101), small.clone()];
-        assert_eq!(rejected(s.encode_all(&over, limit)), [1]);
+        assert_eq!(rejected(s.encode_all(&over, limit, None)), [1]);
 
         let (_, h1) = sizes(&with_header(2, 1));
         let fits = 1 + (MAX_HEADER_BYTES - BATCH_HEADER_OVERHEAD - h1);
@@ -933,9 +978,12 @@ mod tests {
             MAX_HEADER_BYTES
         );
         let at = vec![small.clone(), with_header(2, fits), small.clone()];
-        assert_eq!(s.encode_all(&at, 1 << 20).map(|m| m.len()).ok(), Some(3));
+        assert_eq!(
+            s.encode_all(&at, 1 << 20, None).map(|m| m.len()).ok(),
+            Some(3)
+        );
         let over = vec![small.clone(), with_header(2, fits + 1), small];
-        assert_eq!(rejected(s.encode_all(&over, 1 << 20)), [1]);
+        assert_eq!(rejected(s.encode_all(&over, 1 << 20, None)), [1]);
     }
 
     #[tokio::test]

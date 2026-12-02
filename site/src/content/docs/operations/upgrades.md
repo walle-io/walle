@@ -65,6 +65,24 @@ single process is not fenced by leases the distributed ones left. `walle cluster
 version, but an upgrade that adds a migration follows the stop-everything procedure above.
 Mixed config versions are reported as drift (`walle.cluster.config_drift`), not blocked.
 
+## Upgrading to a version with delivery fencing
+
+Deliveries gain context for receivers that need exact per-key order (see
+[Per-key order and stale deliveries](/walle/concepts/delivery/#per-key-order-and-stale-deliveries)).
+All of it is additive, in single and distributed mode:
+
+- **New headers.** Webhook requests, Kafka records and NATS messages carry `walle-pipeline`,
+  `walle-partition` and `walle-epoch`.
+- **New payload field.** Every change has an `offset` (payload v1, after `position`). Payload v1
+  grows only by adding fields, so consumers must ignore fields they do not know.
+- **Larger deliveries.** The headers add about 60 bytes per request, record or message (more with
+  a long pipeline id), and `offset` about 15 bytes per change. A change that was just under NATS
+  `max_payload` or its header limit, or Kafka's `message.max.bytes`, can now be rejected as too
+  large.
+- **Webhook config headers.** A `config.headers` name that walle sets (`walle-*`,
+  `idempotency-key`, `traceparent`, `content-type`, `content-length`, `transfer-encoding`, `host`,
+  `connection`) now stops walle at startup; remove it from the config before upgrading.
+
 ## Upgrading to a version with retention
 
 Migration `0015_log_retention` adds the byte accounting and the retention tables (see

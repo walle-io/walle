@@ -1207,7 +1207,7 @@
           ]
         },
         "id": {
-          "description": "Unique; also names the pipeline's consumer group of the log.",
+          "description": "Unique; also names the pipeline's consumer group of the log. Sent in the `walle-pipeline`\nheader of every delivery, so it must not be empty or contain control characters (CR, LF,\ntab, NUL, DEL); letters of any script and spaces are fine.",
           "type": "string"
         },
         "initial_snapshot": {
@@ -1985,7 +1985,7 @@
             "type": "string"
           },
           "default": {},
-          "description": "Headers sent with every request.",
+          "description": "Headers sent with every request. Names starting with `walle-` are reserved, and so are\n`content-type`, `content-length`, `transfer-encoding`, `host`, `connection`,\n`idempotency-key` and `traceparent` (walle sets them).",
           "type": "object"
         },
         "timeout_ms": {

@@ -11,17 +11,28 @@
 //! fails the batch.
 //! Inside a sampled trace (the worker's delivery span), the W3C `traceparent` header continues
 //! it at the receiver.
+//!
+//! A fenced delivery ([`Sink::deliver_fenced`]) also sends `walle-pipeline`, `walle-partition`
+//! and `walle-epoch` and each change's log `offset`, and streams the body in 64 KiB chunks with an
+//! exact `content-length`, checking the fence before every chunk, the last included: once the
+//! fence is invalid (or the delivery is dropped) the request is cut off mid-body, so the receiver
+//! never gets it complete, and the batch fails retryable. A body of at most 64 KiB is one chunk,
+//! checked once, before it is sent. Headers starting with `walle-`, and the others walle sets
+//! ([`is_denied`]), are walle's own: a configured one stops the sink at startup, a route one fails
+//! the batch fatally.
+
+mod fenced;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::StatusCode;
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use walle_core::payload::ChangeV1;
 use walle_core::sink::{
-    BatchOutcome, DeliveryGuarantee, Sink, SinkCapabilities, SinkError, SinkFactory,
+    BatchOutcome, Delivery, DeliveryGuarantee, Sink, SinkCapabilities, SinkError, SinkFactory,
 };
 use walle_core::{Change, RouteField, RouteKind};
 use walle_telemetry::trace::current_traceparent;
@@ -31,6 +42,33 @@ const ERROR_BODY_LIMIT: usize = 512;
 
 const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 const TRACEPARENT_HEADER: &str = "traceparent";
+/// Header names with this (lowercase) prefix are walle's own.
+const RESERVED_PREFIX: &str = "walle-";
+
+/// Whether `name` starts with [`RESERVED_PREFIX`], ignoring case.
+fn is_reserved(name: &str) -> bool {
+    name.get(..RESERVED_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(RESERVED_PREFIX))
+}
+
+/// Whether walle sets the header `name` itself (any case), so neither the config nor a route may:
+/// the `walle-` headers, the idempotency key, `traceparent`, the body's type and framing
+/// (`content-type`, `content-length`, `transfer-encoding`) and the connection's (`host`,
+/// `connection`).
+fn is_denied(name: &str) -> bool {
+    is_reserved(name)
+        || [
+            IDEMPOTENCY_KEY_HEADER,
+            TRACEPARENT_HEADER,
+            CONTENT_TYPE.as_str(),
+            CONTENT_LENGTH.as_str(),
+            "transfer-encoding",
+            "host",
+            "connection",
+        ]
+        .iter()
+        .any(|denied| denied.eq_ignore_ascii_case(name))
+}
 
 /// `sink.config` of a `kind: webhook` sink: one HTTP POST per delivered batch.
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
@@ -38,7 +76,9 @@ const TRACEPARENT_HEADER: &str = "traceparent";
 pub struct WebhookConfig {
     /// The `http` or `https` URL batches are posted to; a route's `path` is appended to it.
     pub url: String,
-    /// Headers sent with every request.
+    /// Headers sent with every request. Names starting with `walle-` are reserved, and so are
+    /// `content-type`, `content-length`, `transfer-encoding`, `host`, `connection`,
+    /// `idempotency-key` and `traceparent` (walle sets them).
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     /// Request timeout; greater than 0.
@@ -100,6 +140,16 @@ impl WebhookSink {
         }
         let mut headers = HeaderMap::new();
         for (name, value) in &config.headers {
+            if is_reserved(name) {
+                return Err(SinkError::fatal(format!(
+                    "webhook header {name:?} is reserved: walle sets the {RESERVED_PREFIX}* headers"
+                )));
+            }
+            if is_denied(name) {
+                return Err(SinkError::fatal(format!(
+                    "webhook header {name:?} is set by walle"
+                )));
+            }
             let header_name = HeaderName::try_from(name.as_str())
                 .map_err(|e| SinkError::fatal(format!("webhook header name {name:?}: {e}")))?;
             let mut header_value = HeaderValue::try_from(value.as_str())
@@ -163,18 +213,7 @@ impl WebhookSink {
         }
         let mut merged = self.headers.clone();
         for (name, value) in headers.into_iter().flatten() {
-            let lower = name.to_ascii_lowercase();
-            if [
-                IDEMPOTENCY_KEY_HEADER,
-                TRACEPARENT_HEADER,
-                CONTENT_TYPE.as_str(),
-                "content-length",
-                "transfer-encoding",
-                "host",
-                "connection",
-            ]
-            .contains(&lower.as_str())
-            {
+            if is_denied(name) {
                 return Err(SinkError::fatal(format!("header {name} is set by walle")));
             }
             let header_name = HeaderName::try_from(name.as_str()).map_err(|e| {
@@ -192,7 +231,14 @@ impl WebhookSink {
         })
     }
 
-    async fn post(&self, target: &Target, batch: &[Change]) -> Result<(), SinkError> {
+    /// POSTs one run. `fenced`: the delivery and the index of the run's first change in the
+    /// delivered batch (its offsets start there).
+    async fn post(
+        &self,
+        target: &Target,
+        batch: &[Change],
+        fenced: Option<(Delivery<'_>, usize)>,
+    ) -> Result<(), SinkError> {
         let mut hasher = blake3::Hasher::new();
         for change in batch {
             hasher.update(&change.idempotency_key());
@@ -208,27 +254,60 @@ impl WebhookSink {
         if let Some(traceparent) = current_traceparent() {
             request = request.header(TRACEPARENT_HEADER, traceparent);
         }
-        let response = request
-            .body(
-                serde_json::to_vec(&Body {
-                    version: 1,
-                    changes: batch.iter().map(ChangeV1).collect(),
-                })
-                .map_err(|e| SinkError::fatal(format!("serialize batch: {e}")))?,
-            )
-            .send()
-            .await
-            .map_err(|e| {
-                // The URL may carry secrets in its path or query; keep it out of errors and logs.
-                let e = e.without_url();
-                let message = format!("webhook request: {e}");
-                if e.is_builder() {
-                    SinkError::fatal(message)
-                } else {
-                    // Timeouts, connect errors and mid-flight failures: the same batch may succeed.
-                    SinkError::retryable(message)
+        let changes = match fenced {
+            None => batch.iter().map(ChangeV1::new).collect(),
+            // `get`: a short `offsets` (a caller bug) omits the missing ones instead of panicking.
+            Some((delivery, start)) => batch
+                .iter()
+                .enumerate()
+                .map(|(i, c)| ChangeV1::with_offset(c, delivery.offsets.get(start + i).copied()))
+                .collect(),
+        };
+        let body = serde_json::to_vec(&Body {
+            version: 1,
+            changes,
+        })
+        .map_err(|e| SinkError::fatal(format!("serialize batch: {e}")))?;
+        let sent = match fenced {
+            None => request.body(body).send().await,
+            Some((delivery, start)) => {
+                if !delivery.fence.is_valid() {
+                    return Err(fence_lost());
                 }
-            })?;
+                let length = body.len();
+                let (body, approvals) = fenced::body(body.into());
+                for (name, value) in delivery.fencing(start).headers() {
+                    request = request.header(name, value);
+                }
+                // Explicit: hyper frames a body of unknown size as chunked otherwise. With it, a
+                // body cut off by the fence is shorter than announced, never complete.
+                let send = request.header(CONTENT_LENGTH, length).body(body).send();
+                let answer = approvals.answer(delivery.fence);
+                futures::pin_mut!(send, answer);
+                let sent = match futures::future::select(send, answer).await {
+                    futures::future::Either::Left((sent, _)) => sent,
+                    // The body is done asking (sent, or failed); the response is still to come.
+                    futures::future::Either::Right(((), send)) => send.await,
+                };
+                // A failed send under an invalid fence is the fence's doing; a request that could
+                // not be built (a builder error) stays `Fatal` whatever the fence says.
+                if sent.as_ref().is_err_and(|e| !e.is_builder()) && !delivery.fence.is_valid() {
+                    return Err(fence_lost());
+                }
+                sent
+            }
+        };
+        let response = sent.map_err(|e| {
+            // The URL may carry secrets in its path or query; keep it out of errors and logs.
+            let e = e.without_url();
+            let message = format!("webhook request: {e}");
+            if e.is_builder() {
+                SinkError::fatal(message)
+            } else {
+                // Timeouts, connect errors and mid-flight failures: the same batch may succeed.
+                SinkError::retryable(message)
+            }
+        })?;
 
         let status = response.status();
         if status.is_success() {
@@ -244,6 +323,12 @@ impl WebhookSink {
             )
         }
     }
+}
+
+/// A fenced delivery stopped (or never started) because its fence is invalid: the partition
+/// changed owner; the new owner redelivers.
+fn fence_lost() -> SinkError {
+    SinkError::retryable("webhook delivery aborted: the delivery fence is no longer valid")
 }
 
 fn is_retryable_status(status: StatusCode) -> bool {
@@ -272,12 +357,24 @@ impl Sink for WebhookSink {
     }
 
     async fn deliver(&self, batch: &[Change]) -> BatchOutcome {
+        self.deliver_runs(batch, None).await
+    }
+
+    async fn deliver_fenced(&self, batch: &[Change], delivery: Delivery<'_>) -> BatchOutcome {
+        self.deliver_runs(batch, Some(delivery)).await
+    }
+}
+
+impl WebhookSink {
+    /// `deliver` and `deliver_fenced`: `delivery` adds the fencing headers, the offsets and the
+    /// fenced body.
+    async fn deliver_runs(&self, batch: &[Change], delivery: Option<Delivery<'_>>) -> BatchOutcome {
         if batch.is_empty() {
             return Vec::new();
         }
         // Consecutive changes with an equal route share one POST; with no route that is the
-        // whole batch.
-        let mut runs: Vec<(&[Change], Target)> = Vec::new();
+        // whole batch. Each run keeps the index of its first change.
+        let mut runs: Vec<(usize, &[Change], Target)> = Vec::new();
         let mut start = 0;
         while start < batch.len() {
             let key = route_key(&batch[start]);
@@ -286,14 +383,15 @@ impl Sink for WebhookSink {
                 .take_while(|c| route_key(c) == key)
                 .count();
             match self.target(key.0, key.1) {
-                Ok(target) => runs.push((&batch[start..start + len], target)),
+                Ok(target) => runs.push((start, &batch[start..start + len], target)),
                 // A bad route fails the batch before anything is posted.
                 Err(e) => return vec![Err(e); batch.len()],
             }
             start += len;
         }
-        for (run, target) in &runs {
-            if let Err(e) = self.post(target, run).await {
+        for (start, run, target) in &runs {
+            let fenced = delivery.map(|d| (d, *start));
+            if let Err(e) = self.post(target, run, fenced).await {
                 return vec![Err(e); batch.len()];
             }
         }

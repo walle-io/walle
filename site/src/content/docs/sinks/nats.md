@@ -80,9 +80,23 @@ The payload is the change as payload v1 JSON, byte-identical to the [Kafka](/wal
 value (see the [webhook payload](/walle/sinks/webhook/#payload) for its fields). The headers are
 the Kafka sink's, with the same names and values: `walle-idempotency-key`, `walle-schema-version`,
 `walle-op`, `walle-origin` (plus `walle-backfill-id` for backfill rows), `walle-source`,
-`walle-payload-version: 1`, and `traceparent` inside a sampled trace. Outside atomic batches the
+`walle-payload-version: 1`, `walle-pipeline` (the id of the pipeline delivering),
+`walle-partition` (the log partition the change comes from), `walle-epoch` (the delivering owner's
+lease epoch; it only rises per partition of the pipeline), and `traceparent`
+inside a sampled trace. The payload has an `offset` field, the change's position in the log of its
+partition. `exactly_once` messages carry the same headers and `offset`. Outside atomic batches the
 sink adds `Nats-Msg-Id` (the same 32 hex characters as `walle-idempotency-key`) and, when `stream`
 is set, `Nats-Expected-Stream`. There is no `content-type` header.
+
+**Stale messages after a takeover.** Under `at_least_once` in distributed mode, walle checks the
+partition's lease before it publishes each message. Messages already in async-nats's buffers
+before the loss, or resent by async-nats after a reconnect, can still be stored after the new owner has stored
+newer messages of the same keys. Such a message is a duplicate, never a loss. Consumers that need
+exact per-key order keep the highest `walle-epoch` per (`walle-pipeline`, `walle-partition`) and
+ignore a message with a lower one, or apply a change only if its `offset` is greater than the last
+one applied for its (`walle-pipeline`, source, namespace, table, key). See
+[Per-key order and stale deliveries](/walle/concepts/delivery/#per-key-order-and-stale-deliveries).
+`exactly_once` is not affected: the marker fences the old session.
 
 `route.headers` names must be visible ASCII without `:`, and must not start with `walle-` or
 `nats-` (any case) nor be `traceparent`: `Nats-*` headers change JetStream semantics. A value must

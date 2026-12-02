@@ -3,7 +3,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use walle_core::Change;
-use walle_core::sink::{SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome};
+use walle_core::sink::{
+    Delivery, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
+};
+
+use crate::RecordedDelivery;
 
 /// What the next `write` of any session does (FIFO; `Commit` when the queue is empty).
 #[derive(Debug, Clone)]
@@ -40,6 +44,7 @@ struct State {
     reject: Option<RejectFn>,
     fail_opens: Option<(usize, SinkError)>,
     writes: BTreeMap<&'static str, usize>,
+    deliveries: Vec<(SinkCommit, RecordedDelivery)>,
 }
 
 impl State {
@@ -122,6 +127,12 @@ impl MemoryTxnSink {
     pub fn writes(&self) -> BTreeMap<&'static str, usize> {
         self.lock().writes.clone()
     }
+
+    /// Every `write_fenced` call (of any session), as it started: its commit and its delivery
+    /// context.
+    pub fn deliveries(&self) -> Vec<(SinkCommit, RecordedDelivery)> {
+        self.lock().deliveries.clone()
+    }
 }
 
 #[async_trait]
@@ -163,6 +174,20 @@ struct MemorySession {
 
 #[async_trait]
 impl SinkSession for MemorySession {
+    async fn write_fenced(
+        &mut self,
+        batch: &[Change],
+        delivery: Delivery<'_>,
+        commit: SinkCommit,
+    ) -> TxnOutcome {
+        self.state
+            .lock()
+            .expect("state lock")
+            .deliveries
+            .push((commit, RecordedDelivery::of(batch, delivery)));
+        self.write(batch, commit).await
+    }
+
     async fn write(&mut self, batch: &[Change], commit: SinkCommit) -> TxnOutcome {
         let hang = {
             let mut state = self.state.lock().expect("state lock");

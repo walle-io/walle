@@ -1,6 +1,6 @@
 //! Behaviour every `Sink` must have. Call `run_all` from a sink crate's tests.
 
-use walle_core::sink::{Sink, SinkCapabilities};
+use walle_core::sink::{AlwaysValid, Delivery, Sink, SinkCapabilities};
 use walle_core::{Change, Op, Position, Row, Value};
 
 use crate::change;
@@ -30,7 +30,8 @@ fn bytes_of(b: &'static [u8]) -> bytes::Bytes {
     bytes::Bytes::from_static(b)
 }
 
-/// Outcome length must equal batch length for empty, single and full batches; `flush` succeeds.
+/// Outcome length must equal batch length for empty, single and full batches, and for a full
+/// batch through `deliver_fenced` with a valid fence; `flush` succeeds.
 /// When `caps.per_message_outcome` is `false`, every outcome of a batch must be `Ok` or every
 /// one `Err`.
 pub async fn run_all(sink: &dyn Sink, caps: SinkCapabilities, sample: Vec<Change>) {
@@ -42,6 +43,20 @@ pub async fn run_all(sink: &dyn Sink, caps: SinkCapabilities, sample: Vec<Change
     assert_eq!(one.len(), 1, "outcome length for single batch");
     let all = sink.deliver(&sample).await;
     assert_eq!(all.len(), sample.len(), "outcome length for full batch");
+    let offsets: Vec<u64> = (0..sample.len() as u64).collect();
+    let delivery = Delivery {
+        pipeline: "p",
+        partition: 0,
+        epoch: 1,
+        offsets: &offsets,
+        fence: &AlwaysValid,
+    };
+    let fenced = sink.deliver_fenced(&sample, delivery).await;
+    assert_eq!(
+        fenced.len(),
+        sample.len(),
+        "outcome length for a fenced full batch with a valid fence"
+    );
     if !caps.per_message_outcome {
         assert!(
             all.iter().all(Result::is_ok) || all.iter().all(Result::is_err),

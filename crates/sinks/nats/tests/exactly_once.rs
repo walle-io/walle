@@ -15,7 +15,8 @@ use serde_json::{Value as Json, json};
 use walle_core::log::Offset;
 use walle_core::payload::ChangeV1;
 use walle_core::sink::{
-    ErrorClass, Sink, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
+    AlwaysValid, Delivery, ErrorClass, Sink, SinkCommit, SinkError, SinkSession, TransactionalSink,
+    TxnOutcome,
 };
 use walle_core::{Change, Position, Route, RouteValue, Row, Value};
 use walle_sink_nats::testing::{
@@ -349,7 +350,7 @@ fn decode(m: &StoredMessage) -> Change {
     let c = change(source, lsn, key);
     assert_eq!(
         m.payload.as_ref(),
-        serde_json::to_vec(&ChangeV1(&c)).unwrap(),
+        serde_json::to_vec(&ChangeV1::new(&c)).unwrap(),
         "the payload is exactly the decoded change's"
     );
     c
@@ -783,6 +784,44 @@ fn header_map(m: &StoredMessage, drop: &[&str]) -> BTreeMap<String, Vec<String>>
         .collect()
 }
 
+struct Revoked;
+
+impl walle_core::sink::DeliveryFence for Revoked {
+    fn is_valid(&self) -> bool {
+        false
+    }
+}
+
+/// A delivery whose fence is already invalid sends nothing: `Retry`, and nothing is stored.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn eos_invalid_fence_sends_nothing() {
+    let nats = NatsContainer::start().await;
+    let url = nats.url();
+    let c = connect(&url).await;
+    create_stream(
+        c.jetstream(),
+        "EOS",
+        &["t.>", "walle.offsets.>"],
+        eos_opts(),
+    )
+    .await;
+    let eos = txn_sink(&url, json!({ "stream": "EOS" }));
+    let (mut session, _) = eos.open(0).await.unwrap();
+    let batch = vec![change("src", 1, 1), change("src", 2, 2)];
+    let delivery = Delivery {
+        pipeline: "p",
+        partition: 0,
+        epoch: 5,
+        offsets: &[0, 1],
+        fence: &Revoked,
+    };
+    let before = read_all(c.jetstream(), "EOS").await.len();
+    let outcome = session.write_fenced(&batch, delivery, commit(2, 1)).await;
+    assert!(matches!(outcome, TxnOutcome::Retry(_)), "{outcome:?}");
+    assert_eq!(read_all(c.jetstream(), "EOS").await.len(), before);
+}
+
 /// The same changes delivered `at_least_once` and `exactly_once`: the same payload, and the same
 /// headers except `Nats-Msg-Id` and `Nats-Expected-Stream` (at_least_once only) and the atomic
 /// batch headers the server stores (exactly_once only).
@@ -805,13 +844,21 @@ async fn eos_record_shape_matches_at_least_once() {
         pipelines: None,
     };
 
+    // Both paths are fenced: the same partition, epoch and offsets give the same message.
+    let delivery = Delivery {
+        pipeline: "p",
+        partition: 0,
+        epoch: 5,
+        offsets: &[41, 42],
+        fence: &AlwaysValid,
+    };
     let plain = NatsSink::new(nats_config(&url, "a.{table}", json!({ "stream": "EOS" }))).unwrap();
-    let outcome = plain.deliver(&batch).await;
+    let outcome = plain.deliver_fenced(&batch, delivery).await;
     assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
     let eos = txn_sink(&url, json!({ "stream": "EOS" }));
     let (mut session, _) = eos.open(0).await.unwrap();
     assert_eq!(
-        session.write(&batch, commit(2, 1)).await,
+        session.write_fenced(&batch, delivery, commit(43, 1)).await,
         TxnOutcome::Committed
     );
 
@@ -832,5 +879,14 @@ async fn eos_record_shape_matches_at_least_once() {
         assert_eq!(a_headers, e_headers);
         assert!(a.header("Nats-Msg-Id").is_some());
         assert!(e.header("Nats-Msg-Id").is_none() && e.header("Nats-Expected-Stream").is_none());
+        for m in [a, e] {
+            assert_eq!(m.header("walle-pipeline"), Some("p"));
+            assert_eq!(m.header("walle-partition"), Some("0"));
+            assert_eq!(m.header("walle-epoch"), Some("5"));
+        }
+    }
+    for (m, offset) in alo.iter().zip([41, 42]) {
+        let payload: Json = serde_json::from_slice(&m.payload).unwrap();
+        assert_eq!(payload["offset"], offset);
     }
 }

@@ -11,8 +11,8 @@ use rdkafka::consumer::ConsumerContext;
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::producer::{FutureProducer, Producer as _};
 use walle_core::sink::{
-    BatchOutcome, DeliveryGuarantee, ErrorClass, Sink, SinkCapabilities, SinkError, SinkFactory,
-    TransactionalSink,
+    BatchOutcome, Delivery, DeliveryGuarantee, ErrorClass, Sink, SinkCapabilities, SinkError,
+    SinkFactory, TransactionalSink,
 };
 use walle_core::{Change, RouteField, RouteKind};
 use walle_telemetry::trace::current_traceparent;
@@ -172,6 +172,22 @@ impl KafkaSink {
             .clone()
     }
 
+    async fn produce(&self, batch: &[Change], delivery: Option<Delivery<'_>>) -> BatchOutcome {
+        let producer = match self.healthy(self.producer()) {
+            Ok(p) => p,
+            Err(message) => return vec![Err(SinkError::retryable(message)); batch.len()],
+        };
+        produce_all(
+            &producer,
+            &self.template,
+            batch,
+            current_traceparent().as_deref(),
+            self.queue_full_timeout,
+            delivery,
+        )
+        .await
+    }
+
     /// The fatal error `producer` is in, if any.
     fn fatal_error(&self, producer: &Arc<Producer>) -> Option<(RDKafkaErrorCode, String)> {
         #[cfg(test)]
@@ -259,18 +275,15 @@ impl Sink for KafkaSink {
     }
 
     async fn deliver(&self, batch: &[Change]) -> BatchOutcome {
-        let producer = match self.healthy(self.producer()) {
-            Ok(p) => p,
-            Err(message) => return vec![Err(SinkError::retryable(message)); batch.len()],
-        };
-        produce_all(
-            &producer,
-            &self.template,
-            batch,
-            current_traceparent().as_deref(),
-            self.queue_full_timeout,
-        )
-        .await
+        self.produce(batch, None).await
+    }
+
+    /// Like `deliver`, but every record carries `walle-pipeline`, `walle-partition`, `walle-epoch`
+    /// and its `offset`, and the fence is checked before each produce: once it is invalid the rest of the
+    /// batch is not produced and is `Retryable`. Records already handed to librdkafka's queue
+    /// before the loss can still be sent afterwards (see [`produce_all`]).
+    async fn deliver_fenced(&self, batch: &[Change], delivery: Delivery<'_>) -> BatchOutcome {
+        self.produce(batch, Some(delivery)).await
     }
 }
 

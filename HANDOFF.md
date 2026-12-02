@@ -2189,3 +2189,100 @@ PG 17: `leases_postgres` 17 passed (the new `withdraw` check included), `reader_
 - An `AdoptedGuard` type, so that `adopt()` before use is enforced at compile time.
 - Source primary failover (PG 17 failover slots) stays out of scope (v1.0 roadmap).
 - The parked minors of each task are listed in the decisions file's execution record.
+
+## Delivery fencing (plan 12a-F, 2026-12-07)
+
+Plan: `docs/superpowers/plans/2026-12-07-delivery-fencing.md`; task briefs, reports and rulings are in
+`.superpowers/sdd/2026-12-07-delivery-fencing/`. User-facing: the site's `concepts/delivery.md` ("Per-key order and stale
+deliveries"), `concepts/scaling.md` ("The residual"), the webhook, Kafka and NATS sink pages and Known limitations. Branch
+`claude/plan-12-zombie-delivery`; nothing was pushed, tagged or released.
+
+**Root cause.** CI run 46774154053 (`integration (15)`, seed 1796169554983031715): worker-5.1 was stopped for 9 s (more than
+`lease_ttl` 6 s) in the middle of a webhook POST. worker-1.1 took the partition, replayed from the committed offset and delivered
+the newer versions of the keys; at SIGCONT the receiver got worker-5.1's older request, so the next normal delivery looked
+out of order. The guard race worked (the partition task saw the loss and dropped its sink-call future, nothing was committed or
+parked). But reqwest/hyper write a request on the connection task, so dropping the `send()` future cancels a request only if
+hyper has not started writing it; a started write finishes on its own. A probe (8 MiB body, server pausing after 64 KiB) showed
+the complete request arriving 1.7 s after the future was dropped.
+
+**Fix.**
+- `Delivery { pipeline, partition, epoch, offsets, fence }` and `DeliveryFence` in `walle-core`
+  (`Delivery::fencing(i)` gives the per-change `Fencing` and its headers, shared by the sinks); `Sink::deliver_fenced` and
+  `SinkSession::write_fenced` (defaults call `deliver`/`write`, so other sinks are unchanged). The worker passes the partition's
+  lease guard as the fence on every sink call (log, retry, per-key split, at-most-once, exactly-once), in single mode an
+  always-valid fence and the process epoch.
+- Webhook: an explicit `Content-Length` and a body streamed in 64 KiB chunks. Before each chunk, the last included, the body asks
+  the caller's future (which holds the fence) for approval over a rendezvous channel; a refusal, or a caller that was dropped,
+  ends the body with an error, hyper aborts the request and closes the connection. The receiver never sees a complete request.
+  `reqwest` gets its `stream` feature (R2).
+- Kafka and NATS `at_least_once`: the fence is checked right before each produce/publish; the first invalid answer makes that
+  change and every unsent one `Retryable`. Kafka `exactly_once` checks per record and aborts the transaction (`Retry`); NATS
+  `exactly_once` checks once before the atomic batch.
+- Every delivery carries `walle-pipeline`, `walle-partition` and `walle-epoch` (all three sinks) and every change `offset`
+  (payload v1, additive, after `position`); stdout prints `offset` too. Without a delivery context the bytes are today's (golden
+  tests unchanged; the config digest is unchanged). **Fencing scope (final review I-1):** partition leases are per pipeline,
+  so an epoch is comparable only within (`walle-pipeline`, `walle-partition`); apply-by-offset is keyed by (`walle-pipeline`,
+  source + namespace + table + primary key), since offsets are per log partition and shared by every source and pipeline.
+  Without `walle-pipeline`, two pipelines posting to one receiver had genuine deliveries rejected (webhook 409 -> dead-parked).
+- Kafka `exactly_once`: when the fence is invalid at the end of a failed batch, the outcome is `Retry` even if an earlier record
+  failed fatally (was `Rejected`), so a worker that lost its partition never dead-parks a change.
+- The `walle-` prefix is reserved on the webhook like on Kafka and NATS: a configured header with it fails at startup, a route
+  header with it fails the batch fatally; route headers `content-length`, `transfer-encoding`, `host` and `connection` are
+  rejected too, and the same deny-list (with `idempotency-key`, `traceparent`, `content-type`) applies to config headers at
+  startup. User-visible: a config that set such a webhook header no longer loads (none of the examples did). Under an invalid
+  fence a request builder error stays fatal.
+- Chaos test: the receiver fences (rejects with 409 a lower epoch per (pipeline, partition)), stale requests are counted and printed, and a
+  classifier (`classify_out_of_run`) labels out-of-run deliveries as stale duplicates or genuine violations; only genuine ones fail.
+
+**Residuals.** A webhook request whose last chunk was handed to the HTTP stack before the loss can complete late (hyper buffers
+about 448 KiB; the kernel's buffers add to that). Records already in librdkafka or async-nats buffers before the loss can still be
+flushed after a resume. Any such delivery is a stale duplicate (nothing lost or invented) that a receiver rejecting by epoch, or
+applying by offset, drops. A 409 makes the stale owner's sink fail fatally; it then tries to park, which its guard and the owner
+fence refuse, so nothing changes, and a receiver scoped by (pipeline, partition) never answers the new owner 409. The fence is
+checked per 64 KiB chunk, so a body of at most 64 KiB is checked once, before it is sent, and a request whose chunks were all
+approved before a freeze can still complete (pinned by `fence_lost_before_the_last_chunk_aborts_after_it_completes`, a
+chaos-sized ~240 KB body).
+
+**Upgrade notes.** Additive: the `walle-pipeline`, `walle-partition` and `walle-epoch` headers and payload v1's `offset` (payload
+v1 consumers must ignore unknown fields; fields may be added). Deliveries grow by about 60 bytes of headers (more with a long
+pipeline id) and about 15 bytes per change, so a change just under NATS `max_payload`/header limits or Kafka
+`message.max.bytes` can now be rejected. Webhook config headers that walle sets now stop startup. In the site's
+`operations/upgrades.md`.
+
+**Rulings** (progress.md). R1: the leased regression test lives in the webhook crate's tests, with dev-dependencies on
+`walle-worker` and `walle-testkit`. R2: reqwest's `stream` feature is allowed. Task 5: the mutant requirement is met by the
+genuine-order mutant B; removing self-fencing now only yields stale lower-epoch duplicates that the fencing receiver rejects.
+
+**Chaos test coverage limit and mutants** (PG 17, one run each, local, reverted).
+- A (plan 12a's mutant: drop the loop-top check, the pre-deliver check and the race): passes, 0 stale, 0 genuine, because the
+  webhook's own per-chunk fence still aborts the stalled owner's request.
+- A+ (A and an always-valid delivery fence): passes with 10 stale requests (3,398 changes) rejected with 409; the classifier
+  found 3,398 stale duplicates and 0 genuine; plain D10 over the raw requests would have failed.
+- B (the batch handed to `deliver_fenced` reversed): fails as it must, `key 1: delivery 105 is version 134 after 104 ... neither
+  the next version nor a replay`, at the check over accepted requests.
+- Coverage limit: B stops the run at the accepted-request check, so the (3b) check of the raw arrivals did not run under B; its
+  genuine path is covered by unit tests (`common::stale_classification`), not by a live mutant. The raw log sits behind the
+  fence, so (3b) has little live power: a stale request only reaches the test if a stall lands mid-request, and A+ may show 0
+  stale on another seed. The self-fencing mutants no longer fail the test, by design.
+
+**Verification** (task 6).
+- `just ci` green (59 s, 114 test binaries ok); `cargo deny check advisories licenses sources` ok; `cargo +1.95 check
+  --workspace --locked` ok; `just ui-check` and `just docs-check` green.
+- `cargo test --workspace --no-fail-fast -- --ignored`, one version at a time: PG 17 437 passed, 0 failed (1,058 s); PG 19 437
+  passed, 0 failed (1,096 s); PG 15 435 passed, 2 failed (1,779 s, a slower host: `e2e` took 467 s against 234 s on 17). The two
+  failures were `notifier_failure_falls_back_to_polling` (append took 620 ms against a 500 ms bound) and
+  `notify_coalesces_and_reaches_other_process` (no wake within 200 ms), both timing bounds in `walle-log-sql`'s
+  `conformance_postgres`; each passed alone on PG 15 (4.0 s and 5.2 s). A load flake of the harness, not of this change.
+- Chaos test, 0 stale and 0 genuine in every run: PG 17 (in the suite) seed 1796203956561969000, 14 events, 37,736 changes;
+  PG 19 (in the suite) seed 1796205028535882000, 16 events, 37,824 changes; PG 15 in the suite seed 1796206155954486000, 14
+  events, 34,824 changes; and five looped runs on PG 15: seeds 1796207965720304000 (16 events, 37,824 changes),
+  1796208110551426000 (16, 37,760), 1796208254801842000 (15, 37,760), 1796208399518015000 (16, 37,824), 1796208548847650000
+  (16, 37,768). No stale request reached the receiver in any of the 8 runs (all 0 rejected with 409), so the stall-mid-request
+  window was not observed again. The CI case is **narrowed, not covered**: the webhook regression test shows a stall mid-body is
+  aborted, but a request whose chunks were all approved before the freeze (any body of at most 64 KiB, or the tail of a larger
+  one) can still complete late; only a fencing receiver drops it.
+- The experimental label on distributed mode is **removed**: the chaos test passed every run on PG 15 (6), 17 (1) and 19 (1).
+
+**Deferred.** A live test of a late Kafka/NATS flush after a resume (no fake client; the produce/publish fence is tested
+without a broker and with real ones); a second mutant that turns off the zombie's claim or commit fencing.
+

@@ -23,11 +23,12 @@ use tokio::sync::OnceCell;
 use walle_core::Change;
 use walle_core::log::Offset;
 use walle_core::sink::{
-    BatchOutcome, ErrorClass, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
+    BatchOutcome, Delivery, ErrorClass, SinkCommit, SinkError, SinkSession, TransactionalSink,
+    TxnOutcome,
 };
 use walle_telemetry::trace::current_traceparent;
 
-use crate::produce::produce_all;
+use crate::produce::{FENCE_LOST, produce_all};
 use crate::record::TopicTemplate;
 use crate::sink::{Producer, WalleContext, build_producer, drop_off_runtime};
 use crate::{KafkaConfig, Transactions};
@@ -595,7 +596,12 @@ impl KafkaSession {
     }
 
     /// One transaction: `batch` plus `commit` (see the module docs).
-    async fn transaction(&self, batch: &[Change], commit: SinkCommit) -> TxnOutcome {
+    async fn transaction(
+        &self,
+        batch: &[Change],
+        commit: SinkCommit,
+        delivery: Option<Delivery<'_>>,
+    ) -> TxnOutcome {
         let deadline = Instant::now() + self.timeout;
         let Ok(next) = i64::try_from(commit.next.0) else {
             return TxnOutcome::Retry(SinkError::fatal(format!(
@@ -622,6 +628,7 @@ impl KafkaSession {
                 batch,
                 current_traceparent().as_deref(),
                 self.queue_full_timeout,
+                delivery,
             ),
         )
         .await;
@@ -634,6 +641,18 @@ impl KafkaSession {
             return self.abort_then_retry(deadline, error).await;
         };
         if let Some(first) = outcomes.iter().find_map(|o| o.as_ref().err()).cloned() {
+            // A lost fence wins over rejections: this worker no longer owns the partition, so it
+            // must not have changes dropped; the new owner meets a fatal record again itself.
+            if let Some(d) = delivery
+                && !d.fence.is_valid()
+            {
+                let lost = outcomes
+                    .iter()
+                    .find_map(|o| o.as_ref().err().filter(|e| e.message == FENCE_LOST))
+                    .cloned()
+                    .unwrap_or_else(|| SinkError::retryable(FENCE_LOST));
+                return self.abort_then_retry(deadline, lost).await;
+            }
             let rejected: Vec<(usize, SinkError)> = outcomes
                 .into_iter()
                 .enumerate()
@@ -710,6 +729,7 @@ impl KafkaSession {
             batch,
             None,
             self.queue_full_timeout,
+            None,
         )
         .await;
         let timeout = self.timeout;
@@ -727,10 +747,37 @@ const COMMIT: &str = "commit_transaction";
 #[async_trait]
 impl SinkSession for KafkaSession {
     async fn write(&mut self, batch: &[Change], commit: SinkCommit) -> TxnOutcome {
+        self.write_with(batch, commit, None).await
+    }
+
+    /// Like `write`, but the records carry `walle-pipeline`, `walle-partition`, `walle-epoch` and
+    /// their `offset` (the same shape as at_least_once), and the fence is checked before each
+    /// produce. A lost fence leaves the rest of the batch unproduced, so the transaction is
+    /// aborted and `Retry` is returned: nothing becomes visible. `Retry` wins over `Rejected`:
+    /// when the fence is invalid at the end of a failed batch, even a record that failed fatally
+    /// earlier is not reported, since a worker that lost its partition must not drop changes;
+    /// the new owner meets the record again and rejects it itself.
+    async fn write_fenced(
+        &mut self,
+        batch: &[Change],
+        delivery: Delivery<'_>,
+        commit: SinkCommit,
+    ) -> TxnOutcome {
+        self.write_with(batch, commit, Some(delivery)).await
+    }
+}
+
+impl KafkaSession {
+    async fn write_with(
+        &mut self,
+        batch: &[Change],
+        commit: SinkCommit,
+        delivery: Option<Delivery<'_>>,
+    ) -> TxnOutcome {
         if self.dead {
             return TxnOutcome::Unknown(SinkError::retryable("session closed"));
         }
-        let outcome = self.transaction(batch, commit).await;
+        let outcome = self.transaction(batch, commit, delivery).await;
         if matches!(outcome, TxnOutcome::Fenced(_) | TxnOutcome::Unknown(_)) {
             self.dead = true;
         }
