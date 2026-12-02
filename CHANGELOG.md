@@ -6,6 +6,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Features
 
+- Helm chart (plan 12b) (cf01187)
 - Distributed mode, part 1 (plan 12a) — leased readers and workers over the system DB (69deda0)
 - Docs site, edge image and pre-publication hardening (plan 11) (2f96417)
 - Log retention and backlog limits (plan 10) (8acd05c)
@@ -32,6 +33,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after plan 12a-F (b4a9001)
 - Regenerate the changelog after plan 12a (73a6831)
 - Regenerate the changelog after the plan 11 squash (2584f4b)
 
