@@ -25,11 +25,14 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Bug fixes
 
+- **webhook:** Let the sink config override host (340ec85)
+- Delivery fencing for distributed mode (plan 12a-F) (2da9536)
 - **testkit:** Kafka start readiness by probe, diagnosed and retried (d8c7362)
 - **source-postgres:** Readiness follows the replication slot for the pipeline's life (cd68656)
 
 ### Documentation
 
+- Regenerate the changelog after plan 12a (73a6831)
 - Regenerate the changelog after the plan 11 squash (2584f4b)
 
 ### Infrastructure
