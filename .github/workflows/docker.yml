@@ -66,7 +66,7 @@ jobs:
           output-format: sarif
       - name: Upload the scan report
         if: always() && steps.scan.outputs.sarif != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: grype-report
           path: ${{ steps.scan.outputs.sarif }}
@@ -76,7 +76,7 @@ jobs:
       - name: Save the image
         run: docker save "$IMAGE" | gzip > walle-image.tar.gz
       - name: Upload the image
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: walle-image
           path: walle-image.tar.gz

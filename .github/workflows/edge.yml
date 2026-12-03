@@ -108,7 +108,7 @@ jobs:
           severity-cutoff: high
           fail-build: true
           output-format: sarif
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always() && steps.scan.outputs.sarif != ''
         with:
           name: grype-report-${{ matrix.arch }}
@@ -136,7 +136,7 @@ jobs:
         run: |
           mkdir -p digests
           touch "digests/${DIGEST#sha256:}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: digests-${{ matrix.arch }}
           path: digests/*
