@@ -294,7 +294,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: digests
           pattern: digests-*
@@ -474,7 +474,7 @@ jobs:
       PRERELEASE: ${{ needs.version.outputs.prerelease }}
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: '{tarball,chart}*'
