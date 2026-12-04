@@ -10,6 +10,8 @@ fmt:
 
 clippy:
     cargo clippy --workspace --all-targets -- -D warnings
+    # The binary without its optional sinks and UI (feature-gated imports go stale unnoticed).
+    cargo clippy -p walle --all-targets --no-default-features -- -D warnings
 
 test:
     cargo test --workspace

@@ -179,6 +179,7 @@ async fn leader_and_standby(f: &Fixture) -> (Proc, Proc) {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn reader_failover_after_kill_resumes_within_bound() {
+    let _heavy = heavy_slot();
     let f = Fixture::new().await;
     let (mut a, mut b) = leader_and_standby(&f).await;
     let writers = Writers::start(&f.src, Duration::from_millis(50)).await;
@@ -208,6 +209,7 @@ async fn reader_failover_after_kill_resumes_within_bound() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn graceful_handover_is_fast() {
+    let _heavy = heavy_slot();
     let f = Fixture::new().await;
     let (mut a, mut b) = leader_and_standby(&f).await;
     let mut expected = insert(&f.src, 1..=20).await;
@@ -231,6 +233,7 @@ async fn graceful_handover_is_fast() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn stalled_leader_walsender_is_terminated() {
+    let _heavy = heavy_slot();
     let f = Fixture::new().await;
     let (mut a, mut b) = leader_and_standby(&f).await;
     let mut expected = insert(&f.src, 1..=20).await;
@@ -721,6 +724,7 @@ async fn takeover_with_held_append(hold: Hold) {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn reader_takeover_with_append_in_flight_loses_and_duplicates_nothing() {
+    let _heavy = heavy_slot();
     takeover_with_held_append(Hold::BeforeStore).await;
     takeover_with_held_append(Hold::AfterCommit).await;
 }
@@ -730,6 +734,7 @@ async fn reader_takeover_with_append_in_flight_loses_and_duplicates_nothing() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn dropped_run_stops_renewing_and_the_standby_takes_over() {
+    let _heavy = heavy_slot();
     let f = Fixture::new().await;
     let config = Config::parse_with_env(&f.yaml, |_| None).expect("valid config");
     let a = Instance::start(config.clone(), RunHooks::default());

@@ -85,7 +85,10 @@ COPY --from=portable /out/THIRD-PARTY-LICENSES.html /THIRD-PARTY-LICENSES.html
 COPY --from=ui /ui/dist/THIRD-PARTY-LICENSES.txt /THIRD-PARTY-LICENSES-UI.txt
 
 FROM ${RUNTIME_IMAGE} AS runtime
-LABEL org.opencontainers.image.source="https://github.com/walle-io/walle"
+# GHCR shows the description of a multi-arch image from its index annotation, which edge.yml and
+# release.yml set to the same text (IMAGE_DESCRIPTION); this label covers each platform image.
+LABEL org.opencontainers.image.source="https://github.com/walle-io/walle" \
+      org.opencontainers.image.description="Postgres change data capture to webhooks, Kafka and NATS, with per-sink delivery guarantees, built to scale out."
 COPY --from=build /out/walle /usr/local/bin/walle
 COPY LICENSE /usr/share/doc/walle/LICENSE
 COPY --from=build /out/THIRD-PARTY-LICENSES.html /usr/share/doc/walle/THIRD-PARTY-LICENSES.html

@@ -1,13 +1,15 @@
 //! Test helpers (feature `testing`): create topics, read them back, inspect open transactions and
 //! plant group offsets. They panic on errors.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer};
-use rdkafka::message::{Headers, Message};
+use rdkafka::error::KafkaError;
+use rdkafka::message::{BorrowedMessage, Headers, Message};
 use rdkafka::{Offset, TopicPartitionList};
 
 /// One record read back from a topic.
@@ -94,11 +96,32 @@ pub async fn read_topic_uncommitted(
     .expect("read_topic_uncommitted task")
 }
 
+/// Every committed record of `topic`, read until each partition reports its end (its last
+/// stable offset, with `read_committed`). Unlike [`read_topic`] with `usize::MAX`, which returns
+/// whatever it read when `timeout` ends, this read is complete or it panics. Use it once nothing
+/// writes to the topic any more.
+///
+/// # Panics
+/// If the consumer cannot be created, the topic's metadata never appears, or some partition has
+/// not reached its end within `timeout`.
+pub async fn read_topic_to_end(bootstrap: &str, topic: &str, timeout: Duration) -> Vec<Received> {
+    let bootstrap = bootstrap.to_owned();
+    let topic = topic.to_owned();
+    tokio::task::spawn_blocking(move || read_to_end_blocking(&bootstrap, &topic, timeout))
+        .await
+        .expect("read_topic_to_end task")
+}
+
 const READ_COMMITTED: &str = "read_committed";
 const READ_UNCOMMITTED: &str = "read_uncommitted";
 
 /// A consumer of a fresh, unique group with `isolation.level = isolation`.
 fn consumer(bootstrap: &str, isolation: &str) -> BaseConsumer {
+    consumer_with(bootstrap, isolation, false)
+}
+
+/// [`consumer`], reporting the end of each partition when `eof` (`enable.partition.eof`).
+fn consumer_with(bootstrap: &str, isolation: &str, eof: bool) -> BaseConsumer {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -109,6 +132,7 @@ fn consumer(bootstrap: &str, isolation: &str) -> BaseConsumer {
         .set("enable.auto.commit", "false")
         .set("auto.offset.reset", "earliest")
         .set("isolation.level", isolation)
+        .set("enable.partition.eof", eof.to_string())
         .create()
         .expect("kafka consumer")
 }
@@ -131,6 +155,40 @@ fn partitions(consumer: &BaseConsumer, topic: &str, deadline: Instant) -> Vec<i3
     }
 }
 
+/// Assign every partition of `topic` to `consumer` from the beginning (no group rebalance to
+/// wait for); returns their ids.
+fn assign_all(consumer: &BaseConsumer, topic: &str, deadline: Instant) -> Vec<i32> {
+    let partitions = partitions(consumer, topic, deadline);
+    let mut assignment = TopicPartitionList::new();
+    for &p in &partitions {
+        assignment
+            .add_partition_offset(topic, p, Offset::Beginning)
+            .expect("assignment offset");
+    }
+    consumer.assign(&assignment).expect("assign partitions");
+    partitions
+}
+
+fn received(m: &BorrowedMessage<'_>) -> Received {
+    Received {
+        partition: m.partition(),
+        offset: m.offset(),
+        key: m.key().unwrap_or_default().to_vec(),
+        value: m
+            .payload()
+            .map(|p| serde_json::from_slice(p).expect("record value is JSON"))
+            .unwrap_or(serde_json::Value::Null),
+        headers: m
+            .headers()
+            .map(|hs| {
+                hs.iter()
+                    .map(|h| (h.key.to_owned(), h.value.unwrap_or_default().to_vec()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
 fn read_blocking(
     bootstrap: &str,
     topic: &str,
@@ -140,16 +198,7 @@ fn read_blocking(
 ) -> Vec<Received> {
     let deadline = Instant::now() + timeout;
     let consumer = consumer(bootstrap, isolation);
-
-    // Assign every partition directly: no group rebalance to wait for.
-    let partitions = partitions(&consumer, topic, deadline);
-    let mut assignment = TopicPartitionList::new();
-    for p in partitions {
-        assignment
-            .add_partition_offset(topic, p, Offset::Beginning)
-            .expect("assignment offset");
-    }
-    consumer.assign(&assignment).expect("assign partitions");
+    assign_all(&consumer, topic, deadline);
 
     let mut out = Vec::new();
     while out.len() < expect {
@@ -158,23 +207,37 @@ fn read_blocking(
             break;
         }
         match consumer.poll(left.min(Duration::from_millis(200))) {
-            Some(Ok(m)) => out.push(Received {
-                partition: m.partition(),
-                offset: m.offset(),
-                key: m.key().unwrap_or_default().to_vec(),
-                value: m
-                    .payload()
-                    .map(|p| serde_json::from_slice(p).expect("record value is JSON"))
-                    .unwrap_or(serde_json::Value::Null),
-                headers: m
-                    .headers()
-                    .map(|hs| {
-                        hs.iter()
-                            .map(|h| (h.key.to_owned(), h.value.unwrap_or_default().to_vec()))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            }),
+            Some(Ok(m)) => out.push(received(&m)),
+            Some(Err(e)) => panic!("consume {topic}: {e}"),
+            None => {}
+        }
+    }
+    out
+}
+
+/// [`read_topic_to_end`]: poll until every partition has reported `PartitionEOF` with nothing
+/// read after that report (librdkafka reports it again after records that arrive later).
+fn read_to_end_blocking(bootstrap: &str, topic: &str, timeout: Duration) -> Vec<Received> {
+    let deadline = Instant::now() + timeout;
+    let consumer = consumer_with(bootstrap, READ_COMMITTED, true);
+    let mut open: BTreeSet<i32> = assign_all(&consumer, topic, deadline).into_iter().collect();
+    let mut out = Vec::new();
+    while !open.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !left.is_zero(),
+            "read {topic} for {timeout:?}: partitions {open:?} never reached their end \
+             ({} records read)",
+            out.len()
+        );
+        match consumer.poll(left.min(Duration::from_millis(200))) {
+            Some(Ok(m)) => {
+                open.insert(m.partition());
+                out.push(received(&m));
+            }
+            Some(Err(KafkaError::PartitionEOF(p))) => {
+                open.remove(&p);
+            }
             Some(Err(e)) => panic!("consume {topic}: {e}"),
             None => {}
         }

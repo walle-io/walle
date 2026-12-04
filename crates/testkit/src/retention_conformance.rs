@@ -20,7 +20,7 @@ use walle_core::log::{
 use walle_core::parking::OwnerFence;
 use walle_core::retention::{
     Discard, DiscardKind, FORGET_GROUP_ACTION, FloorRaise, ForgetBy, LimitKind, LogRetention,
-    PartitionUsage, Trimmed,
+    PartitionUsage, Trimmed, UnconsumedBound,
 };
 use walle_core::{Change, SourceId};
 
@@ -90,13 +90,18 @@ async fn own<L: LogRetention>(root: &L, partition: u32) -> PartitionUsage {
     found
 }
 
-/// Trim physical partition `physical` of everything trimmable now.
+/// Trim physical partition `physical` of everything trimmable now; with `unconsumed_to`, a
+/// partition no group reads up to there, as if `max_messages` had been reached.
 async fn trim_physical<L: LogRetention>(
     root: &L,
     physical: u32,
     unconsumed_to: Option<Offset>,
 ) -> Trimmed {
-    root.trim(physical, Duration::ZERO, ALL, unconsumed_to)
+    let unconsumed = unconsumed_to.map(|to| UnconsumedBound {
+        to,
+        reason: LimitKind::Messages,
+    });
+    root.trim(physical, Duration::ZERO, ALL, unconsumed)
         .await
         .unwrap()
         .expect("no other process holds the trim lock")
@@ -133,6 +138,7 @@ pub async fn trim_keeps_everything_a_group_needs<L: LogRetention>(
             entries: 10,
             bytes: trimmed.bytes,
             start: Offset(10),
+            discard: None,
         }
     );
     assert!(trimmed.bytes > 0);
@@ -202,6 +208,7 @@ pub async fn trim_with_no_groups_keeps_everything<L: LogRetention>(
             entries: 0,
             bytes: 0,
             start: Offset(0),
+            discard: None,
         }
     );
     assert_eq!(log.read(0, Offset(0), 100).await.unwrap().len(), 12);
@@ -1113,7 +1120,9 @@ pub async fn unadopted_group_below_the_shared_end_holds_it<L: LogRetention + Log
 }
 
 /// No group reads `c` (one reads `a`): a trim with no `unconsumed_to` keeps everything, one with
-/// `Some(o)` deletes the whole batches up to `o`; once a group reads `c`, it bounds the trim.
+/// `Some(o)` deletes the whole batches up to `o` and records what it gave up in the same call
+/// (no crash can separate the two); once a group reads `c`, it bounds the trim and nothing is
+/// recorded.
 pub async fn unconsumed_namespace_trims_to_the_given_bound<L: LogRetention + LogNamespaces>(
     make: impl AsyncFn(u32, Vec<(u32, Change)>) -> Arc<L>,
 ) {
@@ -1142,10 +1151,33 @@ pub async fn unconsumed_namespace_trims_to_the_given_bound<L: LogRetention + Log
         ),
         ("c", 1, 2, Offset(2))
     );
+    let recorded = trimmed.discard.expect("a bounded trim records its discard");
+    assert_eq!(
+        recorded,
+        Discard {
+            pipeline: String::new(),
+            namespace: Some("c".into()),
+            partition: 0,
+            from: Offset(0),
+            to: Offset(2),
+            entries: 2,
+            kind: DiscardKind::FloorRaised,
+            reason: LimitKind::Messages,
+            at: recorded.at,
+        }
+    );
+    let stored = root.discards("", None, 10).await.unwrap();
+    assert_eq!(
+        stored.iter().map(|(_, d)| d).collect::<Vec<_>>(),
+        [&recorded],
+        "the store holds the trim's discard"
+    );
     let gc = group("gc");
     assert_eq!(c.join(&gc, &consumer(), 0).await.unwrap(), Offset(2));
     let trimmed = trim_physical(&*root, pc, Some(Offset(6))).await;
     assert_eq!((trimmed.batches, trimmed.start), (0, Offset(2)));
+    assert_eq!(trimmed.discard, None);
+    assert_eq!(root.discards("", None, 10).await.unwrap().len(), 1);
 }
 
 /// A group at 1 with `E_0 = 3` and two entries of its namespace after it: 4 entries, 2 of them

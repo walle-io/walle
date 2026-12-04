@@ -19,6 +19,9 @@ permissions:
 
 env:
   GHCR_IMAGE: ghcr.io/walle-io/walle
+  # The package description GHCR shows: the index annotation below. Same text as the Dockerfile's
+  # org.opencontainers.image.description label.
+  IMAGE_DESCRIPTION: "Postgres change data capture to webhooks, Kafka and NATS, with per-sink delivery guarantees, built to scale out."
   # The chart is pushed to oci://$GHCR_CHARTS/walle (ghcr.io/walle-io/charts/walle).
   GHCR_CHARTS: ghcr.io/walle-io/charts
 
@@ -330,6 +333,7 @@ jobs:
         run: |
           # shellcheck disable=SC2046
           docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.description=$IMAGE_DESCRIPTION" \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf "$GHCR_IMAGE@sha256:%s " *)
       - name: Inspect

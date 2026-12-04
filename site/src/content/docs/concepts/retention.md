@@ -139,7 +139,7 @@ it with the default `log.backlog`, measured from the namespace's log start:
 - under `discard: block` its reader waits at the limit (10 GiB by default), and the status pages,
   `walle log status` and `walle check --connect` name the source;
 - under `discard: old` the janitor trims it from the front to the limit and records a discard with
-  an empty pipeline and the namespace.
+  an empty pipeline and the namespace, in the same transaction as the trim.
 
 A pipeline added for the source later starts at the namespace's log start. While any group has no
 namespace recorded yet (just after an upgrade, see above), no namespace counts as unconsumed.

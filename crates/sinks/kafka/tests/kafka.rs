@@ -8,7 +8,7 @@ use serde_json::{Value as Json, json};
 use walle_core::payload::{ChangeV1, hex};
 use walle_core::sink::{AlwaysValid, Delivery, ErrorClass, Sink, SinkFactory};
 use walle_core::{Change, Row, Value};
-use walle_sink_kafka::testing::{Received, create_topic, read_topic};
+use walle_sink_kafka::testing::{Received, create_topic, read_topic, read_topic_to_end};
 use walle_sink_kafka::{
     HEADER_IDEMPOTENCY_KEY, HEADER_OP, HEADER_ORIGIN, HEADER_PAYLOAD_VERSION,
     HEADER_SCHEMA_VERSION, HEADER_SOURCE, HEADER_TRACEPARENT, KafkaConfig, KafkaSink,
@@ -94,6 +94,38 @@ async fn per_key_order_on_one_partition() {
             .collect();
         assert_eq!(got, sent, "send order of key {key:?}");
     }
+}
+
+/// `read_topic_to_end` returns every record, from every partition (one of them empty), and
+/// returns once each partition is read to its end, not when its timeout ends.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn read_topic_to_end_reads_every_partition() {
+    let kafka = KafkaContainer::start().await;
+    create_topic(&kafka.bootstrap(), "whole", 8).await;
+    let sink = sink(&kafka.bootstrap(), "whole", json!({}));
+    // Keys 0..6 on at most 7 partitions, so at least one of the 8 stays empty.
+    let batch: Vec<Change> = (0..300u64)
+        .map(|i| change("src", i + 1, (i % 7) as i64))
+        .collect();
+    assert_all_ok(&sink.deliver(&batch).await);
+
+    let started = Instant::now();
+    let records = read_topic_to_end(&kafka.bootstrap(), "whole", READ_TIMEOUT).await;
+    assert_eq!(records.len(), batch.len());
+    assert!(
+        started.elapsed() < READ_TIMEOUT / 2,
+        "read for {:?}: it waited for its timeout",
+        started.elapsed()
+    );
+    let mut got: Vec<Vec<u8>> = records
+        .iter()
+        .map(|r| r.header(HEADER_IDEMPOTENCY_KEY).unwrap().to_vec())
+        .collect();
+    let mut sent: Vec<Vec<u8>> = batch.iter().map(idempotency_hex).collect();
+    got.sort();
+    sent.sort();
+    assert_eq!(got, sent);
 }
 
 #[tokio::test]

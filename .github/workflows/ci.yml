@@ -33,6 +33,9 @@ jobs:
         run: cargo fmt --all --check
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The binary without its optional sinks and UI, so feature-gated imports cannot go stale.
+      - name: clippy (no default features)
+        run: cargo clippy -p walle --all-targets --locked --no-default-features -- -D warnings
       - name: test
         run: cargo test --workspace --locked
 

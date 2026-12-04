@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -572,6 +572,51 @@ impl Drop for Proc {
         let _ = std::fs::remove_file(&self.config_path);
         let _ = std::fs::remove_file(&self.log_path);
     }
+}
+
+/// How many heavy tests of one test binary run at once by default; `WALLE_TEST_HEAVY` overrides
+/// it (at least 1).
+const HEAVY_DEFAULT: usize = 2;
+
+/// Running heavy tests of this binary, and a condition signalled when one ends.
+static HEAVY: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// A slot of [`heavy_slot`]; freed when dropped (also when the test panics).
+pub struct HeavySlot(());
+
+impl Drop for HeavySlot {
+    fn drop(&mut self) {
+        let (running, ended) = &HEAVY;
+        *running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
+        ended.notify_one();
+    }
+}
+
+/// Wait (blocking) until fewer than `WALLE_TEST_HEAVY` (default 2) heavy tests of this binary
+/// run, and hold a slot until the returned guard drops. A heavy test runs Postgres, often Kafka,
+/// and several `walle` processes with bounded waits. `cargo test` runs as many tests at once as
+/// the host has CPUs, and four of them at once starved a 4-vCPU CI runner: a walle process took
+/// 15 s to start, a rebalance 17 s, and timing-bound assertions failed (CI run 47318372467). Call
+/// it first, before the test starts anything.
+pub fn heavy_slot() -> HeavySlot {
+    let limit = std::env::var("WALLE_TEST_HEAVY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(HEAVY_DEFAULT)
+        .max(1);
+    let (running, ended) = &HEAVY;
+    let mut n = running
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while *n >= limit {
+        n = ended
+            .wait(n)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    *n += 1;
+    HeavySlot(())
 }
 
 /// Wait until the receiver holds `n` accepted or attempted changes.

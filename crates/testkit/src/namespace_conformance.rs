@@ -15,7 +15,7 @@ use walle_core::log::{
     ConsumerGroup, ConsumerLease, LogError, LogNamespaces, Offset, OffsetRange, SHARED_NAMESPACE,
     WriterLease,
 };
-use walle_core::retention::LogRetention;
+use walle_core::retention::{LimitKind, LogRetention, UnconsumedBound};
 use walle_core::{Change, SourceId};
 
 use crate::change;
@@ -382,7 +382,15 @@ pub async fn join_skips_a_trimmed_gap_above_the_shared_end<L: LogNamespaces + Lo
         .expect("b is listed")
         .base;
     let trimmed = log
-        .trim(base, Duration::ZERO, 100, Some(Offset(4)))
+        .trim(
+            base,
+            Duration::ZERO,
+            100,
+            Some(UnconsumedBound {
+                to: Offset(4),
+                reason: LimitKind::Messages,
+            }),
+        )
         .await
         .unwrap()
         .expect("the trim lock is free");

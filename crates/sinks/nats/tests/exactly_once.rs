@@ -228,12 +228,17 @@ async fn atomic_on_stream_without_allow_atomic_is_server_error() {
 
 /// A restart lands inside a batch: batches are published back to back while the server stops.
 /// The interrupted batch fails with `Transport` (not stored) or `Unknown` (all or nothing).
+///
+/// The stop waits until the publisher has seen a batch commit: how long a batch of `N` takes
+/// depends on the host's load (about 15 ms on a quiet machine, more than 100 ms on a busy CI
+/// runner), so a fixed head start could stop the server inside the first batch.
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn atomic_restart_before_commit_is_not_stored_or_unknown() {
     const N: usize = 1000;
     let nats = server_with_stream("RESTART", &["restart"], true).await;
     let c = connect(&nats.url()).await;
+    let (commits_tx, mut commits) = tokio::sync::watch::channel(0u64);
     let publishing = {
         let client = c.client().clone();
         tokio::spawn(async move {
@@ -244,14 +249,29 @@ async fn atomic_restart_before_commit_is_not_stored_or_unknown() {
                     Ok(ack) => {
                         assert_eq!(ack.count, N as u64);
                         committed += 1;
+                        commits_tx.send_replace(committed);
                     }
                     Err(e) => return (committed, e),
                 }
             }
         })
     };
-    // Let a few batches commit first.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Stop only once a batch has committed; the publisher keeps going, so the stop lands in a
+    // later batch.
+    // The value is copied out: the `Ref` that `wait_for` returns holds the channel's lock, which
+    // the publisher's next `send_replace` would block on.
+    let first = tokio::time::timeout(Duration::from_secs(60), async {
+        commits.wait_for(|&n| n >= 1).await.map(|n| *n)
+    })
+    .await;
+    match first {
+        Ok(Ok(_)) => {}
+        Ok(Err(_)) => panic!(
+            "the publisher ended before a batch committed: {:?}",
+            publishing.await.unwrap()
+        ),
+        Err(_) => panic!("no batch committed within 60 s"),
+    }
     nats.stop().await;
     let (committed, error) = publishing.await.unwrap();
     nats.start_again().await;

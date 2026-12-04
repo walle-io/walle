@@ -160,11 +160,12 @@
 //! - *Trims* run in one READ COMMITTED transaction: the partition's trim try-lock (another
 //!   process trimming it means this one skips), `log_starts ... FOR UPDATE` (the start `s`),
 //!   then `F`, the least `max(committed, floor)` over the partition's groups, read from
-//!   `consumer_offsets` *after* that lock (no group: the caller's `unconsumed_to`, else `F = s`,
+//!   `consumer_offsets` *after* that lock (no group: the caller's unconsumed bound, else `F = s`,
 //!   decision N8). It deletes at most `max_batches`
 //!   batches with `start_offset >= s` and `end_offset <= F` in offset order (with `keep`, only
 //!   the run of them from `s` appended at least `keep` ago) and moves the start to the end of
-//!   the last.
+//!   the last. When the caller's bound set `F` and entries were deleted, it inserts the
+//!   `log_discards` row recording them in the same transaction.
 //! - *Joins* register a fresh consumer group at its stream's start in one statement,
 //!   `INSERT INTO consumer_offsets ... SELECT ... FROM log_starts ... FOR SHARE ON CONFLICT ...`
 //!   (both `log_starts` rows of the stream, see "Lock order"), then read the stored row (its

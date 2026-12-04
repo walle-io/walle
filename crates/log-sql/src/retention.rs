@@ -18,7 +18,7 @@ use walle_core::log::{LogError, Offset, SHARED_NAMESPACE};
 use walle_core::parking::OwnerFence;
 use walle_core::retention::{
     BatchSpan, Discard, DiscardKind, FORGET_GROUP_ACTION, FloorRaise, ForgetBy, GroupUsage,
-    LimitKind, LogRetention, LogUsage, PartitionUsage, Trimmed,
+    LimitKind, LogRetention, LogUsage, PartitionUsage, Trimmed, UnconsumedBound,
 };
 
 use crate::postgres::{
@@ -240,7 +240,7 @@ impl PgLog {
         partition: u32,
         keep: Duration,
         max_batches: u32,
-        unconsumed_to: Option<Offset>,
+        unconsumed: Option<UnconsumedBound>,
         hold: Option<(oneshot::Sender<()>, F)>,
     ) -> Result<Option<Trimmed>, LogError> {
         let p = i32::try_from(partition).map_err(|_| LogError::NoSuchPartition(partition))?;
@@ -307,7 +307,8 @@ impl PgLog {
         .await
         .map_err(backend)?;
         // Decision N8: a partition no group bounds keeps everything unless the caller bounds it.
-        let needed = needed.unwrap_or_else(|| unconsumed_to.map_or(start, offset_param));
+        let unconsumed = unconsumed.filter(|_| needed.is_none());
+        let needed = needed.unwrap_or_else(|| unconsumed.map_or(start, |b| offset_param(b.to)));
         // 4 and 5. At most `max_batches` batches from the start that end at or before `needed`,
         // in offset order (bounded on both sides by the primary key, so dead index entries left
         // of the start are not rescanned); with `keep`, only the run of them from the start
@@ -340,6 +341,7 @@ impl PgLog {
             entries: 0,
             bytes: 0,
             start: offset(start),
+            discard: None,
         };
         let Some(hi) = hi else {
             tx.commit().await.map_err(backend)?;
@@ -367,6 +369,25 @@ impl PgLog {
             .execute(&mut *tx)
             .await
             .map_err(backend)?;
+        // 7. A trim the caller's bound made records what it gave up in this transaction, so no
+        // crash can delete the entries without the record (decision N8).
+        if let Some(bound) = unconsumed
+            && entries > 0
+        {
+            let row: DiscardRow = sqlx::query_as(INSERT_DISCARD)
+                .bind("")
+                .bind(logical)
+                .bind(hi - entries)
+                .bind(hi)
+                .bind(entries)
+                .bind(DiscardKind::FloorRaised.as_str())
+                .bind(bound.reason.as_str())
+                .bind(Some(trimmed.namespace.as_str()))
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(backend)?;
+            trimmed.discard = Some(discard_row(row)?.1);
+        }
         if let Some((held, release)) = hold {
             let _ = held.send(());
             release.await;
@@ -460,13 +481,13 @@ impl LogRetention for PgLog {
         physical: u32,
         keep: Duration,
         max_batches: u32,
-        unconsumed_to: Option<Offset>,
+        unconsumed: Option<UnconsumedBound>,
     ) -> Result<Option<Trimmed>, LogError> {
         self.trim_with(
             physical,
             keep,
             max_batches,
-            unconsumed_to,
+            unconsumed,
             None::<(oneshot::Sender<()>, std::future::Ready<()>)>,
         )
         .await

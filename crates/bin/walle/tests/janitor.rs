@@ -21,7 +21,7 @@ use walle_core::log::{
 use walle_core::retention::LimitKind;
 use walle_core::retention::{
     BacklogDiscard, BacklogLimits, BatchSpan, Discard, FloorRaise, ForgetBy, LogRetention,
-    LogUsage, Trimmed,
+    LogUsage, Trimmed, UnconsumedBound,
 };
 use walle_core::{Change, SourceId};
 use walle_log_sql::PgLog;
@@ -74,9 +74,9 @@ impl LogRetention for Checked {
         p: u32,
         keep: Duration,
         max: u32,
-        unconsumed_to: Option<Offset>,
+        unconsumed: Option<UnconsumedBound>,
     ) -> Result<Option<Trimmed>, LogError> {
-        self.count(self.inner.trim(p, keep, max, unconsumed_to).await)
+        self.count(self.inner.trim(p, keep, max, unconsumed).await)
     }
 
     async fn oldest_batches(

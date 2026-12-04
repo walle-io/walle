@@ -17,7 +17,15 @@
 //! lines.
 //!
 //! Every container carries the label [`LABEL`] with a value unique to the process and call; a
-//! container whose start fails is removed with `docker rm -f` by that label before the panic.
+//! container whose start fails is removed with `docker rm -f` by that label.
+//!
+//! The server is ready when it sends its `INFO` line on its host port; testcontainers only
+//! creates and starts the container (no log-line wait, whose timeout says nothing about why). As
+//! for Kafka ([`crate::kafka`]), a start that does not finish within [`START_TIMEOUT`], or a
+//! server that runs but never answers within [`READY_TIMEOUT`], is described (state, exit code,
+//! time waited, last log lines), removed and retried on a fresh port, up to [`ATTEMPTS`] in all,
+//! each retry logged with its reason. A server that keeps exiting fails the start at once: that
+//! is its configuration, not chance.
 //!
 //! The certificates and credentials under `fixtures/nats` are for tests only (see its README).
 
@@ -27,13 +35,17 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use testcontainers::core::wait::LogWaitStrategy;
+use std::time::Instant;
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
-const READY: &str = "Server is ready";
+/// How long the server has to answer once its container runs.
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long testcontainers has to create and start the container (no readiness wait).
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+/// Start attempts (each on a fresh host port) before giving up.
+const ATTEMPTS: u32 = 3;
 
 /// Label key on every server container; the value is `<pid>-<n>`, unique per start.
 pub const LABEL: &str = "walle.test.nats";
@@ -232,18 +244,46 @@ impl NatsContainer {
     /// # Panics
     /// If Docker is unavailable or the server does not come up.
     pub async fn start_with(config: NatsServerConfig) -> NatsContainer {
+        let mut failures = Vec::new();
+        for attempt in 1..=ATTEMPTS {
+            let lease = crate::ports::free_port();
+            let port = lease.port();
+            match Self::try_start(&config, lease).await {
+                Ok(nats) => return nats,
+                Err(reason) => {
+                    eprintln!(
+                        "walle-testkit: nats on host port {port} \
+                         (attempt {attempt}/{ATTEMPTS}): {reason}"
+                    );
+                    failures.push(format!("port {port}: {reason}"));
+                }
+            }
+        }
+        panic!(
+            "start nats: {ATTEMPTS} attempts failed:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// One attempt on the leased host port. `Err` means this attempt failed in a way another
+    /// may not (Docker could not bind the port, the start or the server's first answer timed
+    /// out); the container and its host files are removed and the reason carries its
+    /// diagnostics. A server that keeps exiting, or any other Docker error, panics.
+    async fn try_start(
+        config: &NatsServerConfig,
+        lease: crate::ports::PortLease,
+    ) -> Result<NatsContainer, String> {
         let version = std::env::var("WALLE_TEST_NATS").unwrap_or_else(|_| "2.15.3-alpine".into());
-        let lease = crate::ports::free_port();
         let port = lease.port();
         let label = crate::labelled::start_label();
         let mut request = GenericImage::new("nats", version.as_str())
             .with_entrypoint("sh")
-            .with_wait_for(WaitFor::log(LogWaitStrategy::stderr(READY)))
+            .with_wait_for(WaitFor::Nothing)
             .with_mapped_port(port, 4222.tcp())
-            .with_startup_timeout(READY_TIMEOUT)
+            .with_startup_timeout(START_TIMEOUT)
             .with_cmd(["-c", supervisor().as_str()])
             .with_label(LABEL, label.as_str())
-            .with_copy_to(CONF_PATH, server_config(&config).into_bytes());
+            .with_copy_to(CONF_PATH, server_config(config).into_bytes());
 
         let mut dir = None;
         let mut tls_files = None;
@@ -254,7 +294,7 @@ impl NatsContainer {
             std::fs::create_dir_all(&dir).expect("create nats fixture dir");
             dir
         };
-        match &config {
+        match config {
             NatsServerConfig::Tls { material, .. } => {
                 tls = true;
                 for (name, pem) in [
@@ -287,14 +327,33 @@ impl NatsContainer {
             }
             _ => {}
         }
+        let starting = Instant::now();
         let container = match request.start().await {
             Ok(container) => container,
             Err(e) => {
+                let reason = e.to_string();
+                let state =
+                    crate::labelled::describe_labelled(LABEL, &label, crate::supervised::LOG_TAIL);
                 crate::labelled::remove_labelled(LABEL, &label);
                 if let Some(dir) = &dir {
                     let _ = std::fs::remove_dir_all(dir);
                 }
-                panic!("start nats:{version}: {e}");
+                let report = format!(
+                    "start nats:{version} failed after {:?}: {reason}\n{state}",
+                    starting.elapsed()
+                );
+                if reason.contains("address already in use")
+                    || reason.contains("port is already allocated")
+                    || matches!(
+                        e,
+                        testcontainers::TestcontainersError::WaitContainer(
+                            testcontainers::core::error::WaitContainerError::StartupTimeout
+                        )
+                    )
+                {
+                    return Err(report);
+                }
+                panic!("{report}");
             }
         };
         let nats = NatsContainer {
@@ -306,8 +365,16 @@ impl NatsContainer {
             creds_file,
             _lease: lease,
         };
-        nats.supervised().wait_until_answering(Waiting::Start).await;
-        nats
+        match nats
+            .supervised()
+            .try_wait_until_answering(Waiting::Start)
+            .await
+        {
+            Ok(()) => Ok(nats),
+            Err(failure) if failure.crash_loop => panic!("{}", failure.message),
+            // Dropping `nats` removes the container and the host files.
+            Err(failure) => Err(failure.message),
+        }
     }
 
     /// `nats://127.0.0.1:<port>`, or `tls://127.0.0.1:<port>` for a TLS server.
@@ -410,6 +477,45 @@ mod tests {
         let nats = NatsContainer::start().await;
         let info = info_line(nats.port()).expect("INFO");
         assert!(info.contains("\"jetstream\":true"), "{info}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn start_reports_a_server_that_cannot_start() {
+        use futures::FutureExt;
+        use std::time::Instant;
+        let started = Instant::now();
+        // An unknown top-level key fails the configuration check: the server exits at launch and
+        // the supervisor relaunches it.
+        let outcome = std::panic::AssertUnwindSafe(NatsContainer::start_with(
+            NatsServerConfig::Custom("walle_not_an_option: 1".into()),
+        ))
+        .catch_unwind()
+        .await;
+        let elapsed = started.elapsed();
+        let payload = match outcome {
+            Ok(_) => panic!("start of a server that cannot start returned"),
+            Err(payload) => payload,
+        };
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default();
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "start panicked after {elapsed:?}: {message}"
+        );
+        assert!(message.contains("server exited"), "{message}");
+        assert!(message.contains("exit 1"), "no exit status in: {message}");
+        assert!(
+            message.contains("--- waited"),
+            "no time waited in: {message}"
+        );
+        assert!(
+            message.contains("walle_not_an_option"),
+            "no server output in: {message}"
+        );
     }
 
     #[tokio::test]

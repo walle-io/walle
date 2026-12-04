@@ -131,6 +131,14 @@ pub struct FloorRaise {
     pub reason: LimitKind,
 }
 
+/// How far a trim may go in a partition no group reads (decision N8), and the `log.backlog`
+/// limit that made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnconsumedBound {
+    pub to: Offset,
+    pub reason: LimitKind,
+}
+
 /// What one trim deleted from one physical partition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trimmed {
@@ -144,6 +152,10 @@ pub struct Trimmed {
     pub bytes: u64,
     /// The log start after the trim; the deleted entries are `[start - entries, start)`.
     pub start: Offset,
+    /// The discard the trim recorded, when an [`UnconsumedBound`] bounded it and it deleted
+    /// entries (see [`LogRetention::trim`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discard: Option<Discard>,
 }
 
 /// Whether a discard is the janitor's floor raise or the worker's skip to the floor.
@@ -246,15 +258,20 @@ pub trait LogRetention: Send + Sync {
     /// Delete up to `max_batches` whole batches from the front of physical partition `physical`
     /// that every group reading it is past (`max(committed, floor)`, see "The retention floor")
     /// and that were appended at least `keep` ago, and move the log start past them. When no
-    /// group bounds the partition, `unconsumed_to` does (decision N8), and `None` keeps
+    /// group bounds the partition, `unconsumed` does (decision N8), and `None` keeps
     /// everything. `None` when another process holds the partition's trim lock; `Some` with
     /// zero counts when nothing is trimmable.
+    ///
+    /// A trim that `unconsumed` bounded and that deleted entries also records what it gave up,
+    /// atomically with the deletion: a `floor_raised` discard with an empty pipeline, the
+    /// partition's namespace and logical partition, the deleted range and `unconsumed.reason`,
+    /// returned in [`Trimmed::discard`].
     async fn trim(
         &self,
         physical: u32,
         keep: Duration,
         max_batches: u32,
-        unconsumed_to: Option<Offset>,
+        unconsumed: Option<UnconsumedBound>,
     ) -> Result<Option<Trimmed>, LogError>;
 
     /// Up to `limit` retained batches of `namespace`'s stream `partition` (logical), in offset

@@ -43,8 +43,8 @@ use walle_core::emit::{BlockMap, Blocked};
 use walle_core::instances::{InstanceRegistry, LogSummary, is_stale};
 use walle_core::log::{LogError, Offset, SHARED_NAMESPACE};
 use walle_core::retention::{
-    BacklogDiscard, BacklogLimits, BacklogState, Discard, DiscardKind, ForgetBy, LimitKind,
-    LogRetention, LogUsage, block_map, evaluate_backlogs, evaluate_unconsumed, plan_discards,
+    BacklogDiscard, BacklogLimits, BacklogState, Discard, ForgetBy, LimitKind, LogRetention,
+    LogUsage, UnconsumedBound, block_map, evaluate_backlogs, evaluate_unconsumed, plan_discards,
     unconsumed_usage,
 };
 use walle_telemetry::LogMetrics;
@@ -700,7 +700,7 @@ impl Janitor {
         &mut self,
         usage: &LogUsage,
         unconsumed: &[BacklogState],
-    ) -> Result<BTreeMap<u32, (Offset, LimitKind)>, LogError> {
+    ) -> Result<BTreeMap<u32, UnconsumedBound>, LogError> {
         let limits = (self.limits)("");
         let mut bounds = BTreeMap::new();
         for state in unconsumed
@@ -740,7 +740,13 @@ impl Janitor {
                     .iter()
                     .find(|p| p.partition == raise.partition)
                 {
-                    bounds.insert(p.physical, (raise.to, raise.reason));
+                    bounds.insert(
+                        p.physical,
+                        UnconsumedBound {
+                            to: raise.to,
+                            reason: raise.reason,
+                        },
+                    );
                 }
             }
         }
@@ -748,12 +754,12 @@ impl Janitor {
     }
 
     /// Trim every physical partition some batch of which every group reading it is past, and
-    /// each unconsumed namespace's partition to its bound in `unconsumed` (recording what it
-    /// gave up).
+    /// each unconsumed namespace's partition to its bound in `unconsumed` (the store records
+    /// what such a trim gave up in the same transaction; this logs it).
     async fn trim(
         &mut self,
         usage: &LogUsage,
-        unconsumed: &BTreeMap<u32, (Offset, LimitKind)>,
+        unconsumed: &BTreeMap<u32, UnconsumedBound>,
     ) -> Result<(), LogError> {
         for p in &usage.partitions {
             // A partition with no group keeps everything; one whose groups all need its start
@@ -774,27 +780,19 @@ impl Janitor {
             // (decision N8).
             let bound = match (needed, unconsumed.get(&p.physical)) {
                 (Some(needed), _) if needed > p.start => None,
-                (None, Some(&(to, reason))) if to > p.start => Some((to, reason)),
+                (None, Some(&bound)) if bound.to > p.start => Some(bound),
                 _ => continue,
             };
             let started = Instant::now();
             let trimmed = self
                 .log
-                .trim(
-                    p.physical,
-                    self.settings.keep,
-                    self.settings.batch,
-                    bound.map(|(to, _)| to),
-                )
+                .trim(p.physical, self.settings.keep, self.settings.batch, bound)
                 .await?;
             let Some(trimmed) = trimmed else {
                 continue;
             };
-            if let Some((_, reason)) = bound
-                && trimmed.entries > 0
-            {
-                self.record_unconsumed(p.partition, &trimmed, reason)
-                    .await?;
+            if let Some(discard) = &trimmed.discard {
+                log_unconsumed(discard);
             }
             self.metrics
                 .retention
@@ -809,41 +807,6 @@ impl Janitor {
                 self.metrics.retention.trimmed_bytes.add(trimmed.bytes, &[]);
             }
         }
-        Ok(())
-    }
-
-    /// Record what a trim of an unconsumed namespace's partition (logical `partition`) gave up:
-    /// a discard with an empty pipeline and the namespace (decision N8).
-    async fn record_unconsumed(
-        &self,
-        partition: u32,
-        trimmed: &walle_core::retention::Trimmed,
-        reason: LimitKind,
-    ) -> Result<(), LogError> {
-        let from = Offset(trimmed.start.0.saturating_sub(trimmed.entries));
-        let discard = Discard {
-            pipeline: String::new(),
-            namespace: Some(trimmed.namespace.clone()),
-            partition,
-            from,
-            to: trimmed.start,
-            entries: trimmed.entries,
-            kind: DiscardKind::FloorRaised,
-            reason,
-            at: 0,
-        };
-        self.log.record_skip(&discard, None).await?;
-        tracing::warn!(
-            source = %trimmed.namespace,
-            partition,
-            from = from.0,
-            to = trimmed.start.0,
-            entries = trimmed.entries,
-            reason = reason.as_str(),
-            "discard: old trimmed source {}'s namespace, which no pipeline reads, to \
-             log.backlog's limits: a pipeline added later starts after these entries",
-            trimmed.namespace
-        );
         Ok(())
     }
 
@@ -985,6 +948,22 @@ fn whole_secs(d: Duration) -> Duration {
     Duration::from_secs(d.as_secs())
 }
 
+/// Log what a trim of an unconsumed namespace's partition gave up (decision N8); the store
+/// recorded `discard` with the trim.
+fn log_unconsumed(discard: &Discard) {
+    let source = discard.namespace.as_deref().unwrap_or_default();
+    tracing::warn!(
+        source,
+        partition = discard.partition,
+        from = discard.from.0,
+        to = discard.to.0,
+        entries = discard.entries,
+        reason = discard.reason.as_str(),
+        "discard: old trimmed source {source}'s namespace, which no pipeline reads, to \
+         log.backlog's limits: a pipeline added later starts after these entries"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -998,7 +977,9 @@ mod tests {
     use walle_core::health::Readiness;
     use walle_core::instances::{Instance, InstanceError, InstanceListing, InstanceReport, Totals};
     use walle_core::log::{ConsumerGroup, ConsumerLease, LogStore, WriterLease};
-    use walle_core::retention::{BatchSpan, Discard, DiscardKind, FloorRaise, Trimmed};
+    use walle_core::retention::{
+        BatchSpan, Discard, DiscardKind, FloorRaise, Trimmed, UnconsumedBound,
+    };
     use walle_telemetry::testing::MetricsCapture;
     use walle_testkit::MemoryLog;
 
@@ -1070,11 +1051,11 @@ mod tests {
             physical: u32,
             keep: Duration,
             max_batches: u32,
-            unconsumed_to: Option<Offset>,
+            unconsumed: Option<UnconsumedBound>,
         ) -> Result<Option<Trimmed>, LogError> {
             let trimmed = self
                 .inner
-                .trim(physical, keep, max_batches, unconsumed_to)
+                .trim(physical, keep, max_batches, unconsumed)
                 .await?;
             if let Some(t) = &trimmed {
                 self.trims.lock().unwrap().push(t.clone());

@@ -37,7 +37,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::*;
 use sqlx::{Connection, PgConnection};
-use walle_sink_kafka::testing::{create_topic, read_topic};
+use walle_sink_kafka::testing::{Received, create_topic, read_topic, read_topic_to_end};
 use walle_testkit::kafka::KafkaContainer;
 use walle_testkit::pg::PgContainer;
 use wiremock::matchers::method;
@@ -668,14 +668,24 @@ fn summarize_versions(versions: &[(i64, i64)]) -> String {
         .join(", ")
 }
 
-/// Every record of [`TOPIC`] as a change, in read order (per key, partition order).
+/// Every record of [`TOPIC`] as a change, in read order (per key, partition order); at least
+/// `expect` unless `timeout` ends first.
 async fn read_changes(
     kafka: &KafkaContainer,
     expect: usize,
     timeout: Duration,
 ) -> Vec<walle_core::Change> {
-    read_topic(&kafka.bootstrap(), TOPIC, expect, timeout)
-        .await
+    changes(read_topic(&kafka.bootstrap(), TOPIC, expect, timeout).await)
+}
+
+/// Every record of [`TOPIC`] as a change, read to the end of each partition (once nothing writes
+/// to it): a complete read, not whatever a timeout allowed.
+async fn read_all_changes(kafka: &KafkaContainer) -> Vec<walle_core::Change> {
+    changes(read_topic_to_end(&kafka.bootstrap(), TOPIC, Duration::from_secs(120)).await)
+}
+
+fn changes(records: Vec<Received>) -> Vec<walle_core::Change> {
+    records
         .into_iter()
         .map(|record| {
             let element: Element = serde_json::from_value(record.value)
@@ -1129,7 +1139,7 @@ async fn distributed_chaos_loses_nothing_and_keeps_order() {
     // (1) + (2) `eos`: each change of `e2e` exactly once, per key in version order; none of
     // `s2` (7).
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let eos_changes = read_changes(&chaos.kafka, usize::MAX, Duration::from_secs(10)).await;
+    let eos_changes = read_all_changes(&chaos.kafka).await;
     let foreign: Vec<&walle_core::Change> = eos_changes
         .iter()
         .filter(|c| c.source_id.0 != SOURCE)

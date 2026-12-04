@@ -29,6 +29,9 @@ permissions:
 
 env:
   GHCR_IMAGE: ghcr.io/walle-io/walle
+  # The package description GHCR shows: the index annotation below. Same text as the Dockerfile's
+  # org.opencontainers.image.description label.
+  IMAGE_DESCRIPTION: "Postgres change data capture to webhooks, Kafka and NATS, with per-sink delivery guarantees, built to scale out."
 
 jobs:
   # Decides the architectures. arm64 uses the native ubuntu-24.04-arm runner, which is free only for
@@ -185,6 +188,7 @@ jobs:
         run: |
           # shellcheck disable=SC2046
           docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.description=$IMAGE_DESCRIPTION" \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf "$GHCR_IMAGE@sha256:%s " *)
       # Resolved through this commit's sha-<7> tag: a newer run may already have moved edge.

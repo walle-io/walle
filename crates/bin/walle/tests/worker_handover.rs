@@ -362,6 +362,7 @@ impl Hook {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn scale_workers_one_to_three_to_one_keeps_order_and_loses_nothing() {
+    let _heavy = heavy_slot();
     let hook = Hook::start().await;
     let mut cluster = Cluster::new(6, &hook.sink()).await;
     let mut reader = cluster.spawn_reader().await;
@@ -418,6 +419,7 @@ async fn scale_workers_one_to_three_to_one_keeps_order_and_loses_nothing() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn kill_worker_partitions_move_after_ttl() {
+    let _heavy = heavy_slot();
     let hook = Hook::start().await;
     let mut cluster = Cluster::new(6, &hook.sink()).await;
     let mut reader = cluster.spawn_reader().await;
@@ -456,6 +458,7 @@ async fn kill_worker_partitions_move_after_ttl() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn worker_beyond_partitions_stands_by() {
+    let _heavy = heavy_slot();
     let hook = Hook::start().await;
     let mut cluster = Cluster::new(2, &hook.sink()).await;
     let mut reader = cluster.spawn_reader().await;
@@ -519,20 +522,32 @@ async fn worker_beyond_partitions_stands_by() {
 #[cfg(feature = "kafka")]
 mod kafka {
     use super::*;
-    use walle_sink_kafka::testing::{create_topic, read_topic};
+    use walle_sink_kafka::testing::{
+        Received as KafkaRecord, create_topic, read_topic, read_topic_to_end,
+    };
     use walle_testkit::kafka::KafkaContainer;
 
     const TOPIC: &str = "cdc.items";
     const KAFKA_WAIT: Duration = Duration::from_secs(120);
 
-    /// Every change in [`TOPIC`], in read order (per key, partition order).
+    /// Every change in [`TOPIC`], in read order (per key, partition order); at least `expect`
+    /// unless `timeout` ends first.
     async fn read_changes(
         kafka: &KafkaContainer,
         expect: usize,
         timeout: Duration,
     ) -> Vec<walle_core::Change> {
-        read_topic(&kafka.bootstrap(), TOPIC, expect, timeout)
-            .await
+        changes(read_topic(&kafka.bootstrap(), TOPIC, expect, timeout).await)
+    }
+
+    /// Every change in [`TOPIC`], read to the end of each partition (once nothing writes to
+    /// it): a complete read, not whatever a timeout allowed.
+    async fn read_all_changes(kafka: &KafkaContainer) -> Vec<walle_core::Change> {
+        changes(read_topic_to_end(&kafka.bootstrap(), TOPIC, KAFKA_WAIT).await)
+    }
+
+    fn changes(records: Vec<KafkaRecord>) -> Vec<walle_core::Change> {
+        records
             .into_iter()
             .map(|record| {
                 let element: Element = serde_json::from_value(record.value)
@@ -556,6 +571,7 @@ mod kafka {
     #[tokio::test]
     #[ignore = "needs Docker"]
     async fn eos_kafka_scale_and_kill_delivers_each_change_once() {
+        let _heavy = heavy_slot();
         let kafka = KafkaContainer::start().await;
         create_topic(&kafka.bootstrap(), TOPIC, 8).await;
         let sink = format!(
@@ -617,7 +633,9 @@ mod kafka {
         stop(&mut w4).await;
         stop(&mut reader).await;
 
-        let delivered = read_versions(&kafka, usize::MAX, Duration::from_secs(3)).await;
+        // The whole topic: the loop above may have stopped at its first superset read, but the
+        // order and exactly-once check needs every record.
+        let delivered = item_versions(&read_all_changes(&kafka).await);
         if let Err(e) = check_exactly_once_order(&delivered, 0, &last_versions(&written)) {
             panic!("{e}");
         }
@@ -718,6 +736,7 @@ mod kafka {
     #[tokio::test]
     #[ignore = "needs Docker"]
     async fn handover_across_the_shared_end() {
+        let _heavy = heavy_slot();
         const PARTITIONS: u32 = 6;
         let kafka = KafkaContainer::start().await;
         create_topic(&kafka.bootstrap(), TOPIC, 8).await;
@@ -839,7 +858,7 @@ mod kafka {
         hook.assert_delivered_in_order(&expected);
 
         // Kafka: each change once, per key in version order, none of the other source.
-        let records = read_changes(&kafka, usize::MAX, Duration::from_secs(5)).await;
+        let records = read_all_changes(&kafka).await;
         let foreign: Vec<_> = records
             .iter()
             .filter(|c| c.source_id.0 != "e2e")

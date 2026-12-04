@@ -9,12 +9,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use serde_json::{Value as Json, json};
 use sqlx::{Connection, PgConnection};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use walle::cli::Role;
 use walle::config::Config;
 use walle::run::{LogLayer, RunError, RunHooks, run_with_hooks};
+use walle_api::server::ApiBound;
 use walle_core::health::Readiness;
 use walle_core::log::{
     ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset, OffsetRange,
@@ -77,6 +79,17 @@ impl Respond for Receiver {
     }
 }
 
+/// Config added to [`Harness`]'s, each starting with `, ` where it is non-empty.
+#[derive(Default)]
+struct Extra {
+    /// Inside `log: { partitions: .. }`.
+    log: &'static str,
+    /// Top-level sections.
+    top: &'static str,
+    /// Inside pipeline `pb`.
+    pb: &'static str,
+}
+
 /// A Postgres container with source DBs `srca` and `srcb` and the system DB, and a config with
 /// sources `a`, `b` and pipelines `pa`, `pb` delivering to their own receivers.
 struct Harness {
@@ -92,6 +105,11 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Harness {
+        Harness::with(Extra::default()).await
+    }
+
+    /// [`Harness::new`] with `extra` config.
+    async fn with(extra: Extra) -> Harness {
         let pg = PgContainer::start().await;
         for db in ["srca", "srcb", "sys"] {
             pg.create_db(db).await;
@@ -115,17 +133,21 @@ impl Harness {
         let yaml = format!(
             r#"
 system_db: "{sys}"
-log: {{ partitions: {PARTITIONS} }}
+log: {{ partitions: {PARTITIONS}{log} }}
+{top}
 sources:
   - {{ id: a, kind: postgres, connection: "{src_a}", publication: ns_pub }}
   - {{ id: b, kind: postgres, connection: "{src_b}", publication: ns_pub }}
 pipelines:
   - {{ id: pa, source: a, sink: {{ kind: webhook, config: {{ url: "{url_a}/hook" }} }} }}
-  - {{ id: pb, source: b, sink: {{ kind: webhook, config: {{ url: "{url_b}/hook" }} }} }}
+  - {{ id: pb, source: b, sink: {{ kind: webhook, config: {{ url: "{url_b}/hook" }} }}{pb} }}
 "#,
             sys = pg.url("sys"),
             url_a = server_a.uri(),
             url_b = server_b.uri(),
+            log = extra.log,
+            top = extra.top,
+            pb = extra.pb,
         );
         let config = Config::parse_with_env(&yaml, |_| None).expect("valid config");
         Harness {
@@ -142,15 +164,37 @@ pipelines:
 
     /// `run` with reader and worker roles and `hooks`, once both slots stream.
     async fn start(&self, hooks: RunHooks) -> Running {
+        let roles = BTreeSet::from([Role::Reader, Role::Worker]);
+        self.start_roles(roles, None, hooks).await
+    }
+
+    /// `run` with the reader, worker and api roles (the config needs an `api` section), once
+    /// both slots stream; with the API's base URL.
+    async fn start_with_api(&self) -> (Running, String) {
+        let listen = self.config.api.as_ref().expect("an api section").listen;
+        let bound = walle_api::server::bind(listen).await.expect("bind the api");
+        let base = format!("http://{}/api/v1", bound.addr());
+        let roles = BTreeSet::from([Role::Reader, Role::Worker, Role::Api]);
+        let running = self
+            .start_roles(roles, Some(bound), RunHooks::default())
+            .await;
+        (running, base)
+    }
+
+    async fn start_roles(
+        &self,
+        roles: BTreeSet<Role>,
+        api: Option<ApiBound>,
+        hooks: RunHooks,
+    ) -> Running {
         init_tracing();
         let telemetry = Telemetry::start(None).await.expect("no-op telemetry");
         let (config, shutdown) = (self.config.clone(), CancellationToken::new());
         let token = shutdown.clone();
         let task = tokio::spawn(async move {
-            let roles = BTreeSet::from([Role::Reader, Role::Worker]);
             let readiness = Readiness::new();
             let result =
-                run_with_hooks(config, roles, None, token, &telemetry, &readiness, hooks).await;
+                run_with_hooks(config, roles, api, token, &telemetry, &readiness, hooks).await;
             telemetry.shutdown().await;
             result
         });
@@ -598,4 +642,213 @@ async fn seeded_shared_range_drains_then_switches() {
         assert_per_key_order(&changes);
         assert_offsets_increase_per_key(&first);
     }
+}
+
+async fn api_get(url: &str) -> Json {
+    let response = reqwest::get(url).await.expect("api request");
+    assert_eq!(response.status(), 200, "GET {url}");
+    response.json().await.expect("a json body")
+}
+
+async fn api_post(url: &str, body: &str) -> Json {
+    let response = reqwest::Client::new()
+        .post(url)
+        .header("content-type", "application/json")
+        .body(body.to_owned())
+        .send()
+        .await
+        .expect("api request");
+    assert_eq!(response.status(), 200, "POST {url}");
+    response.json().await.expect("a json body")
+}
+
+/// Poll `GET url` until `done` holds for its body, failing on the deadline or if `run` exits.
+async fn api_until(running: &mut Running, url: &str, what: &str, done: impl Fn(&Json) -> bool) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let body = api_get(url).await;
+        if done(&body) {
+            return;
+        }
+        if running.task.is_finished() {
+            let result = (&mut running.task).await;
+            panic!("run exited while waiting for {what}: {result:?}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The status API with two sources, one of them blocked (decision N7): `GET /log` reports each
+/// namespace's own partitions and only `b`'s block, and the sources' and pipelines' status pages
+/// report the block on `b` and `pb` alone, while `a` keeps delivering. Resuming `pb` clears it.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn api_reports_per_namespace_status_with_a_blocked_source() {
+    const LIMIT: u64 = 5;
+    let h = Harness::with(Extra {
+        log: ", retention: { interval: 100ms }",
+        top: r#"api: { listen: "127.0.0.1:0" }"#,
+        pb: ", backlog: { max_messages: 5, discard: block }",
+    })
+    .await;
+    let (mut running, api) = h.start_with_api().await;
+    exec(
+        &h.src_a,
+        "insert into items select g, 0 from generate_series(1, 3) g",
+    )
+    .await;
+    exec(
+        &h.src_b,
+        "insert into items select g, 0 from generate_series(1, 3) g",
+    )
+    .await;
+    running
+        .wait("the first rows of both sources", || {
+            h.a.distinct().len() == 3 && h.b.distinct().len() == 3
+        })
+        .await;
+
+    // Hold pb, then give b a backlog past pb's limit.
+    let body = api_post(&format!("{api}/pipelines/pb/pause"), r#"{"reason":"e2e"}"#).await;
+    assert_eq!(body["requested"], true, "{body}");
+    api_until(
+        &mut running,
+        &format!("{api}/pipelines/pb"),
+        "pb paused",
+        |s| s["state"] == "paused",
+    )
+    .await;
+    exec(
+        &h.src_b,
+        "insert into items select g, 1 from generate_series(4, 13) g",
+    )
+    .await;
+    let held = json!({"pipelines": ["pb"], "reasons": ["max_messages"], "sources": ["b"]});
+    api_until(&mut running, &format!("{api}/log"), "b held", |log| {
+        log["blocked"] == held
+    })
+    .await;
+
+    // a is not held: its rows still arrive.
+    exec(
+        &h.src_a,
+        "insert into items select g, 1 from generate_series(4, 6) g",
+    )
+    .await;
+    running
+        .wait("a's rows while b is held", || h.a.distinct().len() == 6)
+        .await;
+    assert_eq!(h.b.distinct().len(), 3, "pb delivered while paused");
+
+    // GET /log: the shared range and one namespace per source, each with its own partitions; only
+    // b's is held; both are read, so neither is unconsumed.
+    api_until(&mut running, &format!("{api}/log"), "pa caught up", |log| {
+        log["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["group"] == "pa" && g["entries"] == 0)
+    })
+    .await;
+    let log = api_get(&format!("{api}/log")).await;
+    let namespaces = log["namespaces"].as_array().expect("namespaces");
+    let ids: Vec<&str> = namespaces
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["shared", "a", "b"], "{log}");
+    let mut physical = BTreeSet::new();
+    for ns in namespaces {
+        let partitions = ns["partitions"].as_array().unwrap();
+        assert_eq!(partitions.len(), PARTITIONS as usize, "{ns}");
+        for (i, p) in partitions.iter().enumerate() {
+            assert_eq!(p["namespace"], ns["id"], "{p}");
+            assert_eq!(p["partition"], i as u64, "{p}");
+            assert!(physical.insert(p["physical"].as_u64().unwrap()), "{p}");
+        }
+        assert_eq!(ns["unconsumed"], Json::Null, "{ns}");
+    }
+    let flat: Vec<&Json> = namespaces
+        .iter()
+        .flat_map(|n| n["partitions"].as_array().unwrap())
+        .collect();
+    assert_eq!(
+        log["partitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        flat,
+        "the flat list is the namespaces' partitions in order"
+    );
+    let (shared, ns_a, ns_b) = (&namespaces[0], &namespaces[1], &namespaces[2]);
+    assert_eq!(shared["blocked"], Json::Null, "{shared}");
+    assert_eq!(ns_a["blocked"], Json::Null, "{ns_a}");
+    assert_eq!(ns_b["blocked"], held, "{ns_b}");
+    let group = |id: &str| {
+        log["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["group"] == id)
+            .unwrap_or_else(|| panic!("group {id} in {log}"))
+            .clone()
+    };
+    let pb_entries = group("pb")["entries"].as_u64().unwrap();
+    // A limit is reached at `max_messages` entries: the janitor can close b's gate as soon as 5
+    // of the 10 have landed, before the rest are appended.
+    assert!(pb_entries >= LIMIT, "pb holds b at its limit: {log}");
+    assert!(
+        ns_b["entries"].as_u64().unwrap() >= pb_entries,
+        "b's namespace retains pb's backlog: {log}"
+    );
+    assert_eq!(group("pa")["configured"], true);
+    assert_eq!(group("pb")["configured"], true);
+
+    // The sources: only b is held.
+    let source_a = api_get(&format!("{api}/sources/a")).await;
+    let source_b = api_get(&format!("{api}/sources/b")).await;
+    assert_eq!(source_a["blocked"], Json::Null, "{source_a}");
+    assert_eq!(source_b["blocked"], held, "{source_b}");
+
+    // The pipelines: pb is blocking over its limit, pa is running and caught up under none.
+    let pa = api_get(&format!("{api}/pipelines/pa")).await;
+    let pb = api_get(&format!("{api}/pipelines/pb")).await;
+    assert_eq!(pb["source"], "b");
+    assert_eq!(pb["backlog"]["state"], "blocking", "{pb}");
+    assert_eq!(pb["backlog"]["limits"]["max_messages"], LIMIT, "{pb}");
+    assert_eq!(pb["backlog"]["limits"]["discard"], "block", "{pb}");
+    assert_eq!(pb["backlog"]["changes"], pb_entries, "{pb}");
+    assert_eq!(pb["backlog"]["shared_changes"], 0, "{pb}");
+    assert_eq!(pa["source"], "a");
+    assert_eq!(pa["state"], "running", "{pa}");
+    assert_eq!(pa["backlog"]["state"], "ok", "{pa}");
+    assert_eq!(pa["backlog"]["changes"], 0, "{pa}");
+    assert_eq!(pa["lag"]["changes"], 0, "{pa}");
+
+    // Resuming pb drains b and releases it.
+    api_post(&format!("{api}/pipelines/pb/resume"), "{}").await;
+    running
+        .wait("b's rows after the resume", || h.b.distinct().len() == 13)
+        .await;
+    api_until(&mut running, &format!("{api}/log"), "b released", |log| {
+        log["blocked"].is_null()
+    })
+    .await;
+    api_until(
+        &mut running,
+        &format!("{api}/sources/b"),
+        "source b released",
+        |s| s["blocked"].is_null(),
+    )
+    .await;
+    api_until(&mut running, &format!("{api}/pipelines/pb"), "pb ok", |s| {
+        s["state"] == "running" && s["backlog"]["state"] == "ok"
+    })
+    .await;
+    running.stop().await;
 }

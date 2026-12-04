@@ -13,7 +13,7 @@ use walle_core::log::{
 use walle_core::parking::OwnerFence;
 use walle_core::retention::{
     BatchSpan, Discard, DiscardKind, FORGET_GROUP_ACTION, FloorRaise, ForgetBy, GroupUsage,
-    LogRetention, LogUsage, PartitionUsage, Trimmed,
+    LogRetention, LogUsage, PartitionUsage, Trimmed, UnconsumedBound,
 };
 use walle_core::{Change, Position, SourceId};
 
@@ -970,7 +970,7 @@ impl LogRetention for MemoryLog {
         physical: u32,
         keep: Duration,
         max_batches: u32,
-        unconsumed_to: Option<Offset>,
+        unconsumed: Option<UnconsumedBound>,
     ) -> Result<Option<Trimmed>, LogError> {
         let mut state = self.inner.state.lock().await;
         let ns = state.namespace_of(physical)?.clone();
@@ -979,7 +979,7 @@ impl LogRetention for MemoryLog {
         let start = state.data[&physical].start;
         // Decision N6: a shared partition is bounded by every group of its logical partition, a
         // namespace's by its own groups and the groups with no namespace yet.
-        let needed = state
+        let by_groups = state
             .commits
             .iter()
             .filter(|(key, _)| {
@@ -987,8 +987,10 @@ impl LogRetention for MemoryLog {
                     && (shared || state.row_namespace(key).is_none_or(|id| id == ns.id))
             })
             .map(|((group, _), committed)| state.needs(group, partition, *committed).0)
-            .min()
-            .unwrap_or_else(|| unconsumed_to.map_or(start, |to| to.0));
+            .min();
+        // Decision N8: the caller's bound applies only to a partition no group reads.
+        let unconsumed = unconsumed.filter(|_| by_groups.is_none());
+        let needed = by_groups.unwrap_or_else(|| unconsumed.map_or(start, |b| b.to.0));
         let cutoff = now().saturating_sub(i64::try_from(keep.as_micros()).unwrap_or(i64::MAX));
         let log = state.partition_mut(physical);
         let mut trimmed = Trimmed {
@@ -998,6 +1000,7 @@ impl LogRetention for MemoryLog {
             entries: 0,
             bytes: 0,
             start: Offset(start),
+            discard: None,
         };
         while trimmed.batches < u64::from(max_batches)
             && let Some(first) = log.batches.front()
@@ -1011,6 +1014,23 @@ impl LogRetention for MemoryLog {
             trimmed.start = Offset(batch.end());
         }
         log.start = trimmed.start.0;
+        // Recorded under the same lock as the deletion, as the Postgres store does in its
+        // transaction.
+        if let Some(bound) = unconsumed
+            && trimmed.entries > 0
+        {
+            trimmed.discard = Some(state.record(Discard {
+                pipeline: String::new(),
+                namespace: Some(ns.id.clone()),
+                partition,
+                from: Offset(trimmed.start.0 - trimmed.entries),
+                to: trimmed.start,
+                entries: trimmed.entries,
+                kind: DiscardKind::FloorRaised,
+                reason: bound.reason,
+                at: 0,
+            }));
+        }
         Ok(Some(trimmed))
     }
 

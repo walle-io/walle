@@ -5,7 +5,7 @@
 #![cfg_attr(not(any(feature = "kafka", feature = "nats")), allow(dead_code))]
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -4242,6 +4242,7 @@ fn assert_exactly_the_log(delivered: &[Change], logged: &[Change]) {
 #[cfg(feature = "kafka")]
 mod kafka {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     use walle_sink_kafka::testing::{
         commit_group_offset, create_topic, open_transaction_records, read_topic,
         read_topic_uncommitted,
