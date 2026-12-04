@@ -20,6 +20,16 @@ paths = ['''^crates/testkit/fixtures/nats/''']
 description = "Test-only RSA keys of the OIDC tests"
 paths = ['''^crates/api/tests/fixtures/oidc-test-rsa(-rotated)?\.pem$''']
 
+# The plan 12c migration fixture: the expected log of a shared-log snapshot written by the previous
+# binary. Its `idempotency_key` values are walle's own content hashes of log positions, not secrets.
+# Owner-approved; only 32-hex idempotency_key lines in this one file are exempt.
+[[allowlists]]
+description = "Expected entries of the shared-log migration fixture (walle idempotency keys)"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^crates/log-sql/tests/fixtures/shared-log-0016\.expected\.json$''']
+regexes = ['''^\s*"idempotency_key": "[0-9a-f]{32}",?$''']
+
 # Exact values, matched against the secret and anchored, so a different token never matches.
 [[allowlists]]
 description = "Documented demo values and golden test strings"
