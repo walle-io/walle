@@ -1,10 +1,61 @@
+use std::sync::Arc;
+
+use walle_core::Change;
+use walle_core::log::{LogNamespaces, LogStore};
 use walle_testkit::{MemoryLog, retention_conformance as c};
+
+/// A fresh log as a retention root, and its view of namespace `src`.
+async fn rooted(n: u32) -> (Arc<MemoryLog>, Arc<dyn LogStore>) {
+    let log = Arc::new(MemoryLog::new(n));
+    let view = log.open(&"src".into()).await.unwrap();
+    (log, view)
+}
+
+/// A fresh log whose shared range holds `shared`.
+async fn seeded(n: u32, shared: Vec<(u32, Change)>) -> Arc<MemoryLog> {
+    Arc::new(MemoryLog::with_shared(n, shared))
+}
+
+async fn unadopt(log: &MemoryLog, group: &str, partition: u32) {
+    log.test_unadopt(group, partition).await;
+}
+
+macro_rules! namespaces {
+    ($($check:ident),+ $(,)?) => {$(
+        #[tokio::test]
+        async fn $check() {
+            c::$check(seeded).await;
+        }
+    )+};
+}
+
+namespaces!(
+    namespace_trim_is_bounded_by_its_own_groups,
+    shared_trim_waits_for_every_group,
+    unconsumed_namespace_trims_to_the_given_bound,
+    usage_splits_the_shared_remainder,
+);
+
+#[tokio::test]
+async fn unadopted_group_holds_every_namespace() {
+    c::unadopted_group_holds_every_namespace(seeded, unadopt).await;
+}
+
+#[tokio::test]
+async fn unadopted_group_below_the_shared_end_holds_it() {
+    c::unadopted_group_below_the_shared_end_holds_it(seeded, unadopt).await;
+}
+
+#[tokio::test]
+async fn run_namespaces() {
+    c::run_namespaces(seeded, unadopt).await;
+}
 
 macro_rules! conformance {
     ($($check:ident),+ $(,)?) => {$(
         #[tokio::test]
         async fn $check() {
-            c::$check(async |n| MemoryLog::new(n)).await;
+            c::$check(rooted).await;
         }
     )+};
 }
@@ -30,14 +81,10 @@ conformance!(
 
 #[tokio::test]
 async fn forget_group_writes_one_audit_row() {
-    c::forget_group_writes_one_audit_row(
-        async |n| MemoryLog::new(n),
-        async |log| log.audit_rows().await,
-    )
-    .await;
+    c::forget_group_writes_one_audit_row(rooted, async |log| log.audit_rows().await).await;
 }
 
 #[tokio::test]
 async fn run_all() {
-    c::run_all(async |n| MemoryLog::new(n)).await;
+    c::run_all(rooted).await;
 }

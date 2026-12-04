@@ -1,6 +1,6 @@
 //! Handing changes from a source to the durable log.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,11 +10,11 @@ use futures::channel::oneshot;
 use futures::future::{BoxFuture, Shared};
 use tokio::sync::watch;
 
-use crate::Change;
 use crate::cluster::LeaseGuard;
 use crate::log::{LogError, LogStore, WriterLease};
 use crate::partition_for;
 use crate::retention::LimitKind;
+use crate::{Change, SourceId};
 
 /// Resolves once a dispatched batch is durable, or with the error that stopped it.
 pub type EmitFuture = BoxFuture<'static, Result<(), LogError>>;
@@ -69,36 +69,113 @@ pub struct Blocked {
     pub reasons: Vec<LimitKind>,
 }
 
-/// Holds a [`LogEmitter`]'s appends while a [`Blocked`] reason is published; cheap to clone.
+impl Blocked {
+    /// One reason holding every block in `blocked`: their pipelines and limits, each once, in
+    /// order. `None` when `blocked` is empty.
+    pub fn merge<'a>(blocked: impl IntoIterator<Item = &'a Blocked>) -> Option<Blocked> {
+        let mut pipelines = BTreeSet::new();
+        let mut reasons = BTreeSet::new();
+        let mut any = false;
+        for b in blocked {
+            any = true;
+            pipelines.extend(b.pipelines.iter().cloned());
+            reasons.extend(b.reasons.iter().copied());
+        }
+        any.then(|| Blocked {
+            pipelines: pipelines.into_iter().collect(),
+            reasons: reasons.into_iter().collect(),
+        })
+    }
+}
+
+/// The sources whose appends are held, with why (decision N7).
+pub type BlockMap = BTreeMap<SourceId, Blocked>;
+
+/// Holds a [`LogEmitter`]'s appends while its source has an entry in the published [`BlockMap`];
+/// cheap to clone.
+///
+/// A gate made by [`AppendGate::channel`] is unscoped: any entry holds it. [`for_source`]
+/// scopes a gate to one source, so another source's block leaves it open.
 ///
 /// If the sending side goes away the gate opens: nothing could ever lift the block.
+///
+/// [`for_source`]: AppendGate::for_source
 #[derive(Debug, Clone, Default)]
-pub struct AppendGate(Option<watch::Receiver<Option<Blocked>>>);
+pub struct AppendGate {
+    rx: Option<watch::Receiver<BlockMap>>,
+    /// `None`: unscoped.
+    source: Option<SourceId>,
+}
 
 impl AppendGate {
     /// A gate that never blocks.
     pub fn open() -> Self {
-        Self(None)
+        Self::default()
     }
 
-    /// A gate blocked while the sender holds `Some`, and open while it holds `None`; it starts
-    /// open.
-    pub fn channel() -> (watch::Sender<Option<Blocked>>, Self) {
-        let (tx, rx) = watch::channel(None);
-        (tx, Self(Some(rx)))
+    /// An unscoped gate, blocked while the sender's map has any entry; it starts open.
+    pub fn channel() -> (watch::Sender<BlockMap>, Self) {
+        let (tx, rx) = watch::channel(BlockMap::new());
+        (
+            tx,
+            Self {
+                rx: Some(rx),
+                source: None,
+            },
+        )
     }
 
-    /// Why appends are held right now, if they are.
+    /// The same channel, held only while `source` has an entry.
+    pub fn for_source(&self, source: &SourceId) -> AppendGate {
+        Self {
+            rx: self.rx.clone(),
+            source: Some(source.clone()),
+        }
+    }
+
+    /// Why appends are held right now, if they are: the gate's source's entry, or for an
+    /// unscoped gate every entry merged.
     pub fn blocked(&self) -> Option<Blocked> {
-        self.0.as_ref().and_then(|rx| rx.borrow().clone())
+        let rx = self.rx.as_ref()?;
+        let map = rx.borrow();
+        match &self.source {
+            Some(source) => map.get(source).cloned(),
+            None => Blocked::merge(map.values()),
+        }
+    }
+
+    /// The published entries this gate looks at: the whole map for an unscoped gate, its
+    /// source's entry for a scoped one.
+    pub fn blocked_map(&self) -> BlockMap {
+        let Some(rx) = &self.rx else {
+            return BlockMap::new();
+        };
+        let map = rx.borrow();
+        match &self.source {
+            Some(source) => map
+                .get_key_value(source)
+                .map(|(s, b)| (s.clone(), b.clone()))
+                .into_iter()
+                .collect(),
+            None => map.clone(),
+        }
     }
 
     /// Return once the gate is open (at once when it is).
     pub async fn wait_open(&mut self) {
-        if let Some(rx) = &mut self.0 {
+        let source = self.source.as_ref();
+        if let Some(rx) = &mut self.rx {
             // `Err` means the sender is gone, which opens the gate for good.
-            let _ = rx.wait_for(Option::is_none).await;
+            let _ = rx.wait_for(|map| !holds(source, map)).await;
         }
+    }
+}
+
+/// Whether `map` holds a gate scoped to `source` (`None`: unscoped, held by any entry).
+fn holds(source: Option<&SourceId>, map: &BlockMap) -> bool {
+    match source {
+        Some(source) => map.contains_key(source),
+        None => !map.is_empty(),
     }
 }
 
@@ -331,7 +408,12 @@ mod tests {
 
     use super::*;
     use crate::log::{ConsumerGroup, ConsumerLease, Floor, LogEntry, Offset, OffsetRange};
-    use crate::{Op, Origin, Position, Row, SourceId, Value};
+    use crate::{Op, Origin, Position, Row, Value};
+
+    /// The map blocking source `src` (the emitter tests' source) for `blocked`.
+    fn blocks(blocked: Blocked) -> BlockMap {
+        BlockMap::from([(SourceId::from("src"), blocked)])
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Mark {
@@ -408,6 +490,10 @@ mod tests {
     impl LogStore for TestLog {
         fn partitions(&self) -> u32 {
             self.partitions
+        }
+
+        async fn shared_end(&self, _: u32) -> Result<Offset, LogError> {
+            Ok(Offset(0))
         }
 
         async fn append(
@@ -795,7 +881,7 @@ mod tests {
         let emitter = LogEmitter::new(log.clone(), lease()).with_gate(gate.clone());
         assert_eq!(gate.blocked(), None);
         gate_tx
-            .send(Some(Blocked {
+            .send(blocks(Blocked {
                 pipelines: vec!["p".into()],
                 reasons: vec![LimitKind::Bytes],
             }))
@@ -816,7 +902,7 @@ mod tests {
         assert!(log.events().is_empty(), "{:?}", log.events());
         assert!(log.partition(0).is_empty() && log.partition(1).is_empty());
 
-        gate_tx.send(None).unwrap();
+        gate_tx.send(BlockMap::new()).unwrap();
         for result in all.await {
             result.unwrap();
         }
@@ -839,7 +925,7 @@ mod tests {
         let (gate_tx, gate) = AppendGate::channel();
         let emitter = LogEmitter::new(log.clone(), lease()).with_gate(gate);
         gate_tx
-            .send(Some(Blocked {
+            .send(blocks(Blocked {
                 pipelines: vec![],
                 reasons: vec![LimitKind::Age],
             }))
@@ -858,7 +944,7 @@ mod tests {
         let emitter = LogEmitter::new(log.clone(), lease()).with_gate(gate);
         let key = key_for(0);
         gate_tx
-            .send(Some(Blocked {
+            .send(blocks(Blocked {
                 pipelines: vec![],
                 reasons: vec![LimitKind::Messages],
             }))
@@ -868,7 +954,7 @@ mod tests {
         let b = emitter.dispatch_as("backfill:s", vec![change(20, key)]);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(log.appends().is_empty());
-        gate_tx.send(None).unwrap();
+        gate_tx.send(BlockMap::new()).unwrap();
         a.await.unwrap();
         b.await.unwrap();
         assert_eq!(
@@ -930,7 +1016,7 @@ mod tests {
         let (gate_tx, gate) = AppendGate::channel();
         let emitter = LogEmitter::new(log.clone(), lease()).with_gate(gate);
         gate_tx
-            .send(Some(Blocked {
+            .send(blocks(Blocked {
                 pipelines: vec![],
                 reasons: vec![LimitKind::Age],
             }))
@@ -942,5 +1028,77 @@ mod tests {
             .await
             .expect("sender gone opens the gate")
             .unwrap();
+    }
+
+    fn why(pipeline: &str, reason: LimitKind) -> Blocked {
+        Blocked {
+            pipelines: vec![pipeline.into()],
+            reasons: vec![reason],
+        }
+    }
+
+    /// Whether `gate.wait_open()` returns within a short wait.
+    async fn opens(gate: &AppendGate) -> bool {
+        let mut gate = gate.clone();
+        tokio::time::timeout(Duration::from_millis(50), gate.wait_open())
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn gate_for_source_ignores_other_sources() {
+        let (tx, gate) = AppendGate::channel();
+        let (a, b) = (SourceId::from("a"), SourceId::from("b"));
+        let gate_a = gate.for_source(&a);
+        tx.send_replace(BlockMap::from([(b.clone(), why("pb", LimitKind::Bytes))]));
+        assert!(opens(&gate_a).await, "b's block leaves a open");
+        assert_eq!(gate_a.blocked(), None);
+        assert!(gate_a.blocked_map().is_empty());
+
+        tx.send_replace(BlockMap::from([
+            (a.clone(), why("pa", LimitKind::Messages)),
+            (b.clone(), why("pb", LimitKind::Bytes)),
+        ]));
+        assert!(!opens(&gate_a).await, "a's block holds a");
+        assert_eq!(gate_a.blocked(), Some(why("pa", LimitKind::Messages)));
+        assert_eq!(
+            gate_a.blocked_map(),
+            BlockMap::from([(a.clone(), why("pa", LimitKind::Messages))])
+        );
+        let mut waiting = gate_a.clone();
+        let wait = tokio::spawn(async move { waiting.wait_open().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!wait.is_finished());
+        tx.send_replace(BlockMap::from([(b, why("pb", LimitKind::Bytes))]));
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .expect("removing a's entry opens it")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unscoped_gate_reports_any_block() {
+        let (tx, gate) = AppendGate::channel();
+        assert!(opens(&gate).await);
+        assert_eq!(gate.blocked(), None);
+        tx.send_replace(BlockMap::from([
+            (SourceId::from("a"), why("p2", LimitKind::Messages)),
+            (SourceId::from("b"), why("p1", LimitKind::Bytes)),
+        ]));
+        assert!(!opens(&gate).await, "any entry holds an unscoped gate");
+        assert_eq!(
+            gate.blocked(),
+            Some(Blocked {
+                pipelines: vec!["p1".into(), "p2".into()],
+                reasons: vec![LimitKind::Messages, LimitKind::Bytes],
+            })
+        );
+        assert_eq!(gate.blocked_map().len(), 2);
+        tx.send_replace(BlockMap::new());
+        assert!(opens(&gate).await);
+        // A gate with no channel never holds, scoped or not.
+        let open = AppendGate::open();
+        assert!(opens(&open.for_source(&SourceId::from("a"))).await);
+        assert!(open.blocked_map().is_empty());
     }
 }

@@ -23,7 +23,7 @@ use walle::run::{RunError, RunHooks, run_with_hooks};
 use walle::schemas::{SchemasAction, connect_and_run_schemas};
 use walle_api::server::ApiBound;
 use walle_core::backfill::{Backfill, BackfillState, BackfillStore};
-use walle_core::emit::{AppendGate, Blocked};
+use walle_core::emit::{AppendGate, BlockMap, Blocked};
 use walle_core::health::Readiness;
 use walle_core::parking::{
     ErrorInfo, ErrorKind, Parked, ParkedFilter, ParkedStatus, ParkingStore, Tombstone,
@@ -31,7 +31,7 @@ use walle_core::parking::{
 use walle_core::retention::LimitKind;
 use walle_core::schema::SchemaRegistry;
 use walle_core::sink::ErrorClass;
-use walle_core::{Change, Op, Origin, Row, Value};
+use walle_core::{Change, Op, Origin, Row, SourceId, Value};
 use walle_log_sql::{PgBackfills, PgParking, PgSchemaRegistry};
 use walle_telemetry::testing::{MetricsCapture, Snapshot};
 use walle_telemetry::{MetricsEncoder, Telemetry};
@@ -676,7 +676,7 @@ async fn e2e_auto_migrates_on_start() {
     );
     let out = String::from_utf8(out).expect("utf-8 output");
     assert!(
-        out.starts_with("walle: up to date (16)\netl: up to date ("),
+        out.starts_with("walle: up to date (17)\netl: up to date ("),
         "{out}"
     );
 }
@@ -1350,10 +1350,13 @@ async fn e2e_reader_blocked_for_three_minutes_resumes_without_loss() {
 
     // Close the gate and keep writing for three minutes.
     gate_tx
-        .send(Some(Blocked {
-            pipelines: vec![PIPELINE.to_owned()],
-            reasons: vec![LimitKind::Messages],
-        }))
+        .send(BlockMap::from([(
+            SourceId::from("e2e"),
+            Blocked {
+                pipelines: vec![PIPELINE.to_owned()],
+                reasons: vec![LimitKind::Messages],
+            },
+        )]))
         .expect("gate has a receiver");
     let blocked_at = Instant::now();
     let mut max_confirmed = confirmed_before;
@@ -1409,7 +1412,7 @@ async fn e2e_reader_blocked_for_three_minutes_resumes_without_loss() {
     }
 
     // Release the gate; everything must arrive.
-    gate_tx.send(None).expect("gate has a receiver");
+    gate_tx.send(BlockMap::new()).expect("gate has a receiver");
     let total = usize::try_from(FIRST + BLOCKED).unwrap();
     let deadline = Instant::now() + SETTLE;
     loop {
@@ -2032,8 +2035,8 @@ async fn slot_positions(src: &mut PgConnection) -> (i64, i64) {
 #[ignore = "needs Docker"]
 async fn e2e_pause_resume_delivers_backlog_once() {
     const WARNING: &str = "while paused the backlog grows by the source's change rate; at 10 GiB \
-                           (backlog.max_bytes) every source stops reading and the WAL is retained on \
-                           the sources (discard: block)";
+                           (backlog.max_bytes) its source stops reading and the WAL is retained on \
+                           it (discard: block)";
     let h = Harness::with(
         ITEMS_DDL,
         Setup {
@@ -2188,15 +2191,6 @@ async fn log_discards(sys: &str, kind: &str) -> Vec<(u32, u64, u64, u64)> {
         .collect()
 }
 
-/// The sum of every partition's log end: how many entries were ever appended.
-async fn log_total(sys: &str) -> u64 {
-    let mut total = 0;
-    for p in 0..4 {
-        total += log_end(sys, p).await;
-    }
-    total
-}
-
 /// D9, D10: a paused pipeline with `discard: old` over `max_messages: 500` loses its oldest
 /// entries to floors and trims, the rest is delivered on resume, and what it delivered plus the
 /// `skipped` ranges it recorded are every log entry of its partitions exactly once. The other
@@ -2240,9 +2234,13 @@ async fn e2e_discard_old_records_and_delivers_the_rest() {
         Duration::from_secs(180),
         async || {
             let mut conn = PgConnection::connect(&sys_url).await.expect("connect sys");
+            // The pipeline's partitions: the log starts of its namespace's physical partitions.
             let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
-                "select s.start_offset, f.floor_offset from walle.log_starts s \
-                 left join walle.log_floors f on f.partition = s.partition and f.grp = $1",
+                "select s.start_offset, f.floor_offset from walle.consumer_offsets o \
+                 join walle.log_namespaces n on n.namespace = o.namespace \
+                 join walle.log_starts s on s.partition = n.base + o.partition \
+                 left join walle.log_floors f on f.partition = o.partition and f.grp = o.grp \
+                 where o.grp = $1",
             )
             .bind(PIPELINE)
             .fetch_all(&mut conn)
@@ -2328,13 +2326,14 @@ async fn e2e_discard_old_records_and_delivers_the_rest() {
     );
 }
 
-/// D7: pipeline `hook` (source `e2e`) paused over `max_messages: 500` with `discard: block`
-/// stops every reader, so source `e2e2`'s changes stay out of the log while the block, which
-/// names `hook`, lasts. The resume drains `hook`, lifts the block, and both pipelines get
-/// everything once, in per-key order.
+/// Decision N7: pipeline `hook` (source `e2e`) paused over `max_messages: 500` with `discard:
+/// block` holds only source `e2e`'s reader: its changes stay out of the log while the block,
+/// which names `hook`, lasts, and source `e2e2`'s changes are appended and delivered to `hook2`
+/// meanwhile. The resume drains `hook`, lifts the block, and both pipelines get everything once,
+/// in per-key order.
 #[tokio::test]
 #[ignore = "needs Docker"]
-async fn e2e_block_stops_every_reader_and_resumes() {
+async fn e2e_block_stops_only_its_source_and_resumes() {
     let h = Harness::with(
         ITEMS_DDL,
         Setup {
@@ -2356,50 +2355,54 @@ async fn e2e_block_stops_every_reader_and_resumes() {
     .await;
     let readiness = running.readiness.clone();
     let blocked = poll(&mut running, "the block", async || {
-        readiness.report().blocked
+        Blocked::merge(readiness.report().blocked.values())
     })
     .await;
     assert_eq!(blocked.pipelines, vec![PIPELINE.to_owned()]);
     assert_eq!(blocked.reasons, vec![LimitKind::Messages]);
+    // Only e2e is held.
+    assert_eq!(
+        readiness.report().blocked,
+        BlockMap::from([(SourceId::from("e2e"), blocked.clone())])
+    );
     // Let appends that passed the gate before the block land.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let total = log_total(&h.sys).await;
+    let held = namespace_total(&h.sys, "e2e").await;
 
+    // e2e2 is not held: its rows reach the log and hook2 while e2e waits.
     exec(
         &h.src2,
         "insert into items select g, 0 from generate_series(1, 200) g",
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(
-        log_total(&h.sys).await,
-        total,
-        "a reader appended while blocked"
-    );
-    assert!(
-        h.received2.snapshot().is_empty(),
-        "e2e2 delivered while blocked"
-    );
-    assert_eq!(readiness.report().blocked, Some(blocked));
-    assert!(!running.task.is_finished(), "run exited while blocked");
-
-    resume_pipeline(&api, PIPELINE).await;
-    h.wait_until(&mut running, "hook's backlog", |c| {
-        distinct(c).len() >= 1_000
-    })
-    .await;
     let received2 = Arc::clone(&h.received2);
-    poll(&mut running, "e2e2's rows", async || {
+    poll(&mut running, "e2e2's rows while e2e is held", async || {
         (distinct(&received2.snapshot()).len() >= 200).then_some(())
     })
     .await;
-    assert_eq!(readiness.report().blocked, None);
+    exec(&h.src, "update items set v = 1 where id <= 100").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        namespace_total(&h.sys, "e2e").await,
+        held,
+        "e2e's reader appended while blocked"
+    );
+    assert_eq!(
+        Blocked::merge(readiness.report().blocked.values()),
+        Some(blocked)
+    );
+    assert!(!running.task.is_finished(), "run exited while blocked");
+
+    resume_pipeline(&api, PIPELINE).await;
+    h.wait_until(&mut running, "hook's backlog", |c| c.len() >= 1_100)
+        .await;
+    assert!(readiness.report().blocked.is_empty());
     // A moment for any duplicate to arrive.
     tokio::time::sleep(Duration::from_secs(1)).await;
     running.stop().await;
 
     let a = h.received.snapshot();
-    assert_eq!(a.len(), 1_000, "hook: each change once");
+    assert_eq!(a.len(), 1_100, "hook: each change once");
     assert_eq!(ids_seen(&a), (1..=1_000).collect::<HashSet<i64>>());
     assert_per_key_order(&a);
     let b = h.received2.snapshot();
@@ -2408,8 +2411,25 @@ async fn e2e_block_stops_every_reader_and_resumes() {
     assert_per_key_order(&b);
 }
 
-/// Review Focus 5: a backfill started while every reader is blocked waits (it stays running and
-/// never fails), and completes after the resume with the backfill order guarantees intact.
+/// The entries namespace `namespace` holds, start to head, over its partitions.
+async fn namespace_total(sys: &str, namespace: &str) -> u64 {
+    let mut conn = PgConnection::connect(sys).await.expect("connect sys");
+    let total: i64 = sqlx::query_scalar(
+        "select coalesce(sum(h.next_offset), 0)::int8 from walle.log_heads h \
+         join walle.log_namespaces n \
+             on h.partition >= n.base and h.partition < n.base + n.partitions \
+         where n.namespace = $1",
+    )
+    .bind(namespace)
+    .fetch_one(&mut conn)
+    .await
+    .expect("read namespace heads");
+    u64::try_from(total).unwrap()
+}
+
+/// Review Focus 5: a backfill started while its source's reader is blocked waits (it stays
+/// running and never fails), and completes after the resume with the backfill order guarantees
+/// intact.
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn backfill_waits_while_blocked_and_completes_in_order() {
@@ -2433,7 +2453,7 @@ async fn backfill_waits_while_blocked_and_completes_in_order() {
     .await;
     let readiness = running.readiness.clone();
     poll(&mut running, "the block", async || {
-        readiness.report().blocked
+        Blocked::merge(readiness.report().blocked.values())
     })
     .await;
 
@@ -2449,7 +2469,7 @@ async fn backfill_waits_while_blocked_and_completes_in_order() {
     while waited.elapsed() < Duration::from_secs(5) {
         let b = store.get(&id).await.expect("get backfill").expect("exists");
         assert_eq!(b.state, BackfillState::Running, "{:?}", b.error);
-        assert!(readiness.report().blocked.is_some(), "the block lifted");
+        assert!(!readiness.report().blocked.is_empty(), "the block lifted");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
@@ -3724,15 +3744,18 @@ async fn e2e_source_db_untouched_by_backfill() {
     );
 }
 
-/// How many changes the log holds, and how many of them pipeline `group` has not committed past
-/// (its log lag), over every partition.
+/// How many changes the log's namespaces hold, and how many of them pipeline `group` has not
+/// committed past (its log lag), over every partition.
 async fn log_totals(sys: &str, group: &str) -> (u64, u64) {
     let mut conn = PgConnection::connect(sys).await.expect("connect sys");
     let (logged, lag): (i64, i64) = sqlx::query_as(
         "select coalesce(sum(h.next_offset), 0)::bigint, \
                 coalesce(sum(h.next_offset - coalesce(o.next_offset, 0)), 0)::bigint \
          from walle.log_heads h \
-         left join walle.consumer_offsets o on o.partition = h.partition and o.grp = $1",
+         join walle.log_namespaces n on n.namespace <> '' \
+           and h.partition >= n.base and h.partition < n.base + n.partitions \
+         left join walle.consumer_offsets o \
+           on o.partition = h.partition - n.base and o.grp = $1",
     )
     .bind(group)
     .fetch_one(&mut conn)
@@ -4154,15 +4177,18 @@ async fn walle_committed(sys: &str, p: u32) -> u64 {
     next.map_or(0, |n| u64::try_from(n).unwrap())
 }
 
-/// The end of log partition `p`: the offset its next change gets.
+/// The end of log partition `p` of the (one) source's namespace: the offset its next change
+/// gets.
 async fn log_end(sys: &str, p: u32) -> u64 {
     let mut conn = PgConnection::connect(sys).await.expect("connect sys");
-    let end: i64 =
-        sqlx::query_scalar("select next_offset from walle.log_heads where partition = $1")
-            .bind(i32::try_from(p).unwrap())
-            .fetch_one(&mut conn)
-            .await
-            .expect("read log head");
+    let end: i64 = sqlx::query_scalar(
+        "select next_offset from walle.log_heads where partition = $1 + \
+         (select base from walle.log_namespaces where namespace <> '' order by slot limit 1)",
+    )
+    .bind(i32::try_from(p).unwrap())
+    .fetch_one(&mut conn)
+    .await
+    .expect("read log head");
     u64::try_from(end).unwrap()
 }
 

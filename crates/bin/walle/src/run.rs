@@ -29,7 +29,9 @@ use walle_core::control::{ControlError, PauseGate};
 use walle_core::emit::{AppendGate, Emitter, LogEmitter};
 use walle_core::health::Readiness;
 use walle_core::instances::{InstanceError, InstanceRegistry, STALE_AFTER};
-use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore, WriterLease};
+use walle_core::log::{
+    ConsumerGroup, ConsumerLease, LogError, LogNamespaces, LogStore, WriterLease,
+};
 use walle_core::migrations::MigrationError;
 use walle_core::parking::{ParkError, ParkingStore};
 use walle_core::retention::LogRetention;
@@ -175,25 +177,26 @@ pub async fn run(
 /// Seams for tests to reach into a running process; the binary passes [`RunHooks::default`].
 #[derive(Debug, Default)]
 pub struct RunHooks {
-    /// The gate every reader's emitter holds its appends at. A test keeps the sender of
+    /// The gate every reader's emitter holds its appends at, scoped to the reader's source
+    /// (its source's entry holds it, decision N7). A test keeps the sender of
     /// [`AppendGate::channel`] to block and release the log writes; the janitor then still runs
     /// but never publishes to it. Without it, the readers wait at the janitor's block state.
     pub append_gate: Option<AppendGate>,
-    /// Wraps the log store every reader appends through and every worker reads through (after
-    /// walle's own metering), e.g. to time each operation exactly. The janitor and the workers'
-    /// skip records use the unwrapped store.
+    /// Wraps each source's log view, which its reader (and backfills) append through and its
+    /// pipelines' workers read through (after walle's own metering), e.g. to time each operation
+    /// exactly. The janitor and the workers' skip records use the unwrapped store.
     pub log_layer: Option<LogLayer>,
     /// Wraps the lease store of a `distributed` process's coordinator, e.g. to cut it off from
     /// the system DB's leases. Unused in `single` mode.
     pub lease_layer: Option<LeaseLayer>,
 }
 
-/// A [`RunHooks::log_layer`]: given the process's log store, returns the one to use instead.
+/// A [`RunHooks::log_layer`]: given a source and its log view, returns the view to use instead.
 #[derive(Clone)]
 pub struct LogLayer(pub Arc<WrapLog>);
 
-/// The function of a [`LogLayer`].
-pub type WrapLog = dyn Fn(Arc<dyn LogStore>) -> Arc<dyn LogStore> + Send + Sync;
+/// The function of a [`LogLayer`], called once per configured source.
+pub type WrapLog = dyn Fn(&SourceId, Arc<dyn LogStore>) -> Arc<dyn LogStore> + Send + Sync;
 
 impl std::fmt::Debug for LogLayer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -412,10 +415,28 @@ async fn run_unmasked(
         ClusterMode::Distributed => Some(ClusterMetrics::new(&meter)),
     };
     let pg_log = Arc::new(pg_log.with_observer(Arc::new(log_metrics.clone())));
-    let log: Arc<dyn LogStore> = Arc::new(MeteredLog::new(pg_log.clone(), log_metrics.clone()));
-    let log = match &hooks.log_layer {
-        Some(layer) => (layer.0)(log),
-        None => log,
+    // One log view per configured source (decision N13): a source's reader appends to its view,
+    // and the workers of each pipeline read their source's. Each view is metered and wrapped by
+    // the log layer.
+    let mut logs: BTreeMap<String, Arc<dyn LogStore>> = BTreeMap::new();
+    for source in &config.sources {
+        let id = SourceId(source.id.clone());
+        let view = pg_log.open(&id).await?;
+        let log: Arc<dyn LogStore> =
+            Arc::new(MeteredLog::new(view, &source.id, log_metrics.clone()));
+        let log = match &hooks.log_layer {
+            Some(layer) => (layer.0)(&id, log),
+            None => log,
+        };
+        logs.insert(source.id.clone(), log);
+    }
+    // Every pipeline names a configured source (config validation).
+    let log_of = |source: &str| {
+        logs.get(source).cloned().ok_or_else(|| {
+            RunError::Log(LogError::Backend(
+                format!("no log view of source {source:?}").into(),
+            ))
+        })
     };
     // `single`: past every epoch a previous run (in any mode) recorded, so a restart after a
     // distributed period, or with the clock set back, is not fenced by its own history.
@@ -552,7 +573,7 @@ async fn run_unmasked(
                 let supervisor = ReaderSupervisor::new(
                     id.clone(),
                     Arc::new(reader),
-                    leased_emitter(Arc::clone(&log), append_gate.clone(), &id),
+                    leased_emitter(log_of(&id)?, append_gate.clone(), &id),
                     cluster.handle.subscribe(READERS_SCOPE),
                     Arc::new(cluster.handle.clone()),
                     flag,
@@ -569,13 +590,13 @@ async fn run_unmasked(
             }
             let emitter: Arc<dyn Emitter> = Arc::new(
                 LogEmitter::new(
-                    Arc::clone(&log),
+                    log_of(&id)?,
                     WriterLease {
                         writer: format!("reader:{id}"),
                         epoch,
                     },
                 )
-                .with_gate(append_gate.clone()),
+                .with_gate(append_gate.for_source(&SourceId(id.clone()))),
             );
             let stop = stop.clone();
             tasks.spawn(async move {
@@ -597,6 +618,8 @@ async fn run_unmasked(
     if let (Some(parking), Some(schemas)) = (parking, &worker_schemas) {
         for (pipeline, sink, transform) in sinks {
             let pipeline_id = pipeline.id.clone();
+            let log = log_of(&pipeline.source)?;
+            // Every namespace has the log's partition count (decision N3).
             let mut config = worker_config(pipeline, transform, log.partitions(), epoch);
             if let Some(cluster) = &cluster {
                 // `distributed`: the partitions this process holds (D5).
@@ -606,8 +629,8 @@ async fn run_unmasked(
                     handback: Arc::new(cluster.handle.clone()),
                 };
             }
-            let (log, parking, schemas) =
-                (Arc::clone(&log), Arc::clone(&parking), Arc::clone(schemas));
+            sampled_pipelines.push((pipeline_id.clone(), Arc::clone(&log)));
+            let (parking, schemas) = (Arc::clone(&parking), Arc::clone(schemas));
             let worker = match sink {
                 PipelineSink::Plain(sink, per_message_outcome) => Worker::new(
                     log,
@@ -634,7 +657,6 @@ async fn run_unmasked(
             if cluster.is_some() {
                 partition_states.push((pipeline_id.clone(), worker.partition_status()));
             }
-            sampled_pipelines.push(pipeline_id.clone());
             let stop = stop.clone();
             tasks.spawn(async move {
                 tracing::info!(pipeline = %pipeline_id, "worker starting");
@@ -701,7 +723,6 @@ async fn run_unmasked(
     if config.telemetry.is_some() {
         background.push(tokio::spawn(sampler::run(
             SamplerContext {
-                log: Arc::clone(&log),
                 pipelines: sampled_pipelines,
                 parking: sampled_parking,
                 log_metrics,
@@ -744,7 +765,7 @@ const API_STOP_TIMEOUT: Duration = walle_api::server::STOP_TIMEOUT;
 /// Its audit log, the instance registry, the log (read for lag), the parking store and, with
 /// `api.session`, the browser sessions (`walle.sessions`) are in the system DB, on a lazy pool of
 /// `system_db_pool.api` connections (default `log.partitions + 4`: one tail reader per
-/// partition, besides the heartbeat, the sampler and audit writes).
+/// partition of each source being tailed, besides the heartbeat, the sampler and audit writes).
 ///
 /// The session store is returned too, for [`serve_api`]'s deletion task.
 async fn api_state(
@@ -774,12 +795,18 @@ async fn api_state(
     let cluster: Option<Arc<dyn walle_api::cluster::ClusterSource>> = (config.cluster_mode()
         == walle_core::cluster::ClusterMode::Distributed)
         .then(|| Arc::new(PoolClusterView(pool.clone())) as _);
+    // Each source's view (its namespace): a pipeline's lag and a source's tail read their own.
+    let mut logs = std::collections::BTreeMap::new();
+    for source in &config.sources {
+        let id = SourceId(source.id.clone());
+        logs.insert(id.clone(), pg_log.open(&id).await?);
+    }
     let stores = Stores {
         cluster,
         audit: Arc::new(PgAudit::from_pool(pool.clone()).await?),
         instances: Arc::new(PgInstances::from_pool(pool.clone()).await?),
-        retention: pg_log.clone(),
-        log: pg_log,
+        retention: pg_log,
+        logs,
         backfills: Arc::new(PgBackfills::from_pool(pool.clone()).await?),
         controls: Arc::new(PgControls::from_pool(pool.clone()).await?),
         schemas: Arc::new(PgSchemaRegistry::from_pool(pool.clone()).await?),

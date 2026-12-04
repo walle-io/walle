@@ -148,3 +148,66 @@ async fn pending_migration_reported() {
     );
     assert!(out.contains("run `walle migrate`"), "{out}");
 }
+
+/// N9, N8, N12: `walle check --connect` fails a pipeline whose consumer group belongs to another
+/// source's namespace, warns about a namespace no pipeline reads (with the `log.backlog` it is
+/// held to), and, offline, about a source with no pipeline.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn check_reports_namespace_mismatch_and_unconsumed_namespaces() {
+    use walle_core::log::{ConsumerGroup, ConsumerLease, LogNamespaces as _, WriterLease};
+    let pg = PgContainer::start().await;
+    let (src, sys) = databases(&pg).await;
+    walle_log_sql::migrations::apply(&sys, Duration::from_secs(60))
+        .await
+        .expect("apply");
+    walle_source_postgres::etl_store::apply(&sys, Duration::from_secs(60))
+        .await
+        .expect("apply etl");
+    let log = walle_log_sql::PgLog::connect(&sys, 16).await.expect("log");
+    // `p1` joined while it read source `old`; it now reads `src`.
+    let old = log.open(&"old".into()).await.unwrap();
+    let lease = ConsumerLease {
+        member: "m".into(),
+        epoch: 1,
+    };
+    old.join(&ConsumerGroup("p1".into()), &lease, 0)
+        .await
+        .unwrap();
+    // `idle` wrote and nobody reads it.
+    let idle = log.open(&"idle".into()).await.unwrap();
+    idle.append(
+        &WriterLease {
+            writer: "reader:idle".into(),
+            epoch: 1,
+        },
+        0,
+        vec![walle_testkit::change("idle", 1, 1)],
+    )
+    .await
+    .unwrap();
+    let spare =
+        format!("  - {{ id: spare, kind: postgres, connection: '{src}', publication: pub }}\n");
+    let yaml = config(&sys, &src, "").replace("pipelines:", &format!("{spare}pipelines:"));
+    let (ok, out) = check(&yaml).await;
+    assert!(!ok, "a namespace mismatch fails: {out}");
+    assert!(
+        out.contains("fail  pipeline p1: namespace: ")
+            && out.contains("source old's namespace")
+            && out.contains("reads source src")
+            && out.contains("walle log forget-group p1"),
+        "{out}"
+    );
+    assert!(
+        out.contains("warn  source idle: namespace: no pipeline reads its namespace")
+            && out.contains("log.backlog (max_bytes 10.0 GiB; discard: block)"),
+        "{out}"
+    );
+    // `old` is read by p1's group: not unconsumed, however wrong.
+    assert!(!out.contains("source old: namespace"), "{out}");
+    assert!(
+        out.contains("warn  source spare: pipelines: no pipeline reads it"),
+        "{out}"
+    );
+    assert!(!out.contains("source src: pipelines"), "{out}");
+}

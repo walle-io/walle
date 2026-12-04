@@ -30,7 +30,7 @@ editing and no audit page yet. It adds no state of its own beyond sessions.
 A pipeline over a `discard: block` backlog limit shows it in its backlog panel (see
 [Retention and backlog limits](/walle/concepts/retention/#what-block-stops)):
 
-![A paused pipeline whose backlog blocks every source](../../../assets/screenshots/pipeline-blocked-light.png)
+![A paused pipeline whose backlog blocks its source](../../../assets/screenshots/pipeline-blocked-light.png)
 
 `just screenshots` regenerates every image on this page from the end-to-end stack.
 

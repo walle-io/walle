@@ -1,6 +1,7 @@
 //! `walle log` and the log findings of `walle check --connect` against a real Postgres
 //! (`WALLE_TEST_PG`, default 17). Run with `cargo test -p walle --test log_cmd -- --ignored`.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use sqlx::{Connection, PgConnection};
 use walle::check::run_check;
 use walle::config::Config;
 use walle::log_cmd::{LogAction, LogCmdError, connect_and_run_log};
-use walle_core::log::{ConsumerGroup, ConsumerLease, LogStore, Offset, WriterLease};
+use walle_core::log::{ConsumerGroup, ConsumerLease, LogNamespaces, LogStore, Offset, WriterLease};
 use walle_core::retention::LogRetention;
 use walle_log_sql::PgLog;
 use walle_testkit::pg::PgContainer;
@@ -23,12 +24,37 @@ fn config_text(system_db: &str, extra: &str) -> String {
     )
 }
 
+/// `src`'s physical partition `i`.
+async fn src_physical(log: &PgLog, i: u32) -> u32 {
+    log.namespaces()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|ns| ns.id == "src")
+        .expect("src exists")
+        .physical(i)
+}
+
+/// The payload bytes retained in `src`'s partition 0.
+async fn src_bytes(log: &PgLog) -> u64 {
+    let physical = src_physical(log, 0).await;
+    log.usage()
+        .await
+        .unwrap()
+        .partitions
+        .into_iter()
+        .find(|p| p.physical == physical)
+        .expect("listed")
+        .bytes
+}
+
 fn config(system_db: &str, extra: &str) -> Config {
     Config::parse_with_env(&config_text(system_db, extra), |_| None).unwrap()
 }
 
-/// A migrated system DB `sys` whose log has groups `p1` and `gone` and 3 batches.
-async fn system_db(pg: &PgContainer) -> (String, PgLog) {
+/// A migrated system DB `sys` whose log has groups `p1` and `gone` and 3 batches, all in
+/// namespace `src`: its URL, the log (its retention), and `src`'s view.
+async fn system_db(pg: &PgContainer) -> (String, Arc<PgLog>, Arc<dyn LogStore>) {
     pg.create_db("sys").await;
     let url = pg.url("sys");
     walle_log_sql::migrations::apply(&url, Duration::from_secs(60))
@@ -45,13 +71,15 @@ async fn system_db(pg: &PgContainer) -> (String, PgLog) {
     .execute(&mut conn)
     .await
     .unwrap();
-    let log = PgLog::connect(&url, 16).await.expect("log");
+    let log = Arc::new(PgLog::connect(&url, 16).await.expect("log"));
+    let src = walle_core::SourceId::from("src");
+    let view = log.open(&src).await.expect("open src");
     let writer = WriterLease {
         writer: "reader:src".into(),
         epoch: 1,
     };
     for lsn in 1..=3 {
-        log.append(&writer, 0, vec![walle_testkit::change("src", lsn, 1)])
+        view.append(&writer, 0, vec![walle_testkit::change("src", lsn, 1)])
             .await
             .unwrap();
     }
@@ -61,9 +89,9 @@ async fn system_db(pg: &PgContainer) -> (String, PgLog) {
     };
     for group in ["p1", "gone"] {
         let group = ConsumerGroup(group.to_owned());
-        assert_eq!(log.join(&group, &lease, 0).await.unwrap(), Offset(0));
+        assert_eq!(view.join(&group, &lease, 0).await.unwrap(), Offset(0));
     }
-    (url, log)
+    (url, log, view)
 }
 
 async fn run(config: &Config, action: LogAction) -> (Result<(), LogCmdError>, String) {
@@ -89,7 +117,7 @@ async fn check(yaml: &str) -> (bool, String) {
 #[ignore = "needs Docker"]
 async fn log_status_json_matches_api_shape() {
     let pg = PgContainer::start().await;
-    let (url, log) = system_db(&pg).await;
+    let (url, log, _) = system_db(&pg).await;
     let (result, out) = run(&config(&url, ""), LogAction::Status { json: true }).await;
     result.unwrap();
     let json: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -118,16 +146,87 @@ async fn log_status_json_matches_api_shape() {
         |v: &serde_json::Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
     assert_eq!(keys(&json), keys(&api));
     assert_eq!(json["entries"], 3);
-    assert_eq!(json["partitions"].as_array().unwrap().len(), 16);
-    assert_eq!(json["partitions"][0]["end"], 3);
+    // Every namespace's partitions: the shared range's 16, then `src`'s (slot 1), each by its
+    // logical index with its physical number.
+    assert_eq!(json["partitions"].as_array().unwrap().len(), 32);
+    assert_eq!(json["partitions"][16]["end"], 3);
+    assert_eq!(json["partitions"][16]["namespace"], "src");
+    assert_eq!(json["partitions"][16]["partition"], 0);
+    assert_eq!(json["partitions"][16]["physical"], 16);
     assert_eq!(json["blocked"], serde_json::Value::Null);
+}
+
+/// N12 against Postgres: the text groups the partitions by namespace, by logical index, and
+/// shows a source whose namespace no pipeline reads as unconsumed; `--json` the same grouping.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn log_status_groups_partitions_by_namespace() {
+    let pg = PgContainer::start().await;
+    let (url, log, _) = system_db(&pg).await;
+    // A second source that wrote 2 entries and has no pipeline.
+    let idle = log.open(&walle_core::SourceId::from("idle")).await.unwrap();
+    let writer = WriterLease {
+        writer: "reader:idle".into(),
+        epoch: 1,
+    };
+    idle.append(
+        &writer,
+        3,
+        vec![
+            walle_testkit::change("idle", 1, 1),
+            walle_testkit::change("idle", 2, 1),
+        ],
+    )
+    .await
+    .unwrap();
+    let (result, text) = run(&config(&url, ""), LogAction::Status { json: false }).await;
+    result.unwrap();
+    let section = |name: &str| -> Vec<&str> {
+        text.lines()
+            .skip_while(|l| !l.starts_with(&format!("namespace {name}:")))
+            .take_while(|l| !l.starts_with("GROUP"))
+            .skip(1)
+            .take_while(|l| l.starts_with("  "))
+            .collect()
+    };
+    assert!(text.contains("namespace shared: 0 entries"), "{text}");
+    assert!(text.contains("namespace src: 3 entries"), "{text}");
+    assert!(text.contains("namespace idle: 2 entries"), "{text}");
+    let src = section("src");
+    assert_eq!(src.len(), 17, "a header and 16 partitions: {text}");
+    let first: Vec<&str> = src[1].split_whitespace().collect();
+    assert_eq!(first[..3], ["0", "0", "3"], "logical partition 0: {text}");
+    let idle_lines = section("idle");
+    assert!(
+        idle_lines[0].starts_with("  unconsumed: no pipeline reads it")
+            && idle_lines[0].contains("its reader waits at log.backlog"),
+        "{text}"
+    );
+    assert!(section("shared").iter().all(|l| !l.contains("unconsumed")));
+
+    let (result, out) = run(&config(&url, ""), LogAction::Status { json: true }).await;
+    result.unwrap();
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let ids: Vec<&str> = json["namespaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["shared", "src", "idle"]);
+    let idle = &json["namespaces"][2];
+    assert_eq!(idle["partitions"][3]["partition"], 3);
+    assert_eq!(idle["partitions"][3]["physical"], 35);
+    assert_eq!(idle["partitions"][3]["end"], 2);
+    assert_eq!(idle["unconsumed"]["limits"]["discard"], "block");
+    assert_eq!(json["namespaces"][1]["unconsumed"], serde_json::Value::Null);
 }
 
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn forget_group_refuses_configured_pipeline() {
     let pg = PgContainer::start().await;
-    let (url, log) = system_db(&pg).await;
+    let (url, log, _) = system_db(&pg).await;
     let action = LogAction::ForgetGroup {
         id: "p1".into(),
         yes: true,
@@ -145,7 +244,7 @@ async fn forget_group_refuses_configured_pipeline() {
 #[ignore = "needs Docker"]
 async fn forget_group_releases_retention() {
     let pg = PgContainer::start().await;
-    let (url, log) = system_db(&pg).await;
+    let (url, log, _) = system_db(&pg).await;
     let action = LogAction::ForgetGroup {
         id: "gone".into(),
         yes: true,
@@ -166,7 +265,11 @@ async fn forget_group_releases_retention() {
     assert!(!actor.is_empty());
     assert_eq!(resource, "pipeline:gone");
     // Retention no longer waits for it: p1 alone is the floor.
-    let trimmed = log.trim(0, Duration::ZERO, 100).await.unwrap().unwrap();
+    let trimmed = log
+        .trim(src_physical(&log, 0).await, Duration::ZERO, 100, None)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(trimmed.entries, 0);
 }
 
@@ -174,7 +277,7 @@ async fn forget_group_releases_retention() {
 #[ignore = "needs Docker"]
 async fn check_lists_orphans() {
     let pg = PgContainer::start().await;
-    let (url, log) = system_db(&pg).await;
+    let (url, log, _) = system_db(&pg).await;
     log.mark_orphans(&["gone".to_owned()].into(), &["p1".to_owned()].into())
         .await
         .unwrap();
@@ -191,20 +294,20 @@ async fn check_lists_orphans() {
 #[ignore = "needs Docker"]
 async fn check_warns_near_limit_and_fails_when_blocked() {
     let pg = PgContainer::start().await;
-    let (url, log) = system_db(&pg).await;
+    let (url, log, view) = system_db(&pg).await;
     // Limits cannot go below 1 MiB: append until the backlog is a known share of it.
     let limit = "log: { backlog: { max_bytes: 1MiB } }";
     let writer = WriterLease {
         writer: "reader:src".into(),
         epoch: 2,
     };
-    log.append(&writer, 0, vec![walle_testkit::change("src", 100, 1)])
+    view.append(&writer, 0, vec![walle_testkit::change("src", 100, 1)])
         .await
         .unwrap();
     let mut lsn = 101;
     let target = (1u64 << 20) * 85 / 100;
-    while log.usage().await.unwrap().partitions[0].bytes < target {
-        log.append(&writer, 0, vec![walle_testkit::change("src", lsn, 1)])
+    while src_bytes(&log).await < target {
+        view.append(&writer, 0, vec![walle_testkit::change("src", lsn, 1)])
             .await
             .unwrap();
         lsn += 1;
@@ -216,8 +319,8 @@ async fn check_warns_near_limit_and_fails_when_blocked() {
         "{out}"
     );
     // At the limit under the default `discard: block`: blocked.
-    while log.usage().await.unwrap().partitions[0].bytes < (1u64 << 20) {
-        log.append(&writer, 0, vec![walle_testkit::change("src", lsn, 1)])
+    while src_bytes(&log).await < (1u64 << 20) {
+        view.append(&writer, 0, vec![walle_testkit::change("src", lsn, 1)])
             .await
             .unwrap();
         lsn += 1;

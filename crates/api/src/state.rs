@@ -1,10 +1,12 @@
 //! What every handler shares.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::http::{HeaderName, HeaderValue};
 use opentelemetry::metrics::{Counter, Meter};
 use uuid::Uuid;
+use walle_core::SourceId;
 use walle_core::audit::AuditStore;
 use walle_core::backfill::BackfillStore;
 use walle_core::control::ControlStore;
@@ -65,8 +67,9 @@ pub struct ApiState {
     pub rate_limited: Counter<u64>,
     /// Every running instance's heartbeat (D13).
     pub instances: Arc<dyn InstanceRegistry>,
-    /// The internal log, read for lag.
-    pub log: Arc<dyn LogStore>,
+    /// Each configured source's view of the internal log (its namespace), read for its
+    /// pipelines' lag and its live tail.
+    pub logs: BTreeMap<SourceId, Arc<dyn LogStore>>,
     /// Every pipeline's parked changes.
     pub parking: Arc<dyn ParkingStore>,
     /// Table backfills, which the API lists, starts and cancels.
@@ -92,7 +95,8 @@ pub struct Stores {
     /// Where mutations are recorded.
     pub audit: Arc<dyn AuditStore>,
     pub instances: Arc<dyn InstanceRegistry>,
-    pub log: Arc<dyn LogStore>,
+    /// Each configured source's view of the log; a source without one has no lag or tail.
+    pub logs: BTreeMap<SourceId, Arc<dyn LogStore>>,
     /// The log's usage, orphans and discards, read for the log status and pipeline backlogs.
     pub retention: Arc<dyn LogRetention>,
     pub parking: Arc<dyn ParkingStore>,
@@ -178,7 +182,7 @@ impl ApiState {
         let catalog = Arc::new(catalog);
         let status = Arc::new(
             StatusService::new(
-                Arc::clone(&stores.log),
+                stores.logs.clone(),
                 Arc::clone(&stores.retention),
                 Arc::clone(&stores.parking),
                 Arc::clone(&stores.instances),
@@ -188,7 +192,7 @@ impl ApiState {
             .with_cluster(stores.cluster.clone()),
         );
         let tail = TailHub::new(
-            Arc::clone(&stores.log),
+            stores.logs.clone(),
             Arc::new(walle_worker::SchemaCache::new(Arc::clone(&stores.schemas))),
             config.tail.buffer,
         )
@@ -242,7 +246,7 @@ impl ApiState {
             ui: Arc::new(config.ui.clone()),
             audit: stores.audit,
             instances: stores.instances,
-            log: stores.log,
+            logs: stores.logs,
             parking: stores.parking,
             backfills: stores.backfills,
             schemas: stores.schemas,
@@ -305,7 +309,13 @@ impl ApiState {
 }
 
 impl Stores {
-    /// Test only: in-memory stores, with a one-partition log.
+    /// The views of one source, `source`'s `log`: the map [`Stores::logs`] holds.
+    pub fn log_of(source: &str, log: Arc<dyn LogStore>) -> BTreeMap<SourceId, Arc<dyn LogStore>> {
+        BTreeMap::from([(SourceId::from(source), log)])
+    }
+
+    /// Test only: in-memory stores, with a one-partition log whose default namespace is the view
+    /// of source `main`.
     #[cfg(any(test, feature = "testing"))]
     pub fn memory() -> Self {
         let log = Arc::new(walle_testkit::MemoryLog::new(1));
@@ -313,7 +323,7 @@ impl Stores {
             audit: Arc::new(walle_testkit::MemoryAudit::new()),
             instances: Arc::new(walle_testkit::MemoryInstances::new()),
             retention: log.clone(),
-            log,
+            logs: Self::log_of("main", log),
             parking: Arc::new(walle_testkit::MemoryParking::new()),
             backfills: Arc::new(walle_testkit::MemoryBackfills::new()),
             schemas: Arc::new(walle_testkit::MemorySchemaRegistry::new()),

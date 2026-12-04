@@ -5,9 +5,22 @@
 //! **Time.** Every time value is `i64` unix microseconds by the store's clock (the system DB's
 //! `now()` on Postgres), so ages compare against [`LogUsage::now`], never the local clock.
 //!
+//! **Namespaces (decision N6).** Usage lists physical partitions, each with its namespace and
+//! logical index; groups are measured on their stream (the shared partition below the frozen end
+//! `E_i`, then their namespace's partition). Trims and `oldest_batches` take a physical partition
+//! or a namespace with a logical one.
+//!
 //! **The retention floor.** Everything at or above `min over groups of max(committed, floor)` of
-//! a partition is kept, for every group with a `consumer_offsets` row in it (paused and orphaned
-//! groups included). A partition with no group keeps everything. Trims delete whole batches.
+//! a physical partition is kept, over the groups that read it: in a namespace's partition, the
+//! groups of that namespace and the groups with no namespace yet; in the shared partition `i`,
+//! every group of logical partition `i` (each bounded by `E_i`). Paused and orphaned groups count.
+//! A partition no group bounds keeps everything unless the caller gives an `unconsumed_to`
+//! (decision N8). Trims delete whole batches.
+//!
+//! **Limits per source (decisions N7, N8).** Limits are per pipeline, on the whole stream
+//! backlog ([`evaluate_backlogs`]); `discard: block` is judged on its namespace part alone and
+//! holds only the group's source ([`block_map`]). A namespace no group reads is measured from
+//! its log start against the default `log.backlog` ([`evaluate_unconsumed`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -15,7 +28,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::log::{LogError, Offset};
+use crate::SourceId;
+use crate::emit::{BlockMap, Blocked};
+use crate::log::{LogError, Offset, SHARED_NAMESPACE};
 use crate::parking::OwnerFence;
 
 /// Which limit of a pipeline's backlog was reached.
@@ -38,10 +53,18 @@ impl LimitKind {
     }
 }
 
-/// One partition of the log.
+/// One physical partition of the log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionUsage {
+    /// Its namespace's id ([`SHARED_NAMESPACE`](crate::log::SHARED_NAMESPACE) for the shared
+    /// range).
+    #[serde(default)]
+    pub namespace: String,
+    /// Its logical index in the namespace, `0..log.partitions`.
     pub partition: u32,
+    /// Its physical number: the namespace's base plus `partition`.
+    #[serde(default)]
+    pub physical: u32,
     /// The log start: the first retained offset.
     pub start: Offset,
     /// The head: the next offset to be written.
@@ -52,17 +75,26 @@ pub struct PartitionUsage {
     pub oldest: Option<i64>,
 }
 
-/// One consumer group's backlog in one partition, measured from `max(committed, floor)`.
+/// One consumer group's backlog in one (logical) partition, measured on its stream from
+/// `max(committed, floor)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupUsage {
     pub group: String,
+    /// The namespace its row records; `None` for a row written before namespaces whose pipeline
+    /// has not joined since (measured in the shared range).
+    #[serde(default)]
+    pub namespace: Option<String>,
     pub partition: u32,
     pub committed: Offset,
     pub floor: Option<Offset>,
-    /// Entries from `max(committed, floor)` to the end.
+    /// Entries from `max(committed, floor)` to the end of the stream.
     pub entries: u64,
+    /// The part of `entries` below the shared range's end `E_i` (decision N2).
+    #[serde(default)]
+    pub shared_entries: u64,
     /// The payload bytes of the whole batches from the one containing `max(committed, floor)` to
-    /// the end (the first retained batch when that offset was trimmed).
+    /// the end (the first retained batch when that offset was trimmed), across the shared
+    /// segment and the namespace's.
     pub bytes: u64,
     /// When that first batch was appended; `None` when the backlog is empty.
     pub oldest: Option<i64>,
@@ -99,9 +131,13 @@ pub struct FloorRaise {
     pub reason: LimitKind,
 }
 
-/// What one trim deleted from one partition.
+/// What one trim deleted from one physical partition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trimmed {
+    /// The namespace the partition belongs to.
+    #[serde(default)]
+    pub namespace: String,
+    /// The physical partition.
     pub partition: u32,
     pub batches: u64,
     pub entries: u64,
@@ -154,6 +190,10 @@ impl LimitKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Discard {
     pub pipeline: String,
+    /// The namespace of the pipeline's stream; `None` when unknown (a row with no namespace, or
+    /// a record written before namespaces).
+    #[serde(default)]
+    pub namespace: Option<String>,
     pub partition: u32,
     pub from: Offset,
     pub to: Offset,
@@ -203,21 +243,27 @@ pub trait LogRetention: Send + Sync {
     /// Every partition's and every group's usage. One round trip on Postgres.
     async fn usage(&self) -> Result<LogUsage, LogError>;
 
-    /// Delete up to `max_batches` whole batches from the front of `partition` that every group
-    /// is past (`max(committed, floor)`) and that were appended at least `keep` ago, and move the
-    /// log start past them. `None` when another process holds the partition's trim lock; `Some`
-    /// with zero counts when nothing is trimmable.
+    /// Delete up to `max_batches` whole batches from the front of physical partition `physical`
+    /// that every group reading it is past (`max(committed, floor)`, see "The retention floor")
+    /// and that were appended at least `keep` ago, and move the log start past them. When no
+    /// group bounds the partition, `unconsumed_to` does (decision N8), and `None` keeps
+    /// everything. `None` when another process holds the partition's trim lock; `Some` with
+    /// zero counts when nothing is trimmable.
     async fn trim(
         &self,
-        partition: u32,
+        physical: u32,
         keep: Duration,
         max_batches: u32,
+        unconsumed_to: Option<Offset>,
     ) -> Result<Option<Trimmed>, LogError>;
 
-    /// Up to `limit` retained batches of `partition`, in offset order, from the one containing
-    /// `from` (or the first retained one after it).
+    /// Up to `limit` retained batches of `namespace`'s stream `partition` (logical), in offset
+    /// order, from the one containing `from` (or the first retained one after it): the shared
+    /// partition's below its end `E_i`, then the namespace's. For
+    /// [`SHARED_NAMESPACE`](crate::log::SHARED_NAMESPACE), the shared partition's only.
     async fn oldest_batches(
         &self,
+        namespace: &str,
         partition: u32,
         from: Offset,
         limit: u32,
@@ -227,14 +273,16 @@ pub trait LogRetention: Send + Sync {
     /// the group's limits lock. Floors only move up: a raise to or below the stored floor does
     /// nothing. Each effective raise records one `floor_raised` discard whose `from` is
     /// `max(committed, old floor)` read in the same transaction and whose `entries` is
-    /// `to - from`, unless that is not positive. Returns the records written.
+    /// `to - from`, unless that is not positive, and the namespace of the group's row. Returns
+    /// the records written.
     async fn raise_floors(
         &self,
         group: &str,
         raises: &[FloorRaise],
     ) -> Result<Option<Vec<Discard>>, LogError>;
 
-    /// Record a worker's `skipped` discard.
+    /// Record a worker's `skipped` discard. With no `namespace`, it records the namespace of the
+    /// group's row in its partition (the pipeline's), if any.
     ///
     /// Owner-fenced like the parking store's worker writes (see `walle_core::parking`, "Owner
     /// fencing"): with `Some(fence)`, an epoch recorded for the fence's `(group, partition)` above
@@ -296,7 +344,7 @@ pub trait LogRetention: Send + Sync {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum BacklogDiscard {
-    /// Stop every reader until the backlog is under its limits.
+    /// Stop the pipeline's source's reader until the backlog is under its limits.
     #[default]
     Block,
     /// Raise the group's floors past its oldest batches (D9).
@@ -326,7 +374,13 @@ pub struct BacklogLimits {
 /// One consumer group's backlog against its limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BacklogState {
+    /// The group; empty for an unconsumed namespace's pseudo-state ([`evaluate_unconsumed`]).
     pub group: String,
+    /// The source whose namespace the group reads and whose reader a `discard: block` holds
+    /// (decision N7): its pipeline's source, else the namespace its rows record; `None` when
+    /// neither is known (a group with no namespace yet and no configured pipeline). For an
+    /// unconsumed namespace, that namespace's source.
+    pub source: Option<SourceId>,
     /// Entries over the group's partitions.
     pub entries: u64,
     /// Payload bytes over the group's partitions.
@@ -335,7 +389,26 @@ pub struct BacklogState {
     pub age: Option<Duration>,
     /// The limits reached, in the order `max_bytes`, `max_messages`, `max_age`.
     pub over: Vec<LimitKind>,
+    /// The namespace part of `entries` (decision N7): from `max(committed, floor, E_i)` to the
+    /// head, i.e. without the shared remainder (and, below `E_i`, without entries its namespace
+    /// trimmed above `E_i`).
+    pub block_entries: u64,
+    /// The namespace part of `bytes`.
+    pub block_bytes: u64,
+    /// The age of the namespace part's oldest batch; `None` when that part is empty.
+    pub block_age: Option<Duration>,
+    /// The limits the namespace part reached, in the order of `over`: what `discard: block` is
+    /// judged on, since stopping a source cannot shrink the frozen shared range.
+    pub block_over: Vec<LimitKind>,
     pub discard: BacklogDiscard,
+}
+
+impl BacklogState {
+    /// Whether this backlog holds its source's reader: `discard: block` and its namespace part
+    /// at a limit. Orphans aside ([`block_map`]).
+    pub fn blocks(&self) -> bool {
+        self.discard == BacklogDiscard::Block && !self.block_over.is_empty()
+    }
 }
 
 /// The age of a batch appended at `created_at`, by a clock reading `now` (never negative).
@@ -365,34 +438,195 @@ fn limits_reached(
     over
 }
 
-/// Every group of `usage` against `limits(group)`, by group name.
+/// The earlier of two optional times.
+fn earliest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The namespace part of one group row's backlog (decision N7): its entries, bytes and oldest
+/// batch time above the shared range's end `E_i`.
+///
+/// With no shared remainder that is the whole row. With one, the group is below `E_i`, so below
+/// its namespace partition's log start (which is `E_i`, or above it when the partition was
+/// trimmed past `E_i`): the namespace part is that whole partition, whose entries
+/// (`end - start`), bytes and oldest batch `usage` lists. A row with no namespace yet is measured
+/// in the shared range, so it has no namespace part, even when `shared_entries` is 0.
+fn namespace_part(usage: &LogUsage, g: &GroupUsage) -> (u64, u64, Option<i64>) {
+    // Explicit, whatever `shared_entries` says (a missing `log_legacy` row reads as 0): an
+    // unadopted group never blocks on its shared backlog.
+    let Some(namespace) = &g.namespace else {
+        return (0, 0, None);
+    };
+    let entries = g.entries.saturating_sub(g.shared_entries);
+    if g.shared_entries == 0 {
+        return (entries, g.bytes, g.oldest);
+    }
+    if entries == 0 {
+        return (0, 0, None);
+    }
+    let partition = usage
+        .partitions
+        .iter()
+        .find(|p| p.namespace == *namespace && p.partition == g.partition);
+    match partition {
+        Some(p) => (
+            entries.min(p.end.0.saturating_sub(p.start.0)),
+            p.bytes,
+            p.oldest,
+        ),
+        None => (entries, 0, None),
+    }
+}
+
+/// Every group of `usage` against `limits(group)`, by group name. `source_of(group)` is the
+/// source of the group's pipeline, if configured; a group it does not know reads the namespace
+/// its rows record.
 pub fn evaluate_backlogs(
     usage: &LogUsage,
     limits: &dyn Fn(&str) -> BacklogLimits,
+    source_of: &dyn Fn(&str) -> Option<SourceId>,
 ) -> Vec<BacklogState> {
-    let mut groups: BTreeMap<&str, (u64, u64, Option<i64>)> = BTreeMap::new();
+    #[derive(Default)]
+    struct Total<'a> {
+        entries: u64,
+        bytes: u64,
+        oldest: Option<i64>,
+        block_entries: u64,
+        block_bytes: u64,
+        block_oldest: Option<i64>,
+        namespace: Option<&'a str>,
+    }
+    let mut groups: BTreeMap<&str, Total<'_>> = BTreeMap::new();
     for g in &usage.groups {
         let total = groups.entry(g.group.as_str()).or_default();
-        total.0 += g.entries;
-        total.1 += g.bytes;
-        total.2 = match (total.2, g.oldest) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        total.entries += g.entries;
+        total.bytes += g.bytes;
+        total.oldest = earliest(total.oldest, g.oldest);
+        let (entries, bytes, oldest) = namespace_part(usage, g);
+        total.block_entries += entries;
+        total.block_bytes += bytes;
+        total.block_oldest = earliest(total.block_oldest, oldest);
+        total.namespace = total.namespace.or(g.namespace.as_deref());
     }
     groups
         .into_iter()
-        .map(|(group, (entries, bytes, oldest))| {
+        .map(|(group, t)| {
             let limits = limits(group);
-            let age = oldest.map(|at| age_since(usage.now, at));
+            let age = t.oldest.map(|at| age_since(usage.now, at));
+            let block_age = t.block_oldest.map(|at| age_since(usage.now, at));
             BacklogState {
                 group: group.to_owned(),
-                entries,
-                bytes,
+                source: source_of(group).or_else(|| t.namespace.map(SourceId::from)),
+                entries: t.entries,
+                bytes: t.bytes,
                 age,
-                over: limits_reached(&limits, entries, bytes, age),
+                over: limits_reached(&limits, t.entries, t.bytes, age),
+                block_entries: t.block_entries,
+                block_bytes: t.block_bytes,
+                block_age,
+                block_over: limits_reached(&limits, t.block_entries, t.block_bytes, block_age),
                 discard: limits.discard,
             }
+        })
+        .collect()
+}
+
+/// The namespaces no consumer group reads (decision N8): every namespace but the shared one
+/// with no group row recording it. None while some row records no namespace yet: that group
+/// holds every namespace until it is adopted (decision N6), so it may be any namespace's.
+pub fn unconsumed_namespaces(usage: &LogUsage) -> BTreeSet<String> {
+    if usage.groups.iter().any(|g| g.namespace.is_none()) {
+        return BTreeSet::new();
+    }
+    let read: BTreeSet<&str> = usage
+        .groups
+        .iter()
+        .filter_map(|g| g.namespace.as_deref())
+        .collect();
+    usage
+        .partitions
+        .iter()
+        .filter(|p| p.namespace != SHARED_NAMESPACE && !read.contains(p.namespace.as_str()))
+        .map(|p| p.namespace.clone())
+        .collect()
+}
+
+/// `namespace` as one pseudo-group `""` measured from its log start (decision N8): one row per
+/// logical partition, committed at the partition's start, with the namespace's partitions.
+/// [`plan_discards`] plans its trims on it.
+pub fn unconsumed_usage(usage: &LogUsage, namespace: &str) -> LogUsage {
+    let partitions: Vec<PartitionUsage> = usage
+        .partitions
+        .iter()
+        .filter(|p| p.namespace == namespace)
+        .cloned()
+        .collect();
+    let groups = partitions
+        .iter()
+        .map(|p| GroupUsage {
+            group: String::new(),
+            namespace: Some(namespace.to_owned()),
+            partition: p.partition,
+            committed: p.start,
+            floor: None,
+            entries: p.end.0.saturating_sub(p.start.0),
+            shared_entries: 0,
+            bytes: p.bytes,
+            oldest: p.oldest,
+        })
+        .collect();
+    LogUsage {
+        now: usage.now,
+        partitions,
+        groups,
+    }
+}
+
+/// Every unconsumed namespace ([`unconsumed_namespaces`]) against `limits` (the default
+/// `log.backlog`), as a pseudo-state with group `""` and its namespace's source, by namespace.
+pub fn evaluate_unconsumed(usage: &LogUsage, limits: &BacklogLimits) -> Vec<BacklogState> {
+    unconsumed_namespaces(usage)
+        .into_iter()
+        .flat_map(|namespace| {
+            let source = SourceId::from(namespace.as_str());
+            evaluate_backlogs(&unconsumed_usage(usage, &namespace), &|_| *limits, &|_| {
+                Some(source.clone())
+            })
+        })
+        .collect()
+}
+
+/// The sources `discard: block` holds (decision N7), each with the groups holding it and every
+/// limit they reached: the states that [block](BacklogState::blocks), but orphaned groups (D4,
+/// execution ruling) and states with no known source. An unconsumed namespace's pseudo-state
+/// holds its source naming no pipeline.
+pub fn block_map(states: &[BacklogState], orphans: &BTreeSet<String>) -> BlockMap {
+    let mut held: BTreeMap<SourceId, (BTreeSet<String>, BTreeSet<LimitKind>)> = BTreeMap::new();
+    for state in states
+        .iter()
+        .filter(|s| s.blocks() && !orphans.contains(&s.group))
+    {
+        let Some(source) = &state.source else {
+            continue;
+        };
+        let (pipelines, reasons) = held.entry(source.clone()).or_default();
+        if !state.group.is_empty() {
+            pipelines.insert(state.group.clone());
+        }
+        reasons.extend(state.block_over.iter().copied());
+    }
+    held.into_iter()
+        .map(|(source, (pipelines, reasons))| {
+            (
+                source,
+                Blocked {
+                    pipelines: pipelines.into_iter().collect(),
+                    reasons: reasons.into_iter().collect(),
+                },
+            )
         })
         .collect()
 }
@@ -520,6 +754,10 @@ mod tests {
 
     const SEC: i64 = 1_000_000;
 
+    fn no_source(_: &str) -> Option<SourceId> {
+        None
+    }
+
     fn group_usage(
         group: &str,
         partition: u32,
@@ -529,10 +767,12 @@ mod tests {
     ) -> GroupUsage {
         GroupUsage {
             group: group.into(),
+            namespace: None,
             partition,
             committed: Offset(0),
             floor: None,
             entries,
+            shared_entries: 0,
             bytes,
             oldest: (entries > 0).then_some(oldest),
         }
@@ -571,7 +811,7 @@ mod tests {
             group_usage("a", 1, 5, 50, 800 * SEC),
             group_usage("b", 0, 0, 0, 0),
         ]);
-        let states = evaluate_backlogs(&u, &|_| BacklogLimits::default());
+        let states = evaluate_backlogs(&u, &|_| BacklogLimits::default(), &no_source);
         assert_eq!(states.len(), 2);
         assert_eq!(states[0].group, "a");
         assert_eq!((states[0].entries, states[0].bytes), (15, 150));
@@ -592,7 +832,7 @@ mod tests {
             max_age: Some(Duration::from_secs(100)),
             discard: BacklogDiscard::Block,
         };
-        let state = &evaluate_backlogs(&u, &|_| at)[0];
+        let state = &evaluate_backlogs(&u, &|_| at, &no_source)[0];
         assert_eq!(
             state.over,
             vec![LimitKind::Bytes, LimitKind::Messages, LimitKind::Age]
@@ -603,7 +843,11 @@ mod tests {
             max_age: Some(Duration::from_secs(101)),
             ..at
         };
-        assert!(evaluate_backlogs(&u, &|_| below)[0].over.is_empty());
+        assert!(
+            evaluate_backlogs(&u, &|_| below, &no_source)[0]
+                .over
+                .is_empty()
+        );
     }
 
     #[test]
@@ -612,10 +856,14 @@ mod tests {
             group_usage("configured", 0, 10, 10, 999 * SEC),
             group_usage("orphan", 0, 10, 10, 999 * SEC),
         ]);
-        let states = evaluate_backlogs(&u, &|group| BacklogLimits {
-            max_messages: Some(if group == "configured" { 100 } else { 5 }),
-            ..BacklogLimits::default()
-        });
+        let states = evaluate_backlogs(
+            &u,
+            &|group| BacklogLimits {
+                max_messages: Some(if group == "configured" { 100 } else { 5 }),
+                ..BacklogLimits::default()
+            },
+            &no_source,
+        );
         assert!(states[0].over.is_empty());
         assert_eq!(states[1].over, vec![LimitKind::Messages]);
     }
@@ -653,7 +901,7 @@ mod tests {
         u: &LogUsage,
         b: &BTreeMap<u32, Vec<BatchSpan>>,
     ) -> Vec<FloorRaise> {
-        let state = evaluate_backlogs(u, &|_| limits).remove(0);
+        let state = evaluate_backlogs(u, &|_| limits, &no_source).remove(0);
         plan_discards(&state, &limits, u, b)
     }
 
@@ -763,5 +1011,247 @@ mod tests {
         let raises = plan(old(Some(80), None), &u, &b);
         assert_eq!(raises.len(), 1);
         assert_eq!(raises[0].to, Offset(200));
+    }
+
+    fn partition(
+        namespace: &str,
+        logical: u32,
+        start: u64,
+        end: u64,
+        bytes: u64,
+    ) -> PartitionUsage {
+        PartitionUsage {
+            namespace: namespace.into(),
+            partition: logical,
+            physical: logical,
+            start: Offset(start),
+            end: Offset(end),
+            bytes,
+            oldest: (end > start).then_some(950 * SEC),
+        }
+    }
+
+    /// `group` on namespace `ns` in partition 0: `entries` in all, `shared` of them in the
+    /// shared remainder.
+    fn on(group: &str, ns: &str, entries: u64, shared: u64, bytes: u64) -> GroupUsage {
+        GroupUsage {
+            namespace: Some(ns.into()),
+            shared_entries: shared,
+            ..group_usage(group, 0, entries, bytes, 900 * SEC)
+        }
+    }
+
+    fn block(max_messages: u64) -> BacklogLimits {
+        BacklogLimits {
+            max_messages: Some(max_messages),
+            ..BacklogLimits::default()
+        }
+    }
+
+    #[test]
+    fn namespace_part_counts_only_the_retained_namespace_entries() {
+        // `pa` is at 380, below E_0 = 500 (120 shared entries), while a's partition was trimmed
+        // above E_0 to 520: its namespace part is the 10 entries retained, not the 30 from E_0
+        // to the head.
+        let mut u = usage(vec![on("pa", "a", 150, 120, 1500)]);
+        u.partitions = vec![
+            partition(SHARED_NAMESPACE, 0, 380, 500, 1200),
+            partition("a", 0, 520, 530, 100),
+        ];
+        let states = evaluate_backlogs(&u, &|_| block(20), &|_| Some(SourceId::from("a")));
+        let pa = &states[0];
+        assert_eq!((pa.block_entries, pa.block_bytes), (10, 100));
+        assert!(pa.block_over.is_empty() && !pa.blocks(), "{pa:?}");
+    }
+
+    #[test]
+    fn block_is_judged_on_the_namespace_part() {
+        // `pa` (source a) has 150 entries, 120 of them shared: over 100 in all, 30 in its
+        // namespace. `pb` (source b) has 150, none shared.
+        let mut u = usage(vec![
+            on("pa", "a", 150, 120, 1500),
+            on("pb", "b", 150, 0, 1500),
+        ]);
+        u.partitions = vec![
+            partition(SHARED_NAMESPACE, 0, 0, 500, 5000),
+            partition("a", 0, 500, 530, 300),
+            partition("b", 0, 500, 650, 1500),
+        ];
+        let source_of = |group: &str| Some(SourceId::from(&group[1..]));
+        let states = evaluate_backlogs(&u, &|_| block(100), &source_of);
+        let pa = &states[0];
+        assert_eq!(pa.source, Some(SourceId::from("a")));
+        assert_eq!(pa.over, [LimitKind::Messages], "the whole backlog is over");
+        assert_eq!((pa.block_entries, pa.block_bytes), (30, 300));
+        assert_eq!(
+            pa.block_age,
+            Some(Duration::from_secs(50)),
+            "a's oldest batch"
+        );
+        assert!(pa.block_over.is_empty() && !pa.blocks(), "{pa:?}");
+        let pb = &states[1];
+        assert_eq!((pb.block_entries, pb.block_bytes), (150, 1500));
+        assert_eq!(pb.block_over, [LimitKind::Messages]);
+        assert!(pb.blocks());
+        assert_eq!(
+            block_map(&states, &BTreeSet::new()),
+            BlockMap::from([(
+                SourceId::from("b"),
+                Blocked {
+                    pipelines: vec!["pb".into()],
+                    reasons: vec![LimitKind::Messages],
+                }
+            )]),
+            "only b is held"
+        );
+        // The namespace part over: a is held too.
+        let states = evaluate_backlogs(&u, &|_| block(30), &source_of);
+        assert!(states[0].blocks());
+        assert_eq!(
+            block_map(&states, &BTreeSet::new())
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            [SourceId::from("a"), SourceId::from("b")]
+        );
+        // `discard: old` never blocks, whatever its namespace part.
+        let old = BacklogLimits {
+            discard: BacklogDiscard::Old,
+            ..block(1)
+        };
+        let states = evaluate_backlogs(&u, &|_| old, &source_of);
+        assert!(block_map(&states, &BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn source_falls_back_to_the_rows_namespace() {
+        let u = usage(vec![on("gone", "a", 10, 0, 10)]);
+        let states = evaluate_backlogs(&u, &|_| block(1), &no_source);
+        assert_eq!(states[0].source, Some(SourceId::from("a")));
+        let states = evaluate_backlogs(&u, &|_| block(1), &|_| Some(SourceId::from("z")));
+        assert_eq!(
+            states[0].source,
+            Some(SourceId::from("z")),
+            "the config wins"
+        );
+        let unadopted = usage(vec![group_usage("new", 0, 10, 10, 900 * SEC)]);
+        let states = evaluate_backlogs(&unadopted, &|_| block(1), &no_source);
+        assert_eq!(states[0].source, None);
+        assert!(
+            block_map(&states, &BTreeSet::new()).is_empty(),
+            "no source to hold"
+        );
+    }
+
+    #[test]
+    fn block_map_names_each_source_and_skips_orphans() {
+        let u = usage(vec![
+            on("p1", "a", 10, 0, 10),
+            on("p2", "a", 20, 0, 10),
+            on("p3", "b", 10, 0, 10),
+            on("gone", "c", 50, 0, 10),
+        ]);
+        let limits = |group: &str| BacklogLimits {
+            max_messages: Some(5),
+            max_bytes: (group == "p2").then_some(10),
+            ..BacklogLimits::default()
+        };
+        let states = evaluate_backlogs(&u, &limits, &no_source);
+        let orphans = BTreeSet::from(["gone".to_owned()]);
+        let blocked = |pipelines: &[&str], reasons: &[LimitKind]| Blocked {
+            pipelines: pipelines.iter().map(|p| (*p).to_owned()).collect(),
+            reasons: reasons.to_vec(),
+        };
+        assert_eq!(
+            block_map(&states, &orphans),
+            BlockMap::from([
+                (
+                    SourceId::from("a"),
+                    blocked(&["p1", "p2"], &[LimitKind::Messages, LimitKind::Bytes])
+                ),
+                (
+                    SourceId::from("b"),
+                    blocked(&["p3"], &[LimitKind::Messages])
+                ),
+            ]),
+            "the orphan's source c is not held"
+        );
+    }
+
+    #[test]
+    fn unconsumed_namespaces_are_measured_from_their_log_start() {
+        let mut u = usage(vec![on("pa", "a", 5, 0, 10)]);
+        u.partitions = vec![
+            partition(SHARED_NAMESPACE, 0, 0, 0, 0),
+            partition("a", 0, 0, 5, 10),
+            partition("c", 0, 10, 70, 600),
+            partition("c", 1, 0, 0, 0),
+        ];
+        assert_eq!(unconsumed_namespaces(&u), BTreeSet::from(["c".to_owned()]));
+        let states = evaluate_unconsumed(&u, &block(50));
+        assert_eq!(states.len(), 1);
+        let c = &states[0];
+        assert_eq!(c.group, "");
+        assert_eq!(c.source, Some(SourceId::from("c")));
+        assert_eq!((c.entries, c.bytes, c.block_entries), (60, 600, 60));
+        assert!(c.blocks());
+        assert_eq!(
+            block_map(&states, &BTreeSet::new()),
+            BlockMap::from([(
+                SourceId::from("c"),
+                Blocked {
+                    pipelines: Vec::new(),
+                    reasons: vec![LimitKind::Messages],
+                }
+            )])
+        );
+        // A row with no namespace yet may be c's: nothing is unconsumed.
+        u.groups.push(group_usage("new", 0, 0, 0, 0));
+        assert!(unconsumed_namespaces(&u).is_empty());
+    }
+
+    #[test]
+    fn unconsumed_namespace_plans_trims_from_its_log_start() {
+        let mut u = usage(Vec::new());
+        u.partitions = vec![partition("c", 0, 10, 70, 600)];
+        let limits = BacklogLimits {
+            discard: BacklogDiscard::Old,
+            ..block(50)
+        };
+        let state = evaluate_unconsumed(&u, &limits).remove(0);
+        let pseudo = unconsumed_usage(&u, "c");
+        let batches = BTreeMap::from([(
+            0,
+            vec![
+                span(10, 30, 200, 900),
+                span(30, 50, 200, 910),
+                span(50, 70, 200, 920),
+            ],
+        )]);
+        // 60 entries, limit 50: the first batch of 20 leaves 40.
+        assert_eq!(
+            plan_discards(&state, &limits, &pseudo, &batches),
+            vec![FloorRaise {
+                group: String::new(),
+                partition: 0,
+                to: Offset(30),
+                reason: LimitKind::Messages,
+            }]
+        );
+    }
+
+    #[test]
+    fn an_unadopted_group_has_no_namespace_part() {
+        // No `log_legacy` row: `shared_entries` reads 0, yet the whole backlog is shared.
+        let u = usage(vec![group_usage("new", 0, 500, 5000, 900 * SEC)]);
+        let state =
+            evaluate_backlogs(&u, &|_| block(100), &|_| Some(SourceId::from("a"))).remove(0);
+        assert_eq!(state.over, [LimitKind::Messages], "still reported");
+        assert_eq!(
+            (state.block_entries, state.block_bytes, state.block_age),
+            (0, 0, None)
+        );
+        assert!(!state.blocks());
+        assert!(block_map(&[state], &BTreeSet::new()).is_empty());
     }
 }

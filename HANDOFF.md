@@ -2351,3 +2351,157 @@ Lag-based worker autoscaling (an external metrics adapter) and a chart version s
 from the reviews: `worker.autoscaling.minReplicas` above `log.partitions` is not flagged, and
 the metrics Service selector also matches migrate Job pods. The first release makes the registry package; its visibility is the
 owner's to set once (as for the image), and the chart `README.md` install section then needs the OCI command.
+
+
+## Log namespaces (plan 12c, 2026-12-09)
+
+Plan: `docs/superpowers/plans/2026-12-09-log-namespaces.md`; decisions N1 to N17 (revision 1 holds the owner's approval of
+all of them) and the execution record (rulings R1 to R10, parked minors) are in `2026-12-09-log-namespaces-decisions.md`;
+task briefs, reports and the ledger are in `.superpowers/sdd/2026-12-09-log-namespaces/`. User-facing: the site's
+`concepts/internal-log.md` ("Namespaces", "The shared range"), `concepts/retention.md` (per source `block`, "Namespaces no
+pipeline reads"), `concepts/scaling.md`, `concepts/delivery.md` (offsets), `operations/upgrades.md` ("Log namespaces
+(migration 0017)"), `operations/monitoring.md`, `limitations.md` ("The internal log") and the generated configuration and
+CLI references. Branch `claude/plan-12c-namespaces-84b2a5`; nothing was pushed, tagged or released. Closes plan 10 D7's
+follow-up (`block` stopped every source).
+
+**Design.**
+- **Partition ranges (N1).** `walle.log_namespaces (namespace PK, slot UNIQUE, base, partitions, created_at)`; a source's
+  namespace is the physical partitions `[slot * N, (slot + 1) * N)` of the existing tables, `N = log.partitions`. Slot 0
+  is the shared (legacy) range, id `''`, shown as `shared`. Slots are monotone and never reused. Only `log_heads`,
+  `log_starts` and `log_batches` use physical numbers; everything else (offsets, floors, writer positions, discards,
+  parked rows, leases `partition:<pipeline>:<i>`, exactly-once sink state, `walle-partition`, metrics) keeps the
+  **logical** index `0..N`. Namespaces are created on first `open` (under `INIT_LOCK_KEY`); the id is the source id.
+- **One stream per logical partition (N2).** A source's partition `i` is the shared partition `i` up to its frozen end
+  `E_i`, then `base + i` from `E_i` on (the namespace head starts at `E_i` with the legacy byte count). One committed
+  offset per (group, logical partition) spans both, so offsets never go down for a key, *K*/*W* and backlog arithmetic
+  are unchanged, and replay dedupe `(writer, i)` continues.
+- **Freeze, not copy (N4).** Migration `0017_log_namespaces` (metadata only, about 200 ms in the e2e) records each shared
+  head in `walle.log_legacy`, adds nullable `consumer_offsets.namespace` and `log_discards.namespace`, and installs
+  `log_heads_frozen`, a `BEFORE UPDATE ... WHEN (OLD.partition < N)` trigger raising `WL001`: a binary from before 0017
+  that still runs cannot append. A fresh install writes the same rows in `init_meta`.
+- **Traits (N13).** `LogNamespaces { open, namespaces, partitions }` in core; `PgLog` and `MemoryLog` implement it, and
+  `PgLog` no longer implements `LogStore` (`MemoryLog` keeps a test default namespace, R2). `PgNamespace` is the view.
+  `LogStore::shared_end` has no default, so every wrapper delegates it. Wakeups: same channel and payload (physical
+  numbers), a map of `Notify` per physical partition created on demand (N14).
+- **Retention (N6).** A namespace partition is trimmed below the minimum over its groups; the shared range below
+  `least(max(committed, floor), E_i)` over every group; a NULL-namespace (unadopted) row holds its logical index
+  everywhere until `join`/`claim` adopts it or `orphan_grace` forgets it. `join`/`claim` record the namespace and refuse
+  another with `LogError::NamespaceMismatch` (N9): fatal for the partition in single mode, a halt in leased mode.
+- **`block` per source (N7).** `AppendGate` carries a `BlockMap` (`source -> Blocked`); a reader's and its backfills'
+  emitters wait only on their source. `block` is judged on the namespace part of the backlog (the shared remainder never
+  blocks; it still counts for `discard: old`). A group whose source cannot be told fails closed (holds every reader of
+  its process, with a WARN).
+- **Unconsumed namespaces (N8).** A namespace no group records is measured from its log start against the default
+  `log.backlog`: under `block` its reader waits, under `old` the janitor trims it and records a discard with an empty
+  pipeline and the namespace. Not judged while any group row is unadopted.
+- **The 0017 guard (N5).** Under `auto`, a pending 0017 with another heartbeat younger than 30 s waits up to 30 s
+  (polling 1 s, re-reading the status) and then refuses with `RequiresStopped`, whose message points to
+  `operations/upgrades/#log-namespaces-migration-0017`. Other migrations are unaffected. Helm's hook
+  (`--require-stopped`) and single mode need nothing new.
+- **Visibility (N12).** `walle.log.{size,entries,age}{namespace, partition}` (logical), `walle.log.blocked{source}`,
+  `walle.backlog.shared.changes{pipeline}`, `namespace` on the four `MeteredLog` instruments. `GET /api/v1/log` gains
+  `namespaces[]` (with `unconsumed`), `BlockedView.sources`; `PipelineStatus.backlog.shared_changes`; `SourceStatus.blocked`
+  is the source's own entry. The API opens one view per source; `TailHub` and lag are per source. `walle log status`
+  groups by namespace; `walle check --connect` fails on a mismatch or a blocking unconsumed namespace and warns about a
+  source with no pipeline; `walle describe` prints each source's namespace (`--connect`: its physical range). The UI log
+  card lists namespaces, the backlog panel shows the shared remainder.
+
+**Decisions that are not obvious.**
+- **Freezing instead of a per-pipeline switch (N4).** Everything is stopped at the migration, so a frozen range plus one
+  stream per logical partition gives per-key order and monotone offsets with no cross-process protocol; the cost is that
+  each pipeline reads the shared remainder (other sources' entries included) once.
+- **The shared remainder never triggers `block` (N7)**, or a pipeline far behind at the upgrade would stop its source
+  while it drains a range that holding the source cannot shrink.
+- **`log.partitions` stays global (N3).** N2 needs a key's logical partition to be the same in the shared range and its
+  namespace; `log_namespaces.partitions` leaves room for a later per-source count for new sources.
+- **Unadopted rows hold every namespace (N6)**, so a pipeline whose worker starts after its source's reader cannot have
+  its namespace trimmed before it reads it; the price is that unconsumed namespaces are not judged until every row is
+  adopted.
+- **Downgrade is refused (N5)**: the guard sees 0017 as unknown and the trigger stops a running old binary's appends. The
+  way back is the pre-upgrade backup, which is consistent with the sources' slots only until the new version has run
+  (the docs say so; N5's "replayed from the slots" does not hold, since slots do not move back).
+- **Telemetry and the CLI text show logical partitions only**; physical numbers stay in `--json`, `GET /api/v1/log` and
+  `walle describe --connect`.
+- Rulings R1 to R10 are in the decisions file's execution record (R6: interim gaps owned by later tasks on a
+  squash-merged branch; R7: `RunHooks::append_gate` stays `Option<AppendGate>`; R8: the long suites run once, after the
+  final review; R9: the sdd folder is kept).
+
+**Suites.**
+- Conformance: `namespace_conformance` (isolation, the shared segment, `NamespaceMismatch`, wake isolation) runs on
+  `MemoryLog` in `just ci` and on Postgres (`crates/log-sql/tests/namespaces_postgres.rs`, with the seeded shared
+  range); `log_conformance` runs per view.
+- **Snapshot fixture (N15, in CI).** `scripts/shared-log-fixture.sh [rev]` (default `22a8d1d`) builds the old binary,
+  runs it with two sources, a dead-parked key, a paused pipeline, a backfill killed mid-way, a `discard: old` discard
+  and an orphan, and dumps schemas `walle` and `etl` to `crates/log-sql/tests/fixtures/shared-log-0016.sql.gz` (14.9 KB).
+  `crates/log-sql/tests/shared_log_upgrade.rs` (4 tests, `#[ignore]`, so in CI's `integration` matrix on PG 15 to 19)
+  restores it, migrates and checks every table, the drain per group and the namespace switch.
+- **Binary upgrade e2e (N15, local only, no CI job).** `crates/bin/walle/tests/upgrade_e2e.rs`: the old binary with live
+  writes on two sources (webhook `at_least_once`, Kafka `exactly_once`), both pipelines paused so the shared range holds a
+  backlog, SIGTERM, `walle migrate`, the new binary on `verify`; checks no loss, D10 order, exactly once, monotone
+  offsets across `E_i`, the shared backlog drained by the new binary and the shared range trimmed to empty. It skips
+  without `WALLE_OLD_BIN`. Command:
+  `WALLE_OLD_BIN=$(just old-bin 22a8d1d) WALLE_TEST_PG=17 cargo test -p walle --test upgrade_e2e -- --ignored --nocapture`
+  (`just old-bin <rev>` builds in a temporary worktree, cached at `target/old-bin/target-<rev>`; cold 2 min 24 s).
+  Task 9: PG 17 62.1 s, PG 15 62.3 s; 6,500 shared entries drained per pipeline by the new binary.
+- **Helm upgrade across 0017: deferred** until a published release image exists (helm-e2e needs the previous image,
+  which CI does not publish).
+- Worker: `crates/worker/tests/namespaces.rs` (a dead key in the shared range blocks its namespace changes; an
+  `exactly_once` partition crosses `E_i` exactly once, with crashes after each commit), `leased.rs`
+  `namespace_mismatch_halts_the_partition`. Docker e2e `crates/bin/walle/tests/namespaces.rs` (no foreign entry read,
+  fresh install's three namespaces, a seeded shared range drains then switches). `migrate.rs`: the guard refuses, waits
+  out a killed instance, skips once another process applied 0017, and leaves other migrations alone.
+- Chaos (Task 8): `distributed_chaos` with a second source and pipeline, an isolation check and `log_namespaces` = 3
+  rows: 5 runs (PG 17 x3, 15, 19), 0 stale, 0 genuine. `retention_chaos` split into namespaces `a`/`b`, with `paused`
+  over a 2,000-entry `block` limit: in every 5 s window while both processes hold `a`, `balo` (source `b`) kept
+  delivering and `a` appended 0; 3 runs on PG 17. A mutant with an unscoped gate failed it as it must.
+  `worker_handover::handover_across_the_shared_end`: 36,000 seeded shared changes plus 9,000 of an unconfigured source,
+  kill -9, joins and a SIGTERM mid-drain; nothing lost, D10 order, Kafka exactly once, no foreign change.
+
+**Measurements.**
+- **Read amplification** (`walle-bench --sources <k>`, plan 12c Task 10; 500k rows, 8 writers, batch 1000, 16
+  partitions, `--retention off`, 3 alternating rounds, one process per run, load 2.9 to 5.9 at every start; base
+  22a8d1d built in a temporary worktree with the same bench patch): with 4 sources the workers read **4.00 entries per
+  row delivered on the shared layout (2,000,000 for 500,000, `S - 1` = 3 foreign per useful one) and 1.00 with
+  namespaces**, in every run. Delivered rows/s, median (min to max): 1 source 93,695 (79,146 to 96,006) base vs 115,126
+  (110,964 to 119,342) head; 4 sources 111,204 (108,496 to 119,794) base vs 196,893 (161,366 to 201,525) head (+77 %).
+  Log reads fell from about 4,100 to 1,366 per run and read p50 from 24 to 26 ms to 8 to 18 ms. Runs are short bursts
+  (2.5 to 6.3 s of delivery), so rows/s are indicative; head is also faster with one source (+23 %), so not all of the
+  4-source gain is the namespaces. The amplification figure is exact and load-independent.
+- Migration 0017 on the e2e's log: about 200 ms; the new binary was ready 1.6 s after start and drained within 0.7 s of
+  the writers stopping.
+
+**Verification** (Task 11, fast checks; R8).
+- `just ci` green (149 s; 1,752 passed, 0 failed, 479 ignored, 120 test binaries); `cargo deny check advisories licenses
+  sources` ok (2 s); `cargo +1.95 check --workspace --locked` ok (61 s); `just ui-check` green (180 vitest tests, budget
+  and licenses ok, 8 s); `just docs-check` green (72 pages, every internal link valid, 8 s); `just helm-check` green (126
+  helm-unittest cases in 12 suites, kubeconform, helm-docs and version checks, 14 s). Run on 2026-12-04 with the Task 11
+  docs in place.
+- **Final review and fix wave.** The whole-branch review (opus) found two Critical and one Important defect on the
+  upgrade path, all fixed with tests that failed first (6052a53, ccb664b; scoped re-review clean):
+  - single-mode `exactly_once` groups never adopted their namespace (only `join`/`claim` adopted, and its single-mode
+    start skipped `join`), so their NULL rows held every namespace's partitions; `commit` now adopts an unadopted row
+    and the single-mode start joins;
+  - 0017 snapshotted the heads without a lock, so an old append in flight could commit above `E_i` and be lost; 0017
+    now starts with `LOCK TABLE walle.log_heads IN EXCLUSIVE MODE`;
+  - a namespace trimmed above `E_i` made a new or re-joined group start at the shared start and halt with
+    `LogTruncated`; the shared start is now the stream start only while the namespace still starts at `E_i`.
+- **Final verification** at ccb664b (Apple M2 Pro, Docker Desktop; load 2 to 9), one version at a time: `just ci`
+  green (1,757 passed, 0 failed; 58 s); `cargo test --workspace --no-fail-fast -- --ignored` PG 17 484 passed, 0 failed
+  (1,082 s), PG 15 484/484 (1,095 s), PG 19 484/484 (1,051 s), each including `distributed_chaos` (two sources),
+  `retention_chaos` and `worker_handover`; the binary upgrade e2e with the old binary from 22a8d1d on PG 17 passed
+  (63 s); `just helm-e2e` passed (single, distributed, failover, config roll; 70 s, 349 s with the image build);
+  `cargo deny`, MSRV 1.95, `just ui-check`, `just docs-check` (72 pages) and `just helm-check` green again after the fix
+  wave.
+
+**Deferred.**
+- Per-source partition counts and repartitioning (N3); dropping a removed source's namespace (its slot and rows stay; it
+  counts as unconsumed once its groups are forgotten).
+- A CI job for the binary upgrade e2e (N15: local only) and the Helm upgrade-across-0017 test (needs a published image).
+- The flat `LogStatus.partitions` duplicates `namespaces[].partitions` (kept for compatibility); `NamespaceView.oldest`
+  vs `PartitionUsageView.oldest_age_secs` naming.
+- The screenshot `site/src/assets/screenshots/pipeline-blocked-light.png` still shows the pre-12c wording ("blocking every
+  source", "every source stops reading"); `just screenshots` regenerates it (Playwright and Docker), not run here.
+- No run-level e2e queries the API with two sources (the per-source views are unit-tested in `walle-api`).
+- Parked minors per task are listed in the decisions file's execution record; the one the final review should triage
+  first: an unconsumed-namespace discard is recorded after its trim, so a crash between the two loses the record
+  (Task 5).

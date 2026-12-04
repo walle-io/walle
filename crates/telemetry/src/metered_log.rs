@@ -53,9 +53,11 @@ impl Pending {
     }
 }
 
-/// Wraps a [`LogStore`]: `append` and `commit` are timed (`outcome` `ok`/`error`) and appended
-/// changes counted; `read` records `walle.log.visible.latency` for appends made through this
-/// wrapper; every other method delegates untouched.
+/// Wraps a [`LogStore`], normally one source's namespace view: `append` and `commit` are timed
+/// (`outcome` `ok`/`error`) and appended changes counted; `read` records
+/// `walle.log.visible.latency` for appends made through this wrapper; every other method
+/// delegates untouched. Every instrument it records carries the `namespace` attribute (the
+/// source id, decision N12).
 ///
 /// The visible latency is stamped when the inner append returns, so it can be a little short
 /// (the commit happened earlier). The other way round, a read can return the range before the
@@ -67,19 +69,24 @@ pub struct MeteredLog {
     metrics: LogMetrics,
     /// Per partition: the end offset (exclusive) and return time of appends not yet read.
     pending: Vec<Mutex<Pending>>,
-    ok: [KeyValue; 1],
-    error: [KeyValue; 1],
+    ok: [KeyValue; 2],
+    error: [KeyValue; 2],
+    /// `namespace` alone, for the instruments without an outcome.
+    namespace: [KeyValue; 1],
 }
 
 impl MeteredLog {
-    pub fn new(inner: Arc<dyn LogStore>, metrics: LogMetrics) -> Self {
-        let pending = (0..inner.partitions()).map(|_| Mutex::default()).collect();
+    /// Meters `view`, the view of `namespace`.
+    pub fn new(view: Arc<dyn LogStore>, namespace: &str, metrics: LogMetrics) -> Self {
+        let pending = (0..view.partitions()).map(|_| Mutex::default()).collect();
+        let namespace = KeyValue::new("namespace", namespace.to_owned());
         Self {
-            inner,
+            inner: view,
             metrics,
             pending,
-            ok: [KeyValue::new("outcome", "ok")],
-            error: [KeyValue::new("outcome", "error")],
+            ok: [KeyValue::new("outcome", "ok"), namespace.clone()],
+            error: [KeyValue::new("outcome", "error"), namespace.clone()],
+            namespace: [namespace],
         }
     }
 
@@ -96,6 +103,10 @@ impl MeteredLog {
 impl LogStore for MeteredLog {
     fn partitions(&self) -> u32 {
         self.inner.partitions()
+    }
+
+    async fn shared_end(&self, partition: u32) -> Result<Offset, LogError> {
+        self.inner.shared_end(partition).await
     }
 
     async fn append(
@@ -120,7 +131,7 @@ impl LogStore for MeteredLog {
             // Replayed changes the log skipped are not in the range.
             let appended = range.end.0.saturating_sub(range.start.0);
             if appended > 0 {
-                self.metrics.append_changes.add(appended, &[]);
+                self.metrics.append_changes.add(appended, &self.namespace);
                 if let Some(pending) = self.pending.get(partition as usize) {
                     let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
                     pending.push(range.end.0, returned);
@@ -146,9 +157,10 @@ impl LogStore for MeteredLog {
                 .unwrap_or_else(|e| e.into_inner())
                 .pop_visible(visible);
             for appended in popped {
-                self.metrics
-                    .visible_latency
-                    .record(seen.saturating_duration_since(appended).as_secs_f64(), &[]);
+                self.metrics.visible_latency.record(
+                    seen.saturating_duration_since(appended).as_secs_f64(),
+                    &self.namespace,
+                );
             }
         }
         Ok(entries)

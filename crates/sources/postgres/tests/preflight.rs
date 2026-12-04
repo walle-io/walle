@@ -8,7 +8,7 @@ use sqlx::{Connection, PgConnection};
 use tokio_util::sync::CancellationToken;
 use walle_core::SourceId;
 use walle_core::emit::LogEmitter;
-use walle_core::log::WriterLease;
+use walle_core::log::{LogNamespaces, WriterLease};
 use walle_core::preflight::{PreflightReport, Severity};
 use walle_core::source::Source;
 use walle_log_sql::{PgLog, PgSchemaRegistry};
@@ -216,9 +216,13 @@ async fn active_slot_warns() {
     let src = source_db(&pg).await;
     pg.create_db("sys").await;
     let sys = pg.url("sys");
-    let log = Arc::new(PgLog::connect(&sys, 4).await.expect("connect log"));
+    let root = PgLog::connect(&sys, 4).await.expect("connect log");
+    let log = root
+        .open(&SourceId::from("src"))
+        .await
+        .expect("open the source's log view");
     let schemas = Arc::new(
-        PgSchemaRegistry::from_pool(log.read_pool().clone())
+        PgSchemaRegistry::from_pool(root.read_pool().clone())
             .await
             .expect("schema registry"),
     );

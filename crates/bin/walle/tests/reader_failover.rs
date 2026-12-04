@@ -326,6 +326,13 @@ impl LogStore for HoldLog {
         self.inner.partitions()
     }
 
+    async fn shared_end(
+        &self,
+        partition: u32,
+    ) -> Result<walle_core::log::Offset, walle_core::log::LogError> {
+        self.inner.shared_end(partition).await
+    }
+
     async fn append(
         &self,
         lease: &WriterLease,
@@ -633,7 +640,7 @@ async fn takeover_with_held_append(hold: Hold) {
     let a = Instance::start(
         config.clone(),
         RunHooks {
-            log_layer: Some(LogLayer(Arc::new(move |inner| {
+            log_layer: Some(LogLayer(Arc::new(move |_, inner| {
                 Arc::new(HoldLog {
                     inner,
                     control: Arc::clone(&layer_control),

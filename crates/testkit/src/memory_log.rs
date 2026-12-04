@@ -1,38 +1,66 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use tokio::sync::{Mutex, MutexGuard, Notify};
 use walle_core::audit::{AuditEvent, AuditResult};
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset, OffsetRange,
-    ReplayWarnings, WriterLease,
+    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogNamespaces, LogStore, Namespace,
+    Offset, OffsetRange, ReplayWarnings, SHARED_NAMESPACE, WriterLease,
 };
 use walle_core::parking::OwnerFence;
 use walle_core::retention::{
     BatchSpan, Discard, DiscardKind, FORGET_GROUP_ACTION, FloorRaise, ForgetBy, GroupUsage,
     LogRetention, LogUsage, PartitionUsage, Trimmed,
 };
-use walle_core::{Change, Position};
+use walle_core::{Change, Position, SourceId};
 
-/// In-memory `LogStore` and `LogRetention` for tests. Not durable. Batches are kept as appended,
-/// with the length of their JSON encoding as their bytes (what `PgLog` stores), so retention
-/// trims whole batches like a SQL backend.
+/// In-memory `LogNamespaces` and `LogRetention` for tests. Not durable. Batches are kept as
+/// appended, with the length of their JSON encoding as their bytes (what `PgLog` stores), so
+/// retention trims whole batches like a SQL backend.
+///
+/// Laid out like `PgLog` (decisions N1, N2): slot 0 is the frozen shared range, physical
+/// partitions `0..n`; each namespace opened later takes the next slot, physical partitions
+/// `[slot * n, slot * n + n)`, each starting at its shared partition's end.
+///
+/// A `MemoryLog` is itself a `LogStore`: the view of namespace [`MemoryLog::DEFAULT_NAMESPACE`],
+/// created on first use, for tests that need one stream and no namespaces. Its `LogRetention`
+/// covers every namespace and the shared range as `PgLog`'s does (decision N6): usage lists
+/// physical partitions, trims take one ([`MemoryLog::default_physical`] maps the default
+/// namespace's logical partitions).
 pub struct MemoryLog {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
     partitions: u32,
     state: Mutex<State>,
-    wakeups: Vec<Notify>,
     replay_warnings: ReplayWarnings,
 }
 
-#[derive(Default)]
+/// The view of one namespace of a [`MemoryLog`].
+struct MemoryView {
+    inner: Arc<Inner>,
+    namespace: String,
+}
+
 struct State {
-    data: Vec<Partition>,
+    /// By id, the shared range included.
+    namespaces: BTreeMap<String, Namespace>,
+    /// The slot the next namespace takes.
+    next_slot: u32,
+    /// By physical partition.
+    data: BTreeMap<u32, Partition>,
     epochs: HashMap<String, u64>,
+    /// Consumer rows, by `(group, logical partition)`.
     commits: HashMap<(ConsumerGroup, u32), Offset>,
     consumer_epochs: HashMap<(ConsumerGroup, u32), u64>,
+    /// The namespace `join`/`claim` recorded on a consumer row; absent: none yet.
+    consumer_namespaces: HashMap<(ConsumerGroup, u32), Option<String>>,
     floors: HashMap<(ConsumerGroup, u32), Floor>,
+    /// By `(writer, logical partition)`.
     positions: HashMap<(String, u32), Dedupe>,
     /// Orphaned group → first seen.
     orphans: BTreeMap<String, i64>,
@@ -46,7 +74,7 @@ struct State {
 /// [`MemoryLog::hold_fence`]).
 pub(crate) struct FenceGuard<'a>(#[allow(dead_code)] MutexGuard<'a, State>);
 
-/// One partition's retained batches, gap-free from `start` to `end`.
+/// One physical partition's retained batches, gap-free from `start` to `end`.
 #[derive(Clone, Default)]
 struct Partition {
     /// The log start: the first retained offset.
@@ -54,6 +82,8 @@ struct Partition {
     /// The head: the next offset to write.
     end: u64,
     batches: VecDeque<Batch>,
+    /// Woken by every append.
+    wakeup: Arc<Notify>,
 }
 
 #[derive(Clone)]
@@ -80,18 +110,115 @@ impl Batch {
 }
 
 impl Partition {
+    /// An empty partition whose offsets start at `at`.
+    fn starting_at(at: u64) -> Self {
+        Self {
+            start: at,
+            end: at,
+            ..Self::default()
+        }
+    }
+
     /// The index of the batch containing `offset`, or of the first one after it.
     fn batch_at(&self, offset: u64) -> usize {
         self.batches.partition_point(|b| b.end() <= offset)
     }
 
+    /// Append `changes` as one batch.
+    fn push(&mut self, changes: Vec<Change>) {
+        let bytes = serde_json::to_vec(&changes).map_or(0, |encoded| encoded.len() as u64);
+        let len = changes.len() as u64;
+        self.batches.push_back(Batch {
+            start: self.end,
+            bytes,
+            created_at: now(),
+            changes,
+        });
+        self.end += len;
+    }
+
+    /// Delete the whole batches that end at or before `to`, moving the start past them.
+    fn trim_unchecked(&mut self, to: u64) {
+        while let Some(first) = self.batches.front()
+            && first.end() <= to
+        {
+            self.start = first.end();
+            self.batches.pop_front();
+        }
+    }
+}
+
+/// One logical partition of a view: the shared partition up to its end, then the namespace's own.
+struct Stream<'a> {
+    shared: &'a Partition,
+    own: &'a Partition,
+}
+
+impl Stream<'_> {
+    /// The first retained offset: the shared partition's start while it holds entries and the
+    /// namespace's partition starts at the shared end, else the namespace's start (a namespace
+    /// trimmed above the shared end leaves a gap the stream cannot cross).
+    fn start(&self) -> u64 {
+        if self.shared.start < self.shared.end && self.own.start == self.shared.end {
+            self.shared.start
+        } else {
+            self.own.start
+        }
+    }
+
+    fn end(&self) -> u64 {
+        self.own.end
+    }
+
+    /// The batches from the one containing `from` (or the first retained one after it).
+    fn batches_from(&self, from: u64) -> impl Iterator<Item = &Batch> {
+        let shared = self.shared.batches.range(self.shared.batch_at(from)..);
+        let own = self.own.batches.range(self.own.batch_at(from)..);
+        shared.chain(own)
+    }
+
     /// Entries, bytes and age of the backlog from `from`: whole batches from the one containing
     /// it (or the first retained one after it).
     fn backlog(&self, from: u64) -> (u64, u64, Option<i64>) {
-        let first = self.batch_at(from);
-        let bytes = self.batches.range(first..).map(|b| b.bytes).sum();
-        let oldest = self.batches.get(first).map(|b| b.created_at);
-        (self.end.saturating_sub(from), bytes, oldest)
+        let bytes = self.batches_from(from).map(|b| b.bytes).sum();
+        let oldest = self.batches_from(from).next().map(|b| b.created_at);
+        (self.end().saturating_sub(from), bytes, oldest)
+    }
+
+    /// `LogStore::read` of this stream. A read below the shared end stops there.
+    fn read(&self, partition: u32, from: u64, max: usize) -> Result<Vec<LogEntry>, LogError> {
+        if from > self.end() {
+            return Err(LogError::OffsetOutOfRange {
+                partition,
+                offset: from,
+            });
+        }
+        if max == 0 || from == self.end() {
+            return Ok(Vec::new());
+        }
+        let segment = if from < self.shared.end {
+            self.shared
+        } else {
+            self.own
+        };
+        if from < segment.start {
+            return Err(LogError::Truncated {
+                partition,
+                offset: from,
+                start: self.start(),
+            });
+        }
+        Ok(segment
+            .batches
+            .range(segment.batch_at(from)..)
+            .flat_map(|b| b.changes.iter().zip(b.start..))
+            .filter(|(_, at)| *at >= from)
+            .take(max)
+            .map(|(change, at)| LogEntry {
+                offset: Offset(at),
+                change: change.clone(),
+            })
+            .collect())
     }
 }
 
@@ -106,39 +233,115 @@ fn now() -> i64 {
 }
 
 impl MemoryLog {
+    /// The namespace a `MemoryLog` used as a `LogStore` reads and writes.
+    pub const DEFAULT_NAMESPACE: &str = "test";
+
+    /// A log with an empty shared range.
+    ///
     /// # Panics
     /// If `partitions` is 0.
     pub fn new(partitions: u32) -> Self {
+        Self::with_shared(partitions, Vec::new())
+    }
+
+    /// A log whose frozen shared range holds `entries`, each `(partition, change)` appended in
+    /// order as one batch by writer `reader:<change.source_id>` (replay dedupe applies, and the
+    /// writers' dedupe state carries over to the namespaces), as the shared-log reader did before
+    /// the upgrade. Namespaces opened later start each partition at the shared partition's end.
+    ///
+    /// # Panics
+    /// If `partitions` is 0, or an entry's partition is out of range.
+    pub fn with_shared(partitions: u32, entries: Vec<(u32, Change)>) -> Self {
         assert!(partitions > 0, "a log needs at least one partition");
+        let mut state = State {
+            namespaces: BTreeMap::from([(
+                SHARED_NAMESPACE.to_owned(),
+                Namespace {
+                    id: SHARED_NAMESPACE.to_owned(),
+                    base: 0,
+                    partitions,
+                },
+            )]),
+            next_slot: 1,
+            data: (0..partitions).map(|p| (p, Partition::default())).collect(),
+            epochs: HashMap::new(),
+            commits: HashMap::new(),
+            consumer_epochs: HashMap::new(),
+            consumer_namespaces: HashMap::new(),
+            floors: HashMap::new(),
+            positions: HashMap::new(),
+            orphans: BTreeMap::new(),
+            discards: Vec::new(),
+            audit: Vec::new(),
+        };
+        for (partition, change) in entries {
+            assert!(partition < partitions, "partition {partition} out of range");
+            let writer = format!("reader:{}", change.source_id);
+            let key = (writer, partition);
+            let replay = skip_replayed(state.positions.get(&key), vec![change]);
+            if let Some(last) = replay.state {
+                state.positions.insert(key, last);
+                state.partition_mut(partition).push(replay.kept);
+            }
+        }
         Self {
-            partitions,
-            state: Mutex::new(State {
-                data: vec![Partition::default(); partitions as usize],
-                ..State::default()
+            inner: Arc::new(Inner {
+                partitions,
+                state: Mutex::new(state),
+                replay_warnings: ReplayWarnings::default(),
             }),
-            wakeups: (0..partitions).map(|_| Notify::new()).collect(),
-            replay_warnings: ReplayWarnings::default(),
         }
     }
 
-    /// Delete the whole batches of `partition` that end at or before `to` and move the log start
-    /// past them, ignoring what consumer groups still need. For tests of a trim retention should
-    /// never make.
+    fn default_view(&self) -> MemoryView {
+        MemoryView {
+            inner: Arc::clone(&self.inner),
+            namespace: Self::DEFAULT_NAMESPACE.to_owned(),
+        }
+    }
+
+    /// Delete the whole batches of the default namespace's `partition` that end at or before `to`
+    /// and move its log start past them, ignoring what consumer groups still need. For tests of a
+    /// trim retention should never make.
     #[doc(hidden)]
     pub async fn test_trim_unchecked(&self, partition: u32, to: Offset) {
-        let mut state = self.state.lock().await;
-        let log = &mut state.data[partition as usize];
-        while let Some(first) = log.batches.front()
-            && first.end() <= to.0
-        {
-            log.start = first.end();
-            log.batches.pop_front();
-        }
+        let mut state = self.inner.state.lock().await;
+        let ns = state.ensure(Self::DEFAULT_NAMESPACE, self.inner.partitions);
+        state
+            .partition_mut(ns.physical(partition))
+            .trim_unchecked(to.0);
+    }
+
+    /// Delete the whole batches of shared partition `partition` that end at or before `to`, as
+    /// retention does once every group read past them.
+    #[doc(hidden)]
+    pub async fn test_trim_shared_unchecked(&self, partition: u32, to: Offset) {
+        let mut state = self.inner.state.lock().await;
+        state.partition_mut(partition).trim_unchecked(to.0);
+    }
+
+    /// The physical partition of the default namespace's logical partition `partition` (creating
+    /// the namespace if needed): what [`LogRetention::trim`] takes.
+    pub async fn default_physical(&self, partition: u32) -> u32 {
+        let mut state = self.inner.state.lock().await;
+        state
+            .ensure(Self::DEFAULT_NAMESPACE, self.inner.partitions)
+            .physical(partition)
+    }
+
+    /// Clear the namespace of `group`'s row in `partition`, as a row written before namespaces
+    /// whose pipeline has not joined since. For retention tests.
+    #[doc(hidden)]
+    pub async fn test_unadopt(&self, group: &str, partition: u32) {
+        let mut state = self.inner.state.lock().await;
+        state
+            .consumer_namespaces
+            .insert((ConsumerGroup(group.to_owned()), partition), None);
     }
 
     /// The audit rows `forget_group` wrote, oldest first.
     pub async fn audit_rows(&self) -> Vec<AuditEvent> {
-        self.state.lock().await.audit.clone()
+        self.inner.state.lock().await.audit.clone()
     }
 
     /// Check `fence` against the consumer epochs this log recorded, holding them until the
@@ -147,7 +350,7 @@ impl MemoryLog {
     /// `MemoryParking::fenced_by` does). `Err(current)` when the recorded epoch is above
     /// `fence.epoch`.
     pub(crate) async fn hold_fence(&self, fence: &OwnerFence) -> Result<FenceGuard<'_>, u64> {
-        let state = self.state.lock().await;
+        let state = self.inner.state.lock().await;
         match state.fenced(fence) {
             Some(current) => Err(current),
             None => Ok(FenceGuard(state)),
@@ -155,8 +358,14 @@ impl MemoryLog {
     }
 
     fn check(&self, partition: u32) -> Result<usize, LogError> {
+        self.inner.check(partition).map(|p| p as usize)
+    }
+}
+
+impl Inner {
+    fn check(&self, partition: u32) -> Result<u32, LogError> {
         if partition < self.partitions {
-            Ok(partition as usize)
+            Ok(partition)
         } else {
             Err(LogError::NoSuchPartition(partition))
         }
@@ -164,6 +373,94 @@ impl MemoryLog {
 }
 
 impl State {
+    /// The namespace `id`, created in the next slot if it does not exist.
+    fn ensure(&mut self, id: &str, partitions: u32) -> Namespace {
+        if let Some(ns) = self.namespaces.get(id) {
+            return ns.clone();
+        }
+        let ns = Namespace {
+            id: id.to_owned(),
+            base: self.next_slot * partitions,
+            partitions,
+        };
+        self.next_slot += 1;
+        for i in 0..partitions {
+            let shared_end = self.data[&i].end;
+            self.data
+                .insert(ns.physical(i), Partition::starting_at(shared_end));
+        }
+        self.namespaces.insert(id.to_owned(), ns.clone());
+        ns
+    }
+
+    fn partition_mut(&mut self, physical: u32) -> &mut Partition {
+        self.data
+            .get_mut(&physical)
+            .expect("every namespace's partitions exist")
+    }
+
+    /// Logical partition `i` of namespace `ns`.
+    fn stream(&self, ns: &Namespace, i: u32) -> Stream<'_> {
+        Stream {
+            shared: &self.data[&i],
+            own: &self.data[&ns.physical(i)],
+        }
+    }
+
+    /// The namespace a consumer row records, if any.
+    fn row_namespace(&self, key: &(ConsumerGroup, u32)) -> Option<&str> {
+        self.consumer_namespaces.get(key).and_then(Option::as_deref)
+    }
+
+    /// The backlog of a consumer row from `from` on its stream: entries, the part of them below
+    /// the shared end, bytes and age. A row with no namespace reads the shared partition only.
+    fn group_backlog(&self, key: &(ConsumerGroup, u32), from: u64) -> (u64, u64, u64, Option<i64>) {
+        let shared = &self.data[&key.1];
+        let shared_entries = shared.end.saturating_sub(from);
+        match self.row_namespace(key) {
+            Some(id) => {
+                let (entries, bytes, oldest) =
+                    self.stream(&self.namespaces[id], key.1).backlog(from);
+                (entries, shared_entries, bytes, oldest)
+            }
+            None => {
+                let batches = || shared.batches.range(shared.batch_at(from)..);
+                let bytes = batches().map(|b| b.bytes).sum();
+                let oldest = batches().next().map(|b| b.created_at);
+                (shared_entries, shared_entries, bytes, oldest)
+            }
+        }
+    }
+
+    /// The namespace physical partition `physical` belongs to.
+    fn namespace_of(&self, physical: u32) -> Result<&Namespace, LogError> {
+        self.namespaces
+            .values()
+            .find(|ns| (ns.base..ns.base + ns.partitions).contains(&physical))
+            .ok_or(LogError::NoSuchPartition(physical))
+    }
+
+    /// `NamespaceMismatch` when the row `key` belongs to another namespace than `namespace`.
+    fn check_namespace(&self, key: &(ConsumerGroup, u32), namespace: &str) -> Result<(), LogError> {
+        match self.consumer_namespaces.get(key) {
+            Some(Some(stored)) if stored != namespace => Err(LogError::NamespaceMismatch {
+                group: key.0.0.clone(),
+                partition: key.1,
+                stored: stored.clone(),
+                requested: namespace.to_owned(),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Record `namespace` on the row `key` if it has none.
+    fn adopt(&mut self, key: &(ConsumerGroup, u32), namespace: &str) {
+        let stored = self.consumer_namespaces.entry(key.clone()).or_default();
+        if stored.is_none() {
+            *stored = Some(namespace.to_owned());
+        }
+    }
+
     /// The epoch recorded for `fence`'s `(group, partition)` when it is above `fence.epoch`
     /// (an owner-fenced write must not apply); `None` when there is none or it is not above.
     fn fenced(&self, fence: &OwnerFence) -> Option<u64> {
@@ -171,6 +468,25 @@ impl State {
             .get(&(fence.group.clone(), fence.partition))
             .copied()
             .filter(|current| *current > fence.epoch)
+    }
+
+    /// `ConsumerFenced` when `lease.epoch` is below the one recorded for `key`.
+    fn check_epoch(
+        &self,
+        key: &(ConsumerGroup, u32),
+        lease: &ConsumerLease,
+    ) -> Result<(), LogError> {
+        let current = self.consumer_epochs.get(key).copied().unwrap_or(0);
+        if lease.epoch < current {
+            return Err(LogError::ConsumerFenced {
+                group: key.0.0.clone(),
+                partition: key.1,
+                member: lease.member.clone(),
+                epoch: lease.epoch,
+                current,
+            });
+        }
+        Ok(())
     }
 
     /// `max(committed, floor)` of `group` in `partition`.
@@ -244,9 +560,52 @@ fn skip_replayed(last: Option<&Dedupe>, batch: Vec<Change>) -> Replay {
 }
 
 #[async_trait]
-impl LogStore for MemoryLog {
+impl LogNamespaces for MemoryLog {
+    async fn open(&self, namespace: &SourceId) -> Result<Arc<dyn LogStore>, LogError> {
+        if namespace.0 == SHARED_NAMESPACE {
+            return Err(LogError::Backend(
+                "the shared range cannot be opened: nothing appends to it".into(),
+            ));
+        }
+        self.inner
+            .state
+            .lock()
+            .await
+            .ensure(&namespace.0, self.inner.partitions);
+        Ok(Arc::new(MemoryView {
+            inner: Arc::clone(&self.inner),
+            namespace: namespace.0.clone(),
+        }))
+    }
+
+    async fn namespaces(&self) -> Result<Vec<Namespace>, LogError> {
+        let mut listed: Vec<Namespace> = self
+            .inner
+            .state
+            .lock()
+            .await
+            .namespaces
+            .values()
+            .cloned()
+            .collect();
+        listed.sort_by_key(|ns| ns.base);
+        Ok(listed)
+    }
+
     fn partitions(&self) -> u32 {
-        self.partitions
+        self.inner.partitions
+    }
+}
+
+#[async_trait]
+impl LogStore for MemoryView {
+    fn partitions(&self) -> u32 {
+        self.inner.partitions
+    }
+
+    async fn shared_end(&self, partition: u32) -> Result<Offset, LogError> {
+        let p = self.inner.check(partition)?;
+        Ok(Offset(self.inner.state.lock().await.data[&p].end))
     }
 
     async fn append(
@@ -255,8 +614,9 @@ impl LogStore for MemoryLog {
         partition: u32,
         batch: Vec<Change>,
     ) -> Result<OffsetRange, LogError> {
-        let p = self.check(partition)?;
-        let mut state = self.state.lock().await;
+        let p = self.inner.check(partition)?;
+        let mut state = self.inner.state.lock().await;
+        let ns = state.ensure(&self.namespace, self.inner.partitions);
         let current = state.epochs.get(&lease.writer).copied().unwrap_or(0);
         if lease.epoch < current {
             return Err(LogError::Fenced {
@@ -271,6 +631,7 @@ impl LogStore for MemoryLog {
         let replay = skip_replayed(stored, batch);
         if let Some(skipped) = &replay.skipped
             && self
+                .inner
                 .replay_warnings
                 .should_warn(&lease.writer, partition, Instant::now())
         {
@@ -283,25 +644,19 @@ impl LogStore for MemoryLog {
                 "append skipped changes at or below the writer's stored position as replayed"
             );
         }
-        let start = Offset(state.data[p].end);
+        let own = state.partition_mut(ns.physical(p));
+        let start = Offset(own.end);
         let (kept, Some(last)) = (replay.kept, replay.state) else {
             return Ok(OffsetRange { start, end: start });
         };
+        own.push(kept);
+        let end = Offset(own.end);
+        let wakeup = Arc::clone(&own.wakeup);
         state
             .positions
             .insert((lease.writer.clone(), partition), last);
-        let bytes = serde_json::to_vec(&kept).map_or(0, |encoded| encoded.len() as u64);
-        let log = &mut state.data[p];
-        log.batches.push_back(Batch {
-            start: log.end,
-            bytes,
-            created_at: now(),
-            changes: kept,
-        });
-        log.end += log.batches.back().map_or(0, |b| b.changes.len() as u64);
-        let end = Offset(log.end);
         drop(state);
-        self.wakeups[p].notify_waiters();
+        wakeup.notify_waiters();
         Ok(OffsetRange { start, end })
     }
 
@@ -311,41 +666,17 @@ impl LogStore for MemoryLog {
         from: Offset,
         max: usize,
     ) -> Result<Vec<LogEntry>, LogError> {
-        let p = self.check(partition)?;
-        let state = self.state.lock().await;
-        let log = &state.data[p];
-        if from.0 > log.end {
-            return Err(LogError::OffsetOutOfRange {
-                partition,
-                offset: from.0,
-            });
-        }
-        if max == 0 || from.0 == log.end {
-            return Ok(Vec::new());
-        }
-        if from.0 < log.start {
-            return Err(LogError::Truncated {
-                partition,
-                offset: from.0,
-                start: log.start,
-            });
-        }
-        Ok(log
-            .batches
-            .range(log.batch_at(from.0)..)
-            .flat_map(|b| b.changes.iter().zip(b.start..))
-            .filter(|(_, at)| *at >= from.0)
-            .take(max)
-            .map(|(change, at)| LogEntry {
-                offset: Offset(at),
-                change: change.clone(),
-            })
-            .collect())
+        let p = self.inner.check(partition)?;
+        let mut state = self.inner.state.lock().await;
+        let ns = state.ensure(&self.namespace, self.inner.partitions);
+        state.stream(&ns, p).read(partition, from.0, max)
     }
 
     async fn end(&self, partition: u32) -> Result<Offset, LogError> {
-        let p = self.check(partition)?;
-        Ok(Offset(self.state.lock().await.data[p].end))
+        let p = self.inner.check(partition)?;
+        let mut state = self.inner.state.lock().await;
+        let ns = state.ensure(&self.namespace, self.inner.partitions);
+        Ok(Offset(state.stream(&ns, p).end()))
     }
 
     async fn wait_for(
@@ -354,14 +685,20 @@ impl LogStore for MemoryLog {
         after: Offset,
         timeout: Duration,
     ) -> Result<bool, LogError> {
-        let p = self.check(partition)?;
+        let p = self.inner.check(partition)?;
+        let (physical, wakeup) = {
+            let mut state = self.inner.state.lock().await;
+            let ns = state.ensure(&self.namespace, self.inner.partitions);
+            let physical = ns.physical(p);
+            (physical, Arc::clone(&state.data[&physical].wakeup))
+        };
         let wait = async {
             loop {
                 // Register before checking so an append between check and await is not missed.
-                let notified = self.wakeups[p].notified();
+                let notified = wakeup.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if self.state.lock().await.data[p].end > after.0 {
+                if self.inner.state.lock().await.data[&physical].end > after.0 {
                     return;
                 }
                 notified.await;
@@ -377,19 +714,12 @@ impl LogStore for MemoryLog {
         partition: u32,
         next: Offset,
     ) -> Result<(), LogError> {
-        let p = self.check(partition)?;
-        let mut state = self.state.lock().await;
+        let p = self.inner.check(partition)?;
+        let mut state = self.inner.state.lock().await;
+        let ns = state.ensure(&self.namespace, self.inner.partitions);
         let key = (group.clone(), partition);
-        let current = state.consumer_epochs.get(&key).copied().unwrap_or(0);
-        if lease.epoch < current {
-            return Err(LogError::ConsumerFenced {
-                group: group.0.clone(),
-                partition,
-                member: lease.member.clone(),
-                epoch: lease.epoch,
-                current,
-            });
-        }
+        state.check_epoch(&key, lease)?;
+        state.check_namespace(&key, &self.namespace)?;
         if let Some(committed) = state.commits.get(&key)
             && next < *committed
         {
@@ -400,12 +730,15 @@ impl LogStore for MemoryLog {
                 next: next.0,
             });
         }
-        if next.0 > state.data[p].end {
+        if next.0 > state.stream(&ns, p).end() {
             return Err(LogError::OffsetOutOfRange {
                 partition,
                 offset: next.0,
             });
         }
+        // A row this commit creates, or one with no namespace yet (written before namespaces),
+        // belongs to the committing view's namespace.
+        state.adopt(&key, &self.namespace);
         state.consumer_epochs.insert(key.clone(), lease.epoch);
         state.commits.insert(key, next);
         Ok(())
@@ -416,8 +749,9 @@ impl LogStore for MemoryLog {
         group: &ConsumerGroup,
         partition: u32,
     ) -> Result<Option<Offset>, LogError> {
-        self.check(partition)?;
+        self.inner.check(partition)?;
         Ok(self
+            .inner
             .state
             .lock()
             .await
@@ -432,23 +766,17 @@ impl LogStore for MemoryLog {
         lease: &ConsumerLease,
         partition: u32,
     ) -> Result<Offset, LogError> {
-        let p = self.check(partition)?;
-        let mut state = self.state.lock().await;
+        let p = self.inner.check(partition)?;
+        let mut state = self.inner.state.lock().await;
+        let ns = state.ensure(&self.namespace, self.inner.partitions);
         let key = (group.clone(), partition);
-        let current = state.consumer_epochs.get(&key).copied().unwrap_or(0);
-        if lease.epoch < current {
-            return Err(LogError::ConsumerFenced {
-                group: group.0.clone(),
-                partition,
-                member: lease.member.clone(),
-                epoch: lease.epoch,
-                current,
-            });
-        }
+        state.check_epoch(&key, lease)?;
+        state.check_namespace(&key, &self.namespace)?;
+        state.adopt(&key, &self.namespace);
         if let Some(committed) = state.commits.get(&key) {
             return Ok(*committed);
         }
-        let start = Offset(state.data[p].start);
+        let start = Offset(state.stream(&ns, p).start());
         state.consumer_epochs.insert(key.clone(), lease.epoch);
         state.commits.insert(key, start);
         Ok(start)
@@ -460,21 +788,15 @@ impl LogStore for MemoryLog {
         lease: &ConsumerLease,
         partition: u32,
     ) -> Result<Offset, LogError> {
-        let p = self.check(partition)?;
-        let mut state = self.state.lock().await;
+        let p = self.inner.check(partition)?;
+        let mut state = self.inner.state.lock().await;
+        let ns = state.ensure(&self.namespace, self.inner.partitions);
         let key = (group.clone(), partition);
-        let current = state.consumer_epochs.get(&key).copied().unwrap_or(0);
-        if lease.epoch < current {
-            return Err(LogError::ConsumerFenced {
-                group: group.0.clone(),
-                partition,
-                member: lease.member.clone(),
-                epoch: lease.epoch,
-                current,
-            });
-        }
+        state.check_epoch(&key, lease)?;
+        state.check_namespace(&key, &self.namespace)?;
+        state.adopt(&key, &self.namespace);
         state.consumer_epochs.insert(key.clone(), lease.epoch);
-        let start = Offset(state.data[p].start);
+        let start = Offset(state.stream(&ns, p).start());
         Ok(*state.commits.entry(key).or_insert(start))
     }
 
@@ -483,8 +805,9 @@ impl LogStore for MemoryLog {
         group: &ConsumerGroup,
         partition: u32,
     ) -> Result<Option<Floor>, LogError> {
-        self.check(partition)?;
+        self.inner.check(partition)?;
         Ok(self
+            .inner
             .state
             .lock()
             .await
@@ -494,38 +817,141 @@ impl LogStore for MemoryLog {
     }
 }
 
+/// The view of [`MemoryLog::DEFAULT_NAMESPACE`].
+#[async_trait]
+impl LogStore for MemoryLog {
+    fn partitions(&self) -> u32 {
+        self.inner.partitions
+    }
+
+    async fn shared_end(&self, partition: u32) -> Result<Offset, LogError> {
+        self.default_view().shared_end(partition).await
+    }
+
+    async fn append(
+        &self,
+        lease: &WriterLease,
+        partition: u32,
+        batch: Vec<Change>,
+    ) -> Result<OffsetRange, LogError> {
+        self.default_view().append(lease, partition, batch).await
+    }
+
+    async fn read(
+        &self,
+        partition: u32,
+        from: Offset,
+        max: usize,
+    ) -> Result<Vec<LogEntry>, LogError> {
+        self.default_view().read(partition, from, max).await
+    }
+
+    async fn end(&self, partition: u32) -> Result<Offset, LogError> {
+        self.default_view().end(partition).await
+    }
+
+    async fn wait_for(
+        &self,
+        partition: u32,
+        after: Offset,
+        timeout: Duration,
+    ) -> Result<bool, LogError> {
+        self.default_view()
+            .wait_for(partition, after, timeout)
+            .await
+    }
+
+    async fn commit(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+    ) -> Result<(), LogError> {
+        self.default_view()
+            .commit(group, lease, partition, next)
+            .await
+    }
+
+    async fn committed(
+        &self,
+        group: &ConsumerGroup,
+        partition: u32,
+    ) -> Result<Option<Offset>, LogError> {
+        self.default_view().committed(group, partition).await
+    }
+
+    async fn join(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        self.default_view().join(group, lease, partition).await
+    }
+
+    async fn claim(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Offset, LogError> {
+        self.default_view().claim(group, lease, partition).await
+    }
+
+    async fn floor(
+        &self,
+        group: &ConsumerGroup,
+        partition: u32,
+    ) -> Result<Option<Floor>, LogError> {
+        self.default_view().floor(group, partition).await
+    }
+}
+
 #[async_trait]
 impl LogRetention for MemoryLog {
     async fn usage(&self) -> Result<LogUsage, LogError> {
-        let state = self.state.lock().await;
-        let partitions = state
-            .data
-            .iter()
-            .zip(0..)
-            .map(|(log, partition)| PartitionUsage {
-                partition,
-                start: Offset(log.start),
-                end: Offset(log.end),
-                bytes: log.batches.iter().map(|b| b.bytes).sum(),
-                oldest: log.batches.front().map(|b| b.created_at),
+        let state = self.inner.state.lock().await;
+        let mut namespaces: Vec<&Namespace> = state.namespaces.values().collect();
+        namespaces.sort_by_key(|ns| ns.base);
+        let partitions = namespaces
+            .into_iter()
+            .flat_map(|ns| {
+                let state = &state;
+                (0..ns.partitions).map(move |partition| {
+                    let physical = ns.physical(partition);
+                    let log = &state.data[&physical];
+                    PartitionUsage {
+                        namespace: ns.id.clone(),
+                        partition,
+                        physical,
+                        start: Offset(log.start),
+                        end: Offset(log.end),
+                        bytes: log.batches.iter().map(|b| b.bytes).sum(),
+                        oldest: log.batches.front().map(|b| b.created_at),
+                    }
+                })
             })
             .collect();
         let mut groups: Vec<GroupUsage> = state
             .commits
             .iter()
-            .map(|((group, partition), committed)| {
+            .map(|(key, committed)| {
+                let (group, partition) = key;
                 let floor = state
                     .floors
                     .get(&(group.clone(), *partition))
                     .map(|f| f.offset);
                 let from = state.needs(group, *partition, *committed);
-                let (entries, bytes, oldest) = state.data[*partition as usize].backlog(from.0);
+                let (entries, shared_entries, bytes, oldest) = state.group_backlog(key, from.0);
                 GroupUsage {
                     group: group.0.clone(),
+                    namespace: state.row_namespace(key).map(str::to_owned),
                     partition: *partition,
                     committed: *committed,
                     floor,
                     entries,
+                    shared_entries,
                     bytes,
                     oldest,
                 }
@@ -541,24 +967,33 @@ impl LogRetention for MemoryLog {
 
     async fn trim(
         &self,
-        partition: u32,
+        physical: u32,
         keep: Duration,
         max_batches: u32,
+        unconsumed_to: Option<Offset>,
     ) -> Result<Option<Trimmed>, LogError> {
-        let p = self.check(partition)?;
-        let mut state = self.state.lock().await;
-        let start = state.data[p].start;
+        let mut state = self.inner.state.lock().await;
+        let ns = state.namespace_of(physical)?.clone();
+        let partition = physical - ns.base;
+        let shared = ns.id == SHARED_NAMESPACE;
+        let start = state.data[&physical].start;
+        // Decision N6: a shared partition is bounded by every group of its logical partition, a
+        // namespace's by its own groups and the groups with no namespace yet.
         let needed = state
             .commits
             .iter()
-            .filter(|((_, at), _)| *at == partition)
+            .filter(|(key, _)| {
+                key.1 == partition
+                    && (shared || state.row_namespace(key).is_none_or(|id| id == ns.id))
+            })
             .map(|((group, _), committed)| state.needs(group, partition, *committed).0)
             .min()
-            .unwrap_or(start);
+            .unwrap_or_else(|| unconsumed_to.map_or(start, |to| to.0));
         let cutoff = now().saturating_sub(i64::try_from(keep.as_micros()).unwrap_or(i64::MAX));
-        let log = &mut state.data[p];
+        let log = state.partition_mut(physical);
         let mut trimmed = Trimmed {
-            partition,
+            namespace: ns.id.clone(),
+            partition: physical,
             batches: 0,
             entries: 0,
             bytes: 0,
@@ -581,19 +1016,26 @@ impl LogRetention for MemoryLog {
 
     async fn oldest_batches(
         &self,
+        namespace: &str,
         partition: u32,
         from: Offset,
         limit: u32,
     ) -> Result<Vec<BatchSpan>, LogError> {
-        let p = self.check(partition)?;
-        let state = self.state.lock().await;
-        let log = &state.data[p];
-        Ok(log
-            .batches
-            .range(log.batch_at(from.0)..)
-            .take(limit as usize)
-            .map(Batch::span)
-            .collect())
+        self.check(partition)?;
+        let state = self.inner.state.lock().await;
+        let ns = state
+            .namespaces
+            .get(namespace)
+            .ok_or_else(|| LogError::Backend(format!("no namespace {namespace:?}").into()))?;
+        let take = |batches: &mut dyn Iterator<Item = &Batch>| {
+            batches.take(limit as usize).map(Batch::span).collect()
+        };
+        Ok(if ns.id == SHARED_NAMESPACE {
+            let log = &state.data[&partition];
+            take(&mut log.batches.range(log.batch_at(from.0)..))
+        } else {
+            take(&mut state.stream(ns, partition).batches_from(from.0))
+        })
     }
 
     async fn raise_floors(
@@ -604,7 +1046,7 @@ impl LogRetention for MemoryLog {
         for raise in raises {
             self.check(raise.partition)?;
         }
-        let mut state = self.state.lock().await;
+        let mut state = self.inner.state.lock().await;
         let g = ConsumerGroup(group.to_owned());
         let mut written = Vec::new();
         for raise in raises {
@@ -615,6 +1057,7 @@ impl LogRetention for MemoryLog {
             }
             let committed = state.commits.get(&key).copied().unwrap_or(Offset(0));
             let from = committed.max(old.unwrap_or(Offset(0)));
+            let namespace = state.row_namespace(&key).map(str::to_owned);
             state.floors.insert(
                 key,
                 Floor {
@@ -625,6 +1068,7 @@ impl LogRetention for MemoryLog {
             if raise.to > from {
                 written.push(state.record(Discard {
                     pipeline: group.to_owned(),
+                    namespace,
                     partition: raise.partition,
                     from,
                     to: raise.to,
@@ -644,7 +1088,7 @@ impl LogRetention for MemoryLog {
         fence: Option<&OwnerFence>,
     ) -> Result<(), LogError> {
         self.check(discard.partition)?;
-        let mut state = self.state.lock().await;
+        let mut state = self.inner.state.lock().await;
         if let Some(fence) = fence
             && let Some(current) = state.fenced(fence)
         {
@@ -656,7 +1100,15 @@ impl LogRetention for MemoryLog {
                 current,
             });
         }
-        state.record(discard.clone());
+        let key = (ConsumerGroup(discard.pipeline.clone()), discard.partition);
+        let namespace = discard
+            .namespace
+            .clone()
+            .or_else(|| state.row_namespace(&key).map(str::to_owned));
+        state.record(Discard {
+            namespace,
+            ..discard.clone()
+        });
         Ok(())
     }
 
@@ -667,6 +1119,7 @@ impl LogRetention for MemoryLog {
         limit: u32,
     ) -> Result<Vec<(i64, Discard)>, LogError> {
         Ok(self
+            .inner
             .state
             .lock()
             .await
@@ -679,7 +1132,7 @@ impl LogRetention for MemoryLog {
     }
 
     async fn forget_group(&self, group: &str, by: ForgetBy) -> Result<u32, LogError> {
-        let mut state = self.state.lock().await;
+        let mut state = self.inner.state.lock().await;
         let held: Vec<(u32, Offset)> = state
             .commits
             .iter()
@@ -690,11 +1143,12 @@ impl LogRetention for MemoryLog {
         let (mut entries, mut bytes) = (0, 0);
         for (partition, committed) in &held {
             let from = state.needs(&g, *partition, *committed);
-            let (e, b, _) = state.data[*partition as usize].backlog(from.0);
+            let (e, _, b, _) = state.group_backlog(&(g.clone(), *partition), from.0);
             entries += e;
             bytes += b;
         }
         state.commits.retain(|(g, _), _| g.0 != group);
+        state.consumer_namespaces.retain(|(g, _), _| g.0 != group);
         state.consumer_epochs.retain(|(g, _), _| g.0 != group);
         state.floors.retain(|(g, _), _| g.0 != group);
         state.orphans.remove(group);
@@ -726,7 +1180,7 @@ impl LogRetention for MemoryLog {
         orphans: &BTreeSet<String>,
         configured: &BTreeSet<String>,
     ) -> Result<Vec<(String, i64)>, LogError> {
-        let mut state = self.state.lock().await;
+        let mut state = self.inner.state.lock().await;
         let at = now();
         for orphan in orphans {
             state.orphans.entry(orphan.clone()).or_insert(at);
@@ -743,7 +1197,7 @@ impl LogRetention for MemoryLog {
     }
 
     async fn orphans(&self) -> Result<Vec<(String, i64)>, LogError> {
-        let state = self.state.lock().await;
+        let state = self.inner.state.lock().await;
         Ok(state
             .orphans
             .iter()
@@ -752,7 +1206,7 @@ impl LogRetention for MemoryLog {
     }
 
     async fn discarded_entries(&self, pipeline: &str) -> Result<u64, LogError> {
-        let state = self.state.lock().await;
+        let state = self.inner.state.lock().await;
         Ok(state
             .discards
             .iter()
@@ -762,10 +1216,10 @@ impl LogRetention for MemoryLog {
     }
 
     async fn physical_bytes(&self) -> Result<u64, LogError> {
-        let state = self.state.lock().await;
+        let state = self.inner.state.lock().await;
         Ok(state
             .data
-            .iter()
+            .values()
             .flat_map(|log| log.batches.iter())
             .map(|b| b.bytes)
             .sum())

@@ -55,6 +55,7 @@ fn source(id: &str) -> SourceEntry {
             slot: "walle".into(),
             initial_snapshot: false,
             published_tables: None,
+            namespace: None,
         },
     }
 }
@@ -197,7 +198,7 @@ async fn start(tail: &str) -> Tail {
         InstanceInfo::new("test", vec!["api".into()]),
         opentelemetry::metrics::noop::NoopMeterProvider::new().meter("walle"),
         Stores {
-            log: log.clone(),
+            logs: Stores::log_of("main", log.clone()),
             retention: log.clone(),
             schemas,
             ..Stores::memory()

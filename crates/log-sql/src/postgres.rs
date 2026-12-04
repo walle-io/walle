@@ -1,8 +1,43 @@
-//! `LogStore` on Postgres, in schema `walle` of walle's system DB.
+//! The log on Postgres, in schema `walle` of walle's system DB: [`PgLog`] (`LogNamespaces`, and
+//! retention) and its views, [`PgNamespace`](crate::PgNamespace) (`LogStore`).
 //!
 //! # Concurrency design
 //!
-//! **Offsets and visibility.** An append reads its partition's head with
+//! **Namespaces (plan 12c, decisions N1, N2, N4).** Each source appends to its own namespace, a
+//! block of *physical* partitions `[base, base + N)` of the log tables (`N` is `log.partitions`,
+//! the same for every namespace), recorded in `log_namespaces` with `base = slot * N`. Slot 0 is
+//! the *shared range*: the partitions `0..N` every source appended to before migration 0017.
+//! Slots are allocated monotonically and never reused, so a physical partition always means one
+//! namespace. Only `log_heads`, `log_starts` and `log_batches` are keyed by physical partitions;
+//! everything else (`consumer_offsets`, `log_floors`, `writer_positions`, `log_discards`, parking
+//! rows, lease names) keeps the *logical* partition `0..N` of a view.
+//!
+//! Logical partition `i` of a view is one stream: the shared partition `i` up to its frozen end
+//! `E_i` (`log_legacy`), then the namespace's physical partition `base + i`, which `open` creates
+//! with its head at `(E_i, end_byte_i)` and its log start at `E_i`. So offsets are contiguous
+//! across the shared end, and one consumer row, one floor and one dedupe row per (group or writer,
+//! logical partition) cover both segments. A read returns entries of one segment only: below
+//! `E_i` from the shared partition (whose head is `E_i`), from `E_i` on from the namespace's. The
+//! stream's start is the shared start while the shared partition still holds entries and the
+//! namespace's partition starts at `E_i`, else the namespace's (a namespace trimmed above `E_i`
+//! leaves a gap no stream crosses). Nothing appends to the shared range: the `log_heads_frozen`
+//! trigger (a `BEFORE UPDATE` row trigger with a constant `WHEN (OLD.partition < N)` clause, so
+//! namespace appends never call its function) fails any head update there with SQLSTATE `WL001`,
+//! which stops a binary that predates namespaces at its next append. Migration 0017 first locks
+//! `log_heads` (`EXCLUSIVE`), so an append of such a binary in flight when it starts commits
+//! before `E_i` is recorded, and none can commit between that and the trigger.
+//!
+//! *Open.* `open` reads the namespace's row; a missing one is created under the initialization
+//! advisory lock (`INIT_LOCK_KEY`, transaction level), which serializes concurrent `open`s across
+//! processes: the row in the next slot and its `N` head and start rows, in one transaction. A
+//! view loads `log_legacy` once; it never changes after 0017.
+//!
+//! *Consumer namespaces (N9).* `consumer_offsets.namespace` records the namespace a group reads.
+//! A join, claim or commit records the view's on a row that has none (a fresh row, or one written
+//! before 0017), and all three refuse a row of another namespace (`NamespaceMismatch`), checked after
+//! the epoch fence and in the same statement, so a refused call records nothing.
+//!
+//! **Offsets and visibility.** An append reads its (physical) partition's head with
 //! `SELECT next_offset, next_byte FROM log_heads ... FOR UPDATE`, which takes the head row lock and
 //! holds it until the transaction ends, then allocates `[head, head + n)` and stores the new head. A
 //! concurrent append to the same partition blocks on that lock until the first commits (it then
@@ -48,37 +83,44 @@
 //! this change needs all of a source's writers stopped first (docs site, Known limitations).
 //!
 //! **Lock order.** An append locks, in this order and only these: (0) its writer's advisory lock,
-//! shared, (1) its partition's `log_heads` row, (2) its `(writer, partition)` `writer_positions`
-//! row. Every append acquires them in the same order, so appends cannot deadlock with each other.
+//! shared, (1) its physical partition's `log_heads` row, (2) its `(writer, logical partition)`
+//! `writer_positions` row. Every append acquires them in the same order, so appends cannot deadlock with each other.
 //! A bump holds only the writer's advisory lock (exclusive) and its `writer_epochs` row, never a
 //! head or dedupe row, and runs on its own connection with no append transaction of its caller
 //! open (one that finds it must bump rolls back first). A bump waits only for appends that already
 //! hold lock 0; those wait only for head and dedupe rows, which no bump holds. Appends queued
 //! behind a bump on lock 0 hold no other lock yet, since lock 0 is their first. So there is no
 //! cycle. Commits lock only their `consumer_offsets` row and read `log_heads` without locking, so
-//! they cannot take part in a cycle either.
+//! they cannot take part in a cycle either. An `open` that creates a namespace holds the
+//! initialization lock and inserts new head and start rows nobody else can hold yet.
 //!
 //! Retention's statements (`retention.rs`) take no lock an append takes, and none of them waits
 //! while holding a lock another of them waits for:
 //!
-//! - A *join* locks its partition's `log_starts` row (shared). Only a fresh insert also locks
-//!   its new `consumer_offsets` row; `ON CONFLICT DO NOTHING` on an existing row locks nothing.
-//!   It is one statement, and while it waits for a trim's `log_starts` lock it holds no
-//!   `consumer_offsets` row yet.
-//! - A *claim* is a join whose `ON CONFLICT DO UPDATE` records its epoch and member on an
-//!   existing row (`WHERE consumer_offsets.epoch <= excluded.epoch`), so it locks the group's
-//!   `consumer_offsets` row, fresh or existing (a refused update locks it too), while holding its
-//!   partition's `log_starts` row shared. It is one statement and takes them in that order:
-//!   `log_starts` (shared), then the `consumer_offsets` row. Trims take `log_starts`
-//!   exclusively and never lock `consumer_offsets`; commits lock `consumer_offsets` and never
+//! - A *join* locks the two `log_starts` rows of its stream (shared): the shared partition's
+//!   first, then the namespace's (the order every statement that locks both uses; a CTE makes
+//!   the second wait for the first). Its `ON CONFLICT DO UPDATE` records the view's namespace on
+//!   an existing row that has none, so it locks the group's `consumer_offsets` row, fresh or
+//!   existing (a refused update locks it too), after both `log_starts` rows. It is one
+//!   statement, and while it waits for a trim's `log_starts` lock it holds no `consumer_offsets`
+//!   row yet.
+//! - A *claim* is a join whose `ON CONFLICT DO UPDATE` also records its epoch and member on an
+//!   existing row (`WHERE consumer_offsets.epoch <= excluded.epoch` and the namespace matches).
+//!   It is one statement and takes its locks in the same order: the two `log_starts` rows
+//!   (shared, shared one first), then the `consumer_offsets` row. Trims take `log_starts` rows
+//!   in the same order (see below) and never lock `consumer_offsets`; commits lock `consumer_offsets` and never
 //!   `log_starts`; forgets lock `consumer_offsets` rows after the limits lock and never
 //!   `log_starts`; owner-fenced writes (below) hold a `consumer_offsets` row shared and then
 //!   parking rows, never `log_starts`. Nothing holds a `consumer_offsets` row while it waits
 //!   for `log_starts`, so a claim waiting for either lock closes no cycle.
-//! - A *trim* takes, in this order, the partition's trim lock (`TRIM_LOCK_CLASS`, a transaction
-//!   try-lock, which never waits), the `log_starts` row (exclusive) and the batch rows it
-//!   deletes. It reads `consumer_offsets` and `log_floors` without locking and never touches a
-//!   `log_heads` row, so appends and commits never wait for it.
+//! - A *trim* of a physical partition takes, in this order, the partition's trim lock
+//!   (`TRIM_LOCK_CLASS`, a transaction try-lock keyed by the physical partition, which never
+//!   waits), for a namespace partition its shared partition's `log_starts` row (shared), its own
+//!   `log_starts` row (exclusive) and the batch rows it deletes. It reads `consumer_offsets` and
+//!   `log_floors` without locking and never touches a `log_heads` row, so appends and commits
+//!   never wait for it. It takes the stream's two rows in the order a join does and holds the
+//!   shared one only shared, so it closes no cycle with a join (which holds both shared) or with
+//!   a trim of the shared partition (which holds only that row).
 //! - A *floor raise* takes the group's limits lock (`LIMITS_LOCK_CLASS`, a try-lock), then its
 //!   `log_floors` rows, and inserts `log_discards` rows. It reads `consumer_offsets` without
 //!   locking. Only floor raises and forgets write `log_floors`, both under the limits lock.
@@ -118,18 +160,26 @@
 //! - *Trims* run in one READ COMMITTED transaction: the partition's trim try-lock (another
 //!   process trimming it means this one skips), `log_starts ... FOR UPDATE` (the start `s`),
 //!   then `F`, the least `max(committed, floor)` over the partition's groups, read from
-//!   `consumer_offsets` *after* that lock (no group: `F = s`). It deletes at most `max_batches`
+//!   `consumer_offsets` *after* that lock (no group: the caller's `unconsumed_to`, else `F = s`,
+//!   decision N8). It deletes at most `max_batches`
 //!   batches with `start_offset >= s` and `end_offset <= F` in offset order (with `keep`, only
 //!   the run of them from `s` appended at least `keep` ago) and moves the start to the end of
 //!   the last.
-//! - *Joins* register a fresh consumer group at the log start in one statement,
-//!   `INSERT INTO consumer_offsets ... SELECT ... FROM log_starts ... FOR SHARE ON CONFLICT DO
-//!   NOTHING`, then read the stored row (its offset, and its epoch for fencing). The `FOR SHARE`
-//!   conflicts with a trim's `FOR UPDATE`: a trim that committed first is seen (the join starts
-//!   at its new start), and one that comes later waits for the join's insert to commit and then
-//!   counts the new group when it decides how far it may delete. So a trim racing a join never
-//!   deletes the offset the join chose. A *claim* runs the same insert (its `ON CONFLICT` only
-//!   updates the epoch and member of an existing row, never its offset), so the same holds.
+//! - *Joins* register a fresh consumer group at its stream's start in one statement,
+//!   `INSERT INTO consumer_offsets ... SELECT ... FROM log_starts ... FOR SHARE ON CONFLICT ...`
+//!   (both `log_starts` rows of the stream, see "Lock order"), then read the stored row (its
+//!   offset, its epoch for fencing and its namespace). The `FOR SHARE` conflicts with a trim's
+//!   `FOR UPDATE`: a trim that committed first is seen (the join starts at its new start), and
+//!   one that comes later waits for the join's insert to commit and then counts the new group
+//!   when it decides how far it may delete. So a trim racing a join never deletes the offset the
+//!   join chose. A *claim* runs the same insert (its `ON CONFLICT` updates the epoch, member and
+//!   namespace of an existing row, never its offset), so the same holds.
+//! - *Namespaces (decision N6).* Trims take physical partitions; `usage` lists them with their
+//!   namespace and logical index. A trim of a shared partition is bounded by every group of its
+//!   logical partition (each of their streams holds it), a namespace's by its own groups and the
+//!   groups that have no namespace yet. A group's backlog and `oldest_batches` are measured on
+//!   its stream: the shared partition below `E_i` (`log_legacy`), then its namespace's; a group
+//!   with no namespace reads the shared partition.
 //!
 //! **Owner fencing (D14).** An owner-fenced parking write (`parking.rs`) is one autocommit
 //! statement whose first CTE, `fence AS MATERIALIZED (SELECT epoch FROM consumer_offsets ...
@@ -161,15 +211,19 @@
 //! waits for a lock a commit, claim or forget holds (a forget's limits lock is taken by floor
 //! raises and forgets only). No cycle.
 //!
-//! **Wakeups.** Workers block in `wait_for` on a per-partition [`Notify`], re-checking the head
-//! at least every `FALLBACK_POLL` in case a wakeup was missed. An append that committed
-//! something wakes them in two ways, both after its commit and outside its transaction:
+//! **Wakeups (N14).** Workers block in `wait_for` on the [`Notify`] of their view's physical
+//! partition (only the namespace's grows; the shared segment is frozen), re-checking the head at
+//! least every `FALLBACK_POLL` in case a wakeup was missed. A `PgLog` keeps its `Notify`s in a map
+//! by physical partition, created on demand, since namespaces appear at runtime in other
+//! processes. An append that committed something wakes them in two ways, both after its commit
+//! and outside its transaction:
 //!
-//! - *In process:* it wakes the partition's waiters of its own `PgLog` directly.
+//! - *In process:* it wakes the physical partition's waiters of its own `PgLog` directly.
 //! - *Other processes:* it adds the partition to a pending set and signals the notifier task,
 //!   which owns one dedicated connection (outside both pools, `application_name`
 //!   `walle-notifier`). The notifier takes the whole set and sends it as
-//!   `SELECT pg_notify('walle_log', '<p>,<p>,...')` in autocommit, split so every payload stays
+//!   `SELECT pg_notify('walle_log', '<p>,<p>,...')` (physical partitions) in autocommit, split so
+//!   every payload stays
 //!   under `MAX_NOTIFY_PAYLOAD` bytes. Appends that land while a NOTIFY is in flight coalesce
 //!   into the next one. Every `PgLog`'s listener (`LISTEN walle_log`) turns a payload into wakeups
 //!   of the partitions it names; it also accepts the single-partition payload `"<p>"` that older
@@ -189,7 +243,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPool, PgPoolOptions};
@@ -198,18 +251,16 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use walle_core::log::{
-    AppendObserver, AppendPhase, ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore,
-    Offset, OffsetRange, ReplayWarnings, WriterLease,
+    AppendObserver, LogError, Offset, ReplayWarnings, SHARED_NAMESPACE, WriterLease,
 };
 use walle_core::migrations::MigrationError;
 use walle_core::parking::OwnerFence;
-use walle_core::retention::LimitKind;
 use walle_core::{Change, Position};
 
 use crate::migrations::WALLE_SET;
 
-/// `LISTEN`/`NOTIFY` channel; the payload is a comma-separated list of partition numbers (older
-/// walle binaries send a single one).
+/// `LISTEN`/`NOTIFY` channel; the payload is a comma-separated list of physical partition numbers
+/// (older walle binaries send a single one).
 const CHANNEL: &str = "walle_log";
 /// A NOTIFY payload stays under this many bytes (Postgres's limit is 8000); larger sets of
 /// partitions are split over several NOTIFYs.
@@ -219,13 +270,13 @@ const NOTIFIER_APPLICATION: &str = "walle-notifier";
 /// The notifier logs a failure at most this often.
 const NOTIFIER_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 /// Serializes schema creation and `log_meta` initialization between concurrent `connect`s.
-const INIT_LOCK_KEY: i64 = 0x7761_6c6c_655f_6c6f; // "walle_lo"
+pub(crate) const INIT_LOCK_KEY: i64 = 0x7761_6c6c_655f_6c6f; // "walle_lo"
 /// `wait_for` re-checks `end()` at least this often in case a notification was missed (e.g.
 /// while the listener reconnected).
-const FALLBACK_POLL: Duration = Duration::from_secs(1);
+pub(crate) const FALLBACK_POLL: Duration = Duration::from_secs(1);
 /// First key of a writer's advisory lock (see module docs, "Fencing"); the second is
 /// `hashtext(writer)`.
-const EPOCH_LOCK_CLASS: i32 = 0x7765_706f; // "wepo"
+pub(crate) const EPOCH_LOCK_CLASS: i32 = 0x7765_706f; // "wepo"
 /// First key of a partition's trim lock, `pg_try_advisory_xact_lock(TRIM_LOCK_CLASS, partition)`
 /// (module docs, "Retention"): one trim of a partition at a time across processes.
 pub(crate) const TRIM_LOCK_CLASS: i32 = 0x7774_726d; // "wtrm"
@@ -261,22 +312,63 @@ pub(crate) async fn fenced_by(
         .filter(|current| *current > fence.epoch))
 }
 
-/// Postgres-backed `LogStore`.
+/// Postgres-backed log: the root of its namespaces
+/// ([`LogNamespaces`](walle_core::log::LogNamespaces)), whose views
+/// ([`PgNamespace`](crate::PgNamespace)) are the `LogStore`s, and of its retention.
 pub struct PgLog {
-    append_pool: PgPool,
-    read_pool: PgPool,
-    partitions: u32,
-    wakeups: Arc<[Notify]>,
+    pub(crate) inner: Arc<Inner>,
+    /// Handed to every view opened afterwards.
+    pub(crate) observer: Option<Arc<dyn AppendObserver>>,
+}
+
+/// What a [`PgLog`] and its views share: the pools, the wakeups and the epoch cache. The
+/// listener and the notifier run while any of them is alive.
+pub(crate) struct Inner {
+    pub(crate) append_pool: PgPool,
+    pub(crate) read_pool: PgPool,
+    /// Logical partitions per namespace.
+    pub(crate) partitions: u32,
+    pub(crate) wakeups: Arc<Wakeups>,
     listener: JoinHandle<()>,
     /// Sends the wakeup NOTIFYs (module docs, "Wakeups").
     notifier: JoinHandle<()>,
-    /// Partitions with commits the notifier has not sent yet, and the signal that wakes it.
+    /// Physical partitions with commits the notifier has not sent yet, and the signal that wakes
+    /// it.
     pending: Arc<(Mutex<BTreeSet<u32>>, Notify)>,
-    replay_warnings: ReplayWarnings,
-    observer: Option<Arc<dyn AppendObserver>>,
+    pub(crate) replay_warnings: ReplayWarnings,
     /// Writer → the highest epoch this `PgLog` has recorded in `writer_epochs` (by a bump).
     /// Only an optimisation: appends check the stored epoch themselves.
     confirmed: Mutex<HashMap<String, u64>>,
+}
+
+/// The waiters of each physical partition (module docs, "Wakeups"), created on demand: a
+/// namespace another process creates appears at runtime.
+#[derive(Default)]
+pub(crate) struct Wakeups(Mutex<HashMap<u32, Arc<Notify>>>);
+
+impl Wakeups {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Arc<Notify>>> {
+        // The map holds no invariant a panic could break.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The waiters of physical partition `partition`.
+    pub(crate) fn of(&self, partition: u32) -> Arc<Notify> {
+        Arc::clone(self.map().entry(partition).or_default())
+    }
+
+    /// Wake the waiters of physical partition `partition`, if it has any.
+    fn wake(&self, partition: u32) {
+        if let Some(wakeup) = self.map().get(&partition) {
+            wakeup.notify_waiters();
+        }
+    }
+
+    fn wake_all(&self) {
+        self.map()
+            .values()
+            .for_each(|wakeup| wakeup.notify_waiters());
+    }
 }
 
 /// The two connection pools of a [`PgLog`]. They may be the same pool (clones share connections).
@@ -284,14 +376,14 @@ pub struct PgLog {
 pub struct PgLogPools {
     /// Used by `append`.
     pub append: PgPool,
-    /// Used by `read`, `end`, `wait_for`, `commit` and `committed`.
+    /// Used by `read`, `end`, `wait_for`, `commit`, `committed`, `open` and retention.
     pub read: PgPool,
 }
 
 impl PgLog {
     /// Connect to the system DB at `url`, apply the log's migrations (schema `walle`) and open or
-    /// create a log with `partitions` partitions. One default-sized pool serves appends and
-    /// reads; see [`with_pools`](Self::with_pools) to size them separately.
+    /// create a log with `partitions` partitions per namespace. One default-sized pool serves
+    /// appends and reads; see [`with_pools`](Self::with_pools) to size them separately.
     ///
     /// Errors if `partitions` is 0 or the existing log was created with a different count.
     pub async fn connect(url: &str, partitions: u32) -> Result<PgLog, LogError> {
@@ -333,7 +425,7 @@ impl PgLog {
         // Listen before returning so no append made after `connect` goes unnoticed.
         let mut listener = PgListener::connect(url).await.map_err(backend)?;
         listener.listen(CHANNEL).await.map_err(backend)?;
-        let wakeups: Arc<[Notify]> = (0..partitions).map(|_| Notify::new()).collect();
+        let wakeups: Arc<Wakeups> = Arc::default();
         let listener = tokio::spawn(fan_out(listener, Arc::clone(&wakeups)));
 
         let notifier_options = url
@@ -351,52 +443,53 @@ impl PgLog {
         ));
 
         Ok(PgLog {
-            append_pool: pools.append,
-            read_pool: pools.read,
-            partitions,
-            wakeups,
-            listener,
-            notifier,
-            pending,
-            replay_warnings: ReplayWarnings::default(),
+            inner: Arc::new(Inner {
+                append_pool: pools.append,
+                read_pool: pools.read,
+                partitions,
+                wakeups,
+                listener,
+                notifier,
+                pending,
+                replay_warnings: ReplayWarnings::default(),
+                confirmed: Mutex::new(HashMap::new()),
+            }),
             observer: None,
-            confirmed: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Report the time each append spends in each [`AppendPhase`] to `observer`. Without one,
-    /// appends take no timings.
+    /// Report the time each append spends in each [`AppendPhase`](walle_core::log::AppendPhase) to `observer`, for every view
+    /// opened afterwards. Without one, appends take no timings.
     pub fn with_observer(mut self, observer: Arc<dyn AppendObserver>) -> Self {
         self.observer = Some(observer);
         self
     }
 
-    /// Report the time since `*since` as `phase` and restart the clock. A no-op without an
-    /// observer.
-    fn observe(&self, phase: AppendPhase, since: &mut Option<Instant>) {
-        if let (Some(observer), Some(started)) = (&self.observer, since.as_mut()) {
-            let now = Instant::now();
-            observer.phase(phase, now.saturating_duration_since(*started));
-            *started = now;
-        }
+    /// The pool appends use.
+    pub fn append_pool(&self) -> &PgPool {
+        &self.inner.append_pool
     }
 
-    /// The start of a phase clock: `None` without an observer, so appends read no clock.
-    fn clock(&self) -> Option<Instant> {
-        self.observer.as_ref().map(|_| Instant::now())
+    /// The pool reads, commits and head lookups use, e.g. to share with
+    /// [`PgParking::from_pool`](crate::PgParking::from_pool).
+    pub fn read_pool(&self) -> &PgPool {
+        &self.inner.read_pool
     }
 
-    /// The time since `since`, or zero without a clock.
-    fn elapsed(since: Option<Instant>) -> Duration {
-        since.map_or(Duration::ZERO, |started| {
-            Instant::now().saturating_duration_since(started)
-        })
+    /// `partition` as a logical partition number.
+    pub(crate) fn check(&self, partition: u32) -> Result<i32, LogError> {
+        self.inner.check(partition)
     }
+}
 
-    /// Report `elapsed` as `phase`. A no-op without an observer.
-    fn report(&self, phase: AppendPhase, elapsed: Duration) {
-        if let Some(observer) = &self.observer {
-            observer.phase(phase, elapsed);
+impl Inner {
+    /// `partition` as a logical partition number: below the per-namespace count.
+    pub(crate) fn check(&self, partition: u32) -> Result<i32, LogError> {
+        if partition < self.partitions {
+            // `connect` bounds `partitions` by `i32::MAX`.
+            Ok(partition as i32)
+        } else {
+            Err(LogError::NoSuchPartition(partition))
         }
     }
 
@@ -408,14 +501,19 @@ impl PgLog {
     }
 
     /// Whether this `PgLog` has recorded `lease.epoch` for `lease.writer`.
-    fn is_confirmed(&self, lease: &WriterLease) -> bool {
+    pub(crate) fn is_confirmed(&self, lease: &WriterLease) -> bool {
         self.confirmed().get(&lease.writer) == Some(&lease.epoch)
+    }
+
+    /// Forget the epoch recorded for `writer` (it went stale).
+    pub(crate) fn unconfirm(&self, writer: &str) {
+        self.confirmed().remove(writer);
     }
 
     /// Record `lease.epoch` as the writer's epoch in a transaction of its own, under the writer's
     /// exclusive advisory lock, so it commits only once every append holding the lock shared has
     /// ended (module docs, "Fencing"). `Fenced` if a higher epoch is recorded.
-    async fn bump(&self, lease: &WriterLease, epoch: i64) -> Result<(), LogError> {
+    pub(crate) async fn bump(&self, lease: &WriterLease, epoch: i64) -> Result<(), LogError> {
         let mut tx = self.append_pool.begin_with(BEGIN).await.map_err(backend)?;
         sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
             .bind(EPOCH_LOCK_CLASS)
@@ -452,99 +550,11 @@ impl PgLog {
         Ok(())
     }
 
-    /// Begin an append's transaction and check fencing in it (module docs, "Fencing"): the
-    /// writer's shared advisory lock (lock 0), then the stored epoch, bumping first when this
-    /// `PgLog` has not recorded `lease.epoch`. Reports the `Acquire` and `Fence` phases, the
-    /// latter including any bump.
-    async fn fenced_tx(
-        &self,
-        lease: &WriterLease,
-        epoch: i64,
-    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, LogError> {
-        let mut acquire = Duration::ZERO;
-        let mut fence = Duration::ZERO;
-        let mut rebumped = false;
-        let result = loop {
-            if !self.is_confirmed(lease) {
-                let clock = self.clock();
-                let bumped = self.bump(lease, epoch).await;
-                fence += Self::elapsed(clock);
-                if let Err(e) = bumped {
-                    break Err(e);
-                }
-            }
-
-            let clock = self.clock();
-            let mut tx = match self.append_pool.begin_with(BEGIN).await {
-                Ok(tx) => tx,
-                Err(e) => break Err(backend(e)),
-            };
-            acquire += Self::elapsed(clock);
-            let clock = self.clock();
-            let stored = async {
-                sqlx::query("SELECT pg_advisory_xact_lock_shared($1, hashtext($2))")
-                    .bind(EPOCH_LOCK_CLASS)
-                    .bind(&lease.writer)
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query_scalar::<_, i64>(
-                    "SELECT epoch FROM walle.writer_epochs WHERE writer = $1",
-                )
-                .bind(&lease.writer)
-                .fetch_optional(&mut *tx)
-                .await
-            }
-            .await;
-            fence += Self::elapsed(clock);
-            match stored {
-                Err(e) => break Err(backend(e)),
-                Ok(Some(current)) if current > epoch => break Err(fenced(lease, current)),
-                Ok(Some(current)) if current == epoch => break Ok(tx),
-                // Lower or missing: our record is stale. Release the shared lock before bumping
-                // (the bump needs it exclusively), then try once more.
-                Ok(stored) => {
-                    let clock = self.clock();
-                    let rolled_back = tx.rollback().await;
-                    self.confirmed().remove(&lease.writer);
-                    fence += Self::elapsed(clock);
-                    if let Err(e) = rolled_back {
-                        break Err(backend(e));
-                    }
-                    if rebumped {
-                        break Err(LogError::Backend(
-                            format!(
-                                "writer {} epoch {} not recorded after bumping it (stored: {stored:?})",
-                                lease.writer, lease.epoch
-                            )
-                            .into(),
-                        ));
-                    }
-                    rebumped = true;
-                }
-            }
-        };
-        self.report(AppendPhase::Acquire, acquire);
-        self.report(AppendPhase::Fence, fence);
-        result
-    }
-
-    /// The pool appends use.
-    pub fn append_pool(&self) -> &PgPool {
-        &self.append_pool
-    }
-
-    /// The pool reads, commits and head lookups use, e.g. to share with
-    /// [`PgParking::from_pool`](crate::PgParking::from_pool).
-    pub fn read_pool(&self) -> &PgPool {
-        &self.read_pool
-    }
-
-    /// After a commit that appended to `partition`: wake its waiters in this process now, and
-    /// queue it for the notifier, which wakes the other processes (module docs, "Wakeups").
-    fn wake(&self, partition: u32) {
-        if let Some(wakeup) = self.wakeups.get(partition as usize) {
-            wakeup.notify_waiters();
-        }
+    /// After a commit that appended to physical partition `partition`: wake its waiters in this
+    /// process now, and queue it for the notifier, which wakes the other processes (module docs,
+    /// "Wakeups").
+    pub(crate) fn wake(&self, partition: u32) {
+        self.wakeups.wake(partition);
         let (queued, signal) = &*self.pending;
         // The set holds no invariant a panic could break.
         queued
@@ -555,24 +565,8 @@ impl PgLog {
         signal.notify_one();
     }
 
-    pub(crate) fn check(&self, partition: u32) -> Result<i32, LogError> {
-        if partition < self.partitions {
-            // `connect` bounds `partitions` by `i32::MAX`.
-            Ok(partition as i32)
-        } else {
-            Err(LogError::NoSuchPartition(partition))
-        }
-    }
-
-    async fn has_log_start(&self, partition: i32) -> Result<bool, LogError> {
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM walle.log_starts WHERE partition = $1)")
-            .bind(partition)
-            .fetch_one(&self.read_pool)
-            .await
-            .map_err(backend)
-    }
-
-    async fn head(&self, partition: i32) -> Result<i64, LogError> {
+    /// The head of physical partition `partition`.
+    pub(crate) async fn head(&self, partition: i32) -> Result<i64, LogError> {
         sqlx::query_scalar("SELECT next_offset FROM walle.log_heads WHERE partition = $1")
             .bind(partition)
             .fetch_one(&self.read_pool)
@@ -581,7 +575,7 @@ impl PgLog {
     }
 }
 
-impl Drop for PgLog {
+impl Drop for Inner {
     fn drop(&mut self) {
         self.listener.abort();
         self.notifier.abort();
@@ -596,7 +590,7 @@ pub(crate) fn backend(e: impl std::error::Error + Send + Sync + 'static) -> LogE
     LogError::Backend(Box::new(e))
 }
 
-fn fenced(lease: &WriterLease, current: i64) -> LogError {
+pub(crate) fn fenced(lease: &WriterLease, current: i64) -> LogError {
     LogError::Fenced {
         writer: lease.writer.clone(),
         epoch: lease.epoch,
@@ -604,7 +598,7 @@ fn fenced(lease: &WriterLease, current: i64) -> LogError {
     }
 }
 
-fn truncated(partition: u32, from: Offset, start: i64) -> LogError {
+pub(crate) fn truncated(partition: u32, from: Offset, start: i64) -> LogError {
     LogError::Truncated {
         partition,
         offset: from.0,
@@ -612,7 +606,7 @@ fn truncated(partition: u32, from: Offset, start: i64) -> LogError {
     }
 }
 
-fn epoch_param(epoch: u64) -> Result<i64, LogError> {
+pub(crate) fn epoch_param(epoch: u64) -> Result<i64, LogError> {
     i64::try_from(epoch).map_err(|_| LogError::Backend(format!("epoch {epoch} exceeds i64").into()))
 }
 
@@ -701,7 +695,8 @@ fn is_lock_timeout(e: &sqlx::Error) -> bool {
         .is_some_and(|code| code == "55P03")
 }
 
-/// Record the partition count and create the head rows, or check them against an existing log.
+/// Record the partition count and create the shared range's head rows, or check them against an
+/// existing log.
 async fn init_meta(conn: &mut PgConnection, partitions: i32) -> Result<(), LogError> {
     let mut tx = conn.begin().await.map_err(backend)?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -742,14 +737,46 @@ async fn init_meta(conn: &mut PgConnection, partitions: i32) -> Result<(), LogEr
             .execute(&mut *tx)
             .await
             .map_err(backend)?;
+            // What migration 0017 writes for an existing log (it ran before this row existed):
+            // the shared range, empty and frozen.
+            sqlx::query(
+                "INSERT INTO walle.log_namespaces (namespace, slot, base, partitions) \
+                 VALUES ($1, 0, 0, $2)",
+            )
+            .bind(SHARED_NAMESPACE)
+            .bind(partitions)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+            sqlx::query(
+                "INSERT INTO walle.log_legacy (partition, end_offset, end_byte) \
+                 SELECT p, 0, 0 FROM generate_series(0, $1 - 1) AS p",
+            )
+            .bind(partitions)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+            sqlx::query(AssertSqlSafe(frozen_trigger(partitions)))
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
         }
     }
     tx.commit().await.map_err(backend)
 }
 
-/// The partitions a `walle_log` payload names: `"7"` (older walle binaries) or `"3,7,12"`.
-/// Entries that are not partition numbers are ignored.
-fn parse_partitions(payload: &str) -> Vec<usize> {
+/// The `log_heads_frozen` trigger of migration 0017 for a log of `partitions` partitions: a
+/// constant `WHEN` clause, so appends to namespace partitions never call the function.
+fn frozen_trigger(partitions: i32) -> String {
+    format!(
+        "CREATE TRIGGER log_heads_frozen BEFORE UPDATE ON walle.log_heads FOR EACH ROW \
+         WHEN (OLD.partition < {partitions}) EXECUTE FUNCTION walle.log_heads_frozen()"
+    )
+}
+
+/// The physical partitions a `walle_log` payload names: `"7"` (older walle binaries) or
+/// `"3,7,12"`. Entries that are not partition numbers are ignored.
+fn parse_partitions(payload: &str) -> Vec<u32> {
     payload
         .split(',')
         .filter_map(|entry| entry.trim().parse().ok())
@@ -843,22 +870,20 @@ async fn notify_loop(
     }
 }
 
-/// Turn `NOTIFY walle_log, '<partitions>'` into wakeups of those partitions' waiters.
-async fn fan_out(mut listener: PgListener, wakeups: Arc<[Notify]>) {
+/// Turn `NOTIFY walle_log, '<partitions>'` into wakeups of those physical partitions' waiters.
+async fn fan_out(mut listener: PgListener, wakeups: Arc<Wakeups>) {
     loop {
         match listener.recv().await {
             Ok(notification) => {
                 for p in parse_partitions(notification.payload()) {
-                    if let Some(wakeup) = wakeups.get(p) {
-                        wakeup.notify_waiters();
-                    }
+                    wakeups.wake(p);
                 }
             }
             Err(e) => {
                 // `recv` reconnects on the next call; notifications sent meanwhile are lost, so
                 // wake everyone to re-check (and `wait_for` polls as a fallback anyway).
                 tracing::warn!(error = %e, "walle log listener error; reconnecting");
-                wakeups.iter().for_each(Notify::notify_waiters);
+                wakeups.wake_all();
                 tokio::time::sleep(FALLBACK_POLL).await;
             }
         }
@@ -866,29 +891,29 @@ async fn fan_out(mut listener: PgListener, wakeups: Arc<[Notify]>) {
 }
 
 /// A `writer_positions` row: the last appended position and the idempotency keys appended at it.
-type Dedupe = (Vec<u8>, Vec<Vec<u8>>);
+pub(crate) type Dedupe = (Vec<u8>, Vec<Vec<u8>>);
 
 /// Changes an append skipped as replayed: how many, and the position of the first.
-struct Skipped {
-    count: usize,
-    first: Vec<u8>,
+pub(crate) struct Skipped {
+    pub(crate) count: usize,
+    pub(crate) first: Vec<u8>,
 }
 
 /// What [`skip_replayed`] made of a batch.
-struct Replay {
+pub(crate) struct Replay {
     /// The changes to append.
-    kept: Vec<Change>,
+    pub(crate) kept: Vec<Change>,
     /// The `writer_positions` state to store after appending them; `None` when nothing is kept.
-    state: Option<Dedupe>,
+    pub(crate) state: Option<Dedupe>,
     /// `None` when nothing was skipped.
-    skipped: Option<Skipped>,
+    pub(crate) skipped: Option<Skipped>,
 }
 
 /// The changes of `batch` not already appended according to `last`, the writer's stored
 /// `(position, keys)` for the partition (see `LogStore::append`), with the state to store after
 /// appending them and what was skipped. Positions compare as raw bytes, which is `Position`'s
 /// order.
-fn skip_replayed(last: Option<Dedupe>, batch: Vec<Change>) -> Replay {
+pub(crate) fn skip_replayed(last: Option<Dedupe>, batch: Vec<Change>) -> Replay {
     let mut state = last;
     let mut kept = Vec::new();
     let mut skipped: Option<Skipped> = None;
@@ -931,530 +956,8 @@ fn skip_replayed(last: Option<Dedupe>, batch: Vec<Change>) -> Replay {
 }
 
 /// A raw stored position, for logging.
-fn position_text(bytes: &[u8]) -> String {
+pub(crate) fn position_text(bytes: &[u8]) -> String {
     Position::from_bytes(Bytes::copy_from_slice(bytes)).to_string()
-}
-
-#[async_trait]
-impl LogStore for PgLog {
-    fn partitions(&self) -> u32 {
-        self.partitions
-    }
-
-    async fn append(
-        &self,
-        lease: &WriterLease,
-        partition: u32,
-        batch: Vec<Change>,
-    ) -> Result<OffsetRange, LogError> {
-        let p = self.check(partition)?;
-        let epoch = epoch_param(lease.epoch)?;
-
-        let mut tx = self.fenced_tx(lease, epoch).await?;
-        let mut clock = self.clock();
-
-        if batch.is_empty() {
-            let next: i64 =
-                sqlx::query_scalar("SELECT next_offset FROM walle.log_heads WHERE partition = $1")
-                    .bind(p)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(backend)?;
-            tx.commit().await.map_err(backend)?;
-            self.observe(AppendPhase::Commit, &mut clock);
-            return Ok(OffsetRange {
-                start: offset(next),
-                end: offset(next),
-            });
-        }
-
-        // Lock 1: the partition head, held until commit (see module docs).
-        let (head, next_byte): (i64, i64) = sqlx::query_as(
-            "SELECT next_offset, next_byte FROM walle.log_heads WHERE partition = $1 FOR UPDATE",
-        )
-        .bind(p)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(backend)?;
-
-        // Lock 2: the writer's dedupe state for this partition (absent on its first append).
-        let last: Option<Dedupe> = sqlx::query_as(
-            "SELECT position, keys FROM walle.writer_positions \
-             WHERE writer = $1 AND partition = $2 FOR UPDATE",
-        )
-        .bind(&lease.writer)
-        .bind(p)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(backend)?;
-        self.observe(AppendPhase::Head, &mut clock);
-        let stored = last.as_ref().map(|(position, _)| position_text(position));
-        let replay = skip_replayed(last, batch);
-        if let Some(skipped) = &replay.skipped
-            && self
-                .replay_warnings
-                .should_warn(&lease.writer, partition, std::time::Instant::now())
-        {
-            tracing::warn!(
-                writer = %lease.writer,
-                partition,
-                skipped = skipped.count,
-                stored_position = stored.as_deref().unwrap_or("none"),
-                first_skipped = %position_text(&skipped.first),
-                "append skipped changes at or below the writer's stored position as replayed; \
-                 if the source's positions went backwards (point-in-time restore, standby \
-                 promotion, another cluster), these changes are lost: see the Known limitations, \
-                 https://walle-io.github.io/walle/limitations/#postgres-sources"
-            );
-        }
-        let (kept, Some((position, keys))) = (replay.kept, replay.state) else {
-            // Every change was already appended: nothing to write.
-            self.observe(AppendPhase::Encode, &mut clock);
-            tx.commit().await.map_err(backend)?;
-            self.observe(AppendPhase::Commit, &mut clock);
-            return Ok(OffsetRange {
-                start: offset(head),
-                end: offset(head),
-            });
-        };
-
-        let start = head;
-        let end = head + kept.len() as i64;
-        let payload = serde_json::to_vec(&kept).map_err(backend)?;
-        // `octet_length(payload)`, which the backfill of migration 0015 summed.
-        let length = i64::try_from(payload.len()).map_err(backend)?;
-        self.observe(AppendPhase::Encode, &mut clock);
-        sqlx::query(
-            "UPDATE walle.log_heads SET next_offset = $2, next_byte = $3 WHERE partition = $1",
-        )
-        .bind(p)
-        .bind(end)
-        .bind(next_byte + length)
-        .execute(&mut *tx)
-        .await
-        .map_err(backend)?;
-        sqlx::query(
-            "INSERT INTO walle.log_batches (partition, start_offset, end_offset, payload, start_byte) \
-             VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(p)
-        .bind(start)
-        .bind(end)
-        .bind(payload)
-        .bind(next_byte)
-        .execute(&mut *tx)
-        .await
-        .map_err(backend)?;
-        sqlx::query(
-            "INSERT INTO walle.writer_positions (writer, partition, position, keys) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (writer, partition) \
-             DO UPDATE SET position = EXCLUDED.position, keys = EXCLUDED.keys",
-        )
-        .bind(&lease.writer)
-        .bind(p)
-        .bind(position)
-        .bind(keys)
-        .execute(&mut *tx)
-        .await
-        .map_err(backend)?;
-        self.observe(AppendPhase::Write, &mut clock);
-        tx.commit().await.map_err(backend)?;
-        self.observe(AppendPhase::Commit, &mut clock);
-        self.wake(partition);
-
-        Ok(OffsetRange {
-            start: offset(start),
-            end: offset(end),
-        })
-    }
-
-    async fn read(
-        &self,
-        partition: u32,
-        from: Offset,
-        max: usize,
-    ) -> Result<Vec<LogEntry>, LogError> {
-        let p = self.check(partition)?;
-        let from_param = offset_param(from);
-        let max_param = i64::try_from(max).unwrap_or(i64::MAX);
-        let upper = from_param.saturating_add(max_param);
-        // One statement: the head and the rows come from one snapshot, so there is no second round
-        // trip and no window in which the head moves between them. `head` is one row; the batches
-        // are joined only when there is something to read (`from < head`, `max > 0`), so an empty
-        // read yields the head alone (`start_offset` and `payload` NULL) and `from > head` is told
-        // apart by the head column.
-        // Batches overlapping [from, from + max): the one containing `from` (the last starting at
-        // or before it) onwards, so the primary key bounds the scan on both sides.
-        let rows: Vec<(i64, Option<i64>, Option<Vec<u8>>)> = sqlx::query_as(
-            "WITH head AS (SELECT next_offset FROM walle.log_heads WHERE partition = $1) \
-             SELECT head.next_offset, b.start_offset, b.payload \
-             FROM head LEFT JOIN LATERAL ( \
-                 SELECT start_offset, payload FROM walle.log_batches \
-                 WHERE partition = $1 \
-                   AND start_offset >= COALESCE( \
-                       (SELECT start_offset FROM walle.log_batches \
-                        WHERE partition = $1 AND start_offset <= $2 \
-                        ORDER BY start_offset DESC LIMIT 1), 0) \
-                   AND start_offset < $3 \
-                   AND end_offset > $2 \
-             ) b ON $2 < head.next_offset AND $4 > 0 \
-             ORDER BY b.start_offset",
-        )
-        .bind(p)
-        .bind(from_param)
-        .bind(upper)
-        .bind(max_param)
-        .fetch_all(&self.read_pool)
-        .await
-        .map_err(backend)?;
-        let Some(&(end, _, _)) = rows.first() else {
-            return Err(LogError::Backend(
-                format!("partition {partition} has no log head").into(),
-            ));
-        };
-        if from_param > end {
-            return Err(LogError::OffsetOutOfRange {
-                partition,
-                offset: from.0,
-            });
-        }
-        if from_param < end && max > 0 {
-            // Below the head, batches form a gap-free range from the log start (module docs,
-            // "Retention"), so the one containing `from` is returned unless it was trimmed.
-            match rows.first() {
-                Some(&(_, Some(first), _)) if first <= from_param => {}
-                Some(&(_, Some(first), _)) => return Err(truncated(partition, from, first)),
-                // No retained batch starts below `from + max`: ask the log start, which the trim
-                // that deleted the batch containing `from` moved above it (or a later one did).
-                _ => {
-                    let start: i64 = sqlx::query_scalar(
-                        "SELECT start_offset FROM walle.log_starts WHERE partition = $1",
-                    )
-                    .bind(p)
-                    .fetch_one(&self.read_pool)
-                    .await
-                    .map_err(backend)?;
-                    return Err(truncated(partition, from, start));
-                }
-            }
-        }
-
-        let mut entries = Vec::new();
-        for (start, payload) in rows
-            .into_iter()
-            .filter_map(|(_, start, payload)| Some((start?, payload?)))
-        {
-            let changes: Vec<Change> = serde_json::from_slice(&payload).map_err(backend)?;
-            for (i, change) in changes.into_iter().enumerate() {
-                let at = Offset(start as u64 + i as u64);
-                if at < from {
-                    continue;
-                }
-                if entries.len() == max {
-                    return Ok(entries);
-                }
-                entries.push(LogEntry { offset: at, change });
-            }
-        }
-        Ok(entries)
-    }
-
-    async fn end(&self, partition: u32) -> Result<Offset, LogError> {
-        let p = self.check(partition)?;
-        Ok(offset(self.head(p).await?))
-    }
-
-    async fn wait_for(
-        &self,
-        partition: u32,
-        after: Offset,
-        timeout: Duration,
-    ) -> Result<bool, LogError> {
-        let p = self.check(partition)?;
-        let deadline = Instant::now() + timeout;
-        // Register before the first check so a notification between check and await is not
-        // missed.
-        let notified = self.wakeups[partition as usize].notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if offset(self.head(p).await?) > after {
-            return Ok(true);
-        }
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(false);
-            }
-            // A wakeup (an append in this process, or a NOTIFY from another) means data was
-            // committed, so it is reported without asking the head again. It can be spurious for
-            // this `after` (another reader consumed it first, a coalesced NOTIFY, or the echo of
-            // this process's own NOTIFY arriving after its direct wakeup): the caller then reads
-            // an empty batch and waits again. The fallback poll has no wakeup behind
-            // it, so it checks the head.
-            if tokio::time::timeout((deadline - now).min(FALLBACK_POLL), notified.as_mut())
-                .await
-                .is_ok()
-            {
-                return Ok(true);
-            }
-            // Re-registered before the check, as above.
-            notified.set(self.wakeups[partition as usize].notified());
-            notified.as_mut().enable();
-            if offset(self.head(p).await?) > after {
-                return Ok(true);
-            }
-        }
-    }
-
-    async fn commit(
-        &self,
-        group: &ConsumerGroup,
-        lease: &ConsumerLease,
-        partition: u32,
-        next: Offset,
-    ) -> Result<(), LogError> {
-        let p = self.check(partition)?;
-        let epoch = epoch_param(lease.epoch)?;
-        let next_param = offset_param(next);
-        loop {
-            // One statement enforces every rule; the epoch is recorded only if the commit applies.
-            // ON CONFLICT checks the latest committed row version (and locks it), so concurrent
-            // commits cannot slip a stale epoch or a regression past each other.
-            let applied: Option<i32> = sqlx::query_scalar(
-                "WITH head AS (SELECT next_offset FROM walle.log_heads WHERE partition = $2) \
-                 INSERT INTO walle.consumer_offsets AS c (grp, partition, next_offset, epoch, member) \
-                 SELECT $1, $2, $3, $4, $5 FROM head WHERE $3 <= head.next_offset \
-                 ON CONFLICT (grp, partition) DO UPDATE \
-                   SET next_offset = EXCLUDED.next_offset, epoch = EXCLUDED.epoch, member = EXCLUDED.member \
-                   WHERE c.epoch <= EXCLUDED.epoch AND c.next_offset <= EXCLUDED.next_offset \
-                 RETURNING 1",
-            )
-            .bind(&group.0)
-            .bind(p)
-            .bind(next_param)
-            .bind(epoch)
-            .bind(&lease.member)
-            .fetch_optional(&self.read_pool)
-            .await
-            .map_err(backend)?;
-            if applied.is_some() {
-                return Ok(());
-            }
-
-            // Rejected: find out why, in the trait's documented order. Epochs and committed
-            // offsets only grow, so a fencing or regression reason seen here is still true. If no
-            // reason holds any more, the log grew past `next` since the attempt: try again.
-            let (end, current, committed): (i64, Option<i64>, Option<i64>) = sqlx::query_as(
-                "SELECT (SELECT next_offset FROM walle.log_heads WHERE partition = $2), \
-                        c.epoch, c.next_offset \
-                 FROM (SELECT 1) AS one \
-                 LEFT JOIN walle.consumer_offsets AS c ON c.grp = $1 AND c.partition = $2",
-            )
-            .bind(&group.0)
-            .bind(p)
-            .fetch_one(&self.read_pool)
-            .await
-            .map_err(backend)?;
-            if let Some(current) = current
-                && epoch < current
-            {
-                return Err(LogError::ConsumerFenced {
-                    group: group.0.clone(),
-                    partition,
-                    member: lease.member.clone(),
-                    epoch: lease.epoch,
-                    current: current as u64,
-                });
-            }
-            if let Some(committed) = committed
-                && next_param < committed
-            {
-                return Err(LogError::CommitRegression {
-                    group: group.0.clone(),
-                    partition,
-                    committed: committed as u64,
-                    next: next.0,
-                });
-            }
-            if next_param > end {
-                return Err(LogError::OffsetOutOfRange {
-                    partition,
-                    offset: next.0,
-                });
-            }
-        }
-    }
-
-    async fn committed(
-        &self,
-        group: &ConsumerGroup,
-        partition: u32,
-    ) -> Result<Option<Offset>, LogError> {
-        let p = self.check(partition)?;
-        let committed: Option<i64> = sqlx::query_scalar(
-            "SELECT next_offset FROM walle.consumer_offsets WHERE grp = $1 AND partition = $2",
-        )
-        .bind(&group.0)
-        .bind(p)
-        .fetch_optional(&self.read_pool)
-        .await
-        .map_err(backend)?;
-        Ok(committed.map(offset))
-    }
-
-    async fn join(
-        &self,
-        group: &ConsumerGroup,
-        lease: &ConsumerLease,
-        partition: u32,
-    ) -> Result<Offset, LogError> {
-        let p = self.check(partition)?;
-        let epoch = epoch_param(lease.epoch)?;
-        loop {
-            // A fresh group is committed at the log start, read `FOR SHARE` so a trim moving it
-            // (which holds the row `FOR UPDATE`) either commits first, and this sees its new
-            // start, or waits for this insert to commit, and then counts the group (module docs,
-            // "Retention"). An existing row is left as it is.
-            let inserted = sqlx::query(
-                "INSERT INTO walle.consumer_offsets (grp, partition, next_offset, epoch, member) \
-                 SELECT $1, $2, s.start_offset, $3, $4 FROM walle.log_starts s \
-                 WHERE s.partition = $2 FOR SHARE \
-                 ON CONFLICT (grp, partition) DO NOTHING",
-            )
-            .bind(&group.0)
-            .bind(p)
-            .bind(epoch)
-            .bind(&lease.member)
-            .execute(&self.read_pool)
-            .await
-            .map_err(backend)?
-            .rows_affected();
-            let stored: Option<(i64, i64)> = sqlx::query_as(
-                "SELECT next_offset, epoch FROM walle.consumer_offsets \
-                 WHERE grp = $1 AND partition = $2",
-            )
-            .bind(&group.0)
-            .bind(p)
-            .fetch_optional(&self.read_pool)
-            .await
-            .map_err(backend)?;
-            match stored {
-                Some((_, current)) if epoch < current => {
-                    return Err(LogError::ConsumerFenced {
-                        group: group.0.clone(),
-                        partition,
-                        member: lease.member.clone(),
-                        epoch: lease.epoch,
-                        current: current as u64,
-                    });
-                }
-                Some((next, _)) => return Ok(offset(next)),
-                // Nothing inserted and nothing stored: without a log start the insert selects
-                // nothing, and retrying would loop forever.
-                None if inserted == 0 && !self.has_log_start(p).await? => {
-                    return Err(LogError::Backend(
-                        format!("partition {partition} has no log start").into(),
-                    ));
-                }
-                // The group was forgotten between the two statements: join it afresh.
-                None => {}
-            }
-        }
-    }
-
-    async fn claim(
-        &self,
-        group: &ConsumerGroup,
-        lease: &ConsumerLease,
-        partition: u32,
-    ) -> Result<Offset, LogError> {
-        let p = self.check(partition)?;
-        let epoch = epoch_param(lease.epoch)?;
-        loop {
-            // `join`'s statement (a fresh group is committed at the log start, read `FOR SHARE`
-            // against trims), and on an existing row the epoch and member are recorded unless
-            // the stored epoch is higher. The conflicting row is locked either way (module docs,
-            // "Lock order"). The offset is never changed.
-            let recorded = sqlx::query(
-                "INSERT INTO walle.consumer_offsets (grp, partition, next_offset, epoch, member) \
-                 SELECT $1, $2, s.start_offset, $3, $4 FROM walle.log_starts s \
-                 WHERE s.partition = $2 FOR SHARE \
-                 ON CONFLICT (grp, partition) DO UPDATE \
-                   SET epoch = excluded.epoch, member = excluded.member \
-                   WHERE consumer_offsets.epoch <= excluded.epoch",
-            )
-            .bind(&group.0)
-            .bind(p)
-            .bind(epoch)
-            .bind(&lease.member)
-            .execute(&self.read_pool)
-            .await
-            .map_err(backend)?
-            .rows_affected();
-            let stored: Option<(i64, i64)> = sqlx::query_as(
-                "SELECT next_offset, epoch FROM walle.consumer_offsets \
-                 WHERE grp = $1 AND partition = $2",
-            )
-            .bind(&group.0)
-            .bind(p)
-            .fetch_optional(&self.read_pool)
-            .await
-            .map_err(backend)?;
-            match stored {
-                // Epochs only grow: refused, or a newer claim committed since.
-                Some((_, current)) if epoch < current => {
-                    return Err(LogError::ConsumerFenced {
-                        group: group.0.clone(),
-                        partition,
-                        member: lease.member.clone(),
-                        epoch: lease.epoch,
-                        current: current as u64,
-                    });
-                }
-                // Recorded; an operator's forget-group between the two statements can only have
-                // deleted the row, which the read would have shown as `None`.
-                Some((next, _)) if recorded > 0 => return Ok(offset(next)),
-                // Nothing recorded and not fenced: without a log start the insert selects
-                // nothing (so its conflict never fires), and retrying would loop forever.
-                _ if recorded == 0 && !self.has_log_start(p).await? => {
-                    return Err(LogError::Backend(
-                        format!("partition {partition} has no log start").into(),
-                    ));
-                }
-                // The row changed between the two statements (the group was forgotten, and
-                // perhaps joined again): claim afresh.
-                _ => {}
-            }
-        }
-    }
-
-    async fn floor(
-        &self,
-        group: &ConsumerGroup,
-        partition: u32,
-    ) -> Result<Option<Floor>, LogError> {
-        let p = self.check(partition)?;
-        let floor: Option<(i64, String)> = sqlx::query_as(
-            "SELECT floor_offset, reason FROM walle.log_floors WHERE grp = $1 AND partition = $2",
-        )
-        .bind(&group.0)
-        .bind(p)
-        .fetch_optional(&self.read_pool)
-        .await
-        .map_err(backend)?;
-        floor
-            .map(|(floor, reason)| {
-                let reason = LimitKind::parse(&reason).ok_or_else(|| {
-                    LogError::Backend(format!("log_floors has an unknown reason {reason:?}").into())
-                })?;
-                Ok(Floor {
-                    offset: offset(floor),
-                    reason,
-                })
-            })
-            .transpose()
-    }
 }
 
 #[cfg(test)]
@@ -1503,7 +1006,7 @@ mod tests {
         assert_eq!(parse_partitions("7"), vec![7]);
         assert_eq!(parse_partitions("3,7,12"), vec![3, 7, 12]);
         assert_eq!(parse_partitions("x,4"), vec![4]);
-        assert_eq!(parse_partitions(""), Vec::<usize>::new());
+        assert_eq!(parse_partitions(""), Vec::<u32>::new());
         assert_eq!(parse_partitions("1,,-2,2"), vec![1, 2]);
     }
 
@@ -1532,11 +1035,7 @@ mod tests {
         let payloads = notify_payloads(&many);
         assert!(payloads.len() > 1, "{} payloads", payloads.len());
         assert!(payloads.iter().all(|p| p.len() < MAX_NOTIFY_PAYLOAD));
-        let sent: Vec<u32> = payloads
-            .iter()
-            .flat_map(|p| parse_partitions(p))
-            .map(|p| p as u32)
-            .collect();
+        let sent: Vec<u32> = payloads.iter().flat_map(|p| parse_partitions(p)).collect();
         assert_eq!(sent, many.into_iter().collect::<Vec<_>>());
     }
 }

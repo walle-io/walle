@@ -68,6 +68,7 @@ bytes.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 walle-sink-kafka = { workspace = true, features = ["testing"] }
 walle-sink-nats = { workspace = true, features = ["testing"] }
+walle-log-sql = { workspace = true, features = ["testing"] }
 walle-telemetry = { workspace = true, features = ["testing"] }
 walle-testkit = { workspace = true, features = ["pg", "kafka", "nats"] }
 wiremock.workspace = true

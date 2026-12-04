@@ -25,7 +25,7 @@ Commands:
   session-key  Print a new `api.session.key` (64 random bytes, base64) alone on stdout, so `WALLE_API_SESSION_KEY=$(walle session-key)` works; needs no config
   migrate      Apply pending system DB migrations (walle's and etl's) and exit 0 when both are current
   check        Validate the config, every pipeline's transform and sink; exit 1 on any failure
-  describe     Show what the config would run: sources, pipelines and, with `--connect`, the published tables each pipeline selects. Passwords and sink configs are never printed
+  describe     Show what the config would run: sources (each with its log namespace), pipelines and, with `--connect`, the published tables each pipeline selects. Passwords and sink configs are never printed
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -362,7 +362,7 @@ Show what the internal log holds, or forget a removed pipeline's consumer group
 Usage: walle log [OPTIONS] <COMMAND>
 
 Commands:
-  status        What the log holds, who blocks appends and which consumer groups are orphaned (the same as `GET /api/v1/log`)
+  status        What the log holds per namespace, who blocks appends and which consumer groups are orphaned (the same as `GET /api/v1/log`)
   forget-group  Forget a consumer group whose pipeline is no longer configured, so retention stops waiting for it. A pipeline that comes back later starts at the log start
   help          Print this message or the help of the given subcommand(s)
 
@@ -395,10 +395,10 @@ Options:
 
 ## `walle log status`
 
-What the log holds, who blocks appends and which consumer groups are orphaned (the same as `GET /api/v1/log`)
+What the log holds per namespace, who blocks appends and which consumer groups are orphaned (the same as `GET /api/v1/log`)
 
 ```text
-What the log holds, who blocks appends and which consumer groups are orphaned (the same as `GET /api/v1/log`)
+What the log holds per namespace, who blocks appends and which consumer groups are orphaned (the same as `GET /api/v1/log`)
 
 Usage: walle log status [OPTIONS]
 
@@ -1117,16 +1117,16 @@ Options:
 
 ## `walle describe`
 
-Show what the config would run: sources, pipelines and, with `--connect`, the published tables each pipeline selects. Passwords and sink configs are never printed
+Show what the config would run: sources (each with its log namespace), pipelines and, with `--connect`, the published tables each pipeline selects. Passwords and sink configs are never printed
 
 ```text
-Show what the config would run: sources, pipelines and, with `--connect`, the published tables each pipeline selects. Passwords and sink configs are never printed
+Show what the config would run: sources (each with its log namespace), pipelines and, with `--connect`, the published tables each pipeline selects. Passwords and sink configs are never printed
 
 Usage: walle describe [OPTIONS]
 
 Options:
       --connect
-          Also read each source's published tables (read-only)
+          Also read each source's published tables and, from the system DB, its log namespace's physical partitions (read-only)
 
       --config <CONFIG>
           Path to the YAML config file

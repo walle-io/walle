@@ -1660,7 +1660,7 @@ fn assert_fenced<T: std::fmt::Debug>(
 /// A park whose fence epoch is below the one the log recorded for its partition (here by a
 /// claim) is `Fenced` and stores nothing. An equal or higher epoch parks, and so does a fence
 /// on a partition with no recorded epoch.
-pub async fn fenced_park_is_rejected_and_writes_nothing<L: LogStore, S: ParkingStore>(
+pub async fn fenced_park_is_rejected_and_writes_nothing<L: LogStore + ?Sized, S: ParkingStore>(
     make: impl AsyncFn() -> (Arc<L>, S),
 ) {
     let (log, store) = make().await;
@@ -1695,7 +1695,10 @@ pub async fn fenced_park_is_rejected_and_writes_nothing<L: LogStore, S: ParkingS
 }
 
 /// Every other owner-fenced write is `Fenced` under a stale fence and changes nothing.
-pub async fn fenced_writes_are_rejected_and_change_nothing<L: LogStore, S: ParkingStore>(
+pub async fn fenced_writes_are_rejected_and_change_nothing<
+    L: LogStore + ?Sized,
+    S: ParkingStore,
+>(
     make: impl AsyncFn() -> (Arc<L>, S),
 ) {
     let (log, store) = make().await;
@@ -1788,7 +1791,7 @@ pub async fn fenced_writes_are_rejected_and_change_nothing<L: LogStore, S: Parki
 }
 
 /// A redelivery record under a stale fence is `Fenced` and records nothing.
-pub async fn fenced_redelivery_begin_is_rejected<L: LogStore, S: ParkingStore>(
+pub async fn fenced_redelivery_begin_is_rejected<L: LogStore + ?Sized, S: ParkingStore>(
     make: impl AsyncFn() -> (Arc<L>, S),
 ) {
     let (log, store) = make().await;
@@ -1822,7 +1825,7 @@ pub async fn fenced_redelivery_begin_is_rejected<L: LogStore, S: ParkingStore>(
 }
 
 /// Operator calls pass no fence and work whatever epoch the log recorded.
-pub async fn unfenced_operator_calls_still_work<L: LogStore, S: ParkingStore>(
+pub async fn unfenced_operator_calls_still_work<L: LogStore + ?Sized, S: ParkingStore>(
     make: impl AsyncFn() -> (Arc<L>, S),
 ) {
     let (log, store) = make().await;
@@ -1894,7 +1897,7 @@ pub async fn unfenced_operator_calls_still_work<L: LogStore, S: ParkingStore>(
 /// D14: owner A (epoch 5) parks; B takes the partition over and claims it with epoch 6, before
 /// it commits anything; A, stalled past its local checks, then parks a newer offset: `Fenced`,
 /// nothing stored. B's park of that offset succeeds.
-pub async fn stale_park_after_takeover_is_fenced<L: LogStore, S: ParkingStore>(
+pub async fn stale_park_after_takeover_is_fenced<L: LogStore + ?Sized, S: ParkingStore>(
     make: impl AsyncFn() -> (Arc<L>, S),
 ) {
     let (log, store) = make().await;
@@ -1923,7 +1926,9 @@ pub async fn stale_park_after_takeover_is_fenced<L: LogStore, S: ParkingStore>(
 }
 
 /// Run every owner-fencing check.
-pub async fn run_fenced<L: LogStore, S: ParkingStore>(make: impl AsyncFn() -> (Arc<L>, S)) {
+pub async fn run_fenced<L: LogStore + ?Sized, S: ParkingStore>(
+    make: impl AsyncFn() -> (Arc<L>, S),
+) {
     fenced_park_is_rejected_and_writes_nothing(&make).await;
     fenced_writes_are_rejected_and_change_nothing(&make).await;
     fenced_redelivery_begin_is_rejected(&make).await;

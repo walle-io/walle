@@ -23,18 +23,18 @@ The internal log: partitions, retention and default backlog limits.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `log.backlog` | object |  | The default backlog limits of every consumer group, configured or orphaned. |
+| `log.backlog` | object |  | The default backlog limits of every consumer group, configured or orphaned, and of a source's namespace no pipeline reads. |
 | `log.orphan_grace` | string or null | `1d` | Forget a consumer group whose pipeline no running instance has, after this (1m to 365d); `null`: never. A humantime duration, e.g. `30s`. |
-| `log.partitions` | integer | `16` | Partitions of the log; greater than 0. |
+| `log.partitions` | integer | `16` | Partitions of each source's log namespace; greater than 0. Fixed when the log is created: a start with another count fails. |
 | `log.retention` | object |  | How the janitor trims the log. |
 
 ### `log.backlog`
 
-The default backlog limits of every consumer group, configured or orphaned.
+The default backlog limits of every consumer group, configured or orphaned, and of a source's namespace no pipeline reads.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `log.backlog.discard` | string | `block` | What a backlog at a limit does: `block` stops every reader, `old` drops the oldest batches. walle never discards new changes. Values: `block` (Stop every reader until the backlog is under its limits), `old` (Raise the group's floors past its oldest batches). |
+| `log.backlog.discard` | string | `block` | What a backlog at a limit does: `block` stops the pipeline's source's reader, `old` drops the oldest batches. walle never discards new changes. Values: `block` (Stop the pipeline's source's reader until the backlog is under its limits), `old` (Raise the group's floors past its oldest batches). |
 | `log.backlog.max_age` | string or null | `null` | Oldest change in a backlog, above 0. `null`: no limit. A humantime duration, e.g. `30s`. |
 | `log.backlog.max_bytes` | string or integer or null | `10GiB` | Most bytes in a backlog, at least 1MiB. `null`: no limit. A byte size, e.g. `512MiB`. |
 | `log.backlog.max_messages` | integer or null | `null` | Most changes in a backlog, at least 1. `null`: no limit. |
@@ -113,7 +113,7 @@ Overrides of `log.backlog` for this pipeline, field by field.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `pipelines[].backlog.discard` | string |  | `log.backlog.discard` for this pipeline: `block` or `old`. Values: `block` (Stop every reader until the backlog is under its limits), `old` (Raise the group's floors past its oldest batches). |
+| `pipelines[].backlog.discard` | string |  | `log.backlog.discard` for this pipeline: `block` or `old`. Values: `block` (Stop the pipeline's source's reader until the backlog is under its limits), `old` (Raise the group's floors past its oldest batches). |
 | `pipelines[].backlog.max_age` | string or null |  | `log.backlog.max_age` for this pipeline; `null`: no limit. A humantime duration, e.g. `30s`. |
 | `pipelines[].backlog.max_bytes` | string or integer or null |  | `log.backlog.max_bytes` for this pipeline; `null`: no limit. A byte size, e.g. `512MiB`. |
 | `pipelines[].backlog.max_messages` | integer or null |  | `log.backlog.max_messages` for this pipeline; `null`: no limit. |
@@ -368,7 +368,7 @@ Connection pool sizes for the system DB. Omitted: sized from `log.partitions`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `system_db_pool.api` | integer or null | `null` | The management API's queries, its heartbeat, rate sampler and audit writes, and one tail reader per partition. Omitted: `log.partitions + 4`. |
+| `system_db_pool.api` | integer or null | `null` | The management API's queries, its heartbeat, rate sampler and audit writes, and one tail reader per partition of each source being tailed. Omitted: `log.partitions + 4`. |
 | `system_db_pool.reader` | integer or null | `null` | Appends and schema registration. Omitted: `log.partitions + 4` (measured: 10 connections were slower at 16 partitions, 32 not faster). |
 | `system_db_pool.worker` | integer or null | `null` | Reads, commits, parking, schema lookups and the gauge sampler. Omitted: `log.partitions + 8` (measured, see `reader`). |
 

@@ -15,6 +15,15 @@
 //! left out of the block state whatever its backlog. It still holds retention until it is
 //! forgotten, and is reported, warned about and measured like any group.
 //!
+//! **`block` per source** (decision N7): a group over a `discard: block` limit holds only its
+//! own source's reader, judged on the namespace part of its backlog (the shared remainder never
+//! blocks). The block state is a [`BlockMap`] of the sources held.
+//!
+//! **Unconsumed namespaces** (decision N8): a namespace no group reads is measured from its log
+//! start against the default `log.backlog`. Under `block` its source's reader waits at the
+//! limit; under `discard: old` the janitor trims it from the front to the limit and records a
+//! discard with an empty pipeline and the namespace.
+//!
 //! **Fail closed.** A failing store logs a WARN (at most once a minute) and ends the tick: the
 //! last block state stays published, so a blocked reader stays blocked while usage cannot be
 //! read. The janitor owns the block state's sender for the life of the process; `run` treats
@@ -29,12 +38,14 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use walle_core::emit::Blocked;
+use walle_core::SourceId;
+use walle_core::emit::{BlockMap, Blocked};
 use walle_core::instances::{InstanceRegistry, LogSummary, is_stale};
-use walle_core::log::{LogError, Offset};
+use walle_core::log::{LogError, Offset, SHARED_NAMESPACE};
 use walle_core::retention::{
-    BacklogDiscard, BacklogLimits, BacklogState, ForgetBy, LimitKind, LogRetention, LogUsage,
-    evaluate_backlogs, plan_discards,
+    BacklogDiscard, BacklogLimits, BacklogState, Discard, DiscardKind, ForgetBy, LimitKind,
+    LogRetention, LogUsage, block_map, evaluate_backlogs, evaluate_unconsumed, plan_discards,
+    unconsumed_usage,
 };
 use walle_telemetry::LogMetrics;
 
@@ -47,7 +58,9 @@ const BLOCK_WARN_EVERY: Duration = Duration::from_secs(60);
 /// How often each orphaned group is logged again (D4).
 const ORPHAN_WARN_EVERY: Duration = Duration::from_secs(600);
 
-/// The limits of a consumer group's backlog, by group id ([`Config::backlog_limits`]).
+/// The limits of a consumer group's backlog, by group id ([`Config::backlog_limits`]). The
+/// empty id, which no pipeline has, gives the default `log.backlog` that unconsumed namespaces
+/// are held to (decision N8).
 pub type Limits = Arc<dyn Fn(&str) -> BacklogLimits + Send + Sync>;
 
 /// How a janitor runs.
@@ -66,6 +79,9 @@ pub struct JanitorSettings {
     pub orphan_grace: Option<Duration>,
     /// The pipeline ids of this process's config.
     pub configured: BTreeSet<String>,
+    /// The source of each pipeline of this process's config ([`Config::pipeline_sources`]): the
+    /// source a block of its group holds. Any other group holds the namespace its rows record.
+    pub pipeline_sources: BTreeMap<String, SourceId>,
     /// The sources whose readers a block stops in this process (named in its WARN).
     pub sources: Vec<String>,
     /// Where the other instances report their configs' pipelines (D4).
@@ -87,6 +103,7 @@ impl JanitorSettings {
             vacuum_every: retention.vacuum_every,
             orphan_grace: config.log.orphan_grace,
             configured: config.pipelines.iter().map(|p| p.id.clone()).collect(),
+            pipeline_sources: config.pipeline_sources(),
             sources,
             registry,
         }
@@ -111,7 +128,13 @@ pub struct JanitorReport {
     pub usage: Option<LogUsage>,
     /// Every consumer group against its limits, by group.
     pub backlogs: Vec<BacklogState>,
-    /// The groups over a `discard: block` limit, if any.
+    /// Every unconsumed namespace (decision N8) against `log.backlog`, as a pseudo-state with
+    /// an empty group, by namespace.
+    pub unconsumed: Vec<BacklogState>,
+    /// The sources `discard: block` holds, with why (decision N7): every source, not only the
+    /// ones this process reads.
+    pub block: BlockMap,
+    /// `block` merged: the groups over a `discard: block` limit and the limits reached, if any.
     pub blocked: Option<Blocked>,
     /// The orphaned groups (D4), by name. On a tick where they cannot be judged (the registry
     /// fails or lists no live instance), the last judged ones still in the log.
@@ -136,12 +159,13 @@ impl JanitorReport {
 }
 
 /// Start a janitor on `log`, until `shutdown` fires. With `block_tx` (reader processes), the
-/// block state is published to it each tick. The returned receiver holds the last report.
+/// block state of the sources in `settings.sources` is published to it each tick (decision
+/// N7): a source maps to why it is held. The returned receiver holds the last report.
 pub fn spawn(
     log: Arc<dyn LogRetention>,
     settings: JanitorSettings,
     limits: Limits,
-    block_tx: Option<watch::Sender<Option<Blocked>>>,
+    block_tx: Option<watch::Sender<BlockMap>>,
     metrics: LogMetrics,
     shutdown: CancellationToken,
 ) -> (JoinHandle<()>, watch::Receiver<JanitorReport>) {
@@ -154,7 +178,11 @@ pub fn spawn(
             block_tx,
             metrics,
             report: JanitorReport::default(),
+            holding: BTreeSet::new(),
             block_warned: None,
+            unplaced_warned: None,
+            discard_warned: HashMap::new(),
+            unconsumed_warned: HashMap::new(),
             orphan_warned: HashMap::new(),
             judged: BTreeMap::new(),
             judged_once: false,
@@ -191,11 +219,20 @@ struct Janitor {
     log: Arc<dyn LogRetention>,
     settings: JanitorSettings,
     limits: Limits,
-    block_tx: Option<watch::Sender<Option<Blocked>>>,
+    block_tx: Option<watch::Sender<BlockMap>>,
     metrics: LogMetrics,
     report: JanitorReport,
+    /// The `(group, source)` pairs that held a source in the last tick (the group empty for
+    /// an unconsumed namespace).
+    holding: BTreeSet<(String, SourceId)>,
     /// When the current block was last logged.
     block_warned: Option<Instant>,
+    /// When a block with no known source was last logged.
+    unplaced_warned: Option<Instant>,
+    /// When each group whose batches could not be listed for `discard: old` was last logged.
+    discard_warned: HashMap<String, Instant>,
+    /// The same for each unconsumed namespace, by namespace.
+    unconsumed_warned: HashMap<String, Instant>,
     /// When each orphan was last logged.
     orphan_warned: HashMap<String, Instant>,
     /// The orphans of the last tick that judged them, with when each was first seen.
@@ -246,34 +283,73 @@ impl Janitor {
     async fn try_tick(&mut self) -> Result<(), LogError> {
         let mut usage = self.log.usage().await?;
         let orphans = self.orphans(&mut usage).await?;
-        let backlogs = evaluate_backlogs(&usage, &*self.limits);
+        let sources = &self.settings.pipeline_sources;
+        let backlogs =
+            evaluate_backlogs(&usage, &*self.limits, &|group| sources.get(group).cloned());
+        let unconsumed = evaluate_unconsumed(&usage, &(self.limits)(""));
         self.warn_orphans(&usage, &orphans, &backlogs);
         let orphans: BTreeSet<String> = orphans.into_keys().collect();
-        let blocked = if self.judged_once {
-            blocked_by(&backlogs, &orphans)
+        // Groups that never block: the orphans, or before they are first judged, every group
+        // not in this config.
+        let exempt: BTreeSet<String> = if self.judged_once {
+            orphans.clone()
         } else {
-            let unconfigured: BTreeSet<String> = usage
+            usage
                 .groups
                 .iter()
                 .filter(|g| !self.settings.configured.contains(&g.group))
                 .map(|g| g.group.clone())
-                .collect();
-            blocked_by(&backlogs, &unconfigured)
+                .collect()
         };
-        self.publish_block(blocked.as_ref(), &backlogs, &orphans);
+        let states: Vec<BacklogState> = backlogs.iter().chain(&unconsumed).cloned().collect();
+        let mut block = block_map(&states, &exempt);
+        if let Some(unplaced) = unplaced(&states, &exempt) {
+            self.warn_unplaced(&unplaced);
+            for source in &self.settings.sources {
+                let held = block
+                    .entry(SourceId::from(source.as_str()))
+                    .or_insert_with(|| Blocked {
+                        pipelines: Vec::new(),
+                        reasons: Vec::new(),
+                    });
+                *held = Blocked::merge([&*held, &unplaced]).unwrap_or_else(|| unplaced.clone());
+            }
+        }
+        self.publish_block(&block, &states, &orphans);
         self.metrics
             .retention
-            .publish(&usage, &backlogs, orphans.len());
+            .publish(&usage, &backlogs, &block, orphans.len());
         self.report = JanitorReport {
             usage: Some(usage.clone()),
             backlogs: backlogs.clone(),
-            blocked,
+            unconsumed: unconsumed.clone(),
+            blocked: Blocked::merge(block.values()),
+            block,
             orphans: orphans.into_iter().collect(),
         };
         self.discard_old(&usage, &backlogs).await?;
-        self.trim(&usage).await?;
+        let bounds = self.unconsumed_bounds(&usage, &unconsumed).await?;
+        self.trim(&usage, &bounds).await?;
         self.vacuum().await;
         Ok(())
+    }
+
+    /// Log, at most every [`BLOCK_WARN_EVERY`], groups over a `discard: block` limit whose
+    /// source is unknown; they hold every reader of this process (fail closed).
+    fn warn_unplaced(&mut self, unplaced: &Blocked) {
+        if self
+            .unplaced_warned
+            .is_some_and(|last| last.elapsed() < BLOCK_WARN_EVERY)
+        {
+            return;
+        }
+        tracing::warn!(
+            pipelines = %unplaced.pipelines.join(", "),
+            sources_stopped = %self.settings.sources.join(", "),
+            "consumer groups over a discard: block limit read no known source (no pipeline \
+             of this config, and no namespace recorded yet): every reader of this process waits"
+        );
+        self.unplaced_warned = Some(Instant::now());
     }
 
     /// Judge, mark and forget orphaned groups (D4). Forgotten groups are removed from `usage`;
@@ -394,82 +470,115 @@ impl Janitor {
             .retain(|group, _| orphans.contains_key(group));
     }
 
-    /// Publish `blocked` to the readers, and log when a pipeline starts or stops blocking and
-    /// every [`BLOCK_WARN_EVERY`] while any does.
+    /// Publish the block state of this process's sources to its readers, and log when a source
+    /// starts or stops being held and every [`BLOCK_WARN_EVERY`] while any is, naming it.
     fn publish_block(
         &mut self,
-        blocked: Option<&Blocked>,
-        backlogs: &[BacklogState],
+        block: &BlockMap,
+        states: &[BacklogState],
         orphans: &BTreeSet<String>,
     ) {
         if let Some(tx) = &self.block_tx {
+            let map: BlockMap = block
+                .iter()
+                .filter(|(source, _)| self.settings.sources.contains(&source.0))
+                .map(|(source, b)| (source.clone(), b.clone()))
+                .collect();
             tx.send_if_modified(|current| {
-                let changed = current.as_ref() != blocked;
+                let changed = *current != map;
                 if changed {
-                    *current = blocked.cloned();
+                    *current = map;
                 }
                 changed
             });
         }
-        let before: BTreeSet<&str> = self
-            .report
-            .blocked
+        let now: BTreeSet<(String, SourceId)> = block
             .iter()
-            .flat_map(|b| b.pipelines.iter().map(String::as_str))
+            .flat_map(|(source, b)| {
+                let groups: Vec<String> = if b.pipelines.is_empty() {
+                    vec![String::new()]
+                } else {
+                    b.pipelines.clone()
+                };
+                groups.into_iter().map(|g| (g, source.clone()))
+            })
             .collect();
-        let now: BTreeSet<&str> = blocked
-            .iter()
-            .flat_map(|b| b.pipelines.iter().map(String::as_str))
-            .collect();
-        let sources = self.settings.sources.join(", ");
+        let repeat = self
+            .block_warned
+            .is_none_or(|last| last.elapsed() >= BLOCK_WARN_EVERY);
         let mut warned = false;
-        for state in backlogs.iter().filter(|s| now.contains(s.group.as_str())) {
-            let starts = !before.contains(state.group.as_str());
-            let repeat = self
-                .block_warned
-                .is_none_or(|last| last.elapsed() >= BLOCK_WARN_EVERY);
+        for (group, source) in &now {
+            let starts = !self.holding.contains(&(group.clone(), source.clone()));
             if !starts && !repeat {
                 continue;
             }
-            let limits = (self.limits)(&state.group);
-            let reached = reached(state, &limits);
-            if starts {
-                tracing::warn!(
-                    pipeline = %state.group,
+            let Some(state) = states
+                .iter()
+                .find(|s| s.group == *group && s.source.as_ref() == Some(source))
+            else {
+                continue;
+            };
+            let reached = reached_block(state, &(self.limits)(group));
+            match (group.is_empty(), starts) {
+                (true, true) => tracing::warn!(
+                    source = %source,
                     reached,
-                    sources_stopped = %sources,
-                    "pipeline's backlog reached a discard: block limit: every reader waits until \
-                     it is under its limits"
-                );
-            } else {
-                tracing::warn!(
-                    pipeline = %state.group,
+                    "source {source}'s namespace has no pipeline reading it and reached \
+                     log.backlog's discard: block limit: its reader waits until a pipeline \
+                     reads it"
+                ),
+                (true, false) => tracing::warn!(
+                    source = %source,
                     reached,
-                    sources_stopped = %sources,
-                    "pipeline's backlog still over a discard: block limit: every reader waits"
-                );
+                    "source {source}'s namespace still has no pipeline reading it and is over \
+                     log.backlog's discard: block limit: its reader waits"
+                ),
+                (false, true) => tracing::warn!(
+                    pipeline = %group,
+                    source = %source,
+                    reached,
+                    "pipeline's backlog reached a discard: block limit: source {source}'s \
+                     reader waits until it is under its limits"
+                ),
+                (false, false) => tracing::warn!(
+                    pipeline = %group,
+                    source = %source,
+                    reached,
+                    "pipeline's backlog still over a discard: block limit: source {source}'s \
+                     reader waits"
+                ),
             }
             warned = true;
         }
-        for stopped in before.difference(&now) {
-            if orphans.contains(*stopped) {
+        for (group, source) in self.holding.difference(&now) {
+            if group.is_empty() {
                 tracing::warn!(
-                    pipeline = %stopped,
-                    "pipeline is orphaned (in no running instance's config): it no longer blocks \
-                     the readers, and holds retention until it is forgotten"
+                    source = %source,
+                    "source {source}'s namespace is no longer held: a pipeline reads it, or it \
+                     is under log.backlog's limits"
+                );
+            } else if orphans.contains(group) {
+                tracing::warn!(
+                    pipeline = %group,
+                    source = %source,
+                    "pipeline is orphaned (in no running instance's config): it no longer holds \
+                     source {source}'s reader, and holds retention until it is forgotten"
                 );
             } else {
                 tracing::warn!(
-                    pipeline = %stopped,
-                    "pipeline's backlog is under its discard: block limits again"
+                    pipeline = %group,
+                    source = %source,
+                    "pipeline's backlog is under its discard: block limits again: source \
+                     {source}'s reader resumes"
                 );
             }
         }
-        if blocked.is_none() {
+        if now.is_empty() {
             self.block_warned = None;
         } else if warned {
             self.block_warned = Some(Instant::now());
         }
+        self.holding = now;
     }
 
     /// Raise the floors of every `discard: old` group over a limit (D9).
@@ -490,12 +599,29 @@ impl Janitor {
                 .filter(|g| g.group == state.group && g.entries > 0)
             {
                 let from = g.committed.max(g.floor.unwrap_or(Offset(0)));
-                let batches = self
+                // The group's stream: its namespace's, or the shared partition's while its row
+                // has no namespace (as usage measured it).
+                let namespace = g.namespace.as_deref().unwrap_or(SHARED_NAMESPACE);
+                match self
                     .log
-                    .oldest_batches(g.partition, from, self.settings.batch)
-                    .await?;
-                oldest.insert(g.partition, batches);
+                    .oldest_batches(namespace, g.partition, from, self.settings.batch)
+                    .await
+                {
+                    Ok(batches) => {
+                        oldest.insert(g.partition, batches);
+                    }
+                    // One group's row (an unknown namespace, say) does not stop the others'.
+                    Err(error) => {
+                        self.warn_discard_skipped(&state.group, namespace, &error);
+                        oldest.clear();
+                        break;
+                    }
+                }
             }
+            if oldest.is_empty() {
+                continue;
+            }
+            self.discard_warned.remove(&state.group);
             let raises = plan_discards(state, &limits, usage, &oldest);
             if raises.is_empty() {
                 continue;
@@ -527,28 +653,149 @@ impl Janitor {
         Ok(())
     }
 
-    /// Trim every partition some batch of which every group is past.
-    async fn trim(&mut self, usage: &LogUsage) -> Result<(), LogError> {
+    /// Log, at most every [`ERROR_WARN_EVERY`] per group, that `group`'s batches could not be
+    /// listed, so `discard: old` skips it this tick.
+    fn warn_discard_skipped(&mut self, group: &str, namespace: &str, error: &LogError) {
+        if self
+            .discard_warned
+            .get(group)
+            .is_some_and(|last| last.elapsed() < ERROR_WARN_EVERY)
+        {
+            return;
+        }
+        tracing::warn!(
+            pipeline = %group,
+            namespace,
+            %error,
+            "discard: old cannot list the pipeline's oldest batches; its floors are not raised \
+             this tick, the other pipelines' are"
+        );
+        self.discard_warned.insert(group.to_owned(), Instant::now());
+    }
+
+    /// Log, at most every [`ERROR_WARN_EVERY`] per namespace, that `source`'s unconsumed
+    /// namespace's batches could not be listed, so it is not trimmed this tick.
+    fn warn_unconsumed_skipped(&mut self, source: &SourceId, error: &LogError) {
+        if self
+            .unconsumed_warned
+            .get(&source.0)
+            .is_some_and(|last| last.elapsed() < ERROR_WARN_EVERY)
+        {
+            return;
+        }
+        tracing::warn!(
+            source = %source,
+            %error,
+            "discard: old cannot list the oldest batches of source {source}'s namespace, which \
+             no pipeline reads; it is not trimmed this tick, the rest of the log is"
+        );
+        self.unconsumed_warned
+            .insert(source.0.clone(), Instant::now());
+    }
+
+    /// Where to trim each partition of an unconsumed namespace under `discard: old` (decision
+    /// N8), by physical partition: the end of its oldest batches that bring the namespace under
+    /// `log.backlog`, with the limit reached.
+    async fn unconsumed_bounds(
+        &mut self,
+        usage: &LogUsage,
+        unconsumed: &[BacklogState],
+    ) -> Result<BTreeMap<u32, (Offset, LimitKind)>, LogError> {
+        let limits = (self.limits)("");
+        let mut bounds = BTreeMap::new();
+        for state in unconsumed
+            .iter()
+            .filter(|s| s.discard == BacklogDiscard::Old && !s.over.is_empty())
+        {
+            let Some(source) = &state.source else {
+                continue;
+            };
+            let pseudo = unconsumed_usage(usage, &source.0);
+            let mut oldest = BTreeMap::new();
+            let mut listed = true;
+            for g in pseudo.groups.iter().filter(|g| g.entries > 0) {
+                match self
+                    .log
+                    .oldest_batches(&source.0, g.partition, g.committed, self.settings.batch)
+                    .await
+                {
+                    Ok(batches) => {
+                        oldest.insert(g.partition, batches);
+                    }
+                    // One namespace does not stall every partition's trims.
+                    Err(error) => {
+                        self.warn_unconsumed_skipped(source, &error);
+                        listed = false;
+                        break;
+                    }
+                }
+            }
+            if !listed {
+                continue;
+            }
+            self.unconsumed_warned.remove(&source.0);
+            for raise in plan_discards(state, &limits, &pseudo, &oldest) {
+                if let Some(p) = pseudo
+                    .partitions
+                    .iter()
+                    .find(|p| p.partition == raise.partition)
+                {
+                    bounds.insert(p.physical, (raise.to, raise.reason));
+                }
+            }
+        }
+        Ok(bounds)
+    }
+
+    /// Trim every physical partition some batch of which every group reading it is past, and
+    /// each unconsumed namespace's partition to its bound in `unconsumed` (recording what it
+    /// gave up).
+    async fn trim(
+        &mut self,
+        usage: &LogUsage,
+        unconsumed: &BTreeMap<u32, (Offset, LimitKind)>,
+    ) -> Result<(), LogError> {
         for p in &usage.partitions {
             // A partition with no group keeps everything; one whose groups all need its start
-            // has nothing to trim.
+            // has nothing to trim. The groups that read it (decision N6): every group of the
+            // logical partition for the shared range, else the namespace's own groups and the
+            // groups with no namespace yet. The trim reads them again under its lock.
             let needed = usage
                 .groups
                 .iter()
-                .filter(|g| g.partition == p.partition)
+                .filter(|g| {
+                    g.partition == p.partition
+                        && (p.namespace == SHARED_NAMESPACE
+                            || g.namespace.as_ref().is_none_or(|ns| *ns == p.namespace))
+                })
                 .map(|g| g.committed.max(g.floor.unwrap_or(Offset(0))))
                 .min();
-            if needed.is_none_or(|needed| needed <= p.start) {
-                continue;
-            }
+            // A partition no group reads is trimmed only to its unconsumed namespace's bound
+            // (decision N8).
+            let bound = match (needed, unconsumed.get(&p.physical)) {
+                (Some(needed), _) if needed > p.start => None,
+                (None, Some(&(to, reason))) if to > p.start => Some((to, reason)),
+                _ => continue,
+            };
             let started = Instant::now();
             let trimmed = self
                 .log
-                .trim(p.partition, self.settings.keep, self.settings.batch)
+                .trim(
+                    p.physical,
+                    self.settings.keep,
+                    self.settings.batch,
+                    bound.map(|(to, _)| to),
+                )
                 .await?;
             let Some(trimmed) = trimmed else {
                 continue;
             };
+            if let Some((_, reason)) = bound
+                && trimmed.entries > 0
+            {
+                self.record_unconsumed(p.partition, &trimmed, reason)
+                    .await?;
+            }
             self.metrics
                 .retention
                 .trim_duration
@@ -562,6 +809,41 @@ impl Janitor {
                 self.metrics.retention.trimmed_bytes.add(trimmed.bytes, &[]);
             }
         }
+        Ok(())
+    }
+
+    /// Record what a trim of an unconsumed namespace's partition (logical `partition`) gave up:
+    /// a discard with an empty pipeline and the namespace (decision N8).
+    async fn record_unconsumed(
+        &self,
+        partition: u32,
+        trimmed: &walle_core::retention::Trimmed,
+        reason: LimitKind,
+    ) -> Result<(), LogError> {
+        let from = Offset(trimmed.start.0.saturating_sub(trimmed.entries));
+        let discard = Discard {
+            pipeline: String::new(),
+            namespace: Some(trimmed.namespace.clone()),
+            partition,
+            from,
+            to: trimmed.start,
+            entries: trimmed.entries,
+            kind: DiscardKind::FloorRaised,
+            reason,
+            at: 0,
+        };
+        self.log.record_skip(&discard, None).await?;
+        tracing::warn!(
+            source = %trimmed.namespace,
+            partition,
+            from = from.0,
+            to = trimmed.start.0,
+            entries = trimmed.entries,
+            reason = reason.as_str(),
+            "discard: old trimmed source {}'s namespace, which no pipeline reads, to \
+             log.backlog's limits: a pipeline added later starts after these entries",
+            trimmed.namespace
+        );
         Ok(())
     }
 
@@ -606,23 +888,39 @@ impl Janitor {
     }
 }
 
-/// The groups over a `discard: block` limit, with every limit they reached. Orphaned groups
-/// never block (D4, execution ruling).
-fn blocked_by(backlogs: &[BacklogState], orphans: &BTreeSet<String>) -> Option<Blocked> {
-    let over: Vec<&BacklogState> = backlogs
+/// The groups over a `discard: block` limit whose source is unknown (decision N7), with every
+/// limit they reached; exempt groups (orphans) aside. `None` when there are none. They cannot
+/// hold their own source alone, so the janitor holds every reader of its process (fail closed).
+fn unplaced(states: &[BacklogState], exempt: &BTreeSet<String>) -> Option<Blocked> {
+    let over: Vec<&BacklogState> = states
         .iter()
-        .filter(|s| {
-            s.discard == BacklogDiscard::Block && !s.over.is_empty() && !orphans.contains(&s.group)
-        })
+        .filter(|s| s.blocks() && s.source.is_none() && !exempt.contains(&s.group))
         .collect();
     if over.is_empty() {
         return None;
     }
-    let reasons: BTreeSet<LimitKind> = over.iter().flat_map(|s| s.over.iter().copied()).collect();
+    let reasons: BTreeSet<LimitKind> = over
+        .iter()
+        .flat_map(|s| s.block_over.iter().copied())
+        .collect();
     Some(Blocked {
         pipelines: over.iter().map(|s| s.group.clone()).collect(),
         reasons: reasons.into_iter().collect(),
     })
+}
+
+/// Each limit the namespace part of `state` reached (what `block` is judged on), with its value.
+fn reached_block(state: &BacklogState, limits: &BacklogLimits) -> String {
+    reached(
+        &BacklogState {
+            entries: state.block_entries,
+            bytes: state.block_bytes,
+            age: state.block_age,
+            over: state.block_over.clone(),
+            ..state.clone()
+        },
+        limits,
+    )
 }
 
 /// Each limit `state` reached, with its value: `max_bytes 10.0 GiB (backlog 10.2 GiB)`.
@@ -696,6 +994,7 @@ mod tests {
     use async_trait::async_trait;
     use uuid::Uuid;
     use walle_core::Change;
+    use walle_core::emit::AppendGate;
     use walle_core::health::Readiness;
     use walle_core::instances::{Instance, InstanceError, InstanceListing, InstanceReport, Totals};
     use walle_core::log::{ConsumerGroup, ConsumerLease, LogStore, WriterLease};
@@ -727,6 +1026,8 @@ mod tests {
         /// Vacuums started, and running now.
         vacuums: AtomicUsize,
         vacuuming: Arc<AtomicUsize>,
+        /// `oldest_batches` of this namespace fails, as for a namespace the store does not know.
+        fail_oldest: Mutex<Option<String>>,
     }
 
     impl Probe {
@@ -740,6 +1041,7 @@ mod tests {
                 vacuum_sleep: Mutex::new(Duration::ZERO),
                 vacuums: AtomicUsize::new(0),
                 vacuuming: Arc::new(AtomicUsize::new(0)),
+                fail_oldest: Mutex::new(None),
             })
         }
 
@@ -765,11 +1067,15 @@ mod tests {
 
         async fn trim(
             &self,
-            partition: u32,
+            physical: u32,
             keep: Duration,
             max_batches: u32,
+            unconsumed_to: Option<Offset>,
         ) -> Result<Option<Trimmed>, LogError> {
-            let trimmed = self.inner.trim(partition, keep, max_batches).await?;
+            let trimmed = self
+                .inner
+                .trim(physical, keep, max_batches, unconsumed_to)
+                .await?;
             if let Some(t) = &trimmed {
                 self.trims.lock().unwrap().push(t.clone());
             }
@@ -778,11 +1084,19 @@ mod tests {
 
         async fn oldest_batches(
             &self,
+            namespace: &str,
             partition: u32,
             from: Offset,
             limit: u32,
         ) -> Result<Vec<BatchSpan>, LogError> {
-            self.inner.oldest_batches(partition, from, limit).await
+            if self.fail_oldest.lock().unwrap().as_deref() == Some(namespace) {
+                return Err(LogError::Backend(
+                    format!("unknown namespace {namespace:?}").into(),
+                ));
+            }
+            self.inner
+                .oldest_batches(namespace, partition, from, limit)
+                .await
         }
 
         async fn raise_floors(
@@ -946,7 +1260,9 @@ mod tests {
             vacuum_every: Duration::from_secs(1),
             orphan_grace: None,
             configured: configured.iter().map(|p| (*p).to_owned()).collect(),
-            sources: vec!["main".into()],
+            pipeline_sources: BTreeMap::new(),
+            // The rows of `MemoryLog` used as a `LogStore` record its default namespace.
+            sources: vec![MemoryLog::DEFAULT_NAMESPACE.into()],
             registry,
         }
     }
@@ -973,7 +1289,8 @@ mod tests {
     struct Running {
         task: JoinHandle<()>,
         report: watch::Receiver<JanitorReport>,
-        blocked: watch::Receiver<Option<Blocked>>,
+        /// The readers' (unscoped) gate.
+        blocked: AppendGate,
         shutdown: CancellationToken,
         capture: MetricsCapture,
     }
@@ -1026,7 +1343,7 @@ mod tests {
     }
 
     fn start(log: Arc<dyn LogRetention>, settings: JanitorSettings, limits: Limits) -> Running {
-        let (block_tx, blocked) = watch::channel(None);
+        let (block_tx, blocked) = AppendGate::channel();
         let capture = MetricsCapture::new();
         let shutdown = CancellationToken::new();
         let (task, report) = spawn(
@@ -1080,11 +1397,14 @@ mod tests {
             .unwrap();
     }
 
+    /// The log start of the default namespace's `partition`, as the report measured it.
     fn start_of(report: &JanitorReport, partition: u32) -> Option<Offset> {
-        report
-            .usage
-            .as_ref()
-            .map(|u| u.partitions[partition as usize].start)
+        report.usage.as_ref().and_then(|u| {
+            u.partitions
+                .iter()
+                .find(|p| p.namespace == MemoryLog::DEFAULT_NAMESPACE && p.partition == partition)
+                .map(|p| p.start)
+        })
     }
 
     #[tokio::test]
@@ -1122,9 +1442,23 @@ mod tests {
                 .unwrap()
                 >= 2
         );
+        // By namespace and logical partition (N12), not by physical number.
         assert_eq!(
-            snap.gauge("walle.log.entries", &[("partition", "0")]),
+            snap.gauge(
+                "walle.log.entries",
+                &[
+                    ("namespace", MemoryLog::DEFAULT_NAMESPACE),
+                    ("partition", "0")
+                ]
+            ),
             Some(20.0)
+        );
+        assert_eq!(
+            snap.gauge(
+                "walle.log.entries",
+                &[("namespace", "shared"), ("partition", "0")]
+            ),
+            Some(0.0)
         );
         assert_eq!(
             snap.gauge("walle.backlog.changes", &[("pipeline", "b")]),
@@ -1149,21 +1483,38 @@ mod tests {
             reasons: vec![LimitKind::Messages],
         };
         assert_eq!(report.blocked, Some(blocked.clone()));
-        assert_eq!(*running.blocked.borrow(), Some(blocked));
+        // The group's source (the namespace its rows record) maps to the block (N7).
+        assert_eq!(
+            running.blocked.blocked_map(),
+            BlockMap::from([(
+                SourceId::from(MemoryLog::DEFAULT_NAMESPACE),
+                blocked.clone()
+            )])
+        );
+        assert_eq!(report.block, running.blocked.blocked_map());
+        assert_eq!(running.blocked.blocked(), Some(blocked));
         let snap = running.capture.collect().await;
         assert_eq!(
             snap.gauge("walle.backlog.blocked", &[("pipeline", "g")]),
             Some(1.0)
         );
+        let source = [("source", MemoryLog::DEFAULT_NAMESPACE)];
+        assert_eq!(snap.gauge("walle.log.blocked", &source), Some(1.0));
+        assert_eq!(
+            snap.gauge("walle.backlog.shared.changes", &[("pipeline", "g")]),
+            Some(0.0),
+            "no shared remainder on a fresh log"
+        );
 
         commit(&log, "g", 0, 20).await;
         running.until("unblocked", |r| r.blocked.is_none()).await;
-        assert_eq!(*running.blocked.borrow(), None);
+        assert_eq!(running.blocked.blocked(), None);
         let snap = running.capture.collect().await;
         assert_eq!(
             snap.gauge("walle.backlog.blocked", &[("pipeline", "g")]),
             Some(0.0)
         );
+        assert_eq!(snap.gauge("walle.log.blocked", &source), Some(0.0));
         running.stop().await;
     }
 
@@ -1202,7 +1553,7 @@ mod tests {
             (d.kind, d.reason),
             (DiscardKind::FloorRaised, LimitKind::Messages)
         );
-        assert_eq!(*running.blocked.borrow(), None);
+        assert_eq!(running.blocked.blocked(), None);
         let snap = running.capture.collect().await;
         assert_eq!(
             snap.counter(
@@ -1231,12 +1582,12 @@ mod tests {
         let report = running.ticks(5).await;
         assert!(report.blocked.is_some(), "fails closed: {report:?}");
         assert!(
-            running.blocked.borrow().is_some(),
+            running.blocked.blocked().is_some(),
             "the readers stay blocked"
         );
         probe.fail_usage.store(false, Ordering::SeqCst);
         running.until("unblocked", |r| r.blocked.is_none()).await;
-        assert_eq!(*running.blocked.borrow(), None);
+        assert_eq!(running.blocked.blocked(), None);
         running.stop().await;
     }
 
@@ -1278,7 +1629,7 @@ mod tests {
         );
         let report = running.ticks(3).await;
         assert_eq!(report.blocked, None);
-        assert_eq!(*running.blocked.borrow(), None, "the readers never wait");
+        assert_eq!(running.blocked.blocked(), None, "the readers never wait");
         assert_eq!(
             start_of(&report, 0),
             Some(Offset(0)),
@@ -1327,7 +1678,7 @@ mod tests {
             })
             .await;
         assert_eq!(report.orphans, ["gone"]);
-        assert_eq!(*running.blocked.borrow(), None);
+        assert_eq!(running.blocked.blocked(), None);
         running.stop().await;
     }
 
@@ -1351,11 +1702,7 @@ mod tests {
         let report = running.ticks(5).await;
         assert_eq!(report.blocked.unwrap().pipelines, ["live"]);
         assert_eq!(
-            running
-                .blocked
-                .borrow()
-                .as_ref()
-                .map(|b| b.pipelines.clone()),
+            running.blocked.blocked().map(|b| b.pipelines),
             Some(vec!["live".to_owned()])
         );
         running.stop().await;
@@ -1684,7 +2031,9 @@ mod tests {
     fn log_summary_sums_partitions() {
         use walle_core::retention::PartitionUsage;
         let part = |partition, start, end, bytes, oldest| PartitionUsage {
+            namespace: "main".into(),
             partition,
+            physical: partition + 2,
             start: Offset(start),
             end: Offset(end),
             bytes,
@@ -1710,5 +2059,302 @@ mod tests {
             })
         );
         assert_eq!(JanitorReport::default().log_summary(), None);
+    }
+
+    /// Append `count` batches of `size` changes of `source` to `view`'s `partition`.
+    async fn fill_view(view: &dyn LogStore, source: &str, partition: u32, count: u64, size: u64) {
+        let start = view.end(partition).await.unwrap().0;
+        let writer = WriterLease {
+            writer: format!("reader:{source}"),
+            epoch: 1,
+        };
+        for b in 0..count {
+            let first = (start + b * size) * 10 + u64::from(partition) * 1_000_000_000;
+            let changes: Vec<Change> = (0..size)
+                .map(|i| walle_testkit::change(source, first + i, (first + i) as i64))
+                .collect();
+            view.append(&writer, partition, changes).await.unwrap();
+        }
+    }
+
+    async fn commit_view(view: &dyn LogStore, group: &str, partition: u32, at: u64) {
+        let g = ConsumerGroup(group.into());
+        view.join(&g, &lease(), partition).await.unwrap();
+        view.commit(&g, &lease(), partition, Offset(at))
+            .await
+            .unwrap();
+    }
+
+    /// N7: `pa` (source a) over its `block` limit holds a's gate only; b's stays open, and the
+    /// WARN state follows a.
+    #[tokio::test]
+    async fn block_holds_only_the_groups_source() {
+        use walle_core::log::LogNamespaces;
+        let log = Arc::new(MemoryLog::new(1));
+        let a = log.open(&SourceId::from("a")).await.unwrap();
+        let b = log.open(&SourceId::from("b")).await.unwrap();
+        fill_view(&*a, "a", 0, 2, 10).await;
+        fill_view(&*b, "b", 0, 2, 10).await;
+        commit_view(&*a, "pa", 0, 0).await;
+        commit_view(&*b, "pb", 0, 0).await;
+        let mut running = start(
+            log.clone(),
+            JanitorSettings {
+                pipeline_sources: BTreeMap::from([
+                    ("pa".to_owned(), SourceId::from("a")),
+                    ("pb".to_owned(), SourceId::from("b")),
+                ]),
+                sources: vec!["a".into(), "b".into()],
+                ..settings(&["pa", "pb"], Fixed::with(&["pa", "pb"]))
+            },
+            limit("pa", 15, BacklogDiscard::Block),
+        );
+        let report = running.until("blocked", |r| r.blocked.is_some()).await;
+        let blocked = Blocked {
+            pipelines: vec!["pa".into()],
+            reasons: vec![LimitKind::Messages],
+        };
+        assert_eq!(
+            report.block,
+            BlockMap::from([(SourceId::from("a"), blocked.clone())])
+        );
+        assert_eq!(
+            running.blocked.for_source(&SourceId::from("a")).blocked(),
+            Some(blocked)
+        );
+        assert_eq!(
+            running.blocked.for_source(&SourceId::from("b")).blocked(),
+            None,
+            "b's reader keeps appending"
+        );
+        commit_view(&*a, "pa", 0, 20).await;
+        running.until("unblocked", |r| r.block.is_empty()).await;
+        assert_eq!(running.blocked.blocked(), None);
+        running.stop().await;
+    }
+
+    /// N8 under `discard: old`: a namespace no group reads is trimmed from the front to the
+    /// default `log.backlog`, and the discard is recorded with an empty pipeline and the
+    /// namespace; under `block` its source is held, and only it.
+    #[tokio::test]
+    async fn unconsumed_namespace_is_bounded_by_the_default_limits() {
+        use walle_core::log::LogNamespaces;
+        let log = Arc::new(MemoryLog::new(1));
+        let a = log.open(&SourceId::from("a")).await.unwrap();
+        let c = log.open(&SourceId::from("c")).await.unwrap();
+        fill_view(&*a, "a", 0, 1, 10).await;
+        commit_view(&*a, "pa", 0, 10).await;
+        fill_view(&*c, "c", 0, 4, 10).await;
+        let default = |discard| -> Limits {
+            Arc::new(move |group| {
+                if group == "pa" {
+                    BacklogLimits::default()
+                } else {
+                    BacklogLimits {
+                        max_messages: Some(25),
+                        discard,
+                        ..BacklogLimits::default()
+                    }
+                }
+            })
+        };
+        let settings = || JanitorSettings {
+            pipeline_sources: BTreeMap::from([("pa".to_owned(), SourceId::from("a"))]),
+            sources: vec!["a".into(), "c".into()],
+            ..settings(&["pa"], Fixed::with(&["pa"]))
+        };
+        let c_start = |r: &JanitorReport| {
+            r.usage.as_ref().and_then(|u| {
+                u.partitions
+                    .iter()
+                    .find(|p| p.namespace == "c")
+                    .map(|p| p.start)
+            })
+        };
+
+        let mut running = start(log.clone(), settings(), default(BacklogDiscard::Old));
+        // 40 entries, limit 25: the two oldest batches go, leaving 20.
+        let report = running
+            .until("c trimmed", |r| c_start(r) == Some(Offset(20)))
+            .await;
+        assert_eq!(report.block, BlockMap::new(), "discard: old never blocks");
+        running.ticks(3).await;
+        let discards: Vec<Discard> = log
+            .discards("", None, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, d)| d)
+            .collect();
+        assert_eq!(discards.len(), 1, "{discards:?}");
+        let d = &discards[0];
+        assert_eq!(
+            (d.namespace.as_deref(), d.partition, d.from, d.to, d.entries),
+            (Some("c"), 0, Offset(0), Offset(20), 20)
+        );
+        assert_eq!(
+            (d.kind, d.reason),
+            (DiscardKind::FloorRaised, LimitKind::Messages)
+        );
+        running.stop().await;
+
+        let mut running = start(log.clone(), settings(), default(BacklogDiscard::Block));
+        fill_view(&*c, "c", 0, 1, 10).await;
+        let report = running.until("c held", |r| r.blocked.is_some()).await;
+        assert_eq!(
+            report.block,
+            BlockMap::from([(
+                SourceId::from("c"),
+                Blocked {
+                    pipelines: Vec::new(),
+                    reasons: vec![LimitKind::Messages],
+                }
+            )])
+        );
+        assert_eq!(report.unconsumed.len(), 1);
+        assert_eq!(report.unconsumed[0].source, Some(SourceId::from("c")));
+        assert!(
+            running
+                .blocked
+                .for_source(&SourceId::from("a"))
+                .blocked()
+                .is_none(),
+            "a's reader is not held"
+        );
+        // A pipeline reading c releases it.
+        commit_view(&*c, "pc", 0, 30).await;
+        running.until("c released", |r| r.block.is_empty()).await;
+        running.stop().await;
+    }
+
+    /// A group whose oldest batches cannot be listed (an unknown namespace in its row) is
+    /// skipped; the other groups' floors are still raised and the partitions trimmed.
+    #[tokio::test]
+    async fn discard_old_skips_a_group_it_cannot_list() {
+        use walle_core::log::LogNamespaces;
+        let log = Arc::new(MemoryLog::new(1));
+        let a = log.open(&SourceId::from("a")).await.unwrap();
+        let bad = log.open(&SourceId::from("bad")).await.unwrap();
+        fill_view(&*a, "a", 0, 3, 10).await;
+        fill_view(&*bad, "bad", 0, 3, 10).await;
+        commit_view(&*a, "good", 0, 0).await;
+        commit_view(&*bad, "broken", 0, 0).await;
+        let probe = Probe::new(log.clone());
+        *probe.fail_oldest.lock().unwrap() = Some("bad".into());
+        let limits: Limits = Arc::new(|_| BacklogLimits {
+            max_messages: Some(15),
+            discard: BacklogDiscard::Old,
+            ..BacklogLimits::default()
+        });
+        let mut running = start(
+            probe.clone(),
+            settings(&["good", "broken"], Fixed::with(&["good", "broken"])),
+            limits,
+        );
+        running
+            .until("a trimmed", |r| {
+                r.usage.as_ref().is_some_and(|u| {
+                    u.partitions
+                        .iter()
+                        .any(|p| p.namespace == "a" && p.start == Offset(20))
+                })
+            })
+            .await;
+        running.ticks(2).await;
+        assert_eq!(log.discards("good", None, 10).await.unwrap().len(), 1);
+        assert!(log.discards("broken", None, 10).await.unwrap().is_empty());
+        running.stop().await;
+    }
+
+    #[test]
+    fn a_block_with_no_known_source_is_unplaced() {
+        let state = |group: &str, source: Option<&str>, over: bool| BacklogState {
+            group: group.into(),
+            source: source.map(SourceId::from),
+            entries: 1,
+            bytes: 1,
+            age: None,
+            over: Vec::new(),
+            block_entries: 1,
+            block_bytes: 1,
+            block_age: None,
+            block_over: if over {
+                vec![LimitKind::Messages]
+            } else {
+                Vec::new()
+            },
+            discard: BacklogDiscard::Block,
+        };
+        let states = [
+            state("placed", Some("a"), true),
+            state("unknown", None, true),
+            state("under", None, false),
+            state("orphan", None, true),
+        ];
+        let exempt = BTreeSet::from(["orphan".to_owned()]);
+        assert_eq!(
+            unplaced(&states, &exempt),
+            Some(Blocked {
+                pipelines: vec!["unknown".into()],
+                reasons: vec![LimitKind::Messages],
+            })
+        );
+        assert_eq!(unplaced(&states[..1], &exempt), None);
+    }
+
+    /// An unconsumed namespace whose batches cannot be listed is skipped; another unconsumed
+    /// namespace and the groups' partitions are still trimmed.
+    #[tokio::test]
+    async fn unconsumed_trim_skips_a_namespace_it_cannot_list() {
+        use walle_core::log::LogNamespaces;
+        let log = Arc::new(MemoryLog::new(1));
+        let a = log.open(&SourceId::from("a")).await.unwrap();
+        let bad = log.open(&SourceId::from("bad")).await.unwrap();
+        let c = log.open(&SourceId::from("c")).await.unwrap();
+        fill_view(&*a, "a", 0, 2, 10).await;
+        commit_view(&*a, "pa", 0, 20).await;
+        fill_view(&*bad, "bad", 0, 4, 10).await;
+        fill_view(&*c, "c", 0, 4, 10).await;
+        let probe = Probe::new(log.clone());
+        *probe.fail_oldest.lock().unwrap() = Some("bad".into());
+        let limits: Limits = Arc::new(|group| {
+            if group == "pa" {
+                BacklogLimits::default()
+            } else {
+                BacklogLimits {
+                    max_messages: Some(25),
+                    discard: BacklogDiscard::Old,
+                    ..BacklogLimits::default()
+                }
+            }
+        });
+        let mut running = start(
+            probe.clone(),
+            JanitorSettings {
+                pipeline_sources: BTreeMap::from([("pa".to_owned(), SourceId::from("a"))]),
+                ..settings(&["pa"], Fixed::with(&["pa"]))
+            },
+            limits,
+        );
+        let start_of_ns = |r: &JanitorReport, ns: &str| {
+            r.usage.as_ref().and_then(|u| {
+                u.partitions
+                    .iter()
+                    .find(|p| p.namespace == ns)
+                    .map(|p| p.start)
+            })
+        };
+        running
+            .until("c and a trimmed", |r| {
+                start_of_ns(r, "c") == Some(Offset(20)) && start_of_ns(r, "a") == Some(Offset(20))
+            })
+            .await;
+        let report = running.ticks(2).await;
+        assert_eq!(
+            start_of_ns(&report, "bad"),
+            Some(Offset(0)),
+            "bad is skipped"
+        );
+        running.stop().await;
     }
 }

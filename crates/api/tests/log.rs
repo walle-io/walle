@@ -18,7 +18,9 @@ use walle_api::catalog::{
 use walle_api::state::{ApiState, Stores};
 use walle_core::emit::Blocked;
 use walle_core::instances::InstanceRegistry as _;
-use walle_core::log::{ConsumerGroup, ConsumerLease, LogStore as _, Offset, WriterLease};
+use walle_core::log::{
+    ConsumerGroup, ConsumerLease, LogNamespaces as _, LogStore as _, Offset, WriterLease,
+};
 use walle_core::retention::{
     BacklogDiscard, BacklogLimits, Discard, DiscardKind, FloorRaise, LimitKind, LogRetention as _,
 };
@@ -59,6 +61,7 @@ fn catalog(grace: Option<Duration>) -> Catalog {
             slot: "walle_apply_main".into(),
             initial_snapshot: false,
             published_tables: None,
+            namespace: None,
         },
     };
     let blocking = BacklogLimits {
@@ -92,6 +95,7 @@ fn catalog(grace: Option<Duration>) -> Catalog {
         keep: Duration::from_secs(600),
         interval: Duration::from_secs(30),
         orphan_grace: grace,
+        backlog: BacklogLimits::default(),
     })
 }
 
@@ -140,17 +144,22 @@ async fn app_as(
         .await
         .unwrap();
     let instances = Arc::new(MemoryInstances::new());
-    let mut running = instance(1);
-    running.report.blocked = blocked.then(|| Blocked {
-        pipelines: vec!["orders".into()],
-        reasons: vec![LimitKind::Messages],
-    });
-    instances.heartbeat(&running).await.unwrap();
+    let block = match blocked {
+        true => walle_core::emit::BlockMap::from([(
+            "main".into(),
+            held(&["orders"], &[LimitKind::Messages]),
+        )]),
+        false => walle_core::emit::BlockMap::new(),
+    };
+    instances
+        .heartbeat(&reader(1, &["main"], block))
+        .await
+        .unwrap();
     let mut state = ApiState::for_tests_with(
         catalog(grace),
         Stores {
             retention: log.clone(),
-            log: log.clone(),
+            logs: Stores::log_of("main", log.clone()),
             instances,
             ..Stores::memory()
         },
@@ -190,6 +199,7 @@ async fn pipeline_status_reports_backlog_and_limits() {
         log.record_skip(
             &Discard {
                 pipeline: "audit-log".into(),
+                namespace: None,
                 partition: 1,
                 from: Offset(0),
                 to: Offset(entries),
@@ -238,7 +248,9 @@ async fn source_reports_the_block_of_its_readers() {
     let (_, source) = get(&blocked, "/api/v1/sources/main").await;
     assert_eq!(
         source["blocked"],
-        serde_json::json!({ "pipelines": ["orders"], "reasons": ["max_messages"] })
+        serde_json::json!({
+            "pipelines": ["orders"], "reasons": ["max_messages"], "sources": ["main"]
+        })
     );
     let (free, _) = app(None, false).await;
     let (_, source) = get(&free, "/api/v1/sources/main").await;
@@ -250,21 +262,29 @@ async fn log_status_lists_partitions_orphans_and_block() {
     let (app, _) = app(Some(Duration::from_secs(60)), true).await;
     let (status, log) = get(&app, "/api/v1/log").await;
     assert_eq!(status, 200, "{log}");
+    // Every namespace's partitions: the (empty) shared range's two, then the default
+    // namespace's two, by logical index.
     let partitions = log["partitions"].as_array().unwrap();
-    assert_eq!(partitions.len(), 2);
-    assert_eq!(partitions[0]["entries"], 0);
-    assert_eq!(partitions[0]["oldest_age_secs"], serde_json::Value::Null);
-    assert_eq!(partitions[1]["start"], 0);
-    assert_eq!(partitions[1]["end"], 6);
-    assert_eq!(partitions[1]["entries"], 6);
+    assert_eq!(partitions.len(), 4);
+    assert_eq!(partitions[3]["partition"], 1);
+    assert_eq!(partitions[3]["physical"], 3);
+    assert_eq!(partitions[3]["namespace"], MemoryLog::DEFAULT_NAMESPACE);
+    assert_eq!(partitions[1]["namespace"], "shared");
+    assert_eq!(partitions[2]["entries"], 0);
+    assert_eq!(partitions[2]["oldest_age_secs"], serde_json::Value::Null);
+    assert_eq!(partitions[3]["start"], 0);
+    assert_eq!(partitions[3]["end"], 6);
+    assert_eq!(partitions[3]["entries"], 6);
     assert_eq!(log["entries"], 6);
-    assert_eq!(log["bytes"], partitions[1]["bytes"]);
+    assert_eq!(log["bytes"], partitions[3]["bytes"]);
     assert!(log["bytes"].as_u64().unwrap() > 0);
     assert!(log["oldest_age_secs"].is_f64(), "{log}");
     assert!(log["physical_bytes"].as_u64().unwrap() >= log["bytes"].as_u64().unwrap());
     assert_eq!(
         log["blocked"],
-        serde_json::json!({ "pipelines": ["orders"], "reasons": ["max_messages"] })
+        serde_json::json!({
+            "pipelines": ["orders"], "reasons": ["max_messages"], "sources": ["main"]
+        })
     );
     assert_eq!(
         log["retention"],
@@ -323,6 +343,7 @@ async fn discards_page_by_seq() {
         log.record_skip(
             &Discard {
                 pipeline: "orders".into(),
+                namespace: None,
                 partition: 1,
                 from: Offset(n * 2),
                 to: Offset(n * 2 + 2),
@@ -439,4 +460,300 @@ async fn log_routes_need_their_actions() {
             "{path}: {body}"
         );
     }
+}
+
+fn source(id: &str) -> SourceEntry {
+    SourceEntry {
+        description: SourceDescription {
+            id: id.into(),
+            connection: "postgres://r@src:5432/app".into(),
+            publication: "walle_pub".into(),
+            slot: format!("walle_apply_{id}"),
+            initial_snapshot: false,
+            published_tables: None,
+            namespace: None,
+        },
+    }
+}
+
+fn pipeline_on(id: &str, source: &str, limits: BacklogLimits) -> PipelineEntry {
+    let mut entry = pipeline(id, limits);
+    entry.description.source = source.into();
+    entry
+}
+
+/// An instance reading `sources`, holding the sources of `blocked` as its readiness reports
+/// them; its legacy `blocked` merges them, as a heartbeat writes it.
+fn reader(
+    id: u128,
+    sources: &[&str],
+    blocked: walle_core::emit::BlockMap,
+) -> walle_core::instances::Instance {
+    let mut running = instance(id);
+    running.report.readiness.components = sources
+        .iter()
+        .map(|s| walle_core::health::ComponentStatus {
+            name: format!("reader:{s}"),
+            ready: true,
+            role_state: None,
+        })
+        .collect();
+    running.report.blocked = Blocked::merge(blocked.values());
+    running.report.readiness.blocked = blocked;
+    running
+}
+
+fn held(pipelines: &[&str], reasons: &[LimitKind]) -> Blocked {
+    Blocked {
+        pipelines: pipelines.iter().map(|p| (*p).to_owned()).collect(),
+        reasons: reasons.to_vec(),
+    }
+}
+
+/// Three sources over a 2-partition log: `main` (read by `orders`, held by it), `billing`
+/// (written, no pipeline) and `idle` (nothing written, no pipeline, held at `log.backlog`).
+async fn namespaced_app() -> Router {
+    let log = Arc::new(MemoryLog::new(2));
+    let view = |id: &str| {
+        let log = log.clone();
+        let id = walle_core::SourceId::from(id);
+        async move { log.open(&id).await.unwrap() }
+    };
+    let (main, billing, idle) = (
+        view("main").await,
+        view("billing").await,
+        view("idle").await,
+    );
+    let writer = |source: &str| WriterLease {
+        writer: format!("reader:{source}"),
+        epoch: 1,
+    };
+    let changes = |source: &str, n: u64| -> Vec<walle_core::Change> {
+        (1..=n)
+            .map(|lsn| walle_testkit::change(source, lsn, 1))
+            .collect()
+    };
+    main.append(&writer("main"), 1, changes("main", 6))
+        .await
+        .unwrap();
+    billing
+        .append(&writer("billing"), 0, changes("billing", 2))
+        .await
+        .unwrap();
+    let lease = ConsumerLease {
+        member: "m".into(),
+        epoch: 1,
+    };
+    for partition in 0..2 {
+        main.join(&ConsumerGroup("orders".into()), &lease, partition)
+            .await
+            .unwrap();
+    }
+    let instances = Arc::new(MemoryInstances::new());
+    let blocked = walle_core::emit::BlockMap::from([
+        ("main".into(), held(&["orders"], &[LimitKind::Messages])),
+        ("idle".into(), held(&[], &[LimitKind::Bytes])),
+    ]);
+    instances
+        .heartbeat(&reader(1, &["main", "billing", "idle"], blocked))
+        .await
+        .unwrap();
+    let catalog = Catalog::new(
+        vec![source("main"), source("billing"), source("idle")],
+        vec![pipeline_on("orders", "main", BacklogLimits::default())],
+        b"{}",
+    )
+    .with_log_settings(LogSettings {
+        backlog: BacklogLimits {
+            max_messages: None,
+            max_bytes: Some(1 << 20),
+            max_age: None,
+            discard: BacklogDiscard::Old,
+        },
+        ..LogSettings::default()
+    });
+    let logs = [("main", main), ("billing", billing), ("idle", idle)]
+        .into_iter()
+        .map(|(id, view)| (walle_core::SourceId::from(id), view))
+        .collect();
+    let state = ApiState::for_tests_with(
+        catalog,
+        Stores {
+            retention: log.clone(),
+            logs,
+            instances,
+            ..Stores::memory()
+        },
+    );
+    walle_api::openapi::router(state)
+}
+
+/// N12: the log status lists each namespace (the shared range as `shared`) with its partitions
+/// by logical index, what it holds and its own block; a namespace no pipeline reads says so,
+/// with the `log.backlog` it is held to (N8), and its block names the source.
+#[tokio::test]
+async fn log_lists_namespaces_and_their_blocks() {
+    let app = namespaced_app().await;
+    let (status, log) = get(&app, "/api/v1/log").await;
+    assert_eq!(status, 200, "{log}");
+    let namespaces = log["namespaces"].as_array().unwrap();
+    let ids: Vec<&str> = namespaces
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["shared", "main", "billing", "idle"]);
+    let ns = |id: &str| namespaces.iter().find(|n| n["id"] == id).unwrap();
+
+    let shared = ns("shared");
+    assert_eq!(shared["entries"], 0);
+    assert_eq!(shared["size"], 0);
+    assert_eq!(shared["oldest"], serde_json::Value::Null);
+    assert_eq!(shared["blocked"], serde_json::Value::Null);
+    assert_eq!(shared["unconsumed"], serde_json::Value::Null, "{shared}");
+    let rows: Vec<(String, u64, u64)> = shared["partitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["namespace"].as_str().unwrap().to_owned(),
+                p["partition"].as_u64().unwrap(),
+                p["physical"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [("shared".to_owned(), 0, 0), ("shared".to_owned(), 1, 1)]
+    );
+
+    let main = ns("main");
+    assert_eq!(main["entries"], 6);
+    assert!(main["size"].as_u64().unwrap() > 0, "{main}");
+    assert!(main["oldest"].is_f64(), "{main}");
+    let partition = &main["partitions"][1];
+    assert_eq!(
+        (
+            &partition["namespace"],
+            &partition["partition"],
+            &partition["end"]
+        ),
+        (
+            &serde_json::json!("main"),
+            &serde_json::json!(1),
+            &serde_json::json!(6)
+        )
+    );
+    assert!(partition["physical"].as_u64().unwrap() >= 2, "{partition}");
+    assert_eq!(
+        main["blocked"],
+        serde_json::json!({
+            "pipelines": ["orders"], "reasons": ["max_messages"], "sources": ["main"]
+        })
+    );
+    assert_eq!(
+        main["unconsumed"],
+        serde_json::Value::Null,
+        "orders reads it"
+    );
+
+    // Written, read by nobody: held to `log.backlog`, under it.
+    let billing = ns("billing");
+    assert_eq!(billing["entries"], 2);
+    assert_eq!(billing["blocked"], serde_json::Value::Null);
+    assert_eq!(billing["unconsumed"]["state"], "ok", "{billing}");
+    assert_eq!(
+        billing["unconsumed"]["limits"],
+        serde_json::json!({
+            "max_messages": null, "max_bytes": 1 << 20, "max_age_secs": null, "discard": "old"
+        })
+    );
+    // Its block has no pipeline: the source says whose it is.
+    let idle = ns("idle");
+    assert_eq!(
+        idle["blocked"],
+        serde_json::json!({ "pipelines": [], "reasons": ["max_bytes"], "sources": ["idle"] })
+    );
+    assert!(idle["unconsumed"].is_object(), "{idle}");
+
+    // The totals are over every namespace, and the flat list has logical indexes.
+    assert_eq!(log["entries"], 8);
+    assert_eq!(log["partitions"].as_array().unwrap().len(), 8);
+    assert_eq!(
+        log["blocked"],
+        serde_json::json!({
+            "pipelines": ["orders"],
+            "reasons": ["max_messages", "max_bytes"],
+            "sources": ["idle", "main"],
+        })
+    );
+}
+
+/// A source's status shows only its own entry of the readers' block map (N7), not a block of
+/// another source.
+#[tokio::test]
+async fn source_blocked_is_only_its_own() {
+    let app = namespaced_app().await;
+    let (_, main) = get(&app, "/api/v1/sources/main").await;
+    assert_eq!(
+        main["blocked"],
+        serde_json::json!({
+            "pipelines": ["orders"], "reasons": ["max_messages"], "sources": ["main"]
+        })
+    );
+    let (_, billing) = get(&app, "/api/v1/sources/billing").await;
+    assert_eq!(billing["blocked"], serde_json::Value::Null, "{billing}");
+    let (_, idle) = get(&app, "/api/v1/sources/idle").await;
+    assert_eq!(idle["blocked"]["pipelines"], serde_json::json!([]));
+    assert_eq!(idle["blocked"]["sources"], serde_json::json!(["idle"]));
+}
+
+/// The backlog's shared remainder (N12): what the pipeline still has to read of the range
+/// written before namespaces, which drains and never holds the source (N7).
+#[tokio::test]
+async fn backlog_reports_the_shared_remainder() {
+    let shared = (1..=4)
+        .map(|lsn| (0, walle_testkit::change("main", lsn, 1)))
+        .collect();
+    let log = Arc::new(MemoryLog::with_shared(1, shared));
+    let main = log.open(&walle_core::SourceId::from("main")).await.unwrap();
+    let lease = ConsumerLease {
+        member: "m".into(),
+        epoch: 1,
+    };
+    main.join(&ConsumerGroup("orders".into()), &lease, 0)
+        .await
+        .unwrap();
+    main.append(
+        &WriterLease {
+            writer: "reader:main".into(),
+            epoch: 1,
+        },
+        0,
+        vec![walle_testkit::change("main", 10, 1)],
+    )
+    .await
+    .unwrap();
+    let state = ApiState::for_tests_with(
+        Catalog::new(
+            vec![source("main")],
+            vec![pipeline_on("orders", "main", BacklogLimits::default())],
+            b"{}",
+        ),
+        Stores {
+            retention: log.clone(),
+            logs: Stores::log_of("main", main),
+            ..Stores::memory()
+        },
+    );
+    let app = walle_api::openapi::router(state);
+    let (status, orders) = get(&app, "/api/v1/pipelines/orders").await;
+    assert_eq!(status, 200, "{orders}");
+    assert_eq!(orders["backlog"]["changes"], 5);
+    assert_eq!(orders["backlog"]["shared_changes"], 4, "{orders}");
+    // The lag reads the pipeline's own view: the stream spans both segments.
+    assert_eq!(orders["lag"]["changes"], 5, "{orders}");
+
+    let (_, fresh) = get(&namespaced_app().await, "/api/v1/pipelines/orders").await;
+    assert_eq!(fresh["backlog"]["shared_changes"], 0);
 }

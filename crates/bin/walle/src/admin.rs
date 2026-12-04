@@ -202,19 +202,22 @@ mod tests {
         readiness.set_started();
         let (tx, gate) = walle_core::emit::AppendGate::channel();
         readiness.watch_blocked(gate);
-        tx.send_replace(Some(walle_core::emit::Blocked {
-            pipelines: vec!["orders".into()],
-            reasons: vec![walle_core::retention::LimitKind::Bytes],
-        }));
+        tx.send_replace(walle_core::emit::BlockMap::from([(
+            "main".into(),
+            walle_core::emit::Blocked {
+                pipelines: vec!["orders".into()],
+                reasons: vec![walle_core::retention::LimitKind::Bytes],
+            },
+        )]));
         let response = reqwest::get(format!("{base}/readyz")).await.unwrap();
         assert_eq!(response.status(), 200);
         let body: serde_json::Value = response.json().await.unwrap();
         assert_eq!(
             body["blocked"],
-            serde_json::json!({ "pipelines": ["orders"], "reasons": ["bytes"] }),
+            serde_json::json!({ "main": { "pipelines": ["orders"], "reasons": ["bytes"] } }),
             "{body}"
         );
-        tx.send_replace(None);
+        tx.send_replace(walle_core::emit::BlockMap::new());
         let body: serde_json::Value = reqwest::get(format!("{base}/readyz"))
             .await
             .unwrap()

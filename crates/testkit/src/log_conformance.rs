@@ -1,10 +1,13 @@
-//! Behaviour every `LogStore` must have. Call `run_all` from a backend's tests.
+//! Behaviour every `LogStore` must have. Call `run_all` from a backend's tests with `make`
+//! returning a fresh view (for a `LogNamespaces` backend, a namespace it opened); the checks that
+//! trim take the backend's `LogRetention` root with the view.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, LogError, LogStore, Offset, OffsetRange, WriterLease,
+    ConsumerGroup, ConsumerLease, LogError, LogStore, Offset, OffsetRange, SHARED_NAMESPACE,
+    WriterLease,
 };
 use walle_core::retention::LogRetention;
 
@@ -41,7 +44,7 @@ fn range(start: u64, end: u64) -> OffsetRange {
     }
 }
 
-pub async fn append_assigns_contiguous_offsets<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn append_assigns_contiguous_offsets(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     assert_eq!(
         log.append(&lease(1), 0, batch(3, 10)).await.unwrap(),
@@ -53,7 +56,7 @@ pub async fn append_assigns_contiguous_offsets<L: LogStore>(make: impl AsyncFn(u
     );
 }
 
-pub async fn empty_append_consumes_nothing<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn empty_append_consumes_nothing(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     log.append(&lease(1), 0, batch(2, 1)).await.unwrap();
     assert_eq!(log.append(&lease(1), 0, vec![]).await.unwrap(), range(2, 2));
@@ -64,7 +67,7 @@ pub async fn empty_append_consumes_nothing<L: LogStore>(make: impl AsyncFn(u32) 
 }
 
 /// An empty append records the writer's epoch, and is fenced like any other append.
-pub async fn empty_append_fences_lower_epochs<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn empty_append_fences_lower_epochs(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(2).await;
     assert_eq!(log.append(&lease(5), 0, vec![]).await.unwrap(), range(0, 0));
     match log.append(&lease(4), 1, batch(1, 1)).await {
@@ -89,7 +92,7 @@ pub async fn empty_append_fences_lower_epochs<L: LogStore>(make: impl AsyncFn(u3
     );
 }
 
-pub async fn read_returns_in_order_and_respects_max<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn read_returns_in_order_and_respects_max(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     let written = batch(5, 100);
     log.append(&lease(1), 0, written.clone()).await.unwrap();
@@ -103,7 +106,7 @@ pub async fn read_returns_in_order_and_respects_max<L: LogStore>(make: impl Asyn
     assert!(log.read(0, Offset(5), 10).await.unwrap().is_empty());
 }
 
-pub async fn read_past_end_errors<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn read_past_end_errors(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     log.append(&lease(1), 0, batch(2, 1)).await.unwrap();
     assert!(matches!(
@@ -115,7 +118,7 @@ pub async fn read_past_end_errors<L: LogStore>(make: impl AsyncFn(u32) -> L) {
     ));
 }
 
-pub async fn partitions_are_independent<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn partitions_are_independent(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(2).await;
     assert_eq!(log.partitions(), 2);
     assert_eq!(
@@ -128,7 +131,7 @@ pub async fn partitions_are_independent<L: LogStore>(make: impl AsyncFn(u32) -> 
     );
 }
 
-pub async fn bad_partition_errors<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn bad_partition_errors(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(2).await;
     assert!(matches!(
         log.append(&lease(1), 2, batch(1, 1)).await,
@@ -157,7 +160,7 @@ pub async fn bad_partition_errors<L: LogStore>(make: impl AsyncFn(u32) -> L) {
     ));
 }
 
-pub async fn stale_epoch_is_fenced<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn stale_epoch_is_fenced(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     log.append(&lease(2), 0, batch(1, 1)).await.unwrap();
     match log.append(&lease(1), 0, batch(3, 2)).await {
@@ -178,7 +181,7 @@ pub async fn stale_epoch_is_fenced<L: LogStore>(make: impl AsyncFn(u32) -> L) {
     );
 }
 
-pub async fn commit_roundtrip<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn commit_roundtrip(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     log.append(&lease(1), 0, batch(3, 1)).await.unwrap();
     let (g1, g2) = (ConsumerGroup("g1".into()), ConsumerGroup("g2".into()));
@@ -188,7 +191,7 @@ pub async fn commit_roundtrip<L: LogStore>(make: impl AsyncFn(u32) -> L) {
     assert_eq!(log.committed(&g2, 0).await.unwrap(), None);
 }
 
-pub async fn end_tracks_appends<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn end_tracks_appends(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     assert_eq!(log.end(0).await.unwrap(), Offset(0));
     log.append(&lease(1), 0, batch(3, 1)).await.unwrap();
@@ -197,7 +200,7 @@ pub async fn end_tracks_appends<L: LogStore>(make: impl AsyncFn(u32) -> L) {
     assert_eq!(log.end(0).await.unwrap(), Offset(5));
 }
 
-pub async fn wait_for_returns_true_when_data_exists<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn wait_for_returns_true_when_data_exists(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     log.append(&lease(1), 0, batch(1, 1)).await.unwrap();
     let started = Instant::now();
@@ -209,8 +212,8 @@ pub async fn wait_for_returns_true_when_data_exists<L: LogStore>(make: impl Asyn
     assert!(started.elapsed() < Duration::from_millis(500));
 }
 
-pub async fn wait_for_wakes_on_append<L: LogStore + 'static>(make: impl AsyncFn(u32) -> L) {
-    let log = Arc::new(make(1).await);
+pub async fn wait_for_wakes_on_append(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
+    let log = make(1).await;
     let writer = Arc::clone(&log);
     let appender = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -229,7 +232,7 @@ pub async fn wait_for_wakes_on_append<L: LogStore + 'static>(make: impl AsyncFn(
     appender.await.unwrap();
 }
 
-pub async fn wait_for_times_out<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn wait_for_times_out(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     let started = Instant::now();
     assert!(
@@ -240,7 +243,7 @@ pub async fn wait_for_times_out<L: LogStore>(make: impl AsyncFn(u32) -> L) {
     assert!(started.elapsed() >= Duration::from_millis(90));
 }
 
-pub async fn stale_consumer_is_fenced<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn stale_consumer_is_fenced(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     log.append(&lease(1), 0, batch(3, 1)).await.unwrap();
     let g = ConsumerGroup("g".into());
@@ -263,7 +266,7 @@ pub async fn stale_consumer_is_fenced<L: LogStore>(make: impl AsyncFn(u32) -> L)
     assert_eq!(log.committed(&g, 0).await.unwrap(), Some(Offset(2)));
 }
 
-pub async fn commit_cannot_regress<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn commit_cannot_regress(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     log.append(&lease(1), 0, batch(5, 1)).await.unwrap();
     let g = ConsumerGroup("g".into());
@@ -282,7 +285,7 @@ pub async fn commit_cannot_regress<L: LogStore>(make: impl AsyncFn(u32) -> L) {
     log.commit(&g, &consumer(1), 0, Offset(4)).await.unwrap();
 }
 
-pub async fn commit_past_end_errors<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn commit_past_end_errors(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     log.append(&lease(1), 0, batch(2, 1)).await.unwrap();
     let g = ConsumerGroup("g".into());
@@ -297,19 +300,19 @@ pub async fn commit_past_end_errors<L: LogStore>(make: impl AsyncFn(u32) -> L) {
     log.commit(&g, &consumer(1), 0, Offset(2)).await.unwrap();
 }
 
-pub async fn read_empty_partition_from_zero_is_empty<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn read_empty_partition_from_zero_is_empty(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     assert!(log.read(0, Offset(0), 10).await.unwrap().is_empty());
 }
 
-pub async fn read_max_zero_is_empty<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn read_max_zero_is_empty(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     log.append(&lease(1), 0, batch(2, 1)).await.unwrap();
     assert!(log.read(0, Offset(0), 0).await.unwrap().is_empty());
 }
 
 /// Fencing is per writer across all partitions, not per partition.
-pub async fn fencing_spans_partitions<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn fencing_spans_partitions(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(2).await;
     log.append(&lease(2), 0, batch(1, 1)).await.unwrap();
     assert!(matches!(
@@ -327,7 +330,7 @@ pub async fn fencing_spans_partitions<L: LogStore>(make: impl AsyncFn(u32) -> L)
 }
 
 /// Different writers (e.g. a reader and a backfiller of the same source) fence independently.
-pub async fn writers_fence_independently<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn writers_fence_independently(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     log.append(&lease_for("reader:src", 7), 0, batch(1, 1))
         .await
@@ -345,7 +348,7 @@ fn lsns(entries: &[walle_core::log::LogEntry]) -> Vec<walle_core::Position> {
 }
 
 /// Replaying a batch that is already in the log appends nothing.
-pub async fn reappending_same_batch_appends_nothing<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn reappending_same_batch_appends_nothing(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     let written = batch(3, 1);
     assert_eq!(
@@ -360,7 +363,7 @@ pub async fn reappending_same_batch_appends_nothing<L: LogStore>(make: impl Asyn
 }
 
 /// A replay overlapping the log's tail appends only the changes past it.
-pub async fn partial_replay_appends_only_new<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn partial_replay_appends_only_new(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     log.append(&lease(1), 0, batch(3, 1)).await.unwrap(); // positions 1..=3
     assert_eq!(
@@ -378,7 +381,7 @@ pub async fn partial_replay_appends_only_new<L: LogStore>(make: impl AsyncFn(u32
 }
 
 /// Changes sharing a position but not an idempotency key are distinct, and each is deduped.
-pub async fn same_position_distinct_keys_are_kept<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn same_position_distinct_keys_are_kept(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     let at = |table: &str| {
         let mut c = change("src", 7, 1);
@@ -408,7 +411,7 @@ pub async fn same_position_distinct_keys_are_kept<L: LogStore>(make: impl AsyncF
 }
 
 /// Writer B may append a position writer A already appended.
-pub async fn dedupe_is_per_writer<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn dedupe_is_per_writer(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     log.append(&lease_for("reader:src", 1), 0, batch(3, 1))
         .await
@@ -422,7 +425,7 @@ pub async fn dedupe_is_per_writer<L: LogStore>(make: impl AsyncFn(u32) -> L) {
 }
 
 /// A writer may append a position to one partition that it already appended to another.
-pub async fn dedupe_is_per_partition<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn dedupe_is_per_partition(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(2).await;
     log.append(&lease(1), 0, batch(3, 1)).await.unwrap();
     assert_eq!(
@@ -432,7 +435,7 @@ pub async fn dedupe_is_per_partition<L: LogStore>(make: impl AsyncFn(u32) -> L) 
 }
 
 /// A group that has committed joins at its committed offset; joining changes nothing.
-pub async fn join_returns_existing_commit<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn join_returns_existing_commit(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     log.append(&lease(1), 0, batch(10, 1)).await.unwrap();
     let g = ConsumerGroup("g".into());
@@ -449,8 +452,8 @@ pub async fn join_returns_existing_commit<L: LogStore>(make: impl AsyncFn(u32) -
 }
 
 /// A fresh group on an untrimmed log joins at 0, and the join is a commit.
-pub async fn join_fresh_group_on_untrimmed_log_starts_at_zero<L: LogStore>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn join_fresh_group_on_untrimmed_log_starts_at_zero(
+    make: impl AsyncFn(u32) -> Arc<dyn LogStore>,
 ) {
     let log = make(2).await;
     log.append(&lease(1), 1, batch(3, 1)).await.unwrap();
@@ -463,7 +466,7 @@ pub async fn join_fresh_group_on_untrimmed_log_starts_at_zero<L: LogStore>(
 }
 
 /// `join` is fenced like `commit`: a lower epoch than the stored one is refused.
-pub async fn join_is_fenced_like_commit<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn join_is_fenced_like_commit(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     log.append(&lease(1), 0, batch(3, 1)).await.unwrap();
     let g = ConsumerGroup("g".into());
@@ -495,7 +498,7 @@ fn member(name: &str, epoch: u64) -> ConsumerLease {
 /// `claim` records its epoch also for a group that has committed (where `join` records nothing),
 /// so an older owner's next commit is fenced before the new owner first commits. The committed
 /// offset is unchanged, and claiming again with the same epoch is fine.
-pub async fn claim_records_epoch_for_committed_group<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn claim_records_epoch_for_committed_group(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(2).await;
     log.append(&lease(1), 0, batch(5, 1)).await.unwrap();
     let g = ConsumerGroup("g".into());
@@ -525,8 +528,8 @@ pub async fn claim_records_epoch_for_committed_group<L: LogStore>(make: impl Asy
 
 /// A claim with an epoch below the stored one is `ConsumerFenced` and records nothing: the
 /// stored epoch still fences lower ones, and still admits itself.
-pub async fn claim_with_lower_epoch_is_fenced_and_records_nothing<L: LogStore>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn claim_with_lower_epoch_is_fenced_and_records_nothing(
+    make: impl AsyncFn(u32) -> Arc<dyn LogStore>,
 ) {
     let log = make(1).await;
     log.append(&lease(1), 0, batch(3, 1)).await.unwrap();
@@ -559,7 +562,7 @@ pub async fn claim_with_lower_epoch_is_fenced_and_records_nothing<L: LogStore>(
 }
 
 /// No group has a floor before one is raised (raising arrives with retention).
-pub async fn floor_is_none_until_raised<L: LogStore>(make: impl AsyncFn(u32) -> L) {
+pub async fn floor_is_none_until_raised(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     let log = make(1).await;
     let g = ConsumerGroup("g".into());
     assert_eq!(log.floor(&g, 0).await.unwrap(), None);
@@ -569,16 +572,32 @@ pub async fn floor_is_none_until_raised<L: LogStore>(make: impl AsyncFn(u32) -> 
     assert_eq!(log.floor(&g, 0).await.unwrap(), None);
 }
 
-/// Trim `partition` to `to` (a batch boundary): commit a helper group there, the only group
-/// besides the check's own, and trim everything it allows.
-async fn trim_to<L: LogStore + LogRetention>(log: &L, partition: u32, to: Offset) {
+/// Trim the view's `partition` to `to` (a batch boundary): commit a helper group there, the only
+/// group besides the check's own, and trim everything it allows from the view's physical
+/// partition (the one partition with that index outside the shared range).
+async fn trim_to<R: LogRetention + ?Sized>(
+    root: &R,
+    log: &dyn LogStore,
+    partition: u32,
+    to: Offset,
+) {
     let helper = ConsumerGroup("trim-helper".into());
     log.join(&helper, &consumer(1), partition).await.unwrap();
     log.commit(&helper, &consumer(1), partition, to)
         .await
         .unwrap();
-    let trimmed = log
-        .trim(partition, Duration::ZERO, u32::MAX)
+    let usage = root.usage().await.unwrap();
+    let mut own = usage
+        .partitions
+        .iter()
+        .filter(|p| p.namespace != SHARED_NAMESPACE && p.partition == partition);
+    let physical = own.next().expect("the view's namespace exists").physical;
+    assert!(
+        own.next().is_none(),
+        "one namespace besides the shared range"
+    );
+    let trimmed = root
+        .trim(physical, Duration::ZERO, u32::MAX, None)
         .await
         .unwrap()
         .expect("no other process holds the trim lock");
@@ -586,13 +605,13 @@ async fn trim_to<L: LogStore + LogRetention>(log: &L, partition: u32, to: Offset
 }
 
 /// A fresh group joins at the log start, not at 0, and is committed there.
-pub async fn join_fresh_group_starts_at_log_start<L: LogStore + LogRetention>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn join_fresh_group_starts_at_log_start<R: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<R>, Arc<dyn LogStore>),
 ) {
-    let log = make(1).await;
+    let (root, log) = make(1).await;
     log.append(&lease(1), 0, batch(4, 1)).await.unwrap();
     log.append(&lease(1), 0, batch(6, 10)).await.unwrap();
-    trim_to(&log, 0, Offset(4)).await;
+    trim_to(&*root, &*log, 0, Offset(4)).await;
     let g = ConsumerGroup("g".into());
     assert_eq!(log.join(&g, &consumer(1), 0).await.unwrap(), Offset(4));
     assert_eq!(log.committed(&g, 0).await.unwrap(), Some(Offset(4)));
@@ -602,13 +621,13 @@ pub async fn join_fresh_group_starts_at_log_start<L: LogStore + LogRetention>(
 
 /// A fresh group's claim, like its join, starts at the log start and is committed there; it
 /// records the claim's epoch.
-pub async fn claim_fresh_group_starts_at_log_start<L: LogStore + LogRetention>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn claim_fresh_group_starts_at_log_start<R: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<R>, Arc<dyn LogStore>),
 ) {
-    let log = make(1).await;
+    let (root, log) = make(1).await;
     log.append(&lease(1), 0, batch(4, 1)).await.unwrap();
     log.append(&lease(1), 0, batch(6, 10)).await.unwrap();
-    trim_to(&log, 0, Offset(4)).await;
+    trim_to(&*root, &*log, 0, Offset(4)).await;
     let g = ConsumerGroup("g".into());
     assert_eq!(log.claim(&g, &consumer(3), 0).await.unwrap(), Offset(4));
     assert_eq!(log.committed(&g, 0).await.unwrap(), Some(Offset(4)));
@@ -621,15 +640,15 @@ pub async fn claim_fresh_group_starts_at_log_start<L: LogStore + LogRetention>(
 }
 
 /// A read below the log start is `Truncated`; a read at it returns what is retained.
-pub async fn read_below_start_is_truncated<L: LogStore + LogRetention>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn read_below_start_is_truncated<R: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<R>, Arc<dyn LogStore>),
 ) {
-    let log = make(2).await;
+    let (root, log) = make(2).await;
     let p = 1;
     log.append(&lease(1), p, batch(4, 1)).await.unwrap();
     let written = batch(6, 10);
     log.append(&lease(1), p, written.clone()).await.unwrap();
-    trim_to(&log, p, Offset(4)).await;
+    trim_to(&*root, &*log, p, Offset(4)).await;
     for max in [1, 10] {
         match log.read(p, Offset(2), max).await {
             Err(LogError::Truncated {
@@ -660,14 +679,14 @@ pub async fn read_below_start_is_truncated<L: LogStore + LogRetention>(
 }
 
 /// A partition trimmed to its end is `Truncated` below the end and empty at it.
-pub async fn read_of_fully_trimmed_partition_is_truncated<L: LogStore + LogRetention>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn read_of_fully_trimmed_partition_is_truncated<R: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<R>, Arc<dyn LogStore>),
 ) {
-    let log = make(1).await;
+    let (root, log) = make(1).await;
     log.append(&lease(1), 0, batch(3, 1)).await.unwrap();
     log.append(&lease(1), 0, batch(2, 10)).await.unwrap();
     let end = log.end(0).await.unwrap();
-    trim_to(&log, 0, end).await;
+    trim_to(&*root, &*log, 0, end).await;
     match log.read(0, Offset(0), 1).await {
         Err(LogError::Truncated {
             partition: 0,
@@ -686,7 +705,7 @@ pub async fn read_of_fully_trimmed_partition_is_truncated<L: LogStore + LogReten
 }
 
 /// Run every check that trims (`LogRetention::trim`).
-pub async fn run_trimmed<L: LogStore + LogRetention + 'static>(make: impl AsyncFn(u32) -> L) {
+pub async fn run_trimmed<R: LogRetention>(make: impl AsyncFn(u32) -> (Arc<R>, Arc<dyn LogStore>)) {
     join_fresh_group_starts_at_log_start(&make).await;
     claim_fresh_group_starts_at_log_start(&make).await;
     read_below_start_is_truncated(&make).await;
@@ -695,7 +714,7 @@ pub async fn run_trimmed<L: LogStore + LogRetention + 'static>(make: impl AsyncF
 
 /// Run every check against fresh stores built by `make(partitions).await` (async so SQL
 /// backends can connect and migrate per store).
-pub async fn run_all<L: LogStore + 'static>(make: impl AsyncFn(u32) -> L) {
+pub async fn run_all(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     append_assigns_contiguous_offsets(&make).await;
     empty_append_consumes_nothing(&make).await;
     empty_append_fences_lower_epochs(&make).await;

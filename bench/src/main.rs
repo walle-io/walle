@@ -8,6 +8,10 @@
 //! Every log append and read is also timed exactly (one sample per operation), and the size of
 //! `walle.log_batches` with its TOAST table is sampled while the run lasts, with retention on or
 //! off (`--retention`).
+//!
+//! With `--sources <k>` the writers spread their batches round-robin over k source tables, each
+//! its own walle source with one pipeline, and the run also reports how many log entries the
+//! workers read for each row delivered (the read amplification of sources sharing a log).
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -129,6 +133,55 @@ struct Args {
     /// receiver's latency histogram stays commit-to-arrival, so it excludes the delay itself.
     #[arg(long, default_value_t = 0)]
     receiver_latency_ms: u64,
+    /// Spread the writes round-robin (one write transaction each) over this many source tables,
+    /// each its own source with one pipeline to the receiver. Above 1 the report adds the log
+    /// entries read by the workers per row delivered.
+    #[arg(long, default_value_t = 1)]
+    sources: u32,
+}
+
+/// Source `index`'s table, publication prefix and source id: `bench`, then `bench1`, `bench2`...
+fn source_name(index: u32) -> String {
+    if index == 0 {
+        "bench".to_owned()
+    } else {
+        format!("bench{index}")
+    }
+}
+
+/// The pipeline of source `index`: `hook`, then `hook1`, `hook2`...
+fn pipeline_name(index: u32) -> String {
+    if index == 0 {
+        "hook".to_owned()
+    } else {
+        format!("hook{index}")
+    }
+}
+
+/// The `sources` and `pipelines` sections: one source per table, one webhook pipeline each.
+fn sources_yaml(args: &Args, src_url: &str, hook_url: &str) -> (String, String) {
+    let fill = args
+        .fill_ms
+        .map(|ms| format!(", batch_max_fill: {ms}ms"))
+        .into_iter()
+        .chain(
+            args.in_flight
+                .map(|n| format!(", max_in_flight_batches: {n}")),
+        )
+        .collect::<String>();
+    let mut sources = String::from("sources:\n");
+    let mut pipelines = String::from("pipelines:\n");
+    for index in 0..args.sources {
+        let name = source_name(index);
+        sources.push_str(&format!(
+            "  - {{ id: {name}, kind: postgres, connection: \"{src_url}\", publication: {name}_pub{fill} }}\n"
+        ));
+        pipelines.push_str(&format!(
+            "  - id: {}\n    source: {name}\n    sink: {{ kind: webhook, config: {{ url: \"{hook_url}\" }} }}\n",
+            pipeline_name(index)
+        ));
+    }
+    (sources, pipelines)
 }
 
 /// Pipeline stage histograms (seconds), in pipeline order.
@@ -239,7 +292,7 @@ fn load_average() -> Option<f64> {
 fn print_summary(reports: &[Report]) {
     println!("summary over {} runs (median, min, max):", reports.len());
     type Headline = (&'static str, &'static str, fn(&Report) -> f64);
-    let rows: [Headline; 13] = [
+    let rows: [Headline; 14] = [
         ("receiver p50", "ms", |r| r.receiver_ms(0.50)),
         ("receiver p95", "ms", |r| r.receiver_ms(0.95)),
         ("receiver p99", "ms", |r| r.receiver_ms(0.99)),
@@ -255,8 +308,13 @@ fn print_summary(reports: &[Report]) {
         ("final log_batches size", "MiB", |r| {
             r.final_size().map_or(0.0, |s| mib(s.table_bytes))
         }),
+        ("read per delivered", "x", |r| r.read_per_delivered()),
     ];
     for (name, unit, value) in rows {
+        // The read counters are reported only with several sources (one keeps today's output).
+        if name == "read per delivered" && reports.first().is_some_and(|r| r.sources == 1) {
+            continue;
+        }
         let values: Vec<f64> = reports.iter().map(value).collect();
         if let Some((median, min, max)) = median_min_max(&values) {
             println!("  {name:<22} {median:>10.2}  {min:>10.2}  {max:>10.2} {unit}");
@@ -268,7 +326,11 @@ fn print_summary(reports: &[Report]) {
 #[derive(Debug)]
 struct Report {
     rows: u64,
+    /// `--sources`.
+    sources: u32,
     delivered: u64,
+    /// Log entries the workers' reads returned, over every pipeline.
+    read_rows: u64,
     insert_secs: f64,
     log_secs: f64,
     delivered_secs: f64,
@@ -304,6 +366,11 @@ impl Report {
         rate(self.delivered, self.delivered_secs)
     }
 
+    /// Log entries read by the workers per row delivered.
+    fn read_per_delivered(&self) -> f64 {
+        self.read_rows as f64 / self.delivered.max(1) as f64
+    }
+
     fn slot_lag_secs(&self) -> f64 {
         self.peak_slot_lag_bytes as f64 / self.wal_bytes_per_sec.max(1.0)
     }
@@ -334,6 +401,17 @@ impl Report {
                 .map_or_else(|| "unpaced".to_owned(), |r| format!("{r}/s"))
         );
         println!("delivered:               {}", self.delivered);
+        if self.sources > 1 {
+            println!(
+                "sources:                 {} (one pipeline each)",
+                self.sources
+            );
+            println!(
+                "rows read by workers:    {} ({:.2} per row delivered)",
+                self.read_rows,
+                self.read_per_delivered()
+            );
+        }
         println!(
             "source insert rate:      {:.0} rows/s ({:.1}s)",
             rate(self.rows, self.insert_secs),
@@ -460,17 +538,26 @@ fn quantile_ms(sorted: &[u64], q: f64) -> f64 {
 }
 
 /// Times every successful `append`, and every successful `read` that returned entries (an empty
-/// read is a poll, not a fetch), one exact sample each; every other method delegates.
+/// read is a poll, not a fetch), one exact sample each, and counts the entries reads return;
+/// every other method delegates.
 struct TimedLog {
     inner: Arc<dyn LogStore>,
     appends: Arc<Samples>,
     reads: Arc<Samples>,
+    read_rows: Arc<AtomicU64>,
 }
 
 #[async_trait]
 impl LogStore for TimedLog {
     fn partitions(&self) -> u32 {
         self.inner.partitions()
+    }
+
+    async fn shared_end(
+        &self,
+        partition: u32,
+    ) -> Result<walle_core::log::Offset, walle_core::log::LogError> {
+        self.inner.shared_end(partition).await
     }
 
     async fn append(
@@ -495,8 +582,12 @@ impl LogStore for TimedLog {
     ) -> Result<Vec<LogEntry>, LogError> {
         let started = Instant::now();
         let result = self.inner.read(partition, from, max).await;
-        if result.as_ref().is_ok_and(|entries| !entries.is_empty()) {
+        if let Ok(entries) = &result
+            && !entries.is_empty()
+        {
             self.reads.record(started);
+            self.read_rows
+                .fetch_add(entries.len() as u64, Ordering::Relaxed);
         }
         result
     }
@@ -788,6 +879,8 @@ async fn write_rows(src_url: &str, args: &Args, started: Instant) {
                     return;
                 }
                 let last = (first + args.batch).min(args.rows);
+                // Round-robin over the source tables, one write transaction each.
+                let table = source_name(u32::try_from((first / args.batch) % u64::from(args.sources)).expect("fits u32"));
                 if let Some(rate) = args.rate {
                     // Batch `first..` is due once `first` rows' worth of time has passed.
                     let due = Duration::from_secs_f64(first as f64 / rate as f64);
@@ -795,7 +888,9 @@ async fn write_rows(src_url: &str, args: &Args, started: Instant) {
                 }
                 if args.copy {
                     let mut copy = conn
-                        .copy_in_raw("COPY bench (id, payload) FROM STDIN (FORMAT csv)")
+                        .copy_in_raw(&format!(
+                            "COPY {table} (id, payload) FROM STDIN (FORMAT csv)"
+                        ))
                         .await
                         .expect("start copy");
                     let mut data = String::new();
@@ -808,7 +903,7 @@ async fn write_rows(src_url: &str, args: &Args, started: Instant) {
                     exec(
                         &mut conn,
                         &format!(
-                            "INSERT INTO bench SELECT g, '{PAYLOAD}' FROM generate_series({first}, {}) g",
+                            "INSERT INTO {table} SELECT g, '{PAYLOAD}' FROM generate_series({first}, {}) g",
                             last - 1
                         ),
                     )
@@ -847,19 +942,32 @@ async fn sample(src_url: String, peak_lag: Arc<AtomicI64>, stop: CancellationTok
 }
 
 async fn run_bench(args: Args) -> Report {
-    assert!(args.rows > 0 && args.writers > 0 && args.batch > 0 && args.partitions > 0);
+    assert!(
+        args.rows > 0
+            && args.writers > 0
+            && args.batch > 0
+            && args.partitions > 0
+            && args.sources > 0
+    );
     assert!(
         args.workers > 0 && (args.workers == 1 || args.distributed),
         "--workers above 1 needs --distributed"
     );
     // Every instance holds its own pools (a worker's is partitions + 8, a reader's the same
     // order), so several instances outgrow Postgres' default of 100 connections.
-    let sys_settings: &[(&str, &str)] = if args.workers > 1 {
+    // Several sources: each pipeline has its own pools on the system DB, and each source its own
+    // slot and walsender (plus etl's table-sync ones while it starts) on the source.
+    let sys_settings: &[(&str, &str)] = if args.workers > 1 || args.sources > 1 {
         &[("max_connections", "400")]
     } else {
         &[]
     };
-    let src_server = Server::start(args.pg_url.as_deref(), &[]).await;
+    let src_settings: &[(&str, &str)] = if args.sources > 1 {
+        &[("max_replication_slots", "64"), ("max_wal_senders", "64")]
+    } else {
+        &[]
+    };
+    let src_server = Server::start(args.pg_url.as_deref(), src_settings).await;
     let sys_server = match (&args.sys_pg_url, &args.pg_url) {
         (Some(url), _) => Server::start(Some(url), &[]).await,
         (None, Some(_)) => Server {
@@ -874,12 +982,17 @@ async fn run_bench(args: Args) -> Report {
         let mut conn = PgConnection::connect(&src_url)
             .await
             .expect("connect source");
-        exec(
-            &mut conn,
-            "CREATE TABLE bench (id bigint PRIMARY KEY, payload text NOT NULL); \
-             CREATE PUBLICATION bench_pub FOR TABLE bench;",
-        )
-        .await;
+        for index in 0..args.sources {
+            let name = source_name(index);
+            exec(
+                &mut conn,
+                &format!(
+                    "CREATE TABLE {name} (id bigint PRIMARY KEY, payload text NOT NULL); \
+                     CREATE PUBLICATION {name}_pub FOR TABLE {name};"
+                ),
+            )
+            .await;
+        }
     }
 
     let delivery = Arc::new(Delivery {
@@ -903,32 +1016,17 @@ async fn run_bench(args: Args) -> Report {
         .mount(&server)
         .await;
 
+    let (sources, pipelines) = sources_yaml(&args, &src_url, &format!("{}/hook", server.uri()));
     let yaml = format!(
         r#"
 system_db: "{sys_url}"
-{cluster}{log}sources:
-  - {{ id: bench, kind: postgres, connection: "{src_url}", publication: bench_pub{fill} }}
-{pools}{telemetry}pipelines:
-  - id: hook
-    source: bench
-    sink: {{ kind: webhook, config: {{ url: "{uri}/hook" }} }}
-"#,
+{cluster}{log}{sources}{pools}{telemetry}{pipelines}"#,
         cluster = if args.distributed {
             "cluster: { mode: distributed }\n"
         } else {
             ""
         },
         log = log_yaml(&args),
-        uri = server.uri(),
-        fill = args
-            .fill_ms
-            .map(|ms| format!(", batch_max_fill: {ms}ms"))
-            .into_iter()
-            .chain(
-                args.in_flight
-                    .map(|n| format!(", max_in_flight_batches: {n}"))
-            )
-            .collect::<String>(),
         pools = system_db_pool_yaml(args.reader_pool, args.worker_pool),
         // A section with no exporters: nothing listens or exports, but walle then runs its
         // gauge sampler, at the interval of the capture-backed telemetry below.
@@ -944,6 +1042,7 @@ system_db: "{sys_url}"
     let sampler_interval = args.sampler;
     let appends = Arc::new(Samples::default());
     let reads = Arc::new(Samples::default());
+    let read_rows = Arc::new(AtomicU64::new(0));
     // Instance 0 reports into the capture; the others run with no-op telemetry. Each instance
     // gets its own instance id (a fresh one at startup) and, in distributed mode, its own
     // coordinator and leases.
@@ -953,13 +1052,18 @@ system_db: "{sys_url}"
         let roles = BTreeSet::from([Role::Reader, Role::Worker]);
         let token = shutdown.clone();
         let run_capture = capture.clone().filter(|_| index == 0);
-        let (layer_appends, layer_reads) = (Arc::clone(&appends), Arc::clone(&reads));
+        let (layer_appends, layer_reads, layer_read_rows) = (
+            Arc::clone(&appends),
+            Arc::clone(&reads),
+            Arc::clone(&read_rows),
+        );
         let hooks = RunHooks {
-            log_layer: Some(LogLayer(Arc::new(move |inner| {
+            log_layer: Some(LogLayer(Arc::new(move |_, inner| {
                 Arc::new(TimedLog {
                     inner,
                     appends: Arc::clone(&layer_appends),
                     reads: Arc::clone(&layer_reads),
+                    read_rows: Arc::clone(&layer_read_rows),
                 })
             }))),
             ..RunHooks::default()
@@ -987,7 +1091,7 @@ system_db: "{sys_url}"
     // The first instance stands for the process while waiting for the slot and delivery.
     let mut walle = instances.remove(0);
 
-    wait_for_active_slot(&src_url, &mut walle).await;
+    wait_for_active_slots(&src_url, args.sources, &mut walle).await;
 
     let started = Instant::now();
     let started_wall = unix_micros();
@@ -1067,7 +1171,9 @@ system_db: "{sys_url}"
     let latency_us = delivery.latency_us.lock().expect("lock").clone();
     Report {
         rows: args.rows,
+        sources: args.sources,
         delivered: delivery.delivered.load(Ordering::SeqCst),
+        read_rows: read_rows.load(Ordering::SeqCst),
         insert_secs,
         log_secs,
         delivered_secs: delivered_at.duration_since(started).as_secs_f64(),
@@ -1093,20 +1199,23 @@ async fn wal_lsn(src_url: &str) -> i64 {
 }
 
 /// Seconds from `started_wall` (Unix micros) to the newest appended batch's `created_at`, which
-/// is the start time of its append transaction.
+/// is the start time of its append transaction. NaN when the janitor has already trimmed every
+/// batch (a short run with retention on).
 async fn log_window_secs(sys_url: &str, started_wall: i64) -> f64 {
     let mut conn = PgConnection::connect(sys_url).await.expect("connect");
-    let last_micros: f64 = sqlx::query_scalar(
+    let last_micros: Option<f64> = sqlx::query_scalar(
         "SELECT (extract(epoch FROM max(created_at)) * 1000000)::float8 FROM walle.log_batches",
     )
     .fetch_one(&mut conn)
     .await
     .expect("query log_batches");
-    (last_micros - started_wall as f64) / 1e6
+    last_micros.map_or(f64::NAN, |last| (last - started_wall as f64) / 1e6)
 }
 
-async fn wait_for_active_slot(
+/// Waits until `sources` replication slots of the source database are active.
+async fn wait_for_active_slots(
     src_url: &str,
+    sources: u32,
     walle: &mut tokio::task::JoinHandle<Result<(), walle::run::RunError>>,
 ) {
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -1118,11 +1227,14 @@ async fn wait_for_active_slot(
         .fetch_one(&mut conn)
         .await
         .expect("query slots");
-        if active > 0 {
+        if active >= i64::from(sources) {
             return;
         }
         assert!(!walle.is_finished(), "walle exited before streaming");
-        assert!(Instant::now() < deadline, "no active replication slot");
+        assert!(
+            Instant::now() < deadline,
+            "{active} of {sources} replication slots active"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -1220,6 +1332,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sources_flag_renders_config() {
+        let args = |n: &str| Args::parse_from(["bench", "--sources", n]);
+        let (sources, pipelines) = sources_yaml(&args("1"), "postgres://s/d", "http://r/hook");
+        assert_eq!(
+            sources,
+            "sources:\n  - { id: bench, kind: postgres, connection: \"postgres://s/d\", publication: bench_pub }\n"
+        );
+        assert_eq!(
+            pipelines,
+            "pipelines:\n  - id: hook\n    source: bench\n    sink: { kind: webhook, config: { url: \"http://r/hook\" } }\n"
+        );
+        let (sources, pipelines) = sources_yaml(&args("3"), "postgres://s/d", "http://r/hook");
+        let yaml = format!("system_db: \"postgres://x/y\"\n{sources}{pipelines}");
+        let config = Config::parse_with_env(&yaml, |_| None).expect("valid config");
+        assert_eq!(config.sources.len(), 3);
+        let ids: Vec<&str> = config.pipelines.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["hook", "hook1", "hook2"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn bench_sources_smoke() {
+        let args = Args::parse_from([
+            "bench",
+            "--rows",
+            "10000",
+            "--partitions",
+            "4",
+            "--sources",
+            "2",
+            "--timeout-secs",
+            "120",
+        ]);
+        let report = run_bench(args).await;
+        assert_eq!(report.delivered, 10_000);
+        assert!(report.read_rows >= 10_000, "{}", report.read_rows);
+    }
+
     #[tokio::test]
     #[ignore = "needs Docker"]
     async fn bench_smoke() {
@@ -1233,6 +1384,7 @@ mod tests {
         ]);
         let report = run_bench(args).await;
         assert_eq!(report.delivered, 10_000);
+        assert_eq!(report.read_rows, 10_000, "one source reads each entry once");
         assert!(report.latency_us.len() == 10_000);
         assert_eq!(report.stages.len(), STAGES.len());
         assert!(!report.appends.is_empty() && !report.reads.is_empty());

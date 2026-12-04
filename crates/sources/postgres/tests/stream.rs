@@ -13,8 +13,8 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use walle_core::emit::{EmitFuture, Emitter, LogEmitter};
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset, OffsetRange,
-    WriterLease,
+    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogNamespaces, LogStore, Offset,
+    OffsetRange, WriterLease,
 };
 use walle_core::schema::SchemaRegistry;
 use walle_core::source::Source;
@@ -33,7 +33,7 @@ async fn exec(url: &str, sql: &'static str) {
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
 
-async fn all_changes(log: &PgLog) -> Vec<Change> {
+async fn all_changes(log: &dyn LogStore) -> Vec<Change> {
     let mut changes = Vec::new();
     for partition in 0..PARTITIONS {
         let entries = log
@@ -91,7 +91,11 @@ async fn streams_insert_update_delete() {
     )
     .await;
 
-    let log = Arc::new(PgLog::connect(&sys, PARTITIONS).await.expect("connect log"));
+    let root = PgLog::connect(&sys, PARTITIONS).await.expect("connect log");
+    let log = root
+        .open(&SourceId::from("src"))
+        .await
+        .expect("open the source's log view");
     let emitter = Arc::new(LogEmitter::new(
         log.clone(),
         WriterLease {
@@ -100,7 +104,7 @@ async fn streams_insert_update_delete() {
         },
     ));
     let schemas = Arc::new(
-        PgSchemaRegistry::from_pool(log.read_pool().clone())
+        PgSchemaRegistry::from_pool(root.read_pool().clone())
             .await
             .expect("schema registry"),
     );
@@ -134,7 +138,7 @@ async fn streams_insert_update_delete() {
     .await;
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut changes = all_changes(&log).await;
+    let mut changes = all_changes(&*log).await;
     while changes.len() < 5 {
         assert!(
             Instant::now() < deadline,
@@ -142,7 +146,7 @@ async fn streams_insert_update_delete() {
             changes.len()
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
-        changes = all_changes(&log).await;
+        changes = all_changes(&*log).await;
     }
     assert_eq!(changes.len(), 5, "{changes:?}");
     let log_order = changes.clone();
@@ -237,9 +241,13 @@ async fn changes_carry_registered_schema_version() {
     )
     .await;
 
-    let log = Arc::new(PgLog::connect(&sys, PARTITIONS).await.expect("connect log"));
+    let root = PgLog::connect(&sys, PARTITIONS).await.expect("connect log");
+    let log = root
+        .open(&SourceId::from("src"))
+        .await
+        .expect("open the source's log view");
     let schemas = Arc::new(
-        PgSchemaRegistry::from_pool(log.read_pool().clone())
+        PgSchemaRegistry::from_pool(root.read_pool().clone())
             .await
             .expect("schema registry"),
     );
@@ -278,11 +286,11 @@ async fn changes_carry_registered_schema_version() {
     .await;
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut changes = all_changes(&log).await;
+    let mut changes = all_changes(&*log).await;
     while changes.len() < 2 {
         assert!(Instant::now() < deadline, "only {changes:?} after 10s");
         tokio::time::sleep(Duration::from_millis(100)).await;
-        changes = all_changes(&log).await;
+        changes = all_changes(&*log).await;
     }
     assert_eq!(changes.len(), 2, "{changes:?}");
 
@@ -381,7 +389,11 @@ async fn slot_stats_reports_lag_and_status() {
     )
     .await;
 
-    let log = Arc::new(PgLog::connect(&sys, PARTITIONS).await.expect("connect log"));
+    let root = PgLog::connect(&sys, PARTITIONS).await.expect("connect log");
+    let log = root
+        .open(&SourceId::from("src"))
+        .await
+        .expect("open the source's log view");
     let gate = Arc::new(Semaphore::new(0));
     let emitter = Arc::new(GatedEmitter {
         gate: gate.clone(),
@@ -395,7 +407,7 @@ async fn slot_stats_reports_lag_and_status() {
         last: Mutex::default(),
     });
     let schemas = Arc::new(
-        PgSchemaRegistry::from_pool(log.read_pool().clone())
+        PgSchemaRegistry::from_pool(root.read_pool().clone())
             .await
             .expect("schema registry"),
     );
@@ -469,7 +481,7 @@ async fn slot_stats_absent_slot_is_none() {
 /// failing append is held until another batch is dispatched (or 5s pass), and records how many
 /// batches were in flight when it failed.
 struct FlakyLog {
-    inner: Arc<PgLog>,
+    inner: Arc<dyn LogStore>,
     calls: AtomicUsize,
     fail_at: usize,
     failed: AtomicBool,
@@ -518,6 +530,13 @@ impl Emitter for Depth {
 impl LogStore for FlakyLog {
     fn partitions(&self) -> u32 {
         self.inner.partitions()
+    }
+
+    async fn shared_end(
+        &self,
+        partition: u32,
+    ) -> Result<walle_core::log::Offset, walle_core::log::LogError> {
+        self.inner.shared_end(partition).await
     }
 
     async fn append(
@@ -607,7 +626,7 @@ impl LogStore for FlakyLog {
 }
 
 /// Every log entry, per partition in offset order.
-async fn read_all(log: &PgLog) -> Vec<Vec<Change>> {
+async fn read_all(log: &dyn LogStore) -> Vec<Vec<Change>> {
     let mut partitions = Vec::new();
     for partition in 0..PARTITIONS {
         let mut changes = Vec::new();
@@ -667,7 +686,11 @@ async fn pipelined_emit_survives_injected_append_failure() {
     )
     .await;
 
-    let log = Arc::new(PgLog::connect(&sys, PARTITIONS).await.expect("connect log"));
+    let root = PgLog::connect(&sys, PARTITIONS).await.expect("connect log");
+    let log = root
+        .open(&SourceId::from("src"))
+        .await
+        .expect("open the source's log view");
     let in_flight = Arc::new(AtomicUsize::new(0));
     let flaky = Arc::new(FlakyLog {
         inner: log.clone(),
@@ -688,7 +711,7 @@ async fn pipelined_emit_survives_injected_append_failure() {
         in_flight,
     });
     let schemas = Arc::new(
-        PgSchemaRegistry::from_pool(log.read_pool().clone())
+        PgSchemaRegistry::from_pool(root.read_pool().clone())
             .await
             .expect("schema registry"),
     );
@@ -732,7 +755,7 @@ async fn pipelined_emit_survives_injected_append_failure() {
                 .await
                 .expect("confirmed lsn");
                 let lsn = confirmed.as_deref().map_or(0, parse_lsn);
-                let entries = read_all(&log).await;
+                let entries = read_all(&*log).await;
                 let committed = committed.lock().unwrap().clone();
                 if let Some(t) = undelivered(&committed, lsn, &entries) {
                     panic!("slot confirmed {lsn:X} past undelivered transaction {t}");
@@ -782,7 +805,7 @@ async fn pipelined_emit_survives_injected_append_failure() {
 
     let deadline = Instant::now() + Duration::from_secs(120);
     let entries = loop {
-        let entries = read_all(&log).await;
+        let entries = read_all(&*log).await;
         if entries.iter().map(Vec::len).sum::<usize>() >= 2 * ROWS as usize {
             break entries;
         }
@@ -860,7 +883,11 @@ async fn reader_start_fences_backfill_writer() {
     )
     .await;
 
-    let log = Arc::new(PgLog::connect(&sys, PARTITIONS).await.expect("connect log"));
+    let root = PgLog::connect(&sys, PARTITIONS).await.expect("connect log");
+    let log = root
+        .open(&SourceId::from("src"))
+        .await
+        .expect("open the source's log view");
     // An older process (epoch 2) had appended as the backfill writer.
     let stale = WriterLease {
         writer: "backfill:src".into(),
@@ -877,7 +904,7 @@ async fn reader_start_fences_backfill_writer() {
         },
     ));
     let schemas = Arc::new(
-        PgSchemaRegistry::from_pool(log.read_pool().clone())
+        PgSchemaRegistry::from_pool(root.read_pool().clone())
             .await
             .expect("schema registry"),
     );

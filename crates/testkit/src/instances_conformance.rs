@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use uuid::Uuid;
 use walle_core::cluster::ClusterMode;
-use walle_core::emit::Blocked;
+use walle_core::emit::{BlockMap, Blocked};
 use walle_core::health::{ComponentStatus, ReadinessReport};
 use walle_core::instances::{
     ClusterReport, Instance, InstanceRegistry, InstanceReport, LogSummary, PipelineTotals,
@@ -43,7 +43,13 @@ pub fn instance(id: u128) -> Instance {
                         role_state: None,
                     },
                 ],
-                blocked: None,
+                blocked: BlockMap::from([(
+                    "main".into(),
+                    Blocked {
+                        pipelines: vec!["orders".into()],
+                        reasons: vec![LimitKind::Bytes],
+                    },
+                )]),
             },
             totals: Totals {
                 sources: BTreeMap::from([("main".into(), 9_007_199_254_740_993)]),

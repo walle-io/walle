@@ -2,6 +2,9 @@
 //! conformance suite, and what only a shared database can show (trims of two processes, trims
 //! racing appends and joins, `VACUUM`). Run with
 //! `cargo test -p walle-log-sql --test retention_postgres -- --ignored`.
+//!
+//! Each log is used through namespace `src`'s view; retention takes physical partitions
+//! (`src`'s partition `i` is physical `partitions + i` in a fresh log).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9,8 +12,12 @@ use std::time::{Duration, Instant};
 
 use sqlx::Connection;
 use walle_core::audit::{AuditEvent, AuditFilter, AuditStore};
-use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore, Offset, WriterLease};
+use walle_core::log::{
+    ConsumerGroup, ConsumerLease, LogError, LogNamespaces, LogStore, Offset, WriterLease,
+};
 use walle_core::retention::{ForgetBy, LogRetention, Trimmed};
+use walle_core::{Change, SourceId};
+use walle_log_sql::testing::seed_shared_range;
 use walle_log_sql::{PgAudit, PgLog, VACUUM_LOCK_CLASS};
 use walle_testkit::pg::PgContainer;
 use walle_testkit::retention_conformance as c;
@@ -23,10 +30,61 @@ async fn fresh_url(pg: &PgContainer) -> String {
     pg.url(&name)
 }
 
-async fn fresh_log(pg: &PgContainer, partitions: u32) -> PgLog {
-    PgLog::connect(&fresh_url(pg).await, partitions)
+/// The log at `url`, opened with `partitions`, and its view of namespace `src`.
+async fn handle(url: &str, partitions: u32) -> (Arc<PgLog>, Arc<dyn LogStore>) {
+    let log = Arc::new(
+        PgLog::connect(url, partitions)
+            .await
+            .expect("connect PgLog"),
+    );
+    let view = log.open(&SourceId::from("src")).await.expect("open src");
+    (log, view)
+}
+
+/// A fresh log as a retention root and a view.
+async fn rooted(pg: &PgContainer, partitions: u32) -> (Arc<PgLog>, Arc<dyn LogStore>) {
+    handle(&fresh_url(pg).await, partitions).await
+}
+
+/// A fresh log whose frozen shared range holds `entries`, each appended before 0017 by
+/// `reader:<source>` as one batch, then upgraded by `connect`.
+async fn seeded(pg: &PgContainer, partitions: u32, entries: Vec<(u32, Change)>) -> Arc<PgLog> {
+    let url = fresh_url(pg).await;
+    let appends: Vec<(String, u32, Vec<Change>)> = entries
+        .into_iter()
+        .map(|(p, c)| (format!("reader:{}", c.source_id), p, vec![c]))
+        .collect();
+    seed_shared_range(&url, partitions, &appends)
         .await
-        .expect("connect PgLog")
+        .expect("seed the shared range");
+    Arc::new(
+        PgLog::connect(&url, partitions)
+            .await
+            .expect("connect PgLog"),
+    )
+}
+
+/// Clear the namespace of `group`'s row in `partition`, as 0017 leaves a row written before it.
+async fn unadopt(log: &PgLog, group: &str, partition: u32) {
+    sqlx::query(
+        "UPDATE walle.consumer_offsets SET namespace = NULL WHERE grp = $1 AND partition = $2",
+    )
+    .bind(group)
+    .bind(partition as i32)
+    .execute(log.read_pool())
+    .await
+    .unwrap();
+}
+
+/// `src`'s physical partition `i`.
+async fn src_physical(log: &PgLog, i: u32) -> u32 {
+    log.namespaces()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|ns| ns.id == "src")
+        .expect("src exists")
+        .physical(i)
 }
 
 macro_rules! conformance {
@@ -35,7 +93,7 @@ macro_rules! conformance {
         #[ignore = "needs Docker"]
         async fn $check() {
             let pg = PgContainer::start().await;
-            c::$check(async |n| fresh_log(&pg, n).await).await;
+            c::$check(async |n| rooted(&pg, n).await).await;
         }
     )+};
 }
@@ -59,9 +117,56 @@ conformance!(
     record_skip_is_owner_fenced,
 );
 
+macro_rules! namespaces {
+    ($($check:ident),+ $(,)?) => {$(
+        #[tokio::test]
+        #[ignore = "needs Docker"]
+        async fn $check() {
+            let pg = PgContainer::start().await;
+            c::$check(async |n, shared| seeded(&pg, n, shared).await).await;
+        }
+    )+};
+}
+
+namespaces!(
+    namespace_trim_is_bounded_by_its_own_groups,
+    shared_trim_waits_for_every_group,
+    unconsumed_namespace_trims_to_the_given_bound,
+    usage_splits_the_shared_remainder,
+);
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn unadopted_group_holds_every_namespace() {
+    let pg = PgContainer::start().await;
+    c::unadopted_group_holds_every_namespace(
+        async |n, shared| seeded(&pg, n, shared).await,
+        unadopt,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn unadopted_group_below_the_shared_end_holds_it() {
+    let pg = PgContainer::start().await;
+    c::unadopted_group_below_the_shared_end_holds_it(
+        async |n, shared| seeded(&pg, n, shared).await,
+        unadopt,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn run_namespaces() {
+    let pg = PgContainer::start().await;
+    c::run_namespaces(async |n, shared| seeded(&pg, n, shared).await, unadopt).await;
+}
+
 /// The audit rows in `walle.audit`, oldest first, read through the audit store.
-async fn audit_rows(log: &PgLog) -> Vec<AuditEvent> {
-    let audit = PgAudit::from_pool(log.read_pool().clone()).await.unwrap();
+async fn audit_rows(root: &PgLog) -> Vec<AuditEvent> {
+    let audit = PgAudit::from_pool(root.read_pool().clone()).await.unwrap();
     let mut rows = audit
         .list(AuditFilter {
             after: None,
@@ -79,14 +184,14 @@ async fn audit_rows(log: &PgLog) -> Vec<AuditEvent> {
 #[ignore = "needs Docker"]
 async fn forget_group_writes_one_audit_row() {
     let pg = PgContainer::start().await;
-    c::forget_group_writes_one_audit_row(async |n| fresh_log(&pg, n).await, audit_rows).await;
+    c::forget_group_writes_one_audit_row(async |n| rooted(&pg, n).await, audit_rows).await;
 }
 
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn run_all() {
     let pg = PgContainer::start().await;
-    c::run_all(async |n| fresh_log(&pg, n).await).await;
+    c::run_all(async |n| rooted(&pg, n).await).await;
 }
 
 fn writer() -> WriterLease {
@@ -111,25 +216,34 @@ fn batch(n: u64, lsn: &mut u64) -> Vec<walle_core::Change> {
     changes
 }
 
-async fn start(log: &PgLog, partition: u32) -> Offset {
-    log.usage().await.unwrap().partitions[partition as usize].start
+/// The log start of `src`'s partition `partition`.
+async fn start(root: &PgLog, partition: u32) -> Offset {
+    let physical = src_physical(root, partition).await;
+    root.usage()
+        .await
+        .unwrap()
+        .partitions
+        .into_iter()
+        .find(|p| p.physical == physical)
+        .expect("listed")
+        .start
 }
 
-async fn dead_tuples(log: &PgLog) -> i64 {
+async fn dead_tuples(root: &PgLog) -> i64 {
     sqlx::query_scalar(
         "SELECT n_dead_tup FROM pg_stat_user_tables \
          WHERE schemaname = 'walle' AND relname = 'log_batches'",
     )
-    .fetch_one(log.read_pool())
+    .fetch_one(root.read_pool())
     .await
     .unwrap()
 }
 
 /// Poll `dead_tuples` until `done` holds (statistics reach the views asynchronously).
-async fn wait_for_dead_tuples(log: &PgLog, done: impl Fn(i64) -> bool) -> i64 {
+async fn wait_for_dead_tuples(root: &PgLog, done: impl Fn(i64) -> bool) -> i64 {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let dead = dead_tuples(log).await;
+        let dead = dead_tuples(root).await;
         if done(dead) || Instant::now() > deadline {
             return dead;
         }
@@ -144,8 +258,8 @@ async fn wait_for_dead_tuples(log: &PgLog, done: impl Fn(i64) -> bool) -> i64 {
 async fn vacuum_runs_and_is_exclusive() {
     let pg = PgContainer::start().await;
     let url = fresh_url(&pg).await;
-    let one = PgLog::connect(&url, 1).await.unwrap();
-    let two = PgLog::connect(&url, 1).await.unwrap();
+    let (one, one_log) = handle(&url, 1).await;
+    let (two, _) = handle(&url, 1).await;
     for _ in 0..5 {
         let (a, b) = tokio::join!(one.vacuum(), two.vacuum());
         let (a, b) = (a.unwrap(), b.unwrap());
@@ -168,7 +282,7 @@ async fn vacuum_runs_and_is_exclusive() {
         );
     }
     one.usage().await.unwrap();
-    assert!(one.read(0, Offset(0), 1).await.unwrap().is_empty());
+    assert!(one_log.read(0, Offset(0), 1).await.unwrap().is_empty());
     let released: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
         .bind(VACUUM_LOCK_CLASS)
         .fetch_one(&mut holder)
@@ -182,13 +296,19 @@ async fn vacuum_runs_and_is_exclusive() {
 
     let mut lsn = 1;
     for _ in 0..50 {
-        one.append(&writer(), 0, batch(2, &mut lsn)).await.unwrap();
+        one_log
+            .append(&writer(), 0, batch(2, &mut lsn))
+            .await
+            .unwrap();
     }
     let g = ConsumerGroup("g".into());
-    one.join(&g, &consumer(), 0).await.unwrap();
-    one.commit(&g, &consumer(), 0, Offset(100)).await.unwrap();
+    one_log.join(&g, &consumer(), 0).await.unwrap();
+    one_log
+        .commit(&g, &consumer(), 0, Offset(100))
+        .await
+        .unwrap();
     let trimmed = one
-        .trim(0, Duration::ZERO, u32::MAX)
+        .trim(src_physical(&one, 0).await, Duration::ZERO, u32::MAX, None)
         .await
         .unwrap()
         .unwrap();
@@ -213,14 +333,14 @@ async fn vacuum_runs_and_is_exclusive() {
 async fn concurrent_trims_on_two_handles_never_double_delete() {
     let pg = PgContainer::start().await;
     let url = fresh_url(&pg).await;
-    let one = Arc::new(PgLog::connect(&url, 1).await.unwrap());
-    let two = Arc::new(PgLog::connect(&url, 1).await.unwrap());
+    let (one, one_log) = handle(&url, 1).await;
+    let (two, two_log) = handle(&url, 1).await;
     let g = ConsumerGroup("g".into());
-    one.join(&g, &consumer(), 0).await.unwrap();
+    one_log.join(&g, &consumer(), 0).await.unwrap();
     let stop = Arc::new(AtomicBool::new(false));
 
     let appender = {
-        let (log, stop) = (Arc::clone(&one), Arc::clone(&stop));
+        let (log, stop) = (Arc::clone(&one_log), Arc::clone(&stop));
         tokio::spawn(async move {
             let mut lsn = 1;
             let mut n = 0;
@@ -233,7 +353,7 @@ async fn concurrent_trims_on_two_handles_never_double_delete() {
         })
     };
     let committer = {
-        let (log, stop, g) = (Arc::clone(&two), Arc::clone(&stop), g.clone());
+        let (log, stop, g) = (Arc::clone(&two_log), Arc::clone(&stop), g.clone());
         tokio::spawn(async move {
             while !stop.load(Ordering::Relaxed) {
                 let end = log.end(0).await.unwrap();
@@ -242,12 +362,13 @@ async fn concurrent_trims_on_two_handles_never_double_delete() {
             }
         })
     };
+    let physical = src_physical(&one, 0).await;
     let trimmer = |log: Arc<PgLog>| {
         let stop = Arc::clone(&stop);
         tokio::spawn(async move {
             let mut results: Vec<Option<Trimmed>> = Vec::new();
             while !stop.load(Ordering::Relaxed) {
-                results.push(log.trim(0, Duration::ZERO, 3).await.unwrap());
+                results.push(log.trim(physical, Duration::ZERO, 3, None).await.unwrap());
             }
             results
         })
@@ -277,9 +398,9 @@ async fn concurrent_trims_on_two_handles_never_double_delete() {
     let start = start(&one, 0).await;
     assert_eq!(next, start.0, "trimmed entries add up to the log start");
     assert!(!ranges.is_empty(), "nothing was trimmed");
-    let end = one.end(0).await.unwrap();
+    let end = one_log.end(0).await.unwrap();
     if start < end {
-        assert_eq!(one.read(0, start, 1).await.unwrap()[0].offset, start);
+        assert_eq!(one_log.read(0, start, 1).await.unwrap()[0].offset, start);
     }
     eprintln!(
         "{} trims deleted, {skipped} found the lock held",
@@ -293,7 +414,7 @@ async fn concurrent_trims_on_two_handles_never_double_delete() {
 async fn trim_never_blocks_appends() {
     let pg = PgContainer::start().await;
     let url = fresh_url(&pg).await;
-    let log = Arc::new(PgLog::connect(&url, 1).await.unwrap());
+    let (root, log) = handle(&url, 1).await;
     let mut lsn = 1;
     for _ in 0..10 {
         log.append(&writer(), 0, batch(2, &mut lsn)).await.unwrap();
@@ -305,9 +426,10 @@ async fn trim_never_blocks_appends() {
     let (held_tx, held_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let trim = {
-        let log = Arc::clone(&log);
+        let root = Arc::clone(&root);
         tokio::spawn(async move {
-            log.trim_holding(0, Duration::ZERO, u32::MAX, held_tx, async {
+            let physical = src_physical(&root, 0).await;
+            root.trim_holding(physical, Duration::ZERO, u32::MAX, held_tx, async {
                 let _ = release_rx.await;
             })
             .await
@@ -315,8 +437,15 @@ async fn trim_never_blocks_appends() {
     };
     held_rx.await.expect("the trim reached its hold point");
     // Another process's trim of the partition is turned away meanwhile.
-    let other = PgLog::connect(&url, 1).await.unwrap();
-    assert!(other.trim(0, Duration::ZERO, 1).await.unwrap().is_none());
+    let (other, _) = handle(&url, 1).await;
+    let physical = src_physical(&other, 0).await;
+    assert!(
+        other
+            .trim(physical, Duration::ZERO, 1, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let started = Instant::now();
     let appended = tokio::time::timeout(
@@ -348,10 +477,11 @@ async fn trim_never_blocks_appends() {
 async fn join_races_trim_without_truncation() {
     let pg = PgContainer::start().await;
     let url = fresh_url(&pg).await;
-    let one = PgLog::connect(&url, 1).await.unwrap();
-    let two = PgLog::connect(&url, 1).await.unwrap();
+    let (root, one) = handle(&url, 1).await;
+    let (two, _) = handle(&url, 1).await;
     let a = ConsumerGroup("a".into());
     one.join(&a, &consumer(), 0).await.unwrap();
+    let physical = src_physical(&two, 0).await;
     let mut lsn = 1;
     let mut trimmed_rounds = 0;
     for round in 0..200 {
@@ -368,14 +498,14 @@ async fn join_races_trim_without_truncation() {
                 tokio::time::sleep(stagger).await;
                 one.join(&fresh, &lease, 0).await
             },
-            two.trim(0, Duration::ZERO, u32::MAX),
+            two.trim(physical, Duration::ZERO, u32::MAX, None),
         );
         committed.unwrap();
         let joined = joined.unwrap();
         if trimmed.unwrap().is_some_and(|t| t.entries > 0) {
             trimmed_rounds += 1;
         }
-        let start = start(&one, 0).await;
+        let start = start(&root, 0).await;
         assert!(
             start <= joined,
             "round {round}: start {start:?} passed {joined:?}"
@@ -389,7 +519,7 @@ async fn join_races_trim_without_truncation() {
             Err(e) => panic!("round {round}: {e}"),
         }
         // Done with it: forget it, so it does not hold the next rounds' trims.
-        one.forget_group(&fresh.0, ForgetBy::Grace).await.unwrap();
+        root.forget_group(&fresh.0, ForgetBy::Grace).await.unwrap();
     }
     eprintln!("{trimmed_rounds} of 200 rounds trimmed something");
 }
@@ -404,10 +534,11 @@ async fn join_races_trim_without_truncation() {
 async fn claim_races_trim_without_truncation() {
     let pg = PgContainer::start().await;
     let url = fresh_url(&pg).await;
-    let one = PgLog::connect(&url, 1).await.unwrap();
-    let two = PgLog::connect(&url, 1).await.unwrap();
+    let (root, one) = handle(&url, 1).await;
+    let (two_root, two) = handle(&url, 1).await;
     let a = ConsumerGroup("a".into());
     one.claim(&a, &consumer(), 0).await.unwrap();
+    let physical = src_physical(&two_root, 0).await;
     let mut lsn = 1;
     let mut trimmed_rounds = 0;
     for round in 0..200u64 {
@@ -426,7 +557,7 @@ async fn claim_races_trim_without_truncation() {
                 tokio::time::sleep(stagger).await;
                 one.claim(&fresh, &consumer(), 0).await
             },
-            two.trim(0, Duration::ZERO, u32::MAX),
+            two_root.trim(physical, Duration::ZERO, u32::MAX, None),
         );
         committed.unwrap();
         reclaimed.unwrap();
@@ -434,7 +565,7 @@ async fn claim_races_trim_without_truncation() {
         if trimmed.unwrap().is_some_and(|t| t.entries > 0) {
             trimmed_rounds += 1;
         }
-        let start = start(&one, 0).await;
+        let start = start(&root, 0).await;
         assert!(
             start <= claimed,
             "round {round}: start {start:?} passed {claimed:?}"
@@ -456,7 +587,7 @@ async fn claim_races_trim_without_truncation() {
             one.commit(&a, &stale, 0, end).await,
             Err(LogError::ConsumerFenced { .. })
         ));
-        one.forget_group(&fresh.0, ForgetBy::Grace).await.unwrap();
+        root.forget_group(&fresh.0, ForgetBy::Grace).await.unwrap();
     }
     eprintln!("{trimmed_rounds} of 200 rounds trimmed something");
 }
@@ -469,7 +600,7 @@ async fn claim_races_trim_without_truncation() {
 #[ignore = "needs Docker"]
 async fn backlog_probes_start_at_the_log_start() {
     let pg = PgContainer::start().await;
-    let log = fresh_log(&pg, 1).await;
+    let (root, log) = rooted(&pg, 1).await;
     let mut lsn = 1;
     for _ in 0..20 {
         log.append(&writer(), 0, batch(5, &mut lsn)).await.unwrap();
@@ -477,35 +608,36 @@ async fn backlog_probes_start_at_the_log_start() {
     let g = ConsumerGroup("g".into());
     log.join(&g, &consumer(), 0).await.unwrap();
     log.commit(&g, &consumer(), 0, Offset(52)).await.unwrap();
-    let trimmed = log
-        .trim(0, Duration::ZERO, u32::MAX)
+    let physical = src_physical(&root, 0).await;
+    let trimmed = root
+        .trim(physical, Duration::ZERO, u32::MAX, None)
         .await
         .unwrap()
         .unwrap();
     assert_eq!((trimmed.batches, trimmed.start), (10, Offset(50)));
 
-    let usage = log.usage().await.unwrap();
+    let usage = root.usage().await.unwrap();
     let group = &usage.groups[0];
     assert_eq!(group.entries, 48);
     assert!(group.oldest.is_some());
-    let spans = log.oldest_batches(0, Offset(3), 100).await.unwrap();
+    let spans = root.oldest_batches("src", 0, Offset(3), 100).await.unwrap();
     assert_eq!(spans.len(), 10);
     assert_eq!(spans[0].start, Offset(50));
-    let spans = log.oldest_batches(0, Offset(52), 1).await.unwrap();
+    let spans = root.oldest_batches("src", 0, Offset(52), 1).await.unwrap();
     assert_eq!(spans[0].start, Offset(50), "the batch containing 52");
 
     log.commit(&g, &consumer(), 0, Offset(100)).await.unwrap();
-    let trimmed = log
-        .trim(0, Duration::ZERO, u32::MAX)
+    let trimmed = root
+        .trim(physical, Duration::ZERO, u32::MAX, None)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(trimmed.start, Offset(100));
-    let usage = log.usage().await.unwrap();
+    let usage = root.usage().await.unwrap();
     let group = &usage.groups[0];
     assert_eq!((group.entries, group.bytes, group.oldest), (0, 0, None));
     assert!(
-        log.oldest_batches(0, Offset(0), 10)
+        root.oldest_batches("src", 0, Offset(0), 10)
             .await
             .unwrap()
             .is_empty()

@@ -8,7 +8,9 @@ use std::path::Path;
 
 use walle_core::migrations::MigrationStatus;
 use walle_core::preflight::{Finding, Severity};
-use walle_core::retention::{BacklogDiscard, LimitKind, LogRetention, LogUsage, evaluate_backlogs};
+use walle_core::retention::{
+    BacklogDiscard, LimitKind, LogRetention, LogUsage, evaluate_backlogs, evaluate_unconsumed,
+};
 use walle_core::sink::SinkCheck;
 use walle_source_postgres::preflight::{SourceTarget, check_source};
 
@@ -92,8 +94,27 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
             "orphan_grace",
             Severity::Warn,
             "log.orphan_grace is null: the consumer group of a removed pipeline is never \
-             forgotten automatically and holds retention (and, under `block`, every source) \
+             forgotten automatically and holds retention \
              until `walle log forget-group <id>` is run",
+        ));
+    }
+    // Decision N8: a source no pipeline reads has a namespace nothing consumes.
+    for source in &config.sources {
+        if config.pipelines.iter().any(|p| p.source == source.id) {
+            continue;
+        }
+        findings.push(Finding::new(
+            &format!("source {}", source.id),
+            "pipelines",
+            Severity::Warn,
+            format!(
+                "no pipeline reads it: its reader fills a namespace nothing consumes, held to \
+                 log.backlog ({}): under discard: old trimmed from its front, under discard: \
+                 block its reader waits at the limit; add a pipeline or remove the source",
+                crate::log_cmd::limits_line(&walle_api::ops::log::limits_view(
+                    &config.backlog_limits_default()
+                ))
+            ),
         ));
     }
     for pipeline in &config.pipelines {
@@ -358,7 +379,8 @@ async fn log_findings(config: &Config) -> Vec<Finding> {
         Ok(Err(e)) => vec![finding(Severity::Fail, e)],
         Ok(Ok(None)) => Vec::new(),
         Ok(Ok(Some((usage, orphans, configured)))) => {
-            let mut findings = backlog_findings(config, &usage, &configured);
+            let mut findings = namespace_findings(config, &usage);
+            findings.extend(backlog_findings(config, &usage, &configured));
             findings.extend(orphan_findings(config, &orphans));
             findings
         }
@@ -480,7 +502,10 @@ fn backlog_findings(
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     let groups = walle_api::ops::log::group_backlogs(usage, configured);
-    for state in evaluate_backlogs(usage, &|group| config.backlog_limits(group)) {
+    let sources = config.pipeline_sources();
+    for state in evaluate_backlogs(usage, &|group| config.backlog_limits(group), &|group| {
+        sources.get(group).cloned()
+    }) {
         let limits = config.backlog_limits(&state.group);
         let configured = configured.contains(&state.group);
         let subject = match configured {
@@ -534,37 +559,65 @@ fn backlog_findings(
             ));
             continue;
         }
-        let describe = |kind: LimitKind| match kind {
+        // Each limit with the values it was judged on: the namespace part for a block
+        // (decision N7), the whole backlog otherwise.
+        let describe = |kind: LimitKind,
+                        entries: u64,
+                        bytes: u64,
+                        age: Option<std::time::Duration>| match kind {
             LimitKind::Messages => format!(
                 "max_messages: {} of {} entries",
-                state.entries,
+                entries,
                 limits.max_messages.unwrap_or_default()
             ),
             LimitKind::Bytes => format!(
                 "max_bytes: {} of {}",
-                bytesize::ByteSize(state.bytes),
+                bytesize::ByteSize(bytes),
                 bytesize::ByteSize(limits.max_bytes.unwrap_or_default())
             ),
             LimitKind::Age => format!(
                 "max_age: {} of {}",
-                humantime::format_duration(state.age.unwrap_or_default()),
+                humantime::format_duration(age.unwrap_or_default()),
                 humantime::format_duration(limits.max_age.unwrap_or_default())
             ),
         };
         if !state.over.is_empty() {
-            let reached = state
-                .over
+            let (over, entries, bytes, age) = if state.blocks() {
+                (
+                    &state.block_over,
+                    state.block_entries,
+                    state.block_bytes,
+                    state.block_age,
+                )
+            } else {
+                (&state.over, state.entries, state.bytes, state.age)
+            };
+            let reached = over
                 .iter()
-                .map(|k| describe(*k))
+                .map(|k| describe(*k, entries, bytes, age))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let source = state
+                .source
+                .as_ref()
+                .map_or_else(|| "its source".to_owned(), |s| format!("source {s}"));
             findings.push(match state.discard {
-                BacklogDiscard::Block => Finding::new(
+                BacklogDiscard::Block if state.blocks() => Finding::new(
                     &subject,
                     "backlog",
                     Severity::Fail,
                     format!(
-                        "blocked, discard is block ({reached}): every source's reader is held until the backlog is under its limits"
+                        "blocked, discard is block ({reached}): {source}'s reader is held until the backlog is under its limits"
+                    ),
+                ),
+                // Over only with the shared remainder, which stopping a source cannot shrink
+                // (decision N7).
+                BacklogDiscard::Block => Finding::new(
+                    &subject,
+                    "backlog",
+                    Severity::Warn,
+                    format!(
+                        "at a limit, discard is block ({reached}), but its changes in {source}'s namespace are under the limits: the rest was written before the upgrade to namespaces and does not hold the reader"
                     ),
                 ),
                 BacklogDiscard::Old => Finding::new(
@@ -606,7 +659,13 @@ fn backlog_findings(
         let near_limits: Vec<String> = nearness
             .iter()
             .filter_map(|(kind, percent)| {
-                percent.map(|p| format!("{p} % of {} ({})", kind.as_str(), describe(*kind)))
+                percent.map(|p| {
+                    format!(
+                        "{p} % of {} ({})",
+                        kind.as_str(),
+                        describe(*kind, state.entries, state.bytes, state.age)
+                    )
+                })
             })
             .collect();
         if !near_limits.is_empty() {
@@ -624,6 +683,74 @@ fn backlog_findings(
                 format!("{held}, under its limits"),
             ));
         }
+    }
+    findings
+}
+
+/// The namespaces of the log against this config (decisions N8, N9): a Fail per pipeline whose
+/// consumer group records another source's namespace (its workers refuse it,
+/// `NamespaceMismatch`), and a finding per namespace no group reads, held to `log.backlog`: a
+/// Fail while that holds its reader, a Warn otherwise.
+fn namespace_findings(config: &Config, usage: &LogUsage) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for pipeline in &config.pipelines {
+        let stored: std::collections::BTreeSet<&str> = usage
+            .groups
+            .iter()
+            .filter(|g| g.group == pipeline.id)
+            .filter_map(|g| g.namespace.as_deref())
+            .filter(|ns| *ns != pipeline.source)
+            .collect();
+        for namespace in stored {
+            findings.push(Finding::new(
+                &format!("pipeline {}", pipeline.id),
+                "namespace",
+                Severity::Fail,
+                format!(
+                    "its consumer group records source {namespace}'s namespace, but the pipeline \
+                     reads source {source}: its workers refuse to start (namespace mismatch). To \
+                     restart it at {source}'s log start, remove it from the config, run `walle \
+                     log forget-group {id}` and add it back; or give the pipeline a new id",
+                    source = pipeline.source,
+                    id = pipeline.id,
+                ),
+            ));
+        }
+    }
+    let limits = config.backlog_limits_default();
+    let line = crate::log_cmd::limits_line(&walle_api::ops::log::limits_view(&limits));
+    for state in evaluate_unconsumed(usage, &limits) {
+        let Some(source) = &state.source else {
+            continue;
+        };
+        let held = format!(
+            "no pipeline reads its namespace ({} entries, {}); it is held to log.backlog ({line})",
+            state.entries,
+            bytesize::ByteSize(state.bytes)
+        );
+        let (severity, consequence) = match limits.discard {
+            BacklogDiscard::Block if state.blocks() => {
+                (Severity::Fail, "at the limit: its reader is held")
+            }
+            BacklogDiscard::Block => (
+                Severity::Warn,
+                "its reader will wait at the limit until a pipeline reads it",
+            ),
+            BacklogDiscard::Old if !state.over.is_empty() => (
+                Severity::Warn,
+                "at the limit: its oldest entries are being trimmed",
+            ),
+            BacklogDiscard::Old => (
+                Severity::Warn,
+                "its oldest entries are trimmed at the limit, so a pipeline added later misses them",
+            ),
+        };
+        findings.push(Finding::new(
+            &format!("source {source}"),
+            "namespace",
+            severity,
+            format!("{held}: {consequence}"),
+        ));
     }
     findings
 }
@@ -939,7 +1066,9 @@ pipelines:
         LogUsage {
             now: 10_000_000_000,
             partitions: vec![PartitionUsage {
+                namespace: "main".into(),
                 partition: 0,
+                physical: 1,
                 start: Offset(0),
                 end: Offset(1000),
                 bytes: 0,
@@ -949,10 +1078,12 @@ pipelines:
                 .iter()
                 .map(|&(group, entries, bytes, oldest)| GroupUsage {
                     group: group.to_owned(),
+                    namespace: Some("main".into()),
                     partition: 0,
                     committed: Offset(0),
                     floor: None,
                     entries,
+                    shared_entries: 0,
                     bytes,
                     oldest: Some(oldest),
                 })
@@ -1045,6 +1176,52 @@ pipelines:
             .unwrap();
         assert_eq!(p1.severity, Severity::Warn, "{p1:?}");
         assert!(p1.message.contains("max_age"), "{p1:?}");
+    }
+
+    /// N7: `block` is judged on the namespace part. A backlog over its limit only through the
+    /// shared remainder is a warning; one whose namespace part is over fails, quoting the
+    /// namespace part's values, not the whole backlog's.
+    #[test]
+    fn check_judges_block_on_the_namespace_part() {
+        let yaml = "
+system_db: postgres://u:pw4321@127.0.0.1:1/walle
+log: { backlog: { max_bytes: null } }
+sources:
+  - { id: main, kind: postgres, connection: 'postgres://u:pw4321@127.0.0.1:1/app', publication: pub }
+pipelines:
+  - { id: p1, source: main, sink: { kind: stdout }, backlog: { max_bytes: 1MiB } }
+";
+        let config = load(yaml);
+        // 3 MB backlog, 400 of its 500 entries shared; main's partition holds `ns_bytes`.
+        let with_namespace = |ns_bytes: u64| {
+            let mut u = usage(&[("p1", 500, 3_000_000, 9_000_000_000)]);
+            u.groups[0].shared_entries = 400;
+            u.partitions[0].bytes = ns_bytes;
+            u
+        };
+        let p1 = |u: &LogUsage| {
+            backlog_findings(&config, u, &ids(&config))
+                .into_iter()
+                .find(|f| f.subject == "pipeline p1")
+                .unwrap()
+        };
+        let under = p1(&with_namespace(1_000));
+        assert_eq!(under.severity, Severity::Warn, "{under:?}");
+        assert!(
+            under.message.contains("does not hold the reader"),
+            "{under:?}"
+        );
+        let over = p1(&with_namespace(1_100_000));
+        assert_eq!(over.severity, Severity::Fail, "{over:?}");
+        assert!(
+            over.message
+                .contains(&bytesize::ByteSize(1_100_000).to_string())
+                && !over
+                    .message
+                    .contains(&bytesize::ByteSize(3_000_000).to_string())
+                && over.message.contains("source main's reader is held"),
+            "{over:?}"
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ import { renderApp } from "../../test/render-app";
 type PauseView = components["schemas"]["PauseView"];
 
 const WARNING =
-  "while paused the backlog grows by the source's change rate; at 10 GiB (backlog.max_bytes) every source stops reading and the WAL is retained on the sources (discard: block)";
+  "while paused the backlog grows by the source's change rate; at 10 GiB (backlog.max_bytes) its source stops reading and the WAL is retained on it (discard: block)";
 const NO_LIMIT_CLAIM = /no size limit/iu;
 const PAUSE_BUTTON = /^pause$/iu;
 const RESUME_BUTTON = /^resume$/iu;

@@ -80,6 +80,14 @@ pub enum MigrationError {
         "system DB has pending migrations and {count} walle process(es) are still running ({hostnames}); stop them first (Helm: --set suspend=true)"
     )]
     LiveInstances { count: usize, hostnames: String },
+    /// `system_db_migrations: auto` met a pending migration that must not be applied while
+    /// another walle process runs (0017, log namespaces, decision N5), and such a process
+    /// heartbeated recently, for as long as the stale window (30 s) that was waited. The message
+    /// points to the site's section on 0017; a migration added to the guard's list needs its own.
+    #[error(
+        "system DB migration {version:04} must not be applied while other walle processes run, and some heartbeated within the last 30 s ({hostnames}); they are running, or the heartbeats may be from a process that stopped without a clean shutdown within the last 30 s; stop every walle process (Helm: --set suspend=true), back up the system DB, then start this version (see operations/upgrades/#log-namespaces-migration-0017)"
+    )]
+    RequiresStopped { version: i64, hostnames: String },
     #[error("system DB: {0}")]
     Backend(String),
 }

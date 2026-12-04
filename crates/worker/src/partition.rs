@@ -1256,6 +1256,8 @@ impl PartitionWorker {
         let entries = floor.offset.0 - x.0;
         let discard = LogDiscard {
             pipeline: self.config.pipeline.clone(),
+            // The store records the namespace of the group's row.
+            namespace: None,
             partition: self.partition,
             from: x,
             to: floor.offset,

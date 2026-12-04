@@ -130,10 +130,13 @@ epochs of different pipelines (or partitions) are unrelated. Use one of these:
   second pipeline posting to the same receiver.
 - **Apply by offset.** Keep, per (`walle-pipeline`, key), the `offset` of the last change applied,
   where the key is the change's `source_id`, `namespace`, `table` and primary `key`. Apply a change
-  only if its `offset` is greater. The offset is the change's position in the log of its partition
-  (from payload v1); every source writes to the same partitions and every pipeline reads them, so
-  the offset alone is not unique to a key, and the same offset reaches every pipeline. This also
-  makes ordinary `at_least_once` replays harmless.
+  only if its `offset` is greater. The offset is the change's position in its source's stream of
+  that partition (from payload v1). Every pipeline of a source sees the same offset for a change,
+  other sources number their streams independently, and entries written before migration `0017`
+  share one numbering across sources (see
+  [the shared range](/walle/concepts/internal-log/#the-shared-range)), so the offset alone is not
+  unique to a key. It never goes down for a key, across that upgrade too. This also makes ordinary
+  `at_least_once` replays harmless.
 
 | sink        | pipeline                        | partition                        | epoch                        | offset                                |
 | ----------- | ------------------------------- | -------------------------------- | ---------------------------- | ------------------------------------- |

@@ -6,7 +6,7 @@
 //! sampler ([`StatusService::spawn_sampler`]) collects every 5 s.
 //! Staleness is judged on the registry's clock, as `GET /api/v1/instances` judges it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use walle_core::SourceId;
 use walle_core::cluster::ClusterView;
 use walle_core::control::{ControlStore, PipelineControl};
 use walle_core::instances::{InstanceListing, InstanceRegistry, Totals};
@@ -26,13 +27,13 @@ use walle_core::retention::{
 use crate::catalog::{Catalog, PipelineEntry, SourceEntry};
 use crate::cluster::{self, ClusterSource};
 use crate::dto::{
-    Backlog, BacklogState, BacklogView, ClusterViewBody, ComponentState, DiscardView, LimitsView,
-    LogLag, LogStatus, ManagedBy, ObservedPause, ParkedSummary, PartitionLag, PauseView,
-    PipelineRates, PipelineState, PipelineStatus, SinkView, SlotStats, SourceRates, SourceStatus,
-    TablesView, Usage, pause_growth_warning,
+    Backlog, BacklogState, BacklogView, ClusterViewBody, ComponentState, DiscardView, LogLag,
+    LogStatus, ManagedBy, ObservedPause, ParkedSummary, PartitionLag, PauseView, PipelineRates,
+    PipelineState, PipelineStatus, SinkView, SlotStats, SourceRates, SourceStatus, TablesView,
+    Usage, pause_growth_warning,
 };
 use crate::error::ApiError;
-use crate::ops::log::{live, merge_blocked};
+use crate::ops::log::{limits_view, live, source_blocked};
 use crate::routes::audit::rfc3339;
 use crate::routes::instances::is_stale;
 
@@ -47,7 +48,8 @@ pub const SAMPLES_KEPT: usize = 13;
 
 /// Builds the status of the configured sources and pipelines.
 pub struct StatusService {
-    log: Arc<dyn LogStore>,
+    /// Each configured source's view of the log: a pipeline's lag reads its source's.
+    logs: BTreeMap<SourceId, Arc<dyn LogStore>>,
     retention: Arc<dyn LogRetention>,
     parking: Arc<dyn ParkingStore>,
     instances: Arc<dyn InstanceRegistry>,
@@ -91,7 +93,7 @@ fn unavailable(what: &'static str) -> impl FnOnce(&dyn std::fmt::Display) -> Api
 
 impl StatusService {
     pub fn new(
-        log: Arc<dyn LogStore>,
+        logs: BTreeMap<SourceId, Arc<dyn LogStore>>,
         retention: Arc<dyn LogRetention>,
         parking: Arc<dyn ParkingStore>,
         instances: Arc<dyn InstanceRegistry>,
@@ -99,7 +101,7 @@ impl StatusService {
         catalog: Arc<Catalog>,
     ) -> Self {
         Self {
-            log,
+            logs,
             retention,
             parking,
             instances,
@@ -238,7 +240,8 @@ impl StatusService {
         }
     }
 
-    /// `Σ_p end(p) − committed(p)` for the pipeline's consumer group, cached for [`LAG_CACHE`].
+    /// `Σ_p end(p) − committed(p)` for the pipeline's consumer group, read through its source's
+    /// view of the log, cached for [`LAG_CACHE`]; `404` when the pipeline is not configured.
     async fn lag(&self, pipeline: &str) -> Result<LogLag, ApiError> {
         {
             let cache = self.lag_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -248,12 +251,20 @@ impl StatusService {
                 return Ok(lag.clone());
             }
         }
+        let source = &self.pipeline_entry(pipeline)?.description.source;
+        let log = self
+            .logs
+            .get(&SourceId::from(source.as_str()))
+            .ok_or_else(|| {
+                tracing::error!(%source, "the api has no view of this source's log namespace");
+                ApiError::Unavailable("the log is unavailable".into())
+            })?;
         let group = ConsumerGroup(pipeline.to_owned());
         let mut partitions = Vec::new();
-        for partition in 0..self.log.partitions() {
-            let end = self.log.end(partition).await;
+        for partition in 0..log.partitions() {
+            let end = log.end(partition).await;
             let end = end.map_err(|e| unavailable("log")(&e))?.0;
-            let committed = self.log.committed(&group, partition).await;
+            let committed = log.committed(&group, partition).await;
             let committed = committed
                 .map_err(|e| unavailable("log")(&e))?
                 .map_or(0, |offset| offset.0);
@@ -309,9 +320,11 @@ impl StatusService {
             }
         }
         let usage = self.usage().await?;
+        // The partitions too: the namespace part of a backlog with a shared remainder is
+        // measured on its namespace's partition (decision N7).
         let own = LogUsage {
             now: usage.now,
-            partitions: Vec::new(),
+            partitions: usage.partitions,
             groups: usage
                 .groups
                 .into_iter()
@@ -319,7 +332,10 @@ impl StatusService {
                 .collect(),
         };
         let limits = entry.limits;
-        let state = evaluate_backlogs(&own, &|_| limits).into_iter().next();
+        let shared_changes = own.groups.iter().map(|g| g.shared_entries).sum();
+        let state = evaluate_backlogs(&own, &|_| limits, &|_| None)
+            .into_iter()
+            .next();
         let discarded = self
             .retention
             .discarded_entries(id)
@@ -327,14 +343,16 @@ impl StatusService {
             .map_err(|e| unavailable("log")(&e))?;
         let mut view = empty_backlog(&limits);
         view.discarded = discarded;
+        view.shared_changes = shared_changes;
         if let Some(state) = state {
             view.changes = state.entries;
             view.bytes = state.bytes;
             view.oldest_age_secs = state.age.map(|age| age.as_secs_f64());
-            view.state = match (state.over.is_empty(), limits.discard) {
-                (true, _) => BacklogState::Ok,
-                (false, BacklogDiscard::Block) => BacklogState::Blocking,
-                (false, BacklogDiscard::Old) => BacklogState::Discarding,
+            // `block` holds the source only on the namespace part (decision N7).
+            view.state = match limits.discard {
+                BacklogDiscard::Block if state.blocks() => BacklogState::Blocking,
+                BacklogDiscard::Old if !state.over.is_empty() => BacklogState::Discarding,
+                _ => BacklogState::Ok,
             };
         }
         self.backlog_cache
@@ -642,18 +660,8 @@ impl StatusService {
             leader,
             standbys,
             rates: self.source_rates(&d.id),
-            blocked: merge_blocked(
-                live(listing)
-                    .filter(|i| {
-                        let reader = format!("reader:{}", d.id);
-                        i.report
-                            .readiness
-                            .components
-                            .iter()
-                            .any(|c| c.name == reader)
-                    })
-                    .filter_map(|i| i.report.blocked.as_ref()),
-            ),
+            // Its own entry only (decision N7): another source's block leaves it reading.
+            blocked: source_blocked(listing, &d.id),
         }
     }
 }
@@ -663,14 +671,10 @@ fn empty_backlog(limits: &BacklogLimits) -> BacklogView {
         changes: 0,
         bytes: 0,
         oldest_age_secs: None,
-        limits: LimitsView {
-            max_messages: limits.max_messages,
-            max_bytes: limits.max_bytes,
-            max_age_secs: limits.max_age.map(|age| age.as_secs()),
-            discard: limits.discard.as_str().to_owned(),
-        },
+        limits: limits_view(limits),
         state: BacklogState::Ok,
         discarded: 0,
+        shared_changes: 0,
     }
 }
 
@@ -743,6 +747,7 @@ mod tests {
                 slot: "walle_apply_main".into(),
                 initial_snapshot: false,
                 published_tables: None,
+                namespace: None,
             },
         };
         let pipeline = PipelineEntry {
@@ -782,7 +787,7 @@ mod tests {
         let instances = Arc::new(MemoryInstances::new());
         let controls = Arc::new(MemoryControls::new());
         let status = StatusService::new(
-            log.clone(),
+            crate::state::Stores::log_of("main", log.clone()),
             log.clone(),
             Arc::new(MemoryParking::new()),
             instances.clone(),
@@ -866,6 +871,68 @@ mod tests {
             .map(|p| (p.partition, p.end, p.committed))
             .collect();
         assert_eq!(rows, [(0, 5, 2), (1, 3, 0), (2, 7, 7), (3, 0, 0)]);
+    }
+
+    /// Each pipeline's lag reads its own source's view of the log (plan 12c): the same group
+    /// name in another namespace, and another source's appends, do not count.
+    #[tokio::test]
+    async fn lag_reads_each_pipelines_own_namespace() {
+        use walle_core::log::LogNamespaces as _;
+        let log = Arc::new(MemoryLog::new(1));
+        let base = catalog();
+        let source = |id: &str| SourceEntry {
+            description: SourceDescription {
+                id: id.into(),
+                ..base.sources[0].description.clone()
+            },
+        };
+        let pipeline = |id: &str, source: &str| PipelineEntry {
+            description: PipelineDescription {
+                id: id.into(),
+                source: source.into(),
+                ..base.pipelines[0].description.clone()
+            },
+            exhausted_skip: false,
+            limits: BacklogLimits::default(),
+            transform: Arc::clone(&base.pipelines[0].transform),
+        };
+        let catalog = Catalog::new(
+            vec![source("main"), source("billing")],
+            vec![pipeline("orders", "main"), pipeline("bills", "billing")],
+            b"{}",
+        );
+        let mut logs = BTreeMap::new();
+        for source in ["main", "billing"] {
+            let id = SourceId::from(source);
+            logs.insert(id.clone(), log.open(&id).await.unwrap());
+        }
+        for (source, n) in [("main", 5), ("billing", 3)] {
+            let lease = WriterLease {
+                writer: format!("reader:{source}"),
+                epoch: 1,
+            };
+            let changes = (1..=n)
+                .map(|lsn| walle_testkit::change(source, lsn, 1))
+                .collect();
+            logs[&SourceId::from(source)]
+                .append(&lease, 0, changes)
+                .await
+                .unwrap();
+        }
+        let status = StatusService::new(
+            logs,
+            log.clone(),
+            Arc::new(MemoryParking::new()),
+            Arc::new(MemoryInstances::new()),
+            Arc::new(MemoryControls::new()),
+            Arc::new(catalog),
+        );
+        assert_eq!(status.lag("orders").await.unwrap().changes, 5);
+        assert_eq!(status.lag("bills").await.unwrap().changes, 3);
+        assert!(matches!(
+            status.lag("nope").await,
+            Err(ApiError::NotFound { .. })
+        ));
     }
 
     #[tokio::test(start_paused = true)]

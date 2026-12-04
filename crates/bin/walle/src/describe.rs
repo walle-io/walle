@@ -3,15 +3,17 @@
 //!
 //! Nothing printed holds a secret: connection URLs lose their password, a sink's config is
 //! never shown (kind and delivery only), and `filter` and `route` are shown as written, with
-//! their `${NAME}` references uninterpolated. `--connect` reads `pg_publication_tables` and nothing
-//! else.
+//! their `${NAME}` references uninterpolated. `--connect` reads each source's
+//! `pg_publication_tables` and, from the system DB, `walle.log_namespaces` (each source's
+//! physical partitions), and nothing else; both reads are read-only.
 
 use std::collections::BTreeMap;
 use std::io::Write;
 
 use serde::Serialize;
+use sqlx::Connection as _;
 use walle_api::catalog::{Catalog, PipelineEntry, SourceEntry};
-pub use walle_api::catalog::{PipelineDescription, SourceDescription};
+pub use walle_api::catalog::{NamespaceDescription, PipelineDescription, SourceDescription};
 use walle_core::Op;
 
 use crate::config::{
@@ -79,6 +81,7 @@ pub async fn run_describe(
     let mut description = describe(config);
     if connect {
         add_tables(config, &mut description).await?;
+        add_namespaces(config, &mut description).await;
     }
     let printed = if json {
         json_text(&description)
@@ -119,6 +122,7 @@ pub fn describe(config: &Config) -> Description {
                 slot: walle_source_postgres::apply_slot_name(&source.id),
                 initial_snapshot: source.initial_snapshot,
                 published_tables: None,
+                namespace: None,
             })
             .collect(),
         pipelines: config
@@ -376,6 +380,60 @@ async fn add_tables(config: &Config, description: &mut Description) -> Result<()
     Ok(())
 }
 
+/// Upper bound for reading the namespaces from the system DB.
+const NAMESPACES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Set each source's namespace from the system DB's `walle.log_namespaces` (read only). A
+/// system DB that cannot be read leaves them unset, with a warning: the sources were described.
+async fn add_namespaces(config: &Config, description: &mut Description) {
+    let read = async {
+        let mut conn = sqlx::PgConnection::connect(&config.system_db).await?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT to_regclass('walle.log_namespaces') IS NOT NULL")
+                .fetch_one(&mut conn)
+                .await?;
+        let rows: Vec<(String, i32, i32)> = match exists {
+            false => Vec::new(),
+            true => {
+                sqlx::query_as("SELECT namespace, base, partitions FROM walle.log_namespaces")
+                    .fetch_all(&mut conn)
+                    .await?
+            }
+        };
+        conn.close().await?;
+        Ok::<_, sqlx::Error>(rows)
+    };
+    let rows = match tokio::time::timeout(NAMESPACES_TIMEOUT, read).await {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(error)) => {
+            let mut message = error.to_string();
+            for secret in passwords(&config.system_db) {
+                message = message.replace(secret.as_str(), "***");
+            }
+            tracing::warn!(error = %message, "cannot read the log namespaces from the system DB");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!("timed out reading the log namespaces from the system DB");
+            return;
+        }
+    };
+    for source in &mut description.sources {
+        let physical =
+            rows.iter()
+                .find(|(id, _, _)| *id == source.id)
+                .and_then(|&(_, base, partitions)| {
+                    let base = u32::try_from(base).ok()?;
+                    let partitions = u32::try_from(partitions).ok()?;
+                    Some([base, base + partitions.saturating_sub(1)])
+                });
+        source.namespace = Some(NamespaceDescription {
+            id: source.id.clone(),
+            physical,
+        });
+    }
+}
+
 /// The part of a compile error that names the field, never more than the first line.
 fn transform_error_field(error: &str) -> &str {
     error.lines().next().unwrap_or(error)
@@ -428,6 +486,18 @@ fn render(d: &Description) -> String {
         if let Some(tables) = &source.published_tables {
             line("  ", "published_tables", &list(tables));
         }
+        // Decision N1: a source's namespace is its id.
+        let namespace = match &source.namespace {
+            None => source.id.clone(),
+            Some(NamespaceDescription {
+                id,
+                physical: Some([first, last]),
+            }) => format!("{id} (physical partitions {first}-{last})"),
+            Some(NamespaceDescription { id, physical: None }) => {
+                format!("{id} (not created yet: its reader creates it at its first start)")
+            }
+        };
+        line("  ", "namespace", &namespace);
     }
     for p in &d.pipelines {
         line("", "pipeline", &p.id);
@@ -506,6 +576,7 @@ source: main
   publication: walle_pub
   slot: supabase_etl_apply_main
   initial_snapshot: false
+  namespace: main
 pipeline: users-to-hook
   source: main
   sink_kind: webhook
@@ -716,7 +787,7 @@ pipelines:
             walle_api::state::Stores {
                 audit: std::sync::Arc::new(walle_testkit::MemoryAudit::new()),
                 instances: std::sync::Arc::new(walle_testkit::MemoryInstances::new()),
-                log: log.clone(),
+                logs: walle_api::state::Stores::log_of("s", log.clone()),
                 retention: log,
                 parking: std::sync::Arc::new(walle_testkit::MemoryParking::new()),
                 backfills: std::sync::Arc::new(walle_testkit::MemoryBackfills::new()),

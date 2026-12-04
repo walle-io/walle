@@ -472,7 +472,11 @@ async fn trimmed_log() -> Arc<MemoryLog> {
     fill(log.as_ref(), &[6, 7, 8, 9, 10]).await;
     let other = ConsumerGroup("other".into());
     log.commit(&other, &lease(), 0, Offset(5)).await.unwrap();
-    let trimmed = log.trim(0, Duration::ZERO, 100).await.unwrap().unwrap();
+    let trimmed = log
+        .trim(log.default_physical(0).await, Duration::ZERO, 100, None)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(trimmed.start, Offset(5));
     log
 }
@@ -900,6 +904,13 @@ struct FlakyLog {
 impl LogStore for FlakyLog {
     fn partitions(&self) -> u32 {
         self.inner.partitions()
+    }
+
+    async fn shared_end(
+        &self,
+        partition: u32,
+    ) -> Result<walle_core::log::Offset, walle_core::log::LogError> {
+        self.inner.shared_end(partition).await
     }
     async fn append(
         &self,

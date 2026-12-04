@@ -76,13 +76,15 @@ pub type Guards = BTreeMap<String, LeaseGuard>;
 pub type EmitterFactory = Box<dyn Fn(LeaseGuard) -> Arc<dyn Emitter> + Send + Sync>;
 
 /// The emitter factory of a reader in distributed mode: `LogEmitter` as `reader:<source>` at the
-/// guard's epoch, through `gate`, refusing appends once the guard is invalid.
+/// guard's epoch, through `gate` scoped to `source` (decision N7), refusing appends once the
+/// guard is invalid.
 pub fn leased_emitter(
     log: Arc<dyn LogStore>,
     gate: AppendGate,
     source: &str,
 ) -> impl Fn(LeaseGuard) -> Arc<dyn Emitter> + Send + Sync + 'static {
     let writer = format!("reader:{source}");
+    let gate = gate.for_source(&walle_core::SourceId::from(source));
     move |guard: LeaseGuard| -> Arc<dyn Emitter> {
         Arc::new(
             LogEmitter::new(
@@ -526,6 +528,13 @@ mod tests {
     impl LogStore for Recording {
         fn partitions(&self) -> u32 {
             self.inner.partitions()
+        }
+
+        async fn shared_end(
+            &self,
+            partition: u32,
+        ) -> Result<walle_core::log::Offset, walle_core::log::LogError> {
+            self.inner.shared_end(partition).await
         }
 
         async fn append(

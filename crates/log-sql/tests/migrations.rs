@@ -8,14 +8,14 @@ use std::time::{Duration, Instant};
 
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
-use walle_core::log::LogStore;
+use walle_core::log::LogNamespaces;
 use walle_core::migrations::MigrationError;
 use walle_log_sql::migrations::{apply, status};
 use walle_log_sql::{PgLog, PgLogPools};
 use walle_testkit::pg::PgContainer;
 
 const WAIT: Duration = Duration::from_secs(60);
-const KNOWN: usize = 16;
+const KNOWN: usize = 17;
 const FUTURE: i64 = 99_991_231_000_000;
 
 static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
@@ -347,11 +347,15 @@ async fn migration_backfills_start_byte() {
     .unwrap();
     assert_eq!(nullable, "NO");
 
-    // The migrated log opens and keeps counting where the backfill stopped.
+    // The migrated log opens and keeps counting where the backfill stopped (a namespace
+    // continues each shared partition's stream).
     let log = PgLog::connect(&url, 4)
         .await
         .expect("open the migrated log");
     let range = log
+        .open(&walle_core::SourceId::from("src"))
+        .await
+        .expect("open src")
         .append(
             &walle_core::log::WriterLease {
                 writer: "reader:src".into(),
@@ -363,14 +367,132 @@ async fn migration_backfills_start_byte() {
         .await
         .unwrap();
     assert_eq!(range.start, walle_core::log::Offset(7));
+    // `src` (slot 1) holds partition 3's stream from 7 on in physical partition 4 + 3.
     let (start_byte, next_byte, length): (i64, i64, i64) = sqlx::query_as(
         "SELECT b.start_byte, h.next_byte, octet_length(b.payload)::bigint \
-         FROM walle.log_batches b JOIN walle.log_heads h USING (partition) WHERE partition = 3",
+         FROM walle.log_batches b JOIN walle.log_heads h USING (partition) WHERE partition = 7",
     )
     .fetch_one(&mut conn)
     .await
     .unwrap();
     assert_eq!((start_byte, next_byte), (0, length));
+}
+
+/// 0017 on an existing log: the shared range is slot 0, each shared partition's end is recorded,
+/// the consumer and discard rows get a namespace column, and the shared heads are frozen.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn migration_0017_freezes_an_existing_log() {
+    let pg = PgContainer::start().await;
+    let url = fresh_db(&pg).await;
+    migrate_to(&url, 16).await;
+    exec(
+        &url,
+        "INSERT INTO walle.log_meta (partitions) VALUES (2); \
+         INSERT INTO walle.log_heads (partition, next_offset, next_byte) VALUES (0, 5, 50), (1, 0, 0); \
+         INSERT INTO walle.log_starts (partition, start_offset) VALUES (0, 2), (1, 0); \
+         INSERT INTO walle.consumer_offsets (grp, partition, next_offset, epoch, member) \
+             VALUES ('p', 0, 3, 1, 'm')",
+    )
+    .await;
+    assert!(apply(&url, WAIT).await.expect("apply 0017").is_current());
+    let mut conn = PgConnection::connect(&url).await.expect("connect");
+    let namespaces: Vec<(String, i32, i32, i32)> =
+        sqlx::query_as("SELECT namespace, slot, base, partitions FROM walle.log_namespaces")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(namespaces, vec![(String::new(), 0, 0, 2)]);
+    let legacy: Vec<(i32, i64, i64)> =
+        sqlx::query_as("SELECT partition, end_offset, end_byte FROM walle.log_legacy ORDER BY 1")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(legacy, vec![(0, 5, 50), (1, 0, 0)]);
+    let namespace: Option<String> =
+        sqlx::query_scalar("SELECT namespace FROM walle.consumer_offsets WHERE grp = 'p'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        namespace, None,
+        "an existing group adopts a namespace on its next join"
+    );
+    let discards: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'walle' \
+         AND table_name = 'log_discards' AND column_name = 'namespace' AND is_nullable = 'YES'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(discards, 1);
+    for partition in [0, 1] {
+        let refused = sqlx::query(
+            "UPDATE walle.log_heads SET next_offset = next_offset + 1 WHERE partition = $1",
+        )
+        .bind(partition)
+        .execute(&mut conn)
+        .await
+        .expect_err("frozen");
+        let code = refused
+            .as_database_error()
+            .and_then(|e| e.code())
+            .map(|c| c.into_owned());
+        assert_eq!(code.as_deref(), Some("WL001"), "{refused}");
+    }
+    // Rows beyond the shared range are not frozen.
+    exec(
+        &url,
+        "INSERT INTO walle.log_heads (partition, next_offset) VALUES (2, 0); \
+         UPDATE walle.log_heads SET next_offset = 1 WHERE partition = 2",
+    )
+    .await;
+}
+
+/// 0017 on a database without a log records nothing and installs no trigger; the first
+/// `PgLog::connect` writes the empty shared range and the trigger.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn migration_0017_on_empty_log() {
+    let pg = PgContainer::start().await;
+    let url = fresh_db(&pg).await;
+    assert!(apply(&url, WAIT).await.expect("apply").is_current());
+    let mut conn = PgConnection::connect(&url).await.expect("connect");
+    let count = async |conn: &mut PgConnection, sql: &'static str| -> i64 {
+        sqlx::query_scalar(sql).fetch_one(conn).await.unwrap()
+    };
+    let trigger = "SELECT count(*) FROM pg_trigger WHERE tgname = 'log_heads_frozen'";
+    assert_eq!(
+        count(&mut conn, "SELECT count(*) FROM walle.log_namespaces").await,
+        0
+    );
+    assert_eq!(
+        count(&mut conn, "SELECT count(*) FROM walle.log_legacy").await,
+        0
+    );
+    assert_eq!(count(&mut conn, trigger).await, 0);
+
+    let log = PgLog::connect(&url, 3).await.expect("open");
+    let legacy: Vec<(i32, i64, i64)> =
+        sqlx::query_as("SELECT partition, end_offset, end_byte FROM walle.log_legacy ORDER BY 1")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(legacy, vec![(0, 0, 0), (1, 0, 0), (2, 0, 0)]);
+    assert_eq!(
+        count(&mut conn, "SELECT count(*) FROM walle.log_namespaces").await,
+        1
+    );
+    assert_eq!(count(&mut conn, trigger).await, 1);
+    let refused = sqlx::query("UPDATE walle.log_heads SET next_offset = 1 WHERE partition = 2")
+        .execute(&mut conn)
+        .await
+        .expect_err("frozen");
+    assert!(
+        refused.to_string().contains("frozen shared log range"),
+        "{refused}"
+    );
+    drop(log);
 }
 
 /// 0016 creates the lease and member tables with their keys, and `members_by_member`.

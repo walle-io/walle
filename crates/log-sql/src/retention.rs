@@ -14,7 +14,7 @@ use sqlx::pool::PoolConnection;
 use sqlx::postgres::Postgres;
 use sqlx::types::Json;
 use tokio::sync::oneshot;
-use walle_core::log::{LogError, Offset};
+use walle_core::log::{LogError, Offset, SHARED_NAMESPACE};
 use walle_core::parking::OwnerFence;
 use walle_core::retention::{
     BatchSpan, Discard, DiscardKind, FORGET_GROUP_ACTION, FloorRaise, ForgetBy, GroupUsage,
@@ -33,41 +33,78 @@ macro_rules! micros {
     };
 }
 
-/// One row per `(group, partition)` with a committed offset matching `$cond`, measured from
-/// `m = max(committed, floor)`: `grp, partition, committed, floor, entries, bytes, oldest`. The
-/// first batch of the backlog is the one containing `m` (the last starting at or before it, if
-/// it ends after it) or else the first starting after it; both are one index probe bounded below
-/// by the log start (as the trim is), so neither scans what lies between the log start and `m`
-/// nor walks dead index entries left of the start.
+/// The first batch of physical partition `$p` from `m.m` on: the one containing it (the last
+/// starting at or before it, if it ends after it), else the first starting after it, as
+/// `(start_offset, start_byte, created_at)`. Both are one index probe bounded below by `$lo` (the
+/// partition's log start, as the trim is), so neither scans what lies between the log start and
+/// `m.m` nor walks dead index entries left of the start. `$when` gates both probes.
+macro_rules! first_batch {
+    ($p:literal, $lo:literal, $when:literal) => {
+        concat!(
+            "(SELECT start_offset, start_byte, created_at FROM ( \
+                 SELECT start_offset, end_offset, start_byte, created_at \
+                 FROM walle.log_batches \
+                 WHERE ",
+            $when,
+            " AND partition = ",
+            $p,
+            " AND start_offset >= ",
+            $lo,
+            " \
+                   AND start_offset <= m.m \
+                 ORDER BY start_offset DESC LIMIT 1) containing \
+             WHERE containing.end_offset > m.m) \
+             UNION ALL \
+             (SELECT start_offset, start_byte, created_at FROM walle.log_batches \
+              WHERE ",
+            $when,
+            " AND partition = ",
+            $p,
+            " AND start_offset >= ",
+            $lo,
+            " \
+                AND start_offset > m.m \
+              ORDER BY start_offset LIMIT 1)"
+        )
+    };
+}
+
+/// One row per `(group, partition)` with a committed offset matching `$cond`, measured on the
+/// group's stream from `m = max(committed, floor)` (decision N2): `grp, partition, namespace,
+/// committed, floor, entries, shared_entries, bytes, oldest`. The stream is the shared partition
+/// below `E_i` (`log_legacy`), then the namespace's physical partition; a row with no namespace
+/// reads the shared partition only. Entries count to the stream's head, `shared_entries` the part
+/// below `E_i`. The backlog's first batch is the stream's first from `m`: in the shared segment
+/// while `m < E_i`, else in the namespace's. Namespace bytes continue the shared range's, so the
+/// head's `next_byte` less that batch's `start_byte` counts both segments.
 macro_rules! group_usage {
     ($cond:literal) => {
         concat!(
-            "SELECT c.grp, c.partition, c.next_offset AS committed, f.floor_offset AS floor, \
+            "SELECT c.grp, c.partition, c.namespace, c.next_offset AS committed, \
+                    f.floor_offset AS floor, \
                     GREATEST(h.next_offset - m.m, 0) AS entries, \
+                    GREATEST(LEAST(h.next_offset, m.e) - m.m, 0) AS shared_entries, \
                     COALESCE(h.next_byte - first.start_byte, 0) AS bytes, ",
             micros!("first.created_at"),
             " AS oldest \
              FROM walle.consumer_offsets c \
-             JOIN walle.log_heads h ON h.partition = c.partition \
+             LEFT JOIN walle.log_namespaces n ON n.namespace = c.namespace \
+             CROSS JOIN LATERAL (SELECT COALESCE(n.base, 0) + c.partition AS p) phys \
+             JOIN walle.log_heads h ON h.partition = phys.p \
+             LEFT JOIN walle.log_legacy l ON l.partition = c.partition \
              LEFT JOIN walle.log_floors f ON f.grp = c.grp AND f.partition = c.partition \
-             LEFT JOIN walle.log_starts s ON s.partition = c.partition \
+             LEFT JOIN walle.log_starts ss ON ss.partition = c.partition \
+             LEFT JOIN walle.log_starts s ON s.partition = phys.p \
              CROSS JOIN LATERAL (SELECT GREATEST(c.next_offset, COALESCE(f.floor_offset, 0)) AS m, \
+                                        COALESCE(l.end_offset, 0) AS e, \
+                                        COALESCE(ss.start_offset, 0) AS shared_lo, \
                                         COALESCE(s.start_offset, 0) AS lo) m \
              LEFT JOIN LATERAL ( \
-                 SELECT start_byte, created_at FROM ( \
-                     (SELECT start_offset, start_byte, created_at FROM ( \
-                          SELECT start_offset, end_offset, start_byte, created_at \
-                          FROM walle.log_batches \
-                          WHERE partition = c.partition AND start_offset >= m.lo \
-                            AND start_offset <= m.m \
-                          ORDER BY start_offset DESC LIMIT 1) containing \
-                      WHERE containing.end_offset > m.m) \
-                     UNION ALL \
-                     (SELECT start_offset, start_byte, created_at FROM walle.log_batches \
-                      WHERE partition = c.partition AND start_offset >= m.lo \
-                        AND start_offset > m.m \
-                      ORDER BY start_offset LIMIT 1) \
-                 ) candidates ORDER BY start_offset LIMIT 1 \
+                 SELECT start_byte, created_at FROM (",
+            first_batch!("c.partition", "m.shared_lo", "(m.m < m.e OR phys.p = c.partition)"),
+            " UNION ALL ",
+            first_batch!("phys.p", "m.lo", "phys.p <> c.partition"),
+            " ) candidates ORDER BY start_offset LIMIT 1 \
              ) first ON true \
              WHERE ",
             $cond
@@ -81,8 +118,10 @@ type UsageRow = (
     i32,
     i32,
     Option<String>,
+    Option<String>,
     i64,
     Option<i64>,
+    i64,
     i64,
     i64,
     Option<i64>,
@@ -90,10 +129,21 @@ type UsageRow = (
 );
 
 /// A `log_discards` row as [`discard_row`] decodes it.
-type DiscardRow = (i64, String, i32, i64, i64, i64, String, String, i64);
+type DiscardRow = (
+    i64,
+    String,
+    Option<String>,
+    i32,
+    i64,
+    i64,
+    i64,
+    String,
+    String,
+    i64,
+);
 
 fn discard_row(row: DiscardRow) -> Result<(i64, Discard), LogError> {
-    let (seq, pipeline, partition, from, to, entries, kind, reason, at) = row;
+    let (seq, pipeline, namespace, partition, from, to, entries, kind, reason, at) = row;
     let corrupt = |what: &str, value: &str| {
         LogError::Backend(format!("log_discards row {seq}: unknown {what} {value:?}").into())
     };
@@ -101,6 +151,7 @@ fn discard_row(row: DiscardRow) -> Result<(i64, Discard), LogError> {
         seq,
         Discard {
             pipeline,
+            namespace,
             partition: partition as u32,
             from: offset(from),
             to: offset(to),
@@ -112,19 +163,22 @@ fn discard_row(row: DiscardRow) -> Result<(i64, Discard), LogError> {
     ))
 }
 
-/// Insert a discard (`$1..$7`: pipeline, partition, from, to, entries, kind, reason), returning
-/// a [`DiscardRow`].
+/// Insert a discard (`$1..$8`: pipeline, partition, from, to, entries, kind, reason,
+/// namespace), returning a [`DiscardRow`]. A NULL namespace records the namespace of the
+/// pipeline's consumer row in the partition, if any.
 const INSERT_DISCARD: &str = concat!(
     "INSERT INTO walle.log_discards \
-         (pipeline, partition, from_offset, to_offset, entries, kind, reason) \
-     VALUES ($1, $2, $3, $4, $5, $6, $7) \
-     RETURNING seq, pipeline, partition, from_offset, to_offset, entries, kind, reason, ",
+         (pipeline, partition, from_offset, to_offset, entries, kind, reason, namespace) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8::text, \
+         (SELECT namespace FROM walle.consumer_offsets WHERE grp = $1 AND partition = $2))) \
+     RETURNING seq, pipeline, namespace, partition, from_offset, to_offset, entries, kind, \
+               reason, ",
     micros!("at")
 );
 
 /// A pipeline's discards after a sequence number, oldest first, as [`DiscardRow`]s.
 const SELECT_DISCARDS: &str = concat!(
-    "SELECT seq, pipeline, partition, from_offset, to_offset, entries, kind, reason, ",
+    "SELECT seq, pipeline, namespace, partition, from_offset, to_offset, entries, kind, reason, ",
     micros!("at"),
     " FROM walle.log_discards \
      WHERE pipeline = $1 AND ($2::int8 IS NULL OR seq > $2) \
@@ -161,9 +215,9 @@ impl Drop for VacuumConnection {
 }
 
 impl PgLog {
-    /// [`trim`](LogRetention::trim) holding its transaction open: once it has deleted and moved
-    /// the log start, it sends on `held` and waits for `release` before committing. A test hook
-    /// for showing what a trim in flight does (and does not) block.
+    /// [`trim`](LogRetention::trim) (with no `unconsumed_to`) holding its transaction open: once
+    /// it has deleted and moved the log start, it sends on `held` and waits for `release` before
+    /// committing. A test hook for showing what a trim in flight does (and does not) block.
     #[doc(hidden)]
     pub async fn trim_holding(
         &self,
@@ -173,20 +227,27 @@ impl PgLog {
         held: oneshot::Sender<()>,
         release: impl Future<Output = ()> + Send,
     ) -> Result<Option<Trimmed>, LogError> {
-        self.trim_with(partition, keep, max_batches, Some((held, release)))
+        self.trim_with(partition, keep, max_batches, None, Some((held, release)))
             .await
     }
 
     /// The trim (module docs of `postgres.rs`, "Retention"), in one READ COMMITTED transaction:
-    /// the trim lock, then the `log_starts` row, then the groups' needs, never a `log_heads` row.
+    /// the trim lock, then the `log_starts` rows (a namespace partition's shared one first,
+    /// shared, as a join takes them), then the groups' needs, never a `log_heads` row.
+    /// `partition` is physical.
     async fn trim_with<F: Future<Output = ()> + Send>(
         &self,
         partition: u32,
         keep: Duration,
         max_batches: u32,
+        unconsumed_to: Option<Offset>,
         hold: Option<(oneshot::Sender<()>, F)>,
     ) -> Result<Option<Trimmed>, LogError> {
-        let p = self.check(partition)?;
+        let p = i32::try_from(partition).map_err(|_| LogError::NoSuchPartition(partition))?;
+        let per_namespace = self.inner.partitions;
+        // `connect` bounds the count by `i32::MAX`.
+        let logical = (partition % per_namespace) as i32;
+        let shared = partition < per_namespace;
         let mut tx = self.read_pool().begin_with(BEGIN).await.map_err(backend)?;
         // 1. One trim of a partition at a time; another process's trim is skipped, not awaited.
         let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1, $2)")
@@ -201,31 +262,52 @@ impl PgLog {
         }
         // 2. The log start, locked: a join (FOR SHARE) either committed before this, and its
         // group is read below, or waits for this transaction and then joins at the new start.
-        let start: Option<i64> = sqlx::query_scalar(
-            "SELECT start_offset FROM walle.log_starts WHERE partition = $1 FOR UPDATE",
+        // A namespace partition's shared row is locked first (shared), in the order a join or
+        // claim locks the two, so no cycle forms with them.
+        if !shared {
+            sqlx::query("SELECT 1 FROM walle.log_starts WHERE partition = $1 FOR SHARE")
+                .bind(logical)
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
+        }
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT s.start_offset, n.namespace FROM walle.log_starts s \
+             JOIN walle.log_namespaces n ON n.base = $1 - $2 \
+             WHERE s.partition = $1 FOR UPDATE OF s",
         )
         .bind(p)
+        .bind(logical)
         .fetch_optional(&mut *tx)
         .await
         .map_err(backend)?;
-        let Some(start) = start else {
+        let Some((start, namespace)) = row else {
             return Err(LogError::Backend(
                 format!("partition {partition} has no log start").into(),
             ));
         };
         // 3. What every group still needs, read after the lock (READ COMMITTED: this statement's
-        // snapshot includes every join that committed before the lock was granted).
+        // snapshot includes every join that committed before the lock was granted). Decision N6:
+        // a shared partition is bounded by every group of its logical partition (each one's
+        // stream holds it; a position past `E_i` lets it go to its end, which no batch passes),
+        // a namespace's by its own groups and the groups that have no namespace yet (a group
+        // still below `E_i` holds it at its start).
         let needed: Option<i64> = sqlx::query_scalar(
             "SELECT min(GREATEST(c.next_offset, COALESCE(f.floor_offset, 0))) \
              FROM walle.consumer_offsets c \
              LEFT JOIN walle.log_floors f ON f.grp = c.grp AND f.partition = c.partition \
-             WHERE c.partition = $1",
+             LEFT JOIN walle.log_namespaces n ON n.namespace = c.namespace \
+             WHERE c.partition = $2 \
+               AND ($3 OR c.namespace IS NULL OR n.base + c.partition = $1)",
         )
         .bind(p)
+        .bind(logical)
+        .bind(shared)
         .fetch_one(&mut *tx)
         .await
         .map_err(backend)?;
-        let needed = needed.unwrap_or(start);
+        // Decision N8: a partition no group bounds keeps everything unless the caller bounds it.
+        let needed = needed.unwrap_or_else(|| unconsumed_to.map_or(start, offset_param));
         // 4 and 5. At most `max_batches` batches from the start that end at or before `needed`,
         // in offset order (bounded on both sides by the primary key, so dead index entries left
         // of the start are not rescanned); with `keep`, only the run of them from the start
@@ -252,6 +334,7 @@ impl PgLog {
         .await
         .map_err(backend)?;
         let mut trimmed = Trimmed {
+            namespace,
             partition,
             batches: 0,
             entries: 0,
@@ -299,16 +382,18 @@ impl PgLog {
 
 #[async_trait]
 impl LogRetention for PgLog {
-    /// One statement (one round trip, one snapshot): a row per partition and a row per
-    /// `(group, partition)`, each carrying the database's `now()`.
+    /// One statement (one round trip, one snapshot): a row per physical partition and a row per
+    /// `(group, logical partition)`, each carrying the database's `now()`.
     async fn usage(&self) -> Result<LogUsage, LogError> {
         let rows: Vec<UsageRow> = sqlx::query_as(concat!(
             "WITH groups AS (",
             group_usage!("true"),
             ") \
              SELECT * FROM ( \
-             SELECT 0 AS kind, h.partition, NULL::text AS grp, s.start_offset AS a, \
+             SELECT 0 AS kind, h.partition, NULL::text AS grp, n.namespace AS ns, \
+                    s.start_offset AS a, \
                     h.next_offset AS b, h.next_offset - s.start_offset AS entries, \
+                    0::int8 AS shared_entries, \
                     COALESCE(h.next_byte - first.start_byte, 0) AS bytes, ",
             micros!("first.created_at"),
             " AS oldest, ",
@@ -316,13 +401,16 @@ impl LogRetention for PgLog {
             " AS now \
              FROM walle.log_heads h \
              JOIN walle.log_starts s ON s.partition = h.partition \
+             JOIN walle.log_namespaces n \
+               ON h.partition >= n.base AND h.partition < n.base + n.partitions \
              LEFT JOIN LATERAL ( \
                  SELECT start_byte, created_at FROM walle.log_batches \
                  WHERE partition = h.partition AND start_offset >= s.start_offset \
                  ORDER BY start_offset LIMIT 1 \
              ) first ON true \
              UNION ALL \
-             SELECT 1, partition, grp, committed, floor, entries, bytes, oldest, ",
+             SELECT 1, partition, grp, namespace, committed, floor, entries, shared_entries, bytes, \
+                    oldest, ",
             micros!("now()"),
             " FROM groups \
              ) usage ORDER BY kind, grp COLLATE \"C\", partition"
@@ -331,15 +419,20 @@ impl LogRetention for PgLog {
         .await
         .map_err(backend)?;
         let mut usage = LogUsage {
-            now: rows.first().map_or(0, |row| row.8),
+            now: rows.first().map_or(0, |row| row.10),
             partitions: Vec::new(),
             groups: Vec::new(),
         };
-        for (kind, partition, group, a, b, entries, bytes, oldest, _) in rows {
+        let per_namespace = self.inner.partitions;
+        for (kind, partition, group, namespace, a, b, entries, shared_entries, bytes, oldest, _) in
+            rows
+        {
             let partition = partition as u32;
             match (kind, group) {
                 (0, _) => usage.partitions.push(PartitionUsage {
-                    partition,
+                    namespace: namespace.unwrap_or_default(),
+                    partition: partition % per_namespace,
+                    physical: partition,
                     start: offset(a),
                     end: offset(b.unwrap_or(a)),
                     bytes: bytes as u64,
@@ -347,10 +440,12 @@ impl LogRetention for PgLog {
                 }),
                 (_, Some(group)) => usage.groups.push(GroupUsage {
                     group,
+                    namespace,
                     partition,
                     committed: offset(a),
                     floor: b.map(offset),
                     entries: entries as u64,
+                    shared_entries: shared_entries as u64,
                     bytes: bytes as u64,
                     oldest,
                 }),
@@ -362,44 +457,67 @@ impl LogRetention for PgLog {
 
     async fn trim(
         &self,
-        partition: u32,
+        physical: u32,
         keep: Duration,
         max_batches: u32,
+        unconsumed_to: Option<Offset>,
     ) -> Result<Option<Trimmed>, LogError> {
         self.trim_with(
-            partition,
+            physical,
             keep,
             max_batches,
+            unconsumed_to,
             None::<(oneshot::Sender<()>, std::future::Ready<()>)>,
         )
         .await
     }
 
+    /// The stream's segments are the shared partition `partition` and, for a namespace, its
+    /// physical partition `base + partition`; each is probed from the batch containing `from` (or
+    /// the first after it), bounded below by its log start. Shared offsets are all below the
+    /// namespace's, so one ordering lists the stream.
     async fn oldest_batches(
         &self,
+        namespace: &str,
         partition: u32,
         from: Offset,
         limit: u32,
     ) -> Result<Vec<BatchSpan>, LogError> {
         let p = self.check(partition)?;
+        let base: Option<i32> = if namespace == SHARED_NAMESPACE {
+            None
+        } else {
+            let base: Option<i32> =
+                sqlx::query_scalar("SELECT base FROM walle.log_namespaces WHERE namespace = $1")
+                    .bind(namespace)
+                    .fetch_optional(self.read_pool())
+                    .await
+                    .map_err(backend)?;
+            Some(base.ok_or_else(|| {
+                LogError::Backend(format!("the log has no namespace {namespace:?}").into())
+            })?)
+        };
         let rows: Vec<(i64, i64, i32, i64)> = sqlx::query_as(concat!(
-            "SELECT start_offset, end_offset, octet_length(payload), ",
-            micros!("created_at"),
-            " FROM walle.log_batches \
-             WHERE partition = $1 AND start_offset >= GREATEST(COALESCE( \
-                 (SELECT start_offset FROM ( \
-                      SELECT start_offset, end_offset FROM walle.log_batches \
-                      WHERE partition = $1 AND start_offset >= COALESCE( \
-                                (SELECT start_offset FROM walle.log_starts WHERE partition = $1), 0) \
-                        AND start_offset <= $2 \
-                      ORDER BY start_offset DESC LIMIT 1) containing \
-                  WHERE containing.end_offset > $2), $2), COALESCE( \
-                 (SELECT start_offset FROM walle.log_starts WHERE partition = $1), 0)) \
-             ORDER BY start_offset LIMIT $3"
+            "SELECT b.start_offset, b.end_offset, octet_length(b.payload), ",
+            micros!("b.created_at"),
+            " FROM (SELECT $1::int AS p UNION ALL SELECT $4::int + $1 WHERE $4::int IS NOT NULL) seg \
+             CROSS JOIN LATERAL (SELECT COALESCE( \
+                 (SELECT start_offset FROM walle.log_starts WHERE partition = seg.p), 0) AS lo) s \
+             CROSS JOIN LATERAL ( \
+                 SELECT start_offset, end_offset, payload, created_at FROM walle.log_batches \
+                 WHERE partition = seg.p AND start_offset >= GREATEST(COALESCE( \
+                     (SELECT start_offset FROM ( \
+                          SELECT start_offset, end_offset FROM walle.log_batches \
+                          WHERE partition = seg.p AND start_offset >= s.lo AND start_offset <= $2 \
+                          ORDER BY start_offset DESC LIMIT 1) containing \
+                      WHERE containing.end_offset > $2), $2), s.lo) \
+                 ORDER BY start_offset LIMIT $3) b \
+             ORDER BY b.start_offset LIMIT $3"
         ))
         .bind(p)
         .bind(offset_param(from))
         .bind(count(limit))
+        .bind(base)
         .fetch_all(self.read_pool())
         .await
         .map_err(backend)?;
@@ -479,6 +597,7 @@ impl LogRetention for PgLog {
                 .bind(to - from)
                 .bind(DiscardKind::FloorRaised.as_str())
                 .bind(raise.reason.as_str())
+                .bind(None::<&str>)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(backend)?;
@@ -502,7 +621,8 @@ impl LogRetention for PgLog {
             .bind(offset_param(discard.to))
             .bind(entries)
             .bind(discard.kind.as_str())
-            .bind(discard.reason.as_str());
+            .bind(discard.reason.as_str())
+            .bind(discard.namespace.as_deref());
         let Some(fence) = fence else {
             insert.fetch_one(self.read_pool()).await.map_err(backend)?;
             return Ok(());

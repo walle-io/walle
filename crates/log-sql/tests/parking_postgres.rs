@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use walle_core::log::Offset;
+use walle_core::SourceId;
+use walle_core::log::{LogNamespaces, LogStore, Offset};
 use walle_core::parking::{NewParked, ParkedFilter, ParkedStatus, ParkingStore};
 use walle_log_sql::{PgLog, PgParking};
 use walle_testkit::parking_conformance as c;
@@ -28,15 +29,21 @@ async fn fresh_store(pg: &PgContainer) -> PgParking {
         .expect("connect PgParking")
 }
 
-/// A `PgLog` (two partitions) and a `PgParking` on one fresh database.
-async fn fresh_pair(pg: &PgContainer) -> (Arc<PgLog>, PgParking) {
+/// The view of namespace `src` of `log`.
+async fn src_view(log: &PgLog) -> Arc<dyn LogStore> {
+    log.open(&SourceId::from("src")).await.expect("open src")
+}
+
+/// A `PgLog` (two partitions), as namespace `src`'s view, and a `PgParking` on one fresh
+/// database.
+async fn fresh_pair(pg: &PgContainer) -> (Arc<dyn LogStore>, PgParking) {
     let log = PgLog::connect(&fresh_db(pg).await, 2)
         .await
         .expect("connect PgLog");
     let parking = PgParking::from_pool(log.read_pool().clone())
         .await
         .expect("parking from the log's pool");
-    (Arc::new(log), parking)
+    (src_view(&log).await, parking)
 }
 
 macro_rules! fenced {
@@ -406,13 +413,16 @@ fn fence(epoch: u64) -> walle_core::parking::OwnerFence {
 #[ignore = "needs Docker"]
 async fn claim_waits_for_an_in_flight_fenced_write() {
     use sqlx::{Connection, PgConnection};
-    use walle_core::log::{ConsumerGroup, LogStore};
+    use walle_core::log::ConsumerGroup;
     use walle_core::parking::ParkError;
 
     let pg = PgContainer::start().await;
     let url = fresh_db(&pg).await;
-    let log = Arc::new(PgLog::connect(&url, 1).await.unwrap());
-    let parking = PgParking::from_pool(log.read_pool().clone()).await.unwrap();
+    let root = PgLog::connect(&url, 1).await.unwrap();
+    let parking = PgParking::from_pool(root.read_pool().clone())
+        .await
+        .unwrap();
+    let log = src_view(&root).await;
     let group = ConsumerGroup("p".into());
     log.claim(&group, &owner(5), 0).await.unwrap();
 
@@ -457,13 +467,18 @@ async fn claim_waits_for_an_in_flight_fenced_write() {
 #[ignore = "needs Docker"]
 async fn fenced_park_waits_for_an_in_flight_claim_and_sees_it() {
     use sqlx::{Connection, PgConnection};
-    use walle_core::log::{ConsumerGroup, LogStore};
+    use walle_core::log::ConsumerGroup;
     use walle_core::parking::ParkError;
 
     let pg = PgContainer::start().await;
     let url = fresh_db(&pg).await;
-    let log = Arc::new(PgLog::connect(&url, 1).await.unwrap());
-    let parking = Arc::new(PgParking::from_pool(log.read_pool().clone()).await.unwrap());
+    let root = PgLog::connect(&url, 1).await.unwrap();
+    let parking = Arc::new(
+        PgParking::from_pool(root.read_pool().clone())
+            .await
+            .unwrap(),
+    );
+    let log = src_view(&root).await;
     log.claim(&ConsumerGroup("p".into()), &owner(5), 0)
         .await
         .unwrap();

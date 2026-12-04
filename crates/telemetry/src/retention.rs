@@ -1,19 +1,22 @@
-//! The log janitor's instruments (D12). The gauges are observable, read from the janitor's last
-//! report at each collection, so a partition or pipeline that goes away stops being reported.
-//! Every janitor reports the same gauges: aggregate them with `max`.
+//! The log janitor's instruments (D12, plan 12c N12). The gauges are observable, read from the
+//! janitor's last report at each collection, so a partition, pipeline or source that goes away
+//! stops being reported. Every janitor reports the same gauges: aggregate them with `max`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{AsyncInstrument, Counter, Histogram, Meter};
-use walle_core::retention::{BacklogDiscard, BacklogState, LogUsage};
+use walle_core::emit::BlockMap;
+use walle_core::log::{SHARED_NAMESPACE, namespace_label};
+use walle_core::retention::{BacklogState, LogUsage};
 
 use crate::instruments::LATENCY_BOUNDARIES;
 
-/// One partition's gauges.
+/// One partition's gauges, by namespace and logical index.
 #[derive(Debug, Clone)]
 struct PartitionSeries {
-    attributes: [KeyValue; 1],
+    attributes: [KeyValue; 2],
     bytes: i64,
     entries: i64,
     age: f64,
@@ -27,6 +30,14 @@ struct PipelineSeries {
     bytes: i64,
     age: f64,
     blocked: i64,
+    shared_changes: i64,
+}
+
+/// One source's block gauge.
+#[derive(Debug, Clone)]
+struct SourceSeries {
+    attributes: [KeyValue; 1],
+    blocked: i64,
 }
 
 /// What the gauges report: the last [`RetentionMetrics::publish`]ed report.
@@ -34,14 +45,17 @@ struct PipelineSeries {
 struct Observed {
     partitions: Vec<PartitionSeries>,
     pipelines: Vec<PipelineSeries>,
+    sources: Vec<SourceSeries>,
     orphans: i64,
 }
 
 type Shared = Arc<Mutex<Option<Observed>>>;
 
-/// Retention side. Attributes: `partition` on `walle.log.size`, `walle.log.entries` and
-/// `walle.log.age`; `pipeline` on the `walle.backlog.*` gauges and on `walle.log.floor.raised`,
-/// which also has `reason` (`max_bytes`, `max_messages`, `max_age`).
+/// Retention side. Attributes: `namespace` (the source id, `shared` for the shared range) and
+/// `partition` (its logical index) on `walle.log.size`, `walle.log.entries` and
+/// `walle.log.age`; `source` on `walle.log.blocked`; `pipeline` on the `walle.backlog.*` gauges
+/// and on `walle.log.floor.raised`, which also has `reason` (`max_bytes`, `max_messages`,
+/// `max_age`).
 #[derive(Clone, Debug)]
 pub struct RetentionMetrics {
     observed: Shared,
@@ -142,7 +156,7 @@ impl RetentionMetrics {
             &observed,
             "walle.log.size",
             "By",
-            "Payload bytes retained in the log, by partition",
+            "Payload bytes retained in the log, by namespace and partition",
             |o, i| {
                 for p in &o.partitions {
                     i.observe(p.bytes, &p.attributes);
@@ -154,7 +168,7 @@ impl RetentionMetrics {
             &observed,
             "walle.log.entries",
             "{entry}",
-            "Entries retained in the log, by partition",
+            "Entries retained in the log, by namespace and partition",
             |o, i| {
                 for p in &o.partitions {
                     i.observe(p.entries, &p.attributes);
@@ -165,7 +179,7 @@ impl RetentionMetrics {
             meter,
             &observed,
             "walle.log.age",
-            "Age of the oldest retained batch, by partition",
+            "Age of the oldest retained batch, by namespace and partition",
             |o, i| {
                 for p in &o.partitions {
                     i.observe(p.age, &p.attributes);
@@ -212,10 +226,34 @@ impl RetentionMetrics {
             &observed,
             "walle.backlog.blocked",
             "",
-            "1 while a pipeline's backlog blocks every reader",
+            "1 while a pipeline's backlog holds its source's reader",
             |o, i| {
                 for p in &o.pipelines {
                     i.observe(p.blocked, &p.attributes);
+                }
+            },
+        );
+        i64_gauge(
+            meter,
+            &observed,
+            "walle.backlog.shared.changes",
+            "{change}",
+            "Entries of a pipeline's backlog written to the shared range before namespaces",
+            |o, i| {
+                for p in &o.pipelines {
+                    i.observe(p.shared_changes, &p.attributes);
+                }
+            },
+        );
+        i64_gauge(
+            meter,
+            &observed,
+            "walle.log.blocked",
+            "",
+            "1 while a source's appends are held by discard: block",
+            |o, i| {
+                for s in &o.sources {
+                    i.observe(s.blocked, &s.attributes);
                 }
             },
         );
@@ -268,20 +306,47 @@ impl RetentionMetrics {
         }
     }
 
-    /// Report `usage`, `backlogs` and the number of `orphans` from now on.
-    pub fn publish(&self, usage: &LogUsage, backlogs: &[BacklogState], orphans: usize) {
+    /// Report `usage`, `backlogs`, the sources `block` holds and the number of `orphans` from now
+    /// on. Every source with a namespace in `usage`, a backlog or an entry in `block` gets a
+    /// `walle.log.blocked` series.
+    pub fn publish(
+        &self,
+        usage: &LogUsage,
+        backlogs: &[BacklogState],
+        block: &BlockMap,
+        orphans: usize,
+    ) {
         let age = |oldest: Option<i64>| {
             oldest.map_or(0.0, |at| {
                 std::time::Duration::from_micros(usage.now.saturating_sub(at).max(0).unsigned_abs())
                     .as_secs_f64()
             })
         };
+        let mut shared: BTreeMap<&str, u64> = BTreeMap::new();
+        for g in &usage.groups {
+            *shared.entry(g.group.as_str()).or_default() += g.shared_entries;
+        }
+        let sources: BTreeSet<String> = usage
+            .partitions
+            .iter()
+            .filter(|p| p.namespace != SHARED_NAMESPACE)
+            .map(|p| p.namespace.clone())
+            .chain(
+                backlogs
+                    .iter()
+                    .filter_map(|b| b.source.as_ref().map(|s| s.0.clone())),
+            )
+            .chain(block.keys().map(|s| s.0.clone()))
+            .collect();
         let observed = Observed {
             partitions: usage
                 .partitions
                 .iter()
                 .map(|p| PartitionSeries {
-                    attributes: [KeyValue::new("partition", i64::from(p.partition))],
+                    attributes: [
+                        KeyValue::new("namespace", namespace_label(&p.namespace).to_owned()),
+                        KeyValue::new("partition", i64::from(p.partition)),
+                    ],
                     bytes: saturating(p.bytes),
                     entries: saturating(p.end.0.saturating_sub(p.start.0)),
                     age: age(p.oldest),
@@ -294,7 +359,15 @@ impl RetentionMetrics {
                     changes: saturating(b.entries),
                     bytes: saturating(b.bytes),
                     age: b.age.map_or(0.0, |a| a.as_secs_f64()),
-                    blocked: i64::from(b.discard == BacklogDiscard::Block && !b.over.is_empty()),
+                    blocked: i64::from(b.blocks()),
+                    shared_changes: saturating(shared.get(b.group.as_str()).copied().unwrap_or(0)),
+                })
+                .collect(),
+            sources: sources
+                .into_iter()
+                .map(|source| SourceSeries {
+                    blocked: i64::from(block.keys().any(|s| s.0 == source)),
+                    attributes: [KeyValue::new("source", source)],
                 })
                 .collect(),
             orphans: saturating(orphans as u64),
@@ -307,8 +380,10 @@ impl RetentionMetrics {
 mod tests {
     use std::time::Duration;
 
+    use walle_core::SourceId;
+    use walle_core::emit::Blocked;
     use walle_core::log::Offset;
-    use walle_core::retention::{LimitKind, PartitionUsage};
+    use walle_core::retention::{BacklogDiscard, GroupUsage, LimitKind, PartitionUsage};
 
     use super::*;
     use crate::testing::MetricsCapture;
@@ -321,8 +396,13 @@ mod tests {
             entries: 7,
             bytes: 700,
             age: Some(Duration::from_secs(3)),
+            block_entries: 7,
+            block_bytes: 700,
+            block_age: Some(Duration::from_secs(3)),
+            block_over: over.clone(),
             over,
             discard,
+            source: None,
         }
     }
 
@@ -334,39 +414,76 @@ mod tests {
             capture.collect().await.gauge("walle.log.orphans", &[]),
             None
         );
+        let partition =
+            |namespace: &str, partition, physical, start, end, bytes, oldest| PartitionUsage {
+                namespace: String::from(namespace),
+                partition,
+                physical,
+                start: Offset(start),
+                end: Offset(end),
+                bytes,
+                oldest,
+            };
+        let group = |group: &str, partition, entries, shared_entries| GroupUsage {
+            group: group.into(),
+            namespace: Some("main".into()),
+            partition,
+            committed: Offset(0),
+            floor: None,
+            entries,
+            shared_entries,
+            bytes: 0,
+            oldest: None,
+        };
         let usage = LogUsage {
             now: 100 * SEC,
             partitions: vec![
-                PartitionUsage {
-                    partition: 0,
-                    start: Offset(10),
-                    end: Offset(25),
-                    bytes: 1500,
-                    oldest: Some(90 * SEC),
-                },
-                PartitionUsage {
-                    partition: 1,
-                    start: Offset(4),
-                    end: Offset(4),
-                    bytes: 0,
-                    oldest: None,
-                },
+                partition("", 0, 0, 10, 25, 1500, Some(90 * SEC)),
+                partition("", 1, 1, 4, 4, 0, None),
+                partition("main", 0, 2, 25, 30, 500, Some(95 * SEC)),
+                partition("main", 1, 3, 4, 4, 0, None),
+                partition("idle", 0, 4, 0, 0, 0, None),
+                partition("idle", 1, 5, 0, 0, 0, None),
             ],
-            groups: Vec::new(),
+            groups: vec![
+                group("held", 0, 7, 3),
+                group("held", 1, 0, 0),
+                group("dropping", 0, 2, 0),
+            ],
         };
         let backlogs = [
             backlog("held", BacklogDiscard::Block, vec![LimitKind::Bytes]),
             backlog("dropping", BacklogDiscard::Old, vec![LimitKind::Bytes]),
         ];
-        metrics.publish(&usage, &backlogs, 2);
+        let block = BlockMap::from([(
+            SourceId::from("main"),
+            Blocked {
+                pipelines: vec!["held".into()],
+                reasons: vec![LimitKind::Bytes],
+            },
+        )]);
+        metrics.publish(&usage, &backlogs, &block, 2);
         let snap = capture.collect().await;
-        let p0 = [("partition", "0")];
-        assert_eq!(snap.gauge("walle.log.size", &p0), Some(1500.0));
-        assert_eq!(snap.gauge("walle.log.entries", &p0), Some(15.0));
-        assert_eq!(snap.gauge("walle.log.age", &p0), Some(10.0));
+        // Each partition by its namespace (the shared range as `shared`) and logical index.
+        let shared0 = [("namespace", "shared"), ("partition", "0")];
+        assert_eq!(snap.gauge("walle.log.size", &shared0), Some(1500.0));
+        assert_eq!(snap.gauge("walle.log.entries", &shared0), Some(15.0));
+        assert_eq!(snap.gauge("walle.log.age", &shared0), Some(10.0));
         assert_eq!(
-            snap.gauge("walle.log.age", &[("partition", "1")]),
+            snap.gauge(
+                "walle.log.age",
+                &[("namespace", "shared"), ("partition", "1")]
+            ),
             Some(0.0)
+        );
+        let main0 = [("namespace", "main"), ("partition", "0")];
+        assert_eq!(snap.gauge("walle.log.size", &main0), Some(500.0));
+        assert_eq!(snap.gauge("walle.log.entries", &main0), Some(5.0));
+        assert_eq!(snap.gauge("walle.log.age", &main0), Some(5.0));
+        assert_eq!(
+            snap.gauge("walle.log.entries", &[("partition", "2")]),
+            None,
+            "no physical partition numbers"
         );
         let held = [("pipeline", "held")];
         assert_eq!(snap.gauge("walle.backlog.changes", &held), Some(7.0));
@@ -374,16 +491,45 @@ mod tests {
         assert_eq!(snap.gauge("walle.backlog.age", &held), Some(3.0));
         assert_eq!(snap.gauge("walle.backlog.blocked", &held), Some(1.0));
         assert_eq!(
-            snap.gauge("walle.backlog.blocked", &[("pipeline", "dropping")]),
+            snap.gauge("walle.backlog.shared.changes", &held),
+            Some(3.0),
+            "the shared remainder over its partitions"
+        );
+        let dropping = [("pipeline", "dropping")];
+        assert_eq!(
+            snap.gauge("walle.backlog.blocked", &dropping),
             Some(0.0),
             "discard: old never blocks"
         );
+        assert_eq!(
+            snap.gauge("walle.backlog.shared.changes", &dropping),
+            Some(0.0)
+        );
+        // Every source's block: held, or not.
+        assert_eq!(
+            snap.gauge("walle.log.blocked", &[("source", "main")]),
+            Some(1.0)
+        );
+        assert_eq!(
+            snap.gauge("walle.log.blocked", &[("source", "idle")]),
+            Some(0.0)
+        );
+        assert_eq!(
+            snap.gauge("walle.log.blocked", &[("source", "shared")]),
+            None,
+            "the shared range has no source"
+        );
         assert_eq!(snap.gauge("walle.log.orphans", &[]), Some(2.0));
 
-        // A pipeline that went away is no longer reported.
-        metrics.publish(&usage, &backlogs[1..], 0);
+        // A pipeline that went away is no longer reported; an unblocked source reads 0.
+        metrics.publish(&usage, &backlogs[1..], &BlockMap::new(), 0);
         let snap = capture.collect().await;
         assert_eq!(snap.gauge("walle.backlog.changes", &held), None);
+        assert_eq!(snap.gauge("walle.backlog.shared.changes", &held), None);
+        assert_eq!(
+            snap.gauge("walle.log.blocked", &[("source", "main")]),
+            Some(0.0)
+        );
         assert_eq!(snap.gauge("walle.log.orphans", &[]), Some(0.0));
     }
 }

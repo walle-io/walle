@@ -173,16 +173,20 @@ impl PartitionWorker {
             return Ok(None);
         };
         // *W*: walle's committed offset, or, for a group with none, the log start it joins at.
+        // Static, the group joins even when it has an offset: the join returns that offset
+        // unchanged and records this view's namespace on a row written before namespaces
+        // (decision N9), which a commit would otherwise be the first to do.
         let (walle, joined) = match claimed {
             Some(claimed) => claimed,
-            None => match self.read_committed().await? {
-                None => return Ok(None),
-                Some(Some(walle)) => (walle, false),
-                Some(None) => match self.load_committed().await? {
-                    None => return Ok(None),
-                    Some(start) => (start, true),
-                },
-            },
+            None => {
+                let Some(before) = self.read_committed().await? else {
+                    return Ok(None);
+                };
+                let Some(start) = self.load_committed().await? else {
+                    return Ok(None);
+                };
+                (start, before.is_none())
+            }
         };
         let sink_absent = sink.is_none();
         let (committed, walle_behind) = self.reconcile(sink, walle, joined).await?;

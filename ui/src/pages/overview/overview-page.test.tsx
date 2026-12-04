@@ -116,6 +116,36 @@ describe("overview", () => {
     expect(within(idle).getByText(NO_READER)).toBeInTheDocument();
   });
 
+  it("a source card shows its own block only", async () => {
+    const held = source("main");
+    held.blocked = {
+      pipelines: ["orders"],
+      reasons: ["max_bytes"],
+      sources: ["main"],
+    };
+    const idle = source("idle");
+    idle.blocked = { pipelines: [], reasons: ["max_bytes"], sources: ["idle"] };
+    await renderApp({
+      me: operator,
+      routes: {
+        "GET /api/v1/sources": () => json([held, source("free"), idle]),
+      },
+    });
+    const card = async (id: string) =>
+      within(
+        (await main().findByRole("link", { name: id })).closest(
+          "section"
+        ) as HTMLElement
+      );
+    expect((await card("main")).getByRole("alert")).toHaveTextContent(
+      "Reading is held: backlog of orders reached max_bytes"
+    );
+    expect((await card("free")).queryByRole("alert")).toBeNull();
+    expect((await card("idle")).getByRole("alert")).toHaveTextContent(
+      "Reading is held: no pipeline reads idle"
+    );
+  });
+
   it("instances panel warns on config_matches false and stale", async () => {
     await renderApp({
       me: operator,

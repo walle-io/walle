@@ -1,13 +1,14 @@
-//! The live tail's shared hub (D20): one reader per log partition per process, while at least one
-//! stream is open, fanning out through one bounded broadcast.
+//! The live tail's shared hub (D20): per source, one reader per partition of the source's view of
+//! the log (its namespace, plan 12c) per process, while at least one stream of that source is
+//! open, fanning out through one bounded broadcast.
 //!
-//! The first [`TailHub::subscribe`] reads every partition's end and starts a reader task per
-//! partition from there, so a stream shows what is appended after it opened, never history.
-//! Further subscribers share the same readers: opening another stream adds no log reads. A
-//! subscriber that falls more than `buffer` entries behind loses the oldest ones
-//! (`RecvError::Lagged`), so a slow client costs at most `buffer` entries of memory and never
-//! slows the readers, the other streams or the workers. The readers stop 30 s after the last
-//! subscriber has gone, and at shutdown. A reader whose next entry retention trimmed
+//! The first [`TailHub::subscribe`] of a source reads every partition's end in its view and
+//! starts a reader task per partition from there, so a stream shows what is appended after it
+//! opened, never history. Further subscribers of the source share the same readers: opening
+//! another stream adds no log reads. A subscriber that falls more than `buffer` entries behind
+//! loses the oldest ones (`RecvError::Lagged`), so a slow client costs at most `buffer` entries
+//! of memory and never slows the readers, the other streams or the workers. A source's readers
+//! stop 30 s after its last subscriber has gone, and at shutdown. A reader whose next entry retention trimmed
 //! (`LogError::Truncated`) jumps to the log start and sends every subscriber a
 //! [`TailItem::Gap`] counting the entries it skipped.
 //!
@@ -15,7 +16,7 @@
 //! sources' changes are skipped, the schema is resolved through the shared [`SchemaCache`] and
 //! the pipeline's [`Transform`] runs exactly as in the worker.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -84,6 +85,8 @@ impl TailItem {
 pub enum TailError {
     #[error("reading the log end: {0}")]
     Log(#[from] LogError),
+    #[error("no view of source {0}'s log namespace")]
+    NoSuchSource(SourceId),
     #[error("the api is shutting down")]
     ShuttingDown,
     #[error(
@@ -95,11 +98,13 @@ pub enum TailError {
 
 /// One per process; see the module docs.
 pub struct TailHub {
-    log: Arc<dyn LogStore>,
+    /// Each source's view of the log.
+    logs: BTreeMap<SourceId, Arc<dyn LogStore>>,
     schemas: Arc<SchemaCache>,
     buffer: usize,
     shutdown: CancellationToken,
-    running: tokio::sync::Mutex<Option<Running>>,
+    /// The readers of each source with any.
+    running: tokio::sync::Mutex<HashMap<SourceId, Running>>,
     streams: AtomicUsize,
     /// `walle.api.tail.streams`.
     streams_gauge: UpDownCounter<i64>,
@@ -114,17 +119,21 @@ struct Running {
 }
 
 impl TailHub {
-    /// A hub over `log`, resolving schemas through `schemas`, whose subscribers may fall
-    /// `buffer` entries behind (at least 1). Its stream gauge is a no-op until
-    /// [`TailHub::with_meter`].
-    pub fn new(log: Arc<dyn LogStore>, schemas: Arc<SchemaCache>, buffer: usize) -> Self {
+    /// A hub over each source's view of the log in `logs`, resolving schemas through
+    /// `schemas`, whose subscribers may fall `buffer` entries behind (at least 1). Its stream
+    /// gauge is a no-op until [`TailHub::with_meter`].
+    pub fn new(
+        logs: BTreeMap<SourceId, Arc<dyn LogStore>>,
+        schemas: Arc<SchemaCache>,
+        buffer: usize,
+    ) -> Self {
         let noop = opentelemetry::metrics::noop::NoopMeterProvider::new().meter("walle");
         Self {
-            log,
+            logs,
             schemas,
             buffer: buffer.max(1),
             shutdown: CancellationToken::new(),
-            running: tokio::sync::Mutex::new(None),
+            running: tokio::sync::Mutex::new(HashMap::new()),
             streams: AtomicUsize::new(0),
             streams_gauge: streams_gauge(&noop),
             warned: Mutex::default(),
@@ -137,25 +146,30 @@ impl TailHub {
         self
     }
 
-    /// A receiver of every entry appended to any partition from now on. The first subscriber
-    /// (or the first after the readers stopped) reads every partition's end and starts the
-    /// readers there; the others share them.
+    /// A receiver of every entry appended to any partition of `source`'s view from now on. The
+    /// source's first subscriber (or the first after its readers stopped) reads every
+    /// partition's end and starts the readers there; the others share them.
     pub async fn subscribe(
         self: &Arc<Self>,
+        source: &SourceId,
     ) -> Result<broadcast::Receiver<Arc<TailItem>>, TailError> {
         if self.shutdown.is_cancelled() {
             return Err(TailError::ShuttingDown);
         }
+        let log = self
+            .logs
+            .get(source)
+            .ok_or_else(|| TailError::NoSuchSource(source.clone()))?;
         let mut running = self.running.lock().await;
-        if let Some(running) = running.as_ref().filter(|r| !r.stop.is_cancelled()) {
+        if let Some(running) = running.get(source).filter(|r| !r.stop.is_cancelled()) {
             return Ok(running.sender.subscribe());
         }
         // Under the lock, but bounded: a stuck system DB neither holds the other subscribers
         // nor the shutdown.
         let read_ends = async {
             let mut ends = Vec::new();
-            for partition in 0..self.log.partitions() {
-                ends.push(self.log.end(partition).await?);
+            for partition in 0..log.partitions() {
+                ends.push(log.end(partition).await?);
             }
             Ok::<_, LogError>(ends)
         };
@@ -169,7 +183,7 @@ impl TailHub {
         let stop = self.shutdown.child_token();
         for (partition, from) in (0..).zip(ends) {
             tokio::spawn(read_partition(
-                Arc::clone(&self.log),
+                Arc::clone(log),
                 partition,
                 from,
                 READ_BATCH.min(self.buffer),
@@ -177,9 +191,13 @@ impl TailHub {
                 stop.clone(),
             ));
         }
-        tokio::spawn(stop_when_idle(Arc::downgrade(self), stop.clone()));
-        tracing::debug!(partitions = self.log.partitions(), "tail readers started");
-        *running = Some(Running { sender, stop });
+        tokio::spawn(stop_when_idle(
+            Arc::downgrade(self),
+            source.clone(),
+            stop.clone(),
+        ));
+        tracing::debug!(%source, partitions = log.partitions(), "tail readers started");
+        running.insert(source.clone(), Running { sender, stop });
         Ok(receiver)
     }
 
@@ -212,13 +230,15 @@ impl TailHub {
         self.streams.load(Ordering::SeqCst)
     }
 
-    /// The entries the broadcast holds now, at most `buffer`.
+    /// The entries the fullest source's broadcast holds now, at most `buffer`.
     pub async fn buffered(&self) -> usize {
         self.running
             .lock()
             .await
-            .as_ref()
-            .map_or(0, |r| r.sender.len())
+            .values()
+            .map(|r| r.sender.len())
+            .max()
+            .unwrap_or(0)
     }
 
     /// Fires at shutdown: the readers stop, and the streams end.
@@ -316,8 +336,8 @@ async fn read_partition(
     }
 }
 
-/// Stops the readers of `stop` once no subscriber has been left for [`IDLE_STOP`].
-async fn stop_when_idle(hub: Weak<TailHub>, stop: CancellationToken) {
+/// Stops `source`'s readers of `stop` once no subscriber has been left for [`IDLE_STOP`].
+async fn stop_when_idle(hub: Weak<TailHub>, source: SourceId, stop: CancellationToken) {
     let mut idle_since: Option<Instant> = None;
     loop {
         tokio::select! {
@@ -330,16 +350,18 @@ async fn stop_when_idle(hub: Weak<TailHub>, stop: CancellationToken) {
         };
         // Under the lock, so a subscriber cannot join readers that are stopping.
         let mut running = hub.running.lock().await;
-        let receivers = running.as_ref().map_or(0, |r| r.sender.receiver_count());
+        let receivers = running
+            .get(&source)
+            .map_or(0, |r| r.sender.receiver_count());
         if receivers > 0 {
             idle_since = None;
             continue;
         }
         let since = *idle_since.get_or_insert_with(Instant::now);
         if since.elapsed() >= IDLE_STOP {
-            *running = None;
+            running.remove(&source);
             stop.cancel();
-            tracing::debug!("tail readers stopped: no stream for 30 s");
+            tracing::debug!(%source, "tail readers stopped: no stream for 30 s");
             return;
         }
     }
@@ -483,6 +505,13 @@ mod tests {
         fn partitions(&self) -> u32 {
             self.inner.partitions()
         }
+
+        async fn shared_end(
+            &self,
+            partition: u32,
+        ) -> Result<walle_core::log::Offset, walle_core::log::LogError> {
+            self.inner.shared_end(partition).await
+        }
         async fn append(
             &self,
             lease: &WriterLease,
@@ -563,7 +592,15 @@ mod tests {
 
     fn hub(log: Arc<dyn LogStore>, buffer: usize) -> Arc<TailHub> {
         let schemas = Arc::new(SchemaCache::new(Arc::new(MemorySchemaRegistry::new())));
-        Arc::new(TailHub::new(log, schemas, buffer))
+        Arc::new(TailHub::new(
+            BTreeMap::from([(main(), log)]),
+            schemas,
+            buffer,
+        ))
+    }
+
+    fn main() -> SourceId {
+        SourceId::from("main")
     }
 
     /// Appends `count` changes of source `main` to `partition`, from Postgres position `lsn`.
@@ -598,7 +635,7 @@ mod tests {
         append(&*log, 0, 100, 3).await;
         append(&*log, 1, 100, 2).await;
         let hub = hub(log.clone(), 64);
-        let mut rx = hub.subscribe().await.unwrap();
+        let mut rx = hub.subscribe(&main()).await.unwrap();
         append(&*log, 1, 200, 1).await;
         append(&*log, 0, 200, 1).await;
         let mut got: Vec<(u32, u64)> = Vec::new();
@@ -611,6 +648,34 @@ mod tests {
         assert!(rx.is_empty(), "nothing older was sent");
     }
 
+    /// A source's stream reads its own view of the log (plan 12c): another source's appends,
+    /// in its own namespace, never reach it, and a source with no view is refused.
+    #[tokio::test]
+    async fn each_source_tails_its_own_namespace() {
+        use walle_core::log::LogNamespaces as _;
+        let log = MemoryLog::new(1);
+        let other = SourceId::from("other");
+        let views = BTreeMap::from([
+            (main(), log.open(&main()).await.unwrap()),
+            (other.clone(), log.open(&other).await.unwrap()),
+        ]);
+        let schemas = Arc::new(SchemaCache::new(Arc::new(MemorySchemaRegistry::new())));
+        let hub = Arc::new(TailHub::new(views.clone(), schemas, 64));
+        let mut rx = hub.subscribe(&main()).await.unwrap();
+        append(&*views[&other], 0, 100, 3).await;
+        // Past the other append's positions: this helper's writer is one name for both.
+        append(&*views[&main()], 0, 200, 1).await;
+        let item = recv_item(&mut rx).await;
+        let entry = item.entry().expect("an entry");
+        assert_eq!(entry.entry.offset.0, 0, "main's first entry");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(rx.is_empty(), "other's entries never reach main's stream");
+        assert!(matches!(
+            hub.subscribe(&SourceId::from("nope")).await,
+            Err(TailError::NoSuchSource(_))
+        ));
+    }
+
     /// The log reads made in 10 s (paused clock) by a hub with `subscribers` subscribers that
     /// each receive the same 5 appended entries.
     async fn reads_with(subscribers: usize) -> usize {
@@ -618,7 +683,7 @@ mod tests {
         let hub = hub(log.clone(), 64);
         let mut receivers = Vec::new();
         for _ in 0..subscribers {
-            receivers.push(hub.subscribe().await.unwrap());
+            receivers.push(hub.subscribe(&main()).await.unwrap());
         }
         append(&*log, 0, 100, 5).await;
         for rx in &mut receivers {
@@ -642,7 +707,7 @@ mod tests {
     async fn reader_stops_after_last_unsubscribe() {
         let log = Arc::new(Counting::new(1));
         let hub = hub(log.clone(), 64);
-        drop(hub.subscribe().await.unwrap());
+        drop(hub.subscribe(&main()).await.unwrap());
 
         // Still reading 25 s after the last subscriber left.
         tokio::time::sleep(Duration::from_secs(20)).await;
@@ -658,7 +723,7 @@ mod tests {
 
         // A new subscriber starts the readers again, at the end as it is then.
         append(&*log, 0, 100, 3).await;
-        let mut rx = hub.subscribe().await.unwrap();
+        let mut rx = hub.subscribe(&main()).await.unwrap();
         append(&*log, 0, 200, 1).await;
         assert_eq!(recv(&mut rx).await.1, 3);
         assert!(log.reads() > at_32);
@@ -668,9 +733,9 @@ mod tests {
     async fn subscriber_within_30_s_keeps_the_readers() {
         let log = Arc::new(Counting::new(1));
         let hub = hub(log.clone(), 64);
-        drop(hub.subscribe().await.unwrap());
+        drop(hub.subscribe(&main()).await.unwrap());
         tokio::time::sleep(Duration::from_secs(20)).await;
-        let mut rx = hub.subscribe().await.unwrap();
+        let mut rx = hub.subscribe(&main()).await.unwrap();
         tokio::time::sleep(Duration::from_secs(40)).await;
         let at_60 = log.reads();
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -685,7 +750,7 @@ mod tests {
     async fn slow_client_gets_lagged_event_bounded_memory() {
         let log = Arc::new(MemoryLog::new(1));
         let hub = hub(log.clone(), 16);
-        let mut rx = hub.subscribe().await.unwrap();
+        let mut rx = hub.subscribe(&main()).await.unwrap();
         let mut most = 0;
         for chunk in 0..100 {
             append(&*log, 0, 1_000 + chunk * 100, 100).await;
@@ -716,7 +781,7 @@ mod tests {
     async fn small_buffer_does_not_lag_a_client_that_keeps_up() {
         let log = Arc::new(MemoryLog::new(1));
         let hub = hub(log.clone(), 4);
-        let mut rx = hub.subscribe().await.unwrap();
+        let mut rx = hub.subscribe(&main()).await.unwrap();
         let receiver = tokio::spawn(async move {
             let mut offsets = Vec::new();
             while offsets.len() < 40 {
@@ -753,12 +818,21 @@ mod tests {
             .commit(&group, &lease, 0, Offset(10))
             .await
             .unwrap();
-        let trimmed = log.inner.trim(0, Duration::ZERO, u32::MAX).await.unwrap();
+        let trimmed = log
+            .inner
+            .trim(
+                log.inner.default_physical(0).await,
+                Duration::ZERO,
+                u32::MAX,
+                None,
+            )
+            .await
+            .unwrap();
         assert_eq!(trimmed.map(|t| t.start), Some(Offset(10)));
         // The reader starts at 0, below the log start.
         log.stale_end.store(true, Ordering::SeqCst);
         let hub = hub(log.clone(), 64);
-        let mut rx = hub.subscribe().await.unwrap();
+        let mut rx = hub.subscribe(&main()).await.unwrap();
         match &*recv_item(&mut rx).await {
             TailItem::Gap { partition, dropped } => assert_eq!((*partition, *dropped), (0, 10)),
             other => panic!("expected a gap, got {other:?}"),
@@ -786,14 +860,14 @@ mod tests {
     async fn shutdown_stops_the_readers_and_refuses_subscribers() {
         let log = Arc::new(Counting::new(1));
         let hub = hub(log.clone(), 16);
-        let _rx = hub.subscribe().await.unwrap();
+        let _rx = hub.subscribe(&main()).await.unwrap();
         hub.shutdown_token().cancel();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let reads = log.reads();
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         assert_eq!(log.reads(), reads, "no read after shutdown");
         assert!(matches!(
-            hub.subscribe().await,
+            hub.subscribe(&main()).await,
             Err(TailError::ShuttingDown)
         ));
     }
@@ -804,12 +878,15 @@ mod tests {
         log.stuck_end.store(true, Ordering::SeqCst);
         let hub = hub(log.clone(), 16);
         let started = Instant::now();
-        assert!(matches!(hub.subscribe().await, Err(TailError::Timeout)));
+        assert!(matches!(
+            hub.subscribe(&main()).await,
+            Err(TailError::Timeout)
+        ));
         assert_eq!(started.elapsed(), END_READ_TIMEOUT);
 
         let waiting = tokio::spawn({
             let hub = Arc::clone(&hub);
-            async move { hub.subscribe().await.map(drop) }
+            async move { hub.subscribe(&main()).await.map(drop) }
         });
         tokio::time::sleep(Duration::from_secs(1)).await;
         hub.shutdown_token().cancel();
@@ -868,7 +945,11 @@ mod tests {
         let schemas = Arc::new(SchemaCache::new(Arc::new(Broken(
             MemorySchemaRegistry::new(),
         ))));
-        let hub = Arc::new(TailHub::new(Arc::new(MemoryLog::new(1)), schemas, 16));
+        let hub = Arc::new(TailHub::new(
+            BTreeMap::from([(main(), Arc::new(MemoryLog::new(1)) as Arc<dyn LogStore>)]),
+            schemas,
+            16,
+        ));
         let mut view = PipelineView::new(
             hub,
             "orders",

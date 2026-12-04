@@ -186,7 +186,11 @@ async fn raise_and_trim(log: &MemoryLog, to: u64) {
     .await
     .unwrap()
     .unwrap();
-    let trimmed = log.trim(0, Duration::ZERO, 1000).await.unwrap().unwrap();
+    let trimmed = log
+        .trim(log.default_physical(0).await, Duration::ZERO, 1000, None)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(trimmed.start, Offset(to), "{trimmed:?}");
 }
 
@@ -219,7 +223,11 @@ async fn fresh_pipeline_starts_at_log_start() {
     // Another pipeline is past 50, so retention trims [0, 50) before this one exists.
     let other = ConsumerGroup("other".into());
     log.commit(&other, &lease(), 0, Offset(50)).await.unwrap();
-    let trimmed = log.trim(0, Duration::ZERO, 1000).await.unwrap().unwrap();
+    let trimmed = log
+        .trim(log.default_physical(0).await, Duration::ZERO, 1000, None)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(trimmed.start, Offset(50));
 
     let sink = RecordingSink::new(None);

@@ -109,6 +109,7 @@ async fn log_append_joins_the_batch_trace() {
     let metrics = MetricsCapture::new();
     let log = MeteredLog::new(
         Arc::new(MemoryLog::new(1)),
+        MemoryLog::DEFAULT_NAMESPACE,
         LogMetrics::new(&metrics.meter()),
     );
     let lease = WriterLease {

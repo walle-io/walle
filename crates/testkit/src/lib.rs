@@ -1,5 +1,6 @@
-//! Shared test fixtures and conformance suites. Every `LogStore`, `LogRetention`, `ParkingStore`, `BackfillStore`,
-//! `AuditStore`, `InstanceRegistry`, `LeaseStore`, `ControlStore`, `SchemaRegistry` and `Sink` backend runs these.
+//! Shared test fixtures and conformance suites. Every `LogStore`, `LogNamespaces`, `LogRetention`,
+//! `ParkingStore`, `BackfillStore`, `AuditStore`, `InstanceRegistry`, `LeaseStore`, `ControlStore`,
+//! `SchemaRegistry` and `Sink` backend runs these.
 
 pub mod audit_conformance;
 pub mod backfill_conformance;
@@ -23,6 +24,7 @@ mod memory_log;
 mod memory_parking;
 mod memory_schemas;
 mod memory_txn_sink;
+pub mod namespace_conformance;
 #[cfg(feature = "nats")]
 pub mod nats;
 pub mod parking_conformance;

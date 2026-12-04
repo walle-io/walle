@@ -54,6 +54,7 @@ fn catalog() -> Catalog {
             slot: "walle_apply_main".into(),
             initial_snapshot: true,
             published_tables: None,
+            namespace: None,
         },
     };
     Catalog::new(
@@ -120,7 +121,7 @@ async fn app() -> Router {
         catalog(),
         Stores {
             retention: log.clone(),
-            log,
+            logs: Stores::log_of("main", log),
             parking,
             instances,
             ..Stores::memory()

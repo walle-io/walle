@@ -7,6 +7,7 @@ const SIZE = /^size$/iu;
 const ENTRIES = /^entries$/iu;
 const OLDEST = /^oldest$/iu;
 const ORPHANS = /orphaned groups/iu;
+const NAMESPACES = /^namespaces$/iu;
 
 const main = () => within(screen.getByRole("main"));
 
@@ -25,6 +26,7 @@ describe("log card", () => {
               blocked: {
                 pipelines: ["orders", "billing"],
                 reasons: ["max_bytes"],
+                sources: ["main"],
               },
             })
           ),
@@ -92,5 +94,105 @@ describe("log card", () => {
       table.getByText("pipeline:kept").closest("tr") as HTMLElement
     );
     expect(kept.getByText("never")).toBeInTheDocument();
+  });
+
+  it("lists each namespace with what it holds, its own block, and the ones no pipeline reads", async () => {
+    const partitions: never[] = [];
+    const limits = {
+      max_messages: null,
+      max_bytes: 1024 * 1024,
+      max_age_secs: null,
+      discard: "old",
+    };
+    await renderApp({
+      me: operator,
+      routes: {
+        "GET /api/v1/log": () =>
+          json(
+            logStatus({
+              blocked: {
+                pipelines: [],
+                reasons: ["max_bytes"],
+                sources: ["idle"],
+              },
+              namespaces: [
+                {
+                  id: "shared",
+                  partitions,
+                  size: 2048,
+                  entries: 40,
+                  oldest: 7200,
+                  blocked: null,
+                  unconsumed: null,
+                },
+                {
+                  id: "main",
+                  partitions,
+                  size: 1024,
+                  entries: 6,
+                  oldest: 60,
+                  blocked: {
+                    pipelines: ["orders"],
+                    reasons: ["max_messages"],
+                    sources: ["main"],
+                  },
+                  unconsumed: null,
+                },
+                {
+                  id: "billing",
+                  partitions,
+                  size: 0,
+                  entries: 0,
+                  oldest: null,
+                  blocked: null,
+                  unconsumed: { limits, state: "ok" },
+                },
+                {
+                  id: "idle",
+                  partitions,
+                  size: 4096,
+                  entries: 3,
+                  oldest: 30,
+                  blocked: {
+                    pipelines: [],
+                    reasons: ["max_bytes"],
+                    sources: ["idle"],
+                  },
+                  unconsumed: {
+                    limits: { ...limits, discard: "block" },
+                    state: "blocking",
+                  },
+                },
+              ],
+            })
+          ),
+      },
+    });
+    const card = within(await main().findByRole("region", { name: "Log" }));
+    const table = within(card.getByRole("table", { name: NAMESPACES }));
+    const row = (id: string) =>
+      within(table.getByText(id).closest("tr") as HTMLElement);
+    expect(row("shared").getByText("40 entries, 2 KiB")).toBeInTheDocument();
+    expect(row("shared").getByText("2 h")).toBeInTheDocument();
+    expect(
+      row("shared").getByText("written before namespaces, draining")
+    ).toBeInTheDocument();
+    expect(row("main").getByText("held by orders")).toBeInTheDocument();
+    expect(
+      row("billing").getByText(
+        "no pipeline reads it; trimmed to 1 MiB (log.backlog)"
+      )
+    ).toBeInTheDocument();
+    expect(
+      row("idle").getByText("held: no pipeline reads it")
+    ).toBeInTheDocument();
+    // A block with no pipeline names the source.
+    expect(card.getByRole("alert")).toHaveTextContent("no pipeline reads idle");
+  });
+
+  it("shows no namespace table before the log has any", async () => {
+    await renderApp({ me: operator });
+    const card = within(await main().findByRole("region", { name: "Log" }));
+    expect(card.queryByRole("table", { name: NAMESPACES })).toBeNull();
   });
 });

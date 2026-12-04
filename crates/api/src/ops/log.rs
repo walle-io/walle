@@ -3,13 +3,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use walle_core::emit::Blocked;
+use walle_core::SourceId;
+use walle_core::emit::{BlockMap, Blocked};
 use walle_core::instances::{Instance, InstanceListing};
-use walle_core::retention::LogUsage;
+use walle_core::log::{SHARED_NAMESPACE, namespace_label};
+use walle_core::retention::{
+    BacklogDiscard, BacklogLimits, LogUsage, PartitionUsage, evaluate_unconsumed,
+};
 
 use crate::catalog::LogSettings;
 use crate::dto::{
-    BlockedView, GroupBacklogView, LogStatus, OrphanView, PartitionUsageView, RetentionView,
+    BacklogState, BlockedView, GroupBacklogView, LimitsView, LogStatus, NamespaceView, OrphanView,
+    PartitionUsageView, RetentionView, UnconsumedView,
 };
 use crate::routes::audit::rfc3339;
 use crate::routes::instances::is_stale;
@@ -18,20 +23,44 @@ fn micros(d: Duration) -> i64 {
     i64::try_from(d.as_micros()).unwrap_or(i64::MAX)
 }
 
-/// The union of the `blocked` reasons, or `None` when there are none.
-pub fn merge_blocked<'a>(blocked: impl Iterator<Item = &'a Blocked>) -> Option<BlockedView> {
+/// The union of the `blocked` entries (each a source and why it is held), or `None` when there
+/// are none.
+pub fn merge_blocked<'a>(
+    blocked: impl Iterator<Item = (&'a SourceId, &'a Blocked)>,
+) -> Option<BlockedView> {
     let mut pipelines = BTreeSet::new();
     let mut reasons = BTreeSet::new();
-    let mut any = false;
-    for b in blocked {
-        any = true;
+    let mut sources = BTreeSet::new();
+    for (source, b) in blocked {
+        sources.insert(source.0.clone());
         pipelines.extend(b.pipelines.iter().cloned());
         reasons.extend(b.reasons.iter().copied());
     }
-    any.then(|| BlockedView {
+    (!sources.is_empty()).then(|| BlockedView {
         pipelines: pipelines.into_iter().collect(),
         reasons: reasons.into_iter().map(|r| r.as_str().to_owned()).collect(),
+        sources: sources.into_iter().collect(),
     })
+}
+
+/// Every live instance's block entries (decision N7), as its readiness reports them.
+pub fn live_blocks(listing: &InstanceListing) -> impl Iterator<Item = (&SourceId, &Blocked)> {
+    live(listing).flat_map(|i| i.report.readiness.blocked.iter())
+}
+
+/// `source`'s own block: its entries in the live instances' block maps.
+pub fn source_blocked(listing: &InstanceListing, source: &str) -> Option<BlockedView> {
+    merge_blocked(live_blocks(listing).filter(|(s, _)| s.0 == source))
+}
+
+/// `limits` as the API shows them.
+pub fn limits_view(limits: &BacklogLimits) -> LimitsView {
+    LimitsView {
+        max_messages: limits.max_messages,
+        max_bytes: limits.max_bytes,
+        max_age_secs: limits.max_age.map(|age| age.as_secs()),
+        discard: limits.discard.as_str().to_owned(),
+    }
 }
 
 /// Every non-stale instance of `listing`.
@@ -112,19 +141,74 @@ pub fn log_status(
             }
         })
         .collect();
+    let partition_view = |p: &PartitionUsage| PartitionUsageView {
+        namespace: namespace_label(&p.namespace).to_owned(),
+        partition: p.partition,
+        physical: p.physical,
+        start: p.start.0,
+        end: p.end.0,
+        entries: p.end.0.saturating_sub(p.start.0),
+        bytes: p.bytes,
+        oldest_age_secs: age(p.oldest),
+    };
+    let blocks: BlockMap = {
+        let mut map = BlockMap::new();
+        for (source, b) in live_blocks(listing) {
+            let merged = Blocked::merge(map.get(source).into_iter().chain([b]));
+            map.insert(source.clone(), merged.unwrap_or_else(|| b.clone()));
+        }
+        map
+    };
+    let unconsumed: BTreeMap<String, BacklogState> = evaluate_unconsumed(usage, &settings.backlog)
+        .into_iter()
+        .filter_map(|state| {
+            let source = state.source.clone()?;
+            let at_limit = match state.discard {
+                BacklogDiscard::Block if state.blocks() => BacklogState::Blocking,
+                BacklogDiscard::Old if !state.over.is_empty() => BacklogState::Discarding,
+                _ => BacklogState::Ok,
+            };
+            Some((source.0, at_limit))
+        })
+        .collect();
+    // In the store's order: the shared range first, then each namespace by its base.
+    let mut order: Vec<&str> = Vec::new();
+    for p in &usage.partitions {
+        if !order.contains(&p.namespace.as_str()) {
+            order.push(&p.namespace);
+        }
+    }
+    let namespaces = order
+        .into_iter()
+        .map(|id| {
+            let partitions: Vec<&PartitionUsage> = usage
+                .partitions
+                .iter()
+                .filter(|p| p.namespace == id)
+                .collect();
+            let blocked = (id != SHARED_NAMESPACE)
+                .then(|| merge_blocked(blocks.get_key_value(&SourceId::from(id)).into_iter()))
+                .flatten();
+            NamespaceView {
+                id: namespace_label(id).to_owned(),
+                size: partitions.iter().map(|p| p.bytes).sum(),
+                entries: partitions
+                    .iter()
+                    .map(|p| p.end.0.saturating_sub(p.start.0))
+                    .sum(),
+                oldest: age(partitions.iter().filter_map(|p| p.oldest).min()),
+                partitions: partitions.into_iter().map(partition_view).collect(),
+                blocked,
+                unconsumed: unconsumed.get(id).map(|&state| UnconsumedView {
+                    limits: limits_view(&settings.backlog),
+                    state,
+                }),
+            }
+        })
+        .collect();
     LogStatus {
-        partitions: usage
-            .partitions
-            .iter()
-            .map(|p| PartitionUsageView {
-                partition: p.partition,
-                start: p.start.0,
-                end: p.end.0,
-                entries: p.end.0.saturating_sub(p.start.0),
-                bytes: p.bytes,
-                oldest_age_secs: age(p.oldest),
-            })
-            .collect(),
+        partitions: usage.partitions.iter().map(partition_view).collect(),
+        namespaces,
         bytes: usage.partitions.iter().map(|p| p.bytes).sum(),
         entries: usage
             .partitions
@@ -133,7 +217,7 @@ pub fn log_status(
             .sum(),
         oldest_age_secs: age(usage.partitions.iter().filter_map(|p| p.oldest).min()),
         physical_bytes,
-        blocked: merge_blocked(live(listing).filter_map(|i| i.report.blocked.as_ref())),
+        blocked: merge_blocked(blocks.iter()),
         orphans,
         groups,
         retention: RetentionView {

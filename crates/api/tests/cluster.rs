@@ -32,6 +32,7 @@ fn catalog() -> Catalog {
             slot: "walle_apply_main".into(),
             initial_snapshot: false,
             published_tables: None,
+            namespace: None,
         },
     };
     let pipeline = PipelineEntry {
@@ -156,7 +157,7 @@ async fn distributed() -> (Router, [u64; 2]) {
         catalog(),
         Stores {
             retention: log.clone(),
-            log,
+            logs: Stores::log_of("main", log),
             instances,
             cluster: Some(cluster),
             ..Stores::memory()
@@ -200,7 +201,7 @@ async fn expired() -> Router {
         catalog(),
         Stores {
             retention: log.clone(),
-            log,
+            logs: Stores::log_of("main", log),
             instances,
             cluster: Some(cluster),
             ..Stores::memory()

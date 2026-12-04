@@ -12,8 +12,8 @@ use sqlx::{Connection, PgConnection};
 use tokio_util::sync::CancellationToken;
 use walle_core::emit::LogEmitter;
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset, OffsetRange,
-    WriterLease,
+    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogNamespaces, LogStore, Offset,
+    OffsetRange, WriterLease,
 };
 use walle_core::source::Source;
 use walle_core::{Change, Op, Origin, Position, Row, SourceId, Value};
@@ -29,7 +29,7 @@ const PARTITIONS: u32 = 4;
 
 /// Fails, once, the first reader append that starts after a chunk append landed.
 struct FailAfterChunk {
-    inner: Arc<PgLog>,
+    inner: Arc<dyn LogStore>,
     chunk_landed: AtomicBool,
     failed: AtomicBool,
 }
@@ -38,6 +38,13 @@ struct FailAfterChunk {
 impl LogStore for FailAfterChunk {
     fn partitions(&self) -> u32 {
         self.inner.partitions()
+    }
+
+    async fn shared_end(
+        &self,
+        partition: u32,
+    ) -> Result<walle_core::log::Offset, walle_core::log::LogError> {
+        self.inner.shared_end(partition).await
     }
 
     async fn append(
@@ -137,7 +144,7 @@ fn parse_lsn(lsn: &str) -> u64 {
 }
 
 /// Every log entry, per partition in offset order.
-async fn read_all(log: &PgLog) -> Vec<Vec<Change>> {
+async fn read_all(log: &dyn LogStore) -> Vec<Vec<Change>> {
     let mut partitions = Vec::new();
     for partition in 0..PARTITIONS {
         let mut changes = Vec::new();
@@ -157,7 +164,7 @@ async fn read_all(log: &PgLog) -> Vec<Vec<Change>> {
 }
 
 /// Wait until some partition holds a change matching `pred`.
-async fn wait_for_change(log: &PgLog, what: &str, pred: impl Fn(&Change) -> bool) {
+async fn wait_for_change(log: &dyn LogStore, what: &str, pred: impl Fn(&Change) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !read_all(log).await.iter().flatten().any(&pred) {
         assert!(Instant::now() < deadline, "no {what} in the log after 30s");
@@ -187,7 +194,11 @@ async fn replay_after_poison_keeps_chunk_order() {
     )
     .await;
 
-    let log = Arc::new(PgLog::connect(&sys, PARTITIONS).await.expect("connect log"));
+    let root = PgLog::connect(&sys, PARTITIONS).await.expect("connect log");
+    let log = root
+        .open(&SourceId::from("src"))
+        .await
+        .expect("open the source's log view");
     let flaky = Arc::new(FailAfterChunk {
         inner: log.clone(),
         chunk_landed: AtomicBool::new(false),
@@ -201,7 +212,7 @@ async fn replay_after_poison_keeps_chunk_order() {
         },
     ));
     let schemas = Arc::new(
-        PgSchemaRegistry::from_pool(log.read_pool().clone())
+        PgSchemaRegistry::from_pool(root.read_pool().clone())
             .await
             .expect("schema registry"),
     );
@@ -244,7 +255,7 @@ async fn replay_after_poison_keeps_chunk_order() {
     // Visible to the chunk: insert v=0, update v=1.
     exec(&mut conn, "insert into t values (1, 0)").await;
     exec(&mut conn, "update t set v = 1 where id = 1").await;
-    wait_for_change(&log, "update v=1", |c| v_of(c) == Some(1)).await;
+    wait_for_change(&*log, "update v=1", |c| v_of(c) == Some(1)).await;
 
     // The backfill manager's part: activate, floor, window, then the chunk transaction.
     r.activate();
@@ -333,18 +344,18 @@ async fn replay_after_poison_keeps_chunk_order() {
 
     // The next stream append fails; etl replays from its last durable checkpoint.
     exec(&mut conn, "update t set v = 2 where id = 1").await;
-    wait_for_change(&log, "update v=2", |c| v_of(c) == Some(2)).await;
+    wait_for_change(&*log, "update v=2", |c| v_of(c) == Some(2)).await;
     assert!(
         flaky.failed.load(Ordering::SeqCst),
         "the failure was not injected"
     );
     exec(&mut conn, "insert into t values (101, 0)").await;
-    wait_for_change(&log, "insert of 101", |c| {
+    wait_for_change(&*log, "insert of 101", |c| {
         c.key == Row(vec![Value::Int(101)])
     })
     .await;
 
-    let partitions = read_all(&log).await;
+    let partitions = read_all(&*log).await;
     let k1: Vec<(Op, bool, Option<i64>)> = partitions
         .iter()
         .flatten()

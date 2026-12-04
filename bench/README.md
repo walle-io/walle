@@ -26,6 +26,7 @@ cargo run -p walle-bench --release -- --fill-ms 20 --in-flight 2   # try a sourc
 cargo run -p walle-bench --release -- --reader-pool 10 --worker-pool 10   # try system_db_pool sizes
 cargo run -p walle-bench --release -- --repeat 3 --retention off     # the log is never trimmed
 cargo run -p walle-bench --release -- --retention-batch 1000 --retention-interval 500ms   # tune retention
+cargo run -p walle-bench --release -- --rows 500000 --sources 4 --retention off   # 4 sources, read amplification
 cargo test -p walle-bench -- --ignored                              # smoke test, needs Docker
 ```
 
@@ -36,6 +37,11 @@ median, min and max of the receiver p50/p95/p99, rows/s into the log, rows/s del
 peak slot lag in seconds. Compare runs by the median and judge a change against the min-max
 spread. `--sampler <duration>` sets `telemetry.sample_interval` for the run, so the sampler's own
 load is measurable; it turns on the metrics capture like `--stages` does.
+
+`--sources <k>` writes the rows round-robin (one write transaction each) over k tables, each its
+own source (`bench`, `bench1`, ...) with one webhook pipeline (`hook`, `hook1`, ...), and above 1
+adds the log entries the workers read per row delivered (1.00 when each pipeline reads only its own
+source's entries). `--sources 1`, the default, prints what it always did.
 
 `--fill-ms <ms>` sets the source's `batch_max_fill`, `--in-flight <n>` its `max_in_flight_batches`, and
 `--reader-pool <n>` / `--worker-pool <n>` the `system_db_pool` sizes; each defaults to walle's own

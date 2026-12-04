@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use crate::emit::{AppendGate, Blocked};
+use crate::emit::{AppendGate, BlockMap, Blocked};
 
 type Components = Vec<(String, Arc<Flag>)>;
 
@@ -95,8 +95,9 @@ impl Readiness {
         self.started.store(true, Ordering::Relaxed);
     }
 
-    /// Report why `gate` holds appends as `blocked`. Being blocked never makes the process not
-    /// ready (D8): its workers must keep draining the backlog.
+    /// Report the sources `gate` holds, with why, as `blocked` (the whole map for an unscoped
+    /// gate). Being blocked never makes the process not ready (D8): its workers must keep
+    /// draining the backlog.
     pub fn watch_blocked(&self, gate: AppendGate) {
         *self.gate.lock().unwrap_or_else(PoisonError::into_inner) = gate;
     }
@@ -132,7 +133,7 @@ impl Readiness {
                 .gate
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .blocked(),
+                .blocked_map(),
         }
     }
 }
@@ -179,9 +180,40 @@ pub struct ReadinessReport {
     pub starting: bool,
     pub shutting_down: bool,
     pub components: Vec<ComponentStatus>,
-    /// Why this process's readers' appends are held, while they are; it does not change `ready`.
-    #[serde(default)]
-    pub blocked: Option<Blocked>,
+    /// The sources whose appends this process holds, with why; it does not change `ready`.
+    /// Written as `null` while empty, as before per-source blocking. A report from a walle before
+    /// it (`null` or one reason for every source) parses as empty: its instance report's
+    /// `blocked` still says why.
+    #[serde(
+        default,
+        serialize_with = "block_map_or_null",
+        deserialize_with = "block_map_or_legacy"
+    )]
+    pub blocked: BlockMap,
+}
+
+/// A [`ReadinessReport::blocked`]: `null` when empty, else the map.
+fn block_map_or_null<S: serde::Serializer>(map: &BlockMap, s: S) -> Result<S::Ok, S::Error> {
+    if map.is_empty() {
+        s.serialize_none()
+    } else {
+        s.serialize_some(map)
+    }
+}
+
+/// A [`ReadinessReport::blocked`] as written by this walle (a map) or an older one (`null` or a
+/// [`Blocked`]).
+fn block_map_or_legacy<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BlockMap, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Written {
+        Map(BlockMap),
+        Legacy(#[allow(dead_code)] Blocked),
+    }
+    Ok(match Option::<Written>::deserialize(d)? {
+        Some(Written::Map(map)) => map,
+        Some(Written::Legacy(_)) | None => BlockMap::new(),
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,19 +241,58 @@ mod tests {
     fn blocked_is_reported_and_stays_ready() {
         let readiness = Readiness::new();
         readiness.set_started();
-        assert_eq!(readiness.report().blocked, None);
+        assert!(readiness.report().blocked.is_empty());
         let (tx, gate) = AppendGate::channel();
         readiness.watch_blocked(gate);
         let blocked = Blocked {
             pipelines: vec!["p".into()],
             reasons: vec![crate::retention::LimitKind::Bytes],
         };
-        tx.send_replace(Some(blocked.clone()));
+        let map = BlockMap::from([
+            (crate::SourceId::from("a"), blocked.clone()),
+            (crate::SourceId::from("b"), blocked),
+        ]);
+        tx.send_replace(map.clone());
         let report = readiness.report();
         assert!(report.ready, "blocked is still ready (D8)");
-        assert_eq!(report.blocked, Some(blocked));
-        tx.send_replace(None);
-        assert_eq!(readiness.report().blocked, None);
+        assert_eq!(report.blocked, map, "the whole map");
+        tx.send_replace(BlockMap::new());
+        assert!(readiness.report().blocked.is_empty());
+    }
+
+    /// The map round-trips; reports of older walles (`null`, one reason, or no field) parse as
+    /// empty; an empty map is written as `null`.
+    #[test]
+    fn blocked_parses_older_reports() {
+        let blocked = Blocked {
+            pipelines: vec!["p".into()],
+            reasons: vec![crate::retention::LimitKind::Age],
+        };
+        let report = |blocked: serde_json::Value| {
+            serde_json::json!({
+                "ready": true, "starting": false, "shutting_down": false,
+                "components": [], "blocked": blocked,
+            })
+        };
+        let parse = |v| {
+            serde_json::from_value::<ReadinessReport>(v)
+                .unwrap()
+                .blocked
+        };
+        let map = BlockMap::from([(crate::SourceId::from("a"), blocked.clone())]);
+        assert_eq!(parse(report(serde_json::to_value(&map).unwrap())), map);
+        assert!(parse(report(serde_json::Value::Null)).is_empty());
+        assert!(parse(report(serde_json::to_value(&blocked).unwrap())).is_empty());
+        let mut none = report(serde_json::Value::Null);
+        none.as_object_mut().unwrap().remove("blocked");
+        assert!(parse(none.clone()).is_empty());
+        let empty = ReadinessReport {
+            blocked: BlockMap::new(),
+            ..serde_json::from_value(none).unwrap()
+        };
+        let written = serde_json::to_value(&empty).unwrap();
+        assert_eq!(written["blocked"], serde_json::Value::Null);
+        assert!(parse(written).is_empty());
     }
 
     #[test]

@@ -32,6 +32,8 @@ pub struct LogSettings {
     pub interval: Duration,
     /// `log.orphan_grace`; `None` never forgets an orphaned group.
     pub orphan_grace: Option<Duration>,
+    /// `log.backlog`: the limits a namespace no pipeline reads is held to (decision N8).
+    pub backlog: BacklogLimits,
 }
 
 impl Default for LogSettings {
@@ -40,6 +42,7 @@ impl Default for LogSettings {
             keep: Duration::from_secs(3600),
             interval: Duration::from_secs(60),
             orphan_grace: Some(Duration::from_secs(24 * 3600)),
+            backlog: BacklogLimits::default(),
         }
     }
 }
@@ -99,6 +102,19 @@ pub struct SourceDescription {
     pub initial_snapshot: bool,
     /// `schema.table`, sorted; only with `--connect`.
     pub published_tables: Option<Vec<String>>,
+    /// Its log namespace as the system DB records it; only with `--connect` (and left out of
+    /// the JSON otherwise, so the config digest does not change).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<NamespaceDescription>,
+}
+
+/// A source's log namespace (decision N1): its id is the source id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NamespaceDescription {
+    pub id: String,
+    /// Its first and last physical partition in the system DB; `null` until its reader first
+    /// starts and creates it.
+    pub physical: Option<[u32; 2]>,
 }
 
 #[derive(Debug, Clone, Serialize)]

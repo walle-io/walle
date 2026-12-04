@@ -98,7 +98,7 @@ async fn orphan_and_block_warnings() {
     });
     let capture = MetricsCapture::new();
     let shutdown = CancellationToken::new();
-    let (block_tx, _blocked) = tokio::sync::watch::channel(None);
+    let (block_tx, _blocked) = walle_core::emit::AppendGate::channel();
     let (task, mut report) = janitor::spawn(
         log.clone(),
         JanitorSettings {
@@ -108,6 +108,7 @@ async fn orphan_and_block_warnings() {
             vacuum_every: Duration::from_secs(1),
             orphan_grace: Some(Duration::from_secs(3600)),
             configured: ["live".to_owned()].into(),
+            pipeline_sources: [("live".to_owned(), walle_core::SourceId::from("main"))].into(),
             sources: vec!["main".into()],
             registry,
         },
@@ -170,9 +171,11 @@ async fn orphan_and_block_warnings() {
     assert_eq!(block.len(), 1, "{logged}");
     assert!(block[0].contains("pipeline=live"), "{logged}");
     assert!(block[0].contains("max_bytes 1 B"), "{logged}");
-    assert!(block[0].contains("sources_stopped=main"), "{logged}");
+    // It names the one source it holds (decision N7).
+    assert!(block[0].contains("source=main"), "{logged}");
+    assert!(block[0].contains("source main's reader waits"), "{logged}");
     assert!(
-        logged.contains("is under its discard: block limits again"),
+        logged.contains("is under its discard: block limits again: source main's reader resumes"),
         "{logged}"
     );
 }

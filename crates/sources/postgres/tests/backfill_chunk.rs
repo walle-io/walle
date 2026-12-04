@@ -10,7 +10,7 @@ use etl::schema::{ColumnSchema, ReplicatedTableSchema, TableId, TableName, Table
 use sqlx::{Connection, PgConnection};
 use tokio_util::sync::CancellationToken;
 use walle_core::emit::LogEmitter;
-use walle_core::log::{LogStore, Offset, WriterLease};
+use walle_core::log::{LogNamespaces, Offset, WriterLease};
 use walle_core::source::Source;
 use walle_core::{Change, Op, Row, SourceId, Value};
 use walle_log_sql::{PgLog, PgSchemaRegistry};
@@ -85,7 +85,11 @@ async fn streamed_changes(
     expected: usize,
     table: &str,
 ) -> (Vec<Change>, ReplicatedTableSchema) {
-    let log = Arc::new(PgLog::connect(sys, PARTITIONS).await.expect("connect log"));
+    let root = PgLog::connect(sys, PARTITIONS).await.expect("connect log");
+    let log = root
+        .open(&SourceId::from("src"))
+        .await
+        .expect("open the source's log view");
     let emitter = Arc::new(LogEmitter::new(
         log.clone(),
         WriterLease {
@@ -94,7 +98,7 @@ async fn streamed_changes(
         },
     ));
     let schemas = Arc::new(
-        PgSchemaRegistry::from_pool(log.read_pool().clone())
+        PgSchemaRegistry::from_pool(root.read_pool().clone())
             .await
             .expect("schema registry"),
     );

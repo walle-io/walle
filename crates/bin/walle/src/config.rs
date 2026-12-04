@@ -228,7 +228,7 @@ pub struct SystemDbPoolConfig {
     #[serde(default)]
     pub worker: Option<u32>,
     /// The management API's queries, its heartbeat, rate sampler and audit writes, and one tail
-    /// reader per partition. Omitted: `log.partitions + 4`.
+    /// reader per partition of each source being tailed. Omitted: `log.partitions + 4`.
     #[serde(default)]
     pub api: Option<u32>,
 }
@@ -274,7 +274,8 @@ impl SystemDbPoolConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LogConfig {
-    /// Partitions of the log; greater than 0.
+    /// Partitions of each source's log namespace; greater than 0. Fixed when the log is
+    /// created: a start with another count fails.
     #[serde(default = "LogConfig::default_partitions")]
     pub partitions: u32,
     /// Forget a consumer group whose pipeline no running instance has, after this (1m to 365d);
@@ -289,7 +290,8 @@ pub struct LogConfig {
     /// How the janitor trims the log.
     #[serde(default)]
     pub retention: RetentionConfig,
-    /// The default backlog limits of every consumer group, configured or orphaned.
+    /// The default backlog limits of every consumer group, configured or orphaned, and of a
+    /// source's namespace no pipeline reads.
     #[serde(default)]
     pub backlog: BacklogConfig,
 }
@@ -416,8 +418,8 @@ pub struct BacklogConfig {
     )]
     #[schemars(schema_with = "walle_core::config_schema::optional_duration")]
     pub max_age: Option<Duration>,
-    /// What a backlog at a limit does: `block` stops every reader, `old` drops the oldest
-    /// batches. walle never discards new changes.
+    /// What a backlog at a limit does: `block` stops the pipeline's source's reader, `old`
+    /// drops the oldest batches. walle never discards new changes.
     #[serde(deserialize_with = "backlog_discard")]
     #[schemars(with = "BacklogDiscard")]
     pub discard: BacklogDiscard,
@@ -1286,6 +1288,15 @@ impl Config {
         }
         config.validate(&default_sink_registry())?;
         Ok(config)
+    }
+
+    /// The source of each configured pipeline, by pipeline id: the namespace its consumer group
+    /// reads, and the source a `discard: block` limit of it holds (decision N7).
+    pub fn pipeline_sources(&self) -> BTreeMap<String, walle_core::SourceId> {
+        self.pipelines
+            .iter()
+            .map(|p| (p.id.clone(), walle_core::SourceId::from(p.source.as_str())))
+            .collect()
     }
 
     /// The limits every group without a configured pipeline gets: `log.backlog`.

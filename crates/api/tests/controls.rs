@@ -14,8 +14,8 @@ use walle_core::log::{LogStore as _, WriterLease};
 use walle_testkit::instances_conformance::instance;
 
 const WARNING: &str = "while paused the backlog grows by the source's change rate; at 10 GiB \
-                       (backlog.max_bytes) every source stops reading and the WAL is retained on \
-                       the sources (discard: block)";
+                       (backlog.max_bytes) its source stops reading and the WAL is retained on \
+                       it (discard: block)";
 
 /// An instance whose only component is a ready `worker:orders`, reporting `paused` for it.
 fn worker(id: u128, paused: bool) -> walle_core::instances::Instance {

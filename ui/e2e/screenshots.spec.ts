@@ -297,10 +297,10 @@ test.describe("desktop", () => {
   it("blocked backlog", async ({ page, request, stacks }) => {
     const stack = await stacks.get("tokens", BLOCKED_CONFIG);
     await signedIn(page, stack);
-    // `capped` keeps at most 10 entries with `discard: block`: paused, it holds every reader.
+    // `capped` keeps at most 10 entries with `discard: block`: paused, it holds its source.
     await pause(request, stack, "capped", "sink maintenance");
     await page.goto(`${stack.baseURL}/pipelines/capped`);
-    const badge = page.getByText("blocking every source", { exact: true });
+    const badge = page.getByText("blocking its source", { exact: true });
     await expect(async () => {
       await insertOrders(stack, "demo", 5);
       await expect(badge).toBeVisible({ timeout: 4000 });

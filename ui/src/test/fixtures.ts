@@ -119,6 +119,7 @@ export function backlog(over: Partial<BacklogView> = {}): BacklogView {
     },
     state: "ok",
     discarded: 0,
+    shared_changes: 0,
     ...over,
   };
 }
@@ -127,6 +128,7 @@ export function backlog(over: Partial<BacklogView> = {}): BacklogView {
 export function logStatus(over: Partial<LogStatus> = {}): LogStatus {
   return {
     partitions: [],
+    namespaces: [],
     bytes: 0,
     entries: 0,
     oldest_age_secs: null,

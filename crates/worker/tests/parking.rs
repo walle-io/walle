@@ -642,6 +642,13 @@ impl LogStore for FencedOnceLog {
     fn partitions(&self) -> u32 {
         self.inner.partitions()
     }
+
+    async fn shared_end(
+        &self,
+        partition: u32,
+    ) -> Result<walle_core::log::Offset, walle_core::log::LogError> {
+        self.inner.shared_end(partition).await
+    }
     async fn append(
         &self,
         lease: &WriterLease,
@@ -2197,6 +2204,13 @@ struct ReadFailOnceLog {
 impl LogStore for ReadFailOnceLog {
     fn partitions(&self) -> u32 {
         self.inner.partitions()
+    }
+
+    async fn shared_end(
+        &self,
+        partition: u32,
+    ) -> Result<walle_core::log::Offset, walle_core::log::LogError> {
+        self.inner.shared_end(partition).await
     }
     async fn append(
         &self,

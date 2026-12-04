@@ -1,21 +1,26 @@
-//! Chaos across real `walle` processes in `cluster.mode: distributed` (plan 12a, Task 12): two
-//! readers, three workers and an api process share one source and one system DB; eight writers
-//! update their own keys for two minutes while, every 5 to 10 s, a reader or worker is killed
-//! (`kill -9`, restarted 1 to 3 s later) or stalled (`SIGSTOP` for longer than the lease, then
-//! `SIGCONT`), or a worker joins or leaves (`SIGTERM`).
+//! Chaos across real `walle` processes in `cluster.mode: distributed` (plan 12a, Task 12; two
+//! sources since plan 12c): two readers, three workers and an api process share two sources
+//! (`e2e` and `s2`, each its own database with an `items` table, so their keys overlap) and one
+//! system DB; eight writers on `e2e` and four on `s2` update their own keys for two minutes
+//! while, every 5 to 10 s, a reader or worker is killed (`kill -9`, restarted 1 to 3 s later) or
+//! stalled (`SIGSTOP` for longer than the lease, then `SIGCONT`), or a worker joins or leaves
+//! (`SIGTERM`).
 //!
-//! Two pipelines read the log: `hooks` (webhook, `at_least_once`, a fencing receiver failing 2 %
-//! of its calls) and `eos` (Kafka, `exactly_once`). The receiver keeps the highest `walle-epoch`
-//! per (`walle-pipeline`, `walle-partition`) and answers 409 to a lower one: a stalled owner's late request (plan
-//! 12a-F) is rejected, counted and printed, never a failure. Once every change arrived, the test
-//! checks: (1) no change was lost; (2) `eos` holds each change once, per key in version order;
-//! (3) `hooks` keeps decision D10's per-key order over the accepted requests (runs of consecutive
-//! versions, each starting at or below the highest delivered so far, the last delivery the key's
-//! last version), and (3b) over every request as a receiver that does not fence saw them, each
-//! delivery out of its run is a stale duplicate (a version already delivered, from a lower epoch;
-//! reported) and none a genuine violation; (4) the log holds every source change once; (5) no
-//! process exited other than by our hand; (6) `walle cluster status` shows every partition and
-//! the source held by a live instance.
+//! Three pipelines read the log: `hooks` (source `e2e`) and `hooks2` (source `s2`), both
+//! webhook, `at_least_once`, at one fencing receiver failing 2 % of its calls, and `eos` (source
+//! `e2e`, Kafka, `exactly_once`). The receiver keeps the highest `walle-epoch` per
+//! (`walle-pipeline`, `walle-partition`) and answers 409 to a lower one: a stalled owner's late
+//! request (plan 12a-F) is rejected, counted and printed, never a failure. Once every change
+//! arrived, the test checks: (1) no change was lost, per pipeline; (2) `eos` holds each change
+//! once, per key in version order; (3) each webhook pipeline keeps decision D10's per-key order
+//! over its accepted requests (runs of consecutive versions, each starting at or below the
+//! highest delivered so far, the last delivery the key's last version), and (3b) over every
+//! request as a receiver that does not fence saw them, each delivery out of its run is a stale
+//! duplicate (a version already delivered, from a lower epoch; reported) and none a genuine
+//! violation; (4) the log holds every change of each source once, and three namespaces (the
+//! shared range, `e2e`, `s2`); (5) no process exited other than by our hand; (6) `walle cluster
+//! status` shows every partition and both sources held by a live instance; (7) isolation: every
+//! change a pipeline delivered has its own source's id.
 //!
 //! The schedule comes from a seed, printed at the start; `WALLE_CHAOS_SEED` fixes it. Every
 //! process's log is kept in the directory printed at the start. Run with
@@ -46,8 +51,10 @@ const RENEW: Duration = Duration::from_secs(1);
 const PARTITIONS: u32 = 8;
 /// A stall lasts longer than the lease: the member's guards expire and others take over.
 const STALL: Duration = Duration::from_secs(TTL.as_secs() + 3);
-/// Writers, keys per writer, and the pause between a writer's rounds.
+/// Writers (on `e2e`; `s2` has [`WRITERS_S2`]), keys per writer, and the pause between a
+/// writer's rounds.
 const WRITERS: i64 = 8;
+const WRITERS_S2: i64 = 4;
 const KEYS: i64 = 8;
 const WRITE_PAUSE: Duration = Duration::from_millis(200);
 /// How long the writers and the chaos run (longer if the minimum events are not reached).
@@ -63,6 +70,13 @@ const FLAKY_PERCENT: u64 = 2;
 const MIN_WORKERS: usize = 2;
 
 const TOPIC: &str = "cdc.items";
+/// The two sources, and the webhook pipeline of each (`eos` reads `e2e` too).
+const SOURCE: &str = "e2e";
+const SOURCE_S2: &str = "s2";
+const HOOKS: &str = "hooks";
+const HOOKS_S2: &str = "hooks2";
+/// Every pipeline, and its source.
+const PIPELINES: [(&str, &str); 3] = [(HOOKS, SOURCE), ("eos", SOURCE), (HOOKS_S2, SOURCE_S2)];
 const ITEMS_DDL: &str = "create table items(id int primary key, v int not null); \
                          create publication e2e_pub for table items;";
 /// The header naming the process (and incarnation) that sent a webhook request.
@@ -127,10 +141,22 @@ struct Seen {
     /// `walle-partition`) had shown (that highest epoch alongside).
     stale: Vec<(Arrival, u64)>,
     /// The highest `walle-epoch` per (`walle-pipeline`, `walle-partition`) so far: epochs are
-    /// per pipeline (only `hooks` posts here, but the receiver keys them as a real one must).
+    /// per pipeline (`hooks` and `hooks2` post here).
     epochs: HashMap<(String, u32), u64>,
     /// Requests without all three fencing headers (accepted unfenced; must stay 0).
     headless: usize,
+    /// The source ids of every change each pipeline sent (any answer but a 500), by
+    /// `walle-pipeline`: the isolation check.
+    sources: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// The arrivals of `pipeline` among `arrivals`, in order.
+fn arrivals_of(arrivals: &[Arrival], pipeline: &str) -> Vec<Arrival> {
+    arrivals
+        .iter()
+        .filter(|a| a.pipeline.as_deref() == Some(pipeline))
+        .cloned()
+        .collect()
 }
 
 /// The receiver's state.
@@ -143,13 +169,14 @@ struct HookLog {
 }
 
 impl HookLog {
-    /// Every accepted `(key, version)` in arrival order.
-    fn versions(&self) -> Vec<(i64, i64)> {
+    /// Every `(key, version)` `pipeline` had accepted, in arrival order.
+    fn versions(&self, pipeline: &str) -> Vec<(i64, i64)> {
         self.seen
             .lock()
             .unwrap()
             .accepted
             .iter()
+            .filter(|d| d.pipeline.as_deref() == Some(pipeline))
             .flat_map(|d| d.versions.iter().copied())
             .collect()
     }
@@ -188,6 +215,7 @@ impl Respond for Flaky {
             return ResponseTemplate::new(500);
         }
         let changes: Vec<_> = decoded.into_iter().map(|d| d.change).collect();
+        let sources: BTreeSet<String> = changes.iter().map(|c| c.source_id.0.clone()).collect();
         let arrival = Arrival {
             at: self.0.t0.elapsed(),
             sender: header(request, SENDER_HEADER).unwrap_or("?").to_owned(),
@@ -198,6 +226,10 @@ impl Respond for Flaky {
         };
         // One lock: the fencing decision and the logs follow the arrival order.
         let mut seen = self.0.seen.lock().unwrap();
+        seen.sources
+            .entry(arrival.pipeline.clone().unwrap_or_default())
+            .or_default()
+            .extend(sources);
         seen.raw.push(arrival.clone());
         let Some(((pipeline, partition), epoch)) = arrival.fencing() else {
             seen.headless += 1;
@@ -288,6 +320,7 @@ struct Chaos {
     _server: MockServer,
     hook_url: String,
     src: String,
+    src2: String,
     sys: String,
     logs: PathBuf,
     t0: Instant,
@@ -303,20 +336,26 @@ impl Chaos {
 system_db: "{sys}"
 log: {{ partitions: {PARTITIONS}, retention: {{ keep: 1h }} }}
 sources:
-  - {{ id: e2e, kind: postgres, connection: "{src}", publication: e2e_pub }}
+  - {{ id: {SOURCE}, kind: postgres, connection: "{src}", publication: e2e_pub }}
+  - {{ id: {SOURCE_S2}, kind: postgres, connection: "{src2}", publication: e2e_pub }}
 pipelines:
-  - id: hooks
-    source: e2e
+  - id: {HOOKS}
+    source: {SOURCE}
     sink: {{ kind: webhook, config: {{ url: "{hook}/hook", headers: {{ {SENDER_HEADER}: "{label}" }} }} }}
     on_failure: {{ retry: {{ initial: 10ms, max: 200ms }} }}
   - id: eos
-    source: e2e
+    source: {SOURCE}
     sink: {{ kind: kafka, delivery: exactly_once, config: {{ brokers: "{kafka}", topic: "cdc.{{table}}" }} }}
+  - id: {HOOKS_S2}
+    source: {SOURCE_S2}
+    sink: {{ kind: webhook, config: {{ url: "{hook}/hook", headers: {{ {SENDER_HEADER}: "{label}" }} }} }}
+    on_failure: {{ retry: {{ initial: 10ms, max: 200ms }} }}
 api: {{ listen: "127.0.0.1:0" }}
 cluster: {{ mode: distributed, lease_ttl: {ttl}s, renew_interval: {renew}s }}
 "#,
             sys = self.sys,
             src = self.src,
+            src2 = self.src2,
             hook = self.hook_url,
             kafka = self.kafka.bootstrap(),
             ttl = TTL.as_secs(),
@@ -497,7 +536,7 @@ cluster: {{ mode: distributed, lease_ttl: {ttl}s, renew_interval: {renew}s }}
         rows.into_iter().collect()
     }
 
-    /// Waits until the source and every partition of both pipelines are held.
+    /// Waits until both sources and every partition of every pipeline are held.
     async fn wait_all_held(&self, within: Duration) {
         let expected = expected_leases();
         let deadline = Instant::now() + within;
@@ -518,14 +557,17 @@ cluster: {{ mode: distributed, lease_ttl: {ttl}s, renew_interval: {renew}s }}
 
 /// The names of every lease the cluster must hold.
 fn expected_leases() -> BTreeSet<String> {
-    let mut names = BTreeSet::from(["reader:e2e".to_owned()]);
-    for pipeline in ["hooks", "eos"] {
+    let mut names: BTreeSet<String> = [SOURCE, SOURCE_S2]
+        .iter()
+        .map(|s| format!("reader:{s}"))
+        .collect();
+    for (pipeline, _) in PIPELINES {
         names.extend((0..PARTITIONS).map(|p| format!("partition:{pipeline}:{p}")));
     }
     names
 }
 
-/// Waits until the worker reports both pipelines ready on `/readyz`.
+/// Waits until the worker reports every pipeline ready on `/readyz`.
 async fn wait_worker_ready(proc: &mut Proc) {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -541,7 +583,10 @@ async fn wait_worker_ready(proc: &mut Proc) {
                     .flatten()
                     .any(|c| c["name"] == name && c["ready"] == true)
             };
-            if ready("worker:hooks") && ready("worker:eos") {
+            if PIPELINES
+                .iter()
+                .all(|(pipeline, _)| ready(&format!("worker:{pipeline}")))
+            {
                 return;
             }
         }
@@ -623,13 +668,13 @@ fn summarize_versions(versions: &[(i64, i64)]) -> String {
         .join(", ")
 }
 
-/// Every record of [`TOPIC`] as `(key, version)`, in read order (per key, partition order).
-async fn read_versions(
+/// Every record of [`TOPIC`] as a change, in read order (per key, partition order).
+async fn read_changes(
     kafka: &KafkaContainer,
     expect: usize,
     timeout: Duration,
-) -> Vec<(i64, i64)> {
-    let changes: Vec<walle_core::Change> = read_topic(&kafka.bootstrap(), TOPIC, expect, timeout)
+) -> Vec<walle_core::Change> {
+    read_topic(&kafka.bootstrap(), TOPIC, expect, timeout)
         .await
         .into_iter()
         .map(|record| {
@@ -639,8 +684,103 @@ async fn read_versions(
                 .unwrap_or_else(|e| panic!("record: {e}"))
                 .change
         })
+        .collect()
+}
+
+/// Every record of [`TOPIC`] as `(key, version)`, in read order (per key, partition order).
+async fn read_versions(
+    kafka: &KafkaContainer,
+    expect: usize,
+    timeout: Duration,
+) -> Vec<(i64, i64)> {
+    item_versions(&read_changes(kafka, expect, timeout).await)
+}
+
+/// What one webhook pipeline delivered, for the summary.
+struct HookSummary {
+    deliveries: usize,
+    requests: usize,
+    stale: usize,
+}
+
+/// Checks (1), (3) and (3b) for webhook pipeline `pipeline`, whose source wrote `written`, over
+/// what the receiver saw: everything delivered, in D10's per-key order at a fencing receiver,
+/// and every delivery out of its run at a receiver that does not fence a stale duplicate.
+fn check_hooks(pipeline: &str, seen: &Seen, written: &BTreeSet<(i64, i64)>) -> HookSummary {
+    let last = last_versions(written);
+    let accepted = arrivals_of(&seen.accepted, pipeline);
+    let hook_versions: Vec<(i64, i64)> = accepted
+        .iter()
+        .flat_map(|d| d.versions.iter().copied())
         .collect();
-    item_versions(&changes)
+    let hook_seen: BTreeSet<(i64, i64)> = hook_versions.iter().copied().collect();
+    assert_eq!(
+        &hook_seen, written,
+        "{pipeline}: delivered and written differ"
+    );
+    if let Err(e) = check_at_least_once_order(&hook_versions, 0, &last) {
+        let violations = describe_order_violations(&accepted, &last);
+        panic!(
+            "{pipeline}: {e}\n{} violation(s):\n{}",
+            violations.len(),
+            violations.join("\n")
+        );
+    }
+
+    // Stale deliveries the fencing receiver rejected: reported, never a failure (a stalled
+    // owner can finish a request it started before its lease expired; plan 12a-F).
+    let stale: Vec<&(Arrival, u64)> = seen
+        .stale
+        .iter()
+        .filter(|(a, _)| a.pipeline.as_deref() == Some(pipeline))
+        .collect();
+    eprintln!(
+        "{pipeline}: {} stale request(s) rejected with 409 ({} changes)",
+        stale.len(),
+        stale.iter().map(|(a, _)| a.versions.len()).sum::<usize>()
+    );
+    for (arrival, highest) in &stale {
+        eprintln!(
+            "  stale: {} < highest {highest}: {} changes, {}",
+            arrival.describe(),
+            arrival.versions.len(),
+            summarize_versions(&arrival.versions)
+        );
+    }
+
+    // (3b) The same requests at a receiver that does not fence: every delivery out of its key's
+    // D10 run is a stale duplicate (reported) or a genuine ordering bug (a failure).
+    let raw = arrivals_of(&seen.raw, pipeline);
+    let classified = classify_out_of_run(&raw, 0);
+    let (stale_dups, genuine): (Vec<_>, Vec<_>) = classified
+        .iter()
+        .partition(|c| c.kind == OutOfRun::StaleDuplicate);
+    eprintln!(
+        "{pipeline} without fencing: {} stale duplicate(s), {} genuine violation(s) in {} \
+         requests",
+        stale_dups.len(),
+        genuine.len(),
+        raw.len()
+    );
+    for c in stale_dups.iter().take(20) {
+        eprintln!("  {}", c.describe(&raw));
+    }
+    assert!(
+        genuine.is_empty(),
+        "{pipeline} without fencing: {} genuine order violation(s):\n{}",
+        genuine.len(),
+        genuine
+            .iter()
+            .take(40)
+            .map(|c| c.describe(&raw))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    HookSummary {
+        deliveries: hook_versions.len(),
+        requests: accepted.len(),
+        stale: stale.len(),
+    }
 }
 
 /// `walle cluster status --json` on `config`.
@@ -698,14 +838,16 @@ async fn distributed_chaos_loses_nothing_and_keeps_order() {
         PgContainer::start(),
         // Up to seven walle processes with pools sized by `log.partitions` (a worker's is
         // partitions + 8), plus the connections a stalled process keeps: more than the
-        // default 100.
+        // default 100. The peak is measured and printed in the summary.
         PgContainer::start_with(&[("max_connections", "400")]),
         KafkaContainer::start()
     );
     src_pg.create_db("src").await;
+    src_pg.create_db("src2").await;
     sys_pg.create_db("sys").await;
-    let src = src_pg.url("src");
+    let (src, src2) = (src_pg.url("src"), src_pg.url("src2"));
     exec(&src, ITEMS_DDL).await;
+    exec(&src2, ITEMS_DDL).await;
     create_topic(&kafka.bootstrap(), TOPIC, PARTITIONS as i32).await;
 
     let hook_log = Arc::new(HookLog {
@@ -729,6 +871,7 @@ async fn distributed_chaos_loses_nothing_and_keeps_order() {
         hook_url: server.uri(),
         sys: sys_pg.url("sys"),
         src: src.clone(),
+        src2: src2.clone(),
         _src_pg: src_pg,
         _sys_pg: sys_pg,
         kafka,
@@ -739,19 +882,23 @@ async fn distributed_chaos_loses_nothing_and_keeps_order() {
         rng: Rng::new(rng.next()),
     };
 
-    // One reader leads, the other stands by; three workers and the api join.
+    // One reader leads both sources, the other stands by; three workers and the api join.
     let r1 = chaos.add(Kind::Reader);
-    chaos
-        .proc(r1)
-        .wait_role("e2e", WAIT, ReaderRole::leads)
-        .await;
+    for source in [SOURCE, SOURCE_S2] {
+        chaos
+            .proc(r1)
+            .wait_role(source, WAIT, ReaderRole::leads)
+            .await;
+    }
     let r2 = chaos.add(Kind::Reader);
-    chaos
-        .proc(r2)
-        .wait_role("e2e", WAIT, |r| {
-            r.ready && r.role.as_deref() == Some("standby")
-        })
-        .await;
+    for source in [SOURCE, SOURCE_S2] {
+        chaos
+            .proc(r2)
+            .wait_role(source, WAIT, |r| {
+                r.ready && r.role.as_deref() == Some("standby")
+            })
+            .await;
+    }
     for _ in 0..3 {
         let w = chaos.add(Kind::Worker);
         wait_worker_ready(chaos.proc(w)).await;
@@ -760,8 +907,16 @@ async fn distributed_chaos_loses_nothing_and_keeps_order() {
     chaos.wait_all_held(Duration::from_secs(60)).await;
     chaos.note("cluster up: every lease held");
 
+    // The system DB's connections, sampled every 2 s: the peak goes in the summary.
+    let mut sys_probe = PgConnection::connect(&chaos.sys)
+        .await
+        .expect("connect sys");
+    let mut peak_connections: i64 = 0;
+    let mut next_probe = Instant::now();
+
     // Load and chaos.
     let writers = Writers::start_with(&src, WRITERS, KEYS, WRITE_PAUSE).await;
+    let writers_s2 = Writers::start_with(&src2, WRITERS_S2, KEYS, WRITE_PAUSE).await;
     let load_started = Instant::now();
     let mut queue: VecDeque<Event> = {
         let mut bag: Vec<Event> = EVENTS
@@ -779,6 +934,14 @@ async fn distributed_chaos_loses_nothing_and_keeps_order() {
     loop {
         chaos.settle_due();
         chaos.check_alive();
+        if Instant::now() >= next_probe {
+            let n: i64 = sqlx::query_scalar("select count(*) from pg_stat_activity")
+                .fetch_one(&mut sys_probe)
+                .await
+                .expect("count connections");
+            peak_connections = peak_connections.max(n);
+            next_probe = Instant::now() + Duration::from_secs(2);
+        }
         let total: usize = done.values().sum();
         let enough = total >= MIN_EVENTS && done.values().all(|n| *n >= MIN_PER_KIND);
         if load_started.elapsed() >= LOAD && enough {
@@ -808,11 +971,18 @@ async fn distributed_chaos_loses_nothing_and_keeps_order() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let written = writers.stop().await;
+    let written_s2 = writers_s2.stop().await;
     let load_took = load_started.elapsed();
     chaos.note(format!(
-        "writers stopped after {load_took:?}: {} changes; events {done:?}",
-        written.len()
+        "writers stopped after {load_took:?}: {} changes on {SOURCE}, {} on {SOURCE_S2}; events \
+         {done:?}",
+        written.len(),
+        written_s2.len()
     ));
+    // What each source wrote, by source and by webhook pipeline.
+    let written_by_source: BTreeMap<&str, &BTreeSet<(i64, i64)>> =
+        BTreeMap::from([(SOURCE, &written), (SOURCE_S2, &written_s2)]);
+    let webhooks = [(HOOKS, SOURCE), (HOOKS_S2, SOURCE_S2)];
 
     // Drain: stalls end, killed processes come back, every change arrives.
     let drain_started = Instant::now();
@@ -822,24 +992,28 @@ async fn distributed_chaos_loses_nothing_and_keeps_order() {
         chaos.check_alive();
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    loop {
-        chaos.check_alive();
-        let seen: BTreeSet<(i64, i64)> = hook_log.versions().into_iter().collect();
-        let missing = written.difference(&seen).count();
-        if missing == 0 {
-            break;
+    for (pipeline, source) in webhooks {
+        let expected = written_by_source[source];
+        loop {
+            chaos.check_alive();
+            let seen: BTreeSet<(i64, i64)> = hook_log.versions(pipeline).into_iter().collect();
+            let missing = expected.difference(&seen).count();
+            if missing == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{pipeline}: {missing} changes not delivered within the {DRAIN:?} drain, e.g. \
+                 {:?}",
+                expected.difference(&seen).take(5).collect::<Vec<_>>()
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        assert!(
-            Instant::now() < deadline,
-            "hooks: {missing} changes not delivered within the {DRAIN:?} drain, e.g. {:?}",
-            written.difference(&seen).take(5).collect::<Vec<_>>()
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        chaos.note(format!(
+            "{pipeline} delivered everything after {:?} of drain",
+            drain_started.elapsed()
+        ));
     }
-    chaos.note(format!(
-        "hooks delivered everything after {:?} of drain",
-        drain_started.elapsed()
-    ));
     loop {
         chaos.check_alive();
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -868,7 +1042,7 @@ async fn distributed_chaos_loses_nothing_and_keeps_order() {
     // (5) Every process we did not stop for good still runs.
     chaos.check_alive();
 
-    // (6) The source and every partition are held by live instances.
+    // (6) Both sources and every partition are held by live instances.
     let status_config = logs.join("status.yaml");
     std::fs::write(&status_config, chaos.yaml("status")).expect("write the status config");
     let held_deadline = Instant::now() + Duration::from_secs(30);
@@ -920,88 +1094,73 @@ async fn distributed_chaos_loses_nothing_and_keeps_order() {
         "GET /api/v1/cluster is an object: {cluster}"
     );
 
-    let last = last_versions(&written);
-
-    // (1) + (3) `hooks`: everything, in D10's per-key order, at a fencing receiver.
+    // (1) + (3) + (3b) Each webhook pipeline: everything of its source, in D10's per-key order.
     let seen = std::mem::take(&mut *hook_log.seen.lock().unwrap());
     assert_eq!(
         seen.headless, 0,
-        "hooks: requests without {PIPELINE_HEADER}, {PARTITION_HEADER} and {EPOCH_HEADER}"
+        "webhooks: requests without {PIPELINE_HEADER}, {PARTITION_HEADER} and {EPOCH_HEADER}"
     );
-    let accepted = seen.accepted;
-    let hook_versions: Vec<(i64, i64)> = accepted
+    let hook_summaries: Vec<(&str, HookSummary)> = webhooks
         .iter()
-        .flat_map(|d| d.versions.iter().copied())
+        .map(|(pipeline, source)| {
+            (
+                *pipeline,
+                check_hooks(pipeline, &seen, written_by_source[source]),
+            )
+        })
         .collect();
-    let hook_seen: BTreeSet<(i64, i64)> = hook_versions.iter().copied().collect();
-    assert_eq!(hook_seen, written, "hooks: delivered and written differ");
-    if let Err(e) = check_at_least_once_order(&hook_versions, 0, &last) {
-        let violations = describe_order_violations(&accepted, &last);
-        panic!(
-            "hooks: {e}\n{} violation(s):\n{}",
-            violations.len(),
-            violations.join("\n")
-        );
-    }
 
-    // Stale deliveries the fencing receiver rejected: reported, never a failure (a stalled
-    // owner can finish a request it started before its lease expired; plan 12a-F).
-    eprintln!(
-        "hooks: {} stale request(s) rejected with 409 ({} changes)",
-        seen.stale.len(),
-        seen.stale
-            .iter()
-            .map(|(a, _)| a.versions.len())
-            .sum::<usize>()
-    );
-    for (arrival, highest) in &seen.stale {
-        eprintln!(
-            "  stale: {} < highest {highest}: {} changes, {}",
-            arrival.describe(),
-            arrival.versions.len(),
-            summarize_versions(&arrival.versions)
-        );
-    }
-
-    // (3b) The same requests at a receiver that does not fence: every delivery out of its key's
-    // D10 run is a stale duplicate (reported) or a genuine ordering bug (a failure).
-    let classified = classify_out_of_run(&seen.raw, 0);
-    let (stale_dups, genuine): (Vec<_>, Vec<_>) = classified
+    // (7) Isolation: every change a webhook pipeline sent is of its own source, and nothing
+    // posted here but the two webhook pipelines.
+    let expected_sources: BTreeMap<String, BTreeSet<String>> = webhooks
         .iter()
-        .partition(|c| c.kind == OutOfRun::StaleDuplicate);
-    eprintln!(
-        "hooks without fencing: {} stale duplicate(s), {} genuine violation(s) in {} requests",
-        stale_dups.len(),
-        genuine.len(),
-        seen.raw.len()
-    );
-    for c in stale_dups.iter().take(20) {
-        eprintln!("  {}", c.describe(&seen.raw));
-    }
-    assert!(
-        genuine.is_empty(),
-        "hooks without fencing: {} genuine order violation(s):\n{}",
-        genuine.len(),
-        genuine
-            .iter()
-            .take(40)
-            .map(|c| c.describe(&seen.raw))
-            .collect::<Vec<_>>()
-            .join("\n")
+        .map(|(pipeline, source)| {
+            (
+                (*pipeline).to_owned(),
+                BTreeSet::from([(*source).to_owned()]),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen.sources, expected_sources,
+        "isolation: the source ids each webhook pipeline delivered"
     );
 
-    // (1) + (2) `eos`: each change exactly once, per key in version order.
+    // (1) + (2) `eos`: each change of `e2e` exactly once, per key in version order; none of
+    // `s2` (7).
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let eos = read_versions(&chaos.kafka, usize::MAX, Duration::from_secs(10)).await;
-    if let Err(e) = check_exactly_once_order(&eos, 0, &last) {
+    let eos_changes = read_changes(&chaos.kafka, usize::MAX, Duration::from_secs(10)).await;
+    let foreign: Vec<&walle_core::Change> = eos_changes
+        .iter()
+        .filter(|c| c.source_id.0 != SOURCE)
+        .take(5)
+        .collect();
+    assert!(
+        foreign.is_empty(),
+        "isolation: eos delivered changes of another source: {foreign:?}"
+    );
+    let eos = item_versions(&eos_changes);
+    if let Err(e) = check_exactly_once_order(&eos, 0, &last_versions(&written)) {
         panic!("eos: {e}");
     }
     assert_eq!(eos.len(), written.len(), "eos: records in {TOPIC}");
 
-    // (4) The log holds each source change once.
+    // (4) The log holds each change of each source once, in three namespaces: the (empty) shared
+    // range and one per source.
     let mut sys = PgConnection::connect(&chaos.sys)
         .await
         .expect("connect sys");
+    let namespaces: Vec<String> =
+        sqlx::query_scalar("select namespace from walle.log_namespaces order by slot")
+            .fetch_all(&mut sys)
+            .await
+            .expect("read log_namespaces");
+    assert_eq!(namespaces.len(), 3, "namespace rows: {namespaces:?}");
+    assert_eq!(
+        namespaces.iter().cloned().collect::<BTreeSet<_>>(),
+        BTreeSet::from([String::new(), SOURCE.to_owned(), SOURCE_S2.to_owned()]),
+        "namespaces"
+    );
     let entries = read_log_entries(&mut sys).await;
     let mut by_position: HashMap<(walle_core::SourceId, (u64, u64)), usize> = HashMap::new();
     for (_, _, change) in &entries {
@@ -1020,11 +1179,32 @@ async fn distributed_chaos_loses_nothing_and_keeps_order() {
         "the log holds a change more than once: {twice:?}"
     );
     let changes: Vec<walle_core::Change> = entries.into_iter().map(|(_, _, c)| c).collect();
-    let mut logged = item_versions(&changes);
-    logged.sort_unstable();
-    let expected: Vec<(i64, i64)> = written.iter().copied().collect();
-    assert_eq!(logged.len(), expected.len(), "changes in the log");
-    assert_eq!(logged, expected, "the log holds every source change once");
+    let mut logged_changes = 0;
+    for (source, written) in &written_by_source {
+        let of_source: Vec<walle_core::Change> = changes
+            .iter()
+            .filter(|c| c.source_id.0 == *source)
+            .cloned()
+            .collect();
+        let mut logged = item_versions(&of_source);
+        logged.sort_unstable();
+        let expected: Vec<(i64, i64)> = written.iter().copied().collect();
+        assert_eq!(
+            logged.len(),
+            expected.len(),
+            "changes of {source} in the log"
+        );
+        assert_eq!(
+            logged, expected,
+            "the log holds every change of {source} once"
+        );
+        logged_changes += logged.len();
+    }
+    assert_eq!(
+        changes.len(),
+        logged_changes,
+        "the log holds only changes of the two sources"
+    );
 
     // (5) Every process stops cleanly; none panicked.
     for i in 0..chaos.nodes.len() {
@@ -1047,20 +1227,30 @@ async fn distributed_chaos_loses_nothing_and_keeps_order() {
     assert!(panicked.is_empty(), "processes panicked: {panicked:?}");
 
     let processes: usize = chaos.nodes.iter().map(|n| n.incarnation as usize).sum();
+    let hooks: Vec<String> = hook_summaries
+        .iter()
+        .map(|(pipeline, h)| {
+            format!(
+                "{pipeline} deliveries {} in {} accepted requests ({} rejected as stale)",
+                h.deliveries, h.requests, h.stale
+            )
+        })
+        .collect();
     eprintln!(
         "chaos summary: seed {seed}, PG {pg}, total {total:?} (load {load_took:?}, drain \
          {drain_took:?}), events {events} {done:?}, processes started {processes}, changes \
-         {changes}, hooks deliveries {deliveries} in {requests} accepted requests ({calls} calls, \
-         {rejected} failed by the receiver, {stale} rejected as stale), eos records {eos_records}",
+         {changes} ({SOURCE} {e2e}, {SOURCE_S2} {s2}), {hooks} ({calls} calls, {rejected} failed \
+         by the receiver), eos records {eos_records}, peak system DB connections \
+         {peak_connections}",
         pg = std::env::var("WALLE_TEST_PG").unwrap_or_else(|_| "17".into()),
         total = t0.elapsed(),
         events = done.values().sum::<usize>(),
-        changes = written.len(),
-        deliveries = hook_versions.len(),
-        requests = accepted.len(),
+        changes = written.len() + written_s2.len(),
+        e2e = written.len(),
+        s2 = written_s2.len(),
+        hooks = hooks.join(", "),
         calls = hook_log.calls.load(Ordering::SeqCst),
         rejected = hook_log.rejected.load(Ordering::SeqCst),
-        stale = seen.stale.len(),
         eos_records = eos.len(),
     );
 }

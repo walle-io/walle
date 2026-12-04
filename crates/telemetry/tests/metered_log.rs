@@ -19,6 +19,7 @@ async fn metered_log_times_append_and_commit() {
     let capture = MetricsCapture::new();
     let log = MeteredLog::new(
         Arc::new(MemoryLog::new(1)),
+        "s",
         LogMetrics::new(&capture.meter()),
     );
 
@@ -37,7 +38,7 @@ async fn metered_log_times_append_and_commit() {
     assert_eq!(log.committed(&group, 0).await.unwrap(), Some(Offset(3)));
 
     let snapshot = capture.collect().await;
-    let ok = [("outcome", "ok")];
+    let ok = [("outcome", "ok"), ("namespace", "s")];
     assert_eq!(
         snapshot.histogram_count("walle.log.append.duration", &ok),
         Some(1)
@@ -46,7 +47,10 @@ async fn metered_log_times_append_and_commit() {
         snapshot.histogram_count("walle.log.commit.duration", &ok),
         Some(1)
     );
-    assert_eq!(snapshot.counter("walle.log.append.changes", &[]), Some(3.0));
+    assert_eq!(
+        snapshot.counter("walle.log.append.changes", &[("namespace", "s")]),
+        Some(3.0)
+    );
 }
 
 #[tokio::test]
@@ -54,6 +58,7 @@ async fn replayed_changes_are_not_counted_and_errors_are_labelled() {
     let capture = MetricsCapture::new();
     let log = MeteredLog::new(
         Arc::new(MemoryLog::new(1)),
+        "s",
         LogMetrics::new(&capture.meter()),
     );
     let batch: Vec<_> = (0..3).map(|i| change("s", 10 + i, i as i64)).collect();
@@ -83,7 +88,10 @@ async fn replayed_changes_are_not_counted_and_errors_are_labelled() {
         Some(3)
     );
     assert_eq!(
-        snapshot.histogram_count("walle.log.append.duration", &[("outcome", "error")]),
+        snapshot.histogram_count(
+            "walle.log.append.duration",
+            &[("outcome", "error"), ("namespace", "s")]
+        ),
         Some(1)
     );
 }
@@ -93,6 +101,7 @@ async fn visible_latency_recorded_once_per_append() {
     let capture = MetricsCapture::new();
     let log = MeteredLog::new(
         Arc::new(MemoryLog::new(1)),
+        "s",
         LogMetrics::new(&capture.meter()),
     );
     let batch = (0..3).map(|i| change("s", 10 + i, i as i64)).collect();
@@ -109,14 +118,26 @@ async fn visible_latency_recorded_once_per_append() {
     log.read(0, Offset(0), 3).await.unwrap();
     let snapshot = capture.collect().await;
     assert_eq!(
-        snapshot.histogram_count("walle.log.visible.latency", &[]),
+        snapshot.histogram_count("walle.log.visible.latency", &[("namespace", "s")]),
         Some(1)
     );
 
     log.read(0, Offset(0), 3).await.unwrap();
     let snapshot = capture.collect().await;
     assert_eq!(
-        snapshot.histogram_count("walle.log.visible.latency", &[]),
+        snapshot.histogram_count("walle.log.visible.latency", &[("namespace", "s")]),
         Some(1)
     );
+}
+
+/// A metered view reports its view's shared end, not the trait's default.
+#[tokio::test]
+async fn metered_view_delegates_the_shared_end() {
+    let capture = MetricsCapture::new();
+    let log = MemoryLog::with_shared(1, vec![(0, change("s", 1, 1)), (0, change("s", 2, 2))]);
+    let view = walle_core::log::LogNamespaces::open(&log, &walle_core::SourceId::from("s"))
+        .await
+        .unwrap();
+    let metered = MeteredLog::new(view, "s", LogMetrics::new(&capture.meter()));
+    assert_eq!(metered.shared_end(0).await.unwrap(), Offset(2));
 }

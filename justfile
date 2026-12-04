@@ -22,6 +22,27 @@ it:
 
 ci: fmt clippy test
 
+# Builds walle at `rev` (release, default features) in a temporary detached git worktree under
+# target/old-bin/<rev>, removed afterwards, and prints the binary's path (the binary stays cached
+# under target/old-bin/target-<rev>). For the local binary upgrade e2e (no CI job):
+#   WALLE_OLD_BIN=$(just old-bin 22a8d1d) cargo test -p walle --test upgrade_e2e -- --ignored --nocapture
+old-bin rev:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root=$(git rev-parse --show-toplevel)
+    short=$(git -C "$root" rev-parse --short=7 "{{ rev }}^{commit}")
+    cache=$root/target/old-bin
+    bin=$cache/target-$short/release/walle
+    if [ ! -x "$bin" ]; then
+        src=$cache/$short
+        mkdir -p "$cache"
+        git -C "$root" worktree add --detach "$src" "$short" >&2
+        trap 'git -C "$root" worktree remove --force "$src" >/dev/null 2>&1; git -C "$root" worktree prune' EXIT
+        (cd "$src" && CARGO_TARGET_DIR="$cache/target-$short" cargo build --release --locked -p walle --bin walle >&2)
+    fi
+    "$bin" --version >&2
+    echo "$bin"
+
 # Regenerates the committed openapi.json from the walle-api routes.
 openapi:
     WALLE_BLESS_OPENAPI=1 cargo test -p walle-api openapi_json_is_current

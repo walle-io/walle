@@ -1,14 +1,67 @@
 //! The durable internal log between readers/backfillers and workers.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::Change;
 use crate::retention::LimitKind;
+use crate::{Change, SourceId};
+
+/// The id of the shared range: the log's partitions as they were before per-source namespaces,
+/// frozen (decision N4). Shown as [`SHARED_LABEL`].
+pub const SHARED_NAMESPACE: &str = "";
+
+/// How the shared range is shown in reports.
+pub const SHARED_LABEL: &str = "shared";
+
+/// How a namespace id is shown: the source id, or [`SHARED_LABEL`] for the shared range.
+pub fn namespace_label(id: &str) -> &str {
+    if id == SHARED_NAMESPACE {
+        SHARED_LABEL
+    } else {
+        id
+    }
+}
+
+/// One namespace of a log: a block of physical partitions `[base, base + partitions)` holding one
+/// source's entries (decision N1), or the shared range ([`SHARED_NAMESPACE`], base 0).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Namespace {
+    /// The source id, or [`SHARED_NAMESPACE`].
+    pub id: String,
+    /// The first physical partition: `slot * partitions`. Slots are never reused.
+    pub base: u32,
+    pub partitions: u32,
+}
+
+impl Namespace {
+    /// The physical partition of logical partition `i`.
+    pub fn physical(&self, i: u32) -> u32 {
+        self.base + i
+    }
+}
+
+/// The per-source views of a log (decision N13).
+///
+/// Every view has [`partitions`](Self::partitions) logical partitions. Logical partition `i` of a
+/// view is one stream: the frozen shared partition `i` up to its end `E_i`, then the namespace's
+/// own physical partition from `E_i` on (decision N2).
+#[async_trait]
+pub trait LogNamespaces: Send + Sync {
+    /// The view of `namespace`'s streams, creating the namespace on first use. Idempotent: every
+    /// call for one namespace returns a view on the same streams. Opening [`SHARED_NAMESPACE`] is
+    /// an error: nothing appends to the shared range.
+    async fn open(&self, namespace: &SourceId) -> Result<Arc<dyn LogStore>, LogError>;
+
+    /// Every namespace, the shared range included, by base.
+    async fn namespaces(&self) -> Result<Vec<Namespace>, LogError>;
+
+    /// The partitions of every namespace (the count the log was created with, decision N3).
+    fn partitions(&self) -> u32;
+}
 
 /// Position of a change within one log partition. Contiguous, starting at 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -105,6 +158,18 @@ pub enum LogError {
     /// the next leader replays it. Never produced in `cluster.mode: single`.
     #[error("writer {writer} lost its lease (epoch {epoch}); the append was not run")]
     LeaseLost { writer: String, epoch: u64 },
+    /// A `join` or `claim` of `group` on a view of `requested` while the group's row in
+    /// `partition` belongs to namespace `stored` (decision N9): its committed offset is a position
+    /// in another source's stream. Forget the group, or use a new pipeline id.
+    #[error(
+        "consumer group {group} partition {partition} reads namespace {stored:?}, not {requested:?}"
+    )]
+    NamespaceMismatch {
+        group: String,
+        partition: u32,
+        stored: String,
+        requested: String,
+    },
     #[error(transparent)]
     Backend(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -154,9 +219,22 @@ pub trait AppendObserver: Send + Sync {
     fn phase(&self, phase: AppendPhase, elapsed: Duration);
 }
 
+/// One view of the log: the streams of one namespace (see [`LogNamespaces`]), or a backend that
+/// has no namespaces.
+///
+/// Partitions are logical, `0..partitions()`. Below [`shared_end(i)`](Self::shared_end) a view's
+/// stream holds the shared range's entries of every source (readers filter by source); from it on,
+/// only the view's own appends. Offsets start at 0 per logical partition and are contiguous
+/// across the shared end, so committed offsets, floors and dedupe state are per (group or writer,
+/// logical partition) whichever segment they fall in.
 #[async_trait]
 pub trait LogStore: Send + Sync {
     fn partitions(&self) -> u32;
+
+    /// The end of the frozen shared range in `partition`: the first offset of the view's own
+    /// segment. `Offset(0)` for a backend without a shared range. No default: a wrapper must
+    /// delegate it, or the shared remainder it reports is silently wrong.
+    async fn shared_end(&self, partition: u32) -> Result<Offset, LogError>;
 
     /// Durable when it returns `Ok`. Atomic: all of `batch` or nothing.
     /// An empty batch writes no data and returns `[next, next)`, but it is still an append by
@@ -217,8 +295,11 @@ pub trait LogStore: Send + Sync {
     /// Record that `group` has processed everything before `next` in `partition`.
     ///
     /// Checked in order: unknown partition → `NoSuchPartition`; `lease.epoch` below the highest
-    /// seen for `(group, partition)` → `ConsumerFenced`; `next` below the committed offset →
-    /// `CommitRegression`; `next` above `end(partition)` → `OffsetOutOfRange`.
+    /// seen for `(group, partition)` → `ConsumerFenced`; the group's row belongs to another
+    /// namespace → `NamespaceMismatch`; `next` below the committed offset →
+    /// `CommitRegression`; `next` above `end(partition)` → `OffsetOutOfRange`. A row the commit
+    /// creates, or one with no namespace yet (written before namespaces), records the view's
+    /// namespace.
     async fn commit(
         &self,
         group: &ConsumerGroup,
@@ -238,8 +319,10 @@ pub trait LogStore: Send + Sync {
     /// the start, so retention cannot delete what the join chose. Returns that offset.
     ///
     /// Fenced like [`commit`](Self::commit): unknown partition → `NoSuchPartition`;
-    /// `lease.epoch` below the highest seen for `(group, partition)` → `ConsumerFenced`. Joining a
-    /// group that has committed changes nothing (its epoch is not recorded).
+    /// `lease.epoch` below the highest seen for `(group, partition)` → `ConsumerFenced`. Then the
+    /// group's namespace: a row with none records the view's, a row with another fails with
+    /// `NamespaceMismatch` and nothing is recorded. Joining a group that has committed changes
+    /// nothing else (its epoch is not recorded).
     async fn join(
         &self,
         group: &ConsumerGroup,
@@ -255,8 +338,9 @@ pub trait LogStore: Send + Sync {
     /// ([`OwnerFence`](crate::parking::OwnerFence)), even before the new owner first commits.
     ///
     /// Checked like `join`: unknown partition → `NoSuchPartition`; `lease.epoch` below the stored
-    /// one → `ConsumerFenced`, and nothing is recorded. Returns where `group` starts consuming
-    /// `partition`, as `join` does.
+    /// one → `ConsumerFenced`; another namespace on the row → `NamespaceMismatch`; in both cases
+    /// nothing is recorded. A row with no namespace records the view's. Returns where `group`
+    /// starts consuming `partition`, as `join` does.
     async fn claim(
         &self,
         group: &ConsumerGroup,
@@ -334,6 +418,28 @@ mod tests {
         assert!(warnings.should_warn("reader:a", 0, t0 + Duration::from_secs(60)));
         assert!(!warnings.should_warn("reader:a", 0, t0 + Duration::from_secs(61)));
         assert_eq!(ReplayWarnings::default().interval, REPLAY_WARNING_INTERVAL);
+    }
+
+    #[test]
+    fn namespaces_map_logical_to_physical_partitions() {
+        let ns = Namespace {
+            id: "orders".into(),
+            base: 8,
+            partitions: 4,
+        };
+        assert_eq!((ns.physical(0), ns.physical(3)), (8, 11));
+        assert_eq!(namespace_label(SHARED_NAMESPACE), "shared");
+        assert_eq!(namespace_label("orders"), "orders");
+        let mismatch = LogError::NamespaceMismatch {
+            group: "p".into(),
+            partition: 2,
+            stored: "a".into(),
+            requested: "b".into(),
+        };
+        assert_eq!(
+            mismatch.to_string(),
+            "consumer group p partition 2 reads namespace \"a\", not \"b\""
+        );
     }
 
     #[test]

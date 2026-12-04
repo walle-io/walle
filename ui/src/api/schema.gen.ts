@@ -587,13 +587,28 @@ export interface components {
              * @description Entries this pipeline has skipped under `discard: old`, all time.
              */
             discarded: number;
+            /**
+             * Format: int64
+             * @description The part of `changes` written before the upgrade to log namespaces (the shared range),
+             *     which drains as the pipeline reads it and never holds its source (decision N7); 0 once
+             *     drained.
+             */
+            shared_changes: number;
         };
-        /** @description Why appends are held: the pipelines whose backlog is full, and the limits reached. */
+        /**
+         * @description Why appends are held: the pipelines whose backlog is full, the limits reached and the
+         *     sources held.
+         */
         BlockedView: {
-            /** @description Pipeline ids, sorted. */
+            /**
+             * @description Pipeline ids, sorted. Empty for a source no pipeline reads, held at the default
+             *     `log.backlog` (decision N8).
+             */
             pipelines: string[];
             /** @description `max_messages`, `max_bytes` or `max_age`, sorted. */
             reasons: string[];
+            /** @description The ids of the sources whose appends are held, sorted. */
+            sources: string[];
         };
         /** @description One lease row. */
         ClusterLease: {
@@ -818,7 +833,13 @@ export interface components {
         };
         /** @description `GET /api/v1/log`: the internal log as a whole (D12). */
         LogStatus: {
+            /** @description Every namespace's partitions, in namespace order (as in `namespaces`). */
             partitions: components["schemas"]["PartitionUsageView"][];
+            /**
+             * @description Each namespace of the log (decision N12): the shared range written before namespaces
+             *     (`shared`), then one per source, in creation order.
+             */
+            namespaces: components["schemas"]["NamespaceView"][];
             /**
              * Format: int64
              * @description Payload bytes of the retained batches, over the partitions.
@@ -855,6 +876,29 @@ export interface components {
          * @enum {string}
          */
         ManagedBy: "yaml";
+        /** @description One namespace of the log: the source's own partitions, or the shared range. */
+        NamespaceView: {
+            /** @description The source id, or `shared` for the range written before namespaces. */
+            id: string;
+            partitions: components["schemas"]["PartitionUsageView"][];
+            /**
+             * Format: int64
+             * @description Payload bytes of its retained batches.
+             */
+            size: number;
+            /**
+             * Format: int64
+             * @description Its retained entries.
+             */
+            entries: number;
+            /**
+             * Format: double
+             * @description The age in seconds of its oldest retained batch; `null` when it retains nothing.
+             */
+            oldest: number | null;
+            blocked: components["schemas"]["BlockedView"] | null;
+            unconsumed: components["schemas"]["UnconsumedView"] | null;
+        };
         /** @description The pause state one instance's worker observes. */
         ObservedPause: {
             /** Format: uuid */
@@ -966,8 +1010,18 @@ export interface components {
         };
         /** @description One log partition. */
         PartitionUsageView: {
-            /** Format: int32 */
+            /** @description Its namespace: the source id, or `shared`. */
+            namespace: string;
+            /**
+             * Format: int32
+             * @description Its index in the namespace, `0..log.partitions`: the partition its pipelines report.
+             */
             partition: number;
+            /**
+             * Format: int32
+             * @description Its number in the system DB's tables, distinct across namespaces.
+             */
+            physical: number;
             /**
              * Format: int64
              * @description The first retained offset.
@@ -994,7 +1048,7 @@ export interface components {
          *
          *     A pause stops the pipeline's workers only: its reader keeps streaming into the log, so the
          *     replication slot keeps advancing until the pipeline's backlog reaches its limits
-         *     (`backlog.*`, D6): then `discard: block` stops every source, and `discard: old` discards the
+         *     (`backlog.*`, D6): then `discard: block` stops its source, and `discard: old` discards the
          *     oldest changes (`warnings` says which and at what size).
          */
         PauseView: {
@@ -1304,6 +1358,13 @@ export interface components {
             at: string;
             /** @description The group key, hex. Only with `data:read`. */
             key?: string | null;
+        };
+        /** @description A namespace no consumer group reads, against the default `log.backlog`. */
+        UnconsumedView: {
+            /** @description `log.backlog`. */
+            limits: components["schemas"]["LimitsView"];
+            /** @description `blocking` (its reader waits) or `discarding` (it is trimmed) at a limit. */
+            state: components["schemas"]["BacklogState"];
         };
         /** @description A count of parked changes and their size. */
         Usage: {

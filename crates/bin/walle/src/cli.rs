@@ -136,10 +136,12 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Show what the config would run: sources, pipelines and, with `--connect`, the published
-    /// tables each pipeline selects. Passwords and sink configs are never printed.
+    /// Show what the config would run: sources (each with its log namespace), pipelines and, with
+    /// `--connect`, the published tables each pipeline selects. Passwords and sink configs are
+    /// never printed.
     Describe {
-        /// Also read each source's published tables (read-only).
+        /// Also read each source's published tables and, from the system DB, its log namespace's
+        /// physical partitions (read-only).
         #[arg(long)]
         connect: bool,
         /// Print the description as JSON.

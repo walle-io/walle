@@ -73,6 +73,67 @@ single process is not fenced by leases the distributed ones left. `walle cluster
 version, but an upgrade that adds a migration follows the stop-everything procedure above.
 Mixed config versions are reported as drift (`walle.cluster.config_drift`), not blocked.
 
+## Log namespaces (migration 0017)
+
+Migration `0017_log_namespaces` gives each source its own part of the internal log (see
+[Namespaces](/walle/concepts/internal-log/#namespaces)). It changes only metadata (two small
+tables, two nullable columns and a trigger) and takes well under a second; it rewrites no log
+entry. Existing entries stay where they are, as the **shared range**, frozen: from the upgrade on,
+every source appends to its own namespace, and every pipeline first reads what it had not
+delivered of the shared range, then its namespace. Offsets, per-key order and `exactly_once`
+continue across the switch, and nothing is lost.
+
+**Stop every walle process first**, as for any migration (see
+[System DB migrations](/walle/operations/migrations/#upgrading-to-a-new-version)), and back up the
+system DB after the stop.
+
+- **Single mode** (one process): nothing more to do. Stop it, back up, start the new version; it
+  applies the migration at start.
+- **Helm:** the suspend procedure under [With Helm](#with-helm): `helm upgrade` the old chart
+  version with `--set suspend=true`, wait until no walle pod remains, back up, then upgrade to the
+  new version with `--set suspend=false`. The migration hook (`walle migrate --require-stopped`)
+  refuses while an old pod still runs.
+- **Several processes started by hand** (distributed mode without the chart) with
+  `system_db_migrations: auto`: walle guards this migration on its own. A starting process that
+  finds 0017 pending and another walle process that heartbeated within the last 30 s waits up to
+  30 s for it to go away (a process killed just before, whose row a clean stop would have removed,
+  goes stale meanwhile), then refuses to start with exit code 1 and an error naming the hosts and
+  this section. Other migrations do not have this guard. A binary from before 0017 that is still
+  running cannot append once the migration is in (a trigger refuses its writes to the frozen
+  range); its source position is not acknowledged, so the new version replays it. The migration
+  locks the log heads first, so an append of that binary already in progress when it starts is
+  waited for and kept in the shared range.
+
+**The drain.** After the start, each pipeline reads its remaining part of the shared range, other
+sources' entries included (skipped as before), and then moves to its namespace. While entries
+remain, [`walle log status`](/walle/reference/cli/#walle-log-status) lists the shared range first:
+
+```text
+namespace shared: 2 entries, 200 B, oldest 60s
+  written before log namespaces: each pipeline reads its source's entries here first (its backlog's shared part), then its own namespace
+```
+
+A pipeline's backlog includes its shared remainder, shown as `backlog.shared_changes` in
+`GET /api/v1/pipelines/{pipeline}`, in the web UI's backlog panel ("written before log
+namespaces") and as `walle.backlog.shared.changes`. The remainder never triggers `discard: block`
+(holding the source cannot shrink it), but it counts towards `discard: old`. Once every pipeline
+is past it, the janitor trims the shared range to empty and it costs nothing more. A pipeline that
+was far behind at the upgrade is the one to watch; one that was caught up has nothing to drain.
+
+After the upgrade, a `discard: block` limit holds only its pipeline's source, a source with no
+pipeline is bounded by `log.backlog` (see
+[Namespaces no pipeline reads](/walle/concepts/retention/#namespaces-no-pipeline-reads)), and a
+pipeline whose `source` was changed in the config is refused (see
+[Internal log](/walle/concepts/internal-log/#the-shared-range)). `walle check --connect` reports the
+last two before you start.
+
+**No downgrade.** An older binary refuses to start on the migrated system DB (it does not know
+0017). To go back, stop walle, restore the backup taken before the upgrade and start the old
+version. The backup is consistent with the sources' slots only as long as the new version has not
+run: once it has read changes, their slots have moved past them, so changes it appended since are
+lost with the restore (and changes it had delivered are delivered again by the old version, from
+the backup's offsets). Decide before the start, or roll forward.
+
 ## Upgrading to a version with delivery fencing
 
 Deliveries gain context for receivers that need exact per-key order (see

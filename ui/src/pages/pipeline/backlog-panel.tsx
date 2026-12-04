@@ -16,7 +16,7 @@ const STATE: Record<
   { label: string; tone: "healthy" | "failing" | "lagging" }
 > = {
   ok: { label: "under its limits", tone: "healthy" },
-  blocking: { label: "blocking every source", tone: "failing" },
+  blocking: { label: "blocking its source", tone: "failing" },
   discarding: { label: "discarding the oldest", tone: "lagging" },
 };
 
@@ -120,12 +120,19 @@ export function BacklogPanel({ backlog }: { backlog: BacklogView }) {
           Policy:{" "}
           {limits.discard === "old"
             ? "discard the oldest changes at a limit"
-            : "block every source at a limit"}
+            : "block its source at a limit"}
           .
           {backlog.discarded > 0
             ? ` ${formatNumber(backlog.discarded)} entries discarded so far.`
             : ""}
         </p>
+        {backlog.shared_changes > 0 ? (
+          <p className="text-muted text-sm">
+            {formatNumber(backlog.shared_changes)} of these changes were written
+            before log namespaces: they drain as the pipeline reads them and
+            never hold its source.
+          </p>
+        ) : null}
       </div>
     </Card>
   );

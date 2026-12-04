@@ -99,8 +99,8 @@ Before the first start:
   system DB (version, `CREATE` right) and its migrations. It prints `ok`, `warn` or `fail` per
   finding and exits `1` on any `fail`. Passwords are never printed.
 - [`walle describe [--connect] [--json]`](/walle/reference/cli/#walle-describe) shows what the
-  config does: sources, pipelines, sinks (kind and delivery only), and with `--connect` the tables
-  each pipeline selects. A pipeline's `filter` and `route` are shown as written, with their
+  config does: sources (each with its log namespace), pipelines, sinks (kind and delivery only),
+  and with `--connect` the tables each pipeline selects and each namespace's physical partitions. A pipeline's `filter` and `route` are shown as written, with their
   `${ENV}` references uninterpolated.
 - [`walle health [--url URL] [--live] [--timeout D]`](/walle/reference/cli/#walle-health) probes
   `/readyz` (or `/livez`) and exits `0` or `1`. Without `--url` it reads the admin address from the

@@ -839,6 +839,13 @@ impl LogStore for TaggedLog {
     fn partitions(&self) -> u32 {
         self.inner.partitions()
     }
+
+    async fn shared_end(
+        &self,
+        partition: u32,
+    ) -> Result<walle_core::log::Offset, walle_core::log::LogError> {
+        self.inner.shared_end(partition).await
+    }
     async fn append(
         &self,
         lease: &WriterLease,
@@ -1800,4 +1807,112 @@ async fn abandoned_guard_is_never_started() {
             epoch: 11
         }]
     );
+}
+
+/// A worker whose group already reads another namespace (decision N9: the pipeline's source
+/// changed) cannot join or claim through its source's view. Single mode: `run` fails with the
+/// error, naming the group and both namespaces. Leased: the partition halts with it; the other
+/// partitions and the process keep running.
+#[tokio::test]
+async fn namespace_mismatch_halts_the_partition() {
+    use walle_core::SourceId;
+    use walle_core::log::LogNamespaces as _;
+
+    let log = Arc::new(MemoryLog::new(PARTITIONS));
+    let a = log.open(&SourceId::from("a")).await.unwrap();
+    let b = log.open(&SourceId::from("b")).await.unwrap();
+    let recorded = ConsumerLease {
+        member: "before".into(),
+        epoch: 1,
+    };
+    // The group read source a's namespace on partition 1 before.
+    a.join(&group(), &recorded, 1).await.unwrap();
+    let mismatch = "consumer group p partition 1 reads namespace \"a\", not \"b\"";
+
+    // Single mode: the run stops with the error.
+    let worker = Worker::new(
+        Arc::clone(&b),
+        Arc::new(MemoryParking::new()),
+        Arc::new(MemorySchemaRegistry::new()),
+        TestSink::ok(),
+        WorkerConfig {
+            assignment: Assignment::Static {
+                partitions: (0..PARTITIONS).collect(),
+                lease: ConsumerLease {
+                    member: "single".into(),
+                    epoch: 2,
+                },
+            },
+            ..config(Assignment::Static {
+                partitions: Vec::new(),
+                lease: recorded.clone(),
+            })
+        },
+    );
+    let error = tokio::time::timeout(Duration::from_secs(3), worker.run(CancellationToken::new()))
+        .await
+        .expect("the run stops on its own")
+        .expect_err("the run fails");
+    assert!(
+        matches!(
+            &error,
+            WorkerError::Log(LogError::NamespaceMismatch { group, partition: 1, stored, requested })
+                if group == "p" && stored == "a" && requested == "b"
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.to_string(), mismatch);
+
+    // Leased: partition 1 halts with the error; the others deliver through b's view.
+    let sink = TestSink::ok();
+    let view = Arc::clone(&b);
+    let member = Member::start("m", move |assignment| {
+        Worker::new(
+            view,
+            Arc::new(MemoryParking::new()),
+            Arc::new(MemorySchemaRegistry::new()),
+            sink,
+            config(assignment),
+        )
+    });
+    for p in 0..PARTITIONS {
+        member.grant(p, 10);
+    }
+    wait_until("partition 1 halted", Duration::from_secs(3), async || {
+        member.halted(1).is_some()
+    })
+    .await;
+    assert!(
+        member.halted(1).unwrap().contains(mismatch),
+        "{:?}",
+        member.halted(1)
+    );
+    let lease = WriterLease {
+        writer: "reader:b".into(),
+        epoch: 1,
+    };
+    for p in [0, 2, 3] {
+        let batch = keys_in(p, 2)
+            .iter()
+            .enumerate()
+            .map(|(i, k)| change("b", i as u64, *k))
+            .collect();
+        b.append(&lease, p, batch).await.unwrap();
+    }
+    for p in [0, 2, 3] {
+        wait_until(
+            "the other partitions flow",
+            Duration::from_secs(3),
+            async || b.committed(&group(), p).await.unwrap() == Some(b.end(p).await.unwrap()),
+        )
+        .await;
+        assert_eq!(member.halted(p), None);
+    }
+    assert!(!member.task.is_finished(), "the process keeps running");
+    assert_eq!(
+        a.committed(&group(), 1).await.unwrap(),
+        Some(Offset(0)),
+        "nothing recorded through b"
+    );
+    member.stop().await.unwrap();
 }

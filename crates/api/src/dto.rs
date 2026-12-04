@@ -44,19 +44,24 @@ pub struct SourceStatus {
     #[schema(required = true)]
     pub standbys: Option<Vec<StandbyView>>,
     pub rates: SourceRates,
-    /// Why its readers' appends are held, while they are (D7): the pipelines whose backlog is
-    /// full under `discard: block`; `null` otherwise.
+    /// Why its readers' appends are held, while they are (D7): this source's own entry of its
+    /// readers' block (decision N7), the pipelines reading it whose backlog is full under
+    /// `discard: block`; `null` otherwise.
     #[schema(required = true)]
     pub blocked: Option<BlockedView>,
 }
 
-/// Why appends are held: the pipelines whose backlog is full, and the limits reached.
+/// Why appends are held: the pipelines whose backlog is full, the limits reached and the
+/// sources held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct BlockedView {
-    /// Pipeline ids, sorted.
+    /// Pipeline ids, sorted. Empty for a source no pipeline reads, held at the default
+    /// `log.backlog` (decision N8).
     pub pipelines: Vec<String>,
     /// `max_messages`, `max_bytes` or `max_age`, sorted.
     pub reasons: Vec<String>,
+    /// The ids of the sources whose appends are held, sorted.
+    pub sources: Vec<String>,
 }
 
 /// A replication slot, as its reader sampled it (D15). The API never connects to a source.
@@ -293,6 +298,10 @@ pub struct BacklogView {
     pub state: BacklogState,
     /// Entries this pipeline has skipped under `discard: old`, all time.
     pub discarded: u64,
+    /// The part of `changes` written before the upgrade to log namespaces (the shared range),
+    /// which drains as the pipeline reads it and never holds its source (decision N7); 0 once
+    /// drained.
+    pub shared_changes: u64,
 }
 
 /// A pipeline's effective backlog limits; `null` is no limit.
@@ -314,7 +323,7 @@ pub struct LimitsView {
 pub enum BacklogState {
     /// Under every limit.
     Ok,
-    /// At a limit under `discard: block`: every source stops reading.
+    /// At a limit under `discard: block`: its source stops reading.
     Blocking,
     /// At a limit under `discard: old`: the oldest changes are being discarded.
     Discarding,
@@ -323,7 +332,11 @@ pub enum BacklogState {
 /// `GET /api/v1/log`: the internal log as a whole (D12).
 #[derive(Debug, Serialize, ToSchema)]
 pub struct LogStatus {
+    /// Every namespace's partitions, in namespace order (as in `namespaces`).
     pub partitions: Vec<PartitionUsageView>,
+    /// Each namespace of the log (decision N12): the shared range written before namespaces
+    /// (`shared`), then one per source, in creation order.
+    pub namespaces: Vec<NamespaceView>,
     /// Payload bytes of the retained batches, over the partitions.
     pub bytes: u64,
     /// Retained entries, over the partitions.
@@ -333,7 +346,7 @@ pub struct LogStatus {
     pub oldest_age_secs: Option<f64>,
     /// What `walle.log_batches` takes in the system DB, indexes and TOAST included.
     pub physical_bytes: u64,
-    /// Why readers' appends are held anywhere, while they are.
+    /// Why readers' appends are held anywhere, while they are: every source's block merged.
     #[schema(required = true)]
     pub blocked: Option<BlockedView>,
     /// Consumer groups whose pipeline no running instance has.
@@ -361,10 +374,49 @@ pub struct GroupBacklogView {
     pub configured: bool,
 }
 
+/// One namespace of the log: the source's own partitions, or the shared range.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct NamespaceView {
+    /// The source id, or `shared` for the range written before namespaces.
+    pub id: String,
+    pub partitions: Vec<PartitionUsageView>,
+    /// Payload bytes of its retained batches.
+    pub size: u64,
+    /// Its retained entries.
+    pub entries: u64,
+    /// The age in seconds of its oldest retained batch; `null` when it retains nothing.
+    #[schema(required = true)]
+    pub oldest: Option<f64>,
+    /// Why its source's appends are held, while they are; always `null` for `shared`.
+    #[schema(required = true)]
+    pub blocked: Option<BlockedView>,
+    /// Set while no consumer group reads it (decision N8): a source with no pipeline, or whose
+    /// pipeline has not joined yet. It is held to the default `log.backlog`, measured from its
+    /// log start: under `discard: old` it is trimmed from the front to the limit, under
+    /// `discard: block` its reader waits at the limit. `null` while a group reads it, and
+    /// for `shared`.
+    #[schema(required = true)]
+    pub unconsumed: Option<UnconsumedView>,
+}
+
+/// A namespace no consumer group reads, against the default `log.backlog`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UnconsumedView {
+    /// `log.backlog`.
+    pub limits: LimitsView,
+    /// `blocking` (its reader waits) or `discarding` (it is trimmed) at a limit.
+    pub state: BacklogState,
+}
+
 /// One log partition.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PartitionUsageView {
+    /// Its namespace: the source id, or `shared`.
+    pub namespace: String,
+    /// Its index in the namespace, `0..log.partitions`: the partition its pipelines report.
     pub partition: u32,
+    /// Its number in the system DB's tables, distinct across namespaces.
+    pub physical: u32,
     /// The first retained offset.
     pub start: u64,
     /// The next offset to be written.
@@ -476,8 +528,7 @@ pub fn pause_growth_warning(limits: &BacklogLimits) -> String {
     let reached = reached.join(" or ");
     match limits.discard {
         BacklogDiscard::Block => format!(
-            "{head}; at {reached} every source stops reading and the WAL is retained on the \
-             sources (discard: block)"
+            "{head}; at {reached} its source stops reading and the WAL is retained on it (discard: block)"
         ),
         BacklogDiscard::Old => format!(
             "{head}; past {reached} the oldest changes are discarded and recorded (discard: old)"
@@ -508,7 +559,7 @@ fn format_bytes(bytes: u64) -> String {
 ///
 /// A pause stops the pipeline's workers only: its reader keeps streaming into the log, so the
 /// replication slot keeps advancing until the pipeline's backlog reaches its limits
-/// (`backlog.*`, D6): then `discard: block` stops every source, and `discard: old` discards the
+/// (`backlog.*`, D6): then `discard: block` stops its source, and `discard: old` discards the
 /// oldest changes (`warnings` says which and at what size).
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PauseView {
@@ -613,8 +664,7 @@ mod tests {
         assert_eq!(
             pause_growth_warning(&limits(BacklogDiscard::Block)),
             "while paused the backlog grows by the source's change rate; at 10 GiB \
-             (backlog.max_bytes) every source stops reading and the WAL is retained on the \
-             sources (discard: block)"
+             (backlog.max_bytes) its source stops reading and the WAL is retained on it (discard: block)"
         );
         let old = BacklogLimits {
             max_bytes: Some(1 << 30),
@@ -639,8 +689,7 @@ mod tests {
             pause_growth_warning(&all),
             "while paused the backlog grows by the source's change rate; at 1.5 GiB \
              (backlog.max_bytes) or 1000 messages (backlog.max_messages) or 1h \
-             (backlog.max_age) every source stops reading and the WAL is retained on the \
-             sources (discard: block)"
+             (backlog.max_age) its source stops reading and the WAL is retained on it (discard: block)"
         );
         let none = BacklogLimits::default();
         let text = pause_growth_warning(&none);

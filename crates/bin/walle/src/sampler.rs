@@ -67,9 +67,9 @@ macro_rules! every {
 
 /// What the gauge sampler reads and records into.
 pub struct SamplerContext {
-    pub log: Arc<dyn LogStore>,
-    /// Pipelines (each its own consumer group) whose log lag and parked usage are sampled.
-    pub pipelines: Vec<String>,
+    /// Pipelines (each its own consumer group) whose log lag and parked usage are sampled, each
+    /// with the log view of its source, which its lag is measured in.
+    pub pipelines: Vec<(String, Arc<dyn LogStore>)>,
     /// `None` when this process runs no workers.
     pub parking: Option<Arc<dyn ParkingStore>>,
     pub log_metrics: LogMetrics,
@@ -137,8 +137,7 @@ impl Sampler {
     /// `end - committed` per pipeline group and partition; a group that never committed lags by
     /// the whole partition.
     async fn sample_log_lag(&mut self) {
-        let log = Arc::clone(&self.ctx.log);
-        for pipeline in self.ctx.pipelines.clone() {
+        for (pipeline, log) in self.ctx.pipelines.clone() {
             let group = ConsumerGroup(pipeline.clone());
             for partition in 0..log.partitions() {
                 let read = async {
@@ -171,7 +170,7 @@ impl Sampler {
         let Some(parking) = self.ctx.parking.clone() else {
             return;
         };
-        for pipeline in self.ctx.pipelines.clone() {
+        for (pipeline, _) in self.ctx.pipelines.clone() {
             match parking.stats(&pipeline).await {
                 Ok(stats) => {
                     for (status, usage) in [("retrying", stats.retrying), ("dead", stats.dead)] {
@@ -346,8 +345,7 @@ mod tests {
             .unwrap();
 
         let mut sampler = Sampler::new(SamplerContext {
-            log: log.clone(),
-            pipelines: vec!["p1".into()],
+            pipelines: vec![("p1".into(), log.clone() as Arc<dyn LogStore>)],
             parking: Some(parking),
             log_metrics: LogMetrics::new(&meter),
             worker_metrics: WorkerMetrics::new(&meter),

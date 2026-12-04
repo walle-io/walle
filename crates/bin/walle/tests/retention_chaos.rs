@@ -1,8 +1,14 @@
 //! Retention under chaos against a real Postgres (`WALLE_TEST_PG`, default 17): two janitors on
-//! one system DB trim every 100 ms while writers append to 8 partitions and three pipelines
-//! consume them (`at_least_once` with a flaky sink, `exactly_once`, and one paused for 30 s with
-//! `discard: block`), and every 5 to 10 s a worker or a janitor is aborted and restarted. No
-//! entry a consumer still needs may be deleted. Run with
+//! one system DB trim every 100 ms while writers append to 8 partitions of two sources' namespaces
+//! and four pipelines consume them, and every 5 to 10 s a worker or a janitor is aborted and
+//! restarted. Source `a` has three pipelines (`at_least_once` with a flaky sink, `exactly_once`,
+//! and one paused for 30 s with `discard: block` and a limit the pause exceeds), source `b` one
+//! (`at_least_once`, flaky). The writers append as a reader does: each waits on its process's
+//! append gate scoped to its source, which the janitor of that process feeds.
+//!
+//! No entry a consumer still needs may be deleted. And `block` holds only its own source
+//! (decision N7): while the paused pipeline holds `a`, `b`'s pipeline keeps delivering, its
+//! delivered count growing in every 5 s window of the block. Run with
 //! `cargo test -p walle --test retention_chaos -- --ignored --nocapture`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -16,14 +22,15 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use walle::janitor::{self, JanitorSettings, Limits};
-use walle_core::Change;
 use walle_core::control::PauseGate;
+use walle_core::emit::{AppendGate, BlockMap};
 use walle_core::health::Readiness;
 use walle_core::instances::{Instance, InstanceRegistry, InstanceReport, Totals};
-use walle_core::log::{ConsumerGroup, ConsumerLease, LogStore, Offset, WriterLease};
+use walle_core::log::{ConsumerGroup, ConsumerLease, LogNamespaces, LogStore, Offset, WriterLease};
 use walle_core::parking::ParkingStore;
 use walle_core::retention::{BacklogDiscard, BacklogLimits, LogRetention};
 use walle_core::sink::{BatchOutcome, DeliveryGuarantee, Sink, SinkError};
+use walle_core::{Change, SourceId};
 use walle_log_sql::PgLog;
 use walle_telemetry::LogMetrics;
 use walle_testkit::pg::PgContainer;
@@ -42,11 +49,34 @@ const PAUSE_FROM: Duration = Duration::from_secs(5);
 const PAUSE_FOR: Duration = Duration::from_secs(30);
 /// How long every pipeline gets to catch up once the chaos stops.
 const DRAIN: Duration = Duration::from_secs(180);
+/// The paused pipeline's `discard: block` limit (`max_messages`): the pause exceeds it within
+/// about a second, so `a` is held for most of the pause.
+const BLOCK_AT: u64 = 2_000;
+/// While `a` is held, `b`'s delivered count must grow in every window this long.
+const WINDOW: Duration = Duration::from_secs(5);
 
+/// The two sources (namespaces).
+const A: &str = "a";
+const B: &str = "b";
 const AT_LEAST_ONCE: &str = "alo";
 const EXACTLY_ONCE: &str = "eos";
 const PAUSED: &str = "paused";
-const PIPELINES: [&str; 3] = [AT_LEAST_ONCE, EXACTLY_ONCE, PAUSED];
+/// `b`'s pipeline.
+const B_AT_LEAST_ONCE: &str = "balo";
+const PIPELINES: [&str; 4] = [AT_LEAST_ONCE, EXACTLY_ONCE, PAUSED, B_AT_LEAST_ONCE];
+
+/// The source a pipeline reads.
+fn source_of(pipeline: &str) -> &'static str {
+    if pipeline == B_AT_LEAST_ONCE { B } else { A }
+}
+
+/// The pipelines reading `source`.
+fn pipelines_of(source: &str) -> Vec<&'static str> {
+    PIPELINES
+        .into_iter()
+        .filter(|p| source_of(p) == source)
+        .collect()
+}
 
 /// xorshift64*: enough randomness for chaos, reproducible from the printed seed.
 struct Rng(u64);
@@ -87,6 +117,10 @@ impl RecordingSink {
         })
     }
 
+    fn count(&self) -> usize {
+        self.delivered.lock().unwrap().len()
+    }
+
     fn missing(&self, appended: &[u64]) -> Vec<u64> {
         let delivered = self.delivered.lock().unwrap();
         appended
@@ -123,13 +157,51 @@ impl Sink for RecordingSink {
     }
 }
 
-/// What was appended, per partition, in offset order.
-type Appended = Arc<Mutex<Vec<Vec<u64>>>>;
+/// One process's handle on the log: its retention (over physical partitions), its views of
+/// namespaces `a` and `b`, and the append gate its janitor feeds (the sender is kept here, so a
+/// janitor restart never drops it and opens the gate).
+#[derive(Clone)]
+struct ProcLog {
+    root: Arc<PgLog>,
+    a: Arc<dyn LogStore>,
+    b: Arc<dyn LogStore>,
+    block_tx: watch::Sender<BlockMap>,
+    gate: AppendGate,
+}
 
-/// One writer per partition: batches of `APPEND_BATCH` changes until `stop`. Lsns are unique
+impl ProcLog {
+    async fn connect(url: &str) -> Self {
+        let root = Arc::new(PgLog::connect(url, PARTITIONS).await.unwrap());
+        let a = root.open(&SourceId::from(A)).await.unwrap();
+        let b = root.open(&SourceId::from(B)).await.unwrap();
+        let (block_tx, gate) = AppendGate::channel();
+        Self {
+            root,
+            a,
+            b,
+            block_tx,
+            gate,
+        }
+    }
+
+    fn view(&self, source: &str) -> Arc<dyn LogStore> {
+        if source == A {
+            self.a.clone()
+        } else {
+            self.b.clone()
+        }
+    }
+}
+
+/// What was appended, per source, per partition, in offset order.
+type Appended = Arc<Mutex<BTreeMap<&'static str, Vec<Vec<u64>>>>>;
+
+/// One writer per source and partition: batches of `APPEND_BATCH` changes until `stop`, each
+/// once its process's gate for the source is open (as a reader's emitter waits). Lsns are unique
 /// over all partitions and grow per writer, as a reader's do.
 fn writer(
-    log: Arc<PgLog>,
+    log: ProcLog,
+    source: &'static str,
     partition: u32,
     appended: Appended,
     stop: CancellationToken,
@@ -137,25 +209,36 @@ fn writer(
     static LSN: AtomicU64 = AtomicU64::new(1);
     tokio::spawn(async move {
         let lease = WriterLease {
-            writer: format!("writer:{partition}"),
+            writer: format!("writer:{source}:{partition}"),
             epoch: 1,
         };
+        let mut gate = log.gate.for_source(&SourceId::from(source));
+        let view = log.view(source);
         while !stop.is_cancelled() {
+            tokio::select! {
+                () = gate.wait_open() => {}
+                () = stop.cancelled() => break,
+            }
             let first = LSN.fetch_add(APPEND_BATCH, Ordering::SeqCst);
             let lsns: Vec<u64> = (first..first + APPEND_BATCH).collect();
             let changes = lsns
                 .iter()
-                .map(|&lsn| walle_testkit::change("main", lsn, (lsn % 64) as i64))
+                .map(|&lsn| walle_testkit::change(source, lsn, (lsn % 64) as i64))
                 .collect();
-            let range = log
+            let range = view
                 .append(&lease, partition, changes)
                 .await
                 .expect("append");
             assert_eq!(range.end.0 - range.start.0, APPEND_BATCH, "nothing deduped");
-            appended.lock().unwrap()[partition as usize].extend(lsns);
+            appended.lock().unwrap().get_mut(source).unwrap()[partition as usize].extend(lsns);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
+}
+
+/// How many entries were appended for `source`.
+fn appended_count(appended: &Appended, source: &str) -> usize {
+    appended.lock().unwrap()[source].iter().map(Vec::len).sum()
 }
 
 /// A registry listing one instance whose config has every pipeline.
@@ -186,8 +269,9 @@ async fn registry() -> Arc<dyn InstanceRegistry> {
     Arc::new(registry)
 }
 
-/// A janitor on `log`, ticking every 100 ms and trimming at most 200 batches per partition.
-fn spawn_janitor(log: Arc<PgLog>, registry: Arc<dyn InstanceRegistry>) -> JoinHandle<()> {
+/// A janitor on `log`, ticking every 100 ms, trimming at most 200 batches per partition and
+/// publishing the block state of both sources to `log`'s gate.
+fn spawn_janitor(log: ProcLog, registry: Arc<dyn InstanceRegistry>) -> JoinHandle<()> {
     let settings = JanitorSettings {
         interval: Duration::from_millis(100),
         keep: Duration::ZERO,
@@ -195,14 +279,19 @@ fn spawn_janitor(log: Arc<PgLog>, registry: Arc<dyn InstanceRegistry>) -> JoinHa
         vacuum_every: Duration::from_secs(1),
         orphan_grace: Some(Duration::from_secs(3600)),
         configured: PIPELINES.iter().map(|p| (*p).to_owned()).collect(),
-        sources: vec!["main".into()],
+        pipeline_sources: PIPELINES
+            .iter()
+            .map(|p| ((*p).to_owned(), SourceId::from(source_of(p))))
+            .collect(),
+        sources: vec![A.into(), B.into()],
         registry,
     };
-    // The paused pipeline blocks with generous limits it never reaches; nothing else has any.
+    // The paused pipeline blocks at `BLOCK_AT` entries, which its pause exceeds; nothing else
+    // has a limit.
     let limits: Limits = Arc::new(|group| {
         if group == PAUSED {
             BacklogLimits {
-                max_messages: Some(100_000_000),
+                max_messages: Some(BLOCK_AT),
                 max_bytes: Some(100 * 1024 * 1024 * 1024),
                 max_age: None,
                 discard: BacklogDiscard::Block,
@@ -212,10 +301,10 @@ fn spawn_janitor(log: Arc<PgLog>, registry: Arc<dyn InstanceRegistry>) -> JoinHa
         }
     });
     let (task, _report) = janitor::spawn(
-        log,
+        log.root,
         settings,
         limits,
-        None,
+        Some(log.block_tx.clone()),
         LogMetrics::new(&opentelemetry::global::meter("chaos")),
         CancellationToken::new(),
     );
@@ -232,7 +321,7 @@ enum PipelineSink {
 #[derive(Clone)]
 struct Pipeline {
     id: &'static str,
-    log: Arc<PgLog>,
+    log: ProcLog,
     sink: PipelineSink,
     parking: Arc<dyn ParkingStore>,
     pause: PauseGate,
@@ -269,7 +358,7 @@ impl Pipeline {
                 (0..PARTITIONS).collect(),
             )
         };
-        let log: Arc<dyn LogStore> = self.log.clone();
+        let log: Arc<dyn LogStore> = self.log.view(source_of(self.id));
         let schemas = Arc::new(MemorySchemaRegistry::new());
         let worker = match &self.sink {
             PipelineSink::Plain(sink) => {
@@ -279,7 +368,7 @@ impl Pipeline {
                 Worker::exactly_once(log, self.parking.clone(), schemas, sink.clone(), config)
             }
         }
-        .with_retention(self.log.clone())
+        .with_retention(self.log.root.clone())
         .with_pause(self.pause.clone());
         tokio::spawn(async move { worker.run(shutdown).await })
     }
@@ -337,17 +426,19 @@ impl Running {
     }
 }
 
-async fn committed(log: &PgLog, group: &str, partition: u32) -> Offset {
+async fn committed(log: &dyn LogStore, group: &str, partition: u32) -> Offset {
     log.committed(&ConsumerGroup(group.into()), partition)
         .await
         .unwrap()
         .unwrap_or(Offset(0))
 }
 
-/// Retention under chaos: no needed entry is deleted, every pipeline gets everything (the
-/// exactly-once one exactly once, in order), nothing is recorded as skipped, no worker stops with
-/// `LogTruncated`, and once everyone is caught up the log start is the minimum committed offset
-/// to within one append.
+/// Retention under chaos: no needed entry is deleted, every pipeline gets everything of its
+/// source (the exactly-once one exactly once, in order), nothing is recorded as skipped, no
+/// worker stops with `LogTruncated`, and once everyone is caught up each namespace's log start
+/// is the minimum committed offset of its groups to within one append. While the paused
+/// pipeline's `discard: block` holds `a`, `a`'s writers wait and `b`'s pipeline keeps
+/// delivering.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Docker"]
 async fn retention_never_loses_needed_entries_under_chaos() {
@@ -356,21 +447,29 @@ async fn retention_never_loses_needed_entries_under_chaos() {
         .unwrap()
         .as_nanos() as u64;
     eprintln!("chaos seed {seed}");
+    // The janitors' logs (their WARNs) when `WALLE_LOG` is set, e.g. `WALLE_LOG=warn`.
+    if let Ok(filter) = std::env::var("WALLE_LOG") {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_test_writer()
+            .try_init();
+    }
     let mut rng = Rng::new(seed);
     let started = Instant::now();
 
     let pg = PgContainer::start().await;
     pg.create_db("chaos").await;
     let url = pg.url("chaos");
-    let log_a = Arc::new(PgLog::connect(&url, PARTITIONS).await.unwrap());
-    let log_b = Arc::new(PgLog::connect(&url, PARTITIONS).await.unwrap());
+    let log_a = ProcLog::connect(&url).await;
+    let log_b = ProcLog::connect(&url).await;
     let logs = [log_a.clone(), log_b.clone()];
     let registry = registry().await;
 
-    // Every pipeline joins before anything is appended, so each must see the whole log.
+    // Every pipeline joins before anything is appended, so each must see its whole namespace.
     let alo_sink = RecordingSink::new(Some(seed ^ 0x5eed));
     let eos_sink = Arc::new(MemoryTxnSink::new());
     let paused_sink = RecordingSink::new(None);
+    let balo_sink = RecordingSink::new(Some(seed ^ 0xb0b));
     let (pause_tx, pause_rx) = watch::channel(false);
     let pipelines = [
         Pipeline {
@@ -394,6 +493,13 @@ async fn retention_never_loses_needed_entries_under_chaos() {
             parking: Arc::new(MemoryParking::new()),
             pause: PauseGate::new(pause_rx),
         },
+        Pipeline {
+            id: B_AT_LEAST_ONCE,
+            log: log_a.clone(),
+            sink: PipelineSink::Plain(balo_sink.clone()),
+            parking: Arc::new(MemoryParking::new()),
+            pause: PauseGate::never(),
+        },
     ];
     for pipeline in PIPELINES {
         let group = ConsumerGroup(pipeline.into());
@@ -401,8 +507,9 @@ async fn retention_never_loses_needed_entries_under_chaos() {
             member: format!("{pipeline}-1"),
             epoch: 1,
         };
+        let view = log_a.view(source_of(pipeline));
         for p in 0..PARTITIONS {
-            assert_eq!(log_a.join(&group, &lease, p).await.unwrap(), Offset(0));
+            assert_eq!(view.join(&group, &lease, p).await.unwrap(), Offset(0));
         }
     }
     let mut workers: Vec<Running> = pipelines.iter().cloned().map(Running::start).collect();
@@ -411,18 +518,37 @@ async fn retention_never_loses_needed_entries_under_chaos() {
         .map(|log| spawn_janitor(log.clone(), registry.clone()))
         .collect();
 
-    let appended: Appended = Arc::new(Mutex::new(vec![Vec::new(); PARTITIONS as usize]));
+    let appended: Appended = Arc::new(Mutex::new(BTreeMap::from([
+        (A, vec![Vec::new(); PARTITIONS as usize]),
+        (B, vec![Vec::new(); PARTITIONS as usize]),
+    ])));
     let stop_writing = CancellationToken::new();
-    let writers: Vec<JoinHandle<()>> = (0..PARTITIONS)
-        .map(|p| {
+    let writers: Vec<JoinHandle<()>> = [A, B]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(s, source)| (0..PARTITIONS).map(move |p| (s, source, p)))
+        .map(|(s, source, p)| {
             writer(
-                logs[p as usize % 2].clone(),
+                logs[(p as usize + s) % 2].clone(),
+                source,
                 p,
                 appended.clone(),
                 stop_writing.clone(),
             )
         })
         .collect();
+
+    // `a`'s block as each process's gate sees it, and the last ticks' states (for a failure).
+    let gates_a = logs
+        .each_ref()
+        .map(|log| log.gate.for_source(&SourceId::from(A)));
+    let mut ticks: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    // The current 5 s window of `a`'s block: its start, `b`'s delivered count and `a`'s
+    // appended count then.
+    let mut window: Option<(Instant, usize, usize)> = None;
+    // Every window checked: (b delivered, a appended) growth.
+    let mut windows: Vec<(usize, usize)> = Vec::new();
+    let mut blocked_for = Duration::ZERO;
 
     // The chaos: every 5 to 10 s (the only random part), abort and restart the next worker or
     // janitor in turn, so each is killed.
@@ -447,11 +573,61 @@ async fn retention_never_loses_needed_entries_under_chaos() {
             }
             if at >= WRITING && while_writing.is_none() {
                 stop_writing.cancel();
-                let usage = log_a.usage().await.unwrap();
+                let usage = log_a.root.usage().await.unwrap();
+                let ours = || {
+                    usage
+                        .partitions
+                        .iter()
+                        .filter(|p| p.namespace == A || p.namespace == B)
+                };
                 while_writing = Some((
-                    usage.partitions.iter().map(|p| p.start.0).sum(),
-                    usage.partitions.iter().map(|p| p.end.0).sum(),
+                    ours().map(|p| p.start.0).sum(),
+                    ours().map(|p| p.end.0).sum(),
                 ));
+            }
+            // `b` keeps delivering while `a` is held (only while the writers write).
+            let held = gates_a.each_ref().map(|g| g.blocked().is_some());
+            let blocked = held.iter().all(|h| *h) && !stop_writing.is_cancelled();
+            let (b_delivered, a_appended) = (balo_sink.count(), appended_count(&appended, A));
+            ticks.push_back(format!(
+                "{:.2}s held by process A {} B {}, {A} appended {a_appended}, \
+                 {B_AT_LEAST_ONCE} delivered {b_delivered}",
+                at.as_secs_f64(),
+                held[0],
+                held[1]
+            ));
+            if ticks.len() > 40 {
+                ticks.pop_front();
+            }
+            match window {
+                Some((from, b0, a0)) if blocked && from.elapsed() >= WINDOW => {
+                    let recent = || ticks.iter().cloned().collect::<Vec<_>>().join("\n");
+                    assert!(
+                        b_delivered > b0,
+                        "{B_AT_LEAST_ONCE} delivered nothing in {WINDOW:?} while {A} was held \
+                         ({b0} before, {b_delivered} after; {:.1}s into the chaos); last \
+                         ticks:\n{}",
+                        at.as_secs_f64(),
+                        recent()
+                    );
+                    // `a`'s writers wait: at most the appends in flight when the block came.
+                    assert!(
+                        a_appended - a0 <= (PARTITIONS as u64 * APPEND_BATCH) as usize,
+                        "{A} appended {} entries in {WINDOW:?} while held; last ticks:\n{}",
+                        a_appended - a0,
+                        recent()
+                    );
+                    windows.push((b_delivered - b0, a_appended - a0));
+                    blocked_for += from.elapsed();
+                    window = Some((Instant::now(), b_delivered, a_appended));
+                }
+                Some(_) if blocked => {}
+                Some((from, _, _)) => {
+                    blocked_for += from.elapsed();
+                    window = None;
+                }
+                None if blocked => window = Some((Instant::now(), b_delivered, a_appended)),
+                None => {}
             }
             for worker in &mut workers {
                 worker.check_alive();
@@ -500,35 +676,54 @@ async fn retention_never_loses_needed_entries_under_chaos() {
             "{victim} was never killed: {kills:?}"
         );
     }
+    // `a` was held for most of the pause, and every full window of it was checked.
+    eprintln!(
+        "{A} held for {:.1}s: {} windows of {WINDOW:?}, ({B_AT_LEAST_ONCE} delivered, {A} \
+         appended) in each: {windows:?}",
+        blocked_for.as_secs_f64(),
+        windows.len()
+    );
+    assert!(
+        windows.len() >= 3,
+        "{A} was held for {:.1}s, {} full windows: the block never held",
+        blocked_for.as_secs_f64(),
+        windows.len()
+    );
     // The janitors trimmed while the writers wrote.
     let (trimmed, written) = while_writing.expect("the writers stopped during the chaos");
     eprintln!("when the writers stopped: {trimmed} of {written} entries trimmed");
     assert!(trimmed > 0, "nothing was trimmed while writing");
 
-    // Drain: every group commits every partition's end.
+    // Drain: every group commits every partition's end of its namespace.
     let appended = appended.lock().unwrap().clone();
-    let total: usize = appended.iter().map(Vec::len).sum();
+    let total: usize = appended.values().flatten().map(Vec::len).sum();
     let drain_started = Instant::now();
     loop {
         let mut behind = Vec::new();
-        for p in 0..PARTITIONS {
-            let end = log_a.end(p).await.unwrap();
-            assert_eq!(end.0, appended[p as usize].len() as u64);
-            for group in PIPELINES {
-                let at = committed(&log_a, group, p).await;
-                if at < end {
-                    behind.push((group, p, end.0 - at.0));
+        for source in [A, B] {
+            let view = log_a.view(source);
+            for p in 0..PARTITIONS {
+                let end = view.end(p).await.unwrap();
+                assert_eq!(end.0, appended[source][p as usize].len() as u64);
+                for group in pipelines_of(source) {
+                    let at = committed(&*view, group, p).await;
+                    if at < end {
+                        behind.push((group, p, end.0 - at.0));
+                    }
+                }
+                if source == A && eos_sink.committed(p).map(|c| c.next) != Some(end) {
+                    behind.push(("eos sink", p, 0));
                 }
             }
-            if eos_sink.committed(p).map(|c| c.next) != Some(end) {
-                behind.push(("eos sink", p, 0));
-            }
         }
-        let alo_missing: Vec<u64> = appended
-            .iter()
-            .flat_map(|lsns| alo_sink.missing(lsns))
-            .collect();
-        if behind.is_empty() && alo_missing.is_empty() {
+        let missing = |sink: &RecordingSink, source: &str| -> usize {
+            appended[source]
+                .iter()
+                .map(|lsns| sink.missing(lsns).len())
+                .sum()
+        };
+        let undelivered = missing(&alo_sink, A) + missing(&balo_sink, B);
+        if behind.is_empty() && undelivered == 0 {
             break;
         }
         for worker in &mut workers {
@@ -536,8 +731,7 @@ async fn retention_never_loses_needed_entries_under_chaos() {
         }
         assert!(
             drain_started.elapsed() < DRAIN,
-            "not caught up: behind {behind:?}, {} at-least-once changes undelivered",
-            alo_missing.len()
+            "not caught up: behind {behind:?}, {undelivered} at-least-once changes undelivered"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -546,7 +740,7 @@ async fn retention_never_loses_needed_entries_under_chaos() {
     // Every appended entry was delivered: at least once, exactly once in order, or at least once
     // after the pause. None was skipped.
     for p in 0..PARTITIONS {
-        let lsns = &appended[p as usize];
+        let lsns = &appended[A][p as usize];
         assert!(alo_sink.missing(lsns).is_empty(), "alo lost entries of {p}");
         assert!(
             paused_sink.missing(lsns).is_empty(),
@@ -565,37 +759,48 @@ async fn retention_never_loses_needed_entries_under_chaos() {
             visible == *lsns,
             "exactly_once partition {p} out of order or duplicated"
         );
+        assert!(
+            balo_sink.missing(&appended[B][p as usize]).is_empty(),
+            "balo lost entries of {p}"
+        );
     }
     for pipeline in PIPELINES {
-        let discards = log_a.discards(pipeline, None, 100).await.unwrap();
+        let discards = log_a.root.discards(pipeline, None, 100).await.unwrap();
         assert!(
             discards.is_empty(),
             "{pipeline} recorded discards: {discards:?}"
         );
     }
 
-    // With everyone caught up, the janitors trim to the minimum committed offset: the start is
-    // at most one append below it.
+    // With everyone caught up, the janitors trim each namespace to the minimum committed offset
+    // of its groups: the start is at most one append below it.
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut starts;
     loop {
-        let usage = log_a.usage().await.unwrap();
+        let usage = log_a.root.usage().await.unwrap();
         starts = BTreeSet::new();
         let mut settled = true;
-        for part in &usage.partitions {
+        // The namespaces' partitions: the shared range holds nothing.
+        for part in usage
+            .partitions
+            .iter()
+            .filter(|p| p.namespace == A || p.namespace == B)
+        {
+            let view = log_a.view(&part.namespace);
             let mut min = Offset(u64::MAX);
-            for group in PIPELINES {
-                min = min.min(committed(&log_a, group, part.partition).await);
+            for group in pipelines_of(&part.namespace) {
+                min = min.min(committed(&*view, group, part.partition).await);
             }
             assert!(
                 part.start <= min,
-                "partition {}: start {} past the minimum committed {}",
+                "{} partition {}: start {} past the minimum committed {}",
+                part.namespace,
                 part.partition,
                 part.start.0,
                 min.0
             );
             settled &= min.0 - part.start.0 < APPEND_BATCH;
-            starts.insert((part.partition, part.start.0, min.0));
+            starts.insert((part.namespace.clone(), part.partition, part.start.0, min.0));
         }
         if settled {
             break;
@@ -614,8 +819,10 @@ async fn retention_never_loses_needed_entries_under_chaos() {
         janitor.abort();
     }
     eprintln!(
-        "appended {total} changes; drained in {drain_secs:.1}s; whole test {:.1}s; \
-         (partition, start, min committed): {starts:?}",
+        "appended {total} changes ({A} {}, {B} {}); drained in {drain_secs:.1}s; whole test \
+         {:.1}s; (namespace, partition, start, min committed): {starts:?}",
+        appended[A].iter().map(Vec::len).sum::<usize>(),
+        appended[B].iter().map(Vec::len).sum::<usize>(),
         started.elapsed().as_secs_f64()
     );
 }

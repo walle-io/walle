@@ -93,17 +93,37 @@ See [Scaling out](/walle/concepts/scaling/).
   process, `SIGSTOP`, is tested), a source primary failover (failover slots), and scale-out
   throughput on a quiet host: a measurement was started and deferred.
 
+## The internal log
+
+See [Internal log](/walle/concepts/internal-log/).
+
+- **The partition count is fixed per log; there is no repartitioning.** Every source's namespace
+  has `log.partitions` partitions, the count the log was created with; a start with another count
+  fails. Changing it would move keys between partitions and break per-key order, so it is not
+  supported, for an existing namespace or a new source's.
+- **No downgrade across migration `0017`** (log namespaces). An older binary refuses to start on
+  the migrated system DB, and one that is somehow still running cannot append (a trigger refuses
+  writes to the frozen shared range). The way back is restoring the system DB backup taken before
+  the upgrade; see [Upgrades](/walle/operations/upgrades/#log-namespaces-migration-0017).
+- **The shared range is read by every pipeline once.** After the upgrade a pipeline reads what it
+  had not delivered of the entries written before `0017`, other sources' included, as before the
+  upgrade. The read amplification ends when it reaches its namespace.
+- **Namespaces are never dropped.** A removed source's namespace keeps its slot and rows. Once
+  its groups are forgotten it is a namespace no pipeline reads: under `discard: old` the janitor
+  trims it to `log.backlog`, under `block` what it holds (at most `log.backlog`) stays until the
+  source comes back with a pipeline. Its `walle.log.blocked` series stays at 0.
+
 ## Log retention and backlog limits
 
 See [Retention and backlog limits](/walle/concepts/retention/).
 
-- **`discard: block` stops every source.** Partitions are shared, so a pipeline over a `block`
-  limit holds every reader and backfill, not only its own source's, and their WAL is retained on
-  each source until it is fixed. Per-source log namespaces would let it stop one source; that is a
-  log-layout change that is not built.
-- **A backlog counts every source's entries**, and a discard counts them before the pipeline's
-  filters, so a limit and a `skipped` range overstate what the pipeline would have delivered.
-- **Retention waits for the slowest group.** `keep` trims only the leading run of batches older
+- **A discard counts entries before the pipeline's filters**, and in the shared range every
+  source's entries, so a limit and a `skipped` range overstate what the pipeline would have
+  delivered.
+- **The shared remainder never triggers `block`** but counts towards the other limits: a pipeline
+  far behind at the upgrade drains it without holding its source, and under `discard: old` it can
+  be cut and recorded like any backlog.
+- **Retention waits for the slowest group of each source.** `keep` trims only the leading run of batches older
   than it, so one young batch early in a partition holds back the older ones behind it. A paused
   pipeline, and an orphan until `log.orphan_grace` passes, hold retention; an orphan never blocks,
   so under `block` the log grows past the limits until it is forgotten.

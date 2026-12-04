@@ -260,6 +260,57 @@ impl PgContainer {
             .unwrap_or_else(|e| panic!("hold slot {slot}: {e}"));
     }
 
+    /// Run the gzipped SQL script at `script` (a plain `pg_dump`, `COPY` blocks included) in
+    /// database `db` with the container's own `psql`, stopping at the first error. The script is
+    /// piped through `docker exec -i` and decompressed to a file in the container before `psql`
+    /// runs, so the host needs neither `psql` nor `gunzip`, and a corrupt or cut-short script runs
+    /// none of its statements.
+    ///
+    /// # Panics
+    /// If `db` is not a lowercase identifier, the file cannot be read, or the script is not
+    /// complete gzip or fails; the message carries the container's error output.
+    pub fn restore_gzip(&self, db: &str, script: &std::path::Path) {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        assert_db_name(db);
+        let bytes =
+            std::fs::read(script).unwrap_or_else(|e| panic!("read {}: {e}", script.display()));
+        // No pipe (the image's `sh` may have no `pipefail`): decompress to a file first, so a
+        // corrupt or cut-short script fails before psql runs and with gunzip's error.
+        let shell = format!(
+            "set -e; f=$(mktemp); trap 'rm -f \"$f\"' EXIT; gunzip -c > \"$f\"; \
+             psql -X -q -v ON_ERROR_STOP=1 -U {USER} -d {db} -f \"$f\""
+        );
+        let mut child = Command::new("docker")
+            .args(["exec", "-i", self.container.id(), "sh", "-c", &shell])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("docker exec psql: {e}"));
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let writer = std::thread::spawn(move || stdin.write_all(&bytes));
+        let out = child
+            .wait_with_output()
+            .unwrap_or_else(|e| panic!("docker exec psql: {e}"));
+        // The exit status first: a failure that stopped reading the script early also breaks the
+        // pipe, and its stderr says why.
+        let written = writer.join().expect("stdin writer");
+        assert!(
+            out.status.success(),
+            "restore {} into {db} failed ({}): {}{}",
+            script.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr),
+            written
+                .err()
+                .map(|e| format!(" (writing the script: {e})"))
+                .unwrap_or_default()
+        );
+        written.unwrap_or_else(|e| panic!("pipe {} to psql: {e}", script.display()));
+    }
+
     async fn run_sql(&self, sql: &str, verb: &str, name: &str) {
         self.container
             .exec(

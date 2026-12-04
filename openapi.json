@@ -2954,7 +2954,8 @@
           "oldest_age_secs",
           "limits",
           "state",
-          "discarded"
+          "discarded",
+          "shared_changes"
         ],
         "properties": {
           "changes": {
@@ -2988,15 +2989,22 @@
             "format": "int64",
             "description": "Entries this pipeline has skipped under `discard: old`, all time.",
             "minimum": 0
+          },
+          "shared_changes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The part of `changes` written before the upgrade to log namespaces (the shared range),\nwhich drains as the pipeline reads it and never holds its source (decision N7); 0 once\ndrained.",
+            "minimum": 0
           }
         }
       },
       "BlockedView": {
         "type": "object",
-        "description": "Why appends are held: the pipelines whose backlog is full, and the limits reached.",
+        "description": "Why appends are held: the pipelines whose backlog is full, the limits reached and the\nsources held.",
         "required": [
           "pipelines",
-          "reasons"
+          "reasons",
+          "sources"
         ],
         "properties": {
           "pipelines": {
@@ -3004,7 +3012,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Pipeline ids, sorted."
+            "description": "Pipeline ids, sorted. Empty for a source no pipeline reads, held at the default\n`log.backlog` (decision N8)."
           },
           "reasons": {
             "type": "array",
@@ -3012,6 +3020,13 @@
               "type": "string"
             },
             "description": "`max_messages`, `max_bytes` or `max_age`, sorted."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The ids of the sources whose appends are held, sorted."
           }
         }
       },
@@ -3569,6 +3584,7 @@
         "description": "`GET /api/v1/log`: the internal log as a whole (D12).",
         "required": [
           "partitions",
+          "namespaces",
           "bytes",
           "entries",
           "oldest_age_secs",
@@ -3583,7 +3599,15 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/PartitionUsageView"
-            }
+            },
+            "description": "Every namespace's partitions, in namespace order (as in `namespaces`)."
+          },
+          "namespaces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NamespaceView"
+            },
+            "description": "Each namespace of the log (decision N12): the shared range written before namespaces\n(`shared`), then one per source, in creation order."
           },
           "bytes": {
             "type": "integer",
@@ -3615,7 +3639,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/BlockedView",
-                "description": "Why readers' appends are held anywhere, while they are."
+                "description": "Why readers' appends are held anywhere, while they are: every source's block merged."
               },
               {
                 "type": "null"
@@ -3647,6 +3671,73 @@
         "enum": [
           "yaml"
         ]
+      },
+      "NamespaceView": {
+        "type": "object",
+        "description": "One namespace of the log: the source's own partitions, or the shared range.",
+        "required": [
+          "id",
+          "partitions",
+          "size",
+          "entries",
+          "oldest",
+          "blocked",
+          "unconsumed"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The source id, or `shared` for the range written before namespaces."
+          },
+          "partitions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PartitionUsageView"
+            }
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Payload bytes of its retained batches.",
+            "minimum": 0
+          },
+          "entries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its retained entries.",
+            "minimum": 0
+          },
+          "oldest": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The age in seconds of its oldest retained batch; `null` when it retains nothing."
+          },
+          "blocked": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BlockedView",
+                "description": "Why its source's appends are held, while they are; always `null` for `shared`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "unconsumed": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UnconsumedView",
+                "description": "Set while no consumer group reads it (decision N8): a source with no pipeline, or whose\npipeline has not joined yet. It is held to the default `log.backlog`, measured from its\nlog start: under `discard: old` it is trimmed from the front to the limit, under\n`discard: block` its reader waits at the limit. `null` while a group reads it, and\nfor `shared`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
       },
       "ObservedPause": {
         "type": "object",
@@ -3905,7 +3996,9 @@
         "type": "object",
         "description": "One log partition.",
         "required": [
+          "namespace",
           "partition",
+          "physical",
           "start",
           "end",
           "entries",
@@ -3913,9 +4006,20 @@
           "oldest_age_secs"
         ],
         "properties": {
+          "namespace": {
+            "type": "string",
+            "description": "Its namespace: the source id, or `shared`."
+          },
           "partition": {
             "type": "integer",
             "format": "int32",
+            "description": "Its index in the namespace, `0..log.partitions`: the partition its pipelines report.",
+            "minimum": 0
+          },
+          "physical": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Its number in the system DB's tables, distinct across namespaces.",
             "minimum": 0
           },
           "start": {
@@ -3965,7 +4069,7 @@
       },
       "PauseView": {
         "type": "object",
-        "description": "Whether the pipeline is paused: what was asked, and what each worker observes (D19).\n\nA pause stops the pipeline's workers only: its reader keeps streaming into the log, so the\nreplication slot keeps advancing until the pipeline's backlog reaches its limits\n(`backlog.*`, D6): then `discard: block` stops every source, and `discard: old` discards the\noldest changes (`warnings` says which and at what size).",
+        "description": "Whether the pipeline is paused: what was asked, and what each worker observes (D19).\n\nA pause stops the pipeline's workers only: its reader keeps streaming into the log, so the\nreplication slot keeps advancing until the pipeline's backlog reaches its limits\n(`backlog.*`, D6): then `discard: block` stops its source, and `discard: old` discards the\noldest changes (`warnings` says which and at what size).",
         "required": [
           "requested",
           "reason",
@@ -4661,7 +4765,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/BlockedView",
-                "description": "Why its readers' appends are held, while they are (D7): the pipelines whose backlog is\nfull under `discard: block`; `null` otherwise."
+                "description": "Why its readers' appends are held, while they are (D7): this source's own entry of its\nreaders' block (decision N7), the pipelines reading it whose backlog is full under\n`discard: block`; `null` otherwise."
               },
               {
                 "type": "null"
@@ -4786,6 +4890,24 @@
               "null"
             ],
             "description": "The group key, hex. Only with `data:read`."
+          }
+        }
+      },
+      "UnconsumedView": {
+        "type": "object",
+        "description": "A namespace no consumer group reads, against the default `log.backlog`.",
+        "required": [
+          "limits",
+          "state"
+        ],
+        "properties": {
+          "limits": {
+            "$ref": "#/components/schemas/LimitsView",
+            "description": "`log.backlog`."
+          },
+          "state": {
+            "$ref": "#/components/schemas/BacklogState",
+            "description": "`blocking` (its reader waits) or `discarding` (it is trimmed) at a limit."
           }
         }
       },

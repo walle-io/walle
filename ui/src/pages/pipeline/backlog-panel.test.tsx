@@ -1,4 +1,4 @@
-import { screen, within } from "@testing-library/react";
+import { cleanup, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { backlog, json, operator, pipeline } from "../../test/fixtures";
 import { renderApp } from "../../test/render-app";
@@ -7,7 +7,8 @@ const BYTES_METER = /^size used$/iu;
 const MESSAGES_METER = /^messages used$/iu;
 const AGE_METER = /^oldest used$/iu;
 
-const BLOCK_POLICY = /block every source at a limit/u;
+const BLOCK_POLICY = /block its source at a limit/u;
+const SHARED = /written before log namespaces/u;
 const DISCARD_POLICY = /discard the oldest changes at a limit/u;
 
 const main = () => within(screen.getByRole("main"));
@@ -65,5 +66,17 @@ describe("backlog panel", () => {
     expect(panel.getAllByText("no limit")).toHaveLength(3);
     expect(panel.queryByRole("progressbar")).toBeNull();
     expect(panel.getByText(BLOCK_POLICY)).toBeInTheDocument();
+  });
+
+  it("shows the shared remainder only while it is not drained", async () => {
+    const draining = await open(
+      backlog({ changes: 1500, shared_changes: 1200 })
+    );
+    expect(draining.getByText(SHARED)).toHaveTextContent(
+      "1,200 of these changes were written before log namespaces"
+    );
+    cleanup();
+    const drained = await open(backlog({ changes: 300, shared_changes: 0 }));
+    expect(drained.queryByText(SHARED)).toBeNull();
   });
 });

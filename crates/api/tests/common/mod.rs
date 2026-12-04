@@ -59,6 +59,7 @@ fn source(id: &str) -> SourceEntry {
             slot: "walle".into(),
             initial_snapshot: false,
             published_tables: None,
+            namespace: None,
         },
     }
 }
@@ -171,7 +172,11 @@ async fn build(fail_on: Option<usize>) -> App {
             schemas: schemas.clone(),
             controls: controls.clone(),
             instances: instances.clone(),
-            log: log.clone(),
+            // One view for both sources: these tests do not look at namespaces.
+            logs: ["main", "other"]
+                .into_iter()
+                .map(|s| (s.into(), log.clone() as Arc<dyn walle_core::log::LogStore>))
+                .collect(),
             retention: log.clone(),
             ..Stores::memory()
         },

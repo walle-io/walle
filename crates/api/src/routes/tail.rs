@@ -163,21 +163,30 @@ pub async fn tail(
         .ok_or(ApiError::TooManyRequests {
             retry_after: STREAMS_RETRY_AFTER,
         })?;
-    let receiver = state.tail.subscribe().await.map_err(|error| match error {
-        TailError::ShuttingDown => ApiError::Unavailable("the api is shutting down".into()),
-        TailError::Timeout => {
-            tracing::error!("cannot start the live tail: reading the log end timed out");
-            ApiError::Unavailable("the log is unavailable".into())
-        }
-        TailError::Log(error) => {
-            tracing::error!(%error, "cannot start the live tail");
-            ApiError::Unavailable("the log is unavailable".into())
-        }
-    })?;
+    let source = SourceId(entry.description.source.clone());
+    let receiver = state
+        .tail
+        .subscribe(&source)
+        .await
+        .map_err(|error| match error {
+            TailError::ShuttingDown => ApiError::Unavailable("the api is shutting down".into()),
+            TailError::NoSuchSource(source) => {
+                tracing::error!(%source, "cannot start the live tail: no view of the source's log");
+                ApiError::Unavailable("the log is unavailable".into())
+            }
+            TailError::Timeout => {
+                tracing::error!("cannot start the live tail: reading the log end timed out");
+                ApiError::Unavailable("the log is unavailable".into())
+            }
+            TailError::Log(error) => {
+                tracing::error!(%error, "cannot start the live tail");
+                ApiError::Unavailable("the log is unavailable".into())
+            }
+        })?;
     let view = PipelineView::new(
         Arc::clone(&state.tail),
         &pipeline,
-        SourceId(entry.description.source.clone()),
+        source,
         Arc::clone(&entry.transform),
         table,
         op,

@@ -8,7 +8,7 @@ use sqlx::{Connection, PgConnection};
 use tokio_util::sync::CancellationToken;
 use walle_core::backfill::{Backfill, BackfillState, BackfillStore, NewBackfill};
 use walle_core::emit::LogEmitter;
-use walle_core::log::{LogStore, Offset, WriterLease};
+use walle_core::log::{LogNamespaces, LogStore, Offset, WriterLease};
 use walle_core::source::{Source, SourceError};
 use walle_core::{Change, Op, Origin, SourceId, Value};
 use walle_log_sql::{PgBackfills, PgLog, PgSchemaRegistry};
@@ -31,7 +31,7 @@ async fn exec(url: &str, sql: &str) {
 struct Reader {
     _pg: PgContainer,
     src: String,
-    log: Arc<PgLog>,
+    log: Arc<dyn LogStore>,
     backfills: Arc<PgBackfills>,
     shutdown: CancellationToken,
     run: tokio::task::JoinHandle<Result<(), SourceError>>,
@@ -45,7 +45,11 @@ async fn reader(ddl: &str, config: BackfillConfig) -> Reader {
     let (src, sys) = (pg.url("src"), pg.url("sys"));
     exec(&src, ddl).await;
 
-    let log = Arc::new(PgLog::connect(&sys, PARTITIONS).await.expect("connect log"));
+    let root = PgLog::connect(&sys, PARTITIONS).await.expect("connect log");
+    let log = root
+        .open(&SourceId::from("src"))
+        .await
+        .expect("open the source's log view");
     let emitter = Arc::new(LogEmitter::new(
         log.clone(),
         WriterLease {
@@ -54,12 +58,12 @@ async fn reader(ddl: &str, config: BackfillConfig) -> Reader {
         },
     ));
     let schemas = Arc::new(
-        PgSchemaRegistry::from_pool(log.read_pool().clone())
+        PgSchemaRegistry::from_pool(root.read_pool().clone())
             .await
             .expect("schema registry"),
     );
     let backfills = Arc::new(
-        PgBackfills::from_pool(log.read_pool().clone())
+        PgBackfills::from_pool(root.read_pool().clone())
             .await
             .expect("backfill store"),
     );
@@ -399,7 +403,7 @@ async fn invalid_backfills_fail_with_reason() {
 fn spawn_reader(
     src: &str,
     sys: &str,
-    log: &Arc<PgLog>,
+    log: &Arc<dyn LogStore>,
     schemas: Arc<PgSchemaRegistry>,
     backfills: &Arc<PgBackfills>,
     initial: Vec<InitialSnapshot>,
@@ -456,14 +460,18 @@ async fn initial_snapshot_is_created_once() {
          create publication pub for table a, b, c;",
     )
     .await;
-    let log = Arc::new(PgLog::connect(&sys, PARTITIONS).await.expect("connect log"));
+    let root = PgLog::connect(&sys, PARTITIONS).await.expect("connect log");
+    let log = root
+        .open(&SourceId::from("src"))
+        .await
+        .expect("open the source's log view");
     let schemas = Arc::new(
-        PgSchemaRegistry::from_pool(log.read_pool().clone())
+        PgSchemaRegistry::from_pool(root.read_pool().clone())
             .await
             .expect("schema registry"),
     );
     let backfills = Arc::new(
-        PgBackfills::from_pool(log.read_pool().clone())
+        PgBackfills::from_pool(root.read_pool().clone())
             .await
             .expect("backfill store"),
     );

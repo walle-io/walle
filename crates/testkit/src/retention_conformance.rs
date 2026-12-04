@@ -1,20 +1,28 @@
-//! Behaviour every `LogRetention` must have. Call `run_all` from a backend's tests; checks that
-//! need a backend's own view (its audit rows) take it as a closure.
+//! Behaviour every `LogRetention` must have. Call `run_all` from a backend's tests with `make`
+//! returning a fresh `LogRetention` root and the view of one namespace its checks append through;
+//! checks that need a backend's own view (its audit rows) take it as a closure. Partition
+//! arguments of these checks are the view's logical partitions; they trim the namespace's
+//! physical ones, found in `usage`.
+//!
+//! `run_namespaces` checks retention across namespaces and the shared range (decision N6) with
+//! `make(partitions, shared)` returning a fresh log whose frozen shared range holds `shared`.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
-use walle_core::Change;
 use walle_core::audit::{AuditEvent, AuditResult};
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, Floor, LogError, LogStore, Offset, WriterLease,
+    ConsumerGroup, ConsumerLease, Floor, LogError, LogNamespaces, LogStore, Offset,
+    SHARED_NAMESPACE, WriterLease,
 };
 use walle_core::parking::OwnerFence;
 use walle_core::retention::{
     Discard, DiscardKind, FORGET_GROUP_ACTION, FloorRaise, ForgetBy, LimitKind, LogRetention,
-    Trimmed,
+    PartitionUsage, Trimmed,
 };
+use walle_core::{Change, SourceId};
 
 use crate::change;
 
@@ -49,7 +57,7 @@ fn batch(n: u64, lsn: &mut u64) -> Vec<Change> {
 }
 
 /// Append `count` batches of `size` changes to `partition`.
-async fn fill<L: LogStore>(log: &L, partition: u32, count: u64, size: u64, lsn: &mut u64) {
+async fn fill(log: &dyn LogStore, partition: u32, count: u64, size: u64, lsn: &mut u64) {
     for _ in 0..count {
         log.append(&writer(), partition, batch(size, lsn))
             .await
@@ -58,7 +66,7 @@ async fn fill<L: LogStore>(log: &L, partition: u32, count: u64, size: u64, lsn: 
 }
 
 /// Commit `group` at `at` in `partition` (joining it first).
-async fn commit<L: LogStore>(log: &L, name: &str, partition: u32, at: u64) {
+async fn commit(log: &dyn LogStore, name: &str, partition: u32, at: u64) {
     let g = group(name);
     log.join(&g, &consumer(), partition).await.unwrap();
     log.commit(&g, &consumer(), partition, Offset(at))
@@ -66,32 +74,61 @@ async fn commit<L: LogStore>(log: &L, name: &str, partition: u32, at: u64) {
         .unwrap();
 }
 
-async fn trim_all<L: LogRetention>(log: &L, partition: u32) -> Trimmed {
-    log.trim(partition, Duration::ZERO, ALL)
+/// The usage of the view's logical partition `partition`: the one partition with that index
+/// outside the shared range (the checks of `run_all` use one namespace).
+async fn own<L: LogRetention>(root: &L, partition: u32) -> PartitionUsage {
+    let usage = root.usage().await.unwrap();
+    let mut own = usage
+        .partitions
+        .into_iter()
+        .filter(|p| p.namespace != SHARED_NAMESPACE && p.partition == partition);
+    let found = own.next().expect("the view's namespace exists");
+    assert!(
+        own.next().is_none(),
+        "one namespace besides the shared range"
+    );
+    found
+}
+
+/// Trim physical partition `physical` of everything trimmable now.
+async fn trim_physical<L: LogRetention>(
+    root: &L,
+    physical: u32,
+    unconsumed_to: Option<Offset>,
+) -> Trimmed {
+    root.trim(physical, Duration::ZERO, ALL, unconsumed_to)
         .await
         .unwrap()
         .expect("no other process holds the trim lock")
 }
 
-async fn start<L: LogRetention>(log: &L, partition: u32) -> Offset {
-    log.usage().await.unwrap().partitions[partition as usize].start
+/// Trim the view's logical partition `partition` of everything trimmable now.
+async fn trim_all<L: LogRetention>(root: &L, partition: u32) -> Trimmed {
+    let physical = own(root, partition).await.physical;
+    trim_physical(root, physical, None).await
+}
+
+async fn start<L: LogRetention>(root: &L, partition: u32) -> Offset {
+    own(root, partition).await.start
 }
 
 /// Batches of 5: A committed 30 and B committed 10 → the log starts at 10, and B reads from it.
-pub async fn trim_keeps_everything_a_group_needs<L: LogStore + LogRetention>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn trim_keeps_everything_a_group_needs<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
 ) {
-    let log = make(2).await;
+    let (root, log) = make(2).await;
     let p = 1;
     let mut lsn = 1;
-    fill(&log, p, 10, 5, &mut lsn).await;
-    commit(&log, "a", p, 30).await;
-    commit(&log, "b", p, 10).await;
-    let trimmed = trim_all(&log, p).await;
+    fill(&*log, p, 10, 5, &mut lsn).await;
+    commit(&*log, "a", p, 30).await;
+    commit(&*log, "b", p, 10).await;
+    let trimmed = trim_all(&*root, p).await;
+    let usage = own(&*root, p).await;
     assert_eq!(
         trimmed,
         Trimmed {
-            partition: p,
+            namespace: usage.namespace,
+            partition: usage.physical,
             batches: 2,
             entries: 10,
             bytes: trimmed.bytes,
@@ -99,25 +136,27 @@ pub async fn trim_keeps_everything_a_group_needs<L: LogStore + LogRetention>(
         }
     );
     assert!(trimmed.bytes > 0);
-    assert_eq!(start(&log, p).await, Offset(10));
+    assert_eq!(start(&*root, p).await, Offset(10));
     let read = log.read(p, Offset(10), 1).await.unwrap();
     assert_eq!(read[0].offset, Offset(10));
     // The other partition is untouched, and a second trim finds nothing.
-    assert_eq!(start(&log, 0).await, Offset(0));
-    let again = trim_all(&log, p).await;
+    assert_eq!(start(&*root, 0).await, Offset(0));
+    let again = trim_all(&*root, p).await;
     assert_eq!((again.batches, again.entries, again.bytes), (0, 0, 0));
     assert_eq!(again.start, Offset(10));
 }
 
 /// B committed 10 with a floor of 25 (batches of 10): the floor counts, and the batch holding
 /// 25 is kept, so the log starts at 20.
-pub async fn trim_counts_floors<L: LogStore + LogRetention>(make: impl AsyncFn(u32) -> L) {
-    let log = make(1).await;
+pub async fn trim_counts_floors<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
+) {
+    let (root, log) = make(1).await;
     let mut lsn = 1;
-    fill(&log, 0, 5, 10, &mut lsn).await;
-    commit(&log, "a", 0, 30).await;
-    commit(&log, "b", 0, 10).await;
-    log.raise_floors(
+    fill(&*log, 0, 5, 10, &mut lsn).await;
+    commit(&*log, "a", 0, 30).await;
+    commit(&*log, "b", 0, 10).await;
+    root.raise_floors(
         "b",
         &[FloorRaise {
             group: "b".into(),
@@ -129,7 +168,7 @@ pub async fn trim_counts_floors<L: LogStore + LogRetention>(make: impl AsyncFn(u
     .await
     .unwrap()
     .expect("no other process holds the limits lock");
-    let trimmed = trim_all(&log, 0).await;
+    let trimmed = trim_all(&*root, 0).await;
     assert!(trimmed.start <= Offset(25), "{trimmed:?}");
     assert!(trimmed.start >= Offset(20), "{trimmed:?}");
     assert_eq!(trimmed.start, Offset(20));
@@ -146,17 +185,19 @@ pub async fn trim_counts_floors<L: LogStore + LogRetention>(make: impl AsyncFn(u
 }
 
 /// A partition no group has joined keeps everything.
-pub async fn trim_with_no_groups_keeps_everything<L: LogStore + LogRetention>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn trim_with_no_groups_keeps_everything<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
 ) {
-    let log = make(1).await;
+    let (root, log) = make(1).await;
     let mut lsn = 1;
-    fill(&log, 0, 4, 3, &mut lsn).await;
-    let trimmed = trim_all(&log, 0).await;
+    fill(&*log, 0, 4, 3, &mut lsn).await;
+    let trimmed = trim_all(&*root, 0).await;
+    let usage = own(&*root, 0).await;
     assert_eq!(
         trimmed,
         Trimmed {
-            partition: 0,
+            namespace: usage.namespace,
+            partition: usage.physical,
             batches: 0,
             entries: 0,
             bytes: 0,
@@ -167,36 +208,48 @@ pub async fn trim_with_no_groups_keeps_everything<L: LogStore + LogRetention>(
 }
 
 /// With `keep = 1h`, nothing appended just now is trimmed, even though every group is past it.
-pub async fn trim_respects_keep<L: LogStore + LogRetention>(make: impl AsyncFn(u32) -> L) {
-    let log = make(1).await;
+pub async fn trim_respects_keep<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
+) {
+    let (root, log) = make(1).await;
     let mut lsn = 1;
-    fill(&log, 0, 4, 3, &mut lsn).await;
-    commit(&log, "a", 0, 12).await;
-    let trimmed = log
-        .trim(0, Duration::from_secs(3600), ALL)
+    fill(&*log, 0, 4, 3, &mut lsn).await;
+    commit(&*log, "a", 0, 12).await;
+    let physical = own(&*root, 0).await.physical;
+    let trimmed = root
+        .trim(physical, Duration::from_secs(3600), ALL, None)
         .await
         .unwrap()
         .unwrap();
     assert_eq!((trimmed.batches, trimmed.start), (0, Offset(0)));
-    assert_eq!(start(&log, 0).await, Offset(0));
+    assert_eq!(start(&*root, 0).await, Offset(0));
     // Without `keep` it all goes.
-    assert_eq!(trim_all(&log, 0).await.start, Offset(12));
+    assert_eq!(trim_all(&*root, 0).await.start, Offset(12));
 }
 
 /// 50 trimmable batches of 2, `max_batches = 20`: 20 are trimmed, and the log starts at the end
 /// of the 20th.
-pub async fn trim_is_bounded_by_max_batches<L: LogStore + LogRetention>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn trim_is_bounded_by_max_batches<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
 ) {
-    let log = make(1).await;
+    let (root, log) = make(1).await;
     let mut lsn = 1;
-    fill(&log, 0, 50, 2, &mut lsn).await;
-    commit(&log, "a", 0, 100).await;
-    let trimmed = log.trim(0, Duration::ZERO, 20).await.unwrap().unwrap();
+    fill(&*log, 0, 50, 2, &mut lsn).await;
+    commit(&*log, "a", 0, 100).await;
+    let physical = own(&*root, 0).await.physical;
+    let trimmed = root
+        .trim(physical, Duration::ZERO, 20, None)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!((trimmed.batches, trimmed.entries), (20, 40));
     assert_eq!(trimmed.start, Offset(40));
-    assert_eq!(start(&log, 0).await, Offset(40));
-    let next = log.trim(0, Duration::ZERO, 20).await.unwrap().unwrap();
+    assert_eq!(start(&*root, 0).await, Offset(40));
+    let next = root
+        .trim(physical, Duration::ZERO, 20, None)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!((next.batches, next.start), (20, Offset(80)));
 }
 
@@ -210,16 +263,18 @@ fn raise(name: &str, partition: u32, to: u64) -> FloorRaise {
 }
 
 /// Raising a floor to 40 then 30 leaves 40; a later raise to 45 starts its record at 40.
-pub async fn floors_only_move_up<L: LogStore + LogRetention>(make: impl AsyncFn(u32) -> L) {
-    let log = make(1).await;
+pub async fn floors_only_move_up<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
+) {
+    let (root, log) = make(1).await;
     let mut lsn = 1;
-    fill(&log, 0, 5, 10, &mut lsn).await;
-    commit(&log, "g", 0, 10).await;
-    log.raise_floors("g", &[raise("g", 0, 40)])
+    fill(&*log, 0, 5, 10, &mut lsn).await;
+    commit(&*log, "g", 0, 10).await;
+    root.raise_floors("g", &[raise("g", 0, 40)])
         .await
         .unwrap()
         .unwrap();
-    let lower = log
+    let lower = root
         .raise_floors("g", &[raise("g", 0, 30)])
         .await
         .unwrap()
@@ -232,7 +287,7 @@ pub async fn floors_only_move_up<L: LogStore + LogRetention>(make: impl AsyncFn(
             reason: LimitKind::Messages
         })
     );
-    let higher = log
+    let higher = root
         .raise_floors("g", &[raise("g", 0, 45)])
         .await
         .unwrap()
@@ -251,16 +306,16 @@ pub async fn floors_only_move_up<L: LogStore + LogRetention>(make: impl AsyncFn(
 
 /// A raise records one `floor_raised` discard from `max(committed, old floor)`; a raise that
 /// does not move the floor records nothing, and neither does one below the committed offset.
-pub async fn raise_records_floor_raised_once<L: LogStore + LogRetention>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn raise_records_floor_raised_once<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
 ) {
-    let log = make(2).await;
+    let (root, log) = make(2).await;
     let mut lsn = 1;
-    fill(&log, 0, 5, 10, &mut lsn).await;
-    fill(&log, 1, 5, 10, &mut lsn).await;
-    commit(&log, "g", 0, 10).await;
-    commit(&log, "g", 1, 35).await;
-    let written = log
+    fill(&*log, 0, 5, 10, &mut lsn).await;
+    fill(&*log, 1, 5, 10, &mut lsn).await;
+    commit(&*log, "g", 0, 10).await;
+    commit(&*log, "g", 1, 35).await;
+    let written = root
         .raise_floors(
             "g",
             &[
@@ -284,6 +339,7 @@ pub async fn raise_records_floor_raised_once<L: LogStore + LogRetention>(
         (d.kind, d.reason),
         (DiscardKind::FloorRaised, LimitKind::Age)
     );
+    assert_eq!(d.namespace, Some(own(&*root, 0).await.namespace));
     assert!(d.at > 0);
     // The raise below the committed offset still set the floor.
     assert_eq!(
@@ -301,35 +357,36 @@ pub async fn raise_records_floor_raised_once<L: LogStore + LogRetention>(
             reason: LimitKind::Age
         })
     );
-    log.raise_floors("g", &[raise("g", 0, 30)])
+    root.raise_floors("g", &[raise("g", 0, 30)])
         .await
         .unwrap()
         .unwrap();
-    let stored = log.discards("g", None, 10).await.unwrap();
+    let stored = root.discards("g", None, 10).await.unwrap();
     assert_eq!(stored.len(), 1, "{stored:?}");
     assert_eq!(stored[0].1, *d);
 }
 
 /// Skips are recorded as given (the store stamps `at`) and listed after the floor raises, in
 /// sequence order, per pipeline, paged by sequence number.
-pub async fn discards_list_by_pipeline_in_order<L: LogStore + LogRetention>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn discards_list_by_pipeline_in_order<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
 ) {
-    let log = make(1).await;
+    let (root, log) = make(1).await;
     let mut lsn = 1;
-    fill(&log, 0, 5, 10, &mut lsn).await;
-    commit(&log, "g", 0, 10).await;
-    commit(&log, "h", 0, 0).await;
-    log.raise_floors("g", &[raise("g", 0, 40)])
+    fill(&*log, 0, 5, 10, &mut lsn).await;
+    commit(&*log, "g", 0, 10).await;
+    commit(&*log, "h", 0, 0).await;
+    root.raise_floors("g", &[raise("g", 0, 40)])
         .await
         .unwrap()
         .unwrap();
-    log.raise_floors("h", &[raise("h", 0, 20)])
+    root.raise_floors("h", &[raise("h", 0, 20)])
         .await
         .unwrap()
         .unwrap();
     let skip = Discard {
         pipeline: "g".into(),
+        namespace: None,
         partition: 0,
         from: Offset(10),
         to: Offset(40),
@@ -338,39 +395,44 @@ pub async fn discards_list_by_pipeline_in_order<L: LogStore + LogRetention>(
         reason: LimitKind::Messages,
         at: 0,
     };
-    log.record_skip(&skip, None).await.unwrap();
-    let all = log.discards("g", None, 10).await.unwrap();
+    root.record_skip(&skip, None).await.unwrap();
+    let all = root.discards("g", None, 10).await.unwrap();
     assert_eq!(all.len(), 2);
     assert!(all[0].0 < all[1].0);
     assert_eq!(all[0].1.kind, DiscardKind::FloorRaised);
+    // A skip that names no namespace records the group's.
     assert_eq!(
         all[1].1,
         Discard {
             at: all[1].1.at,
+            namespace: Some(own(&*root, 0).await.namespace),
             ..skip
         }
     );
     assert!(all[1].1.at > 0);
-    let page = log.discards("g", Some(all[0].0), 10).await.unwrap();
+    let page = root.discards("g", Some(all[0].0), 10).await.unwrap();
     assert_eq!(page, all[1..].to_vec());
-    assert_eq!(log.discards("g", None, 1).await.unwrap(), all[..1].to_vec());
+    assert_eq!(
+        root.discards("g", None, 1).await.unwrap(),
+        all[..1].to_vec()
+    );
     assert!(
-        log.discards("g", Some(all[1].0), 10)
+        root.discards("g", Some(all[1].0), 10)
             .await
             .unwrap()
             .is_empty()
     );
-    let h = log.discards("h", None, 10).await.unwrap();
+    let h = root.discards("h", None, 10).await.unwrap();
     assert_eq!((h.len(), h[0].1.to), (1, Offset(20)));
-    assert!(log.discards("none", None, 10).await.unwrap().is_empty());
+    assert!(root.discards("none", None, 10).await.unwrap().is_empty());
 }
 
 /// Batches of 1, 2 and 3 changes; a group committed inside the middle one reports the bytes of
 /// the last two and the middle one's append time; the partition reports all three.
-pub async fn usage_reports_bytes_entries_and_age<L: LogStore + LogRetention>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn usage_reports_bytes_entries_and_age<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
 ) {
-    let log = make(2).await;
+    let (root, log) = make(2).await;
     let mut lsn = 1;
     let batches: Vec<Vec<Change>> = (1..=3).map(|n| batch(n, &mut lsn)).collect();
     let sizes: Vec<u64> = batches
@@ -380,9 +442,10 @@ pub async fn usage_reports_bytes_entries_and_age<L: LogStore + LogRetention>(
     for b in &batches {
         log.append(&writer(), 0, b.clone()).await.unwrap();
     }
-    commit(&log, "g", 0, 2).await;
-    commit(&log, "done", 0, 6).await;
-    let spans = log.oldest_batches(0, Offset(0), 10).await.unwrap();
+    commit(&*log, "g", 0, 2).await;
+    commit(&*log, "done", 0, 6).await;
+    let ns = own(&*root, 0).await.namespace;
+    let spans = root.oldest_batches(&ns, 0, Offset(0), 10).await.unwrap();
     assert_eq!(
         spans
             .iter()
@@ -392,24 +455,29 @@ pub async fn usage_reports_bytes_entries_and_age<L: LogStore + LogRetention>(
     );
     // From inside a batch, from its start, and bounded by `limit`.
     assert_eq!(
-        log.oldest_batches(0, Offset(2), 10).await.unwrap(),
+        root.oldest_batches(&ns, 0, Offset(2), 10).await.unwrap(),
         spans[1..]
     );
     assert_eq!(
-        log.oldest_batches(0, Offset(3), 1).await.unwrap(),
+        root.oldest_batches(&ns, 0, Offset(3), 1).await.unwrap(),
         spans[2..]
     );
     assert!(
-        log.oldest_batches(0, Offset(6), 10)
+        root.oldest_batches(&ns, 0, Offset(6), 10)
             .await
             .unwrap()
             .is_empty()
     );
 
-    let usage = log.usage().await.unwrap();
+    let usage = root.usage().await.unwrap();
     assert!(usage.now >= spans[2].created_at, "{usage:?}");
-    assert_eq!(usage.partitions.len(), 2);
-    let p0 = &usage.partitions[0];
+    let mine: Vec<&PartitionUsage> = usage
+        .partitions
+        .iter()
+        .filter(|p| p.namespace == ns)
+        .collect();
+    assert_eq!(mine.len(), 2);
+    let p0 = mine[0];
     assert_eq!(
         (p0.partition, p0.start, p0.end, p0.bytes, p0.oldest),
         (
@@ -420,7 +488,8 @@ pub async fn usage_reports_bytes_entries_and_age<L: LogStore + LogRetention>(
             Some(spans[0].created_at)
         )
     );
-    let p1 = &usage.partitions[1];
+    let p1 = mine[1];
+    assert_eq!(p1.partition, 1);
     assert_eq!(
         (p1.start, p1.end, p1.bytes, p1.oldest),
         (Offset(0), Offset(0), 0, None)
@@ -444,55 +513,56 @@ pub async fn usage_reports_bytes_entries_and_age<L: LogStore + LogRetention>(
     );
     assert_eq!((g.entries, g.bytes), (4, sizes[1] + sizes[2]));
     assert_eq!(g.oldest, Some(spans[1].created_at));
+    assert_eq!((g.namespace.as_deref(), g.shared_entries), (Some(&*ns), 0));
 
     // A floor at a batch boundary counts from that batch.
-    log.raise_floors("g", &[raise("g", 0, 3)])
+    root.raise_floors("g", &[raise("g", 0, 3)])
         .await
         .unwrap()
         .unwrap();
-    let usage = log.usage().await.unwrap();
+    let usage = root.usage().await.unwrap();
     let g = &usage.groups[1];
     assert_eq!(g.floor, Some(Offset(3)));
     assert_eq!((g.entries, g.bytes), (3, sizes[2]));
     assert_eq!(g.oldest, Some(spans[2].created_at));
     // After a trim the partition counts only what is retained.
-    trim_all(&log, 0).await;
-    let p0 = &log.usage().await.unwrap().partitions[0];
+    trim_all(&*root, 0).await;
+    let p0 = own(&*root, 0).await;
     assert_eq!((p0.start, p0.bytes), (Offset(3), sizes[2]));
     assert_eq!(p0.oldest, Some(spans[2].created_at));
 }
 
 /// Forgetting a group releases what it held: it has no committed offset or floor any more, and
 /// the next trim deletes what only it needed.
-pub async fn forget_group_releases_retention<L: LogStore + LogRetention>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn forget_group_releases_retention<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
 ) {
-    let log = make(2).await;
+    let (root, log) = make(2).await;
     let mut lsn = 1;
-    fill(&log, 0, 4, 5, &mut lsn).await;
-    fill(&log, 1, 4, 5, &mut lsn).await;
-    commit(&log, "a", 0, 20).await;
-    commit(&log, "a", 1, 20).await;
-    commit(&log, "old", 0, 5).await;
-    commit(&log, "old", 1, 0).await;
-    log.raise_floors("old", &[raise("old", 0, 10)])
+    fill(&*log, 0, 4, 5, &mut lsn).await;
+    fill(&*log, 1, 4, 5, &mut lsn).await;
+    commit(&*log, "a", 0, 20).await;
+    commit(&*log, "a", 1, 20).await;
+    commit(&*log, "old", 0, 5).await;
+    commit(&*log, "old", 1, 0).await;
+    root.raise_floors("old", &[raise("old", 0, 10)])
         .await
         .unwrap()
         .unwrap();
-    log.mark_orphans(&BTreeSet::from(["old".to_owned()]), &BTreeSet::new())
+    root.mark_orphans(&BTreeSet::from(["old".to_owned()]), &BTreeSet::new())
         .await
         .unwrap();
-    assert_eq!(trim_all(&log, 0).await.start, Offset(10));
-    assert_eq!(trim_all(&log, 1).await.start, Offset(0));
+    assert_eq!(trim_all(&*root, 0).await.start, Offset(10));
+    assert_eq!(trim_all(&*root, 1).await.start, Offset(0));
 
-    assert_eq!(log.forget_group("old", ForgetBy::Grace).await.unwrap(), 2);
+    assert_eq!(root.forget_group("old", ForgetBy::Grace).await.unwrap(), 2);
     for p in 0..2 {
         assert_eq!(log.committed(&group("old"), p).await.unwrap(), None);
         assert_eq!(log.floor(&group("old"), p).await.unwrap(), None);
-        assert_eq!(trim_all(&log, p).await.start, Offset(20));
+        assert_eq!(trim_all(&*root, p).await.start, Offset(20));
     }
     assert!(
-        log.usage()
+        root.usage()
             .await
             .unwrap()
             .groups
@@ -500,30 +570,33 @@ pub async fn forget_group_releases_retention<L: LogStore + LogRetention>(
             .all(|g| g.group == "a")
     );
     // Its orphan record went too: marking it again starts a new grace period.
-    let before = log.usage().await.unwrap().now;
-    let marked = log
+    let before = root.usage().await.unwrap().now;
+    let marked = root
         .mark_orphans(&BTreeSet::from(["old".to_owned()]), &BTreeSet::new())
         .await
         .unwrap();
     assert!(marked[0].1 >= before, "{marked:?} before {before}");
     // Forgetting an unknown group forgets nothing.
-    assert_eq!(log.forget_group("never", ForgetBy::Grace).await.unwrap(), 0);
+    assert_eq!(
+        root.forget_group("never", ForgetBy::Grace).await.unwrap(),
+        0
+    );
 }
 
 /// Each forget writes one audit row: the actor, `log.forget_group`, `pipeline:<id>`, a fresh
 /// request id, `127.0.0.1`, `ok`, and the entries and bytes the group held.
-pub async fn forget_group_writes_one_audit_row<L: LogStore + LogRetention>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn forget_group_writes_one_audit_row<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
     audit: impl AsyncFn(&L) -> Vec<AuditEvent>,
 ) {
-    let log = make(2).await;
+    let (root, log) = make(2).await;
     let mut lsn = 1;
-    fill(&log, 0, 3, 4, &mut lsn).await;
-    fill(&log, 1, 2, 4, &mut lsn).await;
-    commit(&log, "p1", 0, 4).await;
-    commit(&log, "p1", 1, 8).await;
-    commit(&log, "p2", 0, 0).await;
-    let usage = log.usage().await.unwrap();
+    fill(&*log, 0, 3, 4, &mut lsn).await;
+    fill(&*log, 1, 2, 4, &mut lsn).await;
+    commit(&*log, "p1", 0, 4).await;
+    commit(&*log, "p1", 1, 8).await;
+    commit(&*log, "p2", 0, 0).await;
+    let usage = root.usage().await.unwrap();
     let held = |name: &str| {
         usage
             .groups
@@ -536,7 +609,7 @@ pub async fn forget_group_writes_one_audit_row<L: LogStore + LogRetention>(
     assert!(bytes > 0);
 
     assert_eq!(
-        log.forget_group(
+        root.forget_group(
             "p1",
             ForgetBy::Cli {
                 actor: "alice".into()
@@ -546,7 +619,7 @@ pub async fn forget_group_writes_one_audit_row<L: LogStore + LogRetention>(
         .unwrap(),
         2
     );
-    let rows = audit(&log).await;
+    let rows = audit(&root).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     let row = &rows[0];
     assert_eq!(
@@ -567,8 +640,8 @@ pub async fn forget_group_writes_one_audit_row<L: LogStore + LogRetention>(
     uuid::Uuid::parse_str(&row.request_id).expect("request_id is a uuid");
 
     let (entries, bytes) = held("p2");
-    log.forget_group("p2", ForgetBy::Grace).await.unwrap();
-    let rows = audit(&log).await;
+    root.forget_group("p2", ForgetBy::Grace).await.unwrap();
+    let rows = audit(&root).await;
     assert_eq!(rows.len(), 2, "{rows:?}");
     let row = rows.iter().find(|r| r.resource == "pipeline:p2").unwrap();
     assert_eq!(
@@ -582,8 +655,8 @@ pub async fn forget_group_writes_one_audit_row<L: LogStore + LogRetention>(
     assert_ne!(rows[0].request_id, rows[1].request_id);
 
     // Another janitor forgetting the same group after its grace finds nothing and audits nothing.
-    assert_eq!(log.forget_group("p2", ForgetBy::Grace).await.unwrap(), 0);
-    assert_eq!(audit(&log).await.len(), 2);
+    assert_eq!(root.forget_group("p2", ForgetBy::Grace).await.unwrap(), 0);
+    assert_eq!(audit(&root).await.len(), 2);
 }
 
 fn names(names: &[&str]) -> BTreeSet<String> {
@@ -591,18 +664,18 @@ fn names(names: &[&str]) -> BTreeSet<String> {
 }
 
 /// A second mark does not move an orphan's first sighting.
-pub async fn mark_orphans_keeps_first_seen<L: LogStore + LogRetention>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn mark_orphans_keeps_first_seen<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
 ) {
-    let log = make(1).await;
-    let first = log
+    let (root, _view) = make(1).await;
+    let first = root
         .mark_orphans(&names(&["o1"]), &names(&[]))
         .await
         .unwrap();
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].0, "o1");
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let second = log
+    let second = root
         .mark_orphans(&names(&["o1", "o2"]), &names(&["c"]))
         .await
         .unwrap();
@@ -611,7 +684,7 @@ pub async fn mark_orphans_keeps_first_seen<L: LogStore + LogRetention>(
     assert_eq!(second[1].0, "o2");
     assert!(second[1].1 > first[0].1, "{second:?}");
     assert!(
-        log.mark_orphans(&names(&[]), &names(&[]))
+        root.mark_orphans(&names(&[]), &names(&[]))
             .await
             .unwrap()
             .is_empty()
@@ -619,21 +692,21 @@ pub async fn mark_orphans_keeps_first_seen<L: LogStore + LogRetention>(
 }
 
 /// A group seen configured again loses its orphan record, so its grace starts over.
-pub async fn mark_orphans_clears_configured_groups<L: LogStore + LogRetention>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn mark_orphans_clears_configured_groups<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
 ) {
-    let log = make(1).await;
-    let first = log
+    let (root, _view) = make(1).await;
+    let first = root
         .mark_orphans(&names(&["o1", "o2"]), &names(&[]))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let only_o2 = log
+    let only_o2 = root
         .mark_orphans(&names(&["o2"]), &names(&["o1"]))
         .await
         .unwrap();
     assert_eq!(only_o2, vec![first[1].clone()]);
-    let again = log
+    let again = root
         .mark_orphans(&names(&["o1"]), &names(&[]))
         .await
         .unwrap();
@@ -642,52 +715,53 @@ pub async fn mark_orphans_clears_configured_groups<L: LogStore + LogRetention>(
 
 /// A group with no commits since it joined (a paused pipeline) holds everything after its
 /// offset, however far the others are.
-pub async fn paused_group_holds_retention<L: LogStore + LogRetention>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn paused_group_holds_retention<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
 ) {
-    let log = make(1).await;
+    let (root, log) = make(1).await;
     let mut lsn = 1;
-    fill(&log, 0, 2, 5, &mut lsn).await;
+    fill(&*log, 0, 2, 5, &mut lsn).await;
     let paused = group("paused");
     assert_eq!(log.join(&paused, &consumer(), 0).await.unwrap(), Offset(0));
-    fill(&log, 0, 4, 5, &mut lsn).await;
-    commit(&log, "busy", 0, 30).await;
-    assert_eq!(trim_all(&log, 0).await.batches, 0);
+    fill(&*log, 0, 4, 5, &mut lsn).await;
+    commit(&*log, "busy", 0, 30).await;
+    assert_eq!(trim_all(&*root, 0).await.batches, 0);
     assert_eq!(log.read(0, Offset(0), 100).await.unwrap().len(), 30);
 }
 
 /// The read-only views the API serves: orphans are listed without being marked, a pipeline's
 /// skipped entries add up (a floor raise does not count), and the physical size is not smaller
 /// than the payload it holds.
-pub async fn read_only_views_report_orphans_skips_and_size<L: LogStore + LogRetention>(
-    make: impl AsyncFn(u32) -> L,
+pub async fn read_only_views_report_orphans_skips_and_size<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
 ) {
-    let log = make(1).await;
-    assert!(log.orphans().await.unwrap().is_empty());
-    let marked = log
+    let (root, log) = make(1).await;
+    assert!(root.orphans().await.unwrap().is_empty());
+    let marked = root
         .mark_orphans(&names(&["o2", "o1"]), &names(&[]))
         .await
         .unwrap();
-    assert_eq!(log.orphans().await.unwrap(), marked, "by group, as marked");
+    assert_eq!(root.orphans().await.unwrap(), marked, "by group, as marked");
     assert_eq!(marked[0].0, "o1");
 
-    assert_eq!(log.discarded_entries("g").await.unwrap(), 0);
+    assert_eq!(root.discarded_entries("g").await.unwrap(), 0);
     let mut lsn = 1;
-    fill(&log, 0, 5, 10, &mut lsn).await;
-    commit(&log, "g", 0, 0).await;
-    log.raise_floors("g", &[raise("g", 0, 20)])
+    fill(&*log, 0, 5, 10, &mut lsn).await;
+    commit(&*log, "g", 0, 0).await;
+    root.raise_floors("g", &[raise("g", 0, 20)])
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        log.discarded_entries("g").await.unwrap(),
+        root.discarded_entries("g").await.unwrap(),
         0,
         "a raise is not a skip"
     );
     for (from, to) in [(0, 20), (20, 25)] {
-        log.record_skip(
+        root.record_skip(
             &Discard {
                 pipeline: "g".into(),
+                namespace: None,
                 partition: 0,
                 from: Offset(from),
                 to: Offset(to),
@@ -701,10 +775,10 @@ pub async fn read_only_views_report_orphans_skips_and_size<L: LogStore + LogRete
         .await
         .unwrap();
     }
-    assert_eq!(log.discarded_entries("g").await.unwrap(), 25);
-    assert_eq!(log.discarded_entries("other").await.unwrap(), 0);
+    assert_eq!(root.discarded_entries("g").await.unwrap(), 25);
+    assert_eq!(root.discarded_entries("other").await.unwrap(), 0);
 
-    let payload: u64 = log
+    let payload: u64 = root
         .usage()
         .await
         .unwrap()
@@ -713,22 +787,24 @@ pub async fn read_only_views_report_orphans_skips_and_size<L: LogStore + LogRete
         .map(|p| p.bytes)
         .sum();
     assert!(payload > 0);
-    assert!(log.physical_bytes().await.unwrap() >= payload);
+    assert!(root.physical_bytes().await.unwrap() >= payload);
 }
 
 /// Vacuuming is allowed wherever retention runs (stores with nothing to vacuum say `true`).
-pub async fn vacuum_succeeds<L: LogRetention>(make: impl AsyncFn(u32) -> L) {
-    let log = make(1).await;
-    assert!(log.vacuum().await.unwrap());
+pub async fn vacuum_succeeds<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
+) {
+    let (root, _view) = make(1).await;
+    assert!(root.vacuum().await.unwrap());
 }
 
-/// Run every check that needs no backend view against fresh stores built by
-/// `make(partitions).await`.
 /// `record_skip` is owner-fenced: under a fence whose epoch is below the one recorded for its
 /// partition (here by a claim) it is `ConsumerFenced` and records nothing; the current owner's
 /// fence, a fence of another partition and no fence all record.
-pub async fn record_skip_is_owner_fenced<L: LogStore + LogRetention>(make: impl AsyncFn(u32) -> L) {
-    let log = make(2).await;
+pub async fn record_skip_is_owner_fenced<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
+) {
+    let (root, log) = make(2).await;
     let mut lsn = 1;
     log.append(&writer(), 0, batch(10, &mut lsn)).await.unwrap();
     let g = group("g");
@@ -739,6 +815,7 @@ pub async fn record_skip_is_owner_fenced<L: LogStore + LogRetention>(make: impl 
     log.claim(&g, &lease, 0).await.unwrap();
     let skip = |partition| Discard {
         pipeline: "g".into(),
+        namespace: None,
         partition,
         from: Offset(0),
         to: Offset(4),
@@ -752,7 +829,7 @@ pub async fn record_skip_is_owner_fenced<L: LogStore + LogRetention>(make: impl 
         partition,
         epoch,
     };
-    match log.record_skip(&skip(0), Some(&fence(0, 5))).await {
+    match root.record_skip(&skip(0), Some(&fence(0, 5))).await {
         Err(LogError::ConsumerFenced {
             group,
             partition: 0,
@@ -762,14 +839,20 @@ pub async fn record_skip_is_owner_fenced<L: LogStore + LogRetention>(make: impl 
         }) => assert_eq!(group, "g"),
         other => panic!("expected ConsumerFenced, got {other:?}"),
     }
-    assert!(log.discards("g", None, 10).await.unwrap().is_empty());
-    log.record_skip(&skip(0), Some(&fence(0, 6))).await.unwrap();
-    log.record_skip(&skip(1), Some(&fence(1, 5))).await.unwrap();
-    log.record_skip(&skip(0), None).await.unwrap();
-    assert_eq!(log.discards("g", None, 10).await.unwrap().len(), 3);
+    assert!(root.discards("g", None, 10).await.unwrap().is_empty());
+    root.record_skip(&skip(0), Some(&fence(0, 6)))
+        .await
+        .unwrap();
+    root.record_skip(&skip(1), Some(&fence(1, 5)))
+        .await
+        .unwrap();
+    root.record_skip(&skip(0), None).await.unwrap();
+    assert_eq!(root.discards("g", None, 10).await.unwrap().len(), 3);
 }
 
-pub async fn run_all<L: LogStore + LogRetention>(make: impl AsyncFn(u32) -> L) {
+/// Run every check that needs no backend view against fresh stores built by
+/// `make(partitions).await`.
+pub async fn run_all<L: LogRetention>(make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>)) {
     trim_keeps_everything_a_group_needs(&make).await;
     trim_counts_floors(&make).await;
     trim_with_no_groups_keeps_everything(&make).await;
@@ -786,4 +869,368 @@ pub async fn run_all<L: LogStore + LogRetention>(make: impl AsyncFn(u32) -> L) {
     vacuum_succeeds(&make).await;
     read_only_views_report_orphans_skips_and_size(&make).await;
     record_skip_is_owner_fenced(&make).await;
+}
+
+fn reader(source: &str) -> WriterLease {
+    WriterLease {
+        writer: format!("reader:{source}"),
+        epoch: 1,
+    }
+}
+
+/// `n` changes of `source` at positions after every earlier call's.
+fn batch_of(source: &str, n: u64, lsn: &mut u64) -> Vec<Change> {
+    let changes = (0..n)
+        .map(|i| change(source, *lsn + i, (*lsn + i) as i64))
+        .collect();
+    *lsn += n;
+    changes
+}
+
+/// The view of namespace `id`.
+async fn open<L: LogNamespaces>(root: &L, id: &str) -> Arc<dyn LogStore> {
+    root.open(&SourceId::from(id)).await.unwrap()
+}
+
+/// The physical partition of namespace `id`'s logical partition `i`.
+async fn physical_of<L: LogNamespaces>(root: &L, id: &str, i: u32) -> u32 {
+    root.namespaces()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|ns| ns.id == id)
+        .expect("the namespace exists")
+        .physical(i)
+}
+
+/// The usage of physical partition `physical`.
+async fn physical_usage<L: LogRetention>(root: &L, physical: u32) -> PartitionUsage {
+    root.usage()
+        .await
+        .unwrap()
+        .partitions
+        .into_iter()
+        .find(|p| p.physical == physical)
+        .expect("listed")
+}
+
+/// Group `ga` reads `a` at 10, `gb` reads `b` at 0: `a`'s partition trims to 10 and `b`'s keeps
+/// everything, each bounded by its own namespace's groups only.
+pub async fn namespace_trim_is_bounded_by_its_own_groups<L: LogRetention + LogNamespaces>(
+    make: impl AsyncFn(u32, Vec<(u32, Change)>) -> Arc<L>,
+) {
+    let root = make(1, Vec::new()).await;
+    let (a, b) = (open(&*root, "a").await, open(&*root, "b").await);
+    let mut lsn = 1;
+    for _ in 0..4 {
+        a.append(&reader("a"), 0, batch_of("a", 5, &mut lsn))
+            .await
+            .unwrap();
+        b.append(&reader("b"), 0, batch_of("b", 5, &mut lsn))
+            .await
+            .unwrap();
+    }
+    commit(&*a, "ga", 0, 10).await;
+    assert_eq!(
+        b.join(&group("gb"), &consumer(), 0).await.unwrap(),
+        Offset(0)
+    );
+    let (pa, pb) = (
+        physical_of(&*root, "a", 0).await,
+        physical_of(&*root, "b", 0).await,
+    );
+    let trimmed = trim_physical(&*root, pa, None).await;
+    assert_eq!(
+        (
+            trimmed.namespace.as_str(),
+            trimmed.partition,
+            trimmed.batches,
+            trimmed.entries,
+            trimmed.start
+        ),
+        ("a", pa, 2, 10, Offset(10))
+    );
+    let trimmed = trim_physical(&*root, pb, None).await;
+    assert_eq!(
+        (trimmed.namespace.as_str(), trimmed.batches, trimmed.start),
+        ("b", 0, Offset(0))
+    );
+    assert_eq!(b.read(0, Offset(0), 100).await.unwrap().len(), 20);
+    // Usage names each partition's and each group's namespace.
+    let usage = root.usage().await.unwrap();
+    let a0 = physical_usage(&*root, pa).await;
+    assert_eq!(
+        (a0.namespace.as_str(), a0.partition, a0.start, a0.end),
+        ("a", 0, Offset(10), Offset(20))
+    );
+    let ga = usage.groups.iter().find(|g| g.group == "ga").unwrap();
+    assert_eq!(
+        (ga.namespace.as_deref(), ga.entries, ga.shared_entries),
+        (Some("a"), 10, 0)
+    );
+    let gb = usage.groups.iter().find(|g| g.group == "gb").unwrap();
+    assert_eq!((gb.namespace.as_deref(), gb.entries), (Some("b"), 20));
+}
+
+/// Shared partition 0 holds entries of `a` and `b` (`E_0 = 4`); `ga` is past `E_0` and `gb` at
+/// 1: the shared partition trims only to 1, and to empty once `gb` reaches `E_0`.
+pub async fn shared_trim_waits_for_every_group<L: LogRetention + LogNamespaces>(
+    make: impl AsyncFn(u32, Vec<(u32, Change)>) -> Arc<L>,
+) {
+    let shared = vec![
+        (0, change("a", 1, 1)),
+        (0, change("b", 1, 1)),
+        (0, change("a", 2, 2)),
+        (0, change("b", 2, 2)),
+    ];
+    let root = make(1, shared).await;
+    let (a, b) = (open(&*root, "a").await, open(&*root, "b").await);
+    assert_eq!(a.shared_end(0).await.unwrap(), Offset(4));
+    let mut lsn = 10;
+    a.append(&reader("a"), 0, batch_of("a", 2, &mut lsn))
+        .await
+        .unwrap();
+    commit(&*a, "ga", 0, 6).await;
+    commit(&*b, "gb", 0, 1).await;
+    let trimmed = trim_physical(&*root, 0, None).await;
+    assert_eq!(
+        (
+            trimmed.namespace.as_str(),
+            trimmed.partition,
+            trimmed.entries,
+            trimmed.start
+        ),
+        (SHARED_NAMESPACE, 0, 1, Offset(1))
+    );
+    // `a`'s own partition is bounded by `ga` only.
+    let pa = physical_of(&*root, "a", 0).await;
+    assert_eq!(trim_physical(&*root, pa, None).await.start, Offset(6));
+    b.commit(&group("gb"), &consumer(), 0, Offset(4))
+        .await
+        .unwrap();
+    let trimmed = trim_physical(&*root, 0, None).await;
+    assert_eq!((trimmed.entries, trimmed.start), (3, Offset(4)));
+    let shared = physical_usage(&*root, 0).await;
+    assert_eq!(
+        (shared.start, shared.end, shared.bytes, shared.oldest),
+        (Offset(4), Offset(4), 0, None)
+    );
+}
+
+/// A row with no namespace (written before namespaces, its pipeline not joined since) at `E_0`
+/// holds `a`'s and `b`'s partition 0 at their starts; forgotten, it holds nothing. `unadopt`
+/// clears the namespace of a group's row in a partition.
+pub async fn unadopted_group_holds_every_namespace<L: LogRetention + LogNamespaces>(
+    make: impl AsyncFn(u32, Vec<(u32, Change)>) -> Arc<L>,
+    unadopt: impl AsyncFn(&L, &str, u32),
+) {
+    let root = make(1, vec![(0, change("a", 1, 1)), (0, change("b", 1, 1))]).await;
+    let (a, b) = (open(&*root, "a").await, open(&*root, "b").await);
+    let mut lsn = 10;
+    a.append(&reader("a"), 0, batch_of("a", 2, &mut lsn))
+        .await
+        .unwrap();
+    b.append(&reader("b"), 0, batch_of("b", 2, &mut lsn))
+        .await
+        .unwrap();
+    commit(&*a, "ga", 0, 4).await;
+    commit(&*b, "gb", 0, 4).await;
+    commit(&*a, "old", 0, 2).await;
+    unadopt(&*root, "old", 0).await;
+    let usage = root.usage().await.unwrap();
+    let old = usage.groups.iter().find(|g| g.group == "old").unwrap();
+    assert_eq!(
+        (old.namespace.as_deref(), old.entries, old.shared_entries),
+        (None, 0, 0)
+    );
+    let (pa, pb) = (
+        physical_of(&*root, "a", 0).await,
+        physical_of(&*root, "b", 0).await,
+    );
+    for p in [pa, pb] {
+        let trimmed = trim_physical(&*root, p, None).await;
+        assert_eq!((trimmed.batches, trimmed.start), (0, Offset(2)), "{p}");
+    }
+    // The shared range is below every group's position.
+    assert_eq!(trim_physical(&*root, 0, None).await.start, Offset(2));
+    root.forget_group("old", ForgetBy::Grace).await.unwrap();
+    for p in [pa, pb] {
+        assert_eq!(trim_physical(&*root, p, None).await.start, Offset(4), "{p}");
+    }
+}
+
+/// A row written before namespaces and still below `E_0` (its pipeline has not joined since)
+/// holds the shared partition at its offset and every namespace's partition at its log start
+/// (decision N6); its backlog is measured in the shared range. Forgetting it releases both.
+pub async fn unadopted_group_below_the_shared_end_holds_it<L: LogRetention + LogNamespaces>(
+    make: impl AsyncFn(u32, Vec<(u32, Change)>) -> Arc<L>,
+    unadopt: impl AsyncFn(&L, &str, u32),
+) {
+    // E_0 = 3, one batch per entry.
+    let root = make(
+        1,
+        vec![
+            (0, change("a", 1, 1)),
+            (0, change("b", 1, 1)),
+            (0, change("a", 2, 2)),
+        ],
+    )
+    .await;
+    let (a, b) = (open(&*root, "a").await, open(&*root, "b").await);
+    let mut lsn = 10;
+    a.append(&reader("a"), 0, batch_of("a", 2, &mut lsn))
+        .await
+        .unwrap();
+    b.append(&reader("b"), 0, batch_of("b", 2, &mut lsn))
+        .await
+        .unwrap();
+    commit(&*a, "ga", 0, 5).await;
+    commit(&*b, "gb", 0, 5).await;
+    commit(&*a, "old", 0, 1).await;
+    unadopt(&*root, "old", 0).await;
+    let usage = root.usage().await.unwrap();
+    let old = usage.groups.iter().find(|g| g.group == "old").unwrap();
+    assert_eq!(
+        (old.namespace.as_deref(), old.entries, old.shared_entries),
+        (None, 2, 2)
+    );
+    // The shared partition: only the batch below `old`'s offset goes.
+    let trimmed = trim_physical(&*root, 0, None).await;
+    assert_eq!((trimmed.batches, trimmed.start), (1, Offset(1)));
+    let (pa, pb) = (
+        physical_of(&*root, "a", 0).await,
+        physical_of(&*root, "b", 0).await,
+    );
+    for p in [pa, pb] {
+        let trimmed = trim_physical(&*root, p, None).await;
+        assert_eq!((trimmed.batches, trimmed.start), (0, Offset(3)), "{p}");
+    }
+    root.forget_group("old", ForgetBy::Grace).await.unwrap();
+    assert_eq!(trim_physical(&*root, 0, None).await.start, Offset(3));
+    for p in [pa, pb] {
+        assert_eq!(trim_physical(&*root, p, None).await.start, Offset(5), "{p}");
+    }
+}
+
+/// No group reads `c` (one reads `a`): a trim with no `unconsumed_to` keeps everything, one with
+/// `Some(o)` deletes the whole batches up to `o`; once a group reads `c`, it bounds the trim.
+pub async fn unconsumed_namespace_trims_to_the_given_bound<L: LogRetention + LogNamespaces>(
+    make: impl AsyncFn(u32, Vec<(u32, Change)>) -> Arc<L>,
+) {
+    let root = make(1, Vec::new()).await;
+    let (a, c) = (open(&*root, "a").await, open(&*root, "c").await);
+    let mut lsn = 1;
+    a.append(&reader("a"), 0, batch_of("a", 2, &mut lsn))
+        .await
+        .unwrap();
+    commit(&*a, "ga", 0, 0).await;
+    for _ in 0..3 {
+        c.append(&reader("c"), 0, batch_of("c", 2, &mut lsn))
+            .await
+            .unwrap();
+    }
+    let pc = physical_of(&*root, "c", 0).await;
+    let trimmed = trim_physical(&*root, pc, None).await;
+    assert_eq!((trimmed.batches, trimmed.start), (0, Offset(0)));
+    let trimmed = trim_physical(&*root, pc, Some(Offset(3))).await;
+    assert_eq!(
+        (
+            trimmed.namespace.as_str(),
+            trimmed.batches,
+            trimmed.entries,
+            trimmed.start
+        ),
+        ("c", 1, 2, Offset(2))
+    );
+    let gc = group("gc");
+    assert_eq!(c.join(&gc, &consumer(), 0).await.unwrap(), Offset(2));
+    let trimmed = trim_physical(&*root, pc, Some(Offset(6))).await;
+    assert_eq!((trimmed.batches, trimmed.start), (0, Offset(2)));
+}
+
+/// A group at 1 with `E_0 = 3` and two entries of its namespace after it: 4 entries, 2 of them
+/// shared; its bytes and age count from the shared batch holding 1.
+pub async fn usage_splits_the_shared_remainder<L: LogRetention + LogNamespaces>(
+    make: impl AsyncFn(u32, Vec<(u32, Change)>) -> Arc<L>,
+) {
+    let shared: Vec<(u32, Change)> = (1..=3)
+        .map(|lsn| (0, change("a", lsn, lsn as i64)))
+        .collect();
+    let mut sizes: Vec<u64> = shared
+        .iter()
+        .map(|(_, c)| serde_json::to_vec(&vec![c.clone()]).unwrap().len() as u64)
+        .collect();
+    let root = make(1, shared).await;
+    let a = open(&*root, "a").await;
+    let mut lsn = 10;
+    let own = batch_of("a", 2, &mut lsn);
+    sizes.push(serde_json::to_vec(&own).unwrap().len() as u64);
+    a.append(&reader("a"), 0, own).await.unwrap();
+    commit(&*a, "g", 0, 1).await;
+
+    let spans = root.oldest_batches("a", 0, Offset(1), 10).await.unwrap();
+    assert_eq!(
+        spans
+            .iter()
+            .map(|s| (s.start.0, s.end.0, s.bytes))
+            .collect::<Vec<_>>(),
+        vec![(1, 2, sizes[1]), (2, 3, sizes[2]), (3, 5, sizes[3])]
+    );
+    let in_shared = root
+        .oldest_batches(SHARED_NAMESPACE, 0, Offset(0), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        in_shared.iter().map(|s| s.end.0).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    assert_eq!(spans[0], in_shared[1]);
+
+    let usage = root.usage().await.unwrap();
+    let g = usage.groups.iter().find(|g| g.group == "g").unwrap();
+    assert_eq!(
+        (g.namespace.as_deref(), g.entries, g.shared_entries),
+        (Some("a"), 4, 2)
+    );
+    assert_eq!(g.bytes, sizes[1] + sizes[2] + sizes[3]);
+    assert_eq!(g.oldest, Some(in_shared[1].created_at));
+    let pa = physical_of(&*root, "a", 0).await;
+    let a0 = physical_usage(&*root, pa).await;
+    assert_eq!(
+        (
+            a0.namespace.as_str(),
+            a0.partition,
+            a0.start,
+            a0.end,
+            a0.bytes
+        ),
+        ("a", 0, Offset(3), Offset(5), sizes[3])
+    );
+    let s0 = physical_usage(&*root, 0).await;
+    assert_eq!(
+        (s0.namespace.as_str(), s0.partition, s0.start, s0.end),
+        (SHARED_NAMESPACE, 0, Offset(0), Offset(3))
+    );
+
+    // Past `E_0`, nothing is shared.
+    a.commit(&group("g"), &consumer(), 0, Offset(4))
+        .await
+        .unwrap();
+    let usage = root.usage().await.unwrap();
+    let g = usage.groups.iter().find(|g| g.group == "g").unwrap();
+    assert_eq!((g.entries, g.shared_entries, g.bytes), (1, 0, sizes[3]));
+    assert_eq!(g.oldest, Some(spans[2].created_at));
+}
+
+/// Run every check of retention across namespaces.
+pub async fn run_namespaces<L: LogRetention + LogNamespaces>(
+    make: impl AsyncFn(u32, Vec<(u32, Change)>) -> Arc<L>,
+    unadopt: impl AsyncFn(&L, &str, u32),
+) {
+    namespace_trim_is_bounded_by_its_own_groups(&make).await;
+    shared_trim_waits_for_every_group(&make).await;
+    unadopted_group_holds_every_namespace(&make, &unadopt).await;
+    unadopted_group_below_the_shared_end_holds_it(&make, &unadopt).await;
+    unconsumed_namespace_trims_to_the_given_bound(&make).await;
+    usage_splits_the_shared_remainder(&make).await;
 }

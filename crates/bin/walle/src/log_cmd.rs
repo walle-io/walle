@@ -9,10 +9,10 @@ use std::io::{BufRead, Write};
 
 use bytesize::ByteSize;
 use walle_api::catalog::LogSettings;
-use walle_api::dto::LogStatus;
+use walle_api::dto::{BacklogState, BlockedView, LimitsView, LogStatus};
 use walle_api::ops::log::{live, log_status};
 use walle_core::instances::{InstanceError, InstanceRegistry};
-use walle_core::log::LogError;
+use walle_core::log::{LogError, SHARED_LABEL};
 use walle_core::retention::{ForgetBy, LogRetention};
 use walle_log_sql::{PgInstances, PgLog};
 
@@ -26,8 +26,8 @@ pub struct LogArgs {
 
 #[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum LogAction {
-    /// What the log holds, who blocks appends and which consumer groups are orphaned (the same
-    /// as `GET /api/v1/log`).
+    /// What the log holds per namespace, who blocks appends and which consumer groups are
+    /// orphaned (the same as `GET /api/v1/log`).
     Status {
         /// Print the status as JSON, in the shape of `GET /api/v1/log`.
         #[arg(long)]
@@ -77,6 +77,7 @@ pub fn log_settings(config: &Config) -> LogSettings {
         keep: config.log.retention.keep,
         interval: config.log.retention.interval,
         orphan_grace: config.log.orphan_grace,
+        backlog: config.backlog_limits_default(),
     }
 }
 
@@ -227,6 +228,39 @@ pub async fn run_log(
     Ok(())
 }
 
+/// `limits` as one line: each limit set, then the policy.
+pub(crate) fn limits_line(limits: &LimitsView) -> String {
+    let mut set = Vec::new();
+    if let Some(bytes) = limits.max_bytes {
+        set.push(format!("max_bytes {}", ByteSize(bytes)));
+    }
+    if let Some(messages) = limits.max_messages {
+        set.push(format!("max_messages {messages}"));
+    }
+    if let Some(age) = limits.max_age_secs {
+        set.push(format!("max_age {age}s"));
+    }
+    if set.is_empty() {
+        set.push("no limit".to_owned());
+    }
+    format!("{}; discard: {}", set.join(", "), limits.discard)
+}
+
+/// Why a namespace's source is held: the pipelines, or that none reads it (decision N8).
+fn block_line(blocked: &BlockedView) -> String {
+    match blocked.pipelines.is_empty() {
+        true => format!(
+            "no pipeline reads it and it reached log.backlog ({})",
+            blocked.reasons.join(", ")
+        ),
+        false => format!(
+            "held by {} ({})",
+            blocked.pipelines.join(", "),
+            blocked.reasons.join(", ")
+        ),
+    }
+}
+
 fn write_status(out: &mut dyn Write, status: &LogStatus) -> std::io::Result<()> {
     writeln!(
         out,
@@ -244,29 +278,72 @@ fn write_status(out: &mut dyn Write, status: &LogStatus) -> std::io::Result<()> 
         "retention: keep {}s, every {}s",
         status.retention.keep_secs, status.retention.interval_secs
     )?;
-    match &status.blocked {
-        Some(b) => writeln!(
-            out,
-            "BLOCKED: appends are held by {} ({})",
-            b.pipelines.join(", "),
-            b.reasons.join(", ")
-        )?,
-        None => writeln!(out, "blocked: no")?,
+    let held: Vec<String> = status
+        .namespaces
+        .iter()
+        .filter_map(|ns| {
+            let b = ns.blocked.as_ref()?;
+            Some(format!("{}: {}", ns.id, block_line(b)))
+        })
+        .collect();
+    match held.is_empty() {
+        true => writeln!(out, "blocked: no")?,
+        false => writeln!(out, "BLOCKED: appends are held; {}", held.join("; "))?,
     }
-    writeln!(
-        out,
-        "{:<10} {:>12} {:>12} {:>12}",
-        "PARTITION", "START", "END", "BYTES"
-    )?;
-    for p in &status.partitions {
+    for ns in &status.namespaces {
         writeln!(
             out,
-            "{:<10} {:>12} {:>12} {:>12}",
-            p.partition,
-            p.start,
-            p.end,
-            ByteSize(p.bytes).to_string()
+            "namespace {}: {} entries, {}, oldest {}",
+            ns.id,
+            ns.entries,
+            ByteSize(ns.size),
+            ns.oldest
+                .map_or_else(|| "-".to_owned(), |age| format!("{age:.0}s"))
         )?;
+        if ns.id == SHARED_LABEL && ns.entries > 0 {
+            writeln!(
+                out,
+                "  written before log namespaces: each pipeline reads its source's entries here \
+                 first (its backlog's shared part), then its own namespace"
+            )?;
+        }
+        if let Some(b) = &ns.blocked {
+            writeln!(out, "  BLOCKED: {}", block_line(b))?;
+        }
+        if let Some(u) = &ns.unconsumed {
+            let (what, now) = match u.limits.discard.as_str() {
+                "old" => (
+                    "trimmed from its front to log.backlog",
+                    u.state == BacklogState::Discarding,
+                ),
+                _ => (
+                    "its reader waits at log.backlog",
+                    u.state == BacklogState::Blocking,
+                ),
+            };
+            writeln!(
+                out,
+                "  unconsumed: no pipeline reads it (none configured, or not joined yet); \
+                 {what} ({}){}",
+                limits_line(&u.limits),
+                if now { ", at the limit now" } else { "" }
+            )?;
+        }
+        writeln!(
+            out,
+            "  {:<10} {:>12} {:>12} {:>12}",
+            "PARTITION", "START", "END", "BYTES"
+        )?;
+        for p in &ns.partitions {
+            writeln!(
+                out,
+                "  {:<10} {:>12} {:>12} {:>12}",
+                p.partition,
+                p.start,
+                p.end,
+                ByteSize(p.bytes).to_string()
+            )?;
+        }
     }
     writeln!(
         out,
@@ -402,6 +479,7 @@ pipelines:
                 "bytes",
                 "entries",
                 "groups",
+                "namespaces",
                 "oldest_age_secs",
                 "orphans",
                 "partitions",
@@ -410,7 +488,14 @@ pipelines:
             ]
         );
         assert_eq!(json["entries"], 3);
-        assert_eq!(json["partitions"][0]["end"], 3);
+        // Every namespace's partitions: the shared range's partition 0, then the default
+        // namespace's, each by its logical index, with its physical number.
+        assert_eq!(json["partitions"].as_array().unwrap().len(), 2);
+        assert_eq!(json["partitions"][1]["end"], 3);
+        assert_eq!(json["partitions"][1]["partition"], 0);
+        assert_eq!(json["partitions"][1]["physical"], 1);
+        assert_eq!(json["namespaces"][1]["id"], MemoryLog::DEFAULT_NAMESPACE);
+        assert_eq!(json["namespaces"][1]["partitions"][0]["end"], 3);
         assert_eq!(json["blocked"], serde_json::Value::Null);
         assert_eq!(json["retention"]["keep_secs"], 0);
         // The very same value the API serves.
@@ -426,8 +511,8 @@ pipelines:
         );
         let api = serde_json::to_value(api).unwrap();
         assert_eq!(
-            json["partitions"][0]["entries"],
-            api["partitions"][0]["entries"]
+            json["partitions"][1]["entries"],
+            api["partitions"][1]["entries"]
         );
         for (cli, api) in json["groups"]
             .as_array()
@@ -451,6 +536,155 @@ pipelines:
         );
         assert!(json["groups"][0]["bytes"].as_u64().unwrap() > 0);
         assert!(json["groups"][0]["oldest_age_secs"].is_f64());
+    }
+
+    /// A log as `walle log status` sees it at a fixed clock: the shared range (2 entries left,
+    /// partition 0), `main` (read by `orders`, held by it) and `billing` (no pipeline: held to
+    /// `log.backlog`, trimmed under `discard: old`), with one running reader.
+    fn namespaced_status() -> LogStatus {
+        use walle_core::emit::{BlockMap, Blocked};
+        use walle_core::retention::{GroupUsage, LimitKind, LogUsage, PartitionUsage};
+        const SEC: i64 = 1_000_000;
+        let partition =
+            |namespace: &str, partition, physical, start, end, bytes, oldest: Option<i64>| {
+                PartitionUsage {
+                    namespace: namespace.into(),
+                    partition,
+                    physical,
+                    start: Offset(start),
+                    end: Offset(end),
+                    bytes,
+                    oldest: oldest.map(|at| at * SEC),
+                }
+            };
+        let usage = LogUsage {
+            now: 100 * SEC,
+            partitions: vec![
+                partition("", 0, 0, 3, 5, 200, Some(40)),
+                partition("", 1, 1, 7, 7, 0, None),
+                partition("main", 0, 2, 5, 11, 600, Some(90)),
+                partition("main", 1, 3, 7, 7, 0, None),
+                partition("billing", 0, 4, 0, 2, 2048, Some(95)),
+                partition("billing", 1, 5, 0, 0, 0, None),
+            ],
+            groups: (0..2)
+                .map(|p| GroupUsage {
+                    group: "orders".into(),
+                    namespace: Some("main".into()),
+                    partition: p,
+                    committed: Offset(if p == 0 { 3 } else { 7 }),
+                    floor: None,
+                    entries: if p == 0 { 8 } else { 0 },
+                    shared_entries: if p == 0 { 2 } else { 0 },
+                    bytes: if p == 0 { 800 } else { 0 },
+                    oldest: (p == 0).then_some(40 * SEC),
+                })
+                .collect(),
+        };
+        let mut reader = walle_testkit::instances_conformance::instance(1);
+        reader.last_seen = usage.now;
+        reader.report.readiness.blocked = BlockMap::from([(
+            "main".into(),
+            Blocked {
+                pipelines: vec!["orders".into()],
+                reasons: vec![LimitKind::Messages],
+            },
+        )]);
+        let listing = walle_core::instances::InstanceListing {
+            now: usage.now,
+            instances: vec![reader],
+        };
+        let settings = LogSettings {
+            keep: std::time::Duration::from_secs(3600),
+            interval: std::time::Duration::from_secs(60),
+            orphan_grace: None,
+            backlog: walle_core::retention::BacklogLimits {
+                max_messages: None,
+                max_bytes: Some(1 << 10),
+                max_age: None,
+                discard: walle_core::retention::BacklogDiscard::Old,
+            },
+        };
+        log_status(
+            &usage,
+            65536,
+            Vec::new(),
+            &listing,
+            &settings,
+            &["orders".to_owned()].into(),
+        )
+    }
+
+    /// N12: the text groups the partitions by namespace (each by its logical index), says which
+    /// one is blocked and by whom, and that a namespace no pipeline reads is trimmed to
+    /// `log.backlog`; `--json` carries the same grouping, with each partition's physical number.
+    #[test]
+    fn log_status_groups_partitions_by_namespace() {
+        let status = namespaced_status();
+        let mut out = Vec::new();
+        write_status(&mut out, &status).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let golden = "\
+log: 10 entries, 2.8 KiB payload, 64.0 KiB on disk
+oldest entry: 60s old
+retention: keep 3600s, every 60s
+BLOCKED: appends are held; main: held by orders (max_messages)
+namespace shared: 2 entries, 200 B, oldest 60s
+  written before log namespaces: each pipeline reads its source's entries here first (its backlog's shared part), then its own namespace
+  PARTITION         START          END        BYTES
+  0                     3            5        200 B
+  1                     7            7          0 B
+namespace main: 6 entries, 600 B, oldest 10s
+  BLOCKED: held by orders (max_messages)
+  PARTITION         START          END        BYTES
+  0                     5           11        600 B
+  1                     7            7          0 B
+namespace billing: 2 entries, 2.0 KiB, oldest 5s
+  unconsumed: no pipeline reads it (none configured, or not joined yet); trimmed from its front to log.backlog (max_bytes 1.0 KiB; discard: old), at the limit now
+  PARTITION         START          END        BYTES
+  0                     0            2      2.0 KiB
+  1                     0            0          0 B
+GROUP                         BACKLOG        BYTES       OLDEST CONFIGURED
+orders                              8        800 B          60s        yes
+orphaned groups: none
+";
+        assert_eq!(text, golden, "\n{text}");
+
+        let json = serde_json::to_value(&status).unwrap();
+        let grouped: Vec<(String, Vec<(u64, u64)>)> = json["namespaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|ns| {
+                let partitions = ns["partitions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| {
+                        assert_eq!(p["namespace"], ns["id"], "{p}");
+                        (
+                            p["partition"].as_u64().unwrap(),
+                            p["physical"].as_u64().unwrap(),
+                        )
+                    })
+                    .collect();
+                (ns["id"].as_str().unwrap().to_owned(), partitions)
+            })
+            .collect();
+        assert_eq!(
+            grouped,
+            [
+                ("shared".to_owned(), vec![(0, 0), (1, 1)]),
+                ("main".to_owned(), vec![(0, 2), (1, 3)]),
+                ("billing".to_owned(), vec![(0, 4), (1, 5)]),
+            ]
+        );
+        assert_eq!(
+            json["namespaces"][1]["blocked"]["sources"],
+            serde_json::json!(["main"])
+        );
+        assert_eq!(json["namespaces"][2]["unconsumed"]["state"], "discarding");
+        assert_eq!(json["namespaces"][0]["unconsumed"], serde_json::Value::Null);
     }
 
     /// Before any orphan is judged (no `log_orphans` row), the text status still lists every

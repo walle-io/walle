@@ -412,6 +412,24 @@ impl Proc {
 
     /// [`Proc::spawn`] with extra command-line arguments (e.g. `--roles=reader,worker`).
     pub fn spawn_with_args(yaml: &str, shutdown_timeout: &str, args: &[&str]) -> Proc {
+        Proc::spawn_bin(
+            env!("CARGO_BIN_EXE_walle").as_ref(),
+            yaml,
+            shutdown_timeout,
+            args,
+            &[],
+        )
+    }
+
+    /// [`Proc::spawn_with_args`] of the binary at `bin` (e.g. an older walle), with extra
+    /// environment variables `env`.
+    pub fn spawn_bin(
+        bin: &std::path::Path,
+        yaml: &str,
+        shutdown_timeout: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Proc {
         // Unique per spawn: parallel tests may read the clock within its resolution.
         static SPAWNED: AtomicUsize = AtomicUsize::new(0);
         let n = SPAWNED.fetch_add(1, Ordering::Relaxed);
@@ -426,11 +444,12 @@ impl Proc {
         )
         .expect("write config");
         let log = std::fs::File::create(&log_path).expect("create log file");
-        let child = std::process::Command::new(env!("CARGO_BIN_EXE_walle"))
+        let child = std::process::Command::new(bin)
             .arg("--config")
             .arg(&config_path)
             .args(["--log-format", "json"])
             .args(args)
+            .envs(env.iter().copied())
             .stdout(log.try_clone().expect("clone log file"))
             .stderr(log)
             .spawn()
@@ -648,12 +667,15 @@ impl Proc {
     }
 }
 
-/// Every change in the log with its partition and offset, partition by partition, in offset
-/// order.
+/// Every change in the log with its (logical) partition and offset, namespace by namespace and
+/// partition by partition, in offset order. Two namespaces' entries can share a partition and
+/// offset.
 pub async fn read_log_entries(sys: &mut PgConnection) -> Vec<(u32, u64, Change)> {
     let rows: Vec<(i32, i64, Vec<u8>)> = sqlx::query_as(
-        "select partition, start_offset, payload from walle.log_batches \
-         order by partition, start_offset",
+        "select b.partition - n.base, b.start_offset, b.payload from walle.log_batches b \
+         join walle.log_namespaces n \
+           on b.partition >= n.base and b.partition < n.base + n.partitions \
+         order by n.slot, b.partition, b.start_offset",
     )
     .fetch_all(sys)
     .await

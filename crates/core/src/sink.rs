@@ -93,8 +93,9 @@ impl DeliveryFence for crate::cluster::LeaseGuard {
 /// pipeline across owners: partition leases are per pipeline, so two pipelines' partition 3 have
 /// unrelated epochs) and the process's consumer lease epoch in single mode. `offsets` has exactly
 /// one entry per change of the batch, in the same order: the change's offset in the partition's
-/// log (unique per partition and increasing in log order; every source appends to the same
-/// partitions and every pipeline reads them). A receiver can reject a delivery whose epoch is
+/// stream (unique per partition and increasing in log order; a pipeline reads only its source's
+/// namespace, whose stream begins with the shared range of every source written before
+/// migration 0017). A receiver can reject a delivery whose epoch is
 /// below the highest it has seen for the (pipeline, partition), or apply a change only when its
 /// offset is above the last one applied for its (pipeline, source, namespace, table, key).
 #[derive(Clone, Copy)]

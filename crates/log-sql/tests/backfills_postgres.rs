@@ -160,7 +160,7 @@ async fn shares_migrations_with_pg_log() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn fenced_fail_is_refused_once_a_newer_epoch_is_recorded() {
-    use walle_core::log::{LogStore, WriterLease};
+    use walle_core::log::{LogNamespaces, WriterLease};
     let pg = PgContainer::start().await;
     let url = std::sync::Mutex::new(String::new());
     c::fenced_fail_is_refused_once_a_newer_epoch_is_recorded(
@@ -178,7 +178,8 @@ async fn fenced_fail_is_refused_once_a_newer_epoch_is_recorded() {
                 writer: writer.into(),
                 epoch,
             };
-            log.append(&lease, 0, Vec::new()).await.expect("fence");
+            let view = log.open(&SourceId::from("src")).await.expect("open src");
+            view.append(&lease, 0, Vec::new()).await.expect("fence");
         },
     )
     .await;

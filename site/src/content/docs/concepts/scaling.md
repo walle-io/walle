@@ -48,8 +48,12 @@ stands by: it is ready, holds nothing and takes a partition when one is freed. T
 count is fixed when the log is created (changing it would move keys between partitions), so pick
 it with headroom: 16 is the default, and 64 is fine for a large cluster.
 
-Partitions are shared by every source and every pipeline reads all of them. A worker holds a
-pipeline's partition, not a source's.
+Every source has its own `log.partitions` partitions (its
+[namespace](/walle/concepts/internal-log/#namespaces)), and a pipeline reads only its source's. A
+worker holds a pipeline's partition, not a source's: partition leases, epochs and the `walle-partition`
+header use the logical index `0` to `log.partitions - 1`, the same before and after the upgrade
+that introduced namespaces, so epochs continue across it. Two pipelines of different sources never
+read the same entries, so adding a source adds no reading work to the other sources' workers.
 
 ## Leases and epochs
 

@@ -7,8 +7,8 @@ sidebar:
 
 Without a bound, walle's internal log would grow with every change for as long as one pipeline
 lags. **Retention** deletes what every pipeline has delivered, and **backlog limits** cap how far
-behind one pipeline may fall. At a limit, a pipeline either holds every reader until it catches up
-(`block`, the default) or skips its oldest entries and records the loss (`old`).
+behind one pipeline may fall. At a limit, a pipeline either holds its source's reader until it
+catches up (`block`, the default) or skips its oldest entries and records the loss (`old`).
 
 The log lives in the system DB (`walle.log_batches`, see [Internal log](/walle/concepts/internal-log/)).
 The settings are in the configuration reference under [`log`](/walle/reference/configuration/#log),
@@ -19,13 +19,20 @@ The settings are in the configuration reference under [`log`](/walle/reference/c
 ## What is kept
 
 A log _entry_ is one change; a _batch_ is one append (1 to about 1,000 entries), and a batch is
-the unit of storage, trimming and byte counts. Every source's readers append to the same
-partitions, and every pipeline's workers read all of them, so the log is shared by all sources.
+the unit of storage, trimming and byte counts. Each source appends to its own
+[namespace](/walle/concepts/internal-log/#namespaces), and a pipeline reads only its source's.
 
 - A **consumer group** is a pipeline (its id is the group id). Each group has a committed offset
   per partition. A delivered entry is one the group has committed past.
-- Retention deletes a batch once it lies below every group's position in its partition, and is
-  older than `log.retention.keep`. The slowest pipeline of any source decides.
+- Retention deletes a batch once it lies below the position of every group that reads its
+  namespace, and is older than `log.retention.keep`. The slowest pipeline **of that source**
+  decides; another source's pipelines never hold it back.
+- The [shared range](/walle/concepts/internal-log/#the-shared-range) (entries written before
+  migration `0017`) is trimmed once every group is past it, or as far as the slowest group has
+  read.
+- A group whose rows were written before `0017` and whose pipeline has not run since has no
+  namespace yet: it holds back its partitions in every namespace until its pipeline's first
+  start records its source, or until it is [forgotten](#orphaned-groups).
 - Nothing else reads a committed entry: replay dedupe lives in `writer_positions`, parked changes
   are copies in `walle.parked`, `exactly_once` never reads below its sink's offset, and the live
   tail reads from the end. Parked changes are not part of the log and keep their own limits
@@ -39,9 +46,11 @@ counts from when the batch was appended.
 
 ## Backlog limits
 
-A pipeline's **backlog** is every entry from its position to the end of the log, summed over
-partitions. It includes other sources' entries in the shared partitions, because the pipeline has
-to read past them (a pipeline filtered to one source still pins every source's entries).
+A pipeline's **backlog** is every entry from its position to the end of its source's namespace,
+summed over partitions. After an upgrade across migration `0017` it also includes the **shared
+remainder**: what the pipeline has not read yet of the shared range, other sources' entries in it
+included, because the pipeline reads past them. The remainder only shrinks, and is reported
+separately (`shared_changes`, `walle.backlog.shared.changes`).
 
 | Limit          | Measures                                                               |
 | -------------- | ---------------------------------------------------------------------- |
@@ -55,7 +64,7 @@ policies say what happens at a limit (`discard`):
 
 | `discard`         | At a limit                                                                                                                         |
 | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `block` (default) | every reader and backfill of **every source** waits; nothing is lost                                                               |
+| `block` (default) | the reader and backfills of the pipeline's **own source** wait; nothing is lost                                                    |
 | `old`             | the janitor raises the group's floor past the oldest whole batches until the backlog is under its limits; the worker skips the gap |
 
 ```yaml
@@ -70,26 +79,36 @@ pipelines:
 
 ### What `block` stops
 
-Partitions are shared, so stopping only the pipeline's own source would not bound anything:
-another source would keep filling the backlog. While any pipeline is over a `block` limit, every
-reader of every source holds its next append (and every backfill its next chunk) and resumes at
-the first tick that finds all pipelines under their limits. The held sources' WAL is retained on
-each source meanwhile, so watch `walle.source.slot.lag` and the sources' disks. The way out is to
-fix or resume the pipeline, raise its limit, or set `discard: old` on pipelines whose data may be
-dropped.
+A namespace is filled only by its own source, so holding that source bounds the backlog. While a
+pipeline is over a `block` limit, its source's reader holds its next append (and each of that
+source's backfills its next chunk) and resumes at the first tick that finds every pipeline of the
+source under its limits. Other sources keep reading and their pipelines keep delivering. The held
+source's WAL is retained on it meanwhile, so watch `walle.source.slot.lag`, `walle.log.blocked`
+and the source's disk. The way out is to fix or resume the pipeline, raise its limit, or set
+`discard: old` on pipelines whose data may be dropped.
+
+`block` is judged on the namespace part of the backlog only: the shared remainder never blocks,
+since holding the source cannot shrink it. It still counts towards `discard: old` and in every
+report.
+
+Each process's janitor publishes the block to its own readers at its tick, so in a distributed
+deployment a reader in another process may append for up to about one tick more before its own
+janitor holds it. The limit is a soft bound either way (see [Sizing](#sizing)).
+
+A group whose source walle cannot tell (one in no configured pipeline of this process, with no
+namespace recorded yet, and not yet judged an orphan) that is over a `block` limit holds every
+reader of its process, and walle logs a WARN naming it: it fails closed.
 
 A blocked instance stays ready: `/readyz` keeps its status code and gains a `blocked` field in its
-body (pipelines and limits), because its workers must keep running to drain the backlog and a
-not-ready instance would stall a rolling deploy. walle logs a WARN naming the pipeline and the
+body (each held source, with the pipelines and limits holding it), because its workers must keep
+running to drain the backlog and a not-ready instance would stall a rolling deploy. walle logs a WARN naming the pipeline and the
 limit every 60 s while blocked.
 
 Probed on PG 17 with `wal_sender_timeout = 10s`: a reader held for 3 minutes was neither
 disconnected nor restarted, lost nothing, and delivered all of its rows once, in order, after
 release.
 
-Per-source log namespaces, which would let a block stop only one source, are not built.
-
-![A paused pipeline at its backlog limit: the backlog panel says it is blocking every source](../../../assets/screenshots/pipeline-blocked-light.png)
+![A paused pipeline at its backlog limit: the backlog panel says it is blocking its source](../../../assets/screenshots/pipeline-blocked-light.png)
 
 ### What `old` records
 
@@ -105,10 +124,25 @@ A discard is never silent:
 
 ![The backlog panel and the discards table of a pipeline with discard: old](../../../assets/screenshots/pipeline-discards-light.png)
 
-Entries are log entries of every source in those partitions, counted before the pipeline's table,
-op and CEL filters, so the count can exceed what the pipeline would have delivered. Under
+Entries are log entries of the pipeline's namespace (and, in the shared range, of every source),
+counted before the pipeline's table, op and CEL filters, so the count can exceed what the pipeline
+would have delivered. Under
 `exactly_once` the skip is an empty sink transaction that advances the sink's offset to the floor,
 so the sink's offset and walle's never diverge.
+
+## Namespaces no pipeline reads
+
+A source with no pipeline (allowed, and `walle check` warns about it), or whose pipelines were all
+removed and forgotten, has a namespace no group reads. Its reader keeps appending, so walle bounds
+it with the default `log.backlog`, measured from the namespace's log start:
+
+- under `discard: block` its reader waits at the limit (10 GiB by default), and the status pages,
+  `walle log status` and `walle check --connect` name the source;
+- under `discard: old` the janitor trims it from the front to the limit and records a discard with
+  an empty pipeline and the namespace.
+
+A pipeline added for the source later starts at the namespace's log start. While any group has no
+namespace recorded yet (just after an upgrade, see above), no namespace counts as unconsumed.
 
 ## Orphaned groups
 
@@ -153,6 +187,9 @@ not started yet (a migrated system DB no walle process has run against); `status
 `forget-group` never create the log. `walle describe` prints each pipeline's effective limits, and
 `walle check --connect` lists every group's backlog, warns at 80 % of a limit, fails while a
 pipeline is blocked, and warns about each group in no running instance's config and each orphan.
+It also fails on a pipeline whose recorded namespace is another source's (its `source` changed)
+and on a namespace no pipeline reads that holds its reader under `block` (a warning otherwise),
+and warns about a source with no pipeline, offline too.
 
 ## Sizing
 
@@ -160,10 +197,12 @@ Every setting and its default is in the [configuration reference](/walle/referen
 
 `max_bytes` is the limit that bounds the system DB's disk, so it is the one set by default. 10 GiB
 is about 30 minutes at 6 MB/s (30k changes/s of about 200 bytes) and hours for most deployments.
-With limits set on every pipeline, the log never holds more than the largest limit plus `keep`
-plus about one tick of ingest; a pipeline with every limit `null`, and an orphaned group (which
-never blocks), bound nothing. `max_messages` says little about disk, since entry sizes vary, and a
-quiet pipeline can have an old oldest entry without anything being wrong, which is why neither
+With limits set on every pipeline, each source's namespace never holds more than the largest limit
+of its pipelines (or `log.backlog`, for a source no pipeline reads) plus `keep` plus about one tick
+of ingest, and the log the sum of those over sources, plus the shared remainder while it drains; a
+pipeline with every limit `null`, and an orphaned group (which never blocks), bound nothing.
+`max_messages` says little about disk, since entry sizes vary, and a quiet pipeline can have an
+old oldest entry without anything being wrong, which is why neither
 `max_messages` nor `max_age` is set by default. Pick `max_age` for a "never fall behind more than
 this" alarm, and `discard: old` only where dropping data is acceptable. Both policies act on whole
 batches and at the next tick, so a limit can be overshot by about one tick of ingest (6 MB at the
@@ -198,7 +237,8 @@ stops taking locks.
 ## Observing it
 
 Every janitor reports the same gauges (`walle.log.size`, `walle.log.entries`, `walle.log.age`,
-`walle.backlog.*`, `walle.log.orphans`), read from the system DB: **aggregate them across
-instances with `max`**, never `sum`. The API's [`GET /api/v1/log`](/walle/reference/api/operations/get_log/)
-shows partitions, size on disk, who blocks and orphans, and the web UI has a log card on the
-overview with a blocked banner.
+each by `namespace`, `walle.log.blocked` by `source`, `walle.backlog.*`, `walle.log.orphans`),
+read from the system DB: **aggregate them across instances with `max`**, never `sum`. The API's
+[`GET /api/v1/log`](/walle/reference/api/operations/get_log/) shows each namespace with its
+partitions, size on disk and block, who blocks and orphans, and the web UI has a log card on the
+overview listing the namespaces, with a blocked banner.

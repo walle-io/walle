@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use walle_core::SourceId;
 use walle_core::emit::LogEmitter;
 use walle_core::health::ReadyFlag;
-use walle_core::log::WriterLease;
+use walle_core::log::{LogNamespaces, WriterLease};
 use walle_core::source::{Source, SourceError};
 use walle_log_sql::{PgLog, PgSchemaRegistry};
 use walle_source_postgres::{PostgresSource, PostgresSourceConfig};
@@ -68,9 +68,13 @@ async fn start_holding(pg: &PgContainer, hold_xid: bool, hold_slot: Option<Durat
         }
         false => None,
     };
-    let log = Arc::new(PgLog::connect(&sys, PARTITIONS).await.expect("connect log"));
+    let root = PgLog::connect(&sys, PARTITIONS).await.expect("connect log");
+    let log = root
+        .open(&SourceId::from("src"))
+        .await
+        .expect("open the source's log view");
     let schemas = Arc::new(
-        PgSchemaRegistry::from_pool(log.read_pool().clone())
+        PgSchemaRegistry::from_pool(root.read_pool().clone())
             .await
             .expect("schema registry"),
     );

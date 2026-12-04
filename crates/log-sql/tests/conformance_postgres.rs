@@ -2,7 +2,8 @@
 //! `cargo test -p walle-log-sql -- --ignored`.
 //!
 //! Every store `make` builds gets its own freshly created database, so checks never see each
-//! other's data.
+//! other's data. The checks run on the view of namespace `src`; raw SQL maps its physical
+//! partitions (`base + i`) back to logical ones.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,8 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
+use walle_core::SourceId;
 use walle_core::log::{
-    AppendObserver, AppendPhase, LogError, LogStore, Offset, OffsetRange, WriterLease,
+    AppendObserver, AppendPhase, LogError, LogNamespaces, LogStore, Offset, OffsetRange,
+    WriterLease,
 };
 use walle_log_sql::{PgLog, PgLogPools};
 use walle_testkit::log_conformance as c;
@@ -37,18 +40,39 @@ async fn fresh_log(pg: &PgContainer, partitions: u32) -> PgLog {
         .expect("connect PgLog")
 }
 
+/// The namespace the checks use.
+const SRC: &str = "src";
+
+/// `log`'s view of [`SRC`].
+async fn open(log: &PgLog) -> Arc<dyn LogStore> {
+    log.open(&SourceId::from(SRC)).await.expect("open src")
+}
+
+/// A fresh log's view of [`SRC`].
+async fn view(pg: &PgContainer, partitions: u32) -> Arc<dyn LogStore> {
+    open(&fresh_log(pg, partitions).await).await
+}
+
+/// A fresh log (its retention), and its view of [`SRC`].
+async fn rooted(pg: &PgContainer, partitions: u32) -> (Arc<PgLog>, Arc<dyn LogStore>) {
+    let log = Arc::new(fresh_log(pg, partitions).await);
+    let view = open(&log).await;
+    (log, view)
+}
+
 macro_rules! conformance {
-    ($($check:ident),+ $(,)?) => {$(
+    ($make:ident: $($check:ident),+ $(,)?) => {$(
         #[tokio::test]
         #[ignore = "needs Docker"]
         async fn $check() {
             let pg = PgContainer::start().await;
-            c::$check(async |n| fresh_log(&pg, n).await).await;
+            c::$check(async |n| $make(&pg, n).await).await;
         }
     )+};
 }
 
 conformance!(
+    view:
     append_assigns_contiguous_offsets,
     empty_append_consumes_nothing,
     empty_append_fences_lower_epochs,
@@ -83,6 +107,7 @@ conformance!(
 );
 
 conformance!(
+    rooted:
     join_fresh_group_starts_at_log_start,
     claim_fresh_group_starts_at_log_start,
     read_below_start_is_truncated,
@@ -93,7 +118,7 @@ conformance!(
 #[ignore = "needs Docker"]
 async fn run_trimmed() {
     let pg = PgContainer::start().await;
-    c::run_trimmed(async |n| fresh_log(&pg, n).await).await;
+    c::run_trimmed(async |n| rooted(&pg, n).await).await;
 }
 
 /// A partition whose `log_starts` row is missing (a damaged system DB) fails a join instead of
@@ -102,9 +127,10 @@ async fn run_trimmed() {
 #[ignore = "needs Docker"]
 async fn join_without_a_log_start_fails() {
     let pg = PgContainer::start().await;
-    let log = fresh_log(&pg, 2).await;
+    let root = fresh_log(&pg, 2).await;
+    let log = open(&root).await;
     sqlx::query("DELETE FROM walle.log_starts WHERE partition = 1")
-        .execute(log.read_pool())
+        .execute(root.read_pool())
         .await
         .unwrap();
     let lease = walle_core::log::ConsumerLease {
@@ -128,7 +154,7 @@ async fn join_without_a_log_start_fails() {
 #[ignore = "needs Docker"]
 async fn run_all() {
     let pg = PgContainer::start().await;
-    c::run_all(async |n| fresh_log(&pg, n).await).await;
+    c::run_all(async |n| view(&pg, n).await).await;
 }
 
 fn writer(name: &str) -> WriterLease {
@@ -152,9 +178,10 @@ impl AppendObserver for Recording {
 async fn pg_append_reports_every_phase() {
     let pg = PgContainer::start().await;
     let recording = Arc::new(Recording::default());
-    let log = fresh_log(&pg, 1)
+    let root = fresh_log(&pg, 1)
         .await
         .with_observer(Arc::clone(&recording) as Arc<dyn AppendObserver>);
+    let log = open(&root).await;
     log.append(
         &writer("reader:src"),
         0,
@@ -174,7 +201,7 @@ async fn pg_append_reports_every_phase() {
 #[ignore = "needs Docker"]
 async fn concurrent_writers_get_disjoint_offsets() {
     let pg = PgContainer::start().await;
-    let log = Arc::new(fresh_log(&pg, 1).await);
+    let log = view(&pg, 1).await;
     let mut appends = Vec::new();
     for w in ["reader:src", "backfill:bf-1"] {
         for i in 0..50 {
@@ -219,7 +246,7 @@ async fn concurrent_writers_get_disjoint_offsets() {
 #[ignore = "needs Docker"]
 async fn reads_see_a_gap_free_prefix_during_concurrent_appends() {
     let pg = PgContainer::start().await;
-    let log = Arc::new(fresh_log(&pg, 1).await);
+    let log = view(&pg, 1).await;
     let writers: Vec<_> = (0..4)
         .map(|w| {
             let log = Arc::clone(&log);
@@ -262,7 +289,8 @@ async fn reconnect_with_different_partition_count_errors() {
     let pg = PgContainer::start().await;
     let url = fresh_db(&pg).await;
     let first = PgLog::connect(&url, 4).await.unwrap();
-    first
+    open(&first)
+        .await
         .append(
             &writer("reader:src"),
             3,
@@ -276,7 +304,7 @@ async fn reconnect_with_different_partition_count_errors() {
         .await
         .expect("same count reconnects");
     assert_eq!(
-        again.end(3).await.unwrap(),
+        open(&again).await.end(3).await.unwrap(),
         Offset(1),
         "data survives reconnect"
     );
@@ -311,9 +339,10 @@ async fn pg_conformance_with_separate_pools() {
     let pg = PgContainer::start().await;
     c::run_all(async |n| {
         let url = fresh_db(&pg).await;
-        PgLog::with_pools(&url, n, separate_pools(&url))
+        let log = PgLog::with_pools(&url, n, separate_pools(&url))
             .await
-            .expect("connect PgLog with pools")
+            .expect("connect PgLog with pools");
+        open(&log).await
     })
     .await;
 }
@@ -324,12 +353,13 @@ async fn with_pools_keeps_observer_and_pool_roles() {
     let pg = PgContainer::start().await;
     let url = fresh_db(&pg).await;
     let recording = Arc::new(Recording::default());
-    let log = PgLog::with_pools(&url, 1, separate_pools(&url))
+    let root = PgLog::with_pools(&url, 1, separate_pools(&url))
         .await
         .unwrap()
         .with_observer(Arc::clone(&recording) as Arc<dyn AppendObserver>);
-    assert_eq!(log.append_pool().options().get_max_connections(), 3);
-    assert_eq!(log.read_pool().options().get_max_connections(), 5);
+    assert_eq!(root.append_pool().options().get_max_connections(), 3);
+    assert_eq!(root.read_pool().options().get_max_connections(), 5);
+    let log = open(&root).await;
     log.append(
         &writer("reader:src"),
         0,
@@ -343,8 +373,8 @@ async fn with_pools_keeps_observer_and_pool_roles() {
     );
     assert_eq!(log.end(0).await.unwrap(), Offset(1));
     // Append touched only its own pool; reads only theirs.
-    assert!(log.append_pool().size() > 0);
-    assert!(log.read_pool().size() > 0);
+    assert!(root.append_pool().size() > 0);
+    assert!(root.read_pool().size() > 0);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -369,19 +399,22 @@ async fn admin(url: &str) -> PgPool {
         .expect("admin pool")
 }
 
-/// Make every insert into partition 0 of `walle.log_batches` sleep for half a second.
+/// Make every insert into `src`'s partition 0 of `walle.log_batches` sleep for half a second.
 async fn slow_down_partition_zero(admin: &PgPool) {
     sqlx::query(
         "CREATE FUNCTION public.test_sleep_partition_zero() RETURNS trigger LANGUAGE plpgsql \
-         AS $$ BEGIN PERFORM pg_sleep(0.5); RETURN NEW; END $$",
+         AS $$ BEGIN \
+             IF NEW.partition = (SELECT base FROM walle.log_namespaces WHERE namespace = 'src') \
+             THEN PERFORM pg_sleep(0.5); END IF; \
+             RETURN NEW; \
+         END $$",
     )
     .execute(admin)
     .await
     .unwrap();
     sqlx::query(
         "CREATE TRIGGER test_sleep_partition_zero BEFORE INSERT ON walle.log_batches \
-         FOR EACH ROW WHEN (NEW.partition = 0) \
-         EXECUTE FUNCTION public.test_sleep_partition_zero()",
+         FOR EACH ROW EXECUTE FUNCTION public.test_sleep_partition_zero()",
     )
     .execute(admin)
     .await
@@ -421,19 +454,26 @@ async fn wait_until_sleeping(admin: &PgPool) {
         .expect("an append reached the sleeping trigger");
 }
 
-/// Everything an append can write: batch rows, heads and dedupe state.
+/// `src`'s batch rows (`partition`, `start_offset`, `end_offset`), by logical partition.
+const SRC_BATCHES: &str = "SELECT b.partition - n.base AS partition, b.start_offset, b.end_offset \
+     FROM walle.log_batches b JOIN walle.log_namespaces n ON n.namespace = 'src' \
+     WHERE b.partition >= n.base AND b.partition < n.base + n.partitions";
+
+/// Everything an append to `src` can write: batch rows and heads (by logical partition) and
+/// dedupe state.
 async fn log_state(admin: &PgPool) -> (Vec<(i32, i64, i64)>, Vec<(i32, i64)>, Vec<(i32, Vec<u8>)>) {
-    let batches = sqlx::query_as(
-        "SELECT partition, start_offset, end_offset FROM walle.log_batches \
-         ORDER BY partition, start_offset",
+    let batches = sqlx::query_as(sqlx::AssertSqlSafe(format!("{SRC_BATCHES} ORDER BY 1, 2")))
+        .fetch_all(admin)
+        .await
+        .unwrap();
+    let heads = sqlx::query_as(
+        "SELECT h.partition - n.base, h.next_offset \
+         FROM walle.log_heads h JOIN walle.log_namespaces n ON n.namespace = 'src' \
+         WHERE h.partition >= n.base AND h.partition < n.base + n.partitions ORDER BY 1",
     )
     .fetch_all(admin)
     .await
     .unwrap();
-    let heads = sqlx::query_as("SELECT partition, next_offset FROM walle.log_heads ORDER BY 1")
-        .fetch_all(admin)
-        .await
-        .unwrap();
     let positions =
         sqlx::query_as("SELECT partition, position FROM walle.writer_positions ORDER BY 1")
             .fetch_all(admin)
@@ -443,11 +483,13 @@ async fn log_state(admin: &PgPool) -> (Vec<(i32, i64, i64)>, Vec<(i32, i64)>, Ve
 }
 
 /// Commit time (unix microseconds, from `track_commit_timestamp`) of the batch starting at
-/// `start` in `partition`.
+/// `start` in `src`'s `partition`.
 async fn committed_at(admin: &PgPool, partition: i32, start: i64) -> i64 {
     sqlx::query_scalar(
         "SELECT (extract(epoch FROM pg_xact_commit_timestamp(xmin)) * 1000000)::bigint \
-         FROM walle.log_batches WHERE partition = $1 AND start_offset = $2",
+         FROM walle.log_batches \
+         WHERE partition = (SELECT base FROM walle.log_namespaces WHERE namespace = 'src') + $1 \
+           AND start_offset = $2",
     )
     .bind(partition)
     .bind(start)
@@ -475,7 +517,8 @@ async fn one_writers_appends_to_different_partitions_overlap() {
     let pg = PgContainer::start().await;
     let url = fresh_db(&pg).await;
     let admin = admin(&url).await;
-    let log = Arc::new(PgLog::connect(&url, 2).await.unwrap());
+    let root = PgLog::connect(&url, 2).await.unwrap();
+    let log = open(&root).await;
     // The writer's epoch is recorded before the timed appends.
     log.append(&lease_at(1), 1, vec![walle_testkit::change("src", 1, 1)])
         .await
@@ -529,8 +572,11 @@ async fn epoch_bump_waits_for_in_flight_appends_then_fences() {
     let pg = PgContainer::start_with(&[("track_commit_timestamp", "on")]).await;
     let url = fresh_db(&pg).await;
     let admin = admin(&url).await;
-    let old = Arc::new(PgLog::connect(&url, 2).await.unwrap());
-    let new = Arc::new(PgLog::connect(&url, 2).await.unwrap());
+    let (old_root, new_root) = (
+        PgLog::connect(&url, 2).await.unwrap(),
+        PgLog::connect(&url, 2).await.unwrap(),
+    );
+    let (old, new) = (open(&old_root).await, open(&new_root).await);
     old.append(&lease_at(1), 1, vec![walle_testkit::change("src", 1, 1)])
         .await
         .unwrap();
@@ -617,8 +663,11 @@ async fn stale_cache_rebumps() {
     let pg = PgContainer::start().await;
     let url = fresh_db(&pg).await;
     let admin = admin(&url).await;
-    let a = PgLog::connect(&url, 2).await.unwrap();
-    let b = PgLog::connect(&url, 2).await.unwrap();
+    let (a_root, b_root) = (
+        PgLog::connect(&url, 2).await.unwrap(),
+        PgLog::connect(&url, 2).await.unwrap(),
+    );
+    let (a, b) = (open(&a_root).await, open(&b_root).await);
     a.append(&lease_at(2), 0, vec![walle_testkit::change("src", 1, 1)])
         .await
         .unwrap();
@@ -740,13 +789,14 @@ async fn old_and_new_epoch_appends_race_without_interleaving() {
     for iteration in 0..ITERATIONS {
         let (name, url) = fresh_db_named(&pg).await;
         let admin = admin(&url).await;
-        let old = Arc::new(PgLog::connect(&url, PARTITIONS).await.unwrap());
-        let new = Arc::new(PgLog::connect(&url, PARTITIONS).await.unwrap());
+        let old_root = PgLog::connect(&url, PARTITIONS).await.unwrap();
+        let new_root = PgLog::connect(&url, PARTITIONS).await.unwrap();
+        let (old, new) = (open(&old_root).await, open(&new_root).await);
         let attempts = Arc::new(Mutex::new(Vec::<Attempt>::new()));
         log_epoch_writes(&admin).await;
         // Open a connection per partition in both append pools, so connection setup does not
         // decide the race.
-        for log in [&old, &new] {
+        for log in [&old_root, &new_root] {
             let conns =
                 futures::future::try_join_all((0..PARTITIONS).map(|_| log.append_pool().acquire()))
                     .await
@@ -868,9 +918,10 @@ async fn old_and_new_epoch_appends_race_without_interleaving() {
         // new epoch's first would be after the whole bump transaction (a WAL flush), which is far
         // larger than that.
         let rows: Vec<(i32, i64, i64, i64)> = sqlx::query_as(
-            "SELECT partition, start_offset, end_offset, \
-                    (extract(epoch FROM pg_xact_commit_timestamp(xmin)) * 1000000)::bigint \
-             FROM walle.log_batches ORDER BY partition, start_offset",
+            "SELECT b.partition - n.base, b.start_offset, b.end_offset, \
+                    (extract(epoch FROM pg_xact_commit_timestamp(b.xmin)) * 1000000)::bigint \
+             FROM walle.log_batches b JOIN walle.log_namespaces n ON n.namespace = 'src' \
+             WHERE b.partition >= n.base ORDER BY 1, 2",
         )
         .fetch_all(&admin)
         .await
@@ -964,7 +1015,7 @@ async fn old_and_new_epoch_appends_race_without_interleaving() {
         // Each iteration's database is dropped (after its pools are closed), or the container's
         // data directory grows by tens of MB per iteration.
         admin.close().await;
-        drop((old, new));
+        drop((old, new, old_root, new_root));
         pg.drop_db(&name).await;
         old_ok_in_race += attempts
             .iter()
@@ -1029,7 +1080,11 @@ async fn kill_notifiers(admin: &PgPool) -> Vec<i32> {
 }
 
 /// Start `log.wait_for(partition, after)` with a generous timeout and give it time to block.
-async fn waiting(log: &Arc<PgLog>, partition: u32, after: Offset) -> tokio::task::JoinHandle<bool> {
+async fn waiting(
+    log: &Arc<dyn LogStore>,
+    partition: u32,
+    after: Offset,
+) -> tokio::task::JoinHandle<bool> {
     let log = Arc::clone(log);
     let waiter = tokio::spawn(async move {
         log.wait_for(partition, after, Duration::from_secs(5))
@@ -1051,8 +1106,9 @@ async fn woken_within(waiter: tokio::task::JoinHandle<bool>, within: Duration) -
 async fn notify_coalesces_and_reaches_other_process() {
     let pg = PgContainer::start().await;
     let url = fresh_db(&pg).await;
-    let writer_log = PgLog::connect(&url, 4).await.unwrap();
-    let worker_log = Arc::new(PgLog::connect(&url, 4).await.unwrap());
+    let writer_root = PgLog::connect(&url, 4).await.unwrap();
+    let worker_root = PgLog::connect(&url, 4).await.unwrap();
+    let (writer_log, worker_log) = (open(&writer_root).await, open(&worker_root).await);
     let mut raw = sqlx::postgres::PgListener::connect(&url).await.unwrap();
     raw.listen("walle_log").await.unwrap();
 
@@ -1085,17 +1141,21 @@ async fn notify_coalesces_and_reaches_other_process() {
         "{} notifications for 20 appends: {payloads:?}",
         payloads.len()
     );
+    // Payloads name physical partitions: `src`'s are 4..8 (slot 1).
     let mut seen = BTreeSet::new();
     for payload in &payloads {
         for entry in payload.split(',') {
             let p: u32 = entry
                 .parse()
                 .unwrap_or_else(|_| panic!("payload {payload:?}"));
-            assert!(p < 4, "payload {payload:?} names partition {p}");
+            assert!(
+                (4..8).contains(&p),
+                "payload {payload:?} names partition {p}"
+            );
             seen.insert(p);
         }
     }
-    assert_eq!(seen, (0..4).collect::<BTreeSet<u32>>());
+    assert_eq!(seen, (4..8).collect::<BTreeSet<u32>>());
 }
 
 #[tokio::test]
@@ -1104,8 +1164,9 @@ async fn notifier_failure_falls_back_to_polling() {
     let pg = PgContainer::start().await;
     let url = fresh_db(&pg).await;
     let admin = admin(&url).await;
-    let writer_log = PgLog::connect(&url, 1).await.unwrap();
-    let worker_log = Arc::new(PgLog::connect(&url, 1).await.unwrap());
+    let writer_root = PgLog::connect(&url, 1).await.unwrap();
+    let worker_root = PgLog::connect(&url, 1).await.unwrap();
+    let (writer_log, worker_log) = (open(&writer_root).await, open(&worker_root).await);
     let lease = writer("reader:src");
     // Record the writer's epoch first, so the appends below are plain appends.
     writer_log
@@ -1164,7 +1225,8 @@ async fn append_wakes_same_process_waiter_without_notify() {
     let pg = PgContainer::start().await;
     let url = fresh_db(&pg).await;
     let admin = admin(&url).await;
-    let log = Arc::new(PgLog::connect(&url, 1).await.unwrap());
+    let root = PgLog::connect(&url, 1).await.unwrap();
+    let log = open(&root).await;
     let lease = writer("reader:src");
     log.append(&lease, 0, vec![walle_testkit::change("src", 1, 1)])
         .await
@@ -1187,7 +1249,7 @@ async fn append_wakes_same_process_waiter_without_notify() {
 #[ignore = "needs Docker"]
 async fn single_statement_read_keeps_bounds() {
     let pg = PgContainer::start().await;
-    let log = fresh_log(&pg, 2).await;
+    let log = view(&pg, 2).await;
     let lease = writer("reader:src");
     for first in [1u64, 4, 7] {
         let batch = (first..first + 3)
@@ -1251,8 +1313,11 @@ async fn stale_backfill_append_after_bump_is_fenced() {
 
     // Sequentially: append at epoch 1, fence at epoch 2, then epoch 1 is fenced anywhere.
     let url = fresh_db(&pg).await;
-    let old = PgLog::connect(&url, 2).await.unwrap();
-    let new = PgLog::connect(&url, 2).await.unwrap();
+    let (old_root, new_root) = (
+        PgLog::connect(&url, 2).await.unwrap(),
+        PgLog::connect(&url, 2).await.unwrap(),
+    );
+    let (old, new) = (open(&old_root).await, open(&new_root).await);
     old.append(&backfill(1), 0, vec![walle_testkit::change("s", 1, 1)])
         .await
         .unwrap();
@@ -1269,14 +1334,15 @@ async fn stale_backfill_append_after_bump_is_fenced() {
     for iteration in 0..ITERATIONS {
         let url = fresh_db(&pg).await;
         let admin = admin(&url).await;
-        let old = Arc::new(PgLog::connect(&url, 2).await.unwrap());
-        let new = PgLog::connect(&url, 2).await.unwrap();
+        let old_root = PgLog::connect(&url, 2).await.unwrap();
+        let new_root = PgLog::connect(&url, 2).await.unwrap();
+        let (old, new) = (open(&old_root).await, open(&new_root).await);
         log_epoch_writes(&admin).await;
         old.append(&backfill(1), 0, vec![walle_testkit::change("s", 1, 1)])
             .await
             .unwrap();
-        drop(old.append_pool().acquire().await.unwrap());
-        drop(new.append_pool().acquire().await.unwrap());
+        drop(old_root.append_pool().acquire().await.unwrap());
+        drop(new_root.append_pool().acquire().await.unwrap());
         // Vary which side gets ahead, and by how much, from one iteration to the next.
         let (append_delay, fence_delay) = match iteration % 2 {
             0 => (0, (iteration as u64 / 2) % 5 * 400),
@@ -1352,7 +1418,7 @@ async fn stale_backfill_append_after_bump_is_fenced() {
 async fn append_accounts_payload_bytes() {
     let pg = PgContainer::start().await;
     let url = fresh_db(&pg).await;
-    let log = PgLog::connect(&url, 2).await.unwrap();
+    let root = PgLog::connect(&url, 2).await.unwrap();
     let admin = admin(&url).await;
     let starts: Vec<(i32, i64)> =
         sqlx::query_as("SELECT partition, start_offset FROM walle.log_starts ORDER BY 1")
@@ -1360,6 +1426,8 @@ async fn append_accounts_payload_bytes() {
             .await
             .unwrap();
     assert_eq!(starts, vec![(0, 0), (1, 0)]);
+    // `src` (slot 1) gets physical partitions 2 and 3, at the empty shared range's ends.
+    let log = open(&root).await;
 
     let lease = writer("reader:src");
     for (i, n) in [3u64, 1, 4].into_iter().enumerate() {
@@ -1376,7 +1444,7 @@ async fn append_accounts_payload_bytes() {
 
     let batches: Vec<(i64, i64, i64)> = sqlx::query_as(
         "SELECT start_offset, start_byte, octet_length(payload)::bigint FROM walle.log_batches \
-         WHERE partition = 1 ORDER BY start_offset",
+         WHERE partition = 3 ORDER BY start_offset",
     )
     .fetch_all(&admin)
     .await
@@ -1392,5 +1460,5 @@ async fn append_accounts_payload_bytes() {
             .fetch_all(&admin)
             .await
             .unwrap();
-    assert_eq!(heads, vec![(0, 0), (1, running)]);
+    assert_eq!(heads, vec![(0, 0), (1, 0), (2, 0), (3, running)]);
 }

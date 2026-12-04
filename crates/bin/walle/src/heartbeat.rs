@@ -16,6 +16,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use walle_core::cluster::{ClusterMode, ClusterView, LeaseName, MemberId};
+use walle_core::emit::Blocked;
 use walle_core::health::Readiness;
 use walle_core::instances::{ClusterReport, Instance, InstanceRegistry, InstanceReport, Totals};
 use walle_source_postgres::SlotStatsHandle;
@@ -180,7 +181,8 @@ pub fn spawn(
             }
             let ready = readiness.report();
             instance.report = InstanceReport {
-                blocked: ready.blocked.clone(),
+                // One reason for the instance: what older readers of heartbeats expect.
+                blocked: Blocked::merge(ready.blocked.values()),
                 readiness: ready,
                 totals: totals.totals(),
                 slots: slots.reports(),
@@ -371,7 +373,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn reports_the_block_and_the_janitors_log() {
-        use walle_core::emit::{AppendGate, Blocked};
+        use walle_core::emit::{AppendGate, BlockMap, Blocked};
         use walle_core::instances::LogSummary;
         use walle_core::log::Offset;
         use walle_core::retention::{LimitKind, LogUsage, PartitionUsage};
@@ -384,12 +386,15 @@ mod tests {
             pipelines: vec!["orders".into()],
             reasons: vec![LimitKind::Bytes],
         };
-        gate_tx.send_replace(Some(blocked.clone()));
+        let map = BlockMap::from([("main".into(), blocked.clone())]);
+        gate_tx.send_replace(map.clone());
         let report = JanitorReport {
             usage: Some(LogUsage {
                 now: 50_000_000,
                 partitions: vec![PartitionUsage {
+                    namespace: "main".into(),
                     partition: 0,
+                    physical: 1,
                     start: Offset(2),
                     end: Offset(9),
                     bytes: 70,
@@ -418,7 +423,7 @@ mod tests {
         let listed = registry.list().await.unwrap().instances;
         let report = &listed[0].report;
         assert_eq!(report.blocked, Some(blocked.clone()));
-        assert_eq!(report.readiness.blocked, Some(blocked));
+        assert_eq!(report.readiness.blocked, map);
         assert_eq!(
             report.log,
             Some(LogSummary {

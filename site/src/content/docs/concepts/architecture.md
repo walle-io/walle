@@ -62,16 +62,17 @@ See [Scaling out](/walle/concepts/scaling/).
 ## The path of a change
 
 1. The reader decodes a committed transaction from the replication slot and appends its changes
-   to the [internal log](/walle/concepts/internal-log/) in the system DB.
+   to its source's namespace of the [internal log](/walle/concepts/internal-log/) in the system
+   DB.
 2. Only once a batch is durable in the log does the reader let the slot advance past it, so a
    crash re-reads, and the log drops what it already holds.
-3. Each pipeline's workers read the log in order, apply the pipeline's filters, routes and column
+3. Each pipeline's workers read their source's namespace in order, apply the pipeline's filters, routes and column
    rules, and hand the changes to the sink. Order holds per primary key.
 4. A change the sink fails to take is parked and retried, or goes dead, according to the
    pipeline's `on_failure` settings; dead changes are handled in the
    [dead-letter queue](/walle/concepts/dlq/).
 5. The worker commits its position in the log, and the janitor later deletes what every pipeline
-   has delivered.
+   of the source has delivered.
 
 ## Where the state lives
 

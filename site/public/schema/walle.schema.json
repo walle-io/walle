@@ -303,7 +303,7 @@
         "discard": {
           "$ref": "#/$defs/BacklogDiscard",
           "default": "block",
-          "description": "What a backlog at a limit does: `block` stops every reader, `old` drops the oldest\nbatches. walle never discards new changes."
+          "description": "What a backlog at a limit does: `block` stops the pipeline's source's reader, `old`\ndrops the oldest batches. walle never discards new changes."
         },
         "max_age": {
           "default": null,
@@ -341,7 +341,7 @@
       "oneOf": [
         {
           "const": "block",
-          "description": "Stop every reader until the backlog is under its limits.",
+          "description": "Stop the pipeline's source's reader until the backlog is under its limits.",
           "type": "string"
         },
         {
@@ -795,7 +795,7 @@
       "properties": {
         "backlog": {
           "$ref": "#/$defs/BacklogConfig",
-          "description": "The default backlog limits of every consumer group, configured or orphaned."
+          "description": "The default backlog limits of every consumer group, configured or orphaned, and of a\nsource's namespace no pipeline reads."
         },
         "orphan_grace": {
           "default": "1d",
@@ -807,7 +807,7 @@
         },
         "partitions": {
           "default": 16,
-          "description": "Partitions of the log; greater than 0.",
+          "description": "Partitions of each source's log namespace; greater than 0. Fixed when the log is\ncreated: a start with another count fails.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -1766,7 +1766,7 @@
       "properties": {
         "api": {
           "default": null,
-          "description": "The management API's queries, its heartbeat, rate sampler and audit writes, and one tail\nreader per partition. Omitted: `log.partitions + 4`.",
+          "description": "The management API's queries, its heartbeat, rate sampler and audit writes, and one tail\nreader per partition of each source being tailed. Omitted: `log.partitions + 4`.",
           "format": "uint32",
           "minimum": 0,
           "type": [

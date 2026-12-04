@@ -138,8 +138,9 @@ async fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
                 max_batches,
             } => {
                 let before = start(&log, partition).await;
+                let physical = log.default_physical(partition).await;
                 let trimmed = log
-                    .trim(partition, Duration::ZERO, max_batches)
+                    .trim(physical, Duration::ZERO, max_batches, None)
                     .await
                     .unwrap()
                     .unwrap();
@@ -177,8 +178,17 @@ fn pick(groups: &[ConsumerGroup], index: usize) -> Option<&ConsumerGroup> {
     (!groups.is_empty()).then(|| &groups[index % groups.len()])
 }
 
+/// The log start of the default namespace's `partition` (its shared range is empty).
 async fn start(log: &MemoryLog, partition: u32) -> Offset {
-    log.usage().await.unwrap().partitions[partition as usize].start
+    let physical = log.default_physical(partition).await;
+    log.usage()
+        .await
+        .unwrap()
+        .partitions
+        .into_iter()
+        .find(|p| p.physical == physical)
+        .expect("listed")
+        .start
 }
 
 /// The invariants, for every partition and group.

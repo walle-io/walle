@@ -39,8 +39,8 @@ example `tokens,proxy`) overrides `api.auth.methods` when set and non-empty.
 `--roles=api` alone runs only the API: it still applies (or, under `verify`, checks) the system-DB
 migrations and keeps its instance heartbeat, so API-only processes can run apart from the readers
 and workers. The API has its own pool of `system_db_pool.api` connections (default
-`log.partitions + 4`: one tail reader per partition, besides the heartbeat, the rate sampler and
-audit writes), and its own log `LISTEN` and notifier connections (see the pool accounting under
+`log.partitions + 4`: one tail reader per partition of each source being tailed, besides the
+heartbeat, the rate sampler and audit writes), and its own log `LISTEN` and notifier connections (see the pool accounting under
 [Tuning](/walle/operations/tuning/)). The image
 exposes `8464` next to the admin port `9464`; publish it only with authentication configured.
 
@@ -301,13 +301,14 @@ instance running a worker reports it.
 **What a long pause costs.** A paused pipeline's backlog grows by the source's change rate, in the
 system DB, until it reaches the pipeline's `backlog` limits (`max_bytes` 10 GiB by default; see
 [Retention and backlog limits](/walle/concepts/retention/)). Under `discard: block`
-every source then stops reading and its WAL is retained on the source; under `discard: old` the
+its source then stops reading and its WAL is retained on the source (other sources keep reading);
+under `discard: old` the
 oldest changes are dropped and recorded. `on_failure.limits` apply to parked changes only. The
 whole backlog that is left is delivered on resume. The pause response and the pipeline status show
 the `backlog` (`changes`, the log lag, and `ingest_per_sec`, the source's change rate), and carry a
 warning built from the pipeline's limits, for example "while paused the backlog grows by the
-source's change rate; at 10 GiB (backlog.max_bytes) every source stops reading and the WAL is
-retained on the sources (discard: block)". With every limit `null` the warning says the log keeps
+source's change rate; at 10 GiB (backlog.max_bytes) its source stops reading and the WAL is
+retained on it (discard: block)". With every limit `null` the warning says the log keeps
 growing.
 
 **Upgrade order.** Workers older than this release ignore pauses and keep delivering, and they

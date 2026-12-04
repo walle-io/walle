@@ -22,8 +22,14 @@ tower-sessions-core.workspace = true
 tower-sessions-sqlx-store.workspace = true
 rmp-serde.workspace = true
 
+[features]
+# `walle_log_sql::testing`: logs as an older walle wrote them, and test hooks (off by default).
+testing = []
+
 [dev-dependencies]
 futures.workspace = true
+# This crate's own integration tests use `testing`.
+walle-log-sql = { path = ".", features = ["testing"] }
 walle-testkit = { workspace = true, features = ["pg"] }
 
 [lints]
