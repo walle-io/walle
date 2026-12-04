@@ -27,6 +27,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Bug fixes
 
+- **kafka:** Per-key stop-and-wait so a timed-out change is never overtaken (72029ae)
 - Deferred cleanup — test reliability, NATS start, image label, discard ordering (126ef43)
 - **webhook:** Let the sink config override host (340ec85)
 - Delivery fencing for distributed mode (plan 12a-F) (2da9536)
@@ -35,6 +36,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after the deferred cleanup (c625ca0)
 - Regenerate the changelog after plan 12c (e14d869)
 - Regenerate the changelog after plan 12b (0824046)
 - Regenerate the changelog after plan 12a-F (b4a9001)
