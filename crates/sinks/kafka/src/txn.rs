@@ -28,7 +28,7 @@ use walle_core::sink::{
 };
 use walle_telemetry::trace::current_traceparent;
 
-use crate::produce::{FENCE_LOST, produce_all};
+use crate::produce::{FENCE_LOST, KeyOrder, produce_all};
 use crate::record::TopicTemplate;
 use crate::sink::{Producer, WalleContext, build_producer, drop_off_runtime};
 use crate::{KafkaConfig, Transactions};
@@ -629,6 +629,7 @@ impl KafkaSession {
                 current_traceparent().as_deref(),
                 self.queue_full_timeout,
                 delivery,
+                KeyOrder::Pipelined,
             ),
         )
         .await;
@@ -730,6 +731,7 @@ impl KafkaSession {
             None,
             self.queue_full_timeout,
             None,
+            KeyOrder::Pipelined,
         )
         .await;
         let timeout = self.timeout;

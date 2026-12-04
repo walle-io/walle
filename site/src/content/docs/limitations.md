@@ -272,9 +272,8 @@ See [Kafka](/walle/sinks/kafka/).
 
 - Under `exactly_once`, sink outages block a partition instead of being parked per key (see
   [Exactly once](/walle/sinks/kafka/#exactly-once)).
-- A later change of a key whose earlier change failed can reach Kafka twice (record-level
-  errors, or a fatal idempotent-producer state): once before and once after the earlier one's
-  redelivery. Consumers drop duplicates by `walle-idempotency-key`.
+- _A hot key costs round trips:_ one key's changes in a call are sent one at a time, each
+  waiting up to `linger_ms` (not under `exactly_once`).
 - No AWS MSK IAM and no GSSAPI (Kerberos) authentication.
 - A change whose rendered topic name breaks Kafka's rule goes to the dead-letter queue.
 - Values are JSON only (no Avro, Protobuf or schema registry), and keys are walle's opaque

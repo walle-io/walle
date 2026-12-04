@@ -280,9 +280,8 @@ async fn illegal_topic_change_fails_alone() {
 }
 
 /// Pins the client-side path: librdkafka rejects the oversized record at enqueue, before anything is
-/// sent. The asynchronous delivery-report path (a record failing at the broker while a later record
-/// of its key succeeded) goes through the same `enforce_key_order` and is pinned by its unit test
-/// `later_changes_of_a_failed_key_are_retryable` in `src/sink.rs`.
+/// sent. The delivery-report path (a record failing after it was enqueued) is pinned by
+/// `later_change_of_a_timed_out_key_is_not_written`.
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn enqueue_rejected_change_makes_later_change_of_key_retryable() {
@@ -630,6 +629,62 @@ async fn broker_outage_is_retryable_then_recovers() {
     eprintln!(
         "outage: failed deliver took {elapsed:?}; {attempts} attempt(s) after restart; {} records",
         records.len()
+    );
+}
+
+/// A change whose delivery failed is never followed in Kafka by a later change of its key from
+/// the same batch: the worker redelivers the key from the failed change, so a later change
+/// already written would put an older change after a newer one. librdkafka does not prevent it:
+/// a queued record that hits `message.timeout.ms` leaves a gap, and the records queued behind it
+/// are still written when the broker comes back ("Message timeout considerations" in its
+/// INTRODUCTION.md). Here the second change reaches the queue only after the first timed out
+/// (a one-record queue), and the broker is back before the second times out.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn later_change_of_a_timed_out_key_is_not_written() {
+    const TIMEOUT: Duration = Duration::from_secs(8);
+    let kafka = container_with_topic("gap").await;
+    let sink = sink(
+        &kafka.bootstrap(),
+        "gap",
+        json!({ "message_timeout_ms": TIMEOUT.as_millis() as u64, "queue_max_messages": 1 }),
+    );
+    kafka.stop().await;
+    let batch = [change("src", 1, 7), change("src", 2, 7)];
+
+    // The first change times out at TIMEOUT; the broker is back well before 2 * TIMEOUT.
+    let restart = async {
+        tokio::time::sleep(TIMEOUT + Duration::from_millis(500)).await;
+        kafka.restart().await;
+    };
+    let (outcome, ()) = tokio::join!(sink.deliver(&batch), restart);
+    for o in &outcome {
+        assert_eq!(
+            o.as_ref().unwrap_err().class,
+            ErrorClass::Retryable,
+            "{outcome:?}"
+        );
+    }
+
+    let records = read_topic(
+        &kafka.bootstrap(),
+        "gap",
+        usize::MAX,
+        Duration::from_secs(5),
+    )
+    .await;
+    let mut records: Vec<&Received> = records.iter().collect();
+    records.sort_by_key(|r| r.offset);
+    let got: Vec<Vec<u8>> = records
+        .iter()
+        .map(|r| r.header(HEADER_IDEMPOTENCY_KEY).unwrap().to_vec())
+        .collect();
+    let sent: Vec<Vec<u8>> = batch.iter().map(idempotency_hex).collect();
+    assert!(
+        sent.starts_with(&got),
+        "Kafka holds {} record(s) that are not a prefix of the batch: a later change of the key \
+         was written after the earlier one failed",
+        got.len()
     );
 }
 

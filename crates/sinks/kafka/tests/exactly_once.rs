@@ -442,6 +442,71 @@ async fn eos_kafka_outage_blocks_then_delivers_exactly_once() {
     assert_eq!(committed, Some(commit(21, seq)));
 }
 
+/// The timeout gap of `later_change_of_a_timed_out_key_is_not_written` (tests/kafka.rs) under
+/// `exactly_once`, where every change of a key is enqueued at once: a later change of the key may
+/// reach the broker after the earlier one failed, but only inside a transaction that is then
+/// aborted, so a `read_committed` consumer sees nothing of it; the retry commits the key in order.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn eos_timed_out_change_never_commits_a_later_change_of_its_key() {
+    const TIMEOUT: Duration = Duration::from_secs(8);
+    let kafka = KafkaContainer::start().await;
+    let bootstrap = kafka.bootstrap();
+    create_topic(&bootstrap, "gap", 1).await;
+    let sink = txn_sink(
+        &bootstrap,
+        "gap",
+        "p",
+        json!({
+            "message_timeout_ms": TIMEOUT.as_millis() as u64,
+            "queue_max_messages": 1,
+            "transactions": { "timeout_ms": 60000 },
+        }),
+    );
+    let (mut s, _) = sink.open(0).await.expect("open");
+    kafka.stop().await;
+    let batch = [change("src", 1, 7), change("src", 2, 7)];
+
+    // The first change times out at TIMEOUT; the broker is back well before 2 * TIMEOUT.
+    let restart = async {
+        tokio::time::sleep(TIMEOUT + Duration::from_millis(500)).await;
+        kafka.restart().await;
+    };
+    let (outcome, ()) = tokio::join!(s.write(&batch, commit(2, 1)), restart);
+    assert!(
+        matches!(outcome, TxnOutcome::Retry(_) | TxnOutcome::Unknown(_)),
+        "{outcome:?}"
+    );
+    let records = read_topic(&bootstrap, "gap", usize::MAX, SETTLE).await;
+    assert!(
+        records.is_empty(),
+        "committed after a failed change: {records:?}"
+    );
+
+    // The worker rule: on `Unknown` reopen and decide by `seq`; then write until committed.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut last = outcome;
+    loop {
+        match last {
+            TxnOutcome::Committed => break,
+            TxnOutcome::Retry(_) => {}
+            TxnOutcome::Unknown(_) => {
+                let (reopened, committed) = open_until_ok(&sink, 0, deadline).await;
+                s = reopened;
+                if committed.is_some_and(|c| c.seq == 1) {
+                    break;
+                }
+            }
+            other => panic!("unexpected outcome {other:?}"),
+        }
+        assert!(Instant::now() < deadline, "not committed: {last:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        last = s.write(&batch, commit(2, 1)).await;
+    }
+    let records = read_topic(&bootstrap, "gap", usize::MAX, SETTLE).await;
+    assert_exactly(&records, &batch);
+}
+
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn eos_rejected_change_is_dead_parked_rest_committed() {

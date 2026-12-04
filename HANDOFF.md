@@ -1138,6 +1138,7 @@ User-facing: README "Kafka sink" and "Known limitations" → Kafka sink.
   awaits every delivery report and returns per-change outcomes (`per_message_outcome: true`), so the
   worker's per-key parking applies unchanged. After the first failed change of a key, later changes of that
   key in the call are reported retryable even if Kafka took them (they can then appear twice).
+  **Superseded 2026-12-05** by per-key stop-and-wait (see "Kafka per-key order after an outage" below).
 - Record: value is the payload-v1 JSON change (a delete is a normal record, no null tombstone); key is the
   walle group key bytes (equal walle key, equal partition); headers `walle-idempotency-key`,
   `walle-schema-version`, `walle-op`, `walle-origin`, `walle-backfill-id`, `walle-source`,
@@ -2505,3 +2506,50 @@ follow-up (`block` stopped every source).
 - Parked minors per task are listed in the decisions file's execution record; the one the final review should triage
   first: an unconsumed-namespace discard is recorded after its trim, so a crash between the two loses the record
   (Task 5).
+
+## Kafka per-key order after an outage (2026-12-05)
+
+**Symptom.** CI run 47431419736 (main at c625ca0, `integration (16)`): `kafka::e2e_kafka_outage_parks_and_recovers_in_order`
+failed with `key 59: position (32133960, 59) first delivered after (32192848, 59)`. The key's first outage update reached
+Kafka after its fifth.
+
+**Root cause (product bug, since plan 5a, 44ba82e).** `produce_all` handed every change of a call to librdkafka at once,
+several changes of one key included, and relied on the idempotent producer to keep them in order. It does keep the
+written ones in order, but a *queued* record that reaches `message.timeout.ms` fails while the records queued behind it
+are still written once the broker is back (librdkafka INTRODUCTION.md, "Message timeout considerations": 1,2,3,4,5
+produced, 2 and 3 time out, 1,4,5 written). In the test the key's parked run (u1..u5) was redelivered in one call; the
+broker came back after u1..u4 expired and before u5 did, so Kafka took u5; `enforce_key_order` reported u5 retryable,
+the key was re-parked from u1, and Kafka ended up with u5, u1, ..., u5. The full-queue path widened the window: it awaited
+the oldest delivery and then went on producing later changes of a key whose earlier change had just failed. This broke
+the `BatchOutcome` contract in `walle-core` ("later messages ... that share its group key must not be delivered by the
+sink either"); the Kafka docs listed a narrower form of it as a known limitation. The checker was right: it reads each
+partition in offset order and a key never spans partitions.
+
+**Fix.** `KeyOrder::StopAndWait` for `at_least_once` and `at_most_once` (the NATS sink's T4-a design): a key's next change
+of a call is produced only after the previous one was delivered; keys are pipelined; a failed change stops its key
+(later ones `EARLIER_KEY_FAILED`, never produced). `exactly_once` keeps `KeyOrder::Pipelined`: any failure aborts the
+transaction, so no gap is visible to `read_committed` consumers.
+
+**Cost.** A key with *k* changes in one call takes *k* round trips, each up to `linger_ms` plus the ack. Locally (Apple M2
+Pro, Docker Desktop, one broker), 500 changes of one key: 3.8 s with the default `linger_ms: 5` (18 ms before), 0.2 s
+with `linger_ms: 0`; 500 distinct keys 18 ms (12 ms before). Docs tell hot-key users to lower `linger_ms`; the
+default was not changed.
+
+**Other guarantees.** `exactly_once` commits only when every produce outcome is Ok; any failure (or the delivery-report
+deadline) aborts before `commit_transaction`, so a later change written past a failed one is in an aborted transaction
+and never visible to `read_committed` (pinned by `eos_timed_out_change_never_commits_a_later_change_of_its_key`).
+`at_most_once` shares the stop-and-wait path; before the fix a later change could reach Kafka after its key's earlier one
+failed (and was tombstoned), which loses but never reorders; now it is not sent and is tombstoned like the earlier one.
+
+**Tests.** `later_change_of_a_timed_out_key_is_not_written` (sink, Docker): broker down, a one-record queue, the
+broker back between the two expiries; failed before the fix (Kafka held only the later change). Unit tests
+`stop_and_wait_never_produces_after_a_failed_change_of_its_key` and `pipelined_enqueues_every_change_at_once` count
+produce attempts through the fence. The e2e test did not reproduce locally in 16 runs before the fix (PG 16 and 17).
+
+**Verification** (Apple M2 Pro, Docker Desktop, 2026-12-05). `just ci` green (1,759 passed, 0 failed); `just docs-check`
+green. Kafka sink suite 4x green (20/20), `exactly_once` suite green (15/15), both gap tests 4x green. e2e full suite
+PG 16 67/67 and PG 17 67/67; e2e `kafka::` module 3x per version and the outage test 10x per version: all green except
+one PG 16 run of `kafka::e2e_kafka_exactly_once_delivers_each_change_once`, where the test consumer gave up on topic
+metadata ("topic cdc.items has no metadata"): `read_topic`'s metadata wait shares the read's 3 s timeout under load
+(test harness, untouched by this fix; deferred).
+

@@ -1,10 +1,12 @@
 //! The produce loop shared by both sinks: enqueue a batch, await every delivery report, and report
 //! one outcome per change under the `BatchOutcome` ordering contract.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use futures::StreamExt as _;
+use futures::stream::FuturesUnordered;
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::future_producer::OwnedDeliveryResult;
@@ -24,6 +26,21 @@ pub(crate) const QUEUE_FULL: &str = "kafka producer queue full";
 /// Reported for changes not produced because the delivery fence became invalid first.
 pub(crate) const FENCE_LOST: &str =
     "not produced: the delivery fence is no longer valid (the partition lease was lost)";
+
+/// How the changes of one group key in a batch are handed to librdkafka.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyOrder {
+    /// A change is produced only after the previous change of its key was delivered, so a failed
+    /// change is never followed in Kafka by a later change of its key. librdkafka alone does not
+    /// give that: a queued record that times out (`message.timeout.ms`) leaves a gap, and the
+    /// records behind it are still written once the broker is back ("Message timeout
+    /// considerations" in librdkafka's INTRODUCTION.md). A key with *k* changes in one batch
+    /// takes *k* round trips; different keys are pipelined.
+    StopAndWait,
+    /// Every change is enqueued at once. Only inside a transaction, which any failure aborts, so
+    /// a gap is never visible to `read_committed` consumers.
+    Pipelined,
+}
 
 fn produce_error(topic: &str, e: &KafkaError) -> SinkError {
     SinkError {
@@ -48,29 +65,25 @@ fn delivery_outcome<Canceled>(
     }
 }
 
-/// An enqueued change waiting for its delivery report.
-struct InFlight {
+/// The delivery report of the change at `index`.
+async fn report(
     index: usize,
     topic: String,
     future: DeliveryFuture,
-}
-
-impl InFlight {
-    async fn outcome(self) -> (usize, Result<(), SinkError>) {
-        let result = self.future.await;
-        (self.index, delivery_outcome(result, &self.topic))
-    }
+) -> (usize, Result<(), SinkError>) {
+    (index, delivery_outcome(future.await, &topic))
 }
 
 /// Produce every change of `batch` as one record and await every delivery report. A change waits
-/// at most `queue_full_timeout` for room in the local queue; after that it and the rest of the
-/// batch are `Retryable`.
+/// at most `queue_full_timeout` for room in the local queue; after that it and every change not
+/// produced yet are `Retryable` ([`QUEUE_FULL`]). With [`KeyOrder::StopAndWait`] a change whose
+/// encode, enqueue or delivery fails stops its key: its later changes in the batch are not
+/// produced and are `Retryable`.
 ///
 /// With a `delivery`, every record carries `walle-pipeline`, `walle-partition`, `walle-epoch` and
 /// its offset, and `delivery.fence` is checked immediately before each record is handed to the
-/// producer. The first invalid answer stops the batch: that change and every later one are
-/// `Retryable` ([`FENCE_LOST`]) and were never produced; the changes before it keep their real
-/// outcomes.
+/// producer. The first invalid answer stops the batch: that change and every change not produced
+/// yet are `Retryable` ([`FENCE_LOST`]); the changes produced before it keep their real outcomes.
 ///
 /// Residual: a record already handed to librdkafka's queue before the fence turned invalid is not
 /// recalled. It can still be sent, also after the owner resumed or a new owner took over, so
@@ -82,25 +95,94 @@ pub(crate) async fn produce_all(
     traceparent: Option<&str>,
     queue_full_timeout: Duration,
     delivery: Option<Delivery<'_>>,
+    order: KeyOrder,
 ) -> BatchOutcome {
+    let keys: Vec<Bytes> = batch.iter().map(Change::group_key).collect();
     let mut outcomes: Vec<Option<Result<(), SinkError>>> = vec![None; batch.len()];
-    let mut in_flight: VecDeque<InFlight> = VecDeque::new();
+    let mut in_flight = FuturesUnordered::new();
+    // Under `StopAndWait`: the keys with a change in flight (or released and about to be
+    // produced), each with its later changes waiting for that delivery.
+    let mut busy: HashMap<Bytes, VecDeque<usize>> = HashMap::new();
+    // Changes whose key's previous change was delivered: produced before the rest of the batch.
+    let mut released: VecDeque<usize> = VecDeque::new();
+    // Keys with a failed change: nothing more of them is produced. Empty on the happy path.
+    let mut failed: HashSet<Bytes> = HashSet::new();
+    // Why nothing more of the batch is produced (fence lost, queue full).
+    let mut stopped: Option<SinkError> = None;
+    let mut next = 0;
 
-    // Keys whose change failed before reaching Kafka: their later changes are not sent at
-    // all, so Kafka never holds them out of order. Empty on the happy path.
-    let mut failed_at_enqueue: HashSet<Bytes> = HashSet::new();
-
-    'changes: for (index, change) in batch.iter().enumerate() {
-        if !failed_at_enqueue.is_empty() && failed_at_enqueue.contains(&change.group_key()) {
-            outcomes[index] = Some(Err(SinkError::retryable(EARLIER_KEY_FAILED)));
-            continue;
+    // Settle one delivery report: record it and release or fail the rest of its key.
+    let mut settle = |(index, outcome): (usize, Result<(), SinkError>),
+                      busy: &mut HashMap<Bytes, VecDeque<usize>>,
+                      released: &mut VecDeque<usize>,
+                      failed: &mut HashSet<Bytes>,
+                      stopped: &Option<SinkError>| {
+        let key = &keys[index];
+        let ok = outcome.is_ok();
+        outcomes[index] = Some(outcome);
+        if !ok {
+            failed.insert(key.clone());
         }
+        let Some(waiting) = busy.get_mut(key) else {
+            return;
+        };
+        if ok
+            && stopped.is_none()
+            && let Some(following) = waiting.pop_front()
+        {
+            released.push_back(following);
+        } else {
+            // A failed key's waiting changes get their outcome at the end (EARLIER_KEY_FAILED,
+            // or the reason the batch stopped).
+            busy.remove(key);
+        }
+    };
+
+    'changes: loop {
+        let index = if let Some(index) = released.pop_front() {
+            if stopped.is_some() {
+                // Released before the batch stopped: not produced.
+                continue;
+            }
+            index
+        } else if stopped.is_none() && next < batch.len() {
+            next += 1;
+            let index = next - 1;
+            let key = &keys[index];
+            if failed.contains(key) {
+                continue;
+            }
+            if order == KeyOrder::StopAndWait {
+                if let Some(waiting) = busy.get_mut(key) {
+                    waiting.push_back(index);
+                    continue;
+                }
+                busy.insert(key.clone(), VecDeque::new());
+            }
+            index
+        } else {
+            match in_flight.next().await {
+                Some(report) => {
+                    settle(report, &mut busy, &mut released, &mut failed, &stopped);
+                    continue;
+                }
+                None => break,
+            }
+        };
+
+        let change = &batch[index];
+        let key = &keys[index];
         let fencing = delivery.map(|d| d.fencing(index));
         let encoded = match encode(template, change, traceparent, fencing) {
             Ok(e) => e,
             Err(e) => {
-                outcomes[index] = Some(Err(e));
-                failed_at_enqueue.insert(change.group_key());
+                settle(
+                    (index, Err(e)),
+                    &mut busy,
+                    &mut released,
+                    &mut failed,
+                    &stopped,
+                );
                 continue;
             }
         };
@@ -120,20 +202,13 @@ pub(crate) async fn produce_all(
         let mut queue_full_since: Option<Instant> = None;
         loop {
             if delivery.is_some_and(|d| !d.fence.is_valid()) {
-                for outcome in &mut outcomes[index..] {
-                    if outcome.is_none() {
-                        *outcome = Some(Err(SinkError::retryable(FENCE_LOST)));
-                    }
-                }
-                break 'changes;
+                stopped = Some(SinkError::retryable(FENCE_LOST));
+                busy.remove(key);
+                continue 'changes;
             }
             match producer.send_result(record) {
                 Ok(future) => {
-                    in_flight.push_back(InFlight {
-                        index,
-                        topic: encoded.topic.clone(),
-                        future,
-                    });
+                    in_flight.push(report(index, encoded.topic.clone(), future));
                     break;
                 }
                 Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), back)) => {
@@ -141,43 +216,47 @@ pub(crate) async fn produce_all(
                     let since = *queue_full_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= queue_full_timeout {
                         // Other deliveries keep the queue full: give up on this change and
-                        // the rest of the batch; what is enqueued is still awaited below.
-                        for outcome in &mut outcomes[index..] {
-                            if outcome.is_none() {
-                                *outcome = Some(Err(SinkError::retryable(QUEUE_FULL)));
-                            }
-                        }
-                        break 'changes;
+                        // the rest of the batch; what is enqueued is still awaited.
+                        stopped = Some(SinkError::retryable(QUEUE_FULL));
+                        busy.remove(key);
+                        continue 'changes;
                     }
-                    // Make room: wait for the oldest outstanding delivery, then retry.
-                    match in_flight.pop_front() {
-                        Some(oldest) => {
-                            let (i, outcome) = oldest.outcome().await;
-                            outcomes[i] = Some(outcome);
+                    // Make room: wait for an outstanding delivery, then retry.
+                    match in_flight.next().await {
+                        Some(report) => {
+                            settle(report, &mut busy, &mut released, &mut failed, &stopped);
                         }
                         None => tokio::time::sleep(Duration::from_millis(1)).await,
                     }
                 }
                 Err((e, _)) => {
-                    outcomes[index] = Some(Err(produce_error(&encoded.topic, &e)));
-                    failed_at_enqueue.insert(change.group_key());
+                    let error = produce_error(&encoded.topic, &e);
+                    settle(
+                        (index, Err(error)),
+                        &mut busy,
+                        &mut released,
+                        &mut failed,
+                        &stopped,
+                    );
                     break;
                 }
             }
         }
     }
-    for pending in in_flight {
-        let (i, outcome) = pending.outcome().await;
-        outcomes[i] = Some(outcome);
-    }
 
-    enforce_key_order(
-        batch,
-        outcomes
-            .into_iter()
-            .map(|o| o.expect("every change has an outcome"))
-            .collect(),
-    )
+    // Not produced: after a failure of its key, or after the batch stopped.
+    let outcomes = outcomes
+        .into_iter()
+        .zip(&keys)
+        .map(|(outcome, key)| match outcome {
+            Some(outcome) => outcome,
+            None => Err(match &stopped {
+                Some(reason) if !failed.contains(key) => reason.clone(),
+                _ => SinkError::retryable(EARLIER_KEY_FAILED),
+            }),
+        })
+        .collect();
+    enforce_key_order(batch, outcomes)
 }
 
 /// The `BatchOutcome` ordering contract: after the first failed change of a group key, later
@@ -261,6 +340,7 @@ mod tests {
             None,
             Duration::from_secs(1),
             Some(delivery),
+            KeyOrder::StopAndWait,
         )
         .await;
         assert_eq!(outcome.len(), 5);
@@ -275,6 +355,70 @@ mod tests {
         }
         // Checked once per record, and not again after the first invalid answer.
         assert_eq!(fence.checks.load(Ordering::SeqCst), 3);
+    }
+
+    /// The fence is checked once per produce attempt, so its count is the number of records
+    /// handed to librdkafka.
+    async fn produce_attempts(order: KeyOrder) -> (BatchOutcome, usize) {
+        let producer = offline_producer();
+        let template = TopicTemplate::parse("cdc").unwrap();
+        // Keys: k1, k1, k2. No broker: k1's first change times out.
+        let batch = vec![
+            change("main", 1, 1),
+            change("main", 2, 1),
+            change("main", 3, 2),
+        ];
+        let fence = FlipAfter {
+            valid: usize::MAX,
+            checks: AtomicUsize::new(0),
+        };
+        let delivery = Delivery {
+            pipeline: "p",
+            partition: 0,
+            epoch: 1,
+            offsets: &[1, 2, 3],
+            fence: &fence,
+        };
+        let outcome = produce_all(
+            &producer,
+            &template,
+            &batch,
+            None,
+            Duration::from_secs(1),
+            Some(delivery),
+            order,
+        )
+        .await;
+        (outcome, fence.checks.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn stop_and_wait_never_produces_after_a_failed_change_of_its_key() {
+        let (outcome, attempts) = produce_attempts(KeyOrder::StopAndWait).await;
+        // k1's second change waited for its first, which failed: never handed to librdkafka.
+        assert_eq!(attempts, 2);
+        assert!(
+            outcome[0]
+                .as_ref()
+                .unwrap_err()
+                .message
+                .contains("kafka produce to")
+        );
+        assert_eq!(outcome[1], Err(SinkError::retryable(EARLIER_KEY_FAILED)));
+        assert!(
+            outcome[2]
+                .as_ref()
+                .unwrap_err()
+                .message
+                .contains("kafka produce to")
+        );
+    }
+
+    #[tokio::test]
+    async fn pipelined_enqueues_every_change_at_once() {
+        let (outcome, attempts) = produce_attempts(KeyOrder::Pipelined).await;
+        assert_eq!(attempts, 3);
+        assert_eq!(outcome[1], Err(SinkError::retryable(EARLIER_KEY_FAILED)));
     }
 
     #[tokio::test]
@@ -300,6 +444,7 @@ mod tests {
             None,
             Duration::from_secs(1),
             Some(delivery),
+            KeyOrder::StopAndWait,
         )
         .await;
         assert_eq!(outcome, vec![Err(SinkError::retryable(FENCE_LOST)); 3]);
@@ -325,6 +470,7 @@ mod tests {
             None,
             Duration::from_secs(1),
             Some(delivery),
+            KeyOrder::StopAndWait,
         )
         .await;
         assert_eq!(outcome.len(), 3);

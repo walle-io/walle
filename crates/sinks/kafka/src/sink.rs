@@ -17,7 +17,7 @@ use walle_core::sink::{
 use walle_core::{Change, RouteField, RouteKind};
 use walle_telemetry::trace::current_traceparent;
 
-use crate::produce::produce_all;
+use crate::produce::{KeyOrder, produce_all};
 use crate::record::TopicTemplate;
 use crate::{KafkaConfig, KafkaTransactionalSink};
 
@@ -184,6 +184,7 @@ impl KafkaSink {
             current_traceparent().as_deref(),
             self.queue_full_timeout,
             delivery,
+            KeyOrder::StopAndWait,
         )
         .await
     }

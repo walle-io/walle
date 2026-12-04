@@ -147,11 +147,20 @@ The fields map to librdkafka properties:
 This section describes `at_least_once` and `at_most_once`; for `exactly_once` see
 [Exactly once](#exactly-once).
 
-Within one sink call, walle hands every change to the producer in log order and then waits for
-all of their delivery reports. Records of one key share a partition, and the idempotent producer
-keeps a partition's order. After the first failed change of a key, every later change of that key
-in the call is reported failed (retryable) too, even if Kafka took it. So a key's changes are
-parked and redelivered in order, starting from the first failed one.
+Within one sink call, walle hands the changes to the producer in log order and waits for all of
+their delivery reports. Records of one key share a partition.
+
+- **One key's changes are sent one at a time.** A key's next change of a call is handed to the
+  producer only after the previous one was acknowledged; different keys are pipelined. The
+  reason: a record that waits in the producer past `message_timeout_ms` (a broker outage) fails,
+  while the records queued behind it are still written once the broker is back, which would put a
+  later change of the key in Kafka ahead of the failed one. The cost: a key with _k_ changes in
+  one call takes _k_ round trips, each up to `linger_ms` plus the broker's acknowledgement (500
+  changes of one key took about 3.8 s with the default `linger_ms: 5` and 0.2 s with
+  `linger_ms: 0` against a local broker). Lower `linger_ms` if a few keys change very often.
+- A failed change stops its key: the key's later changes in the call are reported failed
+  (retryable) and not sent. So a key's changes are parked and redelivered in order, starting from
+  the first failed one.
 
 - Errors that cannot succeed on retry are fatal and go straight to the dead-letter queue: record
   too large (`message_max_bytes`), invalid topic, topic or cluster authorization failed, policy
@@ -164,12 +173,11 @@ parked and redelivered in order, starting from the first failed one.
   alone and never takes other changes with it.
 - If the producer reaches a fatal state, walle reports that call's changes retryable and builds a
   new producer before the next call.
-- **Duplicates.** Delivery is at-least-once: a record whose acknowledgement was lost is sent again,
-  and consumers should drop duplicates by `walle-idempotency-key`. Rarely, a later change of a key
-  is already in Kafka when an earlier one failed: with record-level errors, or when the
-  idempotent producer fails fatally. The consumer then sees that later record twice, once before
-  and once after the earlier one's redelivery. The last record of each key is still the source's
-  current state.
+- **Duplicates.** Delivery is at-least-once: a record whose acknowledgement was lost (a timeout
+  after it was sent) is sent again, and consumers should drop duplicates by
+  `walle-idempotency-key`. A redelivery repeats a key's changes from the failed one on, in order;
+  a later change of a key never reaches Kafka before an earlier one that failed. The last record
+  of each key is the source's current state.
 - To avoid duplicates altogether use `delivery: exactly_once`.
 
 Not supported yet: AWS MSK IAM and GSSAPI (Kerberos) authentication, null-value tombstones for log

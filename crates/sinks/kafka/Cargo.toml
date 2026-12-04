@@ -14,6 +14,7 @@ testing = []
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+futures.workspace = true
 rdkafka.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -26,7 +27,6 @@ walle-telemetry.workspace = true
 [dev-dependencies]
 # Self dev-dependency: turns the `testing` feature on for this crate's own tests.
 walle-sink-kafka = { workspace = true, features = ["testing"] }
-futures.workspace = true
 tracing.workspace = true
 walle-telemetry = { workspace = true, features = ["testing"] }
 walle-testkit = { workspace = true, features = ["kafka"] }
