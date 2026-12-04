@@ -6,6 +6,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Features
 
+- Per-source log namespaces (plan 12c) (8b1d0fa)
 - Helm chart (plan 12b) (cf01187)
 - Distributed mode, part 1 (plan 12a) — leased readers and workers over the system DB (69deda0)
 - Docs site, edge image and pre-publication hardening (plan 11) (2f96417)
@@ -33,12 +34,14 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after plan 12b (0824046)
 - Regenerate the changelog after plan 12a-F (b4a9001)
 - Regenerate the changelog after plan 12a (73a6831)
 - Regenerate the changelog after the plan 11 squash (2584f4b)
 
 ### Infrastructure
 
+- **gitleaks:** Allow the shared-log fixture's idempotency keys (7bf5655)
 - **docs-links:** Check this repo's own file links against the checkout (2be9e20)
 - Give the integration jobs 45 minutes (e9006ce)
 - Free runner disk in the check job (a53b8cd)
@@ -48,6 +51,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Other
 
+- chore(deps): update pin-project-lite 0.2.18 -> 0.2.19 (0.2.18 was yanked) (22a8d1d)
 - chore: move to the walle-io GitHub organization (4ec618f)
 - test: fix recurring flaky tests and add Kafka restart diagnostics (e6e51f4)
 
