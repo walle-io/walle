@@ -27,6 +27,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Bug fixes
 
+- Deferred cleanup — test reliability, NATS start, image label, discard ordering (126ef43)
 - **webhook:** Let the sink config override host (340ec85)
 - Delivery fencing for distributed mode (plan 12a-F) (2da9536)
 - **testkit:** Kafka start readiness by probe, diagnosed and retried (d8c7362)
@@ -34,6 +35,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after plan 12c (e14d869)
 - Regenerate the changelog after plan 12b (0824046)
 - Regenerate the changelog after plan 12a-F (b4a9001)
 - Regenerate the changelog after plan 12a (73a6831)
