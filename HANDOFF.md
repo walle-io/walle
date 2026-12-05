@@ -2553,3 +2553,155 @@ one PG 16 run of `kafka::e2e_kafka_exactly_once_delivers_each_change_once`, wher
 metadata ("topic cdc.items has no metadata"): `read_topic`'s metadata wait shares the read's 3 s timeout under load
 (test harness, untouched by this fix; deferred).
 
+## Backfills part 2: 4b (plan 4b, 2026-12-10)
+
+Plan: `docs/superpowers/plans/2026-12-10-backfills-part2.md` (Part A, Tasks A1 to A6, plus Task A7 added by ruling
+A7-R1 and a final fix wave after the whole-branch review; Part B, 4c, follows on a fresh branch after this merge);
+decisions D1 to D17 (Revision 1 holds the owner's approval) and the Part A execution record (rulings R1, R2, A2-R1,
+A4-R1, the CLI fold-back, the A6 byte stop, A6-R1, A7-R1 and the final fix wave) are in
+`2026-12-10-backfills-part2-decisions.md`;
+task briefs, reports and the ledger are in `.superpowers/sdd/2026-12-10-backfills-part2/`. User-facing: the site's
+`operations/backfills.md` ("Tables without a primary key", "Unchanged TOAST columns and follow-ups", "Chunk size", "Idle
+sources"), `limitations.md` (Backfills), `sources/postgres.md`, `operations/monitoring.md` (`walle.backfill.followups`,
+`walle.backfill.chunk.bytes`, reason `key_changed`), `operations/api-and-tokens.md` (`gave_up`, redaction),
+`operations/upgrades.md` (migration 0018, the `x-walle-redacted` value) and the generated CLI (`walle backfill start
+--key`) and configuration (`backfill.chunk_bytes`) references. Branch `claude/plan-4b-backfills-78bdb0`; nothing was pushed, tagged
+or released.
+
+**Design.**
+- **Range-shaped state (A1, D7).** Migration `0018_backfill_ranges` adds `walle.backfill_ranges` (one row per range:
+  bounds, cursor, `exhausted`, a jsonb follow-up set, counters, `gave_up`) and `key`, `parallelism`, `key_source`,
+  `key_columns`, `gave_up`, `gave_up_keys` (A7) on `walle.backfills`. It moves every pending or running backfill's cursor into range 0, so a
+  4a backfill in flight resumes where it was (`shared_log_upgrade.rs::backfill_cursor_moves_to_range_zero` on the 12c
+  fixture). `BackfillStore` is `start(id, est, plan)` (plan written all or nothing, first writer wins),
+  `chunk_done(id, range, done)` (settle, requeue, cap, cursor; completion decided in SQL when every range is exhausted
+  with no follow-ups), `restart_ranges`, and `record_key`. Part A runs one range (`parallelism` is stored, not used).
+- **Follow-up chunks (A3, D2, D3).** The reconciler's window records per key whether an invisible change was a partial
+  update (`op == Update && changed_cols.is_some()`); `Insert::Dispatched.refetch` names the evicted rows to read again
+  (none after an invisible truncate; never a moved key's old key). They are persisted with the `chunk_done` of the chunk
+  that evicted them. Before a keyset read that starts after an earlier `chunk_done` persisted them, up to the sizer's
+  limit of those keys are read as a point chunk
+  (`WHERE (<key>) IN (...)`, its own window, snapshot and L, through `try_insert` like any chunk). A key evicted again
+  by a partial update is requeued; after `FOLLOWUP_ATTEMPTS` = 3 it is given up. The set is capped at 50,000 keys per
+  range (overflow is given up). A backfill with given-up keys ends `completed` (D2).
+- **Given-up keys are shown (A7, rulings A6-R1 and A7-R1).** The store keeps the exact count and the last 100 given-up
+  keys per backfill (`gave_up_keys`, jsonb, added to the unmerged 0018), cap-overflow keys included, written in the same
+  transaction as `chunk_done`. `walle backfill status` prints `gave up: <count>` and the keys (`--json`:
+  `gave_up {count, recent_keys}`); the API's `gave_up {count, recent_keys}` leaves `recent_keys` out without
+  `data:read` (`x-walle-redacted: filter,gave_up.recent_keys`, was `filter`); the UI row shows the count with an
+  expandable key list. The WARN and the `gave_up` metric come only after `chunk_done` succeeded (a refused one logs and
+  meters nothing), and cap overflow is metered from the store's returned delta. The WARN carries the backfill id and the
+  count, never the keys (final fix wave), since keys are row data.
+- **Keys (A4, D5).** `key.rs` resolves, at the probe and again at every chunk's snapshot: a declared key (`--key`,
+  API `key`; must match, in order, the key columns of a unique, btree, valid, non-partial, non-expression, immediate
+  index over NOT NULL columns), else the primary key, else the replica identity index; otherwise `NoKey` naming
+  `--key`. A changed key is `KeyChanged` (retried 5 times, reason `key_changed`, then fails). The initial snapshot
+  includes replica-identity-index tables and lists skipped ones in one WARN. `walle backfill status` and the API show
+  `key_source` and `key_columns`; the UI start dialog takes key columns.
+- **Tables whose changes carry no key are refused (A4-R1).** Replica identity NOTHING, DEFAULT without a primary key, or
+  USING INDEX on a dropped index: every change has one empty group key, so a concurrent change evicted whole chunks and
+  their rows were never re-sent. This silent loss existed since 4a for primary-key tables with REPLICA IDENTITY NOTHING
+  (4a's "conservative" reading was wrong); 4b refuses them at the probe, at every chunk (`KeyChanged`) and in the
+  initial snapshot, with a message naming `ALTER TABLE ... REPLICA IDENTITY USING INDEX <index>` or `FULL`.
+- **Publication column lists must keep the change key (final fix wave, the A4-R1 class).** Postgres 15+ accepts a
+  column list without the replica identity's columns on an insert-only publication; the changes then key by the identity
+  columns left (none, or not unique) and one streamed insert evicted every chunk row sharing them, never re-sent.
+  `key::check_identity_published` refuses a table whose list leaves out a primary-key column (DEFAULT), an index column
+  (USING INDEX) or, under FULL, a column of the backfill key: at the probe (from `pg_publication_tables.attnames`), at
+  every chunk (a direct `NoKey`, not through `check_key`) and in the initial-snapshot selection (skipped, in the WARN).
+  The message names the table, the columns and the fix (add them to the column list, or change REPLICA IDENTITY).
+- **Byte-sized chunks (A5, D6, plus the A6 stop).** `ChunkSizer` per table task: first limit `min(100, chunk_size)`,
+  then `chunk_bytes / EWMA(bytes per row)` (alpha 0.5), growth at most x4, shrink at once, cap `chunk_size`.
+  `ChunkRead.bytes` is the received text of the replicated columns. A6 added `ChunkRequest::max_bytes`: a keyset chunk
+  stops after the row that reaches `chunk_bytes` (then it is not the last) and decodes rows as they arrive, so the
+  first chunk of wide rows is bounded too. Config `backfill.chunk_bytes` (64KiB to 1GiB, default 8MiB).
+- **Idle sources (A2, D4 amended by A2-R1).** No code: the verify-first test passed. Docs describe the measured waits.
+
+**Decisions that are not obvious.**
+- **No `record_end_bound` (A2-R1).** After `pg_switch_wal()` the insert LSN sits 40 bytes into the new segment where no
+  record ends, but the background writer's standby snapshot (`LOG_SNAPSHOT_INTERVAL_MS`, 15 s) is decoded and
+  confirmed within about 15 s, so the chunk completes. `wal_sender_timeout` changes nothing (measured 60 s vs 5 s), so
+  the docs do not recommend lowering it; `archive_timeout` is described as likely the same, unmeasured.
+- **Only partial-update evictions are re-read (D2).** A full change or delete already gives the sink the key's whole
+  newer state; re-reading those would add load and duplicates. `emitted` in the follow-up metric also counts keys a
+  newer full change superseded.
+- **The declared key must be an index, in index order (D5)**, so keyset paging is an index range scan and never a sort.
+- **The byte stop (A6) instead of a smaller start.** D6's 100-row start and x4 growth stay; a stop bounds every keyset
+  chunk to `chunk_bytes` plus one row whatever the rows' width. Point chunks ignore it (they must return every key).
+- **`gave_up` is a Part A surface (A6-R1), with the keys kept in 0018 (A7-R1).** D2 asks for given-up keys in status,
+  so the gap was closed before merge instead of in Part B; 0018 is unmerged, so it was amended rather than adding 0019.
+  Only the last 100 keys are kept (the count is exact), so the row stays small.
+- **Follow-ups are keyed by the keyset key, eviction by the change key.** With a declared `--key` or a USING INDEX
+  identity other than the keyset key, a partial update that also changes the keyset key's columns is settled `absent`
+  and its unchanged TOAST columns are not re-read; documented in `limitations.md`, no code change.
+- The order checker is copied into `crates/bin/walle/tests/common/order.rs` (generic key, version column, full-image
+  check) because `e2e.rs` belonged to the cleanup session (D16); folding them is a follow-up.
+
+**Suites.**
+- New e2e `crates/bin/walle/tests/backfills_part2.rs` (5 tests, `#[ignore]`, each with its own containers, single mode,
+  `heavy_slot`):
+  - `e2e_toast_followup_delivers_unchanged_toast`: 20,000 rows with a 20 KiB `STORAGE EXTERNAL` text column, four
+    writers of partial updates, `chunk_size 500`; every key's last delivered `doc` equals the source except given-up
+    keys (cap 1 %), the order check with a full-image check on `read` rows, `followups{emitted} > 0`.
+  - `e2e_backfill_without_pk_uses_replica_identity_index`: 20,000 rows, `REPLICA IDENTITY USING INDEX`, four writers;
+    `key_source replica_identity (id)`, the order check, evictions > 0, rows + evicted = 20,000.
+  - `e2e_idle_cluster_backfill_completes`: system DB on its own container, fill, slot caught up, `pg_switch_wal()`
+    (gap 40 asserted), backfill completes within 90 s.
+  - `e2e_wide_rows_stay_within_chunk_bytes`: 2,000 rows of 1 MiB, `chunk_bytes: 8MiB`, a spawned `walle
+    --roles=reader`; no chunk above 16 MiB (Prometheus buckets), memory growth < 256 MiB (macOS: `vmmap` physical
+    footprint, since `ps` RSS counts the allocator's reclaimable pages; Linux: `VmRSS`/`VmHWM`).
+  - `e2e_source_db_untouched_by_part2`: 4a's catalog diff plus publication tables, replica identities, slots,
+    extensions, policies, roles and role settings, taken while walle runs, across a declared-key backfill, a
+    follow-up-heavy backfill and the idle case.
+- Per task: store conformance (memory and Postgres) for plans, ranges, follow-ups, `record_key` (incl. its
+  `updated_at`), `gave_up_keys_are_kept_bounded_and_counted`; reconciler, manager (fake source) and sizer unit tests
+  incl. a proptest, and `gave_up_is_logged_and_metered_only_after_chunk_done_succeeds` /
+  `gave_up_key_is_logged_when_recorded` (one WARN with the count, no key); `key.rs`
+  `identity_columns_left_out_of_the_publication_are_refused`; `backfill_chunk.rs` (point chunks for awkward keys,
+  resolved keys, identity NOTHING refused, publication column lists without the identity refused, whole or partial, the
+  byte stop), `backfill_manager.rs` (replica-identity order, declared key, dropped index, keyless tables and a column
+  list without the primary key refused under concurrent inserts, initial-snapshot WARN incl. a column-list table),
+  `backfill_idle.rs` (switch case and the `wal_sender_timeout` measurement); API
+  (`view_shows_gave_up_and_hides_keys_without_data_read`), CLI status and vitest cases for `--key` and `gave_up`.
+
+**Measurements.**
+- **Idle waits (A2;** one 100-row chunk, from create to `completed`, incl. the 200 ms poll; source cluster with no
+  other writer):
+
+  | Postgres | wal_sender_timeout | after the fill's commit | after CHECKPOINT | after pg_switch_wal() |
+  |---|---|---|---|---|
+  | 17 | 60 s (default) | 0.21 s | 0.10 s | 12.2 s |
+  | 17 | 5 s | 0.21 s | 0.10 s | 12.1 s |
+  | 15 | 60 s (default) | 0.21 s | 0.24 s | 11.9 s |
+  | 15 | 5 s | 0.21 s | 0.11 s | 12.2 s |
+
+  Switch case through the binary (A6 e2e): 11.7 and 12.0 s (two runs; bound 90 s), and the catalog-diff test's idle step completed within its 90 s too.
+- **Follow-ups (A6 e2e, PG 17):** 20,000 TOASTed rows under four writers: 79 to 91 chunks, 76 to 109 evictions, every one a follow-up (`queued` = `emitted`, 0 requeued), backfill in 24 to 31 s; no key given up in any run.
+- **Wide rows (A6 e2e, PG 17, macOS, debug build):** before the byte stop, a 100 MiB first chunk and 220 to 290 MiB
+  growth (RSS read 260 to 490 MiB, mostly reclaimable allocator pages); after it, 286 chunks of about 8 MiB and
+  53 to 67 MiB growth.
+
+**Verification** (final, after Task A7 and the final fix wave, at 0e4e9fd, Apple M2 Pro, Docker Desktop; one PG
+version at a time; the HANDOFF commit after it is docs-only):
+
+| Check | Result | Time |
+|---|---|---|
+| `just ci` | 1,819 passed, 0 failed, 514 ignored | 153 s |
+| `cargo deny check advisories licenses sources` | ok | 2 s |
+| `cargo +1.95 check --workspace --locked` | ok | 7 s |
+| `just ui-check` | ok | 8 s |
+| `just docs-check` | ok (all internal links valid) | 4 s |
+| `just helm-check` | ok | 15 s |
+| `cargo test --workspace --no-fail-fast -- --ignored`, PG 17 | 514 passed, 0 failed | 1,268 s |
+| same, PG 15 | 514 passed, 0 failed | 1,229 s |
+| same, PG 19 | 514 passed, 0 failed | 1,200 s |
+
+No flaky rerun was needed. The earlier A6 run (at 6e40096, 510 ignored tests) found 10 stale expectations predating
+Part A, fixed in 6e40096; the 514 now include the tests added since (A7, the fix wave, and `main` 99a8ff2's rebase).
+
+**Deferred.**
+- Folding `tests/common/order.rs` and `e2e.rs`'s `assert_backfill_order` together.
+- Parked minors per task are in the decisions file's execution record and `progress.md` (index collation/opclass not
+  checked against the column's, documented as a limitation; partitioned tables' `relreplident`; A7's review minors other
+  than the upgrade note and the WARN wording).
+- Part B (4c): parallel ranges, throttling, `ctid` ranges for FULL tables, the chaos test and the local measurement.

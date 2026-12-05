@@ -24,6 +24,10 @@ const POLL_NOTE = /within its poll interval/iu;
 const PERCENT = /40%/u;
 const ONE_SECOND_ROWS = /1,200/u;
 const NEEDS_OPERATOR = /needs the operator role/iu;
+const KEY_COLUMNS = /^key columns/iu;
+const GAVE_UP = /gave up/iu;
+const GAVE_UP_3 = /3 gave up/iu;
+const LAST_2_OF_3 = /last 2 of 3/iu;
 
 function backfill(id: string, over: Partial<BackfillView> = {}): BackfillView {
   return {
@@ -35,9 +39,13 @@ function backfill(id: string, over: Partial<BackfillView> = {}): BackfillView {
     pipelines: null,
     initial: null,
     state: "running",
+    key: null,
+    key_source: null,
+    key_columns: null,
     rows: 1200,
     chunks: 3,
     evicted: 0,
+    gave_up: { count: 0, recent_keys: [] },
     estimated_rows: 3000,
     error: null,
     created_at: "2026-11-29T10:00:00Z",
@@ -229,6 +237,55 @@ describe("backfills page", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
+  it("start sends the declared key columns when filled", async () => {
+    const bodies: unknown[] = [];
+    const { user } = await open(operator, {
+      "POST /api/v1/backfills": async (req) => {
+        bodies.push(await req.json());
+        return json([backfill("bf-6")], 201);
+      },
+    });
+    const dialog = await openStartDialog(user);
+    await user.type(within(dialog).getByLabelText(TABLE), "public.events");
+    await user.type(
+      within(dialog).getByLabelText(KEY_COLUMNS),
+      " tenant , seq ,"
+    );
+    await user.click(
+      within(dialog).getByRole("button", { name: START_SUBMIT })
+    );
+    await waitFor(() =>
+      expect(bodies).toEqual([
+        { source: "main", tables: ["public.events"], key: ["tenant", "seq"] },
+      ])
+    );
+  });
+
+  it("rows show where the key comes from", async () => {
+    await open(operator, {
+      "GET /api/v1/backfills": () =>
+        json([
+          backfill("bf-1", {
+            key_source: "replica_identity",
+            key_columns: ["id"],
+          }),
+          backfill("bf-2", {
+            key: ["tenant", "seq"],
+            state: "pending",
+          }),
+          backfill("bf-3", {
+            key_source: "primary_key",
+            key_columns: ["id"],
+          }),
+        ]),
+    });
+    expect(
+      await main().findByText("replica identity index (id)")
+    ).toBeInTheDocument();
+    expect(main().getByText("declared (tenant, seq)")).toBeInTheDocument();
+    expect(main().getByText("primary key (id)")).toBeInTheDocument();
+  });
+
   it("pipelines are limited to the chosen source's pipelines", async () => {
     const bodies: unknown[] = [];
     const { user } = await open(operator, {
@@ -351,5 +408,36 @@ describe("backfills page", () => {
     expect((await screen.findAllByText(NEEDS_OPERATOR)).length).toBeGreaterThan(
       0
     );
+  });
+
+  it("shows the given-up count and an expandable list of the recent keys", async () => {
+    const gaveUp = backfill("bf-1", {
+      state: "completed",
+      gave_up: { count: 3, recent_keys: [["7"], ["ada", null]] },
+    });
+    const { user } = await open(operatorReader, {
+      "GET /api/v1/backfills": () => json([gaveUp]),
+    });
+    expect(await main().findByText(GAVE_UP_3)).toBeInTheDocument();
+    expect(main().getByText(LAST_2_OF_3)).toBeInTheDocument();
+    expect(main().getByText("(ada, NULL)")).not.toBeVisible();
+    await user.click(main().getByText(GAVE_UP_3));
+    expect(main().getByText("(7)")).toBeVisible();
+    expect(main().getByText("(ada, NULL)")).toBeVisible();
+  });
+
+  it("shows nothing about given-up keys when there are none", async () => {
+    await open(operator);
+    expect(await main().findByText("bf-1")).toBeInTheDocument();
+    expect(main().queryByText(GAVE_UP)).not.toBeInTheDocument();
+  });
+
+  it("shows only the given-up count without data:read", async () => {
+    await open(viewer, {
+      "GET /api/v1/backfills": () =>
+        json([backfill("bf-1", { gave_up: { count: 3 } })]),
+    });
+    expect(await main().findByText(GAVE_UP_3)).toBeInTheDocument();
+    expect(main().getByText(GAVE_UP_3).closest("details")).toBeNull();
   });
 });

@@ -15,6 +15,8 @@ use tokio::task::JoinHandle;
 use walle_core::{Change, Op, Row, Value};
 use wiremock::{Request, Respond, ResponseTemplate};
 
+pub mod order;
+
 /// Upper bound for any single wait in these tests.
 pub const WAIT: Duration = Duration::from_secs(30);
 /// How long a SIGTERM may take to stop a process ([`Proc::terminate`]). A stop hands its leases

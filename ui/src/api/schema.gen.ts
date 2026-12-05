@@ -515,6 +515,11 @@ export interface components {
              */
             initial: string | null;
             state: components["schemas"]["BackfillState"];
+            /** @description The key columns the operator declared; `null` to resolve them from the table. */
+            key: string[] | null;
+            key_source: components["schemas"]["KeySource"] | null;
+            /** @description The key columns the table is read in, in order; `null` until the reader resolved them. */
+            key_columns: string[] | null;
             /**
              * Format: int64
              * @description Rows copied so far.
@@ -527,6 +532,8 @@ export interface components {
              * @description Rows dropped because a pipeline's filter or table selection excluded them.
              */
             evicted: number;
+            /** @description The follow-up keys given up on; the backfill still completes. */
+            gave_up: components["schemas"]["GaveUpView"];
             /**
              * Format: int64
              * @description The planner's row estimate, once the reader started; `null` before.
@@ -747,6 +754,22 @@ export interface components {
          * @enum {string}
          */
         ErrorKind: "retryable" | "fatal" | "transform" | "unknown";
+        /**
+         * @description The follow-up keys a backfill gave up on: a key evicted by partial updates on each of its
+         *     three re-reads keeps its unchanged TOAST columns absent until its next full image.
+         */
+        GaveUpView: {
+            /**
+             * Format: int64
+             * @description How many keys were given up, in total.
+             */
+            count: number;
+            /**
+             * @description The most recent given-up keys (at most 100, oldest first), one entry per key column as
+             *     text (`null` for NULL). Key values are row data: only with `data:read`.
+             */
+            recent_keys?: (string | null)[][] | null;
+        };
         /** @description One consumer group's backlog over every partition. */
         GroupBacklogView: {
             group: string;
@@ -795,6 +818,11 @@ export interface components {
             config_matches: boolean;
             readiness: components["schemas"]["Readiness"];
         };
+        /**
+         * @description Where a backfill's key columns come from.
+         * @enum {string}
+         */
+        KeySource: "primary_key" | "replica_identity" | "declared" | "ctid";
         /** @description The holder of a source's reader lease. */
         LeaderView: {
             /** Format: uuid */
@@ -1332,13 +1360,20 @@ export interface components {
             source: string;
             /**
              * @description Tables to copy, as `schema.table`, at least one. A table must be published and have a
-             *     primary key, or its backfill fails with the reason.
+             *     key (its primary key, its replica identity index, or `key`), or its backfill fails with the
+             *     reason.
              */
             tables: string[];
             /** @description A SQL boolean expression restricting the copied rows (checked by the reader). */
             filter?: string | null;
             /** @description Deliver only to these pipelines of the source; empty or absent is every pipeline. */
             pipelines?: string[];
+            /**
+             * @description Key columns to read the tables in, in order: exactly the key columns of a valid,
+             *     non-partial, non-expression, non-deferrable unique btree index over NOT NULL columns
+             *     (checked by the reader). Absent: the primary key, else the replica identity index.
+             */
+            key?: string[] | null;
         };
         /** @description The tables a pipeline selects. */
         TablesView: {
@@ -1481,7 +1516,7 @@ export interface operations {
             /** @description The backfills, in id order */
             200: {
                 headers: {
-                    /** @description Without data:read: `filter`, the field left out */
+                    /** @description Without data:read: `filter,gave_up.recent_keys`, the fields left out */
                     "x-walle-redacted"?: string;
                     [name: string]: unknown;
                 };
@@ -1563,7 +1598,7 @@ export interface operations {
             /** @description The backfills created, one per table, in request order */
             201: {
                 headers: {
-                    /** @description Without data:read: `filter`, the field left out */
+                    /** @description Without data:read: `filter,gave_up.recent_keys`, the fields left out */
                     "x-walle-redacted"?: string;
                     [name: string]: unknown;
                 };
@@ -1571,7 +1606,7 @@ export interface operations {
                     "application/json": components["schemas"]["BackfillView"][];
                 };
             };
-            /** @description No table, a table that is not `schema.table` or is given twice, or a pipeline that does not read the source */
+            /** @description No table, a table that is not `schema.table` or is given twice, a pipeline that does not read the source, or a `key` with no column, an empty one or one given twice */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -1653,7 +1688,7 @@ export interface operations {
             /** @description The backfill */
             200: {
                 headers: {
-                    /** @description Without data:read: `filter`, the field left out */
+                    /** @description Without data:read: `filter,gave_up.recent_keys`, the fields left out */
                     "x-walle-redacted"?: string;
                     [name: string]: unknown;
                 };
@@ -1725,7 +1760,7 @@ export interface operations {
             /** @description The cancelled backfill */
             200: {
                 headers: {
-                    /** @description Without data:read: `filter`, the field left out */
+                    /** @description Without data:read: `filter,gave_up.recent_keys`, the fields left out */
                     "x-walle-redacted"?: string;
                     [name: string]: unknown;
                 };

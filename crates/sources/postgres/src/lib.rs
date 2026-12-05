@@ -29,7 +29,8 @@ pub fn apply_slot_name(pipeline_id: &str) -> String {
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod backfill_testing {
-    pub use crate::backfill::chunk::{ChunkError, ChunkRead, ChunkRequest, read_chunk};
+    pub use crate::backfill::chunk::{ChunkError, ChunkRead, ChunkRequest, ChunkScope, read_chunk};
+    pub use crate::backfill::key::KeyRequest;
     pub use crate::backfill::snapshot::PgSnapshot;
     use bytes::Bytes;
     use etl::{data::Cell, schema::ReplicatedTableSchema};

@@ -614,8 +614,15 @@ pub struct SourceConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct BackfillSettings {
-    /// Rows per chunk (1 to 1,000,000).
+    /// Most rows per chunk (1 to 1,000,000). The row limit starts at 100 and follows
+    /// `chunk_bytes`, up to this cap.
     pub chunk_size: u32,
+    /// Bytes a chunk aims at (64KiB to 1GiB): the next chunk's rows are this many bytes at the
+    /// size of the rows read so far, so wide rows read fewer, and a chunk stops after the row
+    /// that reaches it. A byte size, e.g. `8MiB`.
+    #[serde(deserialize_with = "chunk_bytes", serialize_with = "ser_byte_size")]
+    #[schemars(schema_with = "walle_core::config_schema::byte_size")]
+    pub chunk_bytes: ByteSize,
     /// Tables copied at once (1 to 64).
     pub max_tables: u32,
     /// Chunks of one table between read and durable (1 to 16).
@@ -637,6 +644,7 @@ impl Default for BackfillSettings {
         let defaults = BackfillConfig::default();
         Self {
             chunk_size: defaults.chunk_size,
+            chunk_bytes: ByteSize::b(defaults.chunk_bytes),
             max_tables: defaults.max_tables,
             max_pending_chunks: defaults.max_pending_chunks,
             max_rows_per_second: defaults.max_rows_per_second,
@@ -647,6 +655,8 @@ impl Default for BackfillSettings {
 
 impl BackfillSettings {
     const MAX_CHUNK_SIZE: u32 = 1_000_000;
+    const MIN_CHUNK_BYTES: ByteSize = ByteSize::kib(64);
+    const MAX_CHUNK_BYTES: ByteSize = ByteSize::gib(1);
     const MAX_TABLES: u32 = 64;
     const MAX_PENDING_CHUNKS: u32 = 16;
     const MAX_STATEMENT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -666,6 +676,9 @@ impl BackfillSettings {
             if !(1..=max).contains(&value) {
                 return Err(format!("backfill.{name} must be in 1..={max}"));
             }
+        }
+        if !(Self::MIN_CHUNK_BYTES..=Self::MAX_CHUNK_BYTES).contains(&self.chunk_bytes) {
+            return Err("backfill.chunk_bytes must be between 64KiB and 1GiB".into());
         }
         if self.max_rows_per_second == Some(0) {
             return Err("backfill.max_rows_per_second must be >= 1 (or null for unlimited)".into());
@@ -691,6 +704,7 @@ impl SourceConfig {
     pub fn backfill_config(&self) -> BackfillConfig {
         BackfillConfig {
             chunk_size: self.backfill.chunk_size,
+            chunk_bytes: self.backfill.chunk_bytes.as_u64(),
             max_tables: self.backfill.max_tables,
             max_pending_chunks: self.backfill.max_pending_chunks,
             max_rows_per_second: self.backfill.max_rows_per_second,
@@ -1095,6 +1109,12 @@ impl From<&OnFailureConfig> for FailurePolicy {
 fn duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
     let text = String::deserialize(deserializer)?;
     humantime::parse_duration(&text).map_err(serde::de::Error::custom)
+}
+
+/// `backfill.chunk_bytes`: a byte count or text such as `8MiB`.
+fn chunk_bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ByteSize, D::Error> {
+    ByteSize::deserialize(deserializer)
+        .map_err(|e| serde::de::Error::custom(format!("backfill.chunk_bytes: {e}")))
 }
 
 /// `backfill.statement_timeout`: a duration, or the number `0` for none.
@@ -2954,6 +2974,7 @@ sources:
         assert!(source.initial_snapshot);
         let backfill = source.backfill_config();
         assert_eq!(backfill.chunk_size, 1000);
+        assert_eq!(backfill.chunk_bytes, 8 * 1024 * 1024);
         assert_eq!(backfill.max_tables, 3);
         assert_eq!(backfill.max_pending_chunks, 4);
         assert_eq!(backfill.max_rows_per_second, Some(200));
@@ -2989,6 +3010,20 @@ sources:
             }
         }
         parse(&yaml("max_rows_per_second", "null")).unwrap();
+        let sized = |value: &str| {
+            parse(&yaml("chunk_bytes", value))
+                .map(|config| config.sources[1].backfill_config().chunk_bytes)
+        };
+        assert_eq!(sized("8MiB").unwrap(), 8 << 20);
+        assert_eq!(sized("1048576").unwrap(), 1 << 20);
+        assert_eq!(sized("64KiB").unwrap(), 64 << 10);
+        assert_eq!(sized("1GiB").unwrap(), 1 << 30);
+        for bad in [
+            "65535", "64KiB1", "1025MiB", "2GiB", "0", "lots", "-1", "\"\"",
+        ] {
+            let err = sized(bad).unwrap_err().to_string();
+            assert!(err.contains("backfill.chunk_bytes"), "{bad}: {err}");
+        }
         for bad in ["soon", "30"] {
             let err = parse(&yaml("statement_timeout", bad))
                 .unwrap_err()

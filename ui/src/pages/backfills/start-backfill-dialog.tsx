@@ -21,6 +21,14 @@ function tableProblem(text: string, taken: readonly string[]): string | null {
   return taken.includes(text) ? `${text} is already in the list.` : null;
 }
 
+/** The key columns typed as `a, b`: trimmed, empty entries dropped. */
+function keyColumns(text: string): string[] {
+  return text
+    .split(",")
+    .map((c) => c.trim())
+    .filter((c) => c !== "");
+}
+
 /** Starts one backfill per table of a source (operator), optionally filtered and for some pipelines. */
 export function StartBackfillDialog({
   initialSource,
@@ -40,6 +48,7 @@ export function StartBackfillDialog({
   const [draft, setDraft] = useState("");
   const [tableError, setTableError] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
+  const [key, setKey] = useState("");
   const [picked, setPicked] = useState<readonly string[]>([]);
 
   const schemas = useQuery({
@@ -72,6 +81,7 @@ export function StartBackfillDialog({
       tables: string[];
       filter?: string;
       pipelines?: string[];
+      key?: string[];
     }) => unwrap(await api.POST("/api/v1/backfills", { body })),
     onSuccess: async (created) => {
       toast({
@@ -131,6 +141,10 @@ export function StartBackfillDialog({
     (event: ChangeEvent<HTMLInputElement>) => setFilter(event.target.value),
     []
   );
+  const typeKey = useCallback(
+    (event: ChangeEvent<HTMLInputElement>) => setKey(event.target.value),
+    []
+  );
   const togglePipeline = useCallback(
     (id: string) =>
       setPicked((prev) =>
@@ -149,14 +163,16 @@ export function StartBackfillDialog({
         setTableError("Add at least one table, as schema.table.");
         return;
       }
+      const columns = keyColumns(key);
       start.mutate({
         source,
         tables: list,
         ...(filter.trim() === "" ? {} : { filter: filter.trim() }),
         ...(picked.length === 0 ? {} : { pipelines: [...picked] }),
+        ...(columns.length === 0 ? {} : { key: columns }),
       });
     },
-    [commitDraft, start, source, filter, picked]
+    [commitDraft, start, source, filter, picked, key]
   );
   const close = useCallback(
     (isOpen: boolean) => {
@@ -268,6 +284,27 @@ export function StartBackfillDialog({
           />
           <p className="text-faint text-xs">
             A SQL boolean expression; the reader checks it.
+          </p>
+        </div>
+
+        <div className="flex flex-col gap-1">
+          <label className="text-muted text-sm" htmlFor={`${formId}-key`}>
+            Key columns (optional)
+          </label>
+          <input
+            autoCapitalize="off"
+            autoComplete="off"
+            className={`${FIELD} font-mono`}
+            id={`${formId}-key`}
+            onChange={typeKey}
+            placeholder="tenant_id, id"
+            spellCheck={false}
+            value={key}
+          />
+          <p className="text-faint text-xs">
+            Comma-separated, in order: the columns of a unique index over NOT
+            NULL columns. Empty uses the primary key, else the replica identity
+            index.
           </p>
         </div>
 

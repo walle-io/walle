@@ -4,7 +4,8 @@
 //!
 //! A backfill's `filter` is SQL that can hold row values (`email = '…'`), so it is shown only with
 //! `read_backfill_data` (`data:read`); without it, it is left out and the `x-walle-redacted`
-//! header names it. The audit log, which only admins read, keeps it.
+//! header names it. The audit log, which only admins read, keeps it. So are the given-up keys
+//! (`gave_up.recent_keys`), which are row data; their count stays visible.
 
 use axum::Json;
 use axum::extract::{Path, RawQuery};
@@ -13,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use walle_core::SourceId;
-use walle_core::backfill::{Backfill, BackfillError, BackfillState};
+use walle_core::backfill::{Backfill, BackfillError, BackfillState, KeySource};
 
 use crate::authz::{Action, Resource};
 use crate::context::ApiContext;
@@ -23,7 +24,7 @@ use crate::routes::audit::rfc3339;
 use crate::routes::dlq::X_WALLE_REDACTED;
 
 /// The fields a backfill loses without `data:read`, as the `x-walle-redacted` header names them.
-const REDACTED: &str = "filter";
+const REDACTED: &str = "filter,gave_up.recent_keys";
 
 /// Where a backfill is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
@@ -54,6 +55,32 @@ impl From<BackfillState> for BackfillStateDto {
     }
 }
 
+/// Where a backfill's key columns come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = KeySource)]
+pub enum KeySourceDto {
+    /// The table's primary key.
+    PrimaryKey,
+    /// The table's replica identity index (no primary key).
+    ReplicaIdentity,
+    /// The unique key the operator declared (`key`).
+    Declared,
+    /// The physical row position, for a table with no key at all.
+    Ctid,
+}
+
+impl From<KeySource> for KeySourceDto {
+    fn from(source: KeySource) -> Self {
+        match source {
+            KeySource::PrimaryKey => Self::PrimaryKey,
+            KeySource::ReplicaIdentity => Self::ReplicaIdentity,
+            KeySource::Declared => Self::Declared,
+            KeySource::Ctid => Self::Ctid,
+        }
+    }
+}
+
 /// The state names a `state` query parameter accepts.
 fn parse_state(name: &str) -> Option<BackfillState> {
     Some(match name {
@@ -64,6 +91,19 @@ fn parse_state(name: &str) -> Option<BackfillState> {
         "failed" => BackfillState::Failed,
         _ => return None,
     })
+}
+
+/// The follow-up keys a backfill gave up on: a key evicted by partial updates on each of its
+/// three re-reads keeps its unchanged TOAST columns absent until its next full image.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct GaveUpView {
+    /// How many keys were given up, in total.
+    pub count: u64,
+    /// The most recent given-up keys (at most 100, oldest first), one entry per key column as
+    /// text (`null` for NULL). Key values are row data: only with `data:read`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Vec<Vec<Option<String>>>>)]
+    pub recent_keys: Option<Vec<Vec<Option<String>>>>,
 }
 
 /// One table backfill. The resume cursor, which holds key values, is not shown.
@@ -87,11 +127,22 @@ pub struct BackfillView {
     #[schema(required = true)]
     pub initial: Option<String>,
     pub state: BackfillStateDto,
+    /// The key columns the operator declared; `null` to resolve them from the table.
+    #[schema(required = true)]
+    pub key: Option<Vec<String>>,
+    /// Where the key the table is read in comes from; `null` until the reader starts it.
+    #[schema(required = true)]
+    pub key_source: Option<KeySourceDto>,
+    /// The key columns the table is read in, in order; `null` until the reader resolved them.
+    #[schema(required = true)]
+    pub key_columns: Option<Vec<String>>,
     /// Rows copied so far.
     pub rows: u64,
     pub chunks: u64,
     /// Rows dropped because a pipeline's filter or table selection excluded them.
     pub evicted: u64,
+    /// The follow-up keys given up on; the backfill still completes.
+    pub gave_up: GaveUpView,
     /// The planner's row estimate, once the reader started; `null` before.
     #[schema(required = true)]
     pub estimated_rows: Option<u64>,
@@ -108,7 +159,7 @@ pub struct BackfillView {
 }
 
 impl BackfillView {
-    /// The view of `b`; its `filter` only when `data` (the caller has `data:read`).
+    /// The view of `b`; its `filter` and given-up keys only when `data` (the caller has `data:read`).
     fn new(b: Backfill, data: bool) -> Self {
         Self {
             id: b.id,
@@ -119,9 +170,16 @@ impl BackfillView {
             pipelines: b.pipelines,
             initial: b.initial,
             state: b.state.into(),
+            key: b.key,
+            key_source: b.key_source.map(Into::into),
+            key_columns: b.key_columns,
             rows: b.rows,
             chunks: b.chunks,
             evicted: b.evicted,
+            gave_up: GaveUpView {
+                count: b.gave_up,
+                recent_keys: data.then_some(b.gave_up_keys),
+            },
             estimated_rows: b.estimated_rows,
             error: b.error,
             created_at: rfc3339(b.created_at),
@@ -169,7 +227,8 @@ pub struct StartBackfillRequest {
     /// The source id from the config.
     pub source: String,
     /// Tables to copy, as `schema.table`, at least one. A table must be published and have a
-    /// primary key, or its backfill fails with the reason.
+    /// key (its primary key, its replica identity index, or `key`), or its backfill fails with the
+    /// reason.
     pub tables: Vec<String>,
     /// A SQL boolean expression restricting the copied rows (checked by the reader).
     #[serde(default)]
@@ -177,6 +236,11 @@ pub struct StartBackfillRequest {
     /// Deliver only to these pipelines of the source; empty or absent is every pipeline.
     #[serde(default)]
     pub pipelines: Vec<String>,
+    /// Key columns to read the tables in, in order: exactly the key columns of a valid,
+    /// non-partial, non-expression, non-deferrable unique btree index over NOT NULL columns
+    /// (checked by the reader). Absent: the primary key, else the replica identity index.
+    #[serde(default)]
+    pub key: Option<Vec<String>>,
 }
 
 fn store_unavailable(error: &BackfillError) -> ApiError {
@@ -206,7 +270,8 @@ fn op_error(error: OpError) -> ApiError {
         OpError::UnknownPipeline { .. }
         | OpError::BadTable(_)
         | OpError::DuplicateTable(_)
-        | OpError::NoTables => ApiError::BadRequest(error.to_string()),
+        | OpError::NoTables
+        | OpError::BadKey(_) => ApiError::BadRequest(error.to_string()),
     }
 }
 
@@ -233,7 +298,7 @@ fn start_error(failed: StartError) -> ApiError {
     params(BackfillQuery),
     responses(
         (status = 200, description = "The backfills, in id order", body = [BackfillView],
-         headers(("x-walle-redacted" = String, description = "Without data:read: `filter`, the field left out"))),
+         headers(("x-walle-redacted" = String, description = "Without data:read: `filter,gave_up.recent_keys`, the fields left out"))),
         (status = 400, description = "A query parameter is not valid", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 404, description = "No source has the id in `source`", body = crate::error::Problem, content_type = "application/problem+json"),
         ProblemResponses,
@@ -295,7 +360,7 @@ pub async fn list(context: ApiContext, RawQuery(query): RawQuery) -> Result<Resp
     params(("id" = String, Path, description = "The backfill id, `bf-<n>`")),
     responses(
         (status = 200, description = "The backfill", body = BackfillView,
-         headers(("x-walle-redacted" = String, description = "Without data:read: `filter`, the field left out"))),
+         headers(("x-walle-redacted" = String, description = "Without data:read: `filter,gave_up.recent_keys`, the fields left out"))),
         (status = 404, description = "No backfill has this id", body = crate::error::Problem, content_type = "application/problem+json"),
         ProblemResponses,
     ),
@@ -330,8 +395,8 @@ pub async fn get(context: ApiContext, Path(id): Path<String>) -> Result<Response
     request_body = StartBackfillRequest,
     responses(
         (status = 201, description = "The backfills created, one per table, in request order", body = [BackfillView],
-         headers(("x-walle-redacted" = String, description = "Without data:read: `filter`, the field left out"))),
-        (status = 400, description = "No table, a table that is not `schema.table` or is given twice, or a pipeline that does not read the source", body = crate::error::Problem, content_type = "application/problem+json"),
+         headers(("x-walle-redacted" = String, description = "Without data:read: `filter,gave_up.recent_keys`, the fields left out"))),
+        (status = 400, description = "No table, a table that is not `schema.table` or is given twice, a pipeline that does not read the source, or a `key` with no column, an empty one or one given twice", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 404, description = "No source has this id", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 429, description = "Over the caller's mutation rate limit", body = crate::error::Problem, content_type = "application/problem+json"),
         ProblemResponses,
@@ -341,12 +406,15 @@ pub async fn start(
     context: ApiContext,
     JsonBody(body): JsonBody<StartBackfillRequest>,
 ) -> Result<Response, ApiError> {
-    let params = serde_json::json!({
+    let mut params = serde_json::json!({
         "source": body.source,
         "tables": body.tables,
         "filter": body.filter,
         "pipelines": body.pipelines,
     });
+    if let Some(key) = &body.key {
+        params["key"] = serde_json::json!(key);
+    }
     let resource = Resource::Source(body.source.clone());
     let data = data_access(&context, resource.clone());
     let state = context.state.clone();
@@ -359,6 +427,7 @@ pub async fn start(
                 tables: body.tables,
                 filter: body.filter,
                 pipelines: body.pipelines,
+                key: body.key,
             },
         )
         .map_err(op_error)?;
@@ -391,7 +460,7 @@ pub async fn start(
     params(("id" = String, Path, description = "The backfill id, `bf-<n>`")),
     responses(
         (status = 200, description = "The cancelled backfill", body = BackfillView,
-         headers(("x-walle-redacted" = String, description = "Without data:read: `filter`, the field left out"))),
+         headers(("x-walle-redacted" = String, description = "Without data:read: `filter,gave_up.recent_keys`, the fields left out"))),
         (status = 404, description = "No backfill has this id", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 409, description = "The backfill already completed, failed or was cancelled", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 429, description = "Over the caller's mutation rate limit", body = crate::error::Problem, content_type = "application/problem+json"),

@@ -21,7 +21,8 @@ use walle_api::state::{ApiState, InstanceInfo, Stores};
 use walle_core::SourceId;
 use walle_core::audit::{AuditEvent, AuditFilter, AuditStore as _};
 use walle_core::backfill::{
-    Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, NewBackfill,
+    Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, KeySource, NewBackfill,
+    RangeSpec, StartPlan,
 };
 use walle_testkit::{
     MemoryAudit, MemoryBackfills, MemoryControls, MemoryInstances, MemoryLog, MemorySchemaRegistry,
@@ -288,11 +289,36 @@ impl BackfillStore for FailingCreate {
     ) -> Result<Vec<Backfill>, BackfillError> {
         self.inner.list(source, states).await
     }
-    async fn start(&self, id: &str, e: Option<u64>) -> Result<Backfill, BackfillError> {
-        self.inner.start(id, e).await
+    async fn start(
+        &self,
+        id: &str,
+        e: Option<u64>,
+        plan: StartPlan,
+    ) -> Result<Backfill, BackfillError> {
+        self.inner.start(id, e, plan).await
     }
-    async fn chunk_done(&self, id: &str, d: ChunkDone) -> Result<Backfill, BackfillError> {
-        self.inner.chunk_done(id, d).await
+    async fn chunk_done(
+        &self,
+        id: &str,
+        range: u32,
+        d: ChunkDone,
+    ) -> Result<Backfill, BackfillError> {
+        self.inner.chunk_done(id, range, d).await
+    }
+    async fn restart_ranges(
+        &self,
+        id: &str,
+        filenode: Option<u64>,
+    ) -> Result<Backfill, BackfillError> {
+        self.inner.restart_ranges(id, filenode).await
+    }
+    async fn record_key(
+        &self,
+        id: &str,
+        key_source: walle_core::backfill::KeySource,
+        key_columns: Vec<String>,
+    ) -> Result<Backfill, BackfillError> {
+        self.inner.record_key(id, key_source, key_columns).await
     }
     async fn note_error(&self, id: &str, e: &str) -> Result<Backfill, BackfillError> {
         self.inner.note_error(id, e).await
@@ -307,5 +333,19 @@ impl BackfillStore for FailingCreate {
     }
     async fn cancel(&self, id: &str) -> Result<Backfill, BackfillError> {
         self.inner.cancel(id).await
+    }
+}
+
+/// The plan the manager records: one range over the whole table.
+pub fn one_range() -> StartPlan {
+    StartPlan {
+        key_source: KeySource::PrimaryKey,
+        key_columns: Vec::new(),
+        ranges: vec![RangeSpec {
+            no: 0,
+            lo: None,
+            hi: None,
+        }],
+        filenode: None,
     }
 }

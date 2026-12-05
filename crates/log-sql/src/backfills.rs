@@ -1,34 +1,49 @@
 //! `BackfillStore` on Postgres, in schema `walle` of walle's system DB (tables `walle.backfills`
-//! and `walle.initial_snapshots`, sequence `walle.backfill_ids`, migration `0008_backfills.sql`).
+//! `walle.backfill_ranges` and `walle.initial_snapshots`, sequence `walle.backfill_ids`,
+//! migrations `0008_backfills.sql` and `0018_backfill_ranges.sql`).
 //!
 //! Every transition is one `UPDATE … WHERE state = ANY(allowed) RETURNING`, so a transition and a
 //! competing one (a `cancel` against a `chunk_done`) are serialised by the row lock and exactly
 //! one wins; the loser re-tests its `WHERE` against the committed row. When the `UPDATE` matches
 //! nothing, a follow-up `SELECT` tells a missing backfill from a refused transition.
 //! `create_initial` is one transaction: the marker insert (`ON CONFLICT DO NOTHING`) decides, and
-//! two concurrent callers of one key serialise on the marker row.
+//! two concurrent callers of one key serialise on the marker row. `start` and `chunk_done` (and
+//! `restart_ranges`) are transactions that lock the backfill row first, so they serialise with
+//! each other and with `cancel`.
 //!
 //! Timestamps are read from the process clock (unix microseconds), never from the database.
 
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::types::Json;
-use sqlx::{Connection, Row};
+use sqlx::{Connection, PgExecutor, Row};
 use walle_core::SourceId;
 use walle_core::backfill::{
-    Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, NewBackfill,
+    Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, FollowUp, KeySource,
+    NewBackfill, RangeSpec, RangeState, StartPlan, push_gave_up_keys, single_range_cursor,
 };
 use walle_core::log::WriterLease;
 
 use crate::postgres::migrate;
 
-/// The `backfills` columns `backfill_row` decodes (`table_name` is aliased to `table`).
+/// The `backfills` columns `backfill_row` decodes (`table_name` is aliased to `table`). The
+/// legacy `cursor` column is not read: the cursor comes from the ranges.
 macro_rules! columns {
     () => {
-        "id, source_id, namespace, table_name, filter, pipelines, initial, state, cursor, rows, \
-         chunks, evicted, estimated_rows, error, created_at, updated_at, finished_at"
+        "id, source_id, namespace, table_name, filter, pipelines, initial, state, rows, \
+         chunks, evicted, estimated_rows, error, created_at, updated_at, finished_at, key, \
+         parallelism, key_source, key_columns, gave_up, gave_up_keys"
+    };
+}
+
+/// The `backfill_ranges` columns `range_row` decodes.
+macro_rules! range_columns {
+    () => {
+        "backfill_id, range_no, lo, hi, cursor, exhausted, followups, rows, chunks, evicted, \
+         gave_up, filenode"
     };
 }
 
@@ -36,8 +51,8 @@ const INSERT: &str = concat!(
     "WITH n AS (SELECT nextval('walle.backfill_ids') AS n) \
      INSERT INTO walle.backfills \
          (seq, id, source_id, namespace, table_name, filter, pipelines, initial, state, \
-          created_at, updated_at) \
-     SELECT n, 'bf-' || n, $1, $2, $3, $4, $5, $6, 'pending', $7, $7 FROM n \
+          created_at, updated_at, key, parallelism) \
+     SELECT n, 'bf-' || n, $1, $2, $3, $4, $5, $6, 'pending', $7, $7, $8, $9 FROM n \
      RETURNING ",
     columns!()
 );
@@ -130,13 +145,14 @@ fn texts(states: &[BackfillState]) -> Vec<String> {
 
 fn backfill_row(row: &PgRow) -> Result<Backfill, BackfillError> {
     let text: String = row.try_get("state").map_err(backend)?;
-    let cursor: Option<Json<Vec<Option<String>>>> = row.try_get("cursor").map_err(backend)?;
     // Counts are written from u64 clamped to i64::MAX and only ever added, so they are >= 0.
     let count = |name: &str| -> Result<u64, BackfillError> {
         let n: i64 = row.try_get(name).map_err(backend)?;
         Ok(u64::try_from(n).unwrap_or(0))
     };
     let estimated: Option<i64> = row.try_get("estimated_rows").map_err(backend)?;
+    let parallelism: Option<i32> = row.try_get("parallelism").map_err(backend)?;
+    let key_source: Option<String> = row.try_get("key_source").map_err(backend)?;
     Ok(Backfill {
         id: row.try_get("id").map_err(backend)?,
         source_id: SourceId(row.try_get("source_id").map_err(backend)?),
@@ -146,7 +162,24 @@ fn backfill_row(row: &PgRow) -> Result<Backfill, BackfillError> {
         pipelines: row.try_get("pipelines").map_err(backend)?,
         initial: row.try_get("initial").map_err(backend)?,
         state: state(&text)?,
-        cursor: cursor.map(|c| c.0),
+        // The ranges and the cursor are attached by `with_ranges`.
+        cursor: None,
+        key: row.try_get("key").map_err(backend)?,
+        parallelism: parallelism.map(|n| u32::try_from(n).unwrap_or(0)),
+        key_source: key_source
+            .map(|text| {
+                KeySource::parse(&text).ok_or_else(|| {
+                    BackfillError::Backend(format!("unknown key source {text:?}").into())
+                })
+            })
+            .transpose()?,
+        key_columns: row.try_get("key_columns").map_err(backend)?,
+        ranges: Vec::new(),
+        gave_up: count("gave_up")?,
+        gave_up_keys: row
+            .try_get::<Json<Vec<Vec<Option<String>>>>, _>("gave_up_keys")
+            .map_err(backend)?
+            .0,
         rows: count("rows")?,
         chunks: count("chunks")?,
         evicted: count("evicted")?,
@@ -156,6 +189,73 @@ fn backfill_row(row: &PgRow) -> Result<Backfill, BackfillError> {
         updated_at: row.try_get("updated_at").map_err(backend)?,
         finished_at: row.try_get("finished_at").map_err(backend)?,
     })
+}
+
+fn range_row(row: &PgRow) -> Result<(String, RangeState), BackfillError> {
+    let count = |name: &str| -> Result<u64, BackfillError> {
+        let n: i64 = row.try_get(name).map_err(backend)?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    };
+    let no: i32 = row.try_get("range_no").map_err(backend)?;
+    let cursor: Option<Json<Vec<Option<String>>>> = row.try_get("cursor").map_err(backend)?;
+    let followups: Json<Vec<FollowUp>> = row.try_get("followups").map_err(backend)?;
+    let filenode: Option<i64> = row.try_get("filenode").map_err(backend)?;
+    Ok((
+        row.try_get("backfill_id").map_err(backend)?,
+        RangeState {
+            spec: RangeSpec {
+                no: u32::try_from(no).unwrap_or(0),
+                lo: row.try_get("lo").map_err(backend)?,
+                hi: row.try_get("hi").map_err(backend)?,
+            },
+            cursor: cursor.map(|c| c.0),
+            exhausted: row.try_get("exhausted").map_err(backend)?,
+            followups: followups.0,
+            rows: count("rows")?,
+            chunks: count("chunks")?,
+            evicted: count("evicted")?,
+            gave_up: count("gave_up")?,
+            filenode: filenode.map(|n| u64::try_from(n).unwrap_or(0)),
+        },
+    ))
+}
+
+/// Decode `rows` and attach each backfill's ranges (read in one query) and its cursor.
+async fn with_ranges(
+    db: impl PgExecutor<'_>,
+    rows: &[PgRow],
+) -> Result<Vec<Backfill>, BackfillError> {
+    let mut backfills = rows
+        .iter()
+        .map(backfill_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    if backfills.is_empty() {
+        return Ok(backfills);
+    }
+    let ids: Vec<&str> = backfills.iter().map(|b| b.id.as_str()).collect();
+    let ranges = sqlx::query(concat!(
+        "SELECT ",
+        range_columns!(),
+        " FROM walle.backfill_ranges WHERE backfill_id = ANY($1) ORDER BY backfill_id, range_no"
+    ))
+    .bind(&ids)
+    .fetch_all(db)
+    .await
+    .map_err(backend)?;
+    let mut by_id: HashMap<String, Vec<RangeState>> = HashMap::new();
+    for row in &ranges {
+        let (id, range) = range_row(row)?;
+        by_id.entry(id).or_default().push(range);
+    }
+    for b in &mut backfills {
+        b.ranges = by_id.remove(&b.id).unwrap_or_default();
+        b.cursor = single_range_cursor(&b.ranges);
+    }
+    Ok(backfills)
+}
+
+async fn with_range(db: impl PgExecutor<'_>, row: &PgRow) -> Result<Backfill, BackfillError> {
+    Ok(with_ranges(db, std::slice::from_ref(row)).await?.remove(0))
 }
 
 fn insert_query<'q>(
@@ -170,6 +270,12 @@ fn insert_query<'q>(
         .bind(&new.pipelines)
         .bind(&new.initial)
         .bind(at)
+        .bind(&new.key)
+        .bind(new.parallelism.map(clamp_u32))
+}
+
+fn clamp_u32(n: u32) -> i32 {
+    i32::try_from(n).unwrap_or(i32::MAX)
 }
 
 #[async_trait]
@@ -213,6 +319,8 @@ impl BackfillStore for PgBackfills {
                 filter: None,
                 pipelines: pipelines.clone(),
                 initial: Some(initial.to_string()),
+                key: None,
+                parallelism: None,
             };
             let row = insert_query(&new, at)
                 .fetch_one(&mut *tx)
@@ -225,7 +333,7 @@ impl BackfillStore for PgBackfills {
     }
 
     async fn get(&self, id: &str) -> Result<Option<Backfill>, BackfillError> {
-        sqlx::query(concat!(
+        let row = sqlx::query(concat!(
             "SELECT ",
             columns!(),
             " FROM walle.backfills WHERE id = $1"
@@ -233,10 +341,11 @@ impl BackfillStore for PgBackfills {
         .bind(id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(backend)?
-        .as_ref()
-        .map(backfill_row)
-        .transpose()
+        .map_err(backend)?;
+        match row {
+            Some(row) => Ok(Some(with_range(&self.pool, &row).await?)),
+            None => Ok(None),
+        }
     }
 
     async fn list(
@@ -244,7 +353,7 @@ impl BackfillStore for PgBackfills {
         source: Option<&SourceId>,
         states: &[BackfillState],
     ) -> Result<Vec<Backfill>, BackfillError> {
-        sqlx::query(concat!(
+        let rows = sqlx::query(concat!(
             "SELECT ",
             columns!(),
             " FROM walle.backfills \
@@ -256,17 +365,19 @@ impl BackfillStore for PgBackfills {
         .bind(texts(states))
         .fetch_all(&self.pool)
         .await
-        .map_err(backend)?
-        .iter()
-        .map(backfill_row)
-        .collect()
+        .map_err(backend)?;
+        with_ranges(&self.pool, &rows).await
     }
 
     async fn start(
         &self,
         id: &str,
         estimated_rows: Option<u64>,
+        plan: StartPlan,
     ) -> Result<Backfill, BackfillError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        // The row lock serialises concurrent starts: the first writer's plan is the only one
+        // that finds no ranges.
         let row = sqlx::query(concat!(
             "UPDATE walle.backfills \
              SET state = 'running', estimated_rows = COALESCE($2, estimated_rows), updated_at = $3 \
@@ -277,43 +388,221 @@ impl BackfillStore for PgBackfills {
         .bind(id)
         .bind(estimated_rows.map(clamp))
         .bind(now())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(backend)?;
-        match row {
-            Some(row) => backfill_row(&row),
-            None => Err(self.refused(id, BackfillState::Running).await),
+        if row.is_none() {
+            drop(tx);
+            return Err(self.refused(id, BackfillState::Running).await);
         }
+        // All or nothing: the plan is recorded only when the backfill has no ranges yet.
+        let has_ranges: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM walle.backfill_ranges WHERE backfill_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        if !has_ranges {
+            for range in &plan.ranges {
+                sqlx::query(
+                    "INSERT INTO walle.backfill_ranges (backfill_id, range_no, lo, hi, filenode) \
+                     VALUES ($1, $2, $3, $4, $5)",
+                )
+                .bind(id)
+                .bind(i32::try_from(range.no).map_err(backend)?)
+                .bind(&range.lo)
+                .bind(&range.hi)
+                .bind(plan.filenode.map(clamp))
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
+            }
+            let columns = (!plan.key_columns.is_empty()).then_some(&plan.key_columns);
+            sqlx::query(
+                "UPDATE walle.backfills SET key_source = $2, key_columns = $3 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(plan.key_source.as_str())
+            .bind(columns)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        }
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            columns!(),
+            " FROM walle.backfills WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let started = with_range(&mut *tx, &row).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(started)
     }
 
-    async fn chunk_done(&self, id: &str, done: ChunkDone) -> Result<Backfill, BackfillError> {
+    async fn chunk_done(
+        &self,
+        id: &str,
+        range: u32,
+        done: ChunkDone,
+    ) -> Result<Backfill, BackfillError> {
         let at = now();
         let to = if done.last {
             BackfillState::Completed
         } else {
             BackfillState::Running
         };
+        let range_no = i32::try_from(range).map_err(backend)?;
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        // Lock the backfill row first: a competing `cancel` or `chunk_done` waits here and
+        // re-tests the state.
+        let locked = sqlx::query(
+            "UPDATE walle.backfills SET updated_at = $2, error = NULL \
+             WHERE id = $1 AND state = 'running' RETURNING gave_up_keys",
+        )
+        .bind(id)
+        .bind(at)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let Some(locked) = locked else {
+            drop(tx);
+            return Err(self.refused(id, to).await);
+        };
+        let mut kept: Vec<Vec<Option<String>>> = locked
+            .try_get::<Json<_>, _>("gave_up_keys")
+            .map_err(backend)?
+            .0;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            range_columns!(),
+            " FROM walle.backfill_ranges WHERE backfill_id = $1 AND range_no = $2 FOR UPDATE"
+        ))
+        .bind(id)
+        .bind(range_no)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let Some(row) = row else {
+            return Err(BackfillError::NotFound(format!("{id} range {range}")));
+        };
+        let (_, mut state) = range_row(&row)?;
+        let gave_up = state.apply(&done);
+        push_gave_up_keys(&mut kept, gave_up.keys);
+        sqlx::query(
+            "UPDATE walle.backfill_ranges \
+             SET cursor = $3, exhausted = $4, followups = $5, rows = $6, chunks = $7, \
+                 evicted = $8, gave_up = $9 \
+             WHERE backfill_id = $1 AND range_no = $2",
+        )
+        .bind(id)
+        .bind(range_no)
+        .bind(state.cursor.as_ref().map(Json))
+        .bind(state.exhausted)
+        .bind(Json(&state.followups))
+        .bind(clamp(state.rows))
+        .bind(clamp(state.chunks))
+        .bind(clamp(state.evicted))
+        .bind(clamp(state.gave_up))
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
         let row = sqlx::query(concat!(
             "UPDATE walle.backfills \
-             SET cursor = $2, rows = rows + $3, evicted = evicted + $4, chunks = chunks + 1, \
-                 state = $5, updated_at = $6, error = NULL, \
-                 finished_at = CASE WHEN $5 = 'completed' THEN $6 ELSE finished_at END \
-             WHERE id = $1 AND state = 'running' \
+             SET rows = rows + $2, evicted = evicted + $3, chunks = chunks + 1, \
+                 gave_up = gave_up + $4, gave_up_keys = $6, \
+                 state = CASE WHEN (SELECT bool_and(exhausted AND followups = '[]'::jsonb) \
+                                    FROM walle.backfill_ranges WHERE backfill_id = $1) \
+                              THEN 'completed' ELSE state END, \
+                 finished_at = CASE WHEN (SELECT bool_and(exhausted AND followups = '[]'::jsonb) \
+                                          FROM walle.backfill_ranges WHERE backfill_id = $1) \
+                                    THEN $5 ELSE finished_at END \
+             WHERE id = $1 \
              RETURNING ",
             columns!()
         ))
         .bind(id)
-        .bind(Json(&done.cursor))
         .bind(clamp(done.rows))
         .bind(clamp(done.evicted))
-        .bind(state_text(to))
+        .bind(clamp(gave_up.count))
         .bind(at)
+        .bind(Json(&kept))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let updated = with_range(&mut *tx, &row).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(updated)
+    }
+
+    async fn restart_ranges(
+        &self,
+        id: &str,
+        filenode: Option<u64>,
+    ) -> Result<Backfill, BackfillError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let row = sqlx::query(concat!(
+            "UPDATE walle.backfills SET updated_at = $2 \
+             WHERE id = $1 AND state = ANY(ARRAY['pending', 'running']) \
+             RETURNING ",
+            columns!()
+        ))
+        .bind(id)
+        .bind(now())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let Some(row) = row else {
+            drop(tx);
+            return Err(self.refused(id, BackfillState::Running).await);
+        };
+        sqlx::query(
+            "UPDATE walle.backfill_ranges \
+             SET cursor = NULL, exhausted = false, followups = '[]', filenode = $2 \
+             WHERE backfill_id = $1",
+        )
+        .bind(id)
+        .bind(filenode.map(clamp))
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let restarted = with_range(&mut *tx, &row).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(restarted)
+    }
+
+    async fn record_key(
+        &self,
+        id: &str,
+        key_source: KeySource,
+        key_columns: Vec<String>,
+    ) -> Result<Backfill, BackfillError> {
+        // Only the first resolution is recorded: a set key is left alone.
+        let row = sqlx::query(concat!(
+            "UPDATE walle.backfills \
+             SET key_source = CASE WHEN key_columns IS NULL AND cardinality($3::text[]) > 0 \
+                                   THEN $2 ELSE key_source END, \
+                 key_columns = CASE WHEN key_columns IS NULL AND cardinality($3::text[]) > 0 \
+                                    THEN $3 ELSE key_columns END, \
+                 updated_at = CASE WHEN key_columns IS NULL AND cardinality($3::text[]) > 0 \
+                                   THEN $4 ELSE updated_at END \
+             WHERE id = $1 AND state = ANY(ARRAY['pending', 'running']) \
+             RETURNING ",
+            columns!()
+        ))
+        .bind(id)
+        .bind(key_source.as_str())
+        .bind(&key_columns)
+        .bind(now())
         .fetch_optional(&self.pool)
         .await
         .map_err(backend)?;
         match row {
-            Some(row) => backfill_row(&row),
-            None => Err(self.refused(id, to).await),
+            Some(row) => with_range(&self.pool, &row).await,
+            None => Err(self.refused(id, BackfillState::Running).await),
         }
     }
 
@@ -331,7 +620,7 @@ impl BackfillStore for PgBackfills {
         .await
         .map_err(backend)?;
         match row {
-            Some(row) => backfill_row(&row),
+            Some(row) => with_range(&self.pool, &row).await,
             None => Err(self.refused(id, BackfillState::Running).await),
         }
     }
@@ -382,7 +671,7 @@ impl BackfillStore for PgBackfills {
         }
         .map_err(backend)?;
         match row {
-            Some(row) => backfill_row(&row),
+            Some(row) => with_range(&self.pool, &row).await,
             None => match (fence, self.refused(id, BackfillState::Failed).await) {
                 // Still Pending/Running: the fence refused it.
                 (Some(fence), BackfillError::InvalidTransition { from, .. })
@@ -414,7 +703,7 @@ impl BackfillStore for PgBackfills {
         .await
         .map_err(backend)?;
         match row {
-            Some(row) => backfill_row(&row),
+            Some(row) => with_range(&self.pool, &row).await,
             None => Err(self.refused(id, BackfillState::Cancelled).await),
         }
     }

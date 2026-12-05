@@ -60,7 +60,13 @@ Keep passwords out of the file with `${ENV}` references, for example
   primary key does not see the old key go away.
 - An update that leaves a TOASTed column unchanged carries NULL for it and leaves it out of
   `changed`. Use `REPLICA IDENTITY FULL` where a receiver needs `before` or whole rows.
-- Backfills need a primary key; a table without one cannot be backfilled.
+- Backfills read in the primary key, the replica identity index or a declared unique key, and
+  refuse tables whose changes carry no key (`REPLICA IDENTITY NOTHING`, or `DEFAULT` without a
+  primary key, or a publication column list that leaves out the replica identity's columns); see [Tables without a primary key](/walle/operations/backfills/#tables-without-a-primary-key).
+
+On a source with little or no traffic, a backfill chunk waits for the replication slot's position
+to move; see [Idle sources](/walle/operations/backfills/#idle-sources) for how long, and why
+`wal_sender_timeout` does not change it.
 
 ## Schema changes (DDL)
 

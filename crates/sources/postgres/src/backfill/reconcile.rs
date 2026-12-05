@@ -23,7 +23,9 @@
 //! lingering check below, whatever table it touches) and, for changes of T, the xids per group
 //! key and the xids of truncates. An update that moved its row to another key is recorded under
 //! the old key too (the destination passes it in [`StreamBatch::moved_keys`]), so a chunk row for
-//! the old key is evicted as well. A change without a transaction counts as invisible.
+//! the old key is evicted as well. A change without a transaction counts as invisible. Each
+//! recorded change of a key also notes whether it was a partial update (`Op::Update` with
+//! `changed_cols: Some`, an unchanged TOAST column omitted); the old key of a moved row never is.
 //!
 //! # The insertion rule
 //!
@@ -49,6 +51,26 @@
 //! so a run on an emitter of the same epoch never reuses a position), and are dispatched as
 //! writer `backfill:<source>` through the reader's own emitter, whose per-partition chains they
 //! share.
+//!
+//! # Follow-up chunks
+//!
+//! Eviction is safe for order, but under the default replica identity a partial update does not
+//! carry the key's unchanged TOAST columns. When such an update is the invisible change that
+//! evicted a row, the sink gets the newer state without those columns, and no backfill row ever
+//! fills them in. So `try_insert` also reports, in `refetch`, the evicted rows whose invisible
+//! changes include a partial update. Inserts, full updates and deletes give the sink the key's
+//! whole newer state, so their keys need nothing, and neither does the old key of a moved row:
+//! the stream's update carries the move. After an invisible truncate nothing is re-read, since the
+//! truncate removed the rows.
+//!
+//! The manager re-reads those keys in a follow-up chunk F. F has its own window, opened before its
+//! transaction, its own snapshot and L, and goes through `snapshot_taken` and `try_insert` like
+//! any chunk. The argument above never uses the shape of a chunk's `WHERE`, only that its rows
+//! are the table's state at S for the keys it emits, so F's rows are placed correctly too. A key
+//! that F evicts again is re-read again, up to three attempts in all, then given up. Giving up
+//! loses no change, since every change of the key reaches the sink from the stream; it loses only
+//! the backfill's full image, so the unchanged TOAST columns stay absent until the key's next full
+//! image.
 //!
 //! # Lingering commits
 //!
@@ -141,9 +163,13 @@ pub(crate) type ChunkEmit = Shared<BoxFuture<'static, Result<(), Arc<LogError>>>
 pub(crate) enum Insert {
     /// The chunk was dispatched (nothing, if every row was evicted) and its window closed.
     Dispatched {
+        /// Resolves once the dispatched rows are durable.
         emit: ChunkEmit,
         rows: u64,
         evicted: u64,
+        /// Indexes (into the rows passed to `try_insert`) of evicted rows whose invisible changes
+        /// include a partial update.
+        refetch: Vec<usize>,
     },
     /// The frontier has not reached the insert LSN, or the reconciler is paused. The rows are
     /// handed back for the next attempt.
@@ -166,10 +192,19 @@ struct Window {
     xids: HashSet<u64>,
     /// Xids already in the history when this window first saw them: dispatched before it opened.
     pre: HashSet<u64>,
-    /// Per group key of this table, the xids of the changes recorded for it.
-    touched: HashMap<Bytes, Vec<u64>>,
+    /// Per group key of this table, the changes recorded for it.
+    touched: HashMap<Bytes, Vec<Touch>>,
     /// The xids of this table's recorded truncates.
     truncates: Vec<u64>,
+}
+
+/// One recorded change of a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Touch {
+    xid: u64,
+    /// A partial update: the stream omitted an unchanged TOAST column, so the change does not
+    /// carry the key's whole newer state. Never set for a moved key's old key.
+    partial: bool,
 }
 
 impl Window {
@@ -262,10 +297,14 @@ impl State {
                     Op::Truncate => w.truncates.push(x),
                     Op::Insert | Op::Update | Op::Delete => {
                         let key = group_key.get_or_insert_with(|| change.group_key());
-                        for key in std::iter::once(&*key).chain(old_keys.iter().copied()) {
-                            let xs = w.touched.entry(key.clone()).or_default();
-                            if xs.last() != Some(&x) {
-                                xs.push(x);
+                        let partial = change.op == Op::Update && change.changed_cols.is_some();
+                        let keys = std::iter::once((&*key, partial))
+                            .chain(old_keys.iter().map(|old| (*old, false)));
+                        for (key, partial) in keys {
+                            let touches = w.touched.entry(key.clone()).or_default();
+                            match touches.last_mut() {
+                                Some(last) if last.xid == x => last.partial |= partial,
+                                _ => touches.push(Touch { xid: x, partial }),
                             }
                         }
                     }
@@ -504,6 +543,8 @@ impl Reconciler {
     /// reconciler is not paused. Otherwise evicts every row whose key an invisible transaction
     /// touched (every row after an invisible truncate), assigns `Position::backfill(epoch,
     /// counter..)` in row order, dispatches the rest as `backfill:<source>` and closes the window.
+    /// `refetch` lists the evicted rows (indexes into `rows`) whose invisible changes include a
+    /// partial update, none after an invisible truncate.
     /// `Closed` (rows handed back) when the window is gone, e.g. after `close` or `deactivate`.
     pub fn try_insert(
         &self,
@@ -526,18 +567,27 @@ impl Reconciler {
         let window = state.windows.remove(&id.0).expect("checked above");
         let snapshot = window.snapshot.as_ref().expect("checked above");
         let total = rows.len() as u64;
+        let mut refetch = Vec::new();
         let mut kept: Vec<Change> = if window.truncates.iter().any(|&x| !snapshot.visible(x)) {
+            // The truncate removed every row: there is nothing to read again.
             Vec::new()
         } else {
-            rows.into_iter()
-                .filter(|row| {
-                    window
-                        .touched
-                        .get(&row.key)
-                        .is_none_or(|xs| xs.iter().all(|&x| snapshot.visible(x)))
-                })
-                .map(|row| row.change)
-                .collect()
+            let mut kept = Vec::with_capacity(rows.len());
+            for (i, row) in rows.into_iter().enumerate() {
+                let (mut evict, mut partial) = (false, false);
+                for touch in window.touched.get(&row.key).into_iter().flatten() {
+                    if !snapshot.visible(touch.xid) {
+                        evict = true;
+                        partial |= touch.partial;
+                    }
+                }
+                if !evict {
+                    kept.push(row.change);
+                } else if partial {
+                    refetch.push(i);
+                }
+            }
+            kept
         };
         let rows = kept.len() as u64;
         let evicted = total - rows;
@@ -547,6 +597,7 @@ impl Reconciler {
                 emit,
                 rows,
                 evicted,
+                refetch,
             };
         }
         let epoch = self.emitter.epoch();
@@ -567,6 +618,7 @@ impl Reconciler {
             emit,
             rows,
             evicted,
+            refetch,
         }
     }
 
@@ -836,6 +888,7 @@ mod tests {
                 emit,
                 rows,
                 evicted,
+                ..
             } => (emit, rows, evicted),
             Insert::NotYet(_) => panic!("expected Dispatched, got NotYet"),
             Insert::Closed(_) => panic!("expected Dispatched, got Closed"),
@@ -1427,6 +1480,91 @@ mod tests {
         // The replayed commit moves it again.
         stream(&r, &fake, 5, 9, Some(100));
         let _ = dispatched(r.try_insert(w, back, 100, None));
+    }
+
+    /// A partial update (an unchanged TOAST column omitted) of `public.t`.
+    fn partial(k: i64, xid: u64) -> Change {
+        let mut c = change("t", k, Some(xid), Op::Update);
+        c.changed_cols = Some(vec![0]);
+        c
+    }
+
+    /// `(rows, evicted, refetch)` of a dispatched chunk.
+    #[track_caller]
+    fn refetched(insert: Insert) -> (u64, u64, Vec<usize>) {
+        match insert {
+            Insert::Dispatched {
+                rows,
+                evicted,
+                refetch,
+                ..
+            } => (rows, evicted, refetch),
+            Insert::NotYet(_) => panic!("expected Dispatched, got NotYet"),
+            Insert::Closed(_) => panic!("expected Dispatched, got Closed"),
+        }
+    }
+
+    #[test]
+    fn partial_invisible_update_is_refetched() {
+        let (fake, r) = active();
+        let w = r.open("public", "t");
+        r.snapshot_taken(w, &snap("10:20:")).unwrap();
+        push(&r, &fake, vec![partial(1, 25)], Some(100));
+        stream(&r, &fake, 26, 2, Some(100));
+        let (rows, evicted, refetch) =
+            refetched(r.try_insert(w, chunk_rows("t", &[1, 2, 3]), 100, None));
+        assert_eq!((rows, evicted), (1, 2));
+        assert_eq!(refetch, vec![0], "only the partially updated key");
+        assert_eq!(fake.chunk_keys(), vec![key("t", 3)]);
+    }
+
+    #[test]
+    fn visible_partial_update_is_not_refetched() {
+        let (fake, r) = active();
+        let w = r.open("public", "t");
+        push(&r, &fake, vec![partial(1, 5)], Some(100));
+        r.snapshot_taken(w, &snap("10:20:")).unwrap();
+        let (rows, evicted, refetch) =
+            refetched(r.try_insert(w, chunk_rows("t", &[1, 2]), 100, None));
+        assert_eq!((rows, evicted), (2, 0));
+        assert!(refetch.is_empty());
+    }
+
+    /// A partial update that moved its row from key 1 to key 3: the new key is re-read, the old
+    /// one is not (the stream's update carries the move).
+    #[test]
+    fn moved_key_old_image_is_not_refetched() {
+        let (fake, r) = active();
+        let w = r.open("public", "t");
+        r.snapshot_taken(w, &snap("10:20:")).unwrap();
+        push_moved(
+            &r,
+            &fake,
+            vec![partial(3, 25)],
+            Some(100),
+            vec![(0, key("t", 1))],
+        );
+        let (rows, evicted, refetch) =
+            refetched(r.try_insert(w, chunk_rows("t", &[1, 2, 3]), 100, None));
+        assert_eq!((rows, evicted), (1, 2));
+        assert_eq!(refetch, vec![2], "key 3, not the old key 1");
+    }
+
+    #[test]
+    fn invisible_truncate_refetches_nothing() {
+        let (fake, r) = active();
+        let w = r.open("public", "t");
+        r.snapshot_taken(w, &snap("10:20:")).unwrap();
+        push(
+            &r,
+            &fake,
+            vec![partial(1, 25), change("t", 0, Some(25), Op::Truncate)],
+            Some(100),
+        );
+        let (rows, evicted, refetch) =
+            refetched(r.try_insert(w, chunk_rows("t", &[1, 2]), 100, None));
+        assert_eq!((rows, evicted), (0, 2));
+        assert!(refetch.is_empty(), "the truncate removed the rows");
     }
 
     #[tokio::test]

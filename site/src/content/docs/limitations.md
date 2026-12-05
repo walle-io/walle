@@ -204,7 +204,25 @@ own, so DDL run while walle is stopped always leaves something pending.
 
 ## Backfills
 
-- _Primary key required._ A table without one cannot be backfilled; its backfill fails.
+- _A unique key is required._ A backfill reads in the table's primary key, its replica identity
+  index, or a key declared with `--key`. A declared key must be the columns, in order, of a unique
+  btree index that is valid, not partial, not on expressions and not deferrable, over `NOT NULL`
+  columns (a `UNIQUE` constraint's index qualifies); a nullable column, a partial index or a
+  column list in another order is refused. A table with none of these cannot be backfilled; its backfill fails, naming `--key`.
+  See [Tables without a primary key](/walle/operations/backfills/#tables-without-a-primary-key).
+- _Tables whose changes carry no key cannot be backfilled._ With `REPLICA IDENTITY NOTHING`,
+  `REPLICA IDENTITY DEFAULT` without a primary key, or `REPLICA IDENTITY USING INDEX` on a dropped
+  index, the backfill fails at once, even with a primary key or a declared key, and the message
+  names `ALTER TABLE ... REPLICA IDENTITY USING INDEX <index>` or `REPLICA IDENTITY FULL`. Their
+  changes would share one empty key, so concurrent changes would evict whole chunks. Before this
+  check, a primary-key table with `REPLICA IDENTITY NOTHING` could lose backfilled rows that way.
+- _A publication column list must keep the replica identity._ Postgres 15+ accepts a column list
+  without the replica identity's columns on a publication that publishes only inserts. A backfill
+  of such a table fails at once (and `initial_snapshot` skips it), naming the columns left out: its
+  changes would key by the identity columns that remain (none, or not unique), and one insert
+  would evict every chunk row sharing them. Under `REPLICA IDENTITY FULL` the list must keep the
+  backfill's key. Add the columns to the column list or change `REPLICA IDENTITY`; walle never
+  alters the source.
 - _`read` is a state, not an event._ A backfilled row has `op: read` and `origin.kind:
   backfill`: the row as the chunk's snapshot saw it, with no `before` and no `txn`. It may
   repeat a state the stream already delivered, so a sink should upsert it rather than treat
@@ -215,16 +233,31 @@ own, so DDL run while walle is stopped always leaves something pending.
 - _Unchanged TOAST values._ As for streaming, an update that leaves a TOASTed column unchanged
   carries NULL for it (and leaves it out of `changed`). A sink that replaces whole rows
   overwrites the value a backfill copied; merge by `changed` instead.
-- _An evicted key gets only what the stream carries._ A row whose key changed in the stream
-  while its chunk waited is dropped from the chunk (`evicted`); the backfill does not read it
-  again. Under the default replica identity, an update that leaves a TOASTed column unchanged
-  carries NULL for it, so if such an update evicted the key, the sink never receives that
-  column's value from the backfill (only from a later update that changes it). Use `REPLICA
-  IDENTITY FULL` on such tables, or start another backfill of the affected keys.
-- _Idle sources._ A chunk waits until the stream has passed its snapshot; on a source without
-  traffic only a keepalive moves that, which comes after some WAL activity (walle's own log
-  writes count when the system DB shares the cluster: about 0.2 s per chunk in the tests). On
-  a cluster with no WAL at all, a chunk waits for the next write or keepalive.
+- _A given-up key lacks its unchanged TOAST columns._ A row whose key changed in the stream
+  while its chunk waited is dropped from the chunk (`evicted`). If the change was an update that
+  left a TOASTed column unchanged (so it carried NULL for it), the backfill reads the key again in
+  a follow-up chunk, up to three attempts in all (see
+  [follow-ups](/walle/operations/backfills/#unchanged-toast-columns-and-follow-ups)). A key that
+  such updates keep evicting is then given up, as are keys over 50,000 waiting at once: the sink
+  never receives that column's value from the backfill, only from a later update that changes it.
+  The backfill still ends `completed`. Watch `walle.backfill.followups{outcome="gave_up"}`, the
+  WARN log (the backfill and how many keys, not the keys) and `walle backfill status` (the count
+  and the last 100 keys), and start another backfill of those keys (a `--filter` on the key) when
+  the sink needs them whole.
+- _A follow-up can miss a key whose keyset key changed._ Follow-ups are keyed by the key the
+  backfill reads in, while eviction is by the change key (the replica identity). With a declared
+  `--key`, or a `REPLICA IDENTITY USING INDEX` other than the key the backfill reads in, a partial
+  update that also changes the keyset key's columns makes the follow-up find no row at the old
+  keyset key: the key is settled as `absent`, and its unchanged TOAST columns are not read again.
+- _A key index with another collation can skip rows._ Keyset paging compares key values in the
+  key index's collation. A replica identity or declared index whose collation differs from a
+  nondeterministic collation of its column (an operator's choice, and rare) can make the backfill
+  skip rows. Use an index in the column's own collation.
+- _Idle sources._ A chunk waits until the stream has passed its snapshot. On a source without
+  traffic that takes about 0.2 s per chunk, but a chunk read right after a WAL segment switch
+  (`pg_switch_wal()`) waits for the background writer's next record, up to about 15 s (see
+  [Idle sources](/walle/operations/backfills/#idle-sources)). Lowering `wal_sender_timeout` does
+  not shorten it.
 - _Long-running transactions stall backfills._ A transaction that was already running when
   the reader's backfills became active makes every chunk whose snapshot it is still in abandon
   itself (`walle.backfill.chunks{outcome="abandoned",reason="history_gap"}`) and retry, with a
@@ -243,9 +276,14 @@ own, so DDL run while walle is stopped always leaves something pending.
   backfill writes into the log. When readers and workers run as separate processes, upgrade
   every worker before any reader, or at least before starting a backfill or enabling
   `initial_snapshot`.
-- _Tables without a primary key are skipped by the initial snapshot._ They cannot be backfilled
-  (see above), so `initial_snapshot: true` creates no backfill for them and the reader logs a
-  warning naming them.
+- _The initial snapshot skips tables without a primary key or replica identity index._ It
+  cannot know which unique key to declare, so `initial_snapshot: true` creates no backfill for
+  them (nor for tables whose changes carry no key, or whose publication column list leaves out
+  their replica identity), and the reader logs one warning naming them.
+  Copy them with `walle backfill start --key`.
+- _One row is read whole._ A chunk stops after the row that reaches `backfill.chunk_bytes`, so a
+  single row larger than that (a value of hundreds of megabytes) is still held in memory whole,
+  several times while it is encoded for the log.
 - _Initial snapshot twice._ `initial_snapshot: true` on a source and on one of its pipelines
   copies every table twice to that pipeline (two backfills).
 - _The initial snapshot is taken once, even if empty._ Starting with the flag while the

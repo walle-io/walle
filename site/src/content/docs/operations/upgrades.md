@@ -178,3 +178,15 @@ Migration `0015_log_retention` adds the byte accounting and the retention tables
   it is forgotten, automatically after `log.orphan_grace` (24 h by default) or by hand.
 - An older `worker`-only process still running reports no pipelines (see the upgrade note under
   [Orphaned groups](/walle/concepts/retention/#orphaned-groups)).
+
+## Upgrading to a version with backfill follow-ups (migration 0018)
+
+Migration `0018_backfill_ranges` stores each backfill's progress and the keys it reads again (see
+[Unchanged TOAST columns and follow-ups](/walle/operations/backfills/#unchanged-toast-columns-and-follow-ups)).
+Follow the stop-everything procedure under
+[System DB migrations](/walle/operations/migrations/#upgrading-to-a-new-version).
+
+- **API clients.** The backfill responses gain a `gave_up` field (`count`, `recent_keys`). Without
+  `data:read`, `recent_keys` is left out like `filter`, so the `x-walle-redacted` header of those
+  responses is now `filter,gave_up.recent_keys` (it was `filter`). A client that compares the
+  header's whole value should split it on commas instead.

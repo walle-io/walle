@@ -7,7 +7,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use walle_core::SourceId;
-use walle_core::backfill::{BackfillState, BackfillStore, ChunkDone, NewBackfill};
+use walle_core::backfill::{
+    BackfillState, BackfillStore, ChunkDone, KeySource, NewBackfill, RangeSpec, StartPlan,
+};
 use walle_log_sql::{PgBackfills, PgLog};
 use walle_testkit::backfill_conformance as c;
 use walle_testkit::pg::PgContainer;
@@ -45,6 +47,14 @@ conformance!(
     list_filters_by_source_and_state,
     cancel_wins_over_a_later_chunk_done,
     note_error_records_until_the_next_chunk,
+    start_records_the_plan_once,
+    chunk_done_per_range_completes_only_when_all_ranges_are_settled,
+    requeue_keeps_the_higher_attempts_and_cap_gives_up,
+    followups_survive_a_reload,
+    gave_up_keys_are_kept_bounded_and_counted,
+    restart_ranges_clears_cursors_and_followups_keeps_counts,
+    chunk_done_on_a_terminal_backfill_is_invalid_transition,
+    record_key_fills_only_unset_key_columns,
 );
 
 fn spec() -> NewBackfill {
@@ -55,6 +65,8 @@ fn spec() -> NewBackfill {
         filter: None,
         pipelines: None,
         initial: None,
+        key: None,
+        parallelism: None,
     }
 }
 
@@ -99,16 +111,37 @@ async fn cancel_races_chunk_done_consistently() {
     let store = std::sync::Arc::new(fresh_store(&pg).await);
     for _ in 0..20 {
         let b = store.create(spec()).await.unwrap();
-        store.start(&b.id, None).await.unwrap();
+        store
+            .start(
+                &b.id,
+                None,
+                StartPlan {
+                    key_source: KeySource::PrimaryKey,
+                    key_columns: Vec::new(),
+                    ranges: vec![RangeSpec {
+                        no: 0,
+                        lo: None,
+                        hi: None,
+                    }],
+                    filenode: None,
+                },
+            )
+            .await
+            .unwrap();
         let (s1, s2, id) = (store.clone(), store.clone(), b.id.clone());
         let chunk = tokio::spawn(async move {
             s1.chunk_done(
                 &id,
+                0,
                 ChunkDone {
-                    cursor: vec![Some("1".into())],
+                    cursor: Some(vec![Some("1".into())]),
                     rows: 3,
                     evicted: 0,
                     last: false,
+                    requeue: Vec::new(),
+                    settled: Vec::new(),
+                    gave_up: 0,
+                    gave_up_keys: Vec::new(),
                 },
             )
             .await

@@ -36,6 +36,46 @@ async fn note_error_records_until_the_next_chunk() {
 }
 
 #[tokio::test]
+async fn start_records_the_plan_once() {
+    c::start_records_the_plan_once(async || MemoryBackfills::new()).await;
+}
+
+#[tokio::test]
+async fn chunk_done_per_range_completes_only_when_all_ranges_are_settled() {
+    c::chunk_done_per_range_completes_only_when_all_ranges_are_settled(async || {
+        MemoryBackfills::new()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn requeue_keeps_the_higher_attempts_and_cap_gives_up() {
+    c::requeue_keeps_the_higher_attempts_and_cap_gives_up(async || MemoryBackfills::new()).await;
+}
+
+#[tokio::test]
+async fn followups_survive_a_reload() {
+    c::followups_survive_a_reload(async || MemoryBackfills::new()).await;
+}
+
+#[tokio::test]
+async fn gave_up_keys_are_kept_bounded_and_counted() {
+    c::gave_up_keys_are_kept_bounded_and_counted(async || MemoryBackfills::new()).await;
+}
+
+#[tokio::test]
+async fn restart_ranges_clears_cursors_and_followups_keeps_counts() {
+    c::restart_ranges_clears_cursors_and_followups_keeps_counts(async || MemoryBackfills::new())
+        .await;
+}
+
+#[tokio::test]
+async fn chunk_done_on_a_terminal_backfill_is_invalid_transition() {
+    c::chunk_done_on_a_terminal_backfill_is_invalid_transition(async || MemoryBackfills::new())
+        .await;
+}
+
+#[tokio::test]
 async fn run_all() {
     c::run_all(async || MemoryBackfills::new()).await;
 }
@@ -49,4 +89,9 @@ async fn fenced_fail_is_refused_once_a_newer_epoch_is_recorded() {
         },
     )
     .await;
+}
+
+#[tokio::test]
+async fn record_key_fills_only_unset_key_columns() {
+    c::record_key_fills_only_unset_key_columns(async || MemoryBackfills::new()).await;
 }

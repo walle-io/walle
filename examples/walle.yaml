@@ -63,7 +63,8 @@ sources:
     # initial_snapshot: true
     # Optional: how this source's backfills are paced (initial snapshot and `walle backfill`).
     # backfill:
-    #   chunk_size: 5000            # rows per chunk, 1 to 1,000,000
+    #   chunk_size: 5000            # most rows per chunk, 1 to 1,000,000
+    #   chunk_bytes: 8MiB           # bytes a chunk aims at, 64KiB to 1GiB; wide rows read fewer rows
     #   max_tables: 2               # tables copied at once, 1 to 64
     #   max_pending_chunks: 2       # chunks between read and durable, 1 to 16
     #   max_rows_per_second: null   # rows read per second across the source's tables; null: unlimited

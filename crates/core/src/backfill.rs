@@ -7,11 +7,22 @@
 //!
 //! **Time.** Every timestamp is `i64` unix microseconds, read by the store when the call is made.
 //!
-//! **Cursor.** The last emitted key as output text, one entry per key column (`None` for NULL).
-//! It moves only through [`BackfillStore::chunk_done`], and only while the backfill is Running.
+//! **Ranges.** A backfill copies its table in one or more key ranges ([`RangeSpec`]), each with its
+//! own cursor, follow-up set and counters ([`RangeState`]). [`BackfillStore::start`] records the
+//! plan ([`StartPlan`]) once: the first writer's ranges win. The backfill completes when every
+//! range is exhausted and has no follow-ups.
+//!
+//! **Cursor.** The last emitted key of a range as output text, one entry per key column (`None`
+//! for NULL). It moves only through [`BackfillStore::chunk_done`], and only while the backfill is
+//! Running. [`Backfill::cursor`] is range 0's cursor while there is exactly one range.
+//!
+//! **Follow-ups.** Keys of a range that must be read again (a row a chunk could not settle), kept
+//! in insertion order, at most [`MAX_FOLLOWUPS`] per range; keys over the cap count as given up.
 //!
 //! **Error.** The reason a Failed backfill failed; while Pending or Running, the last transient
 //! failure recorded by [`BackfillStore::note_error`] since the last durable chunk.
+
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -36,6 +47,196 @@ impl BackfillState {
     }
 }
 
+/// The most follow-up keys one range keeps; further requeued keys count as `gave_up` at once.
+pub const MAX_FOLLOWUPS: usize = 50_000;
+
+/// The most given-up keys a backfill remembers (the most recent ones); the count is exact.
+pub const MAX_GAVE_UP_KEYS: usize = 100;
+
+/// Append `keys` to a backfill's given-up list, oldest first, dropping from the front so that at
+/// most [`MAX_GAVE_UP_KEYS`] remain.
+pub fn push_gave_up_keys(list: &mut Vec<Vec<Option<String>>>, keys: Vec<Vec<Option<String>>>) {
+    list.extend(keys);
+    if list.len() > MAX_GAVE_UP_KEYS {
+        list.drain(..list.len() - MAX_GAVE_UP_KEYS);
+    }
+}
+
+/// What [`RangeState::apply`] gave up on: the count to add to the backfill's `gave_up`, and the
+/// keys (those of `ChunkDone::gave_up_keys` plus the requeued keys over [`MAX_FOLLOWUPS`]) to add
+/// to its `gave_up_keys`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GaveUp {
+    pub count: u64,
+    pub keys: Vec<Vec<Option<String>>>,
+}
+
+/// Where a backfill's key columns come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeySource {
+    PrimaryKey,
+    ReplicaIdentity,
+    Declared,
+    Ctid,
+}
+
+impl KeySource {
+    /// The text a store records (the serde name).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PrimaryKey => "primary_key",
+            Self::ReplicaIdentity => "replica_identity",
+            Self::Declared => "declared",
+            Self::Ctid => "ctid",
+        }
+    }
+
+    /// The inverse of [`KeySource::as_str`].
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "primary_key" => Some(Self::PrimaryKey),
+            "replica_identity" => Some(Self::ReplicaIdentity),
+            "declared" => Some(Self::Declared),
+            "ctid" => Some(Self::Ctid),
+            _ => None,
+        }
+    }
+}
+
+/// A key of a range to read again, with how many times that was tried.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowUp {
+    pub key: Vec<Option<String>>,
+    pub attempts: u32,
+}
+
+/// One key range of a backfill: the rows with the first key column in `lo..hi`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeSpec {
+    pub no: u32,
+    /// Text of the first key column (a block number for [`KeySource::Ctid`]); `None` is an open
+    /// end.
+    pub lo: Option<String>,
+    pub hi: Option<String>,
+}
+
+/// The durable state of one range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeState {
+    pub spec: RangeSpec,
+    /// The last emitted key of the range; `None` before the first chunk.
+    pub cursor: Option<Vec<Option<String>>>,
+    /// The range's main scan reached its end.
+    pub exhausted: bool,
+    /// Keys to read again, in insertion order.
+    pub followups: Vec<FollowUp>,
+    pub rows: u64,
+    pub chunks: u64,
+    pub evicted: u64,
+    pub gave_up: u64,
+    /// The table's filenode when the range was planned ([`KeySource::Ctid`] only).
+    pub filenode: Option<u64>,
+}
+
+impl RangeState {
+    /// A range before its first chunk.
+    pub fn new(spec: RangeSpec, filenode: Option<u64>) -> Self {
+        Self {
+            spec,
+            cursor: None,
+            exhausted: false,
+            followups: Vec::new(),
+            rows: 0,
+            chunks: 0,
+            evicted: 0,
+            gave_up: 0,
+            filenode,
+        }
+    }
+
+    /// The range is done: exhausted, nothing left to read again.
+    pub fn is_settled(&self) -> bool {
+        self.exhausted && self.followups.is_empty()
+    }
+
+    /// Apply one chunk to the range: settle and requeue follow-ups, move the cursor, count.
+    /// Returns what was given up (`done.gave_up` plus the requeued keys over [`MAX_FOLLOWUPS`],
+    /// and those keys), which the backfill's own count and key list must add too.
+    ///
+    /// Settled keys go first. A requeued key already present keeps its position and the higher
+    /// `attempts`. `last` sets `exhausted` with a cursor; a follow-up chunk (no cursor) can only
+    /// set it, never clear it.
+    pub fn apply(&mut self, done: &ChunkDone) -> GaveUp {
+        if !done.settled.is_empty() {
+            let settled: HashSet<&Vec<Option<String>>> = done.settled.iter().collect();
+            self.followups.retain(|f| !settled.contains(&f.key));
+        }
+        let mut gave_up = GaveUp {
+            count: done.gave_up,
+            keys: done.gave_up_keys.clone(),
+        };
+        if !done.requeue.is_empty() {
+            let mut at: HashMap<Vec<Option<String>>, usize> = self
+                .followups
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (f.key.clone(), i))
+                .collect();
+            for f in &done.requeue {
+                if let Some(&i) = at.get(&f.key) {
+                    let kept = &mut self.followups[i];
+                    kept.attempts = kept.attempts.max(f.attempts);
+                } else if self.followups.len() < MAX_FOLLOWUPS {
+                    at.insert(f.key.clone(), self.followups.len());
+                    self.followups.push(f.clone());
+                } else {
+                    gave_up.count += 1;
+                    gave_up.keys.push(f.key.clone());
+                }
+            }
+        }
+        if let Some(cursor) = &done.cursor {
+            self.cursor = Some(cursor.clone());
+            self.exhausted = done.last;
+        } else {
+            self.exhausted |= done.last;
+        }
+        self.rows += done.rows;
+        self.chunks += 1;
+        self.evicted += done.evicted;
+        self.gave_up += gave_up.count;
+        gave_up
+    }
+
+    /// Back to the range's `lo`: no cursor, no follow-ups; the counters stay.
+    pub fn restart(&mut self, filenode: Option<u64>) {
+        self.cursor = None;
+        self.exhausted = false;
+        self.followups.clear();
+        self.filenode = filenode;
+    }
+}
+
+/// What [`BackfillStore::start`] records the first time: how the table is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartPlan {
+    pub key_source: KeySource,
+    /// The key columns; empty is stored as unset, which means "resolve them again at the next
+    /// chunk".
+    pub key_columns: Vec<String>,
+    pub ranges: Vec<RangeSpec>,
+    pub filenode: Option<u64>,
+}
+
+/// [`Backfill::cursor`] of `ranges`: range 0's cursor while there is exactly one range.
+pub fn single_range_cursor(ranges: &[RangeState]) -> Option<Vec<Option<String>>> {
+    match ranges {
+        [only] if only.spec.no == 0 => only.cursor.clone(),
+        _ => None,
+    }
+}
+
 /// A backfill to create, as handed to [`BackfillStore::create`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewBackfill {
@@ -49,6 +250,10 @@ pub struct NewBackfill {
     /// The initial-snapshot key (`"source"` or `"pipeline:<id>"`) of a backfill created by
     /// [`BackfillStore::create_initial`]; `None` for an operator-requested one.
     pub initial: Option<String>,
+    /// Key columns declared by the operator; `None` resolves them from the table.
+    pub key: Option<Vec<String>>,
+    /// How many ranges to read at once; `None` is the default.
+    pub parallelism: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,8 +267,23 @@ pub struct Backfill {
     pub pipelines: Option<Vec<String>>,
     pub initial: Option<String>,
     pub state: BackfillState,
-    /// The last emitted key, output text per key column; `None` before the first chunk.
+    /// The last emitted key, output text per key column; `None` before the first chunk. Range 0's
+    /// cursor while there is exactly one range, else `None` (see [`Backfill::ranges`]).
     pub cursor: Option<Vec<Option<String>>>,
+    /// The operator-declared key columns the backfill was created with.
+    pub key: Option<Vec<String>>,
+    pub parallelism: Option<u32>,
+    /// Set by [`BackfillStore::start`] when it records the plan.
+    pub key_source: Option<KeySource>,
+    /// The resolved key columns; `None` until resolved (resolve at the next chunk).
+    pub key_columns: Option<Vec<String>>,
+    /// In range order; empty until the plan is recorded.
+    pub ranges: Vec<RangeState>,
+    /// Keys given up on, over all ranges.
+    pub gave_up: u64,
+    /// The most recent given-up keys, oldest first, at most [`MAX_GAVE_UP_KEYS`] (`gave_up` is the
+    /// total count).
+    pub gave_up_keys: Vec<Vec<Option<String>>>,
     pub rows: u64,
     pub chunks: u64,
     pub evicted: u64,
@@ -76,14 +296,23 @@ pub struct Backfill {
     pub finished_at: Option<i64>,
 }
 
-/// One durable chunk: the new cursor and the counts to add.
+/// One durable chunk of a range: the new cursor, the follow-up changes and the counts to add.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkDone {
-    pub cursor: Vec<Option<String>>,
+    /// The new cursor of the range; `None` for a follow-up chunk, which leaves it alone.
+    pub cursor: Option<Vec<Option<String>>>,
     pub rows: u64,
     pub evicted: u64,
-    /// The chunk was the table's last: the backfill becomes Completed.
+    /// The chunk was the range's last: it is exhausted.
     pub last: bool,
+    /// Keys to read again; see [`RangeState::apply`].
+    pub requeue: Vec<FollowUp>,
+    /// Keys no longer to read again.
+    pub settled: Vec<Vec<Option<String>>>,
+    /// Keys the reader gave up on in this chunk.
+    pub gave_up: u64,
+    /// The keys behind `gave_up` (the store adds the keys it drops over [`MAX_FOLLOWUPS`] itself).
+    pub gave_up_keys: Vec<Vec<Option<String>>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -137,13 +366,47 @@ pub trait BackfillStore: Send + Sync {
 
     /// Pending → Running, setting `estimated_rows`; a Running backfill stays Running (a `Some`
     /// estimate replaces the stored one). `Err(InvalidTransition)` from a terminal state.
-    async fn start(&self, id: &str, estimated_rows: Option<u64>)
-    -> Result<Backfill, BackfillError>;
+    ///
+    /// Records `plan` when the backfill has no ranges yet; otherwise the existing ranges (a
+    /// resume, or another leader's plan) win and are returned, and `plan` is ignored: the first
+    /// writer's plan wins. The key source, key columns and filenode are recorded only with the
+    /// ranges.
+    async fn start(
+        &self,
+        id: &str,
+        estimated_rows: Option<u64>,
+        plan: StartPlan,
+    ) -> Result<Backfill, BackfillError>;
 
-    /// Only while Running: sets the cursor, adds the counts, bumps `chunks` and clears `error`;
-    /// `last` completes the backfill. `Err(InvalidTransition)` otherwise, leaving the backfill
-    /// unchanged.
-    async fn chunk_done(&self, id: &str, done: ChunkDone) -> Result<Backfill, BackfillError>;
+    /// Only while Running, in one transaction: applies `done` to range `range` (see
+    /// [`RangeState::apply`]), adds its counts to the backfill and clears `error`. The backfill
+    /// becomes Completed when every range is settled. `Err(InvalidTransition)` otherwise, leaving
+    /// the backfill unchanged; `Err(NotFound)` for a range the plan does not have.
+    async fn chunk_done(
+        &self,
+        id: &str,
+        range: u32,
+        done: ChunkDone,
+    ) -> Result<Backfill, BackfillError>;
+
+    /// Pending | Running: every range back to its `lo` with no cursor or follow-ups and the new
+    /// `filenode`; counters are kept. `Err(InvalidTransition)` from a terminal state.
+    async fn restart_ranges(
+        &self,
+        id: &str,
+        filenode: Option<u64>,
+    ) -> Result<Backfill, BackfillError>;
+
+    /// Only while Pending | Running: records the key a chunk resolved (`key_source`,
+    /// `key_columns`) when the backfill's key columns are unset (a backfill planned before key
+    /// strategies existed) and `key_columns` is not empty; otherwise changes nothing. Returns the
+    /// backfill. `Err(InvalidTransition)` (with `to` Running) from a terminal state.
+    async fn record_key(
+        &self,
+        id: &str,
+        key_source: KeySource,
+        key_columns: Vec<String>,
+    ) -> Result<Backfill, BackfillError>;
 
     /// Only while Pending | Running: records `error` as the last failure the backfill retries,
     /// without changing its state; the next `chunk_done` clears it. `Err(InvalidTransition)`

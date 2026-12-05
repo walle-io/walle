@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use sqlx::{Connection, PgConnection};
 use tokio_util::sync::CancellationToken;
-use walle_core::backfill::{Backfill, BackfillState, BackfillStore, NewBackfill};
+use walle_core::backfill::{Backfill, BackfillState, BackfillStore, KeySource, NewBackfill};
 use walle_core::emit::LogEmitter;
 use walle_core::log::{LogNamespaces, LogStore, Offset, WriterLease};
 use walle_core::source::{Source, SourceError};
@@ -125,6 +125,15 @@ fn config() -> BackfillConfig {
 
 impl Reader {
     async fn backfill(&self, table: &str, filter: Option<&str>) -> String {
+        self.backfill_with_key(table, filter, None).await
+    }
+
+    async fn backfill_with_key(
+        &self,
+        table: &str,
+        filter: Option<&str>,
+        key: Option<&[&str]>,
+    ) -> String {
         self.backfills
             .create(NewBackfill {
                 source_id: SourceId::from("src"),
@@ -133,6 +142,8 @@ impl Reader {
                 filter: filter.map(Into::into),
                 pipelines: None,
                 initial: None,
+                key: key.map(|k| k.iter().map(|c| (*c).to_owned()).collect()),
+                parallelism: None,
             })
             .await
             .expect("create backfill")
@@ -229,6 +240,37 @@ async fn whole_table_backfill_lands_once_in_order() {
         config(),
     )
     .await;
+    let b = lands_once_in_order(&r, ROWS).await;
+    assert_eq!(b.key_source, Some(KeySource::PrimaryKey));
+    assert_eq!(b.key_columns, Some(vec!["id".to_owned()]));
+    r.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn backfill_without_pk_via_replica_identity_index_lands_once_in_order() {
+    const ROWS: i64 = 5_000;
+    let r = reader(
+        &format!(
+            "create table t(id int not null, v int not null); \
+             create unique index t_id on t(id); \
+             alter table t replica identity using index t_id; \
+             insert into t select i, 0 from generate_series(1, {ROWS}) i; \
+             create publication pub for table t;"
+        ),
+        config(),
+    )
+    .await;
+    let b = lands_once_in_order(&r, ROWS).await;
+    assert_eq!(b.key_source, Some(KeySource::ReplicaIdentity));
+    assert_eq!(b.key_columns, Some(vec!["id".to_owned()]));
+    r.stop().await;
+}
+
+/// Backfills table `t(id int, v int)` of `rows` rows while live updates bump `v`, and checks the
+/// 4a guarantees: every row lands once, per key the version never goes back in log order, and
+/// every key ends current. Returns the completed backfill.
+async fn lands_once_in_order(r: &Reader, rows: i64) -> Backfill {
     let id = r.backfill("t", None).await;
 
     // Live writes during the backfill: each bumps a key's version `v`.
@@ -240,7 +282,7 @@ async fn whole_table_backfill_lands_once_in_order() {
             let mut conn = PgConnection::connect(&src).await.expect("connect");
             let mut n = 0i64;
             while !writing.is_cancelled() {
-                let k = (n * 7919) % ROWS + 1;
+                let k = (n * 7919) % rows + 1;
                 sqlx::query("update t set v = v + 1 where id = $1")
                     .bind(k as i32)
                     .execute(&mut conn)
@@ -315,12 +357,12 @@ async fn whole_table_backfill_lands_once_in_order() {
     }
     assert!(reads.values().all(|&n| n == 1), "every row lands once");
     assert_eq!(reads.len() as u64, b.rows);
-    assert_eq!(b.rows + b.evicted, ROWS as u64);
+    assert_eq!(b.rows + b.evicted, rows as u64);
     // Every row reached the log (as its backfilled row or a live change) and ends current.
     for (k, v) in &final_v {
         assert_eq!(last.get(k), Some(v), "key {k}");
     }
-    r.stop().await;
+    b
 }
 
 #[tokio::test]
@@ -370,7 +412,10 @@ async fn invalid_backfills_fail_with_reason() {
     .await;
     let cases = [
         (r.backfill("np", None).await, "not in the publication"),
-        (r.backfill("nopk", None).await, "no primary key"),
+        (
+            r.backfill("nopk", None).await,
+            "REPLICA IDENTITY DEFAULT without a primary key",
+        ),
         (
             r.backfill("t", Some("no_such_column > 0")).await,
             "filter failed",
@@ -583,4 +628,316 @@ async fn initial_snapshot_is_created_once() {
     assert!(!run.is_finished(), "reader exited early");
     assert_eq!(all(backfills.clone()).await.len(), 4);
     stop(shutdown, run).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn declared_key_backfill_lands_once() {
+    const ROWS: i64 = 1_000;
+    // No primary key and no replica identity index: only the declared unique key can read it.
+    let r = reader(
+        &format!(
+            "create table d(id int not null, code int not null, v int not null); \
+             create unique index d_code on d(code); \
+             alter table d replica identity full; \
+             insert into d select i, {ROWS} - i, 0 from generate_series(1, {ROWS}) i; \
+             create publication pub for table d;"
+        ),
+        config(),
+    )
+    .await;
+    let undeclared = r.backfill("d", None).await;
+    let failed = r
+        .until(&undeclared, "the undeclared backfill fails", |b| {
+            b.state == BackfillState::Failed
+        })
+        .await;
+    assert!(
+        failed.error.as_deref().unwrap_or("").contains("--key"),
+        "{failed:?}"
+    );
+
+    let id = r.backfill_with_key("d", None, Some(&["code"])).await;
+    let b = r
+        .until(&id, "backfill completes", |b| {
+            b.state == BackfillState::Completed
+        })
+        .await;
+    assert_eq!(b.key, Some(vec!["code".to_owned()]));
+    assert_eq!(b.key_source, Some(KeySource::Declared));
+    assert_eq!(b.key_columns, Some(vec!["code".to_owned()]));
+    assert_eq!(b.rows + b.evicted, ROWS as u64);
+    let mut reads: HashMap<i64, usize> = HashMap::new();
+    for c in r.partitions().await.into_iter().flatten() {
+        if c.op == Op::Read {
+            *reads.entry(int(&c, 0)).or_default() += 1;
+        }
+    }
+    assert_eq!(reads.len() as u64, b.rows);
+    assert!(reads.values().all(|&n| n == 1), "every row lands once");
+    assert_eq!(b.rows, ROWS as u64, "no stream change evicted a row");
+    r.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn dropped_key_index_fails_the_backfill_with_reason() {
+    let r = reader(
+        "create table d(id int not null, code int not null); \
+         create unique index d_code on d(code); \
+         alter table d replica identity full; \
+         insert into d select i, i from generate_series(1, 20000) i; \
+         create publication pub for table d;",
+        BackfillConfig {
+            max_rows_per_second: Some(1_000),
+            ..config()
+        },
+    )
+    .await;
+    let id = r.backfill_with_key("d", None, Some(&["code"])).await;
+    r.until(&id, "a chunk is durable", |b| b.chunks >= 1).await;
+    exec(&r.src, "drop index d_code").await;
+    let b = r
+        .until(&id, "backfill fails", |b| b.state == BackfillState::Failed)
+        .await;
+    let error = b.error.as_deref().unwrap_or("");
+    assert!(
+        error.contains("key changed") && error.contains("declared key (code)"),
+        "{b:?}"
+    );
+    assert!(b.rows < 20_000, "{b:?}");
+    r.stop().await;
+}
+
+/// A `MakeWriter` that keeps everything written.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn initial_snapshot_includes_identity_index_tables_and_warns_about_others() {
+    // Global: a thread-local subscriber can miss events whose callsite interest another test's
+    // thread cached first. Other tests' warnings land here too, so lines are picked by table.
+    let logs = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).expect("the only global subscriber");
+
+    let pg = PgContainer::start().await;
+    pg.create_db("src").await;
+    pg.create_db("sys").await;
+    let (src, sys) = (pg.url("src"), pg.url("sys"));
+    exec(
+        &src,
+        "create table a (id bigint primary key, v text);
+         insert into a select g, 'a' || g from generate_series(1, 30) g;
+         create table ri (id bigint not null, v text);
+         create unique index ri_id on ri(id);
+         alter table ri replica identity using index ri_id;
+         insert into ri select g, 'r' || g from generate_series(1, 40) g;
+         create table uq (id bigint not null, v text);
+         create unique index uq_id on uq(id);
+         insert into uq values (1, 'unique index, no identity');
+         create table c (v text);
+         insert into c values ('no key');
+         create table cl (id bigint primary key, v text);
+         insert into cl values (1, 'primary key left out of the column list');
+         create publication pub for table a, ri, uq, c, cl (v);",
+    )
+    .await;
+    let root = PgLog::connect(&sys, PARTITIONS).await.expect("connect log");
+    let log = root
+        .open(&SourceId::from("src"))
+        .await
+        .expect("open the source's log view");
+    let schemas = Arc::new(
+        PgSchemaRegistry::from_pool(root.read_pool().clone())
+            .await
+            .expect("schema registry"),
+    );
+    let backfills = Arc::new(
+        PgBackfills::from_pool(root.read_pool().clone())
+            .await
+            .expect("backfill store"),
+    );
+    let (shutdown, run) = spawn_reader(
+        &src,
+        &sys,
+        &log,
+        schemas,
+        &backfills,
+        vec![InitialSnapshot {
+            key: "source".into(),
+            pipelines: None,
+        }],
+        1,
+    );
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let created = loop {
+        let created = backfills
+            .list(Some(&SourceId::from("src")), &[])
+            .await
+            .expect("list");
+        if created.len() == 2 && created.iter().all(|b| b.state == BackfillState::Completed) {
+            break created;
+        }
+        assert!(!run.is_finished(), "reader exited early");
+        assert!(Instant::now() < deadline, "backfills: {created:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let mut tables: Vec<_> = created
+        .iter()
+        .map(|b| (b.table.as_str(), b.key_source, b.rows))
+        .collect();
+    tables.sort_unstable_by_key(|t| t.0);
+    assert_eq!(
+        tables,
+        [
+            ("a", Some(KeySource::PrimaryKey), 30),
+            ("ri", Some(KeySource::ReplicaIdentity), 40)
+        ]
+    );
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(40), run)
+        .await
+        .expect("reader stops")
+        .expect("reader task")
+        .expect("reader run");
+
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let warns: Vec<&str> = logs
+        .lines()
+        .filter(|l| l.contains("initial snapshot skips") && l.contains("public.uq"))
+        .collect();
+    assert_eq!(warns.len(), 1, "{logs}");
+    assert!(
+        warns[0].contains("public.uq")
+            && warns[0].contains("public.c,")
+            && warns[0].contains("public.cl"),
+        "{}",
+        warns[0]
+    );
+    assert!(!warns[0].contains("public.ri"), "{}", warns[0]);
+}
+
+/// Tables whose changes carry no key (empty replica identity) are refused whatever the keyset
+/// key: an append-only table without a primary key on an insert-only publication with a declared
+/// key, a table with a primary key and REPLICA IDENTITY NOTHING, and a table whose publication
+/// column list leaves out its primary key (refused by the probe, before the backfill starts).
+/// Concurrent inserts run throughout; nothing is emitted.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn tables_whose_changes_carry_no_key_are_refused_and_emit_nothing() {
+    let r = reader(
+        "create table ev(id int not null, v int not null); \
+         create unique index ev_id on ev(id); \
+         insert into ev select i, 0 from generate_series(1, 2000) i; \
+         create table pn(id int primary key, v int not null); \
+         alter table pn replica identity nothing; \
+         insert into pn select i, 0 from generate_series(1, 2000) i; \
+         create table cl(id int primary key, v int not null); \
+         insert into cl select i, 0 from generate_series(1, 2000) i; \
+         create publication pub for table ev, pn, cl (v) with (publish = 'insert');",
+        config(),
+    )
+    .await;
+    let src = r.src.clone();
+    let writing = CancellationToken::new();
+    let writer = tokio::spawn({
+        let writing = writing.clone();
+        async move {
+            let mut conn = PgConnection::connect(&src).await.expect("connect");
+            let mut n = 10_000i32;
+            while !writing.is_cancelled() {
+                for table in ["ev", "pn", "cl"] {
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                        "insert into {table} values ({n}, 0)"
+                    )))
+                    .execute(&mut conn)
+                    .await
+                    .expect("insert");
+                }
+                n += 1;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    });
+    let cases = [
+        (
+            r.backfill_with_key("ev", None, Some(&["id"])).await,
+            "table public.ev has REPLICA IDENTITY DEFAULT without a primary key",
+            "ALTER TABLE public.ev REPLICA IDENTITY USING INDEX",
+        ),
+        (
+            r.backfill("pn", None).await,
+            "table public.pn has REPLICA IDENTITY NOTHING",
+            "ALTER TABLE public.pn REPLICA IDENTITY USING INDEX",
+        ),
+        (
+            r.backfill("cl", None).await,
+            "column list for table public.cl leaves out id",
+            "add the columns to the publication's column list",
+        ),
+    ];
+    for (id, why, fix) in &cases {
+        let b = r
+            .until(id, "backfill fails", |b| b.state == BackfillState::Failed)
+            .await;
+        let error = b.error.as_deref().unwrap_or("");
+        assert!(
+            error.contains(why)
+                && error.contains(fix)
+                && error.contains(if why.contains("column list") {
+                    "change its REPLICA IDENTITY"
+                } else {
+                    "REPLICA IDENTITY FULL"
+                }),
+            "{b:?}"
+        );
+        assert_eq!((b.rows, b.evicted, b.chunks), (0, 0, 0), "{b:?}");
+        // Refused by the probe: the backfill never started, so it recorded no key.
+        assert_eq!(b.key_source, None, "{b:?}");
+    }
+    writing.cancel();
+    writer.await.unwrap();
+    // The stream kept going: the inserts reached the log, but no backfilled row did.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let changes: Vec<Change> = r.partitions().await.into_iter().flatten().collect();
+        assert!(
+            changes.iter().all(|c| c.op != Op::Read),
+            "a refused backfill emits nothing"
+        );
+        if ["ev", "pn", "cl"]
+            .iter()
+            .all(|t| changes.iter().any(|c| c.table == *t))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no streamed inserts");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    r.stop().await;
 }

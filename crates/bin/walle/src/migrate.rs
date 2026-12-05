@@ -604,7 +604,8 @@ mod postgres {
         assert_eq!(etl_pending(&url).await, 0);
     }
 
-    /// A system DB as walle left it before 0017 (an empty shared log), with walle's status.
+    /// A system DB as walle left it before 0017 (an empty shared log), with walle's status: 0017
+    /// and the later 0018 pending.
     async fn before_namespaces(url: &str) -> MigrationStatus {
         walle_log_sql::testing::seed_shared_range(url, 4, &[])
             .await
@@ -614,8 +615,8 @@ mod postgres {
             .expect("status");
         assert_eq!(
             status.pending.iter().map(|m| m.version).collect::<Vec<_>>(),
-            vec![17],
-            "only 0017 pending"
+            vec![17, 18],
+            "0017 and 0018 pending"
         );
         status
     }
@@ -661,7 +662,11 @@ mod postgres {
         let status = walle_log_sql::migrations::status(&url)
             .await
             .expect("status");
-        assert_eq!(status.pending.len(), 1, "applied despite the refusal");
+        assert_eq!(
+            status.pending.len(),
+            2,
+            "applied despite the refusal (0017 and 0018 pending)"
+        );
         assert!(
             etl_pending(&url).await > 0,
             "etl's set applied despite the refusal"

@@ -327,6 +327,7 @@ async fn replay_after_poison_keeps_chunk_order() {
                 emit,
                 rows,
                 evicted,
+                ..
             } => {
                 assert_eq!((rows, evicted), (1, 0));
                 break emit;

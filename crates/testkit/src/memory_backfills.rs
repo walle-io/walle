@@ -5,7 +5,8 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 use walle_core::SourceId;
 use walle_core::backfill::{
-    Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, NewBackfill,
+    Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, KeySource, NewBackfill,
+    RangeState, StartPlan, push_gave_up_keys, single_range_cursor,
 };
 use walle_core::log::WriterLease;
 
@@ -70,6 +71,13 @@ fn insert(state: &mut State, new: NewBackfill) -> Backfill {
         initial: new.initial,
         state: BackfillState::Pending,
         cursor: None,
+        key: new.key,
+        parallelism: new.parallelism,
+        key_source: None,
+        key_columns: None,
+        ranges: Vec::new(),
+        gave_up: 0,
+        gave_up_keys: Vec::new(),
         rows: 0,
         chunks: 0,
         evicted: 0,
@@ -134,6 +142,8 @@ impl BackfillStore for MemoryBackfills {
                         filter: None,
                         pipelines: pipelines.clone(),
                         initial: Some(initial.to_string()),
+                        key: None,
+                        parallelism: None,
                     },
                 )
             })
@@ -164,6 +174,7 @@ impl BackfillStore for MemoryBackfills {
         &self,
         id: &str,
         estimated_rows: Option<u64>,
+        plan: StartPlan,
     ) -> Result<Backfill, BackfillError> {
         let mut state = self.state.lock().await;
         let b = find(&mut state, id)?;
@@ -174,31 +185,88 @@ impl BackfillStore for MemoryBackfills {
         if estimated_rows.is_some() {
             b.estimated_rows = estimated_rows;
         }
+        if b.ranges.is_empty() {
+            b.key_source = Some(plan.key_source);
+            b.key_columns = (!plan.key_columns.is_empty()).then_some(plan.key_columns);
+            b.ranges = plan
+                .ranges
+                .into_iter()
+                .map(|spec| RangeState::new(spec, plan.filenode))
+                .collect();
+        }
         b.updated_at = now();
         Ok(b.clone())
     }
 
-    async fn chunk_done(&self, id: &str, done: ChunkDone) -> Result<Backfill, BackfillError> {
+    async fn chunk_done(
+        &self,
+        id: &str,
+        range: u32,
+        done: ChunkDone,
+    ) -> Result<Backfill, BackfillError> {
         let mut state = self.state.lock().await;
         let b = find(&mut state, id)?;
-        let to = if done.last {
+        let settled_to = if done.last {
             BackfillState::Completed
         } else {
             BackfillState::Running
         };
         if b.state != BackfillState::Running {
-            return Err(invalid(b, to));
+            return Err(invalid(b, settled_to));
         }
-        b.cursor = Some(done.cursor);
+        let Some(r) = b.ranges.iter_mut().find(|r| r.spec.no == range) else {
+            return Err(BackfillError::NotFound(format!("{id} range {range}")));
+        };
+        let gave_up = r.apply(&done);
+        b.cursor = single_range_cursor(&b.ranges);
         b.error = None;
         b.rows += done.rows;
         b.evicted += done.evicted;
         b.chunks += 1;
+        b.gave_up += gave_up.count;
+        push_gave_up_keys(&mut b.gave_up_keys, gave_up.keys);
         let at = now();
-        if done.last {
-            finish(b, to, at);
+        if b.ranges.iter().all(RangeState::is_settled) {
+            finish(b, BackfillState::Completed, at);
         } else {
             b.updated_at = at;
+        }
+        Ok(b.clone())
+    }
+
+    async fn restart_ranges(
+        &self,
+        id: &str,
+        filenode: Option<u64>,
+    ) -> Result<Backfill, BackfillError> {
+        let mut state = self.state.lock().await;
+        let b = find(&mut state, id)?;
+        if b.state.is_terminal() {
+            return Err(invalid(b, BackfillState::Running));
+        }
+        for r in &mut b.ranges {
+            r.restart(filenode);
+        }
+        b.cursor = None;
+        b.updated_at = now();
+        Ok(b.clone())
+    }
+
+    async fn record_key(
+        &self,
+        id: &str,
+        key_source: KeySource,
+        key_columns: Vec<String>,
+    ) -> Result<Backfill, BackfillError> {
+        let mut state = self.state.lock().await;
+        let b = find(&mut state, id)?;
+        if b.state.is_terminal() {
+            return Err(invalid(b, BackfillState::Running));
+        }
+        if b.key_columns.is_none() && !key_columns.is_empty() {
+            b.key_source = Some(key_source);
+            b.key_columns = Some(key_columns);
+            b.updated_at = now();
         }
         Ok(b.clone())
     }

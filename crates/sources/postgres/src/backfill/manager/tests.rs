@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use etl::schema::{ColumnSchema, TableId, TableName, Type};
 use futures::channel::oneshot;
-use walle_core::backfill::NewBackfill;
+use walle_core::backfill::{NewBackfill, StartPlan};
 use walle_core::emit::{EmitFuture, Emitter};
 use walle_core::log::{LogError, WriterLease};
 use walle_core::{Txn, Value};
@@ -24,6 +24,8 @@ enum Script {
     /// Read the rows with this snapshot.
     Snapshot(&'static str),
     SchemaMismatch,
+    /// The key resolves to another one than the backfill recorded.
+    KeyChanged,
     Source,
     /// A row's text does not parse (the chunk reader's decode error).
     Decode,
@@ -35,6 +37,21 @@ enum Script {
         key: i64,
         xid: u32,
     },
+    /// Like `StreamWrite`, with a partial update (an unchanged TOAST column omitted), dispatched
+    /// through the harness's emitter so it shows in the dispatch log as writer `reader`.
+    StreamPartial {
+        key: i64,
+        xid: u32,
+    },
+    /// Delete the row with this key from the table before the read.
+    Remove(i64),
+}
+
+/// What one read asked for: the keyset bound, or the keys of a follow-up chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Scope {
+    After(Option<i64>),
+    Keys(Vec<i64>),
 }
 
 /// The fake source database.
@@ -46,13 +63,32 @@ struct World {
     slot: Option<u64>,
     probe: Result<Option<u64>, &'static str>,
     script: VecDeque<Script>,
-    /// `(after, when)` per read started.
+    /// `(after, when)` per keyset read started.
     reads: Vec<(Option<i64>, Instant)>,
+    /// `(scope, filter)` per read started, keyset or follow-up.
+    scopes: Vec<(Scope, Option<String>)>,
+    /// The filter the harness creates the backfill with.
+    backfill_filter: Option<&'static str>,
     /// The insert LSN of read n (0-based) is `lsn_step * (n + 1)`.
     lsn_step: u64,
     /// The harness publishes the (empty) seeded schemas before the manager starts.
     seeded: bool,
+    /// The key columns the harness creates the backfill with (declared).
+    backfill_key: Option<Vec<String>>,
+    /// The key the table resolves to, at the probe and at every chunk.
+    table_key: (KeySource, Vec<String>),
+    /// The `declared` key each probe was given.
+    probed: Vec<Option<Vec<String>>>,
+    /// `(declared, expected, expected_columns)` per read.
+    key_requests: Vec<KeyAsked>,
+    /// The bytes the fake reports per row read.
+    row_bytes: u64,
+    /// The `limit` of each read started, keyset or follow-up.
+    limits: Vec<u32>,
 }
+
+/// What one read asked of its key.
+type KeyAsked = (Option<Vec<String>>, Option<KeySource>, Option<Vec<String>>);
 
 impl Default for World {
     fn default() -> Self {
@@ -63,8 +99,16 @@ impl Default for World {
             probe: Ok(Some(42)),
             script: VecDeque::new(),
             reads: Vec::new(),
+            scopes: Vec::new(),
+            backfill_filter: None,
             lsn_step: 1,
             seeded: true,
+            backfill_key: None,
+            table_key: (KeySource::PrimaryKey, vec!["id".to_owned()]),
+            probed: Vec::new(),
+            key_requests: Vec::new(),
+            row_bytes: 16,
+            limits: Vec::new(),
         }
     }
 }
@@ -73,6 +117,7 @@ impl Default for World {
 struct Fake {
     world: Arc<Mutex<World>>,
     reconciler: Arc<OnceLock<Arc<Reconciler>>>,
+    emits: Arc<OnceLock<Arc<Emits>>>,
 }
 
 impl Fake {
@@ -82,6 +127,16 @@ impl Fake {
 
     fn reads(&self) -> Vec<(Option<i64>, Instant)> {
         self.world().reads.clone()
+    }
+
+    /// The declared key of each probe, and what each read asked of its key.
+    fn key_log(&self) -> (Vec<Option<Vec<String>>>, Vec<KeyAsked>) {
+        let world = self.world();
+        (world.probed.clone(), world.key_requests.clone())
+    }
+
+    fn scopes(&self) -> Vec<Scope> {
+        self.world().scopes.iter().map(|(s, _)| s.clone()).collect()
     }
 }
 
@@ -140,11 +195,20 @@ impl SourceConn for Fake {
         _namespace: &str,
         _table: &str,
         _publication: &str,
-    ) -> Result<Option<u64>, ChunkError> {
-        match self.world().probe {
-            Ok(estimate) => Ok(estimate),
+        declared: Option<&[String]>,
+    ) -> Result<Probed, ChunkError> {
+        let mut world = self.world();
+        world.probed.push(declared.map(<[String]>::to_vec));
+        match world.probe {
+            Ok(estimate) => Ok(Probed {
+                estimate,
+                key_source: world.table_key.0,
+                key_columns: world.table_key.1.clone(),
+            }),
             Err("not_published") => Err(ChunkError::NotPublished),
-            Err(_) => Err(ChunkError::NoPrimaryKey),
+            Err(_) => Err(ChunkError::NoKey(
+                "table public.t has no primary key or replica identity index".into(),
+            )),
         }
     }
 
@@ -154,21 +218,48 @@ impl SourceConn for Fake {
         _stream: Option<ReplicatedTableSchema>,
         _seeded: Option<Arc<TableSchema>>,
     ) -> Result<ChunkRead, ChunkError> {
-        let after = req
-            .after
-            .map(|a| a[0].as_deref().unwrap().parse::<i64>().unwrap());
-        let (script, keys, insert_lsn) = {
+        let parse = |k: &[Option<String>]| k[0].as_deref().unwrap().parse::<i64>().unwrap();
+        let scope = match req.scope {
+            ChunkScope::After(after) => Scope::After(after.map(parse)),
+            ChunkScope::Keys(keys) => Scope::Keys(keys.iter().map(|k| parse(k)).collect()),
+        };
+        let table_key = self.world().table_key.clone();
+        let (script, keys, insert_lsn, row_bytes) = {
             let mut world = self.world();
-            world.reads.push((after, Instant::now()));
-            let n = world.reads.len() as u64;
-            let keys: Vec<i64> = world
-                .keys
-                .iter()
-                .copied()
-                .filter(|&k| after.is_none_or(|a| k > a))
-                .take(req.limit as usize)
-                .collect();
-            (world.script.pop_front(), keys, world.lsn_step * n)
+            let mut script = world.script.pop_front();
+            if let Some(Script::Remove(gone)) = script {
+                world.keys.retain(|&k| k != gone);
+                script = None;
+            }
+            if let Scope::After(after) = scope {
+                world.reads.push((after, Instant::now()));
+            }
+            world.limits.push(req.limit);
+            world
+                .scopes
+                .push((scope.clone(), req.filter.map(str::to_owned)));
+            world.key_requests.push((
+                req.key.declared.map(<[String]>::to_vec),
+                req.key.expected,
+                req.key.expected_columns.map(<[String]>::to_vec),
+            ));
+            let n = world.scopes.len() as u64;
+            let keys: Vec<i64> = match &scope {
+                Scope::After(after) => world
+                    .keys
+                    .iter()
+                    .copied()
+                    .filter(|&k| after.is_none_or(|a| k > a))
+                    .take(req.limit as usize)
+                    .collect(),
+                Scope::Keys(asked) => world
+                    .keys
+                    .iter()
+                    .copied()
+                    .filter(|k| asked.contains(k))
+                    .collect(),
+            };
+            (script, keys, world.lsn_step * n, world.row_bytes)
         };
         let mut snapshot = "10:20:";
         match script {
@@ -176,6 +267,9 @@ impl SourceConn for Fake {
             Some(Script::Snapshot(s)) => snapshot = s,
             Some(Script::SchemaMismatch) => {
                 return Err(ChunkError::SchemaMismatch("columns differ".into()));
+            }
+            Some(Script::KeyChanged) => {
+                return Err(ChunkError::KeyChanged("the index was dropped".into()));
             }
             Some(Script::Source) => return Err(ChunkError::Source(sqlx::Error::PoolClosed)),
             Some(Script::Database(code)) => {
@@ -187,6 +281,21 @@ impl SourceConn for Fake {
                 return Err(ChunkError::Source(sqlx::Error::Decode(
                     "column v: bad text".into(),
                 )));
+            }
+            Some(Script::Remove(_)) => unreachable!("applied above"),
+            Some(Script::StreamPartial { key, xid }) => {
+                let reconciler = self.reconciler.get().unwrap();
+                let emits = Arc::clone(self.emits.get().unwrap());
+                let mut change = stream_change(key, xid);
+                change.changed_cols = Some(vec![0]);
+                drop(reconciler.dispatch_stream(
+                    StreamBatch {
+                        changes: vec![change],
+                        commit_end_lsn: Some(1),
+                        moved_keys: Vec::new(),
+                    },
+                    move |batch| emits.dispatch(batch),
+                ));
             }
             Some(Script::StreamWrite { key, xid }) => {
                 let reconciler = self.reconciler.get().unwrap();
@@ -204,12 +313,15 @@ impl SourceConn for Fake {
             snapshot: PgSnapshot::parse(snapshot).unwrap(),
             insert_lsn,
             schema: schema(),
-            last: keys.len() < req.limit as usize,
+            last: matches!(scope, Scope::After(_)) && keys.len() < req.limit as usize,
             rows: keys
                 .iter()
                 .map(|&k| vec![Cell::I64(k), Cell::I64(k * 10)])
                 .collect(),
             keys_text: keys.iter().map(|k| vec![Some(k.to_string())]).collect(),
+            key_source: table_key.0,
+            key_columns: table_key.1,
+            bytes: keys.len() as u64 * row_bytes,
         })
     }
 
@@ -387,6 +499,8 @@ struct Recording {
     /// Record a newer epoch for the fenced writer right before a fenced `fail` runs, and then
     /// mark this lease (the emitter's) lost: the stale reader is stopping.
     newer_leader_before_fail: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    /// Refuse (with a backend error) the next `chunk_done` that gives up a key.
+    fail_next_gave_up: std::sync::atomic::AtomicBool,
 }
 
 impl Recording {
@@ -429,15 +543,44 @@ impl BackfillStore for Recording {
         &self,
         id: &str,
         estimated_rows: Option<u64>,
+        plan: StartPlan,
     ) -> Result<Backfill, BackfillError> {
-        self.inner.start(id, estimated_rows).await
+        self.inner.start(id, estimated_rows, plan).await
     }
 
-    async fn chunk_done(&self, id: &str, done: ChunkDone) -> Result<Backfill, BackfillError> {
+    async fn chunk_done(
+        &self,
+        id: &str,
+        range: u32,
+        done: ChunkDone,
+    ) -> Result<Backfill, BackfillError> {
         self.done.lock().unwrap().push(done.clone());
-        self.inner.chunk_done(id, done).await
+        if done.gave_up > 0
+            && self
+                .fail_next_gave_up
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(BackfillError::Backend("injected".into()));
+        }
+        self.inner.chunk_done(id, range, done).await
     }
 
+    async fn restart_ranges(
+        &self,
+        id: &str,
+        filenode: Option<u64>,
+    ) -> Result<Backfill, BackfillError> {
+        self.inner.restart_ranges(id, filenode).await
+    }
+
+    async fn record_key(
+        &self,
+        id: &str,
+        key_source: walle_core::backfill::KeySource,
+        key_columns: Vec<String>,
+    ) -> Result<Backfill, BackfillError> {
+        self.inner.record_key(id, key_source, key_columns).await
+    }
     async fn note_error(&self, id: &str, error: &str) -> Result<Backfill, BackfillError> {
         self.noted.lock().unwrap().push(error.to_owned());
         self.inner.note_error(id, error).await
@@ -494,6 +637,18 @@ async fn start(
     emits: impl FnOnce(&Emits),
     metrics: Option<BackfillMetrics>,
 ) -> Harness {
+    start_with(config, rows, world, emits, metrics, |_| {}).await
+}
+
+/// [`start`], with `store` set up before the manager runs.
+async fn start_with(
+    config: BackfillConfig,
+    rows: i64,
+    world: impl FnOnce(&mut World),
+    emits: impl FnOnce(&Emits),
+    metrics: Option<BackfillMetrics>,
+    store: impl FnOnce(&Recording),
+) -> Harness {
     let fake = Fake::default();
     {
         let mut w = fake.world();
@@ -504,15 +659,22 @@ async fn start(
     emits(&emitter);
     let reconciler = Arc::new(Reconciler::new(SourceId::from(SOURCE), emitter.clone()));
     fake.reconciler.set(reconciler.clone()).ok().unwrap();
-    let store = Arc::new(Recording::default());
+    fake.emits.set(emitter.clone()).ok().unwrap();
+    let recording = Arc::new(Recording::default());
+    store(&recording);
+    let store = recording;
+    let filter = fake.world().backfill_filter.map(str::to_owned);
+    let key = fake.world().backfill_key.clone();
     let id = store
         .create(NewBackfill {
             source_id: SourceId::from(SOURCE),
             namespace: "public".into(),
             table: "t".into(),
-            filter: None,
+            filter,
             pipelines: Some(vec!["p".into()]),
             initial: None,
+            key,
+            parallelism: None,
         })
         .await
         .unwrap()
@@ -622,7 +784,12 @@ async fn cursor_advances_only_over_durable_prefix() {
 
     tx1.send(()).unwrap();
     let b = h.until_state(BackfillState::Completed).await;
-    let cursors: Vec<_> = h.store.done().into_iter().map(|d| d.cursor).collect();
+    let cursors: Vec<_> = h
+        .store
+        .done()
+        .into_iter()
+        .filter_map(|d| d.cursor)
+        .collect();
     assert_eq!(cursors, vec![cursor(5), cursor(10), cursor(10)]);
     assert_eq!((b.rows, b.chunks), (10, 3));
     // Each chunk's rows are the backfill's own writer, targets carried.
@@ -777,6 +944,50 @@ async fn no_table_starts_before_the_apply_slot_exists() {
     h.fake.world().slot = Some(1);
     let b = h.until_state(BackfillState::Completed).await;
     assert_eq!(b.rows, 3);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_limits_follow_the_sizer() {
+    let h = start(
+        BackfillConfig {
+            chunk_size: 5000,
+            chunk_bytes: 8 * 1024 * 1024,
+            ..BackfillConfig::default()
+        },
+        2500,
+        |w| w.row_bytes = 100,
+        |_| {},
+        None,
+    )
+    .await;
+    h.until_state(BackfillState::Completed).await;
+    assert_eq!(h.fake.world().limits, [100, 400, 1600, 5000]);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn wide_rows_shrink_the_next_read_and_the_sizer_survives_a_redo() {
+    let h = start(
+        BackfillConfig {
+            chunk_size: 5000,
+            chunk_bytes: 8 * 1024 * 1024,
+            ..BackfillConfig::default()
+        },
+        300,
+        |w| {
+            w.row_bytes = 1024 * 1024;
+            // The first read is abandoned and redone.
+            w.script = VecDeque::from([Script::Snapshot("5:20:")]);
+        },
+        |_| {},
+        None,
+    )
+    .await;
+    until("three reads", || h.fake.world().limits.len() >= 3).await;
+    let limits = h.fake.world().limits.clone();
+    assert_eq!(limits[0], 100);
+    assert!(limits[1..].iter().all(|&l| l == 8), "{limits:?}");
     h.stop().await;
 }
 
@@ -946,7 +1157,7 @@ async fn metrics_recorded_per_outcome() {
 async fn invalid_table_fails_without_emitting() {
     for (probe, reason) in [
         ("not_published", "not in the publication"),
-        ("no_pk", "no primary key"),
+        ("no_pk", "no primary key or replica identity index"),
     ] {
         let h = start(config(), 10, |w| w.probe = Err(probe), |_| {}, None).await;
         let b = h.until_state(BackfillState::Failed).await;
@@ -955,6 +1166,149 @@ async fn invalid_table_fails_without_emitting() {
         assert!(h.emits.dispatches().is_empty());
         h.stop().await;
     }
+}
+
+fn strings(names: &[&str]) -> Vec<String> {
+    names.iter().map(|n| (*n).to_owned()).collect()
+}
+
+/// The probe's key is recorded with the plan, and every chunk checks against it.
+#[tokio::test(start_paused = true)]
+async fn resolved_key_is_recorded_and_checked_at_every_chunk() {
+    let h = start(
+        config(),
+        12,
+        |w| w.table_key = (KeySource::ReplicaIdentity, strings(&["a", "b"])),
+        |_| {},
+        None,
+    )
+    .await;
+    let b = h.until_state(BackfillState::Completed).await;
+    assert_eq!(b.key_source, Some(KeySource::ReplicaIdentity));
+    assert_eq!(b.key_columns, Some(strings(&["a", "b"])));
+    let (probed, key_requests) = h.fake.key_log();
+    assert_eq!(probed, vec![None]);
+    assert_eq!(key_requests.len(), 3);
+    for asked in &key_requests {
+        assert_eq!(
+            asked,
+            &(
+                None,
+                Some(KeySource::ReplicaIdentity),
+                Some(strings(&["a", "b"]))
+            )
+        );
+    }
+    h.stop().await;
+}
+
+/// A declared key goes to the probe and to every chunk.
+#[tokio::test(start_paused = true)]
+async fn declared_key_reaches_the_probe_and_every_chunk() {
+    let h = start(
+        config(),
+        3,
+        |w| {
+            w.backfill_key = Some(strings(&["code"]));
+            w.table_key = (KeySource::Declared, strings(&["code"]));
+        },
+        |_| {},
+        None,
+    )
+    .await;
+    let b = h.until_state(BackfillState::Completed).await;
+    assert_eq!(b.key_source, Some(KeySource::Declared));
+    let (probed, key_requests) = h.fake.key_log();
+    assert_eq!(probed, vec![Some(strings(&["code"]))]);
+    assert!(!key_requests.is_empty());
+    for asked in &key_requests {
+        assert_eq!(
+            asked,
+            &(
+                Some(strings(&["code"])),
+                Some(KeySource::Declared),
+                Some(strings(&["code"]))
+            )
+        );
+    }
+    h.stop().await;
+}
+
+/// A backfill planned before key strategies (no key columns recorded) records the key its next
+/// chunk resolved, and later chunks check against it.
+#[tokio::test(start_paused = true)]
+async fn migrated_backfill_records_its_key_at_the_next_chunk() {
+    let h = start(config(), 12, |w| w.seeded = false, |_| {}, None).await;
+    h.store
+        .start(
+            &h.id,
+            None,
+            StartPlan {
+                key_source: KeySource::PrimaryKey,
+                key_columns: Vec::new(),
+                ranges: vec![RangeSpec {
+                    no: 0,
+                    lo: None,
+                    hi: None,
+                }],
+                filenode: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.backfill().await.key_columns, None);
+    h.seeded.replace(&[]);
+    let b = h.until_state(BackfillState::Completed).await;
+    assert_eq!(b.key_source, Some(KeySource::PrimaryKey));
+    assert_eq!(b.key_columns, Some(strings(&["id"])));
+    let (_, key_requests) = h.fake.key_log();
+    let expected: Vec<_> = key_requests.iter().map(|k| k.2.clone()).collect();
+    assert_eq!(expected[0], None, "the first chunk checks the source alone");
+    assert!(
+        expected[1..].iter().all(|c| c == &Some(strings(&["id"]))),
+        "{expected:?}"
+    );
+    assert!(
+        key_requests
+            .iter()
+            .all(|k| k.1 == Some(KeySource::PrimaryKey))
+    );
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn key_changed_fails_after_five_retries() {
+    let capture = MetricsCapture::new();
+    let h = start(
+        config(),
+        10,
+        |w| w.script.extend(std::iter::repeat_n(Script::KeyChanged, 6)),
+        |_| {},
+        Some(BackfillMetrics::new(&capture.meter())),
+    )
+    .await;
+    let b = h.until_state(BackfillState::Failed).await;
+    assert_eq!(h.fake.reads().len(), 6);
+    let error = b.error.as_deref().unwrap();
+    assert!(
+        error.contains("key changed") && error.contains("the index was dropped"),
+        "{b:?}"
+    );
+    assert!(h.emits.dispatches().is_empty());
+    let m = capture.collect().await;
+    assert_eq!(
+        m.counter(
+            "walle.backfill.chunks",
+            &[
+                ("source", SOURCE),
+                ("table", "t"),
+                ("outcome", "abandoned"),
+                ("reason", "key_changed")
+            ]
+        ),
+        Some(6.0)
+    );
+    h.stop().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1029,6 +1383,8 @@ async fn rows_carry_targets_and_read_op() {
             filter: None,
             pipelines: Some(vec!["p".into()]),
             initial: None,
+            key: None,
+            parallelism: None,
         })
         .await
         .unwrap()
@@ -1247,4 +1603,394 @@ async fn single_mode_fail_is_unfenced() {
     h.until_state(BackfillState::Failed).await;
     assert_eq!(*h.store.fences.lock().unwrap(), [None]);
     h.stop().await;
+}
+
+/// Keys evicted by a partial update the chunk's snapshot did not see, read again.
+mod followups {
+    use super::*;
+
+    fn one_pending() -> BackfillConfig {
+        BackfillConfig {
+            max_pending_chunks: 1,
+            ..config()
+        }
+    }
+
+    fn followup(k: i64, attempts: u32) -> FollowUp {
+        FollowUp {
+            key: cursor(k),
+            attempts,
+        }
+    }
+
+    fn followups(m: &walle_telemetry::testing::Snapshot, outcome: &str) -> Option<f64> {
+        m.counter(
+            "walle.backfill.followups",
+            &[("source", SOURCE), ("table", "t"), ("outcome", outcome)],
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refetch_keys_are_persisted_with_the_chunk_that_evicted_them() {
+        let h = start(
+            config(),
+            10,
+            |w| {
+                w.script
+                    .push_back(Script::StreamPartial { key: 1, xid: 25 })
+            },
+            |_| {},
+            None,
+        )
+        .await;
+        h.until_state(BackfillState::Completed).await;
+        let done = h.store.done();
+        assert_eq!(
+            done[0].cursor,
+            Some(cursor(5)),
+            "the cursor moves past key 1"
+        );
+        assert_eq!((done[0].rows, done[0].evicted), (4, 1));
+        assert_eq!(done[0].requeue, vec![followup(1, 1)]);
+        assert!(done[0].settled.is_empty());
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn followup_chunk_runs_before_the_next_keyset_chunk_and_settles() {
+        let h = start(
+            one_pending(),
+            10,
+            |w| {
+                w.script
+                    .push_back(Script::StreamPartial { key: 1, xid: 25 })
+            },
+            |_| {},
+            None,
+        )
+        .await;
+        let b = h.until_state(BackfillState::Completed).await;
+        assert_eq!(
+            h.fake.scopes(),
+            vec![
+                Scope::After(None),
+                Scope::Keys(vec![1]),
+                Scope::After(Some(5)),
+                Scope::After(Some(10)),
+            ]
+        );
+        let done = h.store.done();
+        assert_eq!(
+            done[1],
+            ChunkDone {
+                cursor: None,
+                rows: 1,
+                evicted: 0,
+                last: false,
+                requeue: Vec::new(),
+                settled: vec![cursor(1)],
+                gave_up: 0,
+                gave_up_keys: Vec::new(),
+            }
+        );
+        assert_eq!((b.rows, b.evicted, b.gave_up), (10, 1, 0));
+        assert!(b.ranges[0].followups.is_empty());
+        h.stop().await;
+    }
+
+    /// k1 is evicted by a partial update, its follow-up chunk is evicted by another, and the
+    /// second follow-up chunk lands: after both stream changes, which its snapshot saw.
+    #[tokio::test(start_paused = true)]
+    async fn followup_reevicted_key_keeps_order() {
+        let h = start(
+            one_pending(),
+            10,
+            |w| {
+                w.script.extend([
+                    Script::StreamPartial { key: 1, xid: 25 },
+                    Script::StreamPartial { key: 1, xid: 26 },
+                ]);
+            },
+            |_| {},
+            None,
+        )
+        .await;
+        let b = h.until_state(BackfillState::Completed).await;
+        let k1: Vec<(String, Vec<i64>)> = h
+            .emits
+            .dispatches()
+            .into_iter()
+            .filter(|(_, _, keys)| keys.contains(&1))
+            .map(|(w, _, keys)| (w, keys))
+            .collect();
+        assert_eq!(
+            k1,
+            vec![
+                ("reader".to_owned(), vec![1]),
+                ("reader".to_owned(), vec![1]),
+                ("backfill:src".to_owned(), vec![1]),
+            ]
+        );
+        let done = h.store.done();
+        assert_eq!(done[1].requeue, vec![followup(1, 2)]);
+        assert!(done[1].settled.is_empty());
+        assert_eq!(done[2].settled, vec![cursor(1)]);
+        assert_eq!((b.rows, b.gave_up), (10, 0));
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn followup_gives_up_after_three_attempts() {
+        let capture = MetricsCapture::new();
+        let h = start(
+            one_pending(),
+            10,
+            |w| {
+                w.script.extend([
+                    Script::StreamPartial { key: 1, xid: 25 },
+                    Script::StreamPartial { key: 1, xid: 26 },
+                    Script::StreamPartial { key: 1, xid: 27 },
+                ]);
+            },
+            |_| {},
+            Some(BackfillMetrics::new(&capture.meter())),
+        )
+        .await;
+        let b = h.until_state(BackfillState::Completed).await;
+        assert_eq!(b.gave_up, 1);
+        assert_eq!(b.rows, 9, "key 1 only ever came from the stream");
+        let done = h.store.done();
+        assert_eq!(done[2].gave_up, 1);
+        assert_eq!(done[2].gave_up_keys, vec![cursor(1)]);
+        assert_eq!(b.gave_up_keys, vec![cursor(1)]);
+        assert_eq!(done[2].settled, vec![cursor(1)]);
+        assert!(done[2].requeue.is_empty());
+        assert!(
+            h.emits
+                .chunks()
+                .iter()
+                .all(|(_, _, keys)| !keys.contains(&1))
+        );
+        h.stop().await;
+        let m = capture.collect().await;
+        assert_eq!(followups(&m, "queued"), Some(1.0));
+        assert_eq!(followups(&m, "requeued"), Some(1.0));
+        assert_eq!(followups(&m, "gave_up"), Some(1.0));
+        assert_eq!(followups(&m, "emitted"), None);
+    }
+
+    /// Log lines captured on the current thread (the tests run on one).
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> LogBuf {
+            self.clone()
+        }
+    }
+
+    impl LogBuf {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    const GAVE_UP_LOG: &str = "gave up re-reading keys evicted by partial updates after";
+
+    /// The give-up is logged and metered only once the store recorded it: a refused `chunk_done`
+    /// does neither, and the redo that follows (the script is spent, so the key lands) does not
+    /// either.
+    #[tokio::test(start_paused = true)]
+    async fn gave_up_is_logged_and_metered_only_after_chunk_done_succeeds() {
+        let log = LogBuf::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(log.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let capture = MetricsCapture::new();
+        let h = start_with(
+            one_pending(),
+            10,
+            |w| {
+                w.script.extend([
+                    Script::StreamPartial { key: 1, xid: 25 },
+                    Script::StreamPartial { key: 1, xid: 26 },
+                    Script::StreamPartial { key: 1, xid: 27 },
+                ]);
+            },
+            |_| {},
+            Some(BackfillMetrics::new(&capture.meter())),
+            |store| {
+                store
+                    .fail_next_gave_up
+                    .store(true, std::sync::atomic::Ordering::SeqCst)
+            },
+        )
+        .await;
+        let b = h.until_state(BackfillState::Completed).await;
+        assert!(
+            h.store.done().iter().any(|d| d.gave_up == 1),
+            "the refused chunk_done was attempted"
+        );
+        assert_eq!(b.gave_up, 0, "the store never recorded it");
+        h.stop().await;
+        let m = capture.collect().await;
+        assert_eq!(followups(&m, "gave_up"), None);
+        assert!(!log.text().contains(GAVE_UP_LOG), "{}", log.text());
+    }
+
+    /// The counterpart: when the store records the give-up, one WARN counts the keys. It names
+    /// the backfill, not the keys: they are row data, shown only by status and the API (with
+    /// `data:read`).
+    #[tokio::test(start_paused = true)]
+    async fn gave_up_key_is_logged_when_recorded() {
+        let log = LogBuf::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(log.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let h = start(
+            one_pending(),
+            10,
+            |w| {
+                w.script.extend([
+                    Script::StreamPartial { key: 1, xid: 25 },
+                    Script::StreamPartial { key: 1, xid: 26 },
+                    Script::StreamPartial { key: 1, xid: 27 },
+                ]);
+            },
+            |_| {},
+            None,
+        )
+        .await;
+        let b = h.until_state(BackfillState::Completed).await;
+        assert_eq!(b.gave_up, 1);
+        h.stop().await;
+        let text = log.text();
+        assert_eq!(text.matches(GAVE_UP_LOG).count(), 1, "{text}");
+        let line = text.lines().find(|l| l.contains(GAVE_UP_LOG)).unwrap();
+        assert!(
+            line.contains("keys=1") && line.contains("backfill="),
+            "{line}"
+        );
+        assert!(!line.contains("key="), "{line}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn absent_followup_key_settles() {
+        let capture = MetricsCapture::new();
+        let h = start(
+            one_pending(),
+            10,
+            |w| {
+                w.script
+                    .extend([Script::StreamPartial { key: 1, xid: 25 }, Script::Remove(1)]);
+            },
+            |_| {},
+            Some(BackfillMetrics::new(&capture.meter())),
+        )
+        .await;
+        let b = h.until_state(BackfillState::Completed).await;
+        let done = h.store.done();
+        assert_eq!(done[1].cursor, None);
+        assert_eq!(done[1].rows, 0);
+        assert_eq!(done[1].settled, vec![cursor(1)]);
+        assert_eq!((b.rows, b.gave_up), (9, 0));
+        h.stop().await;
+        let m = capture.collect().await;
+        assert_eq!(followups(&m, "absent"), Some(1.0));
+        assert_eq!(followups(&m, "emitted"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn followup_respects_the_filter() {
+        let h = start(
+            one_pending(),
+            10,
+            |w| {
+                w.backfill_filter = Some("v > 0");
+                w.script
+                    .push_back(Script::StreamPartial { key: 1, xid: 25 });
+            },
+            |_| {},
+            None,
+        )
+        .await;
+        h.until_state(BackfillState::Completed).await;
+        let scopes = h.fake.world().scopes.clone();
+        assert_eq!(
+            scopes[1],
+            (Scope::Keys(vec![1]), Some("v > 0".to_owned())),
+            "{scopes:?}"
+        );
+        h.stop().await;
+    }
+
+    /// A reader restart picks up the persisted follow-ups and reads them before resuming the
+    /// keyset scan at the cursor.
+    #[tokio::test(start_paused = true)]
+    async fn persisted_followups_are_read_on_resume() {
+        let h = start(one_pending(), 10, |w| w.seeded = false, |_| {}, None).await;
+        h.store
+            .start(
+                &h.id,
+                None,
+                StartPlan {
+                    key_source: KeySource::PrimaryKey,
+                    key_columns: Vec::new(),
+                    ranges: vec![RangeSpec {
+                        no: 0,
+                        lo: None,
+                        hi: None,
+                    }],
+                    filenode: None,
+                },
+            )
+            .await
+            .unwrap();
+        h.store
+            .chunk_done(
+                &h.id,
+                0,
+                ChunkDone {
+                    cursor: Some(cursor(5)),
+                    rows: 4,
+                    evicted: 1,
+                    last: false,
+                    requeue: vec![followup(1, 1)],
+                    settled: Vec::new(),
+                    gave_up: 0,
+                    gave_up_keys: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        h.seeded.replace(&[]);
+        let b = h.until_state(BackfillState::Completed).await;
+        assert_eq!(
+            h.fake.scopes(),
+            vec![
+                Scope::Keys(vec![1]),
+                Scope::After(Some(5)),
+                Scope::After(Some(10)),
+            ]
+        );
+        assert_eq!(b.rows, 10);
+        h.stop().await;
+    }
 }

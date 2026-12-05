@@ -5,7 +5,8 @@
 
 use walle_core::SourceId;
 use walle_core::backfill::{
-    Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, NewBackfill,
+    Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, FollowUp, KeySource,
+    MAX_FOLLOWUPS, MAX_GAVE_UP_KEYS, NewBackfill, RangeSpec, StartPlan,
 };
 use walle_core::log::WriterLease;
 
@@ -17,15 +18,35 @@ fn new(source: &str, table: &str) -> NewBackfill {
         filter: None,
         pipelines: None,
         initial: None,
+        key: None,
+        parallelism: None,
     }
 }
 
 fn chunk(key: &str, rows: u64, evicted: u64, last: bool) -> ChunkDone {
     ChunkDone {
-        cursor: vec![Some(key.into())],
+        cursor: Some(vec![Some(key.into())]),
         rows,
         evicted,
         last,
+        requeue: Vec::new(),
+        settled: Vec::new(),
+        gave_up: 0,
+        gave_up_keys: Vec::new(),
+    }
+}
+
+/// One range over the whole table, the plan the manager records.
+fn plan() -> StartPlan {
+    StartPlan {
+        key_source: KeySource::PrimaryKey,
+        key_columns: Vec::new(),
+        ranges: vec![RangeSpec {
+            no: 0,
+            lo: None,
+            hi: None,
+        }],
+        filenode: None,
     }
 }
 
@@ -154,7 +175,7 @@ pub async fn transitions_follow_the_state_machine<S: BackfillStore>(make: impl A
 
     // Unknown id.
     assert!(matches!(
-        store.start("bf-0", None).await,
+        store.start("bf-0", None, plan()).await,
         Err(BackfillError::NotFound(id)) if id == "bf-0"
     ));
     assert!(matches!(
@@ -166,14 +187,14 @@ pub async fn transitions_follow_the_state_machine<S: BackfillStore>(make: impl A
         Err(BackfillError::NotFound(_))
     ));
     assert!(matches!(
-        store.chunk_done("bf-0", chunk("1", 1, 0, false)).await,
+        store.chunk_done("bf-0", 0, chunk("1", 1, 0, false)).await,
         Err(BackfillError::NotFound(_))
     ));
 
     // Pending: chunk_done is illegal; start, fail and cancel are legal.
     let b = store.create(new("s", "a")).await.unwrap();
     assert!(is_invalid(
-        store.chunk_done(&b.id, chunk("1", 1, 0, false)).await,
+        store.chunk_done(&b.id, 0, chunk("1", 1, 0, false)).await,
         BackfillState::Pending
     ));
     assert_eq!(
@@ -182,24 +203,24 @@ pub async fn transitions_follow_the_state_machine<S: BackfillStore>(make: impl A
     );
 
     // Pending → Running, with the estimate.
-    let r = store.start(&b.id, Some(500)).await.unwrap();
+    let r = store.start(&b.id, Some(500), plan()).await.unwrap();
     assert_eq!(r.state, BackfillState::Running);
     assert_eq!(r.estimated_rows, Some(500));
     // Running stays Running; an absent estimate keeps the stored one.
-    let r = store.start(&b.id, None).await.unwrap();
+    let r = store.start(&b.id, None, plan()).await.unwrap();
     assert_eq!(r.state, BackfillState::Running);
     assert_eq!(r.estimated_rows, Some(500));
     store
-        .chunk_done(&b.id, chunk("1", 1, 0, false))
+        .chunk_done(&b.id, 0, chunk("1", 1, 0, false))
         .await
         .unwrap();
     // Restarting keeps progress.
-    let r = store.start(&b.id, None).await.unwrap();
+    let r = store.start(&b.id, None, plan()).await.unwrap();
     assert_eq!((r.rows, r.chunks), (1, 1));
 
     // Running → Completed by the last chunk; then nothing moves.
     let done = store
-        .chunk_done(&b.id, chunk("2", 1, 0, true))
+        .chunk_done(&b.id, 0, chunk("2", 1, 0, true))
         .await
         .unwrap();
     assert_eq!(done.state, BackfillState::Completed);
@@ -215,7 +236,7 @@ pub async fn transitions_follow_the_state_machine<S: BackfillStore>(make: impl A
 
     // Running → Cancelled.
     let d = store.create(new("s", "c")).await.unwrap();
-    store.start(&d.id, None).await.unwrap();
+    store.start(&d.id, None, plan()).await.unwrap();
     assert_eq!(
         store.cancel(&d.id).await.unwrap().state,
         BackfillState::Cancelled
@@ -231,7 +252,7 @@ pub async fn transitions_follow_the_state_machine<S: BackfillStore>(make: impl A
     assert_terminal(&store, &e.id, BackfillState::Failed).await;
 
     let f = store.create(new("s", "e")).await.unwrap();
-    store.start(&f.id, None).await.unwrap();
+    store.start(&f.id, None, plan()).await.unwrap();
     let f = store.fail(&f.id, "boom", None).await.unwrap();
     assert_eq!(f.state, BackfillState::Failed);
     assert_eq!(f.error.as_deref(), Some("boom"));
@@ -250,7 +271,10 @@ pub async fn transitions_follow_the_state_machine<S: BackfillStore>(make: impl A
 async fn assert_terminal<S: BackfillStore>(store: &S, id: &str, state: BackfillState) {
     let before = store.get(id).await.unwrap().unwrap();
     assert_eq!(before.state, state);
-    assert!(is_invalid(store.start(id, Some(1)).await, state), "start");
+    assert!(
+        is_invalid(store.start(id, Some(1), plan()).await, state),
+        "start"
+    );
     assert!(is_invalid(store.cancel(id).await, state), "cancel");
     assert!(is_invalid(store.fail(id, "x", None).await, state), "fail");
     assert!(
@@ -258,11 +282,14 @@ async fn assert_terminal<S: BackfillStore>(store: &S, id: &str, state: BackfillS
         "note_error"
     );
     assert!(
-        is_invalid(store.chunk_done(id, chunk("9", 1, 0, false)).await, state),
+        is_invalid(
+            store.chunk_done(id, 0, chunk("9", 1, 0, false)).await,
+            state
+        ),
         "chunk_done"
     );
     assert!(
-        is_invalid(store.chunk_done(id, chunk("9", 1, 0, true)).await, state),
+        is_invalid(store.chunk_done(id, 0, chunk("9", 1, 0, true)).await, state),
         "last chunk_done"
     );
     assert_eq!(store.get(id).await.unwrap().unwrap(), before, "unchanged");
@@ -273,10 +300,10 @@ pub async fn chunk_done_accumulates_and_last_completes<S: BackfillStore>(
 ) {
     let store = make().await;
     let b = store.create(new("s", "a")).await.unwrap();
-    store.start(&b.id, Some(10)).await.unwrap();
+    store.start(&b.id, Some(10), plan()).await.unwrap();
 
     let one = store
-        .chunk_done(&b.id, chunk("5", 5, 1, false))
+        .chunk_done(&b.id, 0, chunk("5", 5, 1, false))
         .await
         .unwrap();
     assert_eq!(one.state, BackfillState::Running);
@@ -288,11 +315,13 @@ pub async fn chunk_done_accumulates_and_last_completes<S: BackfillStore>(
     let two = store
         .chunk_done(
             &b.id,
+            0,
             ChunkDone {
-                cursor: vec![Some("a b".into()), None, Some("{\"x\":1}".into())],
+                cursor: Some(vec![Some("a b".into()), None, Some("{\"x\":1}".into())]),
                 rows: 3,
                 evicted: 2,
                 last: false,
+                ..chunk("", 0, 0, false)
             },
         )
         .await
@@ -309,7 +338,7 @@ pub async fn chunk_done_accumulates_and_last_completes<S: BackfillStore>(
     assert_eq!(store.get(&b.id).await.unwrap().unwrap(), two);
 
     let last = store
-        .chunk_done(&b.id, chunk("9", 2, 0, true))
+        .chunk_done(&b.id, 0, chunk("9", 2, 0, true))
         .await
         .unwrap();
     assert_eq!(last.state, BackfillState::Completed);
@@ -320,12 +349,387 @@ pub async fn chunk_done_accumulates_and_last_completes<S: BackfillStore>(
     assert_eq!(last.estimated_rows, Some(10));
 }
 
+/// Two ranges split at `"m"`, key columns set, as a parallel backfill plans them.
+fn two_ranges() -> StartPlan {
+    StartPlan {
+        key_source: KeySource::Declared,
+        key_columns: vec!["id".into()],
+        ranges: vec![
+            RangeSpec {
+                no: 0,
+                lo: None,
+                hi: Some("m".into()),
+            },
+            RangeSpec {
+                no: 1,
+                lo: Some("m".into()),
+                hi: None,
+            },
+        ],
+        filenode: Some(7),
+    }
+}
+
+fn key(text: &str) -> Vec<Option<String>> {
+    vec![Some(text.into())]
+}
+
+fn followup(text: &str, attempts: u32) -> FollowUp {
+    FollowUp {
+        key: key(text),
+        attempts,
+    }
+}
+
+/// A chunk of the range's follow-ups: no cursor, only what it requeues and settles.
+fn followup_chunk(requeue: Vec<FollowUp>, settled: Vec<Vec<Option<String>>>) -> ChunkDone {
+    ChunkDone {
+        cursor: None,
+        rows: 0,
+        evicted: 0,
+        last: false,
+        requeue,
+        settled,
+        gave_up: 0,
+        gave_up_keys: Vec::new(),
+    }
+}
+
+/// `start` records the plan once: a second call, with another plan, gets the first one back.
+pub async fn start_records_the_plan_once<S: BackfillStore>(make: impl AsyncFn() -> S) {
+    let store = make().await;
+    let b = store.create(new("s", "a")).await.unwrap();
+    assert!(b.ranges.is_empty() && b.key_source.is_none() && b.key_columns.is_none());
+
+    let first = store.start(&b.id, None, two_ranges()).await.unwrap();
+    assert_eq!(first.state, BackfillState::Running);
+    assert_eq!(first.key_source, Some(KeySource::Declared));
+    assert_eq!(first.key_columns, Some(vec!["id".to_string()]));
+    let specs: Vec<_> = first.ranges.iter().map(|r| r.spec.clone()).collect();
+    assert_eq!(specs, two_ranges().ranges);
+    assert!(first.ranges.iter().all(|r| r.filenode == Some(7)));
+    assert!(
+        first
+            .ranges
+            .iter()
+            .all(|r| r.cursor.is_none() && !r.exhausted)
+    );
+    assert_eq!(first.cursor, None, "two ranges have no single cursor");
+
+    let second = store.start(&b.id, Some(9), plan()).await.unwrap();
+    assert_eq!(second.ranges, first.ranges, "the first plan wins");
+    assert_eq!(second.key_source, Some(KeySource::Declared));
+    assert_eq!(second.key_columns, Some(vec!["id".to_string()]));
+    assert_eq!(second.estimated_rows, Some(9));
+    assert_eq!(store.get(&b.id).await.unwrap().unwrap(), second);
+
+    // A later plan with more ranges and other key columns adds nothing and changes nothing.
+    let d = store.create(new("s", "d")).await.unwrap();
+    let one = store.start(&d.id, None, plan()).await.unwrap();
+    let later = store.start(&d.id, None, two_ranges()).await.unwrap();
+    assert_eq!(
+        later.ranges, one.ranges,
+        "no range of a later plan is added"
+    );
+    assert_eq!(later.ranges.len(), 1);
+    assert_eq!(later.key_source, Some(KeySource::PrimaryKey));
+    assert_eq!(later.key_columns, None);
+
+    // Empty key columns are unset; one range exposes its cursor on the backfill.
+    let c = store.create(new("s", "b")).await.unwrap();
+    let c = store.start(&c.id, None, plan()).await.unwrap();
+    assert_eq!(c.key_source, Some(KeySource::PrimaryKey));
+    assert_eq!(c.key_columns, None);
+    let c = store
+        .chunk_done(&c.id, 0, chunk("4", 1, 0, false))
+        .await
+        .unwrap();
+    assert_eq!(c.cursor, Some(key("4")));
+    assert_eq!(c.ranges[0].cursor, Some(key("4")));
+}
+
+/// The backfill completes only when every range is exhausted with no follow-ups.
+pub async fn chunk_done_per_range_completes_only_when_all_ranges_are_settled<S: BackfillStore>(
+    make: impl AsyncFn() -> S,
+) {
+    let store = make().await;
+    let b = store.create(new("s", "a")).await.unwrap();
+    store.start(&b.id, None, two_ranges()).await.unwrap();
+
+    let r = store
+        .chunk_done(&b.id, 0, chunk("c", 2, 1, true))
+        .await
+        .unwrap();
+    assert_eq!(r.state, BackfillState::Running, "range 1 is not done");
+    assert!(r.ranges[0].exhausted && !r.ranges[1].exhausted);
+    assert_eq!((r.rows, r.chunks, r.evicted), (2, 1, 1));
+    assert_eq!(
+        (r.ranges[0].rows, r.ranges[0].chunks, r.ranges[0].evicted),
+        (2, 1, 1)
+    );
+    assert_eq!((r.ranges[1].rows, r.ranges[1].chunks), (0, 0));
+
+    let mut last = chunk("z", 3, 0, true);
+    last.requeue = vec![followup("q", 1)];
+    let r = store.chunk_done(&b.id, 1, last).await.unwrap();
+    assert_eq!(r.state, BackfillState::Running, "range 1 has a follow-up");
+    assert_eq!(r.ranges[1].followups, vec![followup("q", 1)]);
+    assert!(r.ranges[1].exhausted);
+    assert_eq!((r.rows, r.chunks), (5, 2));
+    assert_eq!(r.finished_at, None);
+
+    // A follow-up chunk has no cursor: it leaves the range's cursor and exhaustion alone.
+    let r = store
+        .chunk_done(&b.id, 1, followup_chunk(vec![], vec![key("q")]))
+        .await
+        .unwrap();
+    assert_eq!(r.state, BackfillState::Completed);
+    assert!(r.finished_at.is_some());
+    assert_eq!(r.ranges[1].cursor, Some(key("z")));
+    assert!(r.ranges[1].followups.is_empty() && r.ranges[1].exhausted);
+    assert_eq!((r.rows, r.chunks), (5, 3));
+    assert_eq!(store.get(&b.id).await.unwrap().unwrap(), r);
+
+    // A range the plan does not have.
+    let c = store.create(new("s", "b")).await.unwrap();
+    store.start(&c.id, None, plan()).await.unwrap();
+    assert!(matches!(
+        store.chunk_done(&c.id, 3, chunk("1", 1, 0, false)).await,
+        Err(BackfillError::NotFound(_))
+    ));
+    let c = store.get(&c.id).await.unwrap().unwrap();
+    assert_eq!(
+        (c.rows, c.chunks),
+        (0, 0),
+        "a refused chunk changes nothing"
+    );
+}
+
+/// Requeueing keeps the higher `attempts` in place; keys over the cap are given up at once.
+pub async fn requeue_keeps_the_higher_attempts_and_cap_gives_up<S: BackfillStore>(
+    make: impl AsyncFn() -> S,
+) {
+    let store = make().await;
+    let b = store.create(new("s", "a")).await.unwrap();
+    store.start(&b.id, None, plan()).await.unwrap();
+
+    let mut c = chunk("1", 1, 0, false);
+    c.requeue = vec![followup("k", 1), followup("j", 1)];
+    store.chunk_done(&b.id, 0, c).await.unwrap();
+    let r = store
+        .chunk_done(
+            &b.id,
+            0,
+            followup_chunk(vec![followup("k", 2), followup("j", 0)], vec![]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.ranges[0].followups,
+        vec![followup("k", 2), followup("j", 1)],
+        "one entry per key, in place, with the higher attempts"
+    );
+    assert_eq!(r.gave_up, 0);
+
+    // The reader's own gave_up is added; keys settled in the same chunk are removed first.
+    let mut c = followup_chunk(vec![], vec![key("k"), key("j")]);
+    c.gave_up = 4;
+    let r = store.chunk_done(&b.id, 0, c).await.unwrap();
+    assert!(r.ranges[0].followups.is_empty());
+    assert_eq!((r.gave_up, r.ranges[0].gave_up), (4, 4));
+
+    // Fill to the cap, then three more keys: given up at once.
+    let many: Vec<FollowUp> = (0..MAX_FOLLOWUPS + 3)
+        .map(|i| followup(&format!("key-{i:06}"), 1))
+        .collect();
+    let r = store
+        .chunk_done(&b.id, 0, followup_chunk(many, vec![]))
+        .await
+        .unwrap();
+    assert_eq!(r.ranges[0].followups.len(), MAX_FOLLOWUPS);
+    assert_eq!((r.gave_up, r.ranges[0].gave_up), (7, 7));
+    assert_eq!(r.ranges[0].followups[0], followup("key-000000", 1));
+    // A key already present when the set is full is not a new key: nothing is given up.
+    let r = store
+        .chunk_done(
+            &b.id,
+            0,
+            followup_chunk(vec![followup("key-000007", 3)], vec![]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.gave_up, 7);
+    assert_eq!(r.ranges[0].followups[7], followup("key-000007", 3));
+}
+
+/// Given-up keys are kept (the most recent `MAX_GAVE_UP_KEYS`, oldest first) and counted in full,
+/// including the keys dropped by the follow-up cap.
+pub async fn gave_up_keys_are_kept_bounded_and_counted<S: BackfillStore>(
+    make: impl AsyncFn() -> S,
+) {
+    let store = make().await;
+    let b = store.create(new("s", "a")).await.unwrap();
+    let mut r = store.start(&b.id, None, plan()).await.unwrap();
+    assert!(r.gave_up_keys.is_empty());
+
+    for batch in 0..3 {
+        let keys: Vec<_> = (0..60).map(|i| key(&format!("g-{batch}-{i:02}"))).collect();
+        let mut c = followup_chunk(vec![], vec![]);
+        c.gave_up = 60;
+        c.gave_up_keys = keys;
+        r = store.chunk_done(&r.id, 0, c).await.unwrap();
+    }
+    assert_eq!(r.gave_up, 180);
+    assert_eq!(r.gave_up_keys.len(), MAX_GAVE_UP_KEYS);
+    let expected: Vec<_> = (0..3)
+        .flat_map(|batch| (0..60).map(move |i| key(&format!("g-{batch}-{i:02}"))))
+        .skip(80)
+        .collect();
+    assert_eq!(r.gave_up_keys, expected, "the last 100, oldest first");
+    assert_eq!(
+        store.get(&r.id).await.unwrap().unwrap().gave_up_keys,
+        expected
+    );
+
+    // Keys over the follow-up cap are given up too: counted once, listed once.
+    let many: Vec<FollowUp> = (0..MAX_FOLLOWUPS + 2)
+        .map(|i| followup(&format!("key-{i:06}"), 1))
+        .collect();
+    let r = store
+        .chunk_done(&r.id, 0, followup_chunk(many, vec![]))
+        .await
+        .unwrap();
+    assert_eq!(r.gave_up, 182);
+    assert_eq!(r.gave_up_keys.len(), MAX_GAVE_UP_KEYS);
+    let tail = &r.gave_up_keys[MAX_GAVE_UP_KEYS - 2..];
+    assert_eq!(
+        tail,
+        [
+            key(&format!("key-{:06}", MAX_FOLLOWUPS)),
+            key(&format!("key-{:06}", MAX_FOLLOWUPS + 1))
+        ]
+    );
+    assert_eq!(
+        r.gave_up_keys[MAX_GAVE_UP_KEYS - 3],
+        expected[expected.len() - 1]
+    );
+    // A restart keeps the record, like the counters.
+    let r = store.restart_ranges(&r.id, None).await.unwrap();
+    assert_eq!((r.gave_up, r.gave_up_keys.len()), (182, MAX_GAVE_UP_KEYS));
+}
+
+/// Follow-ups are durable: `get` returns them, in the order they were inserted.
+pub async fn followups_survive_a_reload<S: BackfillStore>(make: impl AsyncFn() -> S) {
+    let store = make().await;
+    let b = store.create(new("s", "a")).await.unwrap();
+    store.start(&b.id, None, two_ranges()).await.unwrap();
+    let mut c = chunk("a", 1, 0, false);
+    c.requeue = vec![
+        FollowUp {
+            key: vec![Some("b".into()), None],
+            attempts: 1,
+        },
+        followup("a", 2),
+        followup("c", 1),
+    ];
+    let done = store.chunk_done(&b.id, 0, c).await.unwrap();
+    let got = store.get(&b.id).await.unwrap().unwrap();
+    assert_eq!(got, done);
+    assert_eq!(
+        got.ranges[0].followups,
+        vec![
+            FollowUp {
+                key: vec![Some("b".into()), None],
+                attempts: 1
+            },
+            followup("a", 2),
+            followup("c", 1)
+        ]
+    );
+    assert!(got.ranges[1].followups.is_empty());
+    let listed = store.list(None, &[]).await.unwrap();
+    assert_eq!(listed, vec![got]);
+}
+
+/// `restart_ranges` clears cursors and follow-ups, sets the filenode and keeps the counters.
+pub async fn restart_ranges_clears_cursors_and_followups_keeps_counts<S: BackfillStore>(
+    make: impl AsyncFn() -> S,
+) {
+    let store = make().await;
+    let b = store.create(new("s", "a")).await.unwrap();
+    store.start(&b.id, None, two_ranges()).await.unwrap();
+    let mut c = chunk("c", 4, 1, true);
+    c.requeue = vec![followup("q", 1)];
+    c.gave_up = 2;
+    store.chunk_done(&b.id, 0, c).await.unwrap();
+    store
+        .chunk_done(&b.id, 1, chunk("p", 3, 0, false))
+        .await
+        .unwrap();
+
+    let r = store.restart_ranges(&b.id, Some(8)).await.unwrap();
+    assert_eq!(r.state, BackfillState::Running);
+    assert_eq!((r.rows, r.chunks, r.evicted, r.gave_up), (7, 2, 1, 2));
+    let specs: Vec<_> = r.ranges.iter().map(|r| r.spec.clone()).collect();
+    assert_eq!(specs, two_ranges().ranges, "ranges keep their bounds");
+    for range in &r.ranges {
+        assert_eq!(range.cursor, None);
+        assert!(!range.exhausted && range.followups.is_empty());
+        assert_eq!(range.filenode, Some(8));
+    }
+    assert_eq!(
+        (r.ranges[0].rows, r.ranges[0].chunks, r.ranges[0].gave_up),
+        (4, 1, 2)
+    );
+    assert_eq!((r.ranges[1].rows, r.ranges[1].chunks), (3, 1));
+    assert_eq!(store.get(&b.id).await.unwrap().unwrap(), r);
+
+    assert!(matches!(
+        store.restart_ranges("bf-0", None).await,
+        Err(BackfillError::NotFound(_))
+    ));
+    store.cancel(&b.id).await.unwrap();
+    assert!(is_invalid(
+        store.restart_ranges(&b.id, None).await,
+        BackfillState::Cancelled
+    ));
+}
+
+/// A terminal backfill refuses a chunk of any range, and stays as it was.
+pub async fn chunk_done_on_a_terminal_backfill_is_invalid_transition<S: BackfillStore>(
+    make: impl AsyncFn() -> S,
+) {
+    let store = make().await;
+    let b = store.create(new("s", "a")).await.unwrap();
+    store.start(&b.id, None, two_ranges()).await.unwrap();
+    store
+        .chunk_done(&b.id, 1, chunk("p", 1, 0, false))
+        .await
+        .unwrap();
+    let cancelled = store.cancel(&b.id).await.unwrap();
+    for range in [0, 1] {
+        assert!(is_invalid(
+            store
+                .chunk_done(&b.id, range, chunk("x", 1, 0, false))
+                .await,
+            BackfillState::Cancelled
+        ));
+        assert!(is_invalid(
+            store
+                .chunk_done(&b.id, range, followup_chunk(vec![followup("q", 1)], vec![]))
+                .await,
+            BackfillState::Cancelled
+        ));
+    }
+    assert_eq!(store.get(&b.id).await.unwrap().unwrap(), cancelled);
+}
+
 pub async fn list_filters_by_source_and_state<S: BackfillStore>(make: impl AsyncFn() -> S) {
     let store = make().await;
     let (s, t) = (SourceId::from("s"), SourceId::from("t"));
     let a = store.create(new("s", "a")).await.unwrap(); // pending
     let b = store.create(new("s", "b")).await.unwrap(); // running
-    store.start(&b.id, None).await.unwrap();
+    store.start(&b.id, None, plan()).await.unwrap();
     let c = store.create(new("s", "c")).await.unwrap(); // cancelled
     store.cancel(&c.id).await.unwrap();
     let d = store.create(new("t", "d")).await.unwrap(); // pending, other source
@@ -371,19 +775,19 @@ pub async fn list_filters_by_source_and_state<S: BackfillStore>(make: impl Async
 pub async fn cancel_wins_over_a_later_chunk_done<S: BackfillStore>(make: impl AsyncFn() -> S) {
     let store = make().await;
     let b = store.create(new("s", "a")).await.unwrap();
-    store.start(&b.id, None).await.unwrap();
+    store.start(&b.id, None, plan()).await.unwrap();
     store
-        .chunk_done(&b.id, chunk("1", 4, 1, false))
+        .chunk_done(&b.id, 0, chunk("1", 4, 1, false))
         .await
         .unwrap();
     let cancelled = store.cancel(&b.id).await.unwrap();
 
     assert!(is_invalid(
-        store.chunk_done(&b.id, chunk("2", 4, 0, false)).await,
+        store.chunk_done(&b.id, 0, chunk("2", 4, 0, false)).await,
         BackfillState::Cancelled
     ));
     assert!(is_invalid(
-        store.chunk_done(&b.id, chunk("3", 4, 0, true)).await,
+        store.chunk_done(&b.id, 0, chunk("3", 4, 0, true)).await,
         BackfillState::Cancelled
     ));
     let now = store.get(&b.id).await.unwrap().unwrap();
@@ -401,7 +805,7 @@ pub async fn note_error_records_until_the_next_chunk<S: BackfillStore>(make: imp
     let noted = store.note_error(&b.id, "connecting failed").await.unwrap();
     assert_eq!(noted.state, BackfillState::Pending);
     assert_eq!(noted.error.as_deref(), Some("connecting failed"));
-    store.start(&b.id, None).await.unwrap();
+    store.start(&b.id, None, plan()).await.unwrap();
     let noted = store
         .note_error(&b.id, "canceling statement due to statement timeout")
         .await
@@ -416,7 +820,7 @@ pub async fn note_error_records_until_the_next_chunk<S: BackfillStore>(make: imp
     assert_eq!(store.get(&b.id).await.unwrap().unwrap(), noted);
 
     let done = store
-        .chunk_done(&b.id, chunk("1", 1, 0, false))
+        .chunk_done(&b.id, 0, chunk("1", 1, 0, false))
         .await
         .unwrap();
     assert_eq!(done.error, None, "a durable chunk clears it");
@@ -452,7 +856,7 @@ pub async fn fenced_fail_is_refused_once_a_newer_epoch_is_recorded<S: BackfillSt
 
     record(&store, "backfill:s", 5).await;
     let b = store.create(new("s", "b")).await.unwrap();
-    store.start(&b.id, None).await.unwrap();
+    store.start(&b.id, None, plan()).await.unwrap();
     // Equal epoch: the current leader.
     let c = store.create(new("s", "c")).await.unwrap();
     assert_eq!(
@@ -494,4 +898,85 @@ pub async fn run_all<S: BackfillStore>(make: impl AsyncFn() -> S) {
     list_filters_by_source_and_state(&make).await;
     cancel_wins_over_a_later_chunk_done(&make).await;
     note_error_records_until_the_next_chunk(&make).await;
+    start_records_the_plan_once(&make).await;
+    chunk_done_per_range_completes_only_when_all_ranges_are_settled(&make).await;
+    requeue_keeps_the_higher_attempts_and_cap_gives_up(&make).await;
+    followups_survive_a_reload(&make).await;
+    gave_up_keys_are_kept_bounded_and_counted(&make).await;
+    restart_ranges_clears_cursors_and_followups_keeps_counts(&make).await;
+    chunk_done_on_a_terminal_backfill_is_invalid_transition(&make).await;
+    record_key_fills_only_unset_key_columns(&make).await;
+}
+
+/// `record_key` fills the key of a backfill planned without key columns (one planned before key
+/// strategies existed) and changes nothing once they are set.
+pub async fn record_key_fills_only_unset_key_columns<S: BackfillStore>(make: impl AsyncFn() -> S) {
+    let store = make().await;
+    let b = store.create(new("s", "a")).await.unwrap();
+    let started = store.start(&b.id, None, plan()).await.unwrap();
+    // `updated_at` is in microseconds: let the clock move.
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let recorded = store
+        .record_key(
+            &b.id,
+            KeySource::ReplicaIdentity,
+            vec!["a".into(), "b".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(recorded.key_source, Some(KeySource::ReplicaIdentity));
+    assert_eq!(
+        recorded.key_columns,
+        Some(vec!["a".to_string(), "b".to_string()])
+    );
+    assert!(
+        recorded.updated_at > started.updated_at,
+        "recording the key bumps updated_at"
+    );
+    assert_eq!(store.get(&b.id).await.unwrap().unwrap(), recorded);
+
+    // Set already: the first resolution wins, and nothing changes.
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let again = store
+        .record_key(&b.id, KeySource::PrimaryKey, vec!["id".into()])
+        .await
+        .unwrap();
+    assert_eq!(again.key_source, Some(KeySource::ReplicaIdentity));
+    assert_eq!(again.key_columns, recorded.key_columns);
+    assert_eq!(again.updated_at, recorded.updated_at);
+
+    // A plan with key columns is never overwritten either.
+    let c = store.create(new("s", "c")).await.unwrap();
+    store.start(&c.id, None, two_ranges()).await.unwrap();
+    let kept = store
+        .record_key(&c.id, KeySource::PrimaryKey, vec!["x".into()])
+        .await
+        .unwrap();
+    assert_eq!(kept.key_source, Some(KeySource::Declared));
+    assert_eq!(kept.key_columns, Some(vec!["id".to_string()]));
+
+    // Empty columns record nothing.
+    let d = store.create(new("s", "d")).await.unwrap();
+    store.start(&d.id, None, plan()).await.unwrap();
+    let unchanged = store
+        .record_key(&d.id, KeySource::Declared, Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(unchanged.key_columns, None);
+    assert_eq!(unchanged.key_source, Some(KeySource::PrimaryKey));
+
+    // Terminal: refused; missing: not found.
+    store.cancel(&d.id).await.unwrap();
+    assert!(is_invalid(
+        store
+            .record_key(&d.id, KeySource::PrimaryKey, vec!["id".into()])
+            .await,
+        BackfillState::Cancelled
+    ));
+    assert!(matches!(
+        store
+            .record_key("bf-999", KeySource::PrimaryKey, vec!["id".into()])
+            .await,
+        Err(BackfillError::NotFound(_))
+    ));
 }

@@ -326,10 +326,19 @@ mod tests {
                 table: vec!["public.a".into(), "public.b".into()],
                 filter: Some("id > 1".into()),
                 pipeline: vec!["p1".into(), "p2".into()],
+                key: None,
             }
         );
         assert!(backfill(&["start", "--source", "pg"]).is_err());
         assert!(backfill(&["start", "--table", "public.a"]).is_err());
+        let action = backfill(&[
+            "start", "--source", "pg", "--table", "public.a", "--key", "a,b",
+        ])
+        .unwrap();
+        assert!(
+            matches!(&action, BackfillAction::Start { key: Some(key), .. } if key == &["a", "b"]),
+            "{action:?}"
+        );
     }
 
     #[test]

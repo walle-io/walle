@@ -18,12 +18,17 @@
 //!
 //! # One table
 //!
-//! On pickup the table is validated (published, has a primary key) and the backfill is started
-//! with `pg_class.reltuples` as its estimate. Then, with up to `max_pending_chunks` chunks between
+//! On pickup the table is validated (published, has a key: see [`super::key`]) and the backfill is
+//! started with `pg_class.reltuples` as its estimate and the resolved key (its source and
+//! columns), which the store records with the plan. Every chunk resolves the key again at its
+//! snapshot; another key than the recorded one (its index was dropped, the primary key changed)
+//! ends the chunk with [`KeyChanged`](ChunkError::KeyChanged). A backfill planned before key
+//! strategies existed has no key columns recorded: its next chunk records the ones it resolved. Then, with up to `max_pending_chunks` chunks between
 //! read and durable:
 //!
 //! 1. open a window ([`Reconciler::open`]) — before the chunk transaction starts;
-//! 2. read the chunk ([`read_chunk`]) after the previous chunk's last key;
+//! 2. read the chunk ([`read_chunk`]) after the previous chunk's last key, or a follow-up chunk
+//!    (see below);
 //! 3. hand its snapshot to [`Reconciler::snapshot_taken`];
 //! 4. convert the rows to [`Op::Read`] changes ([`Origin::Backfill`], the stream's schema version);
 //! 5. [`Reconciler::try_insert`] until dispatched, waking on [`Reconciler::advanced`] (created
@@ -38,6 +43,40 @@
 //! [`BackfillStore::chunk_done`] is called in chunk order, and for a chunk only once its emit and
 //! every earlier chunk's emit are `Ok`. So the persisted cursor always lies over a durable prefix
 //! and a restart (of the process or the backfill) never skips a row.
+//!
+//! # Follow-up chunks
+//!
+//! Under the default replica identity a partial update omits the key's unchanged TOAST columns.
+//! When such an update, invisible in a chunk's snapshot, evicted the chunk's row of a key, the sink
+//! would get the key's newer state without those columns. The reconciler reports these keys
+//! (`refetch`), and the manager reads them again in a follow-up chunk, which re-reads exactly the
+//! named keys (`(<key columns>) in (...)`, with the backfill's filter and the publication's row
+//! filter). Only partial updates count: inserts, full updates and deletes already give the sink
+//! the key's whole newer state, and a moved key's old key needs nothing, since the stream's update
+//! carries the move.
+//!
+//! A follow-up chunk is a chunk like any other: it opens its own window before its transaction,
+//! takes its own snapshot and insert LSN, and goes through `snapshot_taken` and `try_insert`. The
+//! ordering argument never uses the shape of a chunk's `WHERE`, only that the chunk's rows are the
+//! table's state at its snapshot for the keys it emits, so its rows are placed correctly too. It
+//! takes part in the cursor rule like a keyset chunk: its `chunk_done` comes in chunk order, once
+//! its emit and every earlier one are durable, and leaves the cursor alone (`cursor: None`).
+//!
+//! The keys to read again are persisted in the same `chunk_done` that moves the cursor past the
+//! chunk that evicted them, with one attempt, so a crash between the two never forgets one.
+//! Before a keyset read that starts after an earlier `chunk_done` persisted keys, the manager
+//! reads up to the sizer's limit of persisted keys that no pending follow-up chunk is reading,
+//! oldest first; a restart picks the set up from the store. A
+//! follow-up chunk's `chunk_done` settles every key it asked for that it emitted, that the stream
+//! superseded with a full change, that is absent (deleted, or no longer matching the filters), or
+//! that reached [`FOLLOWUP_ATTEMPTS`]. A key it evicts again with a partial update is requeued
+//! with one more attempt. An abandoned follow-up chunk, or one whose emit failed, is redone like
+//! any chunk: its keys stay in the persisted set, with no attempt added. Giving up loses no
+//! change, since every change of the key reaches the sink from the stream; it loses only the
+//! backfill's full image, so the unchanged TOAST columns stay absent until the key's next full
+//! image. Each give-up is counted and logged (the count, not the keys); `walle backfill status`
+//! and the API (with `data:read`) show the last given-up keys. The backfill completes only once its
+//! range is exhausted and its follow-up set is empty.
 //!
 //! # Failures
 //!
@@ -57,8 +96,10 @@
 //!   `walle backfill status` until the next durable chunk) and redone. The tenth in a row of one
 //!   class (a SQLSTATE, e.g. a statement timeout) fails the backfill; the connection failing (the
 //!   source unreachable) never does.
-//! - A table that is not published, has no primary key, or a filter that fails fails the
+//! - A [`KeyChanged`](ChunkError::KeyChanged) is retried like a schema mismatch, then fails the
 //!   backfill with the reason.
+//! - A table that is not published, has no key, or a filter that fails fails the backfill with the
+//!   reason.
 //! - Distributed mode: once the reader's lease is gone ([`Reconciler::holds_lease`]) a table task
 //!   records neither a cursor nor a failure and ends; the new leader owns the backfill. A failure
 //!   is also fenced in the store ([`BackfillStore::fail`] with `backfill:<source>` at the
@@ -70,7 +111,7 @@
 //! The manager never holds the reconciler's lock across an `.await` (every reconciler call is
 //! synchronous) and never waits for the stream: stream dispatch only ever takes that lock.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -89,13 +130,18 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use walle_core::backfill::{Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone};
+use walle_core::backfill::{
+    Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, FollowUp, KeySource,
+    RangeSpec, RangeState, StartPlan,
+};
 use walle_core::schema::{NewSchema, SchemaError, SchemaRegistry};
 use walle_core::{Change, Op, Origin, Position, Row, SourceId};
 use walle_telemetry::BackfillMetrics;
 
-use super::chunk::{self, ChunkError, ChunkRead, ChunkRequest, parse_lsn};
+use super::chunk::{self, ChunkError, ChunkRead, ChunkRequest, ChunkScope, parse_lsn};
+use super::key::{KeyRequest, check_identity_published, read_catalog_indexes, resolve_key};
 use super::reconcile::{Abandon, ChunkRow, Insert, Reconciler, WindowId};
+use super::sizing::ChunkSizer;
 use super::snapshot::PgSnapshot;
 use crate::convert::{cell_to_value, key_for, schema_columns};
 use crate::destination::{IdleRecovery, StreamSchemas};
@@ -108,14 +154,25 @@ const SCHEMA_MISMATCH_RETRIES: u32 = 5;
 /// timeout) of one table; the last one fails the backfill. Connection failures do not count.
 const SOURCE_FAILURE_LIMIT: u32 = 10;
 
+/// How many times a key is read in all (the chunk that evicted it first included) before the
+/// manager gives up re-reading it.
+const FOLLOWUP_ATTEMPTS: u32 = 3;
+
+/// A key as output text per key column (`keys_text`).
+type KeyText = Vec<Option<String>>;
+
 /// The longest backoff between redos.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// How the backfill manager paces itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackfillConfig {
-    /// Rows per chunk.
+    /// The most rows per chunk (the cap of the sizer).
     pub chunk_size: u32,
+    /// The bytes a chunk aims at: the row limit follows the measured bytes per row, up to
+    /// `chunk_size`, and a keyset chunk stops after the row that reaches it
+    /// (`ChunkRequest::max_bytes`).
+    pub chunk_bytes: u64,
     /// Backfills (tables) running at once in this reader.
     pub max_tables: u32,
     /// Chunks of one table between read and durable.
@@ -137,6 +194,7 @@ impl Default for BackfillConfig {
     fn default() -> Self {
         Self {
             chunk_size: 5_000,
+            chunk_bytes: 8 * 1024 * 1024,
             max_tables: 2,
             max_pending_chunks: 2,
             max_rows_per_second: None,
@@ -193,20 +251,31 @@ pub(crate) trait SourceDb: Send + Sync {
     async fn connect(&self) -> Result<Box<dyn SourceConn>, ChunkError>;
 }
 
+/// What [`SourceConn::probe`] found out about a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Probed {
+    /// `pg_class.reltuples`; `None` when never analyzed.
+    pub estimate: Option<u64>,
+    pub key_source: KeySource,
+    pub key_columns: Vec<String>,
+}
+
 /// One read-only source connection.
 #[async_trait]
 pub(crate) trait SourceConn: Send {
     /// `pg_current_snapshot()`.
     async fn snapshot(&mut self) -> Result<PgSnapshot, ChunkError>;
 
-    /// Checks that the table exists, is published and has a primary key; returns its
-    /// `pg_class.reltuples` (`None` when never analyzed).
+    /// Checks that the table exists, is published and has a key (`declared`, else its own; see
+    /// [`resolve_key`]), and that the publication's column list keeps the columns its changes key
+    /// by (see [`check_identity_published`]); returns its row estimate and key.
     async fn probe(
         &mut self,
         namespace: &str,
         table: &str,
         publication: &str,
-    ) -> Result<Option<u64>, ChunkError>;
+        declared: Option<&[String]>,
+    ) -> Result<Probed, ChunkError>;
 
     /// See [`chunk::read_chunk`].
     async fn read_chunk(
@@ -250,14 +319,14 @@ impl SourceConn for PgSourceConn {
         namespace: &str,
         table: &str,
         publication: &str,
-    ) -> Result<Option<u64>, ChunkError> {
-        let row: Option<(f64, bool, bool)> = sqlx::query_as(
-            "select c.reltuples::float8, \
-               exists (select 1 from pg_catalog.pg_publication_tables p \
-                       where p.pubname::text = $1 and p.schemaname::text = $2 \
-                         and p.tablename::text = $3), \
-               exists (select 1 from pg_catalog.pg_index i \
-                       where i.indrelid = c.oid and i.indisprimary) \
+        declared: Option<&[String]>,
+    ) -> Result<Probed, ChunkError> {
+        // `attnames` is NULL when the table is not published (else every published column).
+        let row: Option<(i64, f64, Option<Vec<String>>)> = sqlx::query_as(
+            "select c.oid::int8, c.reltuples::float8, \
+               (select p.attnames::text[] from pg_catalog.pg_publication_tables p \
+                where p.pubname::text = $1 and p.schemaname::text = $2 \
+                  and p.tablename::text = $3) \
              from pg_catalog.pg_class c \
              join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
              where n.nspname::text = $2 and c.relname::text = $3",
@@ -267,12 +336,20 @@ impl SourceConn for PgSourceConn {
         .bind(table)
         .fetch_optional(&mut self.0)
         .await?;
-        match row {
-            None | Some((_, false, _)) => Err(ChunkError::NotPublished),
-            Some((_, true, false)) => Err(ChunkError::NoPrimaryKey),
+        let Some((oid, reltuples, Some(published))) = row else {
+            return Err(ChunkError::NotPublished);
+        };
+        // Catalog reads only; every chunk resolves the key again at its own snapshot.
+        let catalog = crate::seed::read_catalog_table(&mut self.0, oid).await?;
+        let indexes = read_catalog_indexes(&mut self.0, oid).await?;
+        let key = resolve_key(&catalog, &indexes, declared)?;
+        check_identity_published(&catalog, &indexes, &key, &published)?;
+        Ok(Probed {
             // -1 (Postgres 14+) or 0 before the first analyze.
-            Some((reltuples, true, true)) => Ok((reltuples >= 0.0).then_some(reltuples as u64)),
-        }
+            estimate: (reltuples >= 0.0).then_some(reltuples as u64),
+            key_source: key.source,
+            key_columns: key.names(),
+        })
     }
 
     async fn read_chunk(
@@ -341,6 +418,24 @@ impl BackfillRecorder {
             ),
             None => self.metrics.chunks.add(1, &[source, table, outcome]),
         }
+    }
+
+    /// `n` follow-up keys with `outcome` (`queued`, `emitted`, `absent`, `requeued`, `gave_up`).
+    fn followups(&self, table: &str, outcome: &'static str, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let [source, table] = self.table(table);
+        self.metrics
+            .followups
+            .add(n, &[source, table, KeyValue::new("outcome", outcome)]);
+    }
+
+    /// The size of one chunk read: the received text of its replicated columns.
+    fn chunk_bytes(&self, bytes: u64) {
+        self.metrics
+            .chunk_bytes
+            .record(bytes as f64, std::slice::from_ref(&self.source));
     }
 
     fn phase(&self, phase: &'static str, elapsed: Duration) {
@@ -685,6 +780,8 @@ impl Drop for WindowGuard {
 /// A chunk read, with what it was read with.
 struct ReadDone {
     seq: u64,
+    /// The keys a follow-up chunk asked for; `None` for a keyset chunk.
+    followup: Option<Vec<FollowUp>>,
     conn: Option<Box<dyn SourceConn>>,
     window: Option<WindowGuard>,
     /// The stream's registered version of the schema the chunk was read with, if it was the
@@ -696,10 +793,7 @@ struct ReadDone {
 
 /// How a dispatched-or-not chunk ended.
 enum Inserted {
-    Emitted {
-        rows: u64,
-        evicted: u64,
-    },
+    Emitted(Durable),
     /// Its window is gone (closed by a stop or a redo): never dispatched.
     Closed,
     /// The emit failed; `recoveries` is the reconciler's count from before the dispatch.
@@ -708,15 +802,47 @@ enum Inserted {
     },
 }
 
+/// A chunk whose emit is durable.
+struct Durable {
+    rows: u64,
+    evicted: u64,
+    /// The evicted keys to read again: an invisible partial update touched them.
+    refetch: Vec<KeyText>,
+}
+
+impl Durable {
+    fn empty() -> Self {
+        Self {
+            rows: 0,
+            evicted: 0,
+            refetch: Vec::new(),
+        }
+    }
+}
+
+/// What a chunk read.
+enum ChunkKind {
+    /// The next page of the keyset scan.
+    Keyset {
+        /// The keys of the chunk's last row; `None` for an empty chunk.
+        last_key: Option<KeyText>,
+        last: bool,
+    },
+    /// The keys of the range's follow-up set it asked for.
+    FollowUp {
+        asked: Vec<FollowUp>,
+        /// How many of them the read did not return (deleted, or filtered out).
+        absent: u64,
+    },
+}
+
 /// A chunk between read and durable, in chunk order.
 struct Pending {
     seq: u64,
     window: WindowId,
-    /// The keys of the chunk's last row; `None` for an empty chunk.
-    last_key: Option<Vec<Option<String>>>,
-    last: bool,
-    /// `Some(Some((rows, evicted)))` once durable, `Some(None)` once lost.
-    outcome: Option<Option<(u64, u64)>>,
+    kind: ChunkKind,
+    /// `Some(Some(_))` once durable, `Some(None)` once lost.
+    outcome: Option<Option<Durable>>,
 }
 
 /// A redo of the table from its durable cursor, once nothing is in flight.
@@ -759,9 +885,12 @@ impl TableRun {
             tracing::warn!(backfill = %b.id, error = %e, "backfill cannot connect to the source");
             TableEnd::Retry
         })?;
-        let estimate = match conn.probe(&b.namespace, &b.table, &parts.publication).await {
-            Ok(estimate) => estimate,
-            Err(e @ (ChunkError::NotPublished | ChunkError::NoPrimaryKey)) => {
+        let probed = match conn
+            .probe(&b.namespace, &b.table, &parts.publication, b.key.as_deref())
+            .await
+        {
+            Ok(probed) => probed,
+            Err(e @ (ChunkError::NotPublished | ChunkError::NoKey(_))) => {
                 parts.recorder.chunk(&b.table, "failed", None);
                 return Err(fail(parts, &b.id, &e.to_string()).await);
             }
@@ -770,8 +899,20 @@ impl TableRun {
                 return Err(TableEnd::Retry);
             }
         };
-        match parts.store.start(&b.id, estimate).await {
-            Ok(started) if started.state == BackfillState::Running => {}
+        let estimate = probed.estimate;
+        // One range over the whole table, in the key the table resolved to.
+        let plan = StartPlan {
+            key_source: probed.key_source,
+            key_columns: probed.key_columns,
+            ranges: vec![RangeSpec {
+                no: 0,
+                lo: None,
+                hi: None,
+            }],
+            filenode: None,
+        };
+        let started = match parts.store.start(&b.id, estimate, plan).await {
+            Ok(started) if started.state == BackfillState::Running => started,
             Ok(_) | Err(BackfillError::InvalidTransition { .. } | BackfillError::NotFound(_)) => {
                 return Err(TableEnd::Stopped);
             }
@@ -779,20 +920,45 @@ impl TableRun {
                 tracing::warn!(backfill = %b.id, error = %e, "starting the backfill failed");
                 return Err(TableEnd::Retry);
             }
-        }
+        };
         if let Some(estimate) = estimate {
             parts.recorder.estimated(&b.table, estimate);
         }
         tracing::info!(backfill = %b.id, table = %format!("{}.{}", b.namespace, b.table), ?estimate, "backfill running");
-        let cursor = b.cursor.clone();
+        // The durable state of range 0 (the only one): a resume picks up its cursor and the keys
+        // still to read again.
+        let range = started
+            .ranges
+            .into_iter()
+            .find(|r| r.spec.no == 0)
+            .unwrap_or_else(|| {
+                let mut range = RangeState::new(
+                    RangeSpec {
+                        no: 0,
+                        lo: None,
+                        hi: None,
+                    },
+                    None,
+                );
+                range.cursor = started.cursor;
+                range
+            });
+        let cursor = range.cursor.clone();
+        // The recorded key (the first writer's); a backfill planned before key strategies has no
+        // columns recorded, and read in its primary key.
+        let key_source = started.key_source.unwrap_or(KeySource::PrimaryKey);
+        let key_columns = started.key_columns;
         let chunks = Chunks {
+            key_source,
+            key_columns,
             ctx: Arc::clone(&self.ctx),
             stop: self.stop.clone(),
             shutdown: self.shutdown.clone(),
             next_after: cursor.clone(),
             durable: cursor,
             backfill: self.backfill,
-            exhausted: false,
+            exhausted: range.exhausted,
+            range,
             pending: VecDeque::new(),
             inflight: FuturesUnordered::new(),
             reading: None,
@@ -804,6 +970,7 @@ impl TableRun {
             mismatches: 0,
             failures: None,
             version: None,
+            sizer: ChunkSizer::new(parts.config.chunk_bytes, parts.config.chunk_size),
         };
         Ok((chunks, conn))
     }
@@ -873,6 +1040,9 @@ struct Chunks {
     next_after: Option<Vec<Option<String>>>,
     /// A read returned the table's last chunk.
     exhausted: bool,
+    /// Range 0 as last persisted: its follow-up set (the keys to read again, oldest first) and
+    /// whether its scan is exhausted.
+    range: RangeState,
     pending: VecDeque<Pending>,
     inflight: FuturesUnordered<InsertFuture>,
     reading: Option<BoxFuture<'static, ReadDone>>,
@@ -889,6 +1059,13 @@ struct Chunks {
     /// The last resolved (column set, schema version) of a chunk not read with the stream's
     /// schema.
     version: Option<(Vec<walle_core::schema::Column>, u32)>,
+    /// The key source the backfill recorded.
+    key_source: KeySource,
+    /// The key columns the backfill recorded; `None` until a chunk records them (a backfill
+    /// planned before key strategies existed).
+    key_columns: Option<Vec<String>>,
+    /// Sizes the next read from the bytes per row of the earlier ones; kept across redos.
+    sizer: ChunkSizer,
 }
 
 impl Chunks {
@@ -924,15 +1101,16 @@ impl Chunks {
                 self.redo = None;
                 self.pending.clear();
                 self.next_after = self.durable.clone();
-                self.exhausted = false;
+                self.exhausted = self.range.exhausted;
                 self.abort = CancellationToken::new();
             }
-            if self.redo.is_none()
-                && self.reading.is_none()
-                && !self.exhausted
-                && self.pending.len() < max_pending
-            {
-                self.start_read();
+            if self.redo.is_none() && self.reading.is_none() && self.pending.len() < max_pending {
+                // Follow-ups first, before the next keyset chunk.
+                match self.next_followups() {
+                    Some(followups) => self.start_read(Some(followups)),
+                    None if !self.exhausted => self.start_read(None),
+                    None => {}
+                }
             }
             // A redo waits for nothing in flight (those branches wake it), the backoff, and after a
             // failed emit the destination's recover, which it polls for.
@@ -971,7 +1149,35 @@ impl Chunks {
         }
     }
 
-    fn start_read(&mut self) {
+    /// Up to `sizer.limit()` keys of the persisted follow-up set, oldest first, that no pending
+    /// follow-up chunk is reading; `None` when there are none.
+    fn next_followups(&self) -> Option<Vec<FollowUp>> {
+        if self.range.followups.is_empty() {
+            return None;
+        }
+        let reading: HashSet<&KeyText> = self
+            .pending
+            .iter()
+            .filter_map(|p| match &p.kind {
+                ChunkKind::FollowUp { asked, .. } => Some(asked),
+                ChunkKind::Keyset { .. } => None,
+            })
+            .flatten()
+            .map(|f| &f.key)
+            .collect();
+        let batch: Vec<FollowUp> = self
+            .range
+            .followups
+            .iter()
+            .filter(|f| !reading.contains(&f.key))
+            .take(self.sizer.limit() as usize)
+            .cloned()
+            .collect();
+        (!batch.is_empty()).then_some(batch)
+    }
+
+    /// Starts reading the next keyset chunk, or with `followup` a follow-up chunk of those keys.
+    fn start_read(&mut self, followup: Option<Vec<FollowUp>>) {
         let seq = self.next_seq;
         self.next_seq += 1;
         let ctx = Arc::clone(&self.ctx);
@@ -980,6 +1186,10 @@ impl Chunks {
         let namespace = self.backfill.namespace.clone();
         let table = self.backfill.table.clone();
         let filter = self.backfill.filter.clone();
+        let declared = self.backfill.key.clone();
+        let key_source = self.key_source;
+        let key_columns = self.key_columns.clone();
+        let limit = self.sizer.limit();
         self.reading = Some(
             async move {
                 let parts = &ctx.parts;
@@ -994,6 +1204,7 @@ impl Chunks {
                         Err(e) => {
                             return ReadDone {
                                 seq,
+                                followup,
                                 conn: None,
                                 window: None,
                                 stream_version: None,
@@ -1011,16 +1222,27 @@ impl Chunks {
                     id: parts.reconciler.open(&namespace, &table),
                     reconciler: Arc::clone(&parts.reconciler),
                 };
+                let keys: Vec<KeyText> = followup.iter().flatten().map(|f| f.key.clone()).collect();
+                let scope = match &followup {
+                    Some(_) => ChunkScope::Keys(&keys),
+                    None => ChunkScope::After(after.as_deref()),
+                };
                 let result = conn
                     .read_chunk(
                         ChunkRequest {
                             namespace: &namespace,
                             table: &table,
-                            after: after.as_deref(),
-                            limit: parts.config.chunk_size.max(1),
+                            scope,
+                            limit,
                             filter: filter.as_deref(),
                             publication: &parts.publication,
                             statement_timeout: parts.config.statement_timeout,
+                            key: KeyRequest {
+                                declared: declared.as_deref(),
+                                expected: Some(key_source),
+                                expected_columns: key_columns.as_deref(),
+                            },
+                            max_bytes: Some(parts.config.chunk_bytes),
                         },
                         stream.map(|(schema, _)| schema),
                         seeded,
@@ -1028,6 +1250,7 @@ impl Chunks {
                     .await;
                 ReadDone {
                     seq,
+                    followup,
                     conn: Some(conn),
                     window: Some(window),
                     stream_version,
@@ -1053,6 +1276,17 @@ impl Chunks {
             }
         };
         self.failures = None;
+        // Measured even when the chunk is abandoned below: its rows were just as wide.
+        self.sizer.observe(
+            u32::try_from(read.rows.len()).unwrap_or(u32::MAX),
+            read.bytes,
+        );
+        parts.recorder.chunk_bytes(read.bytes);
+        if self.key_columns.is_none()
+            && let Some(end) = self.record_key(&read).await
+        {
+            return Some(end);
+        }
         let window = done.window.expect("a read result has its window");
         if let Some(limiter) = &ctx.limiter {
             limiter.charge(read.rows.len());
@@ -1068,20 +1302,32 @@ impl Chunks {
             return None;
         }
         self.mismatches = 0;
-        let last_key = read.keys_text.last().cloned();
-        self.exhausted = read.last;
-        if let Some(key) = &last_key {
-            self.next_after = Some(key.clone());
-        }
+        let kind = match done.followup {
+            Some(asked) => {
+                let returned: HashSet<&KeyText> = read.keys_text.iter().collect();
+                let absent = asked.iter().filter(|f| !returned.contains(&f.key)).count() as u64;
+                ChunkKind::FollowUp { asked, absent }
+            }
+            None => {
+                let last_key = read.keys_text.last().cloned();
+                self.exhausted = read.last;
+                if let Some(key) = &last_key {
+                    self.next_after = Some(key.clone());
+                }
+                ChunkKind::Keyset {
+                    last_key,
+                    last: read.last,
+                }
+            }
+        };
         if read.rows.is_empty() {
             // Nothing to put in order: durable as soon as every earlier chunk is.
             parts.recorder.emitted(&table, 0, 0);
             self.pending.push_back(Pending {
                 seq: done.seq,
                 window: window.id,
-                last_key: None,
-                last: read.last,
-                outcome: Some(Some((0, 0))),
+                kind,
+                outcome: Some(Some(Durable::empty())),
             });
             drop(window);
             return self.advance().await;
@@ -1102,8 +1348,7 @@ impl Chunks {
         self.pending.push_back(Pending {
             seq: done.seq,
             window: window.id,
-            last_key,
-            last: read.last,
+            kind,
             outcome: None,
         });
         self.inflight.push(
@@ -1112,8 +1357,11 @@ impl Chunks {
                 self.abort.clone(),
                 done.seq,
                 window,
-                rows,
-                read.insert_lsn,
+                ChunkRows {
+                    rows,
+                    keys_text: read.keys_text,
+                    insert_lsn: read.insert_lsn,
+                },
                 table,
             )
             .boxed(),
@@ -1127,18 +1375,24 @@ impl Chunks {
         let table = self.backfill.table.clone();
         let table = &table;
         match e {
-            ChunkError::NotPublished | ChunkError::NoPrimaryKey | ChunkError::Filter(_) => {
+            ChunkError::NotPublished | ChunkError::NoKey(_) | ChunkError::Filter(_) => {
                 parts.recorder.chunk(table, "failed", None);
                 self.drop_pending().await;
                 Some(fail(parts, &self.backfill.id, &e.to_string()).await)
             }
             // Deterministic: the same snapshot of the catalog or the same row fails again, so
             // these are retried a few times (the stream may catch up), then fail the backfill.
-            ChunkError::SchemaMismatch(_) | ChunkError::Source(sqlx::Error::Decode(_)) => {
+            ChunkError::SchemaMismatch(_)
+            | ChunkError::KeyChanged(_)
+            | ChunkError::Source(sqlx::Error::Decode(_)) => {
                 if matches!(e, ChunkError::SchemaMismatch(_)) {
                     parts
                         .recorder
                         .chunk(table, "abandoned", Some("schema_mismatch"));
+                } else if matches!(e, ChunkError::KeyChanged(_)) {
+                    parts
+                        .recorder
+                        .chunk(table, "abandoned", Some("key_changed"));
                 } else {
                     parts.recorder.chunk(table, "failed", None);
                     self.conn = None;
@@ -1188,6 +1442,35 @@ impl Chunks {
                     }
                 }
                 self.start_redo(None);
+                None
+            }
+        }
+    }
+
+    /// Records the key a chunk resolved on a backfill that has none recorded (planned before key
+    /// strategies existed). A failed write is retried at the next chunk.
+    async fn record_key(&mut self, read: &ChunkRead) -> Option<TableEnd> {
+        let parts = &self.ctx.parts;
+        if !parts.reconciler.holds_lease() {
+            return None;
+        }
+        match parts
+            .store
+            .record_key(&self.backfill.id, read.key_source, read.key_columns.clone())
+            .await
+        {
+            Ok(backfill) => {
+                tracing::info!(backfill = %self.backfill.id, key_source = ?backfill.key_source, key_columns = ?backfill.key_columns, "backfill key recorded");
+                self.key_source = backfill.key_source.unwrap_or(read.key_source);
+                self.key_columns = backfill.key_columns;
+                None
+            }
+            Err(BackfillError::InvalidTransition { .. } | BackfillError::NotFound(_)) => {
+                self.drop_pending().await;
+                Some(TableEnd::Stopped)
+            }
+            Err(e) => {
+                tracing::warn!(backfill = %self.backfill.id, error = %e, "recording the backfill key failed; retrying at the next chunk");
                 None
             }
         }
@@ -1286,7 +1569,7 @@ impl Chunks {
     /// Records one insert's outcome; a lost chunk starts a redo.
     fn inserted(&mut self, seq: u64, inserted: Inserted) {
         let outcome = match inserted {
-            Inserted::Emitted { rows, evicted } => Some((rows, evicted)),
+            Inserted::Emitted(durable) => Some(durable),
             Inserted::Closed => None,
             Inserted::EmitFailed { recoveries } => {
                 self.start_redo(Some(recoveries));
@@ -1297,8 +1580,9 @@ impl Chunks {
             // Dropped by a redo already.
             return;
         };
+        let lost = outcome.is_none();
         pending.outcome = Some(outcome);
-        if outcome.is_none() && self.redo.is_none() {
+        if lost && self.redo.is_none() {
             self.start_redo(None);
         }
     }
@@ -1307,25 +1591,17 @@ impl Chunks {
     /// head drops it and everything after it.
     async fn advance(&mut self) -> Option<TableEnd> {
         while let Some(head) = self.pending.front() {
-            let (rows, evicted) = match head.outcome {
+            match head.outcome {
                 None => break,
                 Some(None) => {
                     self.pending.clear();
                     break;
                 }
-                Some(Some(counts)) => counts,
-            };
+                Some(Some(_)) => {}
+            }
             let head = self.pending.pop_front().expect("checked above");
-            let cursor = head
-                .last_key
-                .or_else(|| self.durable.clone())
-                .unwrap_or_default();
-            let done = ChunkDone {
-                cursor: cursor.clone(),
-                rows,
-                evicted,
-                last: head.last,
-            };
+            let durable = head.outcome.flatten().expect("checked above");
+            let (done, mut counts) = self.chunk_done(head.kind, durable);
             if !self.ctx.parts.reconciler.holds_lease() {
                 // A stale leader (distributed mode): its emits were durable, but recording the
                 // cursor now could move the new leader's cursor back under it (D6 audit).
@@ -1337,11 +1613,53 @@ impl Chunks {
                 .ctx
                 .parts
                 .store
-                .chunk_done(&self.backfill.id, done)
+                .chunk_done(&self.backfill.id, 0, done.clone())
                 .await
             {
-                Ok(backfill) => {
-                    self.durable = Some(cursor);
+                Ok(mut backfill) => {
+                    // The store's range 0 is the persisted follow-up set; one without ranges gets
+                    // the same update applied here.
+                    let gave_up_before = self.range.gave_up;
+                    match backfill.ranges.iter().position(|r| r.spec.no == 0) {
+                        Some(at) => self.range = backfill.ranges.swap_remove(at),
+                        None => {
+                            self.range.apply(&done);
+                        }
+                    }
+                    // The store also gives up the requeued keys over its cap: count those as
+                    // given up instead of queued or requeued.
+                    let overflow = self
+                        .range
+                        .gave_up
+                        .saturating_sub(gave_up_before)
+                        .saturating_sub(done.gave_up);
+                    if overflow > 0 {
+                        counts.gave_up += overflow;
+                        if counts.requeued >= overflow {
+                            counts.requeued -= overflow;
+                        } else {
+                            counts.queued = counts.queued.saturating_sub(overflow);
+                        }
+                        tracing::warn!(
+                            backfill = %self.backfill.id,
+                            keys = overflow,
+                            "gave up re-reading keys evicted by partial updates: too many are waiting to be read again; their unchanged TOAST columns stay absent until their next full image"
+                        );
+                    }
+                    // The count only: keys are row data, shown by `walle backfill status` and the
+                    // API (with `data:read`), not logged.
+                    if done.gave_up > 0 {
+                        tracing::warn!(
+                            backfill = %self.backfill.id,
+                            keys = done.gave_up,
+                            attempts = FOLLOWUP_ATTEMPTS,
+                            "gave up re-reading keys evicted by partial updates after every attempt; their unchanged TOAST columns stay absent until their next full image (walle backfill status lists the last 100 given-up keys)"
+                        );
+                    }
+                    if let Some(cursor) = done.cursor {
+                        self.durable = Some(cursor);
+                    }
+                    counts.record(&self.ctx.parts.recorder, &self.backfill.table);
                     self.backoff.reset();
                     match backfill.state {
                         BackfillState::Completed => {
@@ -1368,6 +1686,86 @@ impl Chunks {
             }
         }
         None
+    }
+
+    /// The `chunk_done` of a durable chunk, with its follow-up outcomes for the metrics.
+    ///
+    /// A keyset chunk queues its refetched keys with one attempt. A follow-up chunk settles every
+    /// key it asked for except the ones it requeues: emitted (or superseded by a full change),
+    /// absent, or given up at [`FOLLOWUP_ATTEMPTS`]. It leaves the cursor alone.
+    fn chunk_done(&self, kind: ChunkKind, durable: Durable) -> (ChunkDone, FollowUpCounts) {
+        let Durable {
+            rows,
+            evicted,
+            refetch,
+        } = durable;
+        match kind {
+            ChunkKind::Keyset { last_key, last } => {
+                let cursor = last_key
+                    .or_else(|| self.durable.clone())
+                    .unwrap_or_default();
+                let requeue: Vec<FollowUp> = refetch
+                    .into_iter()
+                    .map(|key| FollowUp { key, attempts: 1 })
+                    .collect();
+                let counts = FollowUpCounts {
+                    queued: requeue.len() as u64,
+                    ..FollowUpCounts::default()
+                };
+                let done = ChunkDone {
+                    cursor: Some(cursor),
+                    rows,
+                    evicted,
+                    last,
+                    requeue,
+                    settled: Vec::new(),
+                    gave_up: 0,
+                    gave_up_keys: Vec::new(),
+                };
+                (done, counts)
+            }
+            ChunkKind::FollowUp { asked, absent } => {
+                let attempts: HashMap<&KeyText, u32> =
+                    asked.iter().map(|f| (&f.key, f.attempts)).collect();
+                let mut requeue = Vec::new();
+                let mut gave_up_keys = Vec::new();
+                for key in refetch {
+                    let attempts = attempts.get(&key).copied().unwrap_or(0) + 1;
+                    if attempts >= FOLLOWUP_ATTEMPTS {
+                        // Logged once the chunk's `chunk_done` succeeded.
+                        gave_up_keys.push(key);
+                    } else {
+                        requeue.push(FollowUp { key, attempts });
+                    }
+                }
+                let gave_up = gave_up_keys.len() as u64;
+                let requeued: HashSet<&KeyText> = requeue.iter().map(|f| &f.key).collect();
+                let settled: Vec<KeyText> = asked
+                    .iter()
+                    .filter(|f| !requeued.contains(&f.key))
+                    .map(|f| f.key.clone())
+                    .collect();
+                let counts = FollowUpCounts {
+                    queued: 0,
+                    emitted: (asked.len() as u64)
+                        .saturating_sub(absent + requeue.len() as u64 + gave_up),
+                    absent,
+                    requeued: requeue.len() as u64,
+                    gave_up,
+                };
+                let done = ChunkDone {
+                    cursor: None,
+                    rows,
+                    evicted,
+                    last: false,
+                    requeue,
+                    settled,
+                    gave_up,
+                    gave_up_keys,
+                };
+                (done, counts)
+            }
+        }
     }
 
     /// Drops every pending chunk and redoes the table from the durable cursor once nothing is in
@@ -1408,16 +1806,48 @@ impl Chunks {
     }
 }
 
+/// A read chunk's rows, to insert.
+struct ChunkRows {
+    rows: Vec<ChunkRow>,
+    /// The key texts of `rows`, in the same order.
+    keys_text: Vec<KeyText>,
+    insert_lsn: u64,
+}
+
+/// Follow-up key outcomes of one durable chunk.
+#[derive(Default)]
+struct FollowUpCounts {
+    queued: u64,
+    emitted: u64,
+    absent: u64,
+    requeued: u64,
+    gave_up: u64,
+}
+
+impl FollowUpCounts {
+    fn record(&self, recorder: &BackfillRecorder, table: &str) {
+        recorder.followups(table, "queued", self.queued);
+        recorder.followups(table, "emitted", self.emitted);
+        recorder.followups(table, "absent", self.absent);
+        recorder.followups(table, "requeued", self.requeued);
+        recorder.followups(table, "gave_up", self.gave_up);
+    }
+}
+
 /// Inserts one chunk: [`Reconciler::try_insert`] until dispatched, then awaits its emit.
 async fn insert(
     ctx: Arc<Ctx>,
     abort: CancellationToken,
     seq: u64,
     window: WindowGuard,
-    mut rows: Vec<ChunkRow>,
-    insert_lsn: u64,
+    chunk: ChunkRows,
     table: String,
 ) -> (u64, Inserted) {
+    let ChunkRows {
+        mut rows,
+        keys_text,
+        insert_lsn,
+    } = chunk;
     let parts = &ctx.parts;
     let reconciler = &parts.reconciler;
     let mut slot = ctx.slot_frontier.subscribe();
@@ -1437,6 +1867,7 @@ async fn insert(
                 emit,
                 rows,
                 evicted,
+                refetch,
             } => {
                 parts.recorder.phase("wait", waiting.elapsed());
                 let emitting = Instant::now();
@@ -1445,7 +1876,19 @@ async fn insert(
                 return match result {
                     Ok(()) => {
                         parts.recorder.emitted(&table, rows, evicted);
-                        (seq, Inserted::Emitted { rows, evicted })
+                        let mut keys_text = keys_text;
+                        let refetch = refetch
+                            .into_iter()
+                            .map(|i| std::mem::take(&mut keys_text[i]))
+                            .collect();
+                        (
+                            seq,
+                            Inserted::Emitted(Durable {
+                                rows,
+                                evicted,
+                                refetch,
+                            }),
+                        )
                     }
                     Err(e) => {
                         tracing::warn!(table = %table, error = %e, "backfill chunk emit failed; redoing it after the reader recovers");

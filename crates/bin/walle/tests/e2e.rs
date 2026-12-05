@@ -676,7 +676,7 @@ async fn e2e_auto_migrates_on_start() {
     );
     let out = String::from_utf8(out).expect("utf-8 output");
     assert!(
-        out.starts_with("walle: up to date (17)\netl: up to date ("),
+        out.starts_with("walle: up to date (18)\netl: up to date ("),
         "{out}"
     );
 }
@@ -2858,6 +2858,7 @@ impl Harness {
                 table: vec![format!("public.{table}")],
                 filter: filter.map(str::to_owned),
                 pipeline: vec![],
+                key: None,
             },
             &mut out,
         )
@@ -3486,8 +3487,8 @@ async fn e2e_visible_change_append_failure_while_chunk_pending_no_reorder() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_backfill_on_idle_source_completes() {
-    // Three chunks: 500, 500 and a short last one (a table of exactly 1,500 rows would take a
-    // fourth, empty chunk to see its end).
+    // Four chunks: the sizer's 100 and 400 rows, then 500 (the `chunk_size` cap) and a short last
+    // one of 400 (a table of exactly 1,500 rows would take a fifth, empty chunk to see its end).
     const ROWS: i64 = 1_400;
     let h = Harness::with(
         &versioned_ddl(ROWS),
@@ -3509,7 +3510,7 @@ async fn e2e_backfill_on_idle_source_completes() {
     let metrics = capture.collect().await;
     running.stop().await;
 
-    assert_eq!(backfill.chunks, 3, "{backfill:?}");
+    assert_eq!(backfill.chunks, 4, "{backfill:?}");
     assert_backfill_order(&h.received.snapshot(), &final_rows);
     let wait = [("phase", "wait")];
     let name = "walle.backfill.chunk.duration";

@@ -172,7 +172,7 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "Without data:read: `filter`, the field left out"
+                "description": "Without data:read: `filter,gave_up.recent_keys`, the fields left out"
               }
             },
             "content": {
@@ -282,7 +282,7 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "Without data:read: `filter`, the field left out"
+                "description": "Without data:read: `filter,gave_up.recent_keys`, the fields left out"
               }
             },
             "content": {
@@ -297,7 +297,7 @@
             }
           },
           "400": {
-            "description": "No table, a table that is not `schema.table` or is given twice, or a pipeline that does not read the source",
+            "description": "No table, a table that is not `schema.table` or is given twice, a pipeline that does not read the source, or a `key` with no column, an empty one or one given twice",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -405,7 +405,7 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "Without data:read: `filter`, the field left out"
+                "description": "Without data:read: `filter,gave_up.recent_keys`, the fields left out"
               }
             },
             "content": {
@@ -505,7 +505,7 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "Without data:read: `filter`, the field left out"
+                "description": "Without data:read: `filter,gave_up.recent_keys`, the fields left out"
               }
             },
             "content": {
@@ -2812,9 +2812,13 @@
           "pipelines",
           "initial",
           "state",
+          "key",
+          "key_source",
+          "key_columns",
           "rows",
           "chunks",
           "evicted",
+          "gave_up",
           "estimated_rows",
           "error",
           "created_at",
@@ -2862,6 +2866,37 @@
           "state": {
             "$ref": "#/components/schemas/BackfillState"
           },
+          "key": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The key columns the operator declared; `null` to resolve them from the table."
+          },
+          "key_source": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KeySource",
+                "description": "Where the key the table is read in comes from; `null` until the reader starts it."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "key_columns": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The key columns the table is read in, in order; `null` until the reader resolved them."
+          },
           "rows": {
             "type": "integer",
             "format": "int64",
@@ -2878,6 +2913,10 @@
             "format": "int64",
             "description": "Rows dropped because a pipeline's filter or table selection excluded them.",
             "minimum": 0
+          },
+          "gave_up": {
+            "$ref": "#/components/schemas/GaveUpView",
+            "description": "The follow-up keys given up on; the backfill still completes."
           },
           "estimated_rows": {
             "type": [
@@ -3379,6 +3418,37 @@
           "unknown"
         ]
       },
+      "GaveUpView": {
+        "type": "object",
+        "description": "The follow-up keys a backfill gave up on: a key evicted by partial updates on each of its\nthree re-reads keeps its unchanged TOAST columns absent until its next full image.",
+        "required": [
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many keys were given up, in total.",
+            "minimum": 0
+          },
+          "recent_keys": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "array",
+              "items": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "description": "The most recent given-up keys (at most 100, oldest first), one entry per key column as\ntext (`null` for NULL). Key values are row data: only with `data:read`."
+          }
+        }
+      },
       "GroupBacklogView": {
         "type": "object",
         "description": "One consumer group's backlog over every partition.",
@@ -3476,6 +3546,16 @@
             "$ref": "#/components/schemas/Readiness"
           }
         }
+      },
+      "KeySource": {
+        "type": "string",
+        "description": "Where a backfill's key columns come from.",
+        "enum": [
+          "primary_key",
+          "replica_identity",
+          "declared",
+          "ctid"
+        ]
       },
       "LeaderView": {
         "type": "object",
@@ -4811,7 +4891,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Tables to copy, as `schema.table`, at least one. A table must be published and have a\nprimary key, or its backfill fails with the reason."
+            "description": "Tables to copy, as `schema.table`, at least one. A table must be published and have a\nkey (its primary key, its replica identity index, or `key`), or its backfill fails with the\nreason."
           },
           "filter": {
             "type": [
@@ -4826,6 +4906,16 @@
               "type": "string"
             },
             "description": "Deliver only to these pipelines of the source; empty or absent is every pipeline."
+          },
+          "key": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Key columns to read the tables in, in order: exactly the key columns of a valid,\nnon-partial, non-expression, non-deferrable unique btree index over NOT NULL columns\n(checked by the reader). Absent: the primary key, else the replica identity index."
           }
         },
         "additionalProperties": false

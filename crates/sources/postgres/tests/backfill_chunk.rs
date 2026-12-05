@@ -9,13 +9,15 @@ use etl::data::Cell;
 use etl::schema::{ColumnSchema, ReplicatedTableSchema, TableId, TableName, TableSchema, Type};
 use sqlx::{Connection, PgConnection};
 use tokio_util::sync::CancellationToken;
+use walle_core::backfill::KeySource;
 use walle_core::emit::LogEmitter;
 use walle_core::log::{LogNamespaces, Offset, WriterLease};
 use walle_core::source::Source;
 use walle_core::{Change, Op, Row, SourceId, Value};
 use walle_log_sql::{PgLog, PgSchemaRegistry};
 use walle_source_postgres::backfill_testing::{
-    ChunkError, ChunkRead, ChunkRequest, connect, group_key_with, key_for, read_chunk,
+    ChunkError, ChunkRead, ChunkRequest, ChunkScope, KeyRequest, connect, group_key_with, key_for,
+    read_chunk,
 };
 use walle_source_postgres::{PostgresSource, PostgresSourceConfig};
 use walle_testkit::pg::PgContainer;
@@ -51,11 +53,13 @@ fn request<'a>(table: &'a str, limit: u32) -> ChunkRequest<'a> {
     ChunkRequest {
         namespace: "public",
         table,
-        after: None,
+        scope: ChunkScope::After(None),
         limit,
         filter: None,
         publication: "pub",
         statement_timeout: Duration::from_secs(300),
+        key: KeyRequest::default(),
+        max_bytes: None,
     }
 }
 
@@ -320,15 +324,78 @@ async fn keys_match_the_stream_for_full_identity() {
 
 #[tokio::test]
 #[ignore = "needs Docker"]
-async fn keys_match_the_stream_for_identity_nothing() {
-    assert_identity_keys(
+async fn identity_nothing_tables_are_refused() {
+    // With REPLICA IDENTITY NOTHING every change has the same empty key, so a chunk could not be
+    // ordered against the stream: the chunk is refused, primary key or not.
+    let (_pg, src, _sys) = start_pg().await;
+    exec(
+        &src,
         "create table t(id int primary key, email text not null, v text); \
          alter table t replica identity nothing; \
+         insert into t values (1, 'a@x', 'v1'), (2, 'b@x', 'v2'); \
          create publication pub for table t with (publish = 'insert');",
-        "insert into t values (1, 'a@x', 'v1'), (2, 'b@x', 'v2');",
-        2,
     )
     .await;
+    let mut conn = connect(&src).await.expect("connect source");
+    match read_chunk(&mut conn, request("t", 100), None, None).await {
+        Err(ChunkError::NoKey(message)) => assert!(
+            message.contains("public.t has REPLICA IDENTITY NOTHING")
+                && message.contains("ALTER TABLE public.t REPLICA IDENTITY USING INDEX"),
+            "{message}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Postgres 15+ accepts a publication column list without the replica identity's columns when
+/// the publication publishes only inserts. Its changes then key by the identity columns left
+/// (none, or not unique), and one streamed insert would evict every chunk row sharing them, never
+/// to be re-read: such a table is refused, whether the list leaves out the whole key or part of
+/// it.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn identity_columns_left_out_of_the_publication_are_refused() {
+    let (_pg, src, _sys) = start_pg().await;
+    exec(
+        &src,
+        "create table t(id int primary key, v text); \
+         insert into t values (1, 'a'), (2, 'b'); \
+         create table c(a int, b int, v text, primary key (a, b)); \
+         insert into c values (1, 1, 'a'), (1, 2, 'b'); \
+         create table ri(id int primary key, email text not null, v text); \
+         create unique index ri_email on ri(email); \
+         alter table ri replica identity using index ri_email; \
+         insert into ri values (1, 'a@x', 'a'), (2, 'b@x', 'b'); \
+         create publication pub for table t (v), c (a, v), ri (id, v) \
+           with (publish = 'insert');",
+    )
+    .await;
+    let mut conn = connect(&src).await.expect("connect source");
+    for (table, missing) in [("t", "id"), ("c", "b"), ("ri", "email")] {
+        match read_chunk(&mut conn, request(table, 100), None, None).await {
+            Err(ChunkError::NoKey(message)) => assert!(
+                message.contains(&format!("table public.{table}"))
+                    && message.contains(&format!("leaves out {missing}"))
+                    && message.contains("column list")
+                    && message.contains("REPLICA IDENTITY")
+                    && message.contains("walle never alters the source"),
+                "{table}: {message}"
+            ),
+            other => panic!("{table}: {other:?}"),
+        }
+    }
+    // With the key columns published again the same tables read.
+    exec(
+        &src,
+        "alter publication pub set table t (id, v), c (a, b, v), ri (email, v)",
+    )
+    .await;
+    for table in ["t", "c", "ri"] {
+        let read = read_chunk(&mut conn, request(table, 100), None, None)
+            .await
+            .unwrap_or_else(|e| panic!("{table}: {e:?}"));
+        assert_eq!(read.rows.len(), 2, "{table}");
+    }
 }
 
 #[tokio::test]
@@ -410,7 +477,7 @@ async fn keyset_covers_every_row_once_for_awkward_keys() {
                 let read = read_chunk(
                     &mut conn,
                     ChunkRequest {
-                        after: after.as_deref(),
+                        scope: ChunkScope::After(after.as_deref()),
                         ..request(table, limit)
                     },
                     None,
@@ -443,6 +510,98 @@ async fn keyset_covers_every_row_once_for_awkward_keys() {
             assert_eq!(seen.len(), 100, "{table} limit {limit}: {seen:?}");
             assert_eq!(unique.len(), 100, "{table} limit {limit}: duplicates");
         }
+    }
+}
+
+/// A follow-up (point) chunk reads exactly the keys it names, in key order, for every awkward key
+/// type; keys that no longer exist are simply absent.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn point_chunk_reads_exactly_the_named_keys_for_awkward_keys() {
+    let (_pg, src, _sys) = start_pg().await;
+    exec(
+        &src,
+        r#"create table k_comp(a text, b int, n int not null, primary key (a, b));
+           create table k_num(k numeric(12,3) primary key, n int not null);
+           create table k_uuid(k uuid primary key, n int not null);
+           create table k_tstz(k timestamptz primary key, n int not null);
+           create publication pub for table k_comp, k_num, k_uuid, k_tstz;
+           insert into k_comp select
+               (array['', 'a', 'A', 'it''s', 'back\slash', 'q"uote', E'new\nline', 'é', 'z'])[1 + i % 9],
+               i / 9, i from generate_series(0, 99) i;
+           insert into k_num select (i - 50) * 0.125, i from generate_series(0, 99) i;
+           insert into k_uuid select md5(i::text)::uuid, i from generate_series(0, 99) i;
+           insert into k_tstz select timestamptz '2024-01-01 00:00:00+00' + i * interval '1 hour 1 microsecond', i
+               from generate_series(0, 99) i;"#,
+    )
+    .await;
+    let absent: [(&str, [Vec<Option<String>>; 2]); 4] = [
+        (
+            "k_comp",
+            [
+                vec![Some("it's".into()), Some("99".into())],
+                vec![Some("nope".into()), Some("0".into())],
+            ],
+        ),
+        (
+            "k_num",
+            [vec![Some("0.001".into())], vec![Some("999.000".into())]],
+        ),
+        (
+            "k_uuid",
+            [
+                vec![Some("00000000-0000-0000-0000-000000000000".into())],
+                vec![Some("ffffffff-ffff-ffff-ffff-ffffffffffff".into())],
+            ],
+        ),
+        (
+            "k_tstz",
+            [
+                vec![Some("1999-01-01 00:00:00+00".into())],
+                vec![Some("2024-01-01 00:00:00.000001+00".into())],
+            ],
+        ),
+    ];
+    let mut conn = connect(&src).await.expect("connect source");
+    for (table, absent) in absent {
+        let all = read_chunk(&mut conn, request(table, 1000), None, None)
+            .await
+            .unwrap_or_else(|e| panic!("{table}: {e:?}"));
+        assert_eq!(all.keys_text.len(), 100);
+        // Seven existing keys, out of order, with the two absent ones mixed in.
+        let picked: Vec<Vec<Option<String>>> = [93, 4, 0, 57, 31, 99, 12]
+            .iter()
+            .map(|&i| all.keys_text[i].clone())
+            .collect();
+        let mut asked = picked.clone();
+        asked.insert(3, absent[0].clone());
+        asked.push(absent[1].clone());
+        let read = read_chunk(
+            &mut conn,
+            ChunkRequest {
+                scope: ChunkScope::Keys(&asked),
+                ..request(table, 1)
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{table}: {e:?}"));
+        let mut expected: Vec<usize> = vec![93, 4, 0, 57, 31, 99, 12];
+        expected.sort_unstable();
+        let expected: Vec<Vec<Option<String>>> =
+            expected.iter().map(|&i| all.keys_text[i].clone()).collect();
+        assert_eq!(
+            read.keys_text, expected,
+            "{table}: exactly the named keys, in key order"
+        );
+        assert_eq!(read.rows.len(), 7, "{table}");
+        assert!(!read.last, "{table}: a point chunk never ends the scan");
+        let expected_rows: Vec<Vec<Cell>> = [0usize, 4, 12, 31, 57, 93, 99]
+            .iter()
+            .map(|&i| all.rows[i].clone())
+            .collect();
+        assert_eq!(read.rows, expected_rows, "{table}");
     }
 }
 
@@ -626,7 +785,13 @@ async fn not_published_and_no_primary_key_are_reported() {
     let err = read_chunk(&mut conn, request("nopk", 10), None, None)
         .await
         .expect_err("no pk");
-    assert!(matches!(err, ChunkError::NoPrimaryKey), "{err:?}");
+    match err {
+        ChunkError::NoKey(message) => assert!(
+            message.contains("public.nopk") && message.contains("--key"),
+            "{message}"
+        ),
+        other => panic!("no key: {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -835,4 +1000,187 @@ async fn scalar_on(conn: &mut PgConnection, sql: &str) -> String {
         .fetch_one(conn)
         .await
         .unwrap_or_else(|e| panic!("{sql}: {e}"))
+}
+
+/// Keyset chunks follow the resolved key: the replica identity index without a primary key, or a
+/// declared unique key; a key that no longer resolves as recorded is `KeyChanged`.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn chunks_read_in_the_resolved_key() {
+    let (_pg, src, _sys) = start_pg().await;
+    exec(
+        &src,
+        "create table ri(a int not null, b text not null, v int); \
+         create unique index ri_b_a on ri(b, a); \
+         alter table ri replica identity using index ri_b_a; \
+         insert into ri values (1, 'y', 0), (2, 'x', 0), (1, 'x', 0); \
+         create table dk(id int, code int not null, v int); \
+         create unique index dk_code on dk(code); \
+         create unique index dk_partial on dk(id) where id > 0; \
+         alter table dk replica identity full; \
+         insert into dk values (1, 30, 0), (2, 10, 0), (3, 20, 0); \
+         create publication pub for table ri, dk;",
+    )
+    .await;
+    let mut conn = connect(&src).await.expect("connect source");
+    let read = read_chunk(&mut conn, request("ri", 10), None, None)
+        .await
+        .expect("replica identity index");
+    assert_eq!(read.key_source, KeySource::ReplicaIdentity);
+    assert_eq!(read.key_columns, ["b", "a"]);
+    let keys: Vec<_> = read
+        .keys_text
+        .iter()
+        .map(|k| (k[0].clone().unwrap(), k[1].clone().unwrap()))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            ("x".to_owned(), "1".to_owned()),
+            ("x".to_owned(), "2".to_owned()),
+            ("y".to_owned(), "1".to_owned())
+        ]
+    );
+
+    let code = vec!["code".to_owned()];
+    let declared = |limit| ChunkRequest {
+        key: KeyRequest {
+            declared: Some(&code),
+            ..KeyRequest::default()
+        },
+        ..request("dk", limit)
+    };
+    let first = read_chunk(&mut conn, declared(2), None, None)
+        .await
+        .expect("declared key");
+    assert_eq!(first.key_source, KeySource::Declared);
+    assert_eq!(
+        first.keys_text,
+        [vec![Some("10".to_owned())], vec![Some("20".to_owned())]]
+    );
+    let after = first.keys_text.last().cloned().unwrap();
+    let rest = read_chunk(
+        &mut conn,
+        ChunkRequest {
+            scope: ChunkScope::After(Some(&after)),
+            ..declared(2)
+        },
+        None,
+        None,
+    )
+    .await
+    .expect("declared key, second chunk");
+    assert_eq!(rest.keys_text, [vec![Some("30".to_owned())]]);
+    assert!(rest.last);
+
+    // Without the declaration the table has no key; a partial or nullable index is refused.
+    match read_chunk(&mut conn, request("dk", 10), None, None).await {
+        Err(ChunkError::NoKey(message)) => assert!(message.contains("--key"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    let id = vec!["id".to_owned()];
+    let partial = ChunkRequest {
+        key: KeyRequest {
+            declared: Some(&id),
+            ..KeyRequest::default()
+        },
+        ..request("dk", 10)
+    };
+    match read_chunk(&mut conn, partial, None, None).await {
+        Err(ChunkError::NoKey(message)) => {
+            assert!(message.contains("dk_partial is partial"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // The recorded key's index is dropped: the chunk reports the change.
+    exec(&src, "drop index dk_code").await;
+    let recorded = ChunkRequest {
+        key: KeyRequest {
+            declared: Some(&code),
+            expected: Some(KeySource::Declared),
+            expected_columns: Some(&code),
+        },
+        ..request("dk", 10)
+    };
+    match read_chunk(&mut conn, recorded, None, None).await {
+        Err(ChunkError::KeyChanged(message)) => {
+            assert!(message.contains("no index"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A keyset chunk stops after the row that brings its bytes to `max_bytes`, even below `limit`:
+/// a first chunk of wide rows is not `limit` rows of them. It is then not the last, and the next
+/// chunk goes on after its last row. A point chunk reads every key it names, whatever its bytes.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn keyset_chunk_stops_at_max_bytes() {
+    let (_pg, src, _sys) = start_pg().await;
+    // `doc` is 1,000 bytes of text per row; `id` adds 1 or 2.
+    exec(
+        &src,
+        "create table w(id int primary key, doc text not null); \
+         create publication pub for table w; \
+         insert into w select i, repeat('x', 1000) from generate_series(1, 10) i;",
+    )
+    .await;
+    let mut conn = connect(&src).await.expect("connect source");
+    let ids =
+        |read: &ChunkRead| -> Vec<i64> { values(read).iter().map(|r| r.0[0].as_int()).collect() };
+
+    let first = read_chunk(
+        &mut conn,
+        ChunkRequest {
+            max_bytes: Some(2_500),
+            ..request("w", 100)
+        },
+        None,
+        None,
+    )
+    .await
+    .expect("first chunk");
+    assert_eq!(
+        ids(&first),
+        [1, 2, 3],
+        "stops after the row that reaches max_bytes"
+    );
+    assert!(
+        first.bytes >= 2_500 && first.bytes < 3_100,
+        "{}",
+        first.bytes
+    );
+    assert!(!first.last, "a chunk cut by bytes is not the last");
+
+    let after = first.keys_text.last().cloned().expect("a cursor");
+    let rest = read_chunk(
+        &mut conn,
+        ChunkRequest {
+            scope: ChunkScope::After(Some(&after)),
+            max_bytes: Some(1_000_000),
+            ..request("w", 100)
+        },
+        None,
+        None,
+    )
+    .await
+    .expect("rest");
+    assert_eq!(ids(&rest), (4..=10).collect::<Vec<_>>());
+    assert!(rest.last);
+
+    let keys: Vec<Vec<Option<String>>> = (1..=6).map(|i| vec![Some(i.to_string())]).collect();
+    let point = read_chunk(
+        &mut conn,
+        ChunkRequest {
+            scope: ChunkScope::Keys(&keys),
+            max_bytes: Some(1),
+            ..request("w", 100)
+        },
+        None,
+        None,
+    )
+    .await
+    .expect("point chunk");
+    assert_eq!(ids(&point), (1..=6).collect::<Vec<_>>());
 }

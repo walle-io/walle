@@ -620,7 +620,7 @@ Options:
           [default: walle.yaml]
 
       --table <TABLE>...
-          Table to copy, as `schema.table`; repeatable. It must be published and have a primary key, or its backfill fails with the reason
+          Table to copy, as `schema.table`; repeatable. It must be published and have a key (its primary key, its replica identity index, or `--key`), or its backfill fails with the reason
 
       --filter <FILTER>
           SQL boolean expression restricting the copied rows (checked by the reader)
@@ -643,6 +643,9 @@ Options:
 
       --pipeline <PIPELINE>...
           Deliver only to this pipeline (of the source); repeatable. Default: every pipeline
+
+      --key <KEY>
+          Key columns to read the tables in, comma-separated and in order (`--key a,b`): exactly the key columns of a valid, non-partial, non-expression, non-deferrable unique btree index over NOT NULL columns. Default: the primary key, else the replica identity index
 
   -h, --help
           Print help (see a summary with '-h')

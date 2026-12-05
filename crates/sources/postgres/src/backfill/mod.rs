@@ -2,7 +2,9 @@
 //! them.
 
 pub(crate) mod chunk;
+pub(crate) mod key;
 pub(crate) mod manager;
 pub(crate) mod reconcile;
+pub(crate) mod sizing;
 pub(crate) mod snapshot;
 pub(crate) mod text_codec;

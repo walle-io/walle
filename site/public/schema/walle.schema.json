@@ -250,9 +250,18 @@
       "additionalProperties": false,
       "description": "`backfill:` of a source: how its backfills (initial snapshot and `walle backfill`) are paced.",
       "properties": {
+        "chunk_bytes": {
+          "default": "8MiB",
+          "description": "Bytes a chunk aims at (64KiB to 1GiB): the next chunk's rows are this many bytes at the\nsize of the rows read so far, so wide rows read fewer, and a chunk stops after the row\nthat reaches it. A byte size, e.g. `8MiB`.",
+          "minimum": 0,
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
         "chunk_size": {
           "default": 5000,
-          "description": "Rows per chunk (1 to 1,000,000).",
+          "description": "Most rows per chunk (1 to 1,000,000). The row limit starts at 100 and follows\n`chunk_bytes`, up to this cap.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"

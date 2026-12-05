@@ -244,6 +244,7 @@ mod tests {
                 .collect(),
             primary_key_attnums: vec![1],
             primary_key_deferrable: false,
+            replica_identity: 'd',
         }
     }
 

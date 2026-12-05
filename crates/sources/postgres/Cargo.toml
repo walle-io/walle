@@ -36,6 +36,7 @@ url.workspace = true
 walle-source-postgres = { workspace = true, features = ["testing"] }
 proptest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber.workspace = true
 walle-log-sql.workspace = true
 walle-telemetry = { workspace = true, features = ["testing"] }
 walle-testkit = { workspace = true, features = ["pg"] }

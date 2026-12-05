@@ -3,7 +3,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::{DATA_VIEWER, OPERATOR, VIEWER, app, app_failing_create};
+use common::{DATA_VIEWER, OPERATOR, VIEWER, app, app_failing_create, one_range};
 use walle_core::audit::AuditResult;
 use walle_core::backfill::BackfillStore as _;
 
@@ -28,7 +28,10 @@ async fn start_creates_one_per_table_201() {
     assert_eq!(items[1]["state"], "pending");
     // The filter can hold row values: without data:read it is left out.
     assert!(items[1].get("filter").is_none(), "{}", reply.body);
-    assert_eq!(reply.headers["x-walle-redacted"], "filter");
+    assert_eq!(
+        reply.headers["x-walle-redacted"],
+        "filter,gave_up.recent_keys"
+    );
     assert_eq!(items[1]["pipelines"], serde_json::json!(["audit"]));
     assert!(items[1].get("cursor").is_none(), "{}", reply.body);
     assert!(items[1]["created_at"].as_str().unwrap().ends_with('Z'));
@@ -181,7 +184,10 @@ async fn cancel_running_ok_and_audited() {
         r#"{"source":"main","tables":["public.a"]}"#,
     )
     .await;
-    app.backfills.start("bf-1", Some(10)).await.unwrap();
+    app.backfills
+        .start("bf-1", Some(10), one_range())
+        .await
+        .unwrap();
     let reply = app
         .post(OPERATOR, "/api/v1/backfills/bf-1/cancel", "{}")
         .await;
@@ -246,7 +252,10 @@ async fn list_filters_source_and_state() {
     )
     .await;
     app.backfills.cancel("bf-2").await.unwrap();
-    app.backfills.start("bf-3", None).await.unwrap();
+    app.backfills
+        .start("bf-3", None, one_range())
+        .await
+        .unwrap();
 
     let ids = |reply: &common::Reply| -> Vec<String> {
         reply
@@ -343,7 +352,10 @@ async fn filter_shown_only_with_data_read() {
             "{path}: {}",
             redacted.body
         );
-        assert_eq!(redacted.headers["x-walle-redacted"], "filter", "{path}");
+        assert_eq!(
+            redacted.headers["x-walle-redacted"], "filter,gave_up.recent_keys",
+            "{path}"
+        );
 
         let shown = app.get(DATA_VIEWER, path).await;
         assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
@@ -372,7 +384,10 @@ async fn filter_shown_only_with_data_read() {
         .await;
     assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.body);
     assert!(cancelled.body.get("filter").is_none(), "{}", cancelled.body);
-    assert_eq!(cancelled.headers["x-walle-redacted"], "filter");
+    assert_eq!(
+        cancelled.headers["x-walle-redacted"],
+        "filter,gave_up.recent_keys"
+    );
 
     let row = app
         .audit_rows()
@@ -382,4 +397,142 @@ async fn filter_shown_only_with_data_read() {
         .unwrap();
     assert_eq!(row.params["tables"], serde_json::json!(["public.orders"]));
     assert_eq!(row.params["filter"], "email = 'ada@example.com'");
+}
+
+#[tokio::test]
+async fn start_with_key_round_trips() {
+    let app = app().await;
+    let reply = app
+        .post(
+            OPERATOR,
+            START,
+            r#"{"source":"main","tables":["public.events"],"key":["tenant","seq"]}"#,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    let created = &reply.body[0];
+    assert_eq!(created["key"], serde_json::json!(["tenant", "seq"]));
+    // Resolved by the reader once it starts.
+    assert!(created["key_source"].is_null(), "{}", reply.body);
+    assert!(created["key_columns"].is_null(), "{}", reply.body);
+    let id = created["id"].as_str().unwrap().to_owned();
+    let stored = app.backfills.get(&id).await.unwrap().unwrap();
+    assert_eq!(stored.key, Some(vec!["tenant".into(), "seq".into()]));
+
+    let mut plan = one_range();
+    plan.key_source = walle_core::backfill::KeySource::Declared;
+    plan.key_columns = vec!["tenant".into(), "seq".into()];
+    app.backfills.start(&id, None, plan).await.unwrap();
+    let reply = app.get(OPERATOR, &format!("{START}/{id}")).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["key_source"], "declared");
+    assert_eq!(
+        reply.body["key_columns"],
+        serde_json::json!(["tenant", "seq"])
+    );
+
+    // Audited with the key.
+    let rows = app.audit_rows().await;
+    assert_eq!(rows[0].params["key"], serde_json::json!(["tenant", "seq"]));
+
+    // Without a key: null, resolved from the table.
+    let reply = app
+        .post(
+            OPERATOR,
+            START,
+            r#"{"source":"main","tables":["public.t"]}"#,
+        )
+        .await;
+    assert!(reply.body[0]["key"].is_null(), "{}", reply.body);
+}
+
+#[tokio::test]
+async fn start_rejects_a_bad_key_400() {
+    let app = app().await;
+    for key in ["[]", r#"["a",""]"#, r#"["a","a"]"#] {
+        let body = format!(r#"{{"source":"main","tables":["public.t"],"key":{key}}}"#);
+        let reply = app.post(OPERATOR, START, &body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{key}: {}",
+            reply.body
+        );
+        assert!(
+            reply.body["detail"].as_str().unwrap().contains("key"),
+            "{key}: {}",
+            reply.body
+        );
+    }
+    assert!(app.backfills.list(None, &[]).await.unwrap().is_empty());
+}
+
+/// The count of given-up follow-up keys is always shown; the keys are row data, so they need
+/// `data:read`, like the filter.
+#[tokio::test]
+async fn view_shows_gave_up_and_hides_keys_without_data_read() {
+    use walle_core::backfill::ChunkDone;
+
+    let app = app().await;
+    app.post(
+        OPERATOR,
+        START,
+        r#"{"source":"main","tables":["public.orders"]}"#,
+    )
+    .await;
+    // Nothing given up yet.
+    let fresh = app.get(DATA_VIEWER, "/api/v1/backfills/bf-1").await;
+    assert_eq!(
+        fresh.body["gave_up"],
+        serde_json::json!({"count": 0, "recent_keys": []})
+    );
+
+    app.backfills
+        .start("bf-1", Some(10), one_range())
+        .await
+        .unwrap();
+    app.backfills
+        .chunk_done(
+            "bf-1",
+            0,
+            ChunkDone {
+                cursor: None,
+                rows: 0,
+                evicted: 0,
+                last: false,
+                requeue: Vec::new(),
+                settled: Vec::new(),
+                gave_up: 2,
+                gave_up_keys: vec![vec![Some("7".into())], vec![Some("ada".into()), None]],
+            },
+        )
+        .await
+        .unwrap();
+
+    for path in [START, "/api/v1/backfills/bf-1"] {
+        let shown = app.get(DATA_VIEWER, path).await;
+        let view = if shown.body.is_array() {
+            &shown.body[0]
+        } else {
+            &shown.body
+        };
+        assert_eq!(
+            view["gave_up"],
+            serde_json::json!({"count": 2, "recent_keys": [["7"], ["ada", null]]}),
+            "{path}"
+        );
+
+        let redacted = app.get(VIEWER, path).await;
+        let view = if redacted.body.is_array() {
+            &redacted.body[0]
+        } else {
+            &redacted.body
+        };
+        assert_eq!(view["gave_up"], serde_json::json!({"count": 2}), "{path}");
+        assert!(!redacted.body.to_string().contains("ada"), "{path}");
+        assert_eq!(
+            redacted.headers["x-walle-redacted"], "filter,gave_up.recent_keys",
+            "{path}"
+        );
+    }
 }

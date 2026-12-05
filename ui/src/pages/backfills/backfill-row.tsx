@@ -15,6 +15,25 @@ import { useToast } from "../../components/ui/toast";
 
 type BackfillView = components["schemas"]["BackfillView"];
 type BackfillState = components["schemas"]["BackfillState"];
+type KeySource = components["schemas"]["KeySource"];
+
+const KEY_SOURCE: Record<KeySource, string> = {
+  primary_key: "primary key",
+  replica_identity: "replica identity index",
+  declared: "declared",
+  ctid: "ctid",
+};
+
+/** Where the key the table is read in comes from, with its columns once resolved. */
+function keyText(b: BackfillView): string | null {
+  if (b.key_source) {
+    const columns = b.key_columns?.length
+      ? ` (${b.key_columns.join(", ")})`
+      : "";
+    return `${KEY_SOURCE[b.key_source]}${columns}`;
+  }
+  return b.key?.length ? `declared (${b.key.join(", ")})` : null;
+}
 
 const STATE_STATUS: Record<BackfillState, Status> = {
   pending: "paused",
@@ -67,7 +86,46 @@ function Progress({ b }: { b: BackfillView }) {
         {formatNumber(b.chunks)} chunks
         {b.evicted > 0 ? `, ${formatNumber(b.evicted)} evicted` : ""}
       </span>
+      <GaveUp b={b} />
     </div>
+  );
+}
+
+/** A key as `(a, b)`: one entry per key column, `NULL` for a NULL. */
+function keyLabel(key: (string | null)[]): string {
+  return `(${key.map((part) => part ?? "NULL").join(", ")})`;
+}
+
+/**
+ * Follow-up keys the reader gave up on (evicted by partial updates three times). The count is
+ * always shown; the keys, which are row data, only come with `data:read`.
+ */
+function GaveUp({ b }: { b: BackfillView }) {
+  const { count, recent_keys: keys } = b.gave_up;
+  if (count === 0) {
+    return null;
+  }
+  const label = `${formatNumber(count)} gave up`;
+  if (!keys || keys.length === 0) {
+    return <span className="text-lagging text-xs">{label}</span>;
+  }
+  return (
+    <details className="text-xs">
+      <summary className="text-lagging cursor-pointer">{label}</summary>
+      <p className="text-faint mt-1">
+        {keys.length < count
+          ? `Last ${formatNumber(keys.length)} of ${formatNumber(count)} keys`
+          : "Keys"}
+        , oldest first
+      </p>
+      <ul className="mt-1 max-h-40 overflow-y-auto font-mono">
+        {keys.map((key, i) => (
+          // The list is append-only text, so the index is its identity.
+          // biome-ignore lint/suspicious/noArrayIndexKey: keys can repeat after a restart
+          <li key={`${i}-${keyLabel(key)}`}>{keyLabel(key)}</li>
+        ))}
+      </ul>
+    </details>
   );
 }
 
@@ -151,7 +209,17 @@ export function BackfillRow({ backfill: b }: { backfill: BackfillView }) {
         ) : null}
       </Td>
       <Td label="Table">
-        <span className="font-mono">{`${b.namespace}.${b.table}`}</span>
+        <div className="flex flex-col gap-1">
+          <span className="font-mono">{`${b.namespace}.${b.table}`}</span>
+          {keyText(b) ? (
+            <span
+              className="text-faint text-xs"
+              title="Key the table is read in"
+            >
+              {keyText(b)}
+            </span>
+          ) : null}
+        </div>
       </Td>
       <Td label="State">
         <div className="flex flex-col gap-1">

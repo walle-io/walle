@@ -229,8 +229,9 @@ Without `data:read`, DLQ reads leave out `last_error`, `key` and `change` and na
 out in the `x-walle-redacted` response header (`last_error,key,change`; `key` for tombstones).
 `error_kind` (`retryable`, `fatal`, `transform`, or `unknown` for entries that never failed or
 predate this release) and `error_status` (the sink's status, such as the webhook's HTTP status)
-are always shown, so a viewer can still triage. Backfill responses leave out `filter` the same
-way (`x-walle-redacted: filter`); the audit log, which only admins read, keeps it. `GET /api/v1/me` shows the caller's role and
+are always shown, so a viewer can still triage. Backfill responses leave out `filter` and the given-up keys
+(`gave_up.recent_keys`, row data; the count stays) the same way
+(`x-walle-redacted: filter,gave_up.recent_keys`); the audit log, which only admins read, keeps it. `GET /api/v1/me` shows the caller's role and
 permissions.
 
 ## Endpoints

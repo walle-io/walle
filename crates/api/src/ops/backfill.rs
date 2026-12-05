@@ -46,6 +46,9 @@ pub struct StartRequest {
     pub filter: Option<String>,
     /// Deliver only to these pipelines of the source; empty is every pipeline.
     pub pipelines: Vec<String>,
+    /// Key columns to read the tables in, in order (checked by the reader); `None` resolves the
+    /// primary key, else the replica identity index.
+    pub key: Option<Vec<String>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -60,6 +63,8 @@ pub enum OpError {
     DuplicateTable(String),
     #[error("give at least one table")]
     NoTables,
+    #[error("key: {0}")]
+    BadKey(String),
 }
 
 /// A store failure while creating the backfills of a start. Those before it exist: `create` is
@@ -100,6 +105,9 @@ pub fn plan_start(sources: &[SourceInfo], req: &StartRequest) -> Result<Vec<NewB
         }
         parsed.push((namespace, name));
     }
+    if let Some(key) = &req.key {
+        check_key(key)?;
+    }
     let pipelines = (!req.pipelines.is_empty()).then(|| req.pipelines.clone());
     Ok(parsed
         .into_iter()
@@ -110,8 +118,27 @@ pub fn plan_start(sources: &[SourceInfo], req: &StartRequest) -> Result<Vec<NewB
             filter: req.filter.clone(),
             pipelines: pipelines.clone(),
             initial: None,
+            key: req.key.clone(),
+            parallelism: None,
         })
         .collect())
+}
+
+/// A declared key names at least one column, none empty or twice. Whether a unique index has
+/// them is the reader's to check, against the source.
+fn check_key(key: &[String]) -> Result<(), OpError> {
+    if key.is_empty() {
+        return Err(OpError::BadKey("name at least one column".into()));
+    }
+    for (i, column) in key.iter().enumerate() {
+        if column.is_empty() {
+            return Err(OpError::BadKey("a column name is empty".into()));
+        }
+        if key[..i].contains(column) {
+            return Err(OpError::BadKey(format!("column {column:?} is given twice")));
+        }
+    }
+    Ok(())
 }
 
 /// Creates `plan` in order; the first failure stops it, and [`StartError`] names the ones

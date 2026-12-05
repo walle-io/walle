@@ -11,7 +11,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use walle_api::ops::backfill as ops;
 use walle_core::SourceId;
-use walle_core::backfill::{Backfill, BackfillError, BackfillState, BackfillStore};
+use walle_core::backfill::{Backfill, BackfillError, BackfillState, BackfillStore, KeySource};
 use walle_log_sql::PgBackfills;
 
 use crate::config::Config;
@@ -23,6 +23,7 @@ pub struct BackfillArgs {
     pub action: BackfillAction,
 }
 
+/// A backfill action.
 #[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum BackfillAction {
     /// Copy tables of a source to its pipelines as `read` changes: one backfill per table.
@@ -30,8 +31,9 @@ pub enum BackfillAction {
         /// Id of the source (as in the config).
         #[arg(long)]
         source: String,
-        /// Table to copy, as `schema.table`; repeatable. It must be published and have a primary
-        /// key, or its backfill fails with the reason.
+        /// Table to copy, as `schema.table`; repeatable. It must be published and have a key (its
+        /// primary key, its replica identity index, or `--key`), or its backfill fails with the
+        /// reason.
         #[arg(long, num_args = 1.., required = true)]
         table: Vec<String>,
         /// SQL boolean expression restricting the copied rows (checked by the reader).
@@ -40,6 +42,11 @@ pub enum BackfillAction {
         /// Deliver only to this pipeline (of the source); repeatable. Default: every pipeline.
         #[arg(long, num_args = 1..)]
         pipeline: Vec<String>,
+        /// Key columns to read the tables in, comma-separated and in order (`--key a,b`): exactly
+        /// the key columns of a valid, non-partial, non-expression, non-deferrable unique btree
+        /// index over NOT NULL columns. Default: the primary key, else the replica identity index.
+        #[arg(long, value_delimiter = ',')]
+        key: Option<Vec<String>>,
     },
     /// Show backfills, in id order.
     List {
@@ -139,35 +146,16 @@ pub async fn run_backfill(
             table,
             filter,
             pipeline,
+            key,
         } => {
-            // All inputs are checked before the first backfill is created.
-            let plan = ops::plan_start(
-                sources,
-                &ops::StartRequest {
-                    source,
-                    tables: table,
-                    filter,
-                    pipelines: pipeline,
-                },
-            )?;
-            let (created, failure) = match ops::start(store, plan).await {
-                Ok(created) => (created, None),
-                Err(failed) => (failed.created, Some(failed.error)),
+            let request = ops::StartRequest {
+                source,
+                tables: table,
+                filter,
+                pipelines: pipeline,
+                key,
             };
-            // The backfills created before a store failure are printed, then the error returned.
-            for created in created {
-                writeln!(
-                    out,
-                    "{}\t{}.{}\t{}",
-                    created.id,
-                    created.namespace,
-                    created.table,
-                    state_name(created.state)
-                )?;
-            }
-            if let Some(error) = failure {
-                return Err(error.into());
-            }
+            start(store, sources, &request, out).await?;
         }
         BackfillAction::List {
             source,
@@ -219,6 +207,36 @@ pub async fn run_backfill(
     Ok(())
 }
 
+/// Creates one backfill per table of `request` and prints each.
+async fn start(
+    store: &dyn BackfillStore,
+    sources: &[SourceInfo],
+    request: &ops::StartRequest,
+    out: &mut dyn Write,
+) -> Result<(), BackfillCliError> {
+    // All inputs are checked before the first backfill is created.
+    let plan = ops::plan_start(sources, request)?;
+    let (created, failure) = match ops::start(store, plan).await {
+        Ok(created) => (created, None),
+        Err(failed) => (failed.created, Some(failed.error)),
+    };
+    // The backfills created before a store failure are printed, then the error returned.
+    for created in created {
+        writeln!(
+            out,
+            "{}\t{}.{}\t{}",
+            created.id,
+            created.namespace,
+            created.table,
+            state_name(created.state)
+        )?;
+    }
+    match failure {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
+    }
+}
+
 fn state_name(state: BackfillState) -> &'static str {
     match state {
         BackfillState::Pending => "pending",
@@ -245,6 +263,17 @@ fn rfc3339(micros: i64) -> String {
     humantime::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_micros(micros)).to_string()
 }
 
+/// The key a backfill reads in: `primary_key (id)`, or the declared columns before the reader
+/// resolved them, or `unresolved`.
+fn key_text(b: &Backfill) -> String {
+    match (&b.key_source, &b.key_columns, &b.key) {
+        (Some(source), Some(columns), _) => format!("{} ({})", source.as_str(), columns.join(", ")),
+        (_, _, Some(declared)) => format!("declared ({}), not resolved yet", declared.join(", ")),
+        (Some(source), None, None) => source.as_str().to_owned(),
+        (None, _, None) => "unresolved".to_owned(),
+    }
+}
+
 fn describe(b: &Backfill) -> String {
     let mut s = String::new();
     let mut line = |key: &str, value: String| {
@@ -262,9 +291,11 @@ fn describe(b: &Backfill) -> String {
             .map_or_else(|| "all".to_owned(), |p| p.join(", ")),
     );
     line("initial", b.initial.clone().unwrap_or_else(|| "no".into()));
+    line("key", key_text(b));
     line("rows", b.rows.to_string());
     line("chunks", b.chunks.to_string());
     line("evicted", b.evicted.to_string());
+    line("gave up", b.gave_up.to_string());
     line(
         "estimated_rows",
         b.estimated_rows
@@ -283,6 +314,22 @@ fn describe(b: &Backfill) -> String {
     if let Some(error) = &b.error {
         line("error", error.clone());
     }
+    if !b.gave_up_keys.is_empty() {
+        let shown = b.gave_up_keys.len() as u64;
+        let heading = if shown < b.gave_up {
+            format!("gave up keys (last {shown} of {})", b.gave_up)
+        } else {
+            "gave up keys".to_owned()
+        };
+        let _ = writeln!(s, "{heading}:");
+        for key in &b.gave_up_keys {
+            let parts: Vec<&str> = key.iter().map(|c| c.as_deref().unwrap_or("NULL")).collect();
+            let _ = writeln!(s, "  ({})", parts.join(", "));
+        }
+    }
+    let mut line = |key: &str, value: String| {
+        let _ = writeln!(s, "{key}: {value}");
+    };
     line("created", rfc3339(b.created_at));
     line("updated", rfc3339(b.updated_at));
     if let Some(finished) = b.finished_at {
@@ -301,10 +348,14 @@ fn to_json(b: &Backfill) -> serde_json::Value {
         "pipelines": b.pipelines,
         "initial": b.initial,
         "state": state_name(b.state),
+        "key": b.key,
+        "key_source": b.key_source.map(KeySource::as_str),
+        "key_columns": b.key_columns,
         "cursor": b.cursor,
         "rows": b.rows,
         "chunks": b.chunks,
         "evicted": b.evicted,
+        "gave_up": {"count": b.gave_up, "recent_keys": b.gave_up_keys},
         "estimated_rows": b.estimated_rows,
         "progress_percent": progress_percent(b),
         "error": b.error,
@@ -317,7 +368,7 @@ fn to_json(b: &Backfill) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use walle_core::backfill::{self as ops_new, ChunkDone};
+    use walle_core::backfill::{self as ops_new, ChunkDone, KeySource, RangeSpec, StartPlan};
     use walle_testkit::MemoryBackfills;
 
     fn sources() -> Vec<SourceInfo> {
@@ -339,6 +390,7 @@ mod tests {
             table: tables.iter().map(|t| (*t).to_owned()).collect(),
             filter: None,
             pipeline: Vec::new(),
+            key: None,
         }
     }
 
@@ -367,6 +419,7 @@ mod tests {
                 table: vec!["public.orders".into(), "sales.items".into()],
                 filter: Some("id > 5".into()),
                 pipeline: vec!["p2".into()],
+                key: Some(vec!["id".into()]),
             },
         )
         .await;
@@ -382,6 +435,7 @@ mod tests {
         assert_eq!(all[1].pipelines, Some(vec!["p2".to_owned()]));
         assert_eq!(all[1].initial, None);
         assert_eq!(all[1].source_id, SourceId::from("pg"));
+        assert_eq!(all[1].key, Some(vec!["id".to_owned()]));
     }
 
     #[tokio::test]
@@ -399,6 +453,7 @@ mod tests {
             table: vec!["public.t".into()],
             filter: None,
             pipeline: Vec::new(),
+            key: None,
         };
         assert!(matches!(
             fails(&store, action).await,
@@ -417,6 +472,7 @@ mod tests {
                 table: vec!["public.t".into()],
                 filter: None,
                 pipeline: vec!["p1".into(), bad.into()],
+                key: None,
             };
             assert!(matches!(
                 fails(&store, action).await,
@@ -447,15 +503,30 @@ mod tests {
     async fn status_prints_progress() {
         let store = MemoryBackfills::new();
         run(&store, start(&["public.orders"])).await;
-        store.start("bf-1", Some(200)).await.unwrap();
+        let plan = StartPlan {
+            key_source: KeySource::PrimaryKey,
+            key_columns: Vec::new(),
+            ranges: vec![RangeSpec {
+                no: 0,
+                lo: None,
+                hi: None,
+            }],
+            filenode: None,
+        };
+        store.start("bf-1", Some(200), plan).await.unwrap();
         store
             .chunk_done(
                 "bf-1",
+                0,
                 ChunkDone {
-                    cursor: vec![Some("50".into())],
+                    cursor: Some(vec![Some("50".into())]),
                     rows: 50,
                     evicted: 3,
                     last: false,
+                    requeue: Vec::new(),
+                    settled: Vec::new(),
+                    gave_up: 0,
+                    gave_up_keys: Vec::new(),
                 },
             )
             .await
@@ -476,6 +547,7 @@ mod tests {
             "rows: 50\n",
             "chunks: 1\n",
             "evicted: 3\n",
+            "gave up: 0\n",
             "estimated_rows: 200\n",
             "progress: 25.0%\n",
             "cursor: [\"50\"]\n",
@@ -485,6 +557,7 @@ mod tests {
         }
         assert!(!out.contains("error:"), "{out}");
         assert!(!out.contains("finished:"), "{out}");
+        assert!(!out.contains("gave up keys"), "{out}");
 
         let json = run(
             &store,
@@ -497,6 +570,72 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["progress_percent"], 25.0);
         assert_eq!(v["state"], "running");
+        assert_eq!(
+            v["gave_up"],
+            serde_json::json!({"count": 0, "recent_keys": []})
+        );
+    }
+
+    #[tokio::test]
+    async fn status_lists_the_given_up_keys_and_notes_truncation() {
+        let store = MemoryBackfills::new();
+        run(&store, start(&["public.orders"])).await;
+        let plan = StartPlan {
+            key_source: KeySource::PrimaryKey,
+            key_columns: Vec::new(),
+            ranges: vec![RangeSpec {
+                no: 0,
+                lo: None,
+                hi: None,
+            }],
+            filenode: None,
+        };
+        store.start("bf-1", Some(200), plan).await.unwrap();
+        let chunk = |keys: Vec<Vec<Option<String>>>| ChunkDone {
+            cursor: None,
+            rows: 0,
+            evicted: 0,
+            last: false,
+            requeue: Vec::new(),
+            settled: Vec::new(),
+            gave_up: keys.len() as u64,
+            gave_up_keys: keys,
+        };
+        store
+            .chunk_done(
+                "bf-1",
+                0,
+                chunk(vec![vec![Some("7".into())], vec![Some("ada".into()), None]]),
+            )
+            .await
+            .unwrap();
+        let status = |json| BackfillAction::Status {
+            id: "bf-1".into(),
+            json,
+        };
+        let out = run(&store, status(false)).await;
+        assert!(out.contains("gave up: 2\n"), "{out}");
+        assert!(
+            out.contains("gave up keys:\n  (7)\n  (ada, NULL)\n"),
+            "{out}"
+        );
+
+        // 120 more: the list holds the last 100 and says so.
+        let many: Vec<_> = (0..120).map(|i| vec![Some(format!("k{i}"))]).collect();
+        store.chunk_done("bf-1", 0, chunk(many)).await.unwrap();
+        let out = run(&store, status(false)).await;
+        assert!(out.contains("gave up: 122\n"), "{out}");
+        assert!(out.contains("gave up keys (last 100 of 122):\n"), "{out}");
+        assert!(
+            out.ends_with("  (k119)\n") || out.contains("  (k119)\n"),
+            "{out}"
+        );
+        assert!(!out.contains("(ada, NULL)"), "{out}");
+
+        let v: serde_json::Value = serde_json::from_str(&run(&store, status(true)).await).unwrap();
+        assert_eq!(v["gave_up"]["count"], 122);
+        assert_eq!(v["gave_up"]["recent_keys"].as_array().unwrap().len(), 100);
+        assert_eq!(v["gave_up"]["recent_keys"][99], serde_json::json!(["k119"]));
     }
 
     #[tokio::test]
@@ -642,11 +781,36 @@ mod tests {
         ) -> Result<Vec<Backfill>, BackfillError> {
             self.inner.list(source, states).await
         }
-        async fn start(&self, id: &str, e: Option<u64>) -> Result<Backfill, BackfillError> {
-            self.inner.start(id, e).await
+        async fn start(
+            &self,
+            id: &str,
+            e: Option<u64>,
+            plan: StartPlan,
+        ) -> Result<Backfill, BackfillError> {
+            self.inner.start(id, e, plan).await
         }
-        async fn chunk_done(&self, id: &str, d: ChunkDone) -> Result<Backfill, BackfillError> {
-            self.inner.chunk_done(id, d).await
+        async fn chunk_done(
+            &self,
+            id: &str,
+            range: u32,
+            d: ChunkDone,
+        ) -> Result<Backfill, BackfillError> {
+            self.inner.chunk_done(id, range, d).await
+        }
+        async fn restart_ranges(
+            &self,
+            id: &str,
+            filenode: Option<u64>,
+        ) -> Result<Backfill, BackfillError> {
+            self.inner.restart_ranges(id, filenode).await
+        }
+        async fn record_key(
+            &self,
+            id: &str,
+            key_source: walle_core::backfill::KeySource,
+            key_columns: Vec<String>,
+        ) -> Result<Backfill, BackfillError> {
+            self.inner.record_key(id, key_source, key_columns).await
         }
         async fn note_error(&self, id: &str, e: &str) -> Result<Backfill, BackfillError> {
             self.inner.note_error(id, e).await

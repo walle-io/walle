@@ -73,7 +73,8 @@ How this source's backfills are paced. Omitted: all defaults.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `sources[].backfill.chunk_size` | integer | `5000` | Rows per chunk (1 to 1,000,000). |
+| `sources[].backfill.chunk_bytes` | string or integer | `8MiB` | Bytes a chunk aims at (64KiB to 1GiB): the next chunk's rows are this many bytes at the size of the rows read so far, so wide rows read fewer, and a chunk stops after the row that reaches it. A byte size, e.g. `8MiB`. |
+| `sources[].backfill.chunk_size` | integer | `5000` | Most rows per chunk (1 to 1,000,000). The row limit starts at 100 and follows `chunk_bytes`, up to this cap. |
 | `sources[].backfill.max_pending_chunks` | integer | `2` | Chunks of one table between read and durable (1 to 16). |
 | `sources[].backfill.max_rows_per_second` | integer or null | `null` | Rows read per second across the source's tables (at least 1). `null`: unlimited. |
 | `sources[].backfill.max_tables` | integer | `2` | Tables copied at once (1 to 64). |

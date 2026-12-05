@@ -13,12 +13,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use walle_core::backfill::{BackfillState, BackfillStore, KeySource};
 use walle_core::log::{
     ConsumerGroup, ConsumerLease, LogError, LogNamespaces, LogStore, Offset, OffsetRange,
     WriterLease,
 };
 use walle_core::{Change, Origin, SourceId};
-use walle_log_sql::PgLog;
+use walle_log_sql::{PgBackfills, PgLog};
 use walle_testkit::change;
 use walle_testkit::pg::PgContainer;
 
@@ -538,4 +539,41 @@ async fn old_rows_adopt_on_first_claim() {
         ),
         "{refused}"
     );
+}
+
+/// Migration 0018 moves a running backfill's cursor into range 0: it resumes where it was, and
+/// its key columns stay unset (resolved again at the next chunk, as 4a did).
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn backfill_cursor_moves_to_range_zero() {
+    let up = Upgraded::start().await;
+    let old: Option<sqlx::types::Json<Vec<Option<String>>>> =
+        sqlx::query_scalar("SELECT cursor FROM walle.backfills WHERE id = 'bf-1'")
+            .fetch_one(&up.admin)
+            .await
+            .expect("read the legacy cursor");
+    let old = old.expect("the killed backfill had a cursor").0;
+
+    let store = PgBackfills::from_pool(up.log.read_pool().clone())
+        .await
+        .expect("backfills on the migrated system DB");
+    let got = store
+        .get("bf-1")
+        .await
+        .expect("get")
+        .expect("the killed backfill survived");
+    assert_eq!(got.state, BackfillState::Running);
+    assert_eq!(got.ranges.len(), 1, "{:?}", got.ranges);
+    assert_eq!(got.ranges[0].spec.no, 0);
+    assert_eq!(got.ranges[0].cursor, Some(old.clone()));
+    assert!(!got.ranges[0].exhausted && got.ranges[0].followups.is_empty());
+    assert_eq!(
+        (got.ranges[0].rows, got.ranges[0].chunks),
+        (got.rows, got.chunks)
+    );
+    assert_eq!(got.cursor, Some(old));
+    assert_eq!(got.key_source, Some(KeySource::PrimaryKey));
+    assert_eq!(got.key_columns, None);
+    assert_eq!(got.key, None);
+    assert_eq!(got.gave_up, 0);
 }

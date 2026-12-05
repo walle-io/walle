@@ -18,6 +18,19 @@ pub const LATENCY_BOUNDARIES: [f64; 29] = [
 /// Boundaries of the events-per-batch histogram.
 pub const BATCH_EVENT_BOUNDARIES: [f64; 6] = [1.0, 10.0, 100.0, 1_000.0, 10_000.0, 100_000.0];
 
+/// 16 KiB to 1 GiB: a bucket below and above what `backfill.chunk_bytes` allows.
+pub const CHUNK_BYTES_BOUNDARIES: [f64; 9] = [
+    16_384.0,
+    65_536.0,
+    262_144.0,
+    1_048_576.0,
+    4_194_304.0,
+    16_777_216.0,
+    67_108_864.0,
+    268_435_456.0,
+    1_073_741_824.0,
+];
+
 fn counter(meter: &Meter, name: &'static str, description: &'static str) -> Counter<u64> {
     meter
         .u64_counter(name)
@@ -130,10 +143,11 @@ impl SourceMetrics {
     }
 }
 
-/// Backfill side. Attributes: `source` on all; `table` on `rows`, `chunks`, `evicted` and
-/// `estimated_rows`; `outcome` (`emitted`, `abandoned`, `failed`) on `chunks`, with `reason`
-/// (`lingering`, `history_gap`, `schema_mismatch`) on abandoned chunks; `phase` (`select`, `wait`,
-/// `emit`) on `chunk_duration`.
+/// Backfill side. Attributes: `source` on all; `table` on `rows`, `chunks`, `evicted`,
+/// `followups` and `estimated_rows`; `source` only on `chunk_bytes`; `outcome` (`emitted`, `abandoned`, `failed`) on `chunks`,
+/// with `reason` (`lingering`, `history_gap`, `schema_mismatch`) on abandoned chunks; `outcome`
+/// (`queued`, `emitted`, `absent`, `requeued`, `gave_up`) on `followups`; `phase` (`select`,
+/// `wait`, `emit`) on `chunk_duration`.
 #[derive(Clone, Debug)]
 pub struct BackfillMetrics {
     /// Rows dispatched (after eviction) and durable.
@@ -141,8 +155,12 @@ pub struct BackfillMetrics {
     pub chunks: Counter<u64>,
     /// Chunk rows dropped because the stream had a newer change.
     pub evicted: Counter<u64>,
+    /// Keys read again because a partial update evicted them, by outcome.
+    pub followups: Counter<u64>,
     /// Time per chunk phase; `wait` is the wait for the stream frontier.
     pub chunk_duration: Histogram<f64>,
+    /// Bytes per chunk read: the received text of its replicated columns.
+    pub chunk_bytes: Histogram<f64>,
     /// Running backfills in this reader.
     pub active: Gauge<i64>,
     /// `pg_class.reltuples` of the table when its backfill started.
@@ -169,11 +187,24 @@ impl BackfillMetrics {
                     "Backfill chunk rows dropped because the stream had a newer change",
                 )
                 .build(),
+            followups: meter
+                .u64_counter("walle.backfill.followups")
+                .with_unit("{row}")
+                .with_description(
+                    "Backfill keys read again after a partial update evicted them, by outcome",
+                )
+                .build(),
             chunk_duration: seconds(
                 meter,
                 "walle.backfill.chunk.duration",
                 "Time per backfill chunk phase",
             ),
+            chunk_bytes: meter
+                .f64_histogram("walle.backfill.chunk.bytes")
+                .with_unit("By")
+                .with_description("Bytes per backfill chunk read")
+                .with_boundaries(CHUNK_BYTES_BOUNDARIES.to_vec())
+                .build(),
             active: meter
                 .i64_gauge("walle.backfill.active")
                 .with_unit("{backfill}")
