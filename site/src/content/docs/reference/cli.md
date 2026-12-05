@@ -569,7 +569,7 @@ Usage: walle backfill [OPTIONS] <COMMAND>
 Commands:
   start   Copy tables of a source to its pipelines as `read` changes: one backfill per table
   list    Show backfills, in id order
-  status  Show one backfill with its progress
+  status  Show one backfill with its progress: its key ranges when it has more than one, and the throttle of its source's backfill reads
   cancel  Stop a pending or running backfill. Rows already copied stay delivered
   help    Print this message or the help of the given subcommand(s)
 
@@ -647,6 +647,9 @@ Options:
       --key <KEY>
           Key columns to read the tables in, comma-separated and in order (`--key a,b`): exactly the key columns of a valid, non-partial, non-expression, non-deferrable unique btree index over NOT NULL columns. Default: the primary key, else the replica identity index
 
+      --parallelism <PARALLELISM>
+          Key ranges to read each table in at once (1 to 64); default: the source's `backfill.parallelism`. Above the source's `backfill.max_connections` is accepted: reads are capped by the connection permits, so extra ranges wait for one
+
   -h, --help
           Print help (see a summary with '-h')
 ```
@@ -700,10 +703,10 @@ Options:
 
 ## `walle backfill status`
 
-Show one backfill with its progress
+Show one backfill with its progress: its key ranges when it has more than one, and the throttle of its source's backfill reads
 
 ```text
-Show one backfill with its progress
+Show one backfill with its progress: its key ranges when it has more than one, and the throttle of its source's backfill reads
 
 Usage: walle backfill status [OPTIONS] <ID>
 

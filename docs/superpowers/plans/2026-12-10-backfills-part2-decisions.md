@@ -299,3 +299,25 @@ report are in `.superpowers/sdd/2026-12-10-backfills-part2/`. Nothing was pushed
   checked against the column's (documented as a limitation), partitioned tables' `relreplident`, folding the e2e order
   checkers, and A7's remaining review minors. The `gave_up` surface, the WARN ordering, `record_key`'s `updated_at` and
   publication column lists without the identity are done (A7 and the fix wave).
+
+## Execution record (Part B)
+
+Part B (4c) runs on branch `claude/plan-4c-backfills`; the ledger (`progress.md`), briefs and reports are in
+`.superpowers/sdd/2026-12-10-backfills-part2/`.
+
+### Rulings
+
+- **D14 dropped by the owner (2026-12-05): identical-row collapse and the stale-leader page skip; keyless FULL tables
+  refused.** Task B6 built `ctid` page ranges (8d79914); the review and a coordinator check found two loss paths:
+  identical rows of a keyless FULL table share one group key, so an invisible change of one copy evicts every copy from
+  a chunk (across ranges too) and the survivors are never delivered; and a stale leader's unfenced `chunk_done` landing
+  after another leader's `restart_ranges` could carry old-file page numbers, skipping pages or marking a range
+  exhausted. Reverted: a FULL table without a primary key, replica identity index or declared key is refused as before
+  B6 (manual start and initial snapshot end `failed` naming `--key` and `REPLICA IDENTITY USING INDEX`).
+  `KeySource::Ctid`, `BackfillStore::restart_ranges`, `StartPlan.filenode` and `RangeState.filenode` were removed; the
+  merged migration 0018's `walle.backfill_ranges.filenode` column stays, unused (always NULL).
+- **R11 (D15): etl already delivers full images under FULL; pinned by a test.** B6 Step 1 found that Postgres logs the
+  flattened old tuple under FULL and etl (bb1eec6, `parse_event_from_update_message`) fills the new tuple's unchanged
+  TOAST fields from it: the update arrives with every column and `changed_cols` unset. walle adds no fill and no
+  `fill_unchanged_toast` option (it cannot tell which values etl filled). `full_identity_update_delivers_unchanged_toast`
+  (`crates/sources/postgres/tests/backfill_manager.rs`) pins it.

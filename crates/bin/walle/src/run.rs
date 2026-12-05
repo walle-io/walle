@@ -43,8 +43,8 @@ use walle_log_sql::{
     PgParking, PgSchemaRegistry, PgSessions,
 };
 use walle_source_postgres::{
-    InitialSnapshot, MemoryBackpressure, PostgresSource, PostgresSourceConfig, SlotStatsHandle,
-    TakeoverPolicy,
+    InitialSnapshot, MemoryBackpressure, PostgresSource, PostgresSourceConfig, RetentionBacklog,
+    SlotStatsHandle, TakeoverPolicy,
 };
 use walle_telemetry::{
     ClusterMetrics, LogMetrics, MeteredLog, SourceMetrics, Telemetry, WorkerMetrics,
@@ -552,6 +552,16 @@ async fn run_unmasked(
             )
             .with_metrics(source_metrics.clone())
             .with_backfills(Arc::clone(backfills), source.backfill_config())
+            // The throttle pauses the source's backfill reads while it is blocked, and slows
+            // them down as its backlog nears its `block` limits.
+            .with_backfill_throttle(
+                append_gate.for_source(&SourceId(id.clone())),
+                Some(Arc::new(RetentionBacklog::new(
+                    Arc::clone(&retention),
+                    crate::janitor::limits(&config),
+                    config.pipeline_sources(),
+                ))),
+            )
             .with_initial_snapshots(initial_snapshots(&config, &source.id))
             .with_readiness(flag.clone());
             slot_targets.push(SlotTarget {

@@ -186,7 +186,38 @@ Migration `0018_backfill_ranges` stores each backfill's progress and the keys it
 Follow the stop-everything procedure under
 [System DB migrations](/walle/operations/migrations/#upgrading-to-a-new-version).
 
-- **API clients.** The backfill responses gain a `gave_up` field (`count`, `recent_keys`). Without
-  `data:read`, `recent_keys` is left out like `filter`, so the `x-walle-redacted` header of those
-  responses is now `filter,gave_up.recent_keys` (it was `filter`). A client that compares the
-  header's whole value should split it on commas instead.
+- **API clients.** The backfill responses gain a `gave_up` field (`count`, `recent_keys`), the
+  `parallelism`, `ranges` and `followups` fields, and the source status gains `backfill_throttle`
+  (see [Key ranges](/walle/operations/backfills/#key-ranges) and
+  [Throttling](/walle/operations/backfills/#throttling)). Without `data:read`, `recent_keys` and
+  the `lo` and `hi` bound of each range are left out like `filter`, so the `x-walle-redacted`
+  header of those responses is now `filter,gave_up.recent_keys,ranges.lo,ranges.hi` (it was
+  `filter`). A client that compares the header's whole value should split it on commas instead.
+
+## Upgrading to a version with backfill throttling (migration 0019)
+
+Migration `0019_backfill_throttle` adds the table `walle.backfill_throttle`, which holds one row per
+source: the throttle's state, its reasons and the reads it allows now (see
+[Throttling](/walle/operations/backfills/#throttling)). It is additive. Follow the
+stop-everything procedure under
+[System DB migrations](/walle/operations/migrations/#upgrading-to-a-new-version). Backfills
+in flight resume where they were; the source's status shows `backfill_throttle` as `null` until a
+reader leader of the new version records its state.
+
+- **Behaviour on the source.** With the defaults a backfill reads one key range at a time
+  (`parallelism: 1`), but the throttle is on, so it can slow a backfill down where it used to run
+  flat out, and `yield_to_ddl` cancels walle's own chunk read when a session waits on a lock it
+  holds. Walle's source sessions now set `client_connection_check_interval = 500ms` (see
+  [walle's source sessions](/walle/sources/postgres/#walles-source-sessions)). Set
+  `backfill.throttle.enabled: false` and `yield_to_ddl: false` to keep the old behaviour.
+- A `REPLICA IDENTITY FULL` table without a unique key is still refused (declare `--key`, or give
+  it a replica identity index).
+
+## Behaviour change: the initial snapshot no longer skips tables
+
+`initial_snapshot` used to create no backfill for a published table it could not copy (no primary
+key or replica identity index, changes that carry no key, a column list that leaves out the
+identity) and only logged a warning. It now creates a backfill for every published table, and an
+unusable one ends `failed` with the reason in `walle backfill status`, the API and the UI. After
+upgrading, a source that starts a new initial snapshot shows those tables as failed backfills
+instead of silently leaving them out. Snapshots already taken are not repeated.

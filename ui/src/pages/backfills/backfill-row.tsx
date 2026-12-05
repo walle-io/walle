@@ -1,4 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import { useCallback, useState } from "react";
 import { ApiProblem, api, unwrap } from "../../api/client";
 import type { components } from "../../api/schema.gen";
@@ -10,18 +11,18 @@ import { Button } from "../../components/ui/button";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import { formatAgo, formatNumber } from "../../components/ui/format";
 import { RoleGate } from "../../components/ui/role-gate";
-import { Td, Tr } from "../../components/ui/table";
+import { Table, TBody, Td, THead, Th, Tr } from "../../components/ui/table";
 import { useToast } from "../../components/ui/toast";
 
 type BackfillView = components["schemas"]["BackfillView"];
 type BackfillState = components["schemas"]["BackfillState"];
 type KeySource = components["schemas"]["KeySource"];
+type RangeView = components["schemas"]["RangeView"];
 
 const KEY_SOURCE: Record<KeySource, string> = {
   primary_key: "primary key",
   replica_identity: "replica identity index",
   declared: "declared",
-  ctid: "ctid",
 };
 
 /** Where the key the table is read in comes from, with its columns once resolved. */
@@ -86,7 +87,94 @@ function Progress({ b }: { b: BackfillView }) {
         {formatNumber(b.chunks)} chunks
         {b.evicted > 0 ? `, ${formatNumber(b.evicted)} evicted` : ""}
       </span>
+      {b.followups > 0 ? (
+        <span className="text-faint text-xs">
+          {formatNumber(b.followups)} pending follow-up
+          {b.followups === 1 ? "" : "s"}
+        </span>
+      ) : null}
       <GaveUp b={b} />
+    </div>
+  );
+}
+
+/** Where a range is: reading its key space, re-reading keys it could not settle, or done. */
+function rangeState(r: RangeView): string {
+  if (!r.exhausted) {
+    return "reading";
+  }
+  return r.followups > 0 ? "re-reading" : "done";
+}
+
+/** A range bound: its key text, `start` or `end` for an open end, `hidden` without `data:read`. */
+function Bound({
+  value,
+  open,
+}: {
+  value: string | null | undefined;
+  open: string;
+}) {
+  if (value === undefined) {
+    return <span className="text-faint">hidden</span>;
+  }
+  if (value === null) {
+    return <span className="text-faint">{open}</span>;
+  }
+  return <span className="font-mono">{value}</span>;
+}
+
+/** The key ranges a table is read in, each with its own progress. */
+function RangeTable({ b }: { b: BackfillView }) {
+  const hidden = b.ranges.some((r) => r.lo === undefined || r.hi === undefined);
+  return (
+    <div className="flex flex-col gap-2 py-1">
+      <Table aria-label={`${b.id} ranges`}>
+        <THead>
+          <Tr>
+            <Th>Range</Th>
+            <Th>From</Th>
+            <Th>To</Th>
+            <Th>State</Th>
+            <Th>Rows</Th>
+            <Th>Chunks</Th>
+            <Th>Evicted</Th>
+            <Th>Follow-ups</Th>
+            <Th>Gave up</Th>
+          </Tr>
+        </THead>
+        <TBody>
+          {b.ranges.map((r) => (
+            <Tr key={r.no}>
+              <Td label="Range">{r.no}</Td>
+              <Td label="From">
+                <Bound open="start" value={r.lo} />
+              </Td>
+              <Td label="To">
+                <Bound open="end" value={r.hi} />
+              </Td>
+              <Td label="State">{rangeState(r)}</Td>
+              <Td label="Rows" numeric>
+                {formatNumber(r.rows)}
+              </Td>
+              <Td label="Chunks" numeric>
+                {formatNumber(r.chunks)}
+              </Td>
+              <Td label="Evicted" numeric>
+                {formatNumber(r.evicted)}
+              </Td>
+              <Td label="Follow-ups" numeric>
+                {formatNumber(r.followups)}
+              </Td>
+              <Td label="Gave up" numeric>
+                {formatNumber(r.gave_up)}
+              </Td>
+            </Tr>
+          ))}
+        </TBody>
+      </Table>
+      {hidden ? (
+        <p className="text-faint text-xs">Range bounds need data:read.</p>
+      ) : null}
     </div>
   );
 }
@@ -194,69 +282,104 @@ function Cancel({ b }: { b: BackfillView }) {
   );
 }
 
-/** One backfill: table, state, progress, filter, receivers, times, and cancel while it can be. */
+/** The columns of the backfills table: the expansion of a row spans them all. */
+const COLUMNS = 9;
+
+/**
+ * One backfill: table, state, progress, filter, receivers, times, and cancel while it can be. A
+ * table read in several key ranges expands to a row of them.
+ */
 export function BackfillRow({ backfill: b }: { backfill: BackfillView }) {
   const active = b.state === "pending" || b.state === "running";
+  const [expanded, setExpanded] = useState(false);
+  const toggle = useCallback(() => setExpanded((open) => !open), []);
+  const several = b.ranges.length > 1;
+  const Chevron = expanded ? ChevronDown : ChevronRight;
   return (
-    <Tr>
-      <Td label="Backfill">
-        <span className="font-mono">{b.id}</span>
-        <span className="text-faint ml-2 text-xs">{b.source}</span>
-        {b.initial ? (
-          <span className="ml-2">
-            <Badge>initial snapshot</Badge>
-          </span>
-        ) : null}
-      </Td>
-      <Td label="Table">
-        <div className="flex flex-col gap-1">
-          <span className="font-mono">{`${b.namespace}.${b.table}`}</span>
-          {keyText(b) ? (
-            <span
-              className="text-faint text-xs"
-              title="Key the table is read in"
-            >
-              {keyText(b)}
-            </span>
+    <>
+      <Tr>
+        <Td label="Backfill">
+          <div className="flex items-center gap-1">
+            {several ? (
+              <button
+                aria-expanded={expanded}
+                aria-label={`${expanded ? "Hide" : "Show"} ranges of ${b.id}`}
+                className="hover:bg-hover inline-flex size-5 items-center justify-center rounded-sm"
+                onClick={toggle}
+                type="button"
+              >
+                <Chevron aria-hidden="true" className="size-3.5" />
+              </button>
+            ) : null}
+            <span className="font-mono">{b.id}</span>
+            <span className="text-faint ml-1 text-xs">{b.source}</span>
+            {b.initial ? (
+              <span className="ml-2">
+                <Badge>initial snapshot</Badge>
+              </span>
+            ) : null}
+          </div>
+          {several ? (
+            <span className="text-faint text-xs">{b.ranges.length} ranges</span>
           ) : null}
-        </div>
-      </Td>
-      <Td label="State">
-        <div className="flex flex-col gap-1">
-          <StatusBadge label={b.state} status={STATE_STATUS[b.state]} />
-          {b.error ? (
-            <span className="text-failing max-w-64 text-xs break-words">
-              {b.error}
+        </Td>
+        <Td label="Table">
+          <div className="flex flex-col gap-1">
+            <span className="font-mono">{`${b.namespace}.${b.table}`}</span>
+            {keyText(b) ? (
+              <span
+                className="text-faint text-xs"
+                title="Key the table is read in"
+              >
+                {keyText(b)}
+              </span>
+            ) : null}
+          </div>
+        </Td>
+        <Td label="State">
+          <div className="flex flex-col gap-1">
+            <StatusBadge label={b.state} status={STATE_STATUS[b.state]} />
+            {b.error ? (
+              <span className="text-failing max-w-64 text-xs break-words">
+                {b.error}
+              </span>
+            ) : null}
+          </div>
+        </Td>
+        <Td label="Progress">
+          <Progress b={b} />
+        </Td>
+        <Td label="Filter">
+          <FilterCell b={b} />
+        </Td>
+        <Td label="Pipelines">
+          {b.pipelines && b.pipelines.length > 0 ? (
+            b.pipelines.join(", ")
+          ) : (
+            <span className="text-faint">every pipeline</span>
+          )}
+        </Td>
+        <Td label="Created">
+          <Stamp iso={b.created_at} />
+        </Td>
+        <Td label="Finished">
+          {b.finished_at ? (
+            <Stamp iso={b.finished_at} />
+          ) : (
+            <span className="text-faint">
+              updated <Stamp iso={b.updated_at} />
             </span>
-          ) : null}
-        </div>
-      </Td>
-      <Td label="Progress">
-        <Progress b={b} />
-      </Td>
-      <Td label="Filter">
-        <FilterCell b={b} />
-      </Td>
-      <Td label="Pipelines">
-        {b.pipelines && b.pipelines.length > 0 ? (
-          b.pipelines.join(", ")
-        ) : (
-          <span className="text-faint">every pipeline</span>
-        )}
-      </Td>
-      <Td label="Created">
-        <Stamp iso={b.created_at} />
-      </Td>
-      <Td label="Finished">
-        {b.finished_at ? (
-          <Stamp iso={b.finished_at} />
-        ) : (
-          <span className="text-faint">
-            updated <Stamp iso={b.updated_at} />
-          </span>
-        )}
-      </Td>
-      <Td className="text-right">{active ? <Cancel b={b} /> : null}</Td>
-    </Tr>
+          )}
+        </Td>
+        <Td className="text-right">{active ? <Cancel b={b} /> : null}</Td>
+      </Tr>
+      {several && expanded ? (
+        <Tr>
+          <Td colSpan={COLUMNS}>
+            <RangeTable b={b} />
+          </Td>
+        </Tr>
+      ) : null}
+    </>
   );
 }

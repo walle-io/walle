@@ -327,6 +327,7 @@ mod tests {
                 filter: Some("id > 1".into()),
                 pipeline: vec!["p1".into(), "p2".into()],
                 key: None,
+                parallelism: None,
             }
         );
         assert!(backfill(&["start", "--source", "pg"]).is_err());
@@ -338,6 +339,38 @@ mod tests {
         assert!(
             matches!(&action, BackfillAction::Start { key: Some(key), .. } if key == &["a", "b"]),
             "{action:?}"
+        );
+        let action = backfill(&[
+            "start",
+            "--source",
+            "pg",
+            "--table",
+            "public.a",
+            "--parallelism",
+            "8",
+        ])
+        .unwrap();
+        assert!(
+            matches!(
+                &action,
+                BackfillAction::Start {
+                    parallelism: Some(8),
+                    ..
+                }
+            ),
+            "{action:?}"
+        );
+        assert!(
+            backfill(&[
+                "start",
+                "--source",
+                "pg",
+                "--table",
+                "public.a",
+                "--parallelism",
+                "x"
+            ])
+            .is_err()
         );
     }
 

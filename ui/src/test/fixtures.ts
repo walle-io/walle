@@ -102,6 +102,7 @@ export function source(id: string): SourceStatus {
     standbys: null,
     rates: { changes_per_sec: null },
     blocked: null,
+    backfill_throttle: null,
   };
 }
 

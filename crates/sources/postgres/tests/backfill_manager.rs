@@ -123,6 +123,46 @@ fn config() -> BackfillConfig {
     }
 }
 
+async fn create_backfill(
+    backfills: &PgBackfills,
+    table: &str,
+    filter: Option<&str>,
+    key: Option<&[&str]>,
+    parallelism: Option<u32>,
+) -> String {
+    backfills
+        .create(NewBackfill {
+            source_id: SourceId::from("src"),
+            namespace: "public".into(),
+            table: table.into(),
+            filter: filter.map(Into::into),
+            pipelines: None,
+            initial: None,
+            key: key.map(|k| k.iter().map(|c| (*c).to_owned()).collect()),
+            parallelism,
+        })
+        .await
+        .expect("create backfill")
+        .id
+}
+
+/// Every log entry, per partition in offset order.
+async fn read_partitions(log: &Arc<dyn LogStore>) -> Vec<Vec<Change>> {
+    let mut out = Vec::new();
+    for partition in 0..PARTITIONS {
+        let mut changes = Vec::new();
+        let mut from = Offset(0);
+        loop {
+            let entries = log.read(partition, from, 1_000).await.expect("read");
+            let Some(last) = entries.last() else { break };
+            from = Offset(last.offset.0 + 1);
+            changes.extend(entries.into_iter().map(|e| e.change));
+        }
+        out.push(changes);
+    }
+    out
+}
+
 impl Reader {
     async fn backfill(&self, table: &str, filter: Option<&str>) -> String {
         self.backfill_with_key(table, filter, None).await
@@ -134,20 +174,7 @@ impl Reader {
         filter: Option<&str>,
         key: Option<&[&str]>,
     ) -> String {
-        self.backfills
-            .create(NewBackfill {
-                source_id: SourceId::from("src"),
-                namespace: "public".into(),
-                table: table.into(),
-                filter: filter.map(Into::into),
-                pipelines: None,
-                initial: None,
-                key: key.map(|k| k.iter().map(|c| (*c).to_owned()).collect()),
-                parallelism: None,
-            })
-            .await
-            .expect("create backfill")
-            .id
+        create_backfill(&self.backfills, table, filter, key, None).await
     }
 
     async fn get(&self, id: &str) -> Backfill {
@@ -169,19 +196,7 @@ impl Reader {
 
     /// Every log entry, per partition in offset order.
     async fn partitions(&self) -> Vec<Vec<Change>> {
-        let mut out = Vec::new();
-        for partition in 0..PARTITIONS {
-            let mut changes = Vec::new();
-            let mut from = Offset(0);
-            loop {
-                let entries = self.log.read(partition, from, 1_000).await.expect("read");
-                let Some(last) = entries.last() else { break };
-                from = Offset(last.offset.0 + 1);
-                changes.extend(entries.into_iter().map(|e| e.change));
-            }
-            out.push(changes);
-        }
-        out
+        read_partitions(&self.log).await
     }
 
     /// Waits until the log holds a stream change of `table` with key `id`.
@@ -271,36 +286,61 @@ async fn backfill_without_pk_via_replica_identity_index_lands_once_in_order() {
 /// 4a guarantees: every row lands once, per key the version never goes back in log order, and
 /// every key ends current. Returns the completed backfill.
 async fn lands_once_in_order(r: &Reader, rows: i64) -> Backfill {
-    let id = r.backfill("t", None).await;
+    lands_in_order(r, &["t"], rows, 1, None).await.remove(0)
+}
+
+/// [`lands_once_in_order`] for a backfill of each of `tables` (all of `t`'s rows between them,
+/// e.g. its partitions), with the backfills' `parallelism` and `writers` concurrent writers each
+/// bumping `v` of keys of `t`. Returns the completed backfills, in `tables` order.
+async fn lands_in_order(
+    r: &Reader,
+    tables: &[&str],
+    rows: i64,
+    writers: i64,
+    parallelism: Option<u32>,
+) -> Vec<Backfill> {
+    let mut ids = Vec::new();
+    for table in tables {
+        ids.push(create_backfill(&r.backfills, table, None, None, parallelism).await);
+    }
 
     // Live writes during the backfill: each bumps a key's version `v`.
-    let src = r.src.clone();
     let writing = CancellationToken::new();
-    let writer = tokio::spawn({
-        let writing = writing.clone();
-        async move {
-            let mut conn = PgConnection::connect(&src).await.expect("connect");
-            let mut n = 0i64;
-            while !writing.is_cancelled() {
-                let k = (n * 7919) % rows + 1;
-                sqlx::query("update t set v = v + 1 where id = $1")
-                    .bind(k as i32)
-                    .execute(&mut conn)
-                    .await
-                    .expect("update");
-                n += 1;
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            n
-        }
-    });
-    let b = r
-        .until(&id, "backfill completes", |b| {
-            b.state == BackfillState::Completed
+    let writer_tasks: Vec<_> = (0..writers)
+        .map(|w| {
+            let src = r.src.clone();
+            let writing = writing.clone();
+            tokio::spawn(async move {
+                let mut conn = PgConnection::connect(&src).await.expect("connect");
+                let mut n = 0i64;
+                while !writing.is_cancelled() {
+                    let k = ((n * writers + w) * 7919) % rows + 1;
+                    sqlx::query("update t set v = v + 1 where id = $1")
+                        .bind(k as i32)
+                        .execute(&mut conn)
+                        .await
+                        .expect("update");
+                    n += 1;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                n
+            })
         })
-        .await;
+        .collect();
+    let mut done = Vec::new();
+    for id in &ids {
+        done.push(
+            r.until(id, "backfill completes", |b| {
+                b.state == BackfillState::Completed
+            })
+            .await,
+        );
+    }
     writing.cancel();
-    let updates = writer.await.unwrap();
+    let mut updates = 0;
+    for task in writer_tasks {
+        updates += task.await.unwrap();
+    }
     assert!(updates > 0);
     // A marker after every update: once it is in the log, so is every update.
     exec(&r.src, "update t set v = v + 1 where id = 1").await;
@@ -341,13 +381,13 @@ async fn lands_once_in_order(r: &Reader, rows: i64) -> Backfill {
             last.insert(k, v);
             if c.op == Op::Read {
                 *reads.entry(k).or_default() += 1;
-                assert_eq!(
-                    c.origin,
+                match &c.origin {
                     Origin::Backfill {
-                        backfill_id: id.clone(),
-                        pipelines: None
-                    }
-                );
+                        backfill_id,
+                        pipelines: None,
+                    } => assert!(ids.contains(backfill_id), "{c:?}"),
+                    other => panic!("read from {other:?}"),
+                }
                 assert!(c.schema_version > 0);
                 // One writer's appends to a partition stay position-ordered.
                 assert!(Some(&c.position) > last_backfill_position.as_ref());
@@ -356,13 +396,121 @@ async fn lands_once_in_order(r: &Reader, rows: i64) -> Backfill {
         }
     }
     assert!(reads.values().all(|&n| n == 1), "every row lands once");
-    assert_eq!(reads.len() as u64, b.rows);
-    assert_eq!(b.rows + b.evicted, rows as u64);
+    let landed: u64 = done.iter().map(|b| b.rows).sum();
+    let evicted: u64 = done.iter().map(|b| b.evicted).sum();
+    assert_eq!(reads.len() as u64, landed);
+    assert_eq!(landed + evicted, rows as u64);
     // Every row reached the log (as its backfilled row or a live change) and ends current.
     for (k, v) in &final_v {
         assert_eq!(last.get(k), Some(v), "key {k}");
     }
-    b
+    done
+}
+
+/// A config that splits a table into up to `parallelism` ranges of at least 1,000 rows.
+fn parallel_config(parallelism: u32) -> BackfillConfig {
+    BackfillConfig {
+        chunk_size: 500,
+        parallelism,
+        max_connections: parallelism.max(4),
+        min_rows_per_range: 1_000,
+        ..config()
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn parallel_ranges_land_once_in_order_under_writes() {
+    const ROWS: i64 = 100_000;
+    let r = reader(
+        &format!(
+            "create table t(id int primary key, v int not null); \
+             insert into t select i, 0 from generate_series(1, {ROWS}) i; \
+             analyze t; \
+             create publication pub for table t;"
+        ),
+        parallel_config(4),
+    )
+    .await;
+    let b = lands_in_order(&r, &["t"], ROWS, 4, None).await.remove(0);
+    assert_eq!(b.ranges.len(), 4, "{:?}", b.ranges);
+    assert!(
+        b.ranges.iter().all(|range| range.rows > 0),
+        "{:?}",
+        b.ranges
+    );
+    // The ranges were read at once: each range's rows were dispatched while another's were.
+    let bound = |b: &Option<String>| b.as_deref().map(|t| t.parse::<i64>().unwrap());
+    let partitions = r.partitions().await;
+    let spans: Vec<_> = b
+        .ranges
+        .iter()
+        .map(|range| {
+            let (lo, hi) = (bound(&range.spec.lo), bound(&range.spec.hi));
+            let positions: Vec<_> = partitions
+                .iter()
+                .flatten()
+                .filter(|c| c.op == Op::Read)
+                .filter(|c| {
+                    let k = key(c);
+                    lo.is_none_or(|lo| k >= lo) && hi.is_none_or(|hi| k < hi)
+                })
+                .map(|c| c.position.clone())
+                .collect();
+            let first = positions.iter().min().unwrap().clone();
+            let last = positions.iter().max().unwrap().clone();
+            (first, last)
+        })
+        .collect();
+    for (no, (first, _)) in spans.iter().enumerate().skip(1) {
+        assert!(
+            first < &spans[no - 1].1,
+            "range {no} started after range {} ended: {spans:?}",
+            no - 1
+        );
+    }
+    r.stop().await;
+}
+
+/// A partitioned table, published per partition and then through its root, backfilled with
+/// parallelism 2: every row lands once and in order. Per partition, each leaf is a table of its
+/// own with its own statistics, so each is split into two ranges. Through the root, the parent
+/// has no statistics of its own rows (only the inherited ones, which the planner does not
+/// read), so it is read in one range.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn partitioned_table_lands_once_in_order_with_parallelism() {
+    const ROWS: i64 = 20_000;
+    for via_root in [false, true] {
+        let with = if via_root {
+            " with (publish_via_partition_root = true)"
+        } else {
+            ""
+        };
+        let r = reader(
+            &format!(
+                "create table t(id int not null, v int not null, primary key (id)) \
+                   partition by range (id); \
+                 create table t_1 partition of t for values from (1) to (10001); \
+                 create table t_2 partition of t for values from (10001) to (20001); \
+                 insert into t select i, 0 from generate_series(1, {ROWS}) i; \
+                 analyze t; \
+                 create publication pub for table t{with};"
+            ),
+            parallel_config(2),
+        )
+        .await;
+        if via_root {
+            let b = lands_in_order(&r, &["t"], ROWS, 2, None).await.remove(0);
+            assert_eq!(b.ranges.len(), 1, "{:?}", b.ranges);
+        } else {
+            let done = lands_in_order(&r, &["t_1", "t_2"], ROWS, 2, None).await;
+            for b in &done {
+                assert_eq!(b.ranges.len(), 2, "{}: {:?}", b.table, b.ranges);
+            }
+        }
+        r.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -406,7 +554,9 @@ async fn invalid_backfills_fail_with_reason() {
          insert into t values (1, 1), (2, 2); \
          create table np(id int primary key); insert into np values (1); \
          create table nopk(id int, v int); insert into nopk values (1, 1); \
-         create publication pub for table t, nopk;",
+         create table fl(id int, v int); alter table fl replica identity full; \
+         insert into fl values (1, 1), (1, 1); \
+         create publication pub for table t, nopk, fl;",
         config(),
     )
     .await;
@@ -419,6 +569,11 @@ async fn invalid_backfills_fail_with_reason() {
         (
             r.backfill("t", Some("no_such_column > 0")).await,
             "filter failed",
+        ),
+        // FULL without a unique key: identical rows would share one key (D14 dropped).
+        (
+            r.backfill("fl", None).await,
+            "no primary key or replica identity index",
         ),
     ];
     for (id, reason) in &cases {
@@ -457,6 +612,24 @@ fn spawn_reader(
     CancellationToken,
     tokio::task::JoinHandle<Result<(), SourceError>>,
 ) {
+    spawn_reader_with(src, sys, log, schemas, backfills, initial, epoch, config())
+}
+
+/// [`spawn_reader`] with the backfill `config`.
+#[allow(clippy::too_many_arguments)]
+fn spawn_reader_with(
+    src: &str,
+    sys: &str,
+    log: &Arc<dyn LogStore>,
+    schemas: Arc<PgSchemaRegistry>,
+    backfills: &Arc<PgBackfills>,
+    initial: Vec<InitialSnapshot>,
+    epoch: u64,
+    config: BackfillConfig,
+) -> (
+    CancellationToken,
+    tokio::task::JoinHandle<Result<(), SourceError>>,
+) {
     let emitter = Arc::new(LogEmitter::new(
         log.clone(),
         WriterLease {
@@ -477,7 +650,7 @@ fn spawn_reader(
         },
         schemas,
     )
-    .with_backfills(backfills.clone(), config())
+    .with_backfills(backfills.clone(), config)
     .with_initial_snapshots(initial);
     let shutdown = CancellationToken::new();
     let run = tokio::spawn({
@@ -500,9 +673,7 @@ async fn initial_snapshot_is_created_once() {
          create table b (id bigint primary key, v text);
          insert into a select g, 'a' || g from generate_series(1, 150) g;
          insert into b select g, 'b' || g from generate_series(1, 20) g;
-         create table c (v text);
-         insert into c values ('no primary key');
-         create publication pub for table a, b, c;",
+         create publication pub for table a, b;",
     )
     .await;
     let root = PgLog::connect(&sys, PARTITIONS).await.expect("connect log");
@@ -540,7 +711,7 @@ async fn initial_snapshot_is_created_once() {
             .expect("list")
     };
 
-    // First start: one backfill per published table with a primary key (not `c`), copied.
+    // First start: one backfill per published table, copied.
     let (shutdown, run) = spawn_reader(
         &src,
         &sys,
@@ -709,42 +880,12 @@ async fn dropped_key_index_fails_the_backfill_with_reason() {
     r.stop().await;
 }
 
-/// A `MakeWriter` that keeps everything written.
-#[derive(Clone, Default)]
-struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
-    type Writer = Captured;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
+/// `initial_snapshot` creates a backfill for every published table: the usable ones complete, and
+/// each unusable kind ends `failed` with its reason (shown by `backfill status`) and emits
+/// nothing, like a manual `backfill start` on it. Nothing is skipped silently.
 #[tokio::test]
 #[ignore = "needs Docker"]
-async fn initial_snapshot_includes_identity_index_tables_and_warns_about_others() {
-    // Global: a thread-local subscriber can miss events whose callsite interest another test's
-    // thread cached first. Other tests' warnings land here too, so lines are picked by table.
-    let logs = Captured::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(logs.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .finish();
-    tracing::subscriber::set_global_default(subscriber).expect("the only global subscriber");
-
+async fn initial_snapshot_fails_unusable_tables_visibly() {
     let pg = PgContainer::start().await;
     pg.create_db("src").await;
     pg.create_db("sys").await;
@@ -757,14 +898,17 @@ async fn initial_snapshot_includes_identity_index_tables_and_warns_about_others(
          create unique index ri_id on ri(id);
          alter table ri replica identity using index ri_id;
          insert into ri select g, 'r' || g from generate_series(1, 40) g;
-         create table uq (id bigint not null, v text);
-         create unique index uq_id on uq(id);
-         insert into uq values (1, 'unique index, no identity');
-         create table c (v text);
-         insert into c values ('no key');
+         create table nopk (id bigint, v text);
+         insert into nopk values (1, 'no primary key, default identity');
+         create table pn (id bigint primary key, v text);
+         alter table pn replica identity nothing;
+         insert into pn values (1, 'identity nothing');
          create table cl (id bigint primary key, v text);
          insert into cl values (1, 'primary key left out of the column list');
-         create publication pub for table a, ri, uq, c, cl (v);",
+         create table fl (id bigint, v text);
+         alter table fl replica identity full;
+         insert into fl values (1, 'full, no unique key');
+         create publication pub for table a, ri, nopk, pn, cl (v), fl with (publish = 'insert');",
     )
     .await;
     let root = PgLog::connect(&sys, PARTITIONS).await.expect("connect log");
@@ -800,24 +944,139 @@ async fn initial_snapshot_includes_identity_index_tables_and_warns_about_others(
             .list(Some(&SourceId::from("src")), &[])
             .await
             .expect("list");
-        if created.len() == 2 && created.iter().all(|b| b.state == BackfillState::Completed) {
+        if created.len() == 6
+            && created
+                .iter()
+                .all(|b| matches!(b.state, BackfillState::Completed | BackfillState::Failed))
+        {
             break created;
         }
         assert!(!run.is_finished(), "reader exited early");
         assert!(Instant::now() < deadline, "backfills: {created:?}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    let mut tables: Vec<_> = created
-        .iter()
-        .map(|b| (b.table.as_str(), b.key_source, b.rows))
-        .collect();
-    tables.sort_unstable_by_key(|t| t.0);
+    let by_table: HashMap<&str, &Backfill> =
+        created.iter().map(|b| (b.table.as_str(), b)).collect();
+    for (table, rows) in [("a", 30), ("ri", 40)] {
+        let b = by_table[table];
+        assert_eq!((b.state, b.rows), (BackfillState::Completed, rows), "{b:?}");
+    }
+    for (table, reason) in [
+        ("nopk", "REPLICA IDENTITY DEFAULT without a primary key"),
+        ("pn", "REPLICA IDENTITY NOTHING"),
+        ("cl", "column list for table public.cl leaves out id"),
+        ("fl", "no primary key or replica identity index"),
+    ] {
+        let b = by_table[table];
+        assert_eq!(b.state, BackfillState::Failed, "{table}: {b:?}");
+        assert!(
+            b.error.as_deref().unwrap_or("").contains(reason),
+            "{table}: {b:?}"
+        );
+        assert_eq!(b.rows, 0, "{table}: {b:?}");
+    }
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(40), run)
+        .await
+        .expect("reader stops")
+        .expect("reader task")
+        .expect("reader run");
+    let mut reads: HashMap<String, usize> = HashMap::new();
+    for partition in 0..PARTITIONS {
+        let mut from = Offset(0);
+        loop {
+            let entries = log.read(partition, from, 1_000).await.expect("read");
+            let Some(last) = entries.last() else { break };
+            from = Offset(last.offset.0 + 1);
+            for e in entries.into_iter().filter(|e| e.change.op == Op::Read) {
+                *reads.entry(e.change.table).or_default() += 1;
+            }
+        }
+    }
     assert_eq!(
-        tables,
-        [
-            ("a", Some(KeySource::PrimaryKey), 30),
-            ("ri", Some(KeySource::ReplicaIdentity), 40)
-        ]
+        reads,
+        HashMap::from([("a".to_owned(), 30), ("ri".to_owned(), 40)]),
+        "only the usable tables emit rows"
+    );
+}
+
+/// A table published with a column list under a quoted mixed-case name (and a schema that needs
+/// quoting) is found by its oid, with the right columns: the initial snapshot backfills it, and
+/// a sibling whose column list leaves out its key fails with its reason.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn initial_snapshot_finds_published_columns_of_a_quoted_mixed_case_table() {
+    let pg = PgContainer::start().await;
+    pg.create_db("src").await;
+    pg.create_db("sys").await;
+    let (src, sys) = (pg.url("src"), pg.url("sys"));
+    exec(
+        &src,
+        "create schema \"Odd Schema\";
+         create table \"Odd Schema\".\"MixedCase\" (id bigint primary key, v text, hidden text);
+         insert into \"Odd Schema\".\"MixedCase\" select g, 'v' || g, 'h' from generate_series(1, 25) g;
+         create table \"Other\" (id bigint primary key, v text);
+         insert into \"Other\" values (1, 'key left out of the column list');
+         create publication pub for table \"Odd Schema\".\"MixedCase\" (id, v), \"Other\" (v);",
+    )
+    .await;
+    let root = PgLog::connect(&sys, PARTITIONS).await.expect("connect log");
+    let log = root
+        .open(&SourceId::from("src"))
+        .await
+        .expect("open the source's log view");
+    let schemas = Arc::new(
+        PgSchemaRegistry::from_pool(root.read_pool().clone())
+            .await
+            .expect("schema registry"),
+    );
+    let backfills = Arc::new(
+        PgBackfills::from_pool(root.read_pool().clone())
+            .await
+            .expect("backfill store"),
+    );
+    let (shutdown, run) = spawn_reader(
+        &src,
+        &sys,
+        &log,
+        schemas,
+        &backfills,
+        vec![InitialSnapshot {
+            key: "source".into(),
+            pipelines: None,
+        }],
+        1,
+    );
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let created = loop {
+        let created = backfills
+            .list(Some(&SourceId::from("src")), &[])
+            .await
+            .expect("list");
+        if created.len() == 2
+            && created
+                .iter()
+                .all(|b| matches!(b.state, BackfillState::Completed | BackfillState::Failed))
+        {
+            break created;
+        }
+        assert!(!run.is_finished(), "reader exited early");
+        assert!(Instant::now() < deadline, "backfills: {created:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let by_table: HashMap<&str, &Backfill> =
+        created.iter().map(|b| (b.table.as_str(), b)).collect();
+    assert_eq!(by_table["MixedCase"].state, BackfillState::Completed);
+    assert_eq!(by_table["MixedCase"].rows, 25);
+    assert_eq!(by_table["Other"].state, BackfillState::Failed);
+    assert!(
+        by_table["Other"]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("leaves out id"),
+        "{:?}",
+        by_table["Other"]
     );
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(40), run)
@@ -825,21 +1084,6 @@ async fn initial_snapshot_includes_identity_index_tables_and_warns_about_others(
         .expect("reader stops")
         .expect("reader task")
         .expect("reader run");
-
-    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-    let warns: Vec<&str> = logs
-        .lines()
-        .filter(|l| l.contains("initial snapshot skips") && l.contains("public.uq"))
-        .collect();
-    assert_eq!(warns.len(), 1, "{logs}");
-    assert!(
-        warns[0].contains("public.uq")
-            && warns[0].contains("public.c,")
-            && warns[0].contains("public.cl"),
-        "{}",
-        warns[0]
-    );
-    assert!(!warns[0].contains("public.ri"), "{}", warns[0]);
 }
 
 /// Tables whose changes carry no key (empty replica identity) are refused whatever the keyset
@@ -939,5 +1183,236 @@ async fn tables_whose_changes_carry_no_key_are_refused_and_emit_nothing() {
         assert!(Instant::now() < deadline, "no streamed inserts");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    r.stop().await;
+}
+
+/// A table with no row in `pg_publication_tables` is refused at the probe: the backfill fails
+/// with a reason that names the publication, never starts (no key recorded, no chunk), and
+/// nothing of it is emitted while the stream goes on.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn unpublished_table_is_refused_at_the_probe_and_emits_nothing() {
+    let r = reader(
+        "create table t(id int primary key, v int not null); \
+         insert into t values (1, 1); \
+         create table np(id int primary key, v int not null); \
+         insert into np select i, 0 from generate_series(1, 2000) i; \
+         create publication pub for table t;",
+        config(),
+    )
+    .await;
+    let id = r.backfill("np", None).await;
+    let b = r
+        .until(&id, "backfill fails", |b| b.state == BackfillState::Failed)
+        .await;
+    assert!(
+        b.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("not in the publication"),
+        "{b:?}"
+    );
+    assert_eq!((b.rows, b.evicted, b.chunks), (0, 0, 0), "{b:?}");
+    assert_eq!(b.key_source, None, "refused before the plan: {b:?}");
+    assert!(b.ranges.is_empty(), "no plan recorded: {b:?}");
+    exec(&r.src, "insert into t values (2, 2)").await;
+    r.until_streamed("t", 2).await;
+    let changes: Vec<Change> = r.partitions().await.into_iter().flatten().collect();
+    assert!(
+        changes.iter().all(|c| c.op != Op::Read && c.table != "np"),
+        "nothing of the refused table is emitted"
+    );
+    r.stop().await;
+}
+
+/// A reader stopped mid-backfill resumes each range from its own cursor: no row at or before a
+/// range's persisted cursor is read again, and every row lands.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn reader_restart_resumes_each_range_from_its_cursor() {
+    const ROWS: i64 = 20_000;
+    let pg = PgContainer::start().await;
+    pg.create_db("src").await;
+    pg.create_db("sys").await;
+    let (src, sys) = (pg.url("src"), pg.url("sys"));
+    exec(
+        &src,
+        &format!(
+            "create table t(id int primary key, v int not null); \
+             insert into t select i, 0 from generate_series(1, {ROWS}) i; \
+             analyze t; \
+             create publication pub for table t;"
+        ),
+    )
+    .await;
+    let root = PgLog::connect(&sys, PARTITIONS).await.expect("connect log");
+    let log = root
+        .open(&SourceId::from("src"))
+        .await
+        .expect("open the source's log view");
+    let schemas = Arc::new(
+        PgSchemaRegistry::from_pool(root.read_pool().clone())
+            .await
+            .expect("schema registry"),
+    );
+    let backfills = Arc::new(
+        PgBackfills::from_pool(root.read_pool().clone())
+            .await
+            .expect("backfill store"),
+    );
+    let stop = |shutdown: CancellationToken,
+                run: tokio::task::JoinHandle<Result<(), SourceError>>| async move {
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(40), run)
+            .await
+            .expect("reader stops")
+            .expect("reader task")
+            .expect("reader run");
+    };
+    let until = |what: &'static str, done: fn(&Backfill) -> bool, id: String| {
+        let backfills = Arc::clone(&backfills);
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                let b = backfills.get(&id).await.expect("get").expect("exists");
+                if done(&b) {
+                    return b;
+                }
+                assert!(Instant::now() < deadline, "{what}: {b:?}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    };
+    let reads = |partitions: Vec<Vec<Change>>| {
+        let mut reads: HashMap<i64, usize> = HashMap::new();
+        for c in partitions.iter().flatten().filter(|c| c.op == Op::Read) {
+            *reads.entry(key(c)).or_default() += 1;
+        }
+        reads
+    };
+
+    // Slow enough to stop it mid-way, once every range has a durable chunk.
+    let (shutdown, run) = spawn_reader_with(
+        &src,
+        &sys,
+        &log,
+        schemas.clone(),
+        &backfills,
+        Vec::new(),
+        1,
+        BackfillConfig {
+            max_rows_per_second: Some(2_000),
+            ..parallel_config(4)
+        },
+    );
+    let id = create_backfill(&backfills, "t", None, None, None).await;
+    let b = until(
+        "every range has a cursor",
+        |b| b.ranges.len() == 4 && b.ranges.iter().all(|r| r.cursor.is_some()),
+        id.clone(),
+    )
+    .await;
+    assert_eq!(b.state, BackfillState::Running);
+    stop(shutdown, run).await;
+    let stopped = backfills.get(&id).await.expect("get").expect("exists");
+    assert_eq!(stopped.state, BackfillState::Running, "{stopped:?}");
+    let before = reads(read_partitions(&log).await);
+
+    let (shutdown, run) = spawn_reader_with(
+        &src,
+        &sys,
+        &log,
+        schemas,
+        &backfills,
+        Vec::new(),
+        2,
+        parallel_config(4),
+    );
+    until(
+        "backfill completes",
+        |b| b.state == BackfillState::Completed,
+        id.clone(),
+    )
+    .await;
+    stop(shutdown, run).await;
+    let after = reads(read_partitions(&log).await);
+
+    let bound = |b: &Option<String>| b.as_deref().map(|t| t.parse::<i64>().unwrap());
+    let cursor = |c: &Option<Vec<Option<String>>>| {
+        c.as_ref()
+            .map(|c| c[0].as_deref().unwrap().parse::<i64>().unwrap())
+    };
+    let mut kept = 0;
+    for range in &stopped.ranges {
+        let (lo, hi) = (bound(&range.spec.lo), bound(&range.spec.hi));
+        let at = cursor(&range.cursor).expect("a cursor");
+        for k in 1..=ROWS {
+            let inside = lo.is_none_or(|lo| k >= lo) && hi.is_none_or(|hi| k < hi);
+            if inside && k <= at {
+                // Durable before the stop: read exactly once, and never again.
+                assert_eq!(before.get(&k), Some(&1), "range {}: key {k}", range.spec.no);
+                assert_eq!(after.get(&k), Some(&1), "range {}: key {k}", range.spec.no);
+                kept += 1;
+            }
+        }
+    }
+    assert!(kept > 0);
+    for k in 1..=ROWS {
+        assert!(
+            after.get(&k).is_some_and(|&n| n >= 1),
+            "key {k} never landed"
+        );
+    }
+}
+
+/// D15 pin: under `REPLICA IDENTITY FULL` an update that leaves a TOASTed column unchanged still
+/// delivers the column's value. Postgres logs the whole old tuple, flattened, and etl fills the
+/// new tuple's unchanged TOAST fields from it, so the change is a full new image (`changed_cols`
+/// unset) and walle needs no fill of its own. The insert and the update are separate transactions.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn full_identity_update_delivers_unchanged_toast() {
+    let r = reader(
+        "create table f(id int primary key, payload text, n int not null); \
+         alter table f alter column payload set storage external; \
+         alter table f replica identity full; \
+         create publication pub for table f;",
+        config(),
+    )
+    .await;
+    // About 8 kB, incompressible and stored out of line.
+    exec(
+        &r.src,
+        "insert into f select 1, string_agg(md5(g::text), ''), 0 from generate_series(1, 250) g",
+    )
+    .await;
+    exec(&r.src, "update f set n = 1 where id = 1").await;
+    let mut conn = PgConnection::connect(&r.src).await.expect("connect");
+    let payload: String = sqlx::query_scalar("select payload from f where id = 1")
+        .fetch_one(&mut conn)
+        .await
+        .expect("payload");
+    assert!(payload.len() > 7_000);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let update = loop {
+        let found = r
+            .partitions()
+            .await
+            .into_iter()
+            .flatten()
+            .find(|c| c.op == Op::Update && c.table == "f");
+        if let Some(update) = found {
+            break update;
+        }
+        assert!(Instant::now() < deadline, "the update is never streamed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let shown = format!("changed_cols {:?}", update.changed_cols);
+    let after = update.after.as_ref().expect("a new image");
+    assert!(after.0[1] == Value::Text(payload.clone()), "{shown}");
+    assert_eq!(after.0[2], Value::Int(1));
+    assert_eq!(update.changed_cols, None, "a full new image");
+    let before = update.before.as_ref().expect("an old image under FULL");
+    assert!(before.0[1] == Value::Text(payload), "{shown}");
     r.stop().await;
 }

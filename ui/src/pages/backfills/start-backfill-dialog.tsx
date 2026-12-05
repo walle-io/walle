@@ -49,6 +49,7 @@ export function StartBackfillDialog({
   const [tableError, setTableError] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
   const [key, setKey] = useState("");
+  const [parallelism, setParallelism] = useState("");
   const [picked, setPicked] = useState<readonly string[]>([]);
 
   const schemas = useQuery({
@@ -82,6 +83,7 @@ export function StartBackfillDialog({
       filter?: string;
       pipelines?: string[];
       key?: string[];
+      parallelism?: number;
     }) => unwrap(await api.POST("/api/v1/backfills", { body })),
     onSuccess: async (created) => {
       toast({
@@ -145,6 +147,11 @@ export function StartBackfillDialog({
     (event: ChangeEvent<HTMLInputElement>) => setKey(event.target.value),
     []
   );
+  const typeParallelism = useCallback(
+    (event: ChangeEvent<HTMLInputElement>) =>
+      setParallelism(event.target.value),
+    []
+  );
   const togglePipeline = useCallback(
     (id: string) =>
       setPicked((prev) =>
@@ -170,9 +177,12 @@ export function StartBackfillDialog({
         ...(filter.trim() === "" ? {} : { filter: filter.trim() }),
         ...(picked.length === 0 ? {} : { pipelines: [...picked] }),
         ...(columns.length === 0 ? {} : { key: columns }),
+        ...(parallelism.trim() === ""
+          ? {}
+          : { parallelism: Number(parallelism) }),
       });
     },
-    [commitDraft, start, source, filter, picked, key]
+    [commitDraft, start, source, filter, picked, key, parallelism]
   );
   const close = useCallback(
     (isOpen: boolean) => {
@@ -305,6 +315,32 @@ export function StartBackfillDialog({
             Comma-separated, in order: the columns of a unique index over NOT
             NULL columns. Empty uses the primary key, else the replica identity
             index.
+          </p>
+        </div>
+
+        <div className="flex flex-col gap-1">
+          <label
+            className="text-muted text-sm"
+            htmlFor={`${formId}-parallelism`}
+          >
+            Parallel ranges (optional)
+          </label>
+          <input
+            autoComplete="off"
+            className={`${FIELD} w-24`}
+            id={`${formId}-parallelism`}
+            inputMode="numeric"
+            max={64}
+            min={1}
+            onChange={typeParallelism}
+            step={1}
+            type="number"
+            value={parallelism}
+          />
+          <p className="text-faint text-xs">
+            How many key ranges of a table are read at once, 1 to 64. Empty uses
+            the source's setting. Above the source's connection limit is fine:
+            the extra ranges wait for a free connection.
           </p>
         </div>
 

@@ -161,6 +161,7 @@ pipelines:
                 filter: None,
                 pipeline: vec![],
                 key: key.map(|k| k.iter().map(|c| (*c).to_owned()).collect()),
+                parallelism: None,
             },
             &mut out,
         )

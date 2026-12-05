@@ -189,7 +189,8 @@ impl ApiState {
                 Arc::clone(&stores.controls),
                 Arc::clone(&catalog),
             )
-            .with_cluster(stores.cluster.clone()),
+            .with_cluster(stores.cluster.clone())
+            .with_backfills(Arc::clone(&stores.backfills)),
         );
         let tail = TailHub::new(
             stores.logs.clone(),

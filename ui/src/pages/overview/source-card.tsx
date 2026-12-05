@@ -5,6 +5,7 @@ import { Card } from "../../components/ui/card";
 import { formatAgo, formatBytes } from "../../components/ui/format";
 import { Sparkline } from "../../components/ui/sparkline";
 import { Stat, StatGroup } from "../../components/ui/stat";
+import { ThrottleBadge } from "../backfills/throttle-badge";
 import { BlockedBanner } from "./log-card";
 import { Rate } from "./rate";
 import { useRateHistory } from "./use-rate-history";
@@ -65,6 +66,12 @@ export function SourceCard({
         {s.connection} · slot {s.slot} · publication {s.publication}
       </p>
       {s.standbys === null ? null : <LeaderLine source={s} />}
+      {s.backfill_throttle ? (
+        <p className="mb-3 flex flex-wrap items-center gap-2 text-sm">
+          <span className="text-muted">Backfill reads</span>
+          <ThrottleBadge throttle={s.backfill_throttle} />
+        </p>
+      ) : null}
       {s.blocked ? (
         <div className="mb-3">
           <BlockedBanner blocked={s.blocked} what="Reading is held" />

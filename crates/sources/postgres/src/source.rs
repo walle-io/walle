@@ -23,18 +23,18 @@ use walle_core::health::ReadyFlag;
 use walle_core::{
     SourceId,
     backfill::BackfillStore,
-    emit::Emitter,
+    emit::{AppendGate, Emitter},
     schema::SchemaRegistry,
     source::{Source, SourceError},
 };
 
 use walle_telemetry::{ClusterMetrics, SourceMetrics};
 
-use crate::backfill::key::{check_identity_published, resolve_key};
 use crate::backfill::manager::{
     BackfillConfig, BackfillRecorder, Manager, ManagerParts, PgSourceDb, SeededSchemas,
 };
 use crate::backfill::reconcile::Reconciler;
+use crate::backfill::throttle::LogBacklog;
 use crate::destination::{IdleRecovery, InFlight, Recorder, StreamSchemas, WalleDestination};
 use crate::seed;
 use crate::store::SeededStore;
@@ -99,6 +99,8 @@ pub struct PostgresSource {
     /// Requested initial snapshots, created (once per key) at the start of every run. Needs
     /// `backfills`.
     initial_snapshots: Vec<InitialSnapshot>,
+    /// The backfill throttle's walle-side signals: the source's block state and its backlog.
+    throttle_signals: (AppendGate, Option<Arc<dyn LogBacklog>>),
     /// The current run's [`ReaderLink`], once `run` has fenced.
     link: Mutex<Option<ReaderLink>>,
     /// The next backfill position, kept across runs: a later run on an emitter of the same epoch
@@ -151,6 +153,7 @@ impl PostgresSource {
             backfill_recorder,
             backfills: None,
             initial_snapshots: Vec::new(),
+            throttle_signals: (AppendGate::open(), None),
             link: Mutex::new(None),
             backfill_positions: Arc::default(),
             readiness: ReadyFlag::detached(),
@@ -172,6 +175,18 @@ impl PostgresSource {
     /// `store` and paces them by `config`. Without it the reader runs no backfills.
     pub fn with_backfills(mut self, store: Arc<dyn BackfillStore>, config: BackfillConfig) -> Self {
         self.backfills = Some((store, config));
+        self
+    }
+
+    /// Give the backfill throttle walle's own signals: `gate`, the source's `discard: block` state
+    /// (the reads pause while it holds), and `backlog`, how full the source's backlog is against
+    /// its `block` limits. Without them the throttle reads only the source's signals.
+    pub fn with_backfill_throttle(
+        mut self,
+        gate: AppendGate,
+        backlog: Option<Arc<dyn LogBacklog>>,
+    ) -> Self {
+        self.throttle_signals = (gate, backlog);
         self
     }
 
@@ -941,6 +956,8 @@ impl Source for PostgresSource {
                     registry: Arc::clone(&self.schemas),
                     config: config.clone(),
                     recorder: self.backfill_recorder.clone(),
+                    gate: self.throttle_signals.0.clone(),
+                    backlog: self.throttle_signals.1.clone(),
                 });
                 let stop = shutdown.child_token();
                 Some((stop.clone(), tokio::spawn(manager.run(stop))))
@@ -965,35 +982,11 @@ impl Source for PostgresSource {
     }
 }
 
-/// The `(schema, table)`s an initial snapshot backfills (those with a primary key or a replica
-/// identity index, whose changes carry a key), and the names (`schema.table`) of the published
-/// tables it skips: those whose changes carry no key (including those whose publication column
-/// list leaves out their replica identity), and those with neither (only an operator's declared
-/// key can backfill one).
-fn initial_snapshot_tables(
-    published: Vec<seed::PublishedTable>,
-) -> (Vec<(String, String)>, Vec<String>) {
-    let (tables, skipped): (Vec<_>, Vec<_>) = published.into_iter().partition(|p| {
-        resolve_key(&p.table, &p.indexes, None).is_ok_and(|key| {
-            check_identity_published(&p.table, &p.indexes, &key, &p.published).is_ok()
-        })
-    });
-    (
-        tables
-            .into_iter()
-            .map(|p| (p.table.schema_name, p.table.table_name))
-            .collect(),
-        skipped
-            .into_iter()
-            .map(|p| format!("{}.{}", p.table.schema_name, p.table.table_name))
-            .collect(),
-    )
-}
-
 impl PostgresSource {
-    /// Create the requested initial snapshots with the publication's current tables that have a
-    /// primary key or a replica identity index. A key that
-    /// already has its marker creates nothing, and is not retried. A failure ends the run (the
+    /// Create the requested initial snapshots: a backfill for every table the publication has
+    /// now. One the manager cannot copy (no usable key, not published any more) fails visibly at
+    /// its probe, with the reason, instead of being skipped. A key that already has its marker
+    /// creates nothing, and is not retried. A failure ends the run (the
     /// supervisor restarts it); nothing was committed then, as the marker and the backfills are
     /// created in one transaction.
     async fn create_initial_snapshots(&self) -> Result<(), SourceError> {
@@ -1005,26 +998,17 @@ impl PostgresSource {
                 "initial snapshots are requested but the source has no backfill store".into(),
             ));
         };
-        let published = seed::read_publication_tables_with_indexes(
-            &self.config.connection_url,
-            &self.config.publication,
-        )
-        .await
-        .map_err(|e| SourceError::Other(format!("reading the published tables: {e}")))?;
-        let (tables, skipped) = initial_snapshot_tables(published);
-        if !skipped.is_empty() {
-            tracing::warn!(
-                source = %self.config.source_id,
-                tables = %skipped.join(", "),
-                "initial snapshot skips published tables it cannot backfill: tables whose changes \
-                 carry no key (REPLICA IDENTITY NOTHING, or DEFAULT without a primary key; set a \
-                 replica identity with ALTER TABLE, walle never alters the source), tables whose \
-                 publication column list leaves out their replica identity columns (add them to \
-                 the column list or change REPLICA IDENTITY), and tables \
-                 without a primary key or replica identity index (backfill them with walle \
-                 backfill start --key)"
-            );
-        }
+        let published =
+            seed::read_publication_tables(&self.config.connection_url, &self.config.publication)
+                .await
+                .map_err(|e| SourceError::Other(format!("reading the published tables: {e}")))?;
+        // Every published table gets a backfill. One the manager cannot copy (no key, changes
+        // without a key, a column list that leaves out the identity, not published any more)
+        // ends `failed` with the reason, visible like any backfill; none is skipped silently.
+        let tables: Vec<(String, String)> = published
+            .into_iter()
+            .map(|t| (t.schema_name, t.table_name))
+            .collect();
         for request in &self.initial_snapshots {
             let created = store
                 .create_initial(
@@ -1129,7 +1113,6 @@ impl PostgresSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backfill::key::CatalogIndex;
 
     #[test]
     fn slot_hysteresis_needs_two_agreeing_samples() {
@@ -1600,101 +1583,6 @@ mod tests {
             system_db_url: "postgres://u:p@127.0.0.1:1/sys".into(),
             ..config()
         })
-    }
-
-    fn catalog_table(
-        name: &str,
-        primary_key: &[i32],
-        replica_identity: char,
-        indexes: Vec<CatalogIndex>,
-    ) -> seed::PublishedTable {
-        let column = |attnum: i32| seed::CatalogColumn {
-            attname: format!("c{attnum}"),
-            attnum,
-            atttypid: 23,
-            atttypmod: -1,
-            formatted_type: "integer".into(),
-            base_type_oid: 23,
-            base_typmod: -1,
-            base_formatted_type: "integer".into(),
-            attnotnull: true,
-            default_expression: None,
-        };
-        let table = seed::CatalogTable {
-            oid: 1,
-            schema_name: "public".into(),
-            table_name: name.into(),
-            columns: vec![column(1), column(2)],
-            primary_key_attnums: primary_key.to_vec(),
-            primary_key_deferrable: false,
-            replica_identity,
-        };
-        seed::PublishedTable {
-            table,
-            indexes,
-            published: vec!["c1".into(), "c2".into()],
-        }
-    }
-
-    fn unique_index(replica_identity: bool) -> CatalogIndex {
-        CatalogIndex {
-            oid: 9,
-            name: "u".into(),
-            key_attnums: vec![2],
-            primary: false,
-            unique: true,
-            btree: true,
-            valid: true,
-            immediate: true,
-            partial: false,
-            replica_identity,
-        }
-    }
-
-    /// The initial snapshot copies the tables with a primary key or a replica identity index; the
-    /// others (a unique index alone needs a declaration, and tables whose publication column list
-    /// leaves out their replica identity) are named.
-    #[test]
-    fn initial_snapshot_includes_identity_index_tables_and_skips_tables_without_a_key() {
-        let (tables, skipped) = initial_snapshot_tables(vec![
-            catalog_table("a", &[1], 'd', Vec::new()),
-            catalog_table("log", &[], 'f', Vec::new()),
-            catalog_table("b", &[2, 1], 'd', Vec::new()),
-            catalog_table("ri", &[], 'i', vec![unique_index(true)]),
-            catalog_table("events", &[], 'f', vec![unique_index(false)]),
-            // Changes without a key: a primary key with REPLICA IDENTITY NOTHING, and no
-            // primary key under the default identity.
-            catalog_table("pk_nothing", &[1], 'n', Vec::new()),
-            catalog_table("append_only", &[], 'd', vec![unique_index(false)]),
-            // The publication's column list leaves out the replica identity.
-            seed::PublishedTable {
-                published: vec!["c2".into()],
-                ..catalog_table("pk_unpublished", &[1], 'd', Vec::new())
-            },
-            seed::PublishedTable {
-                published: vec!["c1".into()],
-                ..catalog_table("ri_unpublished", &[], 'i', vec![unique_index(true)])
-            },
-        ]);
-        assert_eq!(
-            tables,
-            [
-                ("public".into(), "a".into()),
-                ("public".into(), "b".into()),
-                ("public".into(), "ri".into())
-            ]
-        );
-        assert_eq!(
-            skipped,
-            [
-                "public.log",
-                "public.events",
-                "public.pk_nothing",
-                "public.append_only",
-                "public.pk_unpublished",
-                "public.ri_unpublished"
-            ]
-        );
     }
 
     #[tokio::test]

@@ -75,10 +75,30 @@ How this source's backfills are paced. Omitted: all defaults.
 | --- | --- | --- | --- |
 | `sources[].backfill.chunk_bytes` | string or integer | `8MiB` | Bytes a chunk aims at (64KiB to 1GiB): the next chunk's rows are this many bytes at the size of the rows read so far, so wide rows read fewer, and a chunk stops after the row that reaches it. A byte size, e.g. `8MiB`. |
 | `sources[].backfill.chunk_size` | integer | `5000` | Most rows per chunk (1 to 1,000,000). The row limit starts at 100 and follows `chunk_bytes`, up to this cap. |
+| `sources[].backfill.max_connections` | integer | `4` | Chunk reads in flight at once across this source's tables and ranges (1 to 64), each on its own source connection, held only while its chunk query runs. At least `parallelism`. The reader opens one more connection for its own bookkeeping. |
 | `sources[].backfill.max_pending_chunks` | integer | `2` | Chunks of one table between read and durable (1 to 16). |
 | `sources[].backfill.max_rows_per_second` | integer or null | `null` | Rows read per second across the source's tables (at least 1). `null`: unlimited. |
 | `sources[].backfill.max_tables` | integer | `2` | Tables copied at once (1 to 64). |
+| `sources[].backfill.min_rows_per_range` | integer | `100000` | The fewest estimated rows per range (at least 1): a table is split into at most its estimated rows divided by this. |
+| `sources[].backfill.parallelism` | integer | `1` | Key ranges a table is split into (1 to 64), from its first key column's statistics (`pg_stats`), when the backfill does not say. `1`: one range. A table without statistics (never analyzed) is read in one range. |
 | `sources[].backfill.statement_timeout` | string | `5m` | The `statement_timeout` of each chunk query (`0`, or 1ms to 24h). `0`: no limit. A humantime duration, e.g. `30s`. |
+| `sources[].backfill.throttle` | object |  | How the chunk reads are throttled below `max_connections` from the source's load and walle's own backlog. Omitted: all defaults (on). |
+
+### `sources[].backfill.throttle`
+
+How the chunk reads are throttled below `max_connections` from the source's load and walle's own backlog. Omitted: all defaults (on).
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `sources[].backfill.throttle.enabled` | boolean | `true` | `false`: reads run at `max_connections` and no load signal is read. `yield_to_ddl` is separate and still applies. |
+| `sources[].backfill.throttle.interval` | string | `5s` | How often the signals are read while backfills run (100ms to 10min). A humantime duration, e.g. `5s`. |
+| `sources[].backfill.throttle.max_active_backends` | integer or null | `null` | The most active client sessions of the source database, walle's own excluded (at least 1). Needs `pg_monitor` to see other roles' sessions. |
+| `sources[].backfill.throttle.max_lock_waiters` | integer or null | `5` | The most sessions of the source database waiting on a lock (at least 1). |
+| `sources[].backfill.throttle.max_log_backlog` | number or null | `0.5` | The fullest backlog of this source's `discard: block` pipelines, as a fraction of its limit (above 0, at most 1): slow down before the backlog stops the source. |
+| `sources[].backfill.throttle.max_query_age` | string or null | `null` | The longest an active client query (not walle's) may have run, above 0. Needs `pg_monitor` to see other roles' queries. A humantime duration, e.g. `5min`. |
+| `sources[].backfill.throttle.max_replay_lag` | string or null | `null` | The most replay lag of a physical standby (`pg_stat_replication.replay_lag`), above 0. Needs `pg_monitor`. A humantime duration, e.g. `30s`. |
+| `sources[].backfill.throttle.max_slot_lag` | string or integer or null | `1GiB` | The most WAL walle's replication slot may be behind the source (at least 1MiB). A byte size, e.g. `1GiB`. |
+| `sources[].backfill.throttle.yield_to_ddl` | boolean | `true` | Cancel walle's own chunk read when another session waits on a lock it holds (e.g. an `ALTER TABLE`), and pause the reads for one interval; the chunk is read again after a backoff. walle never cancels another session. Independent of `enabled`: checked every `interval` while backfills run, whether or not the reads are throttled. |
 
 ### `sources[].memory_backpressure`
 

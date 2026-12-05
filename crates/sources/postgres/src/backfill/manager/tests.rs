@@ -1,12 +1,12 @@
 //! The manager against a scripted fake source, a fake emitter and `MemoryBackfills`, on tokio's
 //! paused clock.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
 
 use etl::schema::{ColumnSchema, TableId, TableName, Type};
 use futures::channel::oneshot;
-use walle_core::backfill::{NewBackfill, StartPlan};
+use walle_core::backfill::{NewBackfill, StartPlan, ThrottleView};
 use walle_core::emit::{EmitFuture, Emitter};
 use walle_core::log::{LogError, WriterLease};
 use walle_core::{Txn, Value};
@@ -15,6 +15,7 @@ use walle_testkit::{MemoryBackfills, MemorySchemaRegistry};
 
 use super::*;
 use crate::backfill::reconcile::StreamBatch;
+use crate::backfill::throttle::{SignalRequest, SourceSignals};
 
 const SOURCE: &str = "src";
 
@@ -85,6 +86,39 @@ struct World {
     row_bytes: u64,
     /// The `limit` of each read started, keyset or follow-up.
     limits: Vec<u32>,
+    /// The ranges the probe plans; one open range by default.
+    plan: Vec<RangeSpec>,
+    /// What each probe was asked to plan.
+    range_requests: Vec<RangeRequest>,
+    /// The range of each read started (`None` for none given), keyset or follow-up.
+    read_ranges: Vec<Option<RangeSpec>>,
+    /// The parallelism the harness creates the backfill with.
+    backfill_parallelism: Option<u32>,
+    /// Scripts of the reads of one range (by range number), taken before `script`.
+    range_script: HashMap<u32, VecDeque<Script>>,
+    /// How long each read takes.
+    read_delay: Duration,
+    /// Reads running now, and the most that ever ran at once.
+    reading: usize,
+    most_reading: usize,
+    /// Source connections open now, and the most that were ever open at once.
+    connections: usize,
+    most_connections: usize,
+    /// The backend pid of the next connection opened.
+    next_pid: i32,
+    /// What the throttle's signal query returns (its `ddl_waiting_on` aside).
+    signals: SourceSignals,
+    /// The next this many signal queries report a session waiting on every chunk read asked
+    /// about.
+    ddl_waits: u32,
+    /// Every signal query: the chunk pids it asked about.
+    signal_requests: Vec<Vec<i32>>,
+    /// Every signal query: whether it read the load signals.
+    signal_loads: Vec<bool>,
+    /// How long each signal query takes.
+    signal_delay: Duration,
+    /// When each read started (before its `read_delay`), cancelled ones included.
+    read_starts: Vec<Instant>,
 }
 
 /// What one read asked of its key.
@@ -109,7 +143,39 @@ impl Default for World {
             key_requests: Vec::new(),
             row_bytes: 16,
             limits: Vec::new(),
+            plan: crate::backfill::ranges::single_range(),
+            range_requests: Vec::new(),
+            read_ranges: Vec::new(),
+            backfill_parallelism: None,
+            range_script: HashMap::new(),
+            read_delay: Duration::ZERO,
+            reading: 0,
+            most_reading: 0,
+            connections: 0,
+            most_connections: 0,
+            next_pid: 100,
+            signals: SourceSignals {
+                slot_lag: Some(0),
+                active_backends: Some(0),
+                lock_waiters: Some(0),
+                longest_query: Some(Duration::ZERO),
+                ..SourceSignals::default()
+            },
+            ddl_waits: 0,
+            signal_requests: Vec::new(),
+            signal_loads: Vec::new(),
+            signal_delay: Duration::ZERO,
+            read_starts: Vec::new(),
         }
+    }
+}
+
+/// Counts an open fake connection until dropped.
+struct Live(Arc<Mutex<World>>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().connections -= 1;
     }
 }
 
@@ -118,6 +184,10 @@ struct Fake {
     world: Arc<Mutex<World>>,
     reconciler: Arc<OnceLock<Arc<Reconciler>>>,
     emits: Arc<OnceLock<Arc<Emits>>>,
+    /// Set on a connection (not on the database): counts it open until dropped.
+    _live: Option<Arc<Live>>,
+    /// A connection's backend pid.
+    pid: Option<i32>,
 }
 
 impl Fake {
@@ -138,12 +208,37 @@ impl Fake {
     fn scopes(&self) -> Vec<Scope> {
         self.world().scopes.iter().map(|(s, _)| s.clone()).collect()
     }
+
+    /// `(range, after)` per keyset read started.
+    fn range_reads(&self) -> Vec<(u32, Option<i64>)> {
+        let world = self.world();
+        world
+            .scopes
+            .iter()
+            .zip(&world.read_ranges)
+            .filter_map(|((scope, _), range)| match scope {
+                Scope::After(after) => Some((range.as_ref().map_or(0, |r| r.no), *after)),
+                Scope::Keys(_) => None,
+            })
+            .collect()
+    }
 }
 
 #[async_trait]
 impl SourceDb for Fake {
     async fn connect(&self) -> Result<Box<dyn SourceConn>, ChunkError> {
-        Ok(Box::new(self.clone()))
+        let pid = {
+            let mut world = self.world();
+            world.connections += 1;
+            world.most_connections = world.most_connections.max(world.connections);
+            world.next_pid += 1;
+            world.next_pid
+        };
+        Ok(Box::new(Fake {
+            _live: Some(Arc::new(Live(Arc::clone(&self.world)))),
+            pid: Some(pid),
+            ..self.clone()
+        }))
     }
 }
 
@@ -196,16 +291,22 @@ impl SourceConn for Fake {
         _table: &str,
         _publication: &str,
         declared: Option<&[String]>,
+        ranges: RangeRequest,
     ) -> Result<Probed, ChunkError> {
         let mut world = self.world();
         world.probed.push(declared.map(<[String]>::to_vec));
+        world.range_requests.push(ranges);
         match world.probe {
             Ok(estimate) => Ok(Probed {
                 estimate,
                 key_source: world.table_key.0,
                 key_columns: world.table_key.1.clone(),
+                ranges: world.plan.clone(),
             }),
             Err("not_published") => Err(ChunkError::NotPublished),
+            Err("schema_mismatch") => Err(ChunkError::SchemaMismatch(
+                "column v: catalog type int8, source type text".into(),
+            )),
             Err(_) => Err(ChunkError::NoKey(
                 "table public.t has no primary key or replica identity index".into(),
             )),
@@ -213,6 +314,73 @@ impl SourceConn for Fake {
     }
 
     async fn read_chunk(
+        &mut self,
+        req: ChunkRequest<'_>,
+        stream: Option<ReplicatedTableSchema>,
+        seeded: Option<Arc<TableSchema>>,
+    ) -> Result<ChunkRead, ChunkError> {
+        /// Counts a read as running until it returns or is dropped (cancelled).
+        struct Reading(Arc<Mutex<World>>);
+        impl Drop for Reading {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().reading -= 1;
+            }
+        }
+        let delay = {
+            let mut world = self.world();
+            world.reading += 1;
+            world.most_reading = world.most_reading.max(world.reading);
+            world.read_starts.push(Instant::now());
+            world.read_delay
+        };
+        let _reading = Reading(Arc::clone(&self.world));
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        self.read_now(req, stream, seeded)
+    }
+
+    async fn confirmed_flush(&mut self, _slot: &str) -> Result<Option<u64>, ChunkError> {
+        Ok(self.world().slot)
+    }
+
+    fn backend_pid(&self) -> Option<i32> {
+        self.pid
+    }
+
+    async fn signals(&mut self, req: SignalRequest<'_>) -> Result<SourceSignals, ChunkError> {
+        let delay = {
+            let mut world = self.world();
+            world.signal_requests.push(req.chunk_pids.to_vec());
+            world.signal_loads.push(req.load);
+            world.signal_delay
+        };
+        // The sessions waiting are seen when the query runs, on the reads it was asked about.
+        let ddl = {
+            let mut world = self.world();
+            if world.ddl_waits > 0 && !req.chunk_pids.is_empty() {
+                world.ddl_waits -= 1;
+                req.chunk_pids.to_vec()
+            } else {
+                Vec::new()
+            }
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let world = self.world();
+        let mut signals = if req.load {
+            world.signals.clone()
+        } else {
+            SourceSignals::default()
+        };
+        signals.ddl_waiting_on = ddl;
+        Ok(signals)
+    }
+}
+
+impl Fake {
+    fn read_now(
         &mut self,
         req: ChunkRequest<'_>,
         _stream: Option<ReplicatedTableSchema>,
@@ -226,7 +394,14 @@ impl SourceConn for Fake {
         let table_key = self.world().table_key.clone();
         let (script, keys, insert_lsn, row_bytes) = {
             let mut world = self.world();
-            let mut script = world.script.pop_front();
+            let ranged = req
+                .range
+                .and_then(|r| world.range_script.get_mut(&r.no))
+                .and_then(VecDeque::pop_front);
+            let mut script = match ranged {
+                Some(script) => Some(script),
+                None => world.script.pop_front(),
+            };
             if let Some(Script::Remove(gone)) = script {
                 world.keys.retain(|&k| k != gone);
                 script = None;
@@ -235,6 +410,13 @@ impl SourceConn for Fake {
                 world.reads.push((after, Instant::now()));
             }
             world.limits.push(req.limit);
+            world.read_ranges.push(req.range.cloned());
+            // A keyset read stays in its range; a point read names its keys.
+            let bound = |b: &Option<String>| b.as_deref().map(|t| t.parse::<i64>().unwrap());
+            let (lo, hi) = match (&scope, req.range) {
+                (Scope::After(_), Some(r)) => (bound(&r.lo), bound(&r.hi)),
+                _ => (None, None),
+            };
             world
                 .scopes
                 .push((scope.clone(), req.filter.map(str::to_owned)));
@@ -250,6 +432,7 @@ impl SourceConn for Fake {
                     .iter()
                     .copied()
                     .filter(|&k| after.is_none_or(|a| k > a))
+                    .filter(|&k| lo.is_none_or(|lo| k >= lo) && hi.is_none_or(|hi| k < hi))
                     .take(req.limit as usize)
                     .collect(),
                 Scope::Keys(asked) => world
@@ -324,10 +507,6 @@ impl SourceConn for Fake {
             bytes: keys.len() as u64 * row_bytes,
         })
     }
-
-    async fn confirmed_flush(&mut self, _slot: &str) -> Result<Option<u64>, ChunkError> {
-        Ok(self.world().slot)
-    }
 }
 
 /// A server error with a SQLSTATE, like the one Postgres sends for a statement timeout.
@@ -392,6 +571,8 @@ struct Emits {
     lost: Arc<std::sync::atomic::AtomicBool>,
     /// No lease at all (single mode): `holds_lease` is `None`.
     single: std::sync::atomic::AtomicBool,
+    /// Holds the emit of the chunk with this key until the sender fires (or is dropped).
+    hold_key: Mutex<HashMap<i64, oneshot::Receiver<()>>>,
 }
 
 fn poisoned() -> LogError {
@@ -408,6 +589,13 @@ impl Emits {
     fn plan(&self, plan: Plan) {
         self.plan.lock().unwrap().push_back(plan);
     }
+
+    /// Holds the emit of the chunk holding `key`; returns its release.
+    fn hold(&self, key: i64) -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::channel();
+        self.hold_key.lock().unwrap().insert(key, rx);
+        tx
+    }
 }
 
 impl Emitter for Emits {
@@ -423,6 +611,19 @@ impl Emitter for Emits {
         self.record(writer, &batch);
         if self.poisoned.load(std::sync::atomic::Ordering::SeqCst) {
             return Box::pin(async { Err(poisoned()) });
+        }
+        let held = {
+            let mut holds = self.hold_key.lock().unwrap();
+            batch.iter().find_map(|c| match c.key.0[0] {
+                Value::Int(k) => holds.remove(&k),
+                _ => None,
+            })
+        };
+        if let Some(rx) = held {
+            return Box::pin(async move {
+                let _ = rx.await;
+                Ok(())
+            });
         }
         match self.plan.lock().unwrap().pop_front() {
             None | Some(Plan::Ok) => Box::pin(async { Ok(()) }),
@@ -492,6 +693,8 @@ impl Emits {
 struct Recording {
     inner: MemoryBackfills,
     done: Mutex<Vec<ChunkDone>>,
+    /// The range of each `chunk_done`, in the order of `done`.
+    done_ranges: Mutex<Vec<u32>>,
     /// Every `note_error`, in order.
     noted: Mutex<Vec<String>>,
     /// The fence of every `fail`, in order.
@@ -501,11 +704,24 @@ struct Recording {
     newer_leader_before_fail: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// Refuse (with a backend error) the next `chunk_done` that gives up a key.
     fail_next_gave_up: std::sync::atomic::AtomicBool,
+    /// Every `record_throttle`, in order.
+    throttles: Mutex<Vec<ThrottleView>>,
 }
 
 impl Recording {
     fn done(&self) -> Vec<ChunkDone> {
         self.done.lock().unwrap().clone()
+    }
+
+    /// The `chunk_done` calls of range `no`, in order.
+    fn done_of(&self, no: u32) -> Vec<ChunkDone> {
+        let ranges = self.done_ranges.lock().unwrap().clone();
+        self.done()
+            .into_iter()
+            .zip(ranges)
+            .filter(|(_, r)| *r == no)
+            .map(|(d, _)| d)
+            .collect()
     }
 }
 
@@ -555,6 +771,7 @@ impl BackfillStore for Recording {
         done: ChunkDone,
     ) -> Result<Backfill, BackfillError> {
         self.done.lock().unwrap().push(done.clone());
+        self.done_ranges.lock().unwrap().push(range);
         if done.gave_up > 0
             && self
                 .fail_next_gave_up
@@ -563,14 +780,6 @@ impl BackfillStore for Recording {
             return Err(BackfillError::Backend("injected".into()));
         }
         self.inner.chunk_done(id, range, done).await
-    }
-
-    async fn restart_ranges(
-        &self,
-        id: &str,
-        filenode: Option<u64>,
-    ) -> Result<Backfill, BackfillError> {
-        self.inner.restart_ranges(id, filenode).await
     }
 
     async fn record_key(
@@ -609,6 +818,19 @@ impl BackfillStore for Recording {
     async fn cancel(&self, id: &str) -> Result<Backfill, BackfillError> {
         self.inner.cancel(id).await
     }
+
+    async fn record_throttle(
+        &self,
+        source: &SourceId,
+        view: &ThrottleView,
+    ) -> Result<(), BackfillError> {
+        self.throttles.lock().unwrap().push(view.clone());
+        self.inner.record_throttle(source, view).await
+    }
+
+    async fn throttle(&self, source: &SourceId) -> Result<Option<ThrottleView>, BackfillError> {
+        self.inner.throttle(source).await
+    }
 }
 
 struct Harness {
@@ -620,6 +842,8 @@ struct Harness {
     shutdown: CancellationToken,
     task: tokio::task::JoinHandle<()>,
     id: String,
+    /// Publishes the source's block state (`discard: block`).
+    block: watch::Sender<walle_core::emit::BlockMap>,
 }
 
 fn config() -> BackfillConfig {
@@ -665,6 +889,7 @@ async fn start_with(
     let store = recording;
     let filter = fake.world().backfill_filter.map(str::to_owned);
     let key = fake.world().backfill_key.clone();
+    let parallelism = fake.world().backfill_parallelism;
     let id = store
         .create(NewBackfill {
             source_id: SourceId::from(SOURCE),
@@ -674,7 +899,7 @@ async fn start_with(
             pipelines: Some(vec!["p".into()]),
             initial: None,
             key,
-            parallelism: None,
+            parallelism,
         })
         .await
         .unwrap()
@@ -688,6 +913,8 @@ async fn start_with(
     if fake.world().seeded {
         seeded.replace(&[]);
     }
+    let (block, gate) = AppendGate::channel();
+    let gate = gate.for_source(&source);
     let manager = Manager::new(ManagerParts {
         source_id: source,
         publication: "pub".into(),
@@ -705,6 +932,8 @@ async fn start_with(
         registry: Arc::new(MemorySchemaRegistry::new()),
         config,
         recorder,
+        gate,
+        backlog: None,
     });
     let shutdown = CancellationToken::new();
     let task = tokio::spawn(manager.run(shutdown.clone()));
@@ -717,6 +946,7 @@ async fn start_with(
         shutdown,
         task,
         id,
+        block,
     }
 }
 
@@ -1168,6 +1398,57 @@ async fn invalid_table_fails_without_emitting() {
     }
 }
 
+/// A probe that fails transiently (here a schema mismatch from the catalog read) is retried
+/// every poll; the reason is recorded on the backfill so `walle backfill status` shows why it
+/// stays pending, and the first chunk clears it.
+#[tokio::test(start_paused = true)]
+async fn a_retried_probe_failure_is_recorded_on_the_backfill() {
+    let h = start(
+        config(),
+        10,
+        |w| w.probe = Err("schema_mismatch"),
+        |_| {},
+        None,
+    )
+    .await;
+    until("the probe failure noted", || {
+        !h.store.noted.lock().unwrap().is_empty()
+    })
+    .await;
+    let b = h.backfill().await;
+    assert_eq!(b.state, BackfillState::Pending, "{b:?}");
+    assert!(
+        b.error
+            .as_deref()
+            .is_some_and(|e| e.contains("schema does not match the catalog")),
+        "{b:?}"
+    );
+    assert!(h.emits.dispatches().is_empty());
+
+    h.fake.world().probe = Ok(Some(10));
+    let b = h.until_state(BackfillState::Completed).await;
+    assert_eq!(b.error, None, "the first chunk clears it");
+    h.stop().await;
+}
+
+/// A stale leader (distributed mode) records no probe failure on a backfill the new leader runs.
+#[tokio::test(start_paused = true)]
+async fn a_stale_leader_records_no_probe_failure() {
+    let h = start(
+        config(),
+        10,
+        |w| w.probe = Err("schema_mismatch"),
+        |e| e.lost.store(true, std::sync::atomic::Ordering::SeqCst),
+        None,
+    )
+    .await;
+    until("two probes", || h.fake.key_log().0.len() >= 2).await;
+    assert!(h.store.noted.lock().unwrap().is_empty());
+    let b = h.backfill().await;
+    assert_eq!((b.state, b.error), (BackfillState::Pending, None));
+    h.stop().await;
+}
+
 fn strings(names: &[&str]) -> Vec<String> {
     names.iter().map(|n| (*n).to_owned()).collect()
 }
@@ -1251,7 +1532,6 @@ async fn migrated_backfill_records_its_key_at_the_next_chunk() {
                     lo: None,
                     hi: None,
                 }],
-                filenode: None,
             },
         )
         .await
@@ -1408,6 +1688,8 @@ async fn rows_carry_targets_and_read_op() {
         registry: Arc::new(MemorySchemaRegistry::new()),
         config: config(),
         recorder: BackfillRecorder::noop(&SourceId::from(SOURCE)),
+        gate: AppendGate::open(),
+        backlog: None,
     });
     let shutdown = CancellationToken::new();
     let task = tokio::spawn(manager.run(shutdown.clone()));
@@ -1958,7 +2240,6 @@ mod followups {
                         lo: None,
                         hi: None,
                     }],
-                    filenode: None,
                 },
             )
             .await
@@ -1991,6 +2272,1175 @@ mod followups {
             ]
         );
         assert_eq!(b.rows, 10);
+        h.stop().await;
+    }
+}
+
+fn range(no: u32, lo: Option<i64>, hi: Option<i64>) -> RangeSpec {
+    RangeSpec {
+        no,
+        lo: lo.map(|k| k.to_string()),
+        hi: hi.map(|k| k.to_string()),
+    }
+}
+
+/// The probe plans with the backfill's own parallelism, else the config's, capped at 64; a
+/// backfill with a stored plan plans nothing.
+#[tokio::test(start_paused = true)]
+async fn ranges_are_planned_with_the_backfill_parallelism_else_the_config() {
+    let config = BackfillConfig {
+        parallelism: 3,
+        min_rows_per_range: 1_000,
+        ..config()
+    };
+    let h = start(config.clone(), 3, |_| {}, |_| {}, None).await;
+    h.until_state(BackfillState::Completed).await;
+    assert_eq!(
+        h.fake.world().range_requests,
+        [RangeRequest {
+            parallelism: 3,
+            min_rows_per_range: 1_000,
+        }]
+    );
+    h.stop().await;
+
+    for (asked, planned) in [(Some(5), 5), (Some(1_000), 64), (Some(0), 1)] {
+        let h = start(
+            config.clone(),
+            3,
+            |w| w.backfill_parallelism = asked,
+            |_| {},
+            None,
+        )
+        .await;
+        h.until_state(BackfillState::Completed).await;
+        assert_eq!(
+            h.fake.world().range_requests[0].parallelism,
+            planned,
+            "{asked:?}"
+        );
+        h.stop().await;
+    }
+
+    // Resumed with a stored plan: the probe is asked for one range, and the stored plan stays.
+    let h = start(config, 10, |w| w.seeded = false, |_| {}, None).await;
+    h.store
+        .start(
+            &h.id,
+            None,
+            StartPlan {
+                key_source: KeySource::PrimaryKey,
+                key_columns: vec!["id".into()],
+                ranges: vec![range(0, None, Some(6)), range(1, Some(6), None)],
+            },
+        )
+        .await
+        .unwrap();
+    h.seeded.replace(&[]);
+    let b = h.until_state(BackfillState::Completed).await;
+    assert_eq!(h.fake.world().range_requests[0].parallelism, 1);
+    assert_eq!(b.ranges.len(), 2);
+    assert_eq!(b.rows, 10);
+    h.stop().await;
+}
+
+/// A plan of several ranges is stored. Read with parallelism 1 (e.g. a plan stored under a
+/// higher one), its ranges are read one after another, each keyset read bounded by its range,
+/// every key exactly once and in order.
+#[tokio::test(start_paused = true)]
+async fn planned_ranges_are_stored_and_read_one_after_another() {
+    let plan = vec![
+        range(0, None, Some(5)),
+        range(1, Some(5), Some(9)),
+        range(2, Some(9), None),
+    ];
+    let h = start(
+        BackfillConfig {
+            parallelism: 1,
+            ..config()
+        },
+        12,
+        |w| w.plan = plan.clone(),
+        |_| {},
+        None,
+    )
+    .await;
+    let b = h.until_state(BackfillState::Completed).await;
+    let specs: Vec<RangeSpec> = b.ranges.iter().map(|r| r.spec.clone()).collect();
+    assert_eq!(specs, plan, "the planned ranges are stored");
+    assert!(b.ranges.iter().all(RangeState::is_settled));
+    assert_eq!(
+        b.ranges.iter().map(|r| r.rows).collect::<Vec<_>>(),
+        [4, 4, 4]
+    );
+    assert_eq!(b.rows, 12);
+    let keys: Vec<i64> = h
+        .emits
+        .chunks()
+        .into_iter()
+        .flat_map(|(_, _, k)| k)
+        .collect();
+    assert_eq!(keys, (1..=12).collect::<Vec<_>>());
+    // Range by range: no read of a range after a read of a later one.
+    let read: Vec<u32> = h
+        .fake
+        .world()
+        .read_ranges
+        .iter()
+        .map(|r| r.as_ref().expect("every read names its range").no)
+        .collect();
+    assert!(read.windows(2).all(|w| w[0] <= w[1]), "{read:?}");
+    assert_eq!(read.first(), Some(&0));
+    assert_eq!(read.last(), Some(&2));
+    // Each range's keyset scan starts at its own beginning.
+    let read_ranges = h.fake.world().read_ranges.clone();
+    let starts: Vec<(u32, Option<i64>)> = read_ranges
+        .iter()
+        .zip(h.fake.reads())
+        .map(|(r, (after, _))| (r.as_ref().unwrap().no, after))
+        .collect();
+    for no in 0..3 {
+        assert_eq!(
+            starts.iter().find(|(n, _)| *n == no).map(|(_, a)| *a),
+            Some(None),
+            "range {no} starts with no bound: {starts:?}"
+        );
+    }
+    h.stop().await;
+}
+
+/// A resume reads only the ranges not yet settled, each from its own cursor.
+#[tokio::test(start_paused = true)]
+async fn resume_reads_only_unsettled_ranges_from_their_cursors() {
+    let h = start(config(), 12, |w| w.seeded = false, |_| {}, None).await;
+    h.store
+        .start(
+            &h.id,
+            None,
+            StartPlan {
+                key_source: KeySource::PrimaryKey,
+                key_columns: vec!["id".into()],
+                ranges: vec![
+                    range(0, None, Some(5)),
+                    range(1, Some(5), Some(9)),
+                    range(2, Some(9), None),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    let done = |key: i64, rows: u64, last: bool| ChunkDone {
+        cursor: Some(cursor(key)),
+        rows,
+        evicted: 0,
+        last,
+        requeue: Vec::new(),
+        settled: Vec::new(),
+        gave_up: 0,
+        gave_up_keys: Vec::new(),
+    };
+    h.store
+        .chunk_done(&h.id, 0, done(4, 4, true))
+        .await
+        .unwrap();
+    h.store
+        .chunk_done(&h.id, 2, done(10, 2, false))
+        .await
+        .unwrap();
+    h.seeded.replace(&[]);
+    let b = h.until_state(BackfillState::Completed).await;
+    let read_ranges = h.fake.world().read_ranges.clone();
+    let reads: Vec<(u32, Option<i64>)> = read_ranges
+        .iter()
+        .zip(h.fake.reads())
+        .map(|(r, (after, _))| (r.as_ref().unwrap().no, after))
+        .collect();
+    assert_eq!(reads, [(1, None), (2, Some(10))]);
+    let keys: Vec<i64> = h
+        .emits
+        .chunks()
+        .into_iter()
+        .flat_map(|(_, _, k)| k)
+        .collect();
+    assert_eq!(keys, [5, 6, 7, 8, 11, 12]);
+    assert_eq!(b.rows, 12);
+    h.stop().await;
+}
+
+/// An abandoned follow-up chunk is redone like any chunk: its keys stay in the follow-up set,
+/// with no attempt added.
+#[tokio::test(start_paused = true)]
+async fn abandoned_followup_is_redone_with_its_keys_kept_and_no_attempt_added() {
+    let h = start(
+        BackfillConfig {
+            max_pending_chunks: 1,
+            ..config()
+        },
+        10,
+        |w| {
+            w.script.extend([
+                Script::StreamPartial { key: 1, xid: 25 },
+                // The follow-up chunk: xmin 5 is below the history floor 10.
+                Script::Snapshot("5:20:"),
+            ]);
+        },
+        |_| {},
+        None,
+    )
+    .await;
+    let b = h.until_state(BackfillState::Completed).await;
+    assert_eq!(
+        h.fake.scopes(),
+        vec![
+            Scope::After(None),
+            Scope::Keys(vec![1]),
+            Scope::Keys(vec![1]),
+            Scope::After(Some(5)),
+            Scope::After(Some(10)),
+        ]
+    );
+    let done = h.store.done();
+    assert_eq!(
+        done[0].requeue,
+        vec![FollowUp {
+            key: cursor(1),
+            attempts: 1
+        }]
+    );
+    // The redone follow-up settles the key; nothing requeued (no attempt added) or given up.
+    assert_eq!(done[1].cursor, None);
+    assert_eq!(done[1].settled, vec![cursor(1)]);
+    assert!(done[1].requeue.is_empty());
+    assert_eq!(done[1].gave_up, 0);
+    assert_eq!((b.rows, b.gave_up), (10, 0));
+    h.stop().await;
+}
+
+/// Several key ranges of one table read at once, within the source's connection budget.
+mod parallel {
+    use super::*;
+
+    /// Four ranges of keys `1..=40`, ten keys each.
+    fn four_ranges() -> Vec<RangeSpec> {
+        vec![
+            range(0, None, Some(11)),
+            range(1, Some(11), Some(21)),
+            range(2, Some(21), Some(31)),
+            range(3, Some(31), None),
+        ]
+    }
+
+    fn two_ranges() -> Vec<RangeSpec> {
+        vec![range(0, None, Some(11)), range(1, Some(11), None)]
+    }
+
+    fn parallel(parallelism: u32, max_connections: u32) -> BackfillConfig {
+        BackfillConfig {
+            parallelism,
+            max_connections,
+            ..config()
+        }
+    }
+
+    /// Every chunk key of range `no`, in dispatch order.
+    fn keys_of(h: &Harness, lo: i64, hi: i64) -> Vec<i64> {
+        h.emits
+            .chunks()
+            .into_iter()
+            .flat_map(|(_, _, k)| k)
+            .filter(|k| (lo..hi).contains(k))
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ranges_read_concurrently_up_to_max_connections() {
+        let h = start(
+            parallel(4, 2),
+            40,
+            |w| {
+                w.plan = four_ranges();
+                w.read_delay = Duration::from_millis(100);
+            },
+            |_| {},
+            None,
+        )
+        .await;
+        let b = h.until_state(BackfillState::Completed).await;
+        assert_eq!(b.rows, 40);
+        let (most_reading, most_connections) = {
+            let world = h.fake.world();
+            (world.most_reading, world.most_connections)
+        };
+        assert_eq!(most_reading, 2, "two permits: two reads at once");
+        // The chunk reads (two at most) and the manager's own connection.
+        assert!(most_connections <= 3, "{most_connections}");
+        // Every range read, each from its own beginning, each key once and in order.
+        let reads = h.fake.range_reads();
+        for no in 0..4 {
+            assert!(reads.contains(&(no, None)), "range {no}: {reads:?}");
+        }
+        for (lo, hi) in [(1, 11), (11, 21), (21, 31), (31, 41)] {
+            assert_eq!(keys_of(&h, lo, hi), (lo..hi).collect::<Vec<_>>());
+        }
+        h.stop().await;
+    }
+
+    /// Range 0's chunk is abandoned and redone while range 1 has a chunk dispatched and held:
+    /// range 1's pending chunks are neither dropped nor read again, and its cursor keeps moving.
+    #[tokio::test(start_paused = true)]
+    async fn range_redo_leaves_other_ranges_alone() {
+        let mut held = None;
+        let h = start(
+            parallel(2, 2),
+            20,
+            |w| {
+                w.plan = two_ranges();
+                w.range_script
+                    .insert(0, VecDeque::from([Script::Snapshot("5:20:")]));
+            },
+            |e| held = Some(e.hold(11)),
+            None,
+        )
+        .await;
+        until("range 0 redone, range 1's first chunk held", || {
+            h.fake
+                .range_reads()
+                .iter()
+                .filter(|r| **r == (0, None))
+                .count()
+                == 2
+                && h.emits.chunks().iter().any(|(_, _, k)| k.contains(&11))
+        })
+        .await;
+        let reads = h.fake.range_reads();
+        let redo = reads.iter().rposition(|r| *r == (0, None)).unwrap();
+        let range1 = reads.iter().position(|r| *r == (1, None)).unwrap();
+        assert!(range1 < redo, "range 1 read while range 0 redid: {reads:?}");
+        until("range 0 settled while range 1 is held", || {
+            h.store.done_of(0).last().is_some_and(|d| d.last)
+        })
+        .await;
+        assert!(h.store.done_of(1).is_empty());
+        held.take().unwrap().send(()).unwrap();
+        let b = h.until_state(BackfillState::Completed).await;
+        assert_eq!(b.rows, 20);
+        let reads = h.fake.range_reads();
+        let range1: Vec<Option<i64>> = reads
+            .iter()
+            .filter(|(no, _)| *no == 1)
+            .map(|(_, a)| *a)
+            .collect();
+        assert_eq!(range1, [None, Some(15), Some(20)], "{reads:?}");
+        assert_eq!(keys_of(&h, 11, 21), (11..21).collect::<Vec<_>>());
+        assert_eq!(keys_of(&h, 1, 11), (1..11).collect::<Vec<_>>());
+        let cursors: Vec<_> = h.store.done_of(1).into_iter().map(|d| d.cursor).collect();
+        assert_eq!(
+            cursors,
+            [Some(cursor(15)), Some(cursor(20)), Some(cursor(20))]
+        );
+        h.stop().await;
+    }
+
+    /// A chunk waiting for the stream frontier holds no source connection: with one permit,
+    /// both ranges read their pending chunks though none is ever dispatched.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_chunk_releases_its_permit() {
+        let h = start(
+            BackfillConfig {
+                max_pending_chunks: 2,
+                ..parallel(2, 1)
+            },
+            20,
+            |w| {
+                w.plan = two_ranges();
+                w.slot = Some(0);
+            },
+            |_| {},
+            None,
+        )
+        .await;
+        until("four reads", || h.fake.range_reads().len() == 4).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let mut reads = h.fake.range_reads();
+        reads.sort();
+        assert_eq!(reads, [(0, None), (0, Some(5)), (1, None), (1, Some(15))]);
+        assert!(h.emits.dispatches().is_empty());
+        assert_eq!(h.fake.world().most_reading, 1);
+        h.stop().await;
+    }
+
+    /// Each range's cursor moves over its own durable prefix: range 0's held first chunk keeps
+    /// its cursor back while range 1's moves on.
+    #[tokio::test(start_paused = true)]
+    async fn cursor_per_range_moves_over_its_own_durable_prefix() {
+        let mut held = None;
+        let h = start(
+            parallel(2, 2),
+            20,
+            |w| w.plan = two_ranges(),
+            |e| held = Some(e.hold(1)),
+            None,
+        )
+        .await;
+        until("range 1 settled", || {
+            h.store.done_of(1).last().is_some_and(|d| d.last)
+        })
+        .await;
+        assert!(h.store.done_of(0).is_empty(), "{:?}", h.store.done_of(0));
+        assert_eq!(h.backfill().await.state, BackfillState::Running);
+        held.take().unwrap().send(()).unwrap();
+        let b = h.until_state(BackfillState::Completed).await;
+        let cursors: Vec<_> = h.store.done_of(0).into_iter().map(|d| d.cursor).collect();
+        assert_eq!(
+            cursors,
+            [Some(cursor(5)), Some(cursor(10)), Some(cursor(10))]
+        );
+        assert_eq!(b.rows, 20);
+        h.stop().await;
+    }
+
+    /// Once the lease is gone, no range records a cursor or a failure, and every range stops:
+    /// the table task ends (here the scheduler, which a lost lease does not stop in this
+    /// harness, picks the backfill up again: a second probe).
+    #[tokio::test(start_paused = true)]
+    async fn lease_loss_stops_every_range_without_writes() {
+        let (mut held0, mut held1) = (None, None);
+        let h = start(
+            parallel(2, 2),
+            20,
+            |w| w.plan = two_ranges(),
+            |e| {
+                held0 = Some(e.hold(1));
+                held1 = Some(e.hold(11));
+            },
+            None,
+        )
+        .await;
+        until("both ranges dispatched", || {
+            let chunks = h.emits.chunks();
+            [1, 11]
+                .iter()
+                .all(|k| chunks.iter().any(|(_, _, keys)| keys.contains(k)))
+        })
+        .await;
+        h.emits
+            .lost
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        held0.take().unwrap().send(()).unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        held1.take().unwrap().send(()).unwrap();
+        until("the table task ended", || h.fake.world().probed.len() >= 2).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(h.store.done().is_empty(), "{:?}", h.store.done());
+        assert!(h.store.fences.lock().unwrap().is_empty());
+        let b = h.backfill().await;
+        assert_eq!((b.state, b.error), (BackfillState::Running, None));
+        assert!(b.ranges.iter().all(|r| r.cursor.is_none()));
+        h.stop().await;
+    }
+
+    /// A cancel closes the windows of every range's pending chunks: none is dispatched.
+    #[tokio::test(start_paused = true)]
+    async fn cancel_closes_every_range_window() {
+        let h = start(
+            parallel(2, 2),
+            20,
+            |w| {
+                w.plan = two_ranges();
+                w.slot = Some(0);
+            },
+            |_| {},
+            None,
+        )
+        .await;
+        until("both ranges pending", || h.fake.range_reads().len() == 4).await;
+        assert_eq!(h.reconciler.open_windows(), 4);
+        h.store.cancel(&h.id).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        h.fake.world().slot = Some(u64::MAX);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(h.reconciler.open_windows(), 0);
+        assert!(h.emits.dispatches().is_empty());
+        assert_eq!(h.backfill().await.state, BackfillState::Cancelled);
+        h.stop().await;
+    }
+
+    /// `fail` from one range fails the backfill and stops the others.
+    #[tokio::test(start_paused = true)]
+    async fn failing_range_fails_the_backfill_and_stops_the_others() {
+        let h = start(
+            parallel(2, 2),
+            20,
+            |w| {
+                w.plan = two_ranges();
+                w.range_script
+                    .insert(0, std::iter::repeat_n(Script::Decode, 6).collect());
+                // Range 1 never gets past the frontier.
+                w.slot = Some(0);
+            },
+            |_| {},
+            None,
+        )
+        .await;
+        let b = h.until_state(BackfillState::Failed).await;
+        assert!(
+            b.error.as_deref().unwrap().contains("after 5 retries"),
+            "{b:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(h.reconciler.open_windows(), 0);
+        assert!(h.emits.dispatches().is_empty());
+        h.stop().await;
+    }
+
+    /// The chunk instruments carry `range` when the backfill has more than one range; the
+    /// active-range gauge counts the ranges being read.
+    #[tokio::test(start_paused = true)]
+    async fn multi_range_metrics_carry_the_range() {
+        let capture = MetricsCapture::new();
+        let h = start(
+            parallel(2, 2),
+            20,
+            |w| w.plan = two_ranges(),
+            |_| {},
+            Some(BackfillMetrics::new(&capture.meter())),
+        )
+        .await;
+        h.until_state(BackfillState::Completed).await;
+        h.stop().await;
+        let m = capture.collect().await;
+        for no in ["0", "1"] {
+            assert_eq!(
+                m.counter(
+                    "walle.backfill.rows",
+                    &[("source", SOURCE), ("table", "t"), ("range", no)]
+                ),
+                Some(10.0),
+                "{no}"
+            );
+        }
+        assert_eq!(
+            m.gauge("walle.backfill.ranges.active", &[("source", SOURCE)]),
+            Some(0.0)
+        );
+    }
+
+    /// One range: the instruments carry no `range`.
+    #[tokio::test(start_paused = true)]
+    async fn single_range_metrics_carry_no_range() {
+        let capture = MetricsCapture::new();
+        let h = start(
+            config(),
+            10,
+            |_| {},
+            |_| {},
+            Some(BackfillMetrics::new(&capture.meter())),
+        )
+        .await;
+        h.until_state(BackfillState::Completed).await;
+        h.stop().await;
+        let m = capture.collect().await;
+        assert_eq!(
+            m.counter("walle.backfill.rows", &[("source", SOURCE), ("table", "t")]),
+            Some(10.0)
+        );
+        assert_eq!(
+            m.counter(
+                "walle.backfill.rows",
+                &[("source", SOURCE), ("table", "t"), ("range", "0")]
+            ),
+            None
+        );
+    }
+}
+
+/// The read permits: a lowered limit takes effect as held permits come back, a raised one at
+/// once, and idle connections never outnumber the limit.
+#[tokio::test(start_paused = true)]
+async fn read_permits_follow_their_limit() {
+    let fake = Fake::default();
+    let permits = ReadPermits::new(Arc::new(fake.clone()), 2);
+    let mut a = permits.acquire().await;
+    let mut b = permits.acquire().await;
+    assert_eq!(permits.semaphore.available_permits(), 0);
+    let (ca, cb) = (a.conn().await.unwrap(), b.conn().await.unwrap());
+    assert_eq!(fake.world().connections, 2);
+    permits.set_limit(1);
+    a.put_back(ca);
+    drop(a);
+    assert_eq!(permits.semaphore.available_permits(), 0, "forgotten");
+    b.put_back(cb);
+    drop(b);
+    assert_eq!(permits.semaphore.available_permits(), 1);
+    assert_eq!(
+        fake.world().connections,
+        1,
+        "one idle connection at limit 1"
+    );
+    permits.set_limit(3);
+    assert_eq!(permits.semaphore.available_permits(), 3);
+    // An idle connection is reused, not reopened.
+    let mut c = permits.acquire().await;
+    let conn = c.conn().await.unwrap();
+    assert_eq!(fake.world().most_connections, 2);
+    drop(conn);
+    drop(c);
+    assert_eq!(
+        fake.world().connections,
+        0,
+        "a taken connection not put back is closed"
+    );
+    permits.clear_idle();
+    // Lowered while nothing is held: at once.
+    permits.set_limit(1);
+    assert_eq!(permits.semaphore.available_permits(), 1);
+}
+
+/// Ruling R7: a permit coming back while the limit is lowered is released or forgotten under the
+/// limit's lock, so a `set_limit` between deciding and releasing cannot record a debt for a
+/// permit that is then released anyway (one read too many until the next one comes back).
+#[tokio::test]
+async fn a_lowered_limit_never_over_admits_while_a_permit_comes_back() {
+    let permits = Arc::new(ReadPermits::new(Arc::new(Fake::default()), 2));
+    let a = permits.acquire().await;
+    let b = permits.acquire().await;
+    let lowering: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+    {
+        let permits = Arc::clone(&permits);
+        let lowering = Arc::clone(&lowering);
+        BEFORE_RELEASE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                // Another thread lowers the limit right as `a` comes back, and gets as far as it
+                // can before `a` is released.
+                let thread = std::thread::spawn(move || permits.set_limit(1));
+                std::thread::sleep(Duration::from_millis(50));
+                *lowering.lock().unwrap() = Some(thread);
+            }));
+        });
+    }
+    drop(a);
+    lowering.lock().unwrap().take().unwrap().join().unwrap();
+    assert_eq!(
+        permits.semaphore.available_permits(),
+        0,
+        "limit 1 with `b` held: no permit to hand out"
+    );
+    drop(b);
+    assert_eq!(permits.semaphore.available_permits(), 1);
+}
+
+/// The throttle in the manager: it sets the read limit from the signals every interval, records
+/// each change of state, and cancels the chunk reads a waiting session is blocked by.
+mod throttle {
+    use super::*;
+    use walle_core::backfill::ThrottleMode;
+    use walle_core::emit::{BlockMap, Blocked};
+
+    fn throttled(max_connections: u32) -> BackfillConfig {
+        BackfillConfig {
+            parallelism: 4,
+            max_connections,
+            throttle: ThrottleConfig {
+                interval: Duration::from_secs(1),
+                max_slot_lag: Some(1000),
+                ..ThrottleConfig::default()
+            },
+            ..config()
+        }
+    }
+
+    /// Four ranges of keys `1..=40`, ten keys each.
+    fn four_ranges() -> Vec<RangeSpec> {
+        vec![
+            range(0, None, Some(11)),
+            range(1, Some(11), Some(21)),
+            range(2, Some(21), Some(31)),
+            range(3, Some(31), None),
+        ]
+    }
+
+    fn views(h: &Harness) -> Vec<(ThrottleMode, Vec<String>, u32)> {
+        h.store
+            .throttles
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|v| (v.state, v.reasons.clone(), v.limit))
+            .collect()
+    }
+
+    fn reads_started(h: &Harness) -> usize {
+        h.fake.world().limits.len()
+    }
+
+    /// With the default throttle, an idle healthy source runs its backfill at the full limit
+    /// and records that once.
+    #[tokio::test(start_paused = true)]
+    async fn idle_healthy_source_is_not_throttled() {
+        let capture = MetricsCapture::new();
+        let h = start(
+            config(),
+            20,
+            |_| {},
+            |_| {},
+            Some(BackfillMetrics::new(&capture.meter())),
+        )
+        .await;
+        assert!(config().throttle.enabled, "on by default");
+        h.until_state(BackfillState::Completed).await;
+        // Past a few intervals.
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        assert!(
+            !h.fake.world().signal_requests.is_empty(),
+            "the signals were read"
+        );
+        assert_eq!(views(&h), [(ThrottleMode::Running, Vec::new(), 4)]);
+        h.stop().await;
+        let m = capture.collect().await;
+        let source = [("source", SOURCE)];
+        assert_eq!(m.gauge("walle.backfill.throttle.limit", &source), Some(4.0));
+        assert_eq!(m.gauge("walle.backfill.throttle.state", &source), Some(0.0));
+        assert_eq!(m.counter("walle.backfill.throttle.events", &source), None);
+        assert_eq!(
+            m.counter("walle.backfill.throttle.signal_unavailable", &source),
+            None
+        );
+    }
+
+    /// A slot lag over its limit halves the reads every interval down to a pause, during which no
+    /// read starts; once it is gone they come back one at a time.
+    #[tokio::test(start_paused = true)]
+    async fn slot_lag_halves_the_reads_then_pauses_and_recovers() {
+        let capture = MetricsCapture::new();
+        let h = start(
+            throttled(4),
+            400,
+            |w| {
+                w.plan = four_ranges();
+                w.read_delay = Duration::from_millis(300);
+                w.signals.slot_lag = Some(5000);
+            },
+            |_| {},
+            Some(BackfillMetrics::new(&capture.meter())),
+        )
+        .await;
+        until("paused", || {
+            views(&h)
+                .iter()
+                .any(|(state, _, _)| *state == ThrottleMode::Paused)
+        })
+        .await;
+        // The first record is the manager's start.
+        assert_eq!(views(&h)[0], (ThrottleMode::Running, Vec::new(), 4));
+        let lowered: Vec<_> = views(&h).into_iter().skip(1).take(3).collect();
+        let lag = vec!["slot_lag".to_owned()];
+        assert_eq!(
+            lowered,
+            [
+                (ThrottleMode::Throttled, lag.clone(), 2),
+                (ThrottleMode::Throttled, lag.clone(), 1),
+                (ThrottleMode::Paused, lag.clone(), 0),
+            ]
+        );
+        // Reads in flight end; no new one starts while paused.
+        until("no read running", || h.fake.world().reading == 0).await;
+        let started = reads_started(&h);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(reads_started(&h), started, "paused");
+        assert_ne!(h.backfill().await.state, BackfillState::Completed);
+
+        h.fake.world().signals.slot_lag = Some(0);
+        until("running again", || {
+            views(&h).last().map(|v| v.0) == Some(ThrottleMode::Running)
+        })
+        .await;
+        assert_ne!(
+            h.backfill().await.state,
+            BackfillState::Completed,
+            "recovered while reading"
+        );
+        let recovered: Vec<u32> = views(&h).iter().skip(4).map(|v| v.2).collect();
+        assert_eq!(recovered, [1, 2, 3, 4], "one more read per interval");
+        let b = h.until_state(BackfillState::Completed).await;
+        assert_eq!(b.rows, 400);
+        h.stop().await;
+        let m = capture.collect().await;
+        assert!(
+            m.counter(
+                "walle.backfill.throttle.events",
+                &[("source", SOURCE), ("signal", "slot_lag")]
+            )
+            .is_some_and(|n| n >= 3.0)
+        );
+        assert_eq!(
+            m.gauge("walle.backfill.throttle.limit", &[("source", SOURCE)]),
+            Some(4.0)
+        );
+    }
+
+    /// The source blocked by `discard: block` pauses the reads until the block lifts.
+    #[tokio::test(start_paused = true)]
+    async fn blocked_source_pauses_reads_until_unblocked() {
+        let h = start(
+            throttled(2),
+            40,
+            |w| {
+                w.plan = four_ranges();
+                w.read_delay = Duration::from_millis(300);
+            },
+            |_| {},
+            None,
+        )
+        .await;
+        let blocked: BlockMap = [(
+            SourceId::from(SOURCE),
+            Blocked {
+                pipelines: vec!["p".into()],
+                reasons: Vec::new(),
+            },
+        )]
+        .into();
+        h.block.send_replace(blocked);
+        until("paused", || {
+            views(&h).get(1).cloned()
+                == Some((ThrottleMode::Paused, vec!["log_blocked".to_owned()], 0))
+        })
+        .await;
+        until("no read running", || h.fake.world().reading == 0).await;
+        let started = reads_started(&h);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(reads_started(&h), started, "paused while blocked");
+
+        h.block.send_replace(BlockMap::new());
+        let b = h.until_state(BackfillState::Completed).await;
+        assert_eq!(b.rows, 40);
+        assert_eq!(
+            views(&h).last().cloned(),
+            Some((ThrottleMode::Running, Vec::new(), 2)),
+            "back to where it was"
+        );
+        h.stop().await;
+    }
+
+    /// A session waiting on a lock a chunk read holds cancels that read (its connection is
+    /// closed, not kept) and pauses the reads for one interval; the chunk is read again after
+    /// its backoff, with no row lost or doubled.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_ddl_cancels_the_blocking_chunk_read() {
+        let capture = MetricsCapture::new();
+        let h = start(
+            throttled(4),
+            10,
+            |w| {
+                w.read_delay = Duration::from_secs(20);
+                w.ddl_waits = 1;
+            },
+            |_| {},
+            Some(BackfillMetrics::new(&capture.meter())),
+        )
+        .await;
+        let b = h.until_state(BackfillState::Completed).await;
+        assert_eq!(b.rows, 10);
+        let starts = h.fake.world().read_starts.clone();
+        // Three chunks (5, 5 and the empty last one) and the cancelled first one.
+        assert_eq!(starts.len(), 4, "{starts:?}");
+        assert!(
+            starts[1] - starts[0] < Duration::from_secs(5),
+            "cancelled within an interval and redone after its backoff, not after its 20 s: {:?}",
+            starts[1] - starts[0]
+        );
+        let firsts = h
+            .fake
+            .reads()
+            .into_iter()
+            .filter(|(after, _)| after.is_none())
+            .count();
+        assert_eq!(firsts, 1, "the cancelled read returned nothing");
+        let keys: Vec<i64> = h
+            .emits
+            .chunks()
+            .into_iter()
+            .flat_map(|(_, _, k)| k)
+            .collect();
+        assert_eq!(keys, (1..=10).collect::<Vec<_>>());
+        assert!(
+            views(&h).contains(&(ThrottleMode::Paused, vec!["ddl_waiting".to_owned()], 0)),
+            "{:?}",
+            views(&h)
+        );
+        assert_eq!(views(&h).last().map(|v| v.0), Some(ThrottleMode::Running));
+        assert_eq!(
+            h.fake.world().connections,
+            1,
+            "only the manager's own once done"
+        );
+        h.stop().await;
+        let m = capture.collect().await;
+        assert_eq!(
+            m.counter(
+                "walle.backfill.chunks",
+                &[
+                    ("source", SOURCE),
+                    ("table", "t"),
+                    ("outcome", "abandoned"),
+                    ("reason", "yield_to_ddl")
+                ]
+            ),
+            Some(1.0)
+        );
+        assert_eq!(
+            m.counter(
+                "walle.backfill.throttle.events",
+                &[("source", SOURCE), ("signal", "ddl_waiting")]
+            ),
+            Some(1.0)
+        );
+    }
+
+    /// Off, a waiting session cancels nothing.
+    #[tokio::test(start_paused = true)]
+    async fn yield_to_ddl_off_cancels_nothing() {
+        let mut config = throttled(4);
+        config.throttle.yield_to_ddl = false;
+        let h = start(
+            config,
+            10,
+            |w| {
+                w.read_delay = Duration::from_secs(3);
+                w.ddl_waits = 100;
+            },
+            |_| {},
+            None,
+        )
+        .await;
+        h.until_state(BackfillState::Completed).await;
+        assert_eq!(h.fake.world().read_starts.len(), 3, "nothing cancelled");
+        h.stop().await;
+    }
+
+    /// The throttle at its full limit leaves `max_rows_per_second` a hard cap.
+    #[tokio::test(start_paused = true)]
+    async fn max_rows_per_second_still_caps() {
+        let h = start(
+            BackfillConfig {
+                max_rows_per_second: Some(10),
+                ..throttled(4)
+            },
+            100,
+            |_| {},
+            |_| {},
+            None,
+        )
+        .await;
+        until("eight reads", || h.fake.reads().len() >= 8).await;
+        let mut at: Vec<Instant> = h.fake.reads().iter().map(|(_, at)| *at).collect();
+        at.sort();
+        for pair in at.windows(2) {
+            assert!(pair[1] - pair[0] >= Duration::from_millis(500), "{at:?}");
+        }
+        assert!(
+            views(&h)
+                .iter()
+                .all(|(state, _, _)| *state == ThrottleMode::Running)
+        );
+        h.stop().await;
+    }
+
+    /// A configured signal the role cannot read is counted every interval, logged once, and
+    /// never throttles; one that is not configured is not counted.
+    #[tokio::test(start_paused = true)]
+    async fn hidden_signals_are_counted_not_throttled() {
+        let capture = MetricsCapture::new();
+        let mut config = throttled(4);
+        config.throttle.max_active_backends = Some(1);
+        let h = start(
+            config,
+            40,
+            |w| {
+                w.plan = four_ranges();
+                w.read_delay = Duration::from_secs(1);
+                w.signals.active_backends = None;
+                w.signals.longest_query = None;
+                w.signals.hidden = vec!["active_backends", "query_age"];
+            },
+            |_| {},
+            Some(BackfillMetrics::new(&capture.meter())),
+        )
+        .await;
+        h.until_state(BackfillState::Completed).await;
+        assert_eq!(views(&h), [(ThrottleMode::Running, Vec::new(), 4)]);
+        let polls = h.fake.world().signal_requests.len() as f64;
+        h.stop().await;
+        let m = capture.collect().await;
+        let hidden = |signal| {
+            m.counter(
+                "walle.backfill.throttle.signal_unavailable",
+                &[("source", SOURCE), ("signal", signal)],
+            )
+        };
+        assert_eq!(hidden("active_backends"), Some(polls));
+        assert_eq!(hidden("query_age"), None, "not configured");
+    }
+
+    /// Disabled (and not yielding), nothing is read and the reads run at `max_connections`;
+    /// the start still records `Running`.
+    #[tokio::test(start_paused = true)]
+    async fn disabled_throttle_reads_no_signal() {
+        let mut config = throttled(4);
+        config.throttle.enabled = false;
+        config.throttle.yield_to_ddl = false;
+        let h = start(
+            config,
+            10,
+            |w| w.signals.slot_lag = Some(1 << 40),
+            |_| {},
+            None,
+        )
+        .await;
+        h.until_state(BackfillState::Completed).await;
+        assert!(h.fake.world().signal_requests.is_empty());
+        assert_eq!(views(&h), [(ThrottleMode::Running, Vec::new(), 4)]);
+        h.stop().await;
+    }
+
+    /// Disabled, the throttle adapts nothing (a huge slot lag never lowers the reads) and reads
+    /// no load signal, but a waiting session still cancels the read it is blocked by.
+    #[tokio::test(start_paused = true)]
+    async fn disabled_throttle_still_yields_to_ddl() {
+        let capture = MetricsCapture::new();
+        let mut config = throttled(4);
+        config.throttle.enabled = false;
+        assert!(config.throttle.yield_to_ddl, "on by default");
+        let h = start(
+            config,
+            10,
+            |w| {
+                w.read_delay = Duration::from_secs(20);
+                w.ddl_waits = 1;
+                w.signals.slot_lag = Some(1 << 40);
+            },
+            |_| {},
+            Some(BackfillMetrics::new(&capture.meter())),
+        )
+        .await;
+        let b = h.until_state(BackfillState::Completed).await;
+        assert_eq!(b.rows, 10);
+        let (starts, loads) = {
+            let world = h.fake.world();
+            (world.read_starts.clone(), world.signal_loads.clone())
+        };
+        assert_eq!(
+            starts.len(),
+            4,
+            "the first chunk was cancelled and read again"
+        );
+        assert!(starts[1] - starts[0] < Duration::from_secs(5));
+        assert!(
+            !loads.is_empty() && loads.iter().all(|load| !load),
+            "{loads:?}"
+        );
+        let limits: Vec<u32> = views(&h).iter().map(|v| v.2).collect();
+        assert!(
+            limits.iter().all(|&l| l == 0 || l == 4),
+            "only the yield's pause, never a throttle: {:?}",
+            views(&h)
+        );
+        h.stop().await;
+        let m = capture.collect().await;
+        assert_eq!(
+            m.counter(
+                "walle.backfill.chunks",
+                &[
+                    ("source", SOURCE),
+                    ("table", "t"),
+                    ("outcome", "abandoned"),
+                    ("reason", "yield_to_ddl")
+                ]
+            ),
+            Some(1.0)
+        );
+        assert_eq!(
+            m.counter(
+                "walle.backfill.throttle.events",
+                &[("source", SOURCE), ("signal", "slot_lag")]
+            ),
+            None
+        );
+    }
+
+    /// A read seen blocking that has ended by the time the signals come back is not confused
+    /// with the next read on its (pooled) connection, which holds no lock anyone waits on.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_read_seen_blocking_is_cancelled() {
+        let capture = MetricsCapture::new();
+        let h = start(
+            throttled(4),
+            2000,
+            |w| {
+                w.read_delay = Duration::from_millis(33);
+                w.signal_delay = Duration::from_millis(901);
+                w.ddl_waits = 1;
+            },
+            |_| {},
+            Some(BackfillMetrics::new(&capture.meter())),
+        )
+        .await;
+        h.until_state(BackfillState::Completed).await;
+        let world_ddl_waits = h.fake.world().ddl_waits;
+        assert_eq!(world_ddl_waits, 0, "a waiting session was reported");
+        assert_eq!(
+            h.fake.world().read_starts.len(),
+            401,
+            "no read was cancelled (400 chunks and the empty last one)"
+        );
+        h.stop().await;
+        let m = capture.collect().await;
+        assert_eq!(
+            m.counter(
+                "walle.backfill.chunks",
+                &[
+                    ("source", SOURCE),
+                    ("table", "t"),
+                    ("outcome", "abandoned"),
+                    ("reason", "yield_to_ddl")
+                ]
+            ),
+            None
+        );
+    }
+
+    /// A record left by an earlier leader (stopped while paused) is replaced when the manager
+    /// starts, even with no backfill running.
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_throttle_record_is_replaced_at_start() {
+        let h = start(throttled(4), 10, |w| w.seeded = false, |_| {}, None).await;
+        h.store
+            .inner
+            .record_throttle(
+                &SourceId::from(SOURCE),
+                &ThrottleState::Paused {
+                    reasons: vec!["slot_lag"],
+                }
+                .view(0, 4),
+            )
+            .await
+            .unwrap();
+        until("replaced", || !views(&h).is_empty()).await;
+        let recorded = h
+            .store
+            .throttle(&SourceId::from(SOURCE))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (recorded.state, recorded.limit, recorded.max),
+            (ThrottleMode::Running, 4, 4)
+        );
+        assert_eq!(
+            h.backfill().await.state,
+            BackfillState::Pending,
+            "no backfill ran"
+        );
         h.stop().await;
     }
 }

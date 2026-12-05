@@ -60,6 +60,7 @@ fn request<'a>(table: &'a str, limit: u32) -> ChunkRequest<'a> {
         statement_timeout: Duration::from_secs(300),
         key: KeyRequest::default(),
         max_bytes: None,
+        range: None,
     }
 }
 

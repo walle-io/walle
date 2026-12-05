@@ -20,11 +20,12 @@ use etl_postgres::type_utils::convert_type_oid_to_type;
 use futures::TryStreamExt;
 use sqlx::postgres::{PgConnectOptions, PgRow};
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Row, SqlSafeStr, ValueRef, raw_sql};
-use walle_core::backfill::KeySource;
+use walle_core::backfill::{KeySource, RangeSpec};
 
 use super::key::{
     KeyRequest, check_identity_published, check_key, read_catalog_indexes, resolve_key,
 };
+use super::ranges::{column_collation, range_predicate};
 use super::snapshot::PgSnapshot;
 use super::text_codec::parse_cell;
 use crate::seed::{CatalogColumn, CatalogTable, PINNED_SETTINGS, read_catalog_table, table_schema};
@@ -62,6 +63,10 @@ pub struct ChunkRequest<'a> {
     /// by walle. It bounds a chunk whose rows are wider than the sizer expected, such as a
     /// table's first chunk. A point chunk ignores it (it must return every key it names).
     pub max_bytes: Option<u64>,
+    /// The key range a keyset chunk reads in: its predicate on the first key column
+    /// ([`range_predicate`]) is ANDed with the keyset bound and the filters. `None`, or an open
+    /// range, reads the whole key space. A point chunk ignores it: its keys come from its range.
+    pub range: Option<&'a RangeSpec>,
 }
 
 /// A chunk as read at its snapshot.
@@ -108,6 +113,10 @@ pub enum ChunkError {
     Filter(String),
     #[error("source query failed: {0}")]
     Source(#[from] sqlx::Error),
+    /// The manager cancelled the read: another session waits on a lock it holds (the throttle's
+    /// `yield_to_ddl`). Its connection is closed; the chunk is redone after a backoff.
+    #[error("cancelled: another session waits on a lock the chunk read holds")]
+    Yielded,
 }
 
 /// Connect to the source like etl's replication connection does: the same session settings
@@ -127,7 +136,7 @@ pub fn quote_literal(s: &str) -> Option<String> {
 }
 
 /// `s` as a quoted identifier (`"` doubled), or `None` if it holds a NUL.
-fn quote_ident(s: &str) -> Option<String> {
+pub(crate) fn quote_ident(s: &str) -> Option<String> {
     (!s.contains('\0')).then(|| format!("\"{}\"", s.replace('"', "\"\"")))
 }
 
@@ -255,7 +264,28 @@ async fn read_in_transaction(
     };
     check_schema(&schema, &catalog, &replicated, &identity)?;
 
-    let sql = chunk_sql(req, &schema, &key_columns, row_filter.as_deref())?;
+    // The range's predicate, with the first key column's collation at the chunk's snapshot.
+    let range = match (req.scope, req.range) {
+        (ChunkScope::After(_), Some(spec)) if spec.lo.is_some() || spec.hi.is_some() => {
+            let first = key.columns.first().ok_or_else(|| {
+                ChunkError::SchemaMismatch("a bounded range needs a key column".to_owned())
+            })?;
+            let collation = column_collation(conn, table_oid, &first.0).await?;
+            Some(
+                range_predicate(spec, first, collation.as_deref()).ok_or_else(|| {
+                    ChunkError::SchemaMismatch(format!("range {} has a bound with a NUL", spec.no))
+                })?,
+            )
+        }
+        _ => None,
+    };
+    let sql = chunk_sql(
+        req,
+        &schema,
+        &key_columns,
+        row_filter.as_deref(),
+        range.as_deref(),
+    )?;
     // A point chunk reads the keys it names, never a page of the scan.
     let limit = match req.scope {
         ChunkScope::After(_) => Some(req.limit.max(1) as usize),
@@ -540,14 +570,15 @@ fn validate_filter(filter: &str) -> Result<(), String> {
 }
 
 /// The chunk select: the schema's replicated columns, then the key columns again (the
-/// `keys_text`), in key order. A keyset chunk reads up to `limit` rows after its bound; a
-/// point chunk reads `(<key columns>) in ((<key>), ...)` with no limit. Both carry the backfill's
-/// filter and the publication's row filter.
+/// `keys_text`), in key order. A keyset chunk reads up to `limit` rows after its bound, within its
+/// range (`range`, the [`range_predicate`]); a point chunk reads `(<key columns>) in ((<key>),
+/// ...)` with no limit. Both carry the backfill's filter and the publication's row filter.
 fn chunk_sql(
     req: &ChunkRequest<'_>,
     schema: &ReplicatedTableSchema,
     key_columns: &[(&str, &str)],
     row_filter: Option<&str>,
+    range: Option<&str>,
 ) -> Result<String, ChunkError> {
     let ident = |s: &str| {
         quote_ident(s).ok_or_else(|| ChunkError::SchemaMismatch(format!("NUL in name {s:?}")))
@@ -572,6 +603,9 @@ fn chunk_sql(
     }
     let limit = match req.scope {
         ChunkScope::After(after) => {
+            if let Some(range) = range {
+                conditions.push(range.to_owned());
+            }
             if let Some(after) = after {
                 let bound = key_tuple(after, key_columns)?;
                 conditions.push(format!("({}) > {bound}", keys.join(", ")));
@@ -750,6 +784,69 @@ mod tests {
         ] {
             assert!(validate_filter(bad).is_err(), "{bad}");
         }
+    }
+
+    fn two_column_schema() -> ReplicatedTableSchema {
+        use etl::schema::{ColumnSchema, TableId, TableName, Type};
+        ReplicatedTableSchema::all(Arc::new(TableSchema::new(
+            TableId::new(1),
+            TableName::new("public".to_owned(), "t".to_owned()),
+            vec![
+                ColumnSchema::new("id".to_owned(), Type::INT8, -1, 1, false).with_primary_key(1),
+                ColumnSchema::new("v".to_owned(), Type::TEXT, -1, 2, true),
+            ],
+        )))
+    }
+
+    #[test]
+    fn keyset_chunk_ands_the_range_with_the_bound_and_filters() {
+        let spec = RangeSpec {
+            no: 1,
+            lo: Some("10".to_owned()),
+            hi: Some("20".to_owned()),
+        };
+        let range = range_predicate(&spec, &("id".to_owned(), "bigint".to_owned()), None);
+        let after = [Some("12".to_owned())];
+        let req = ChunkRequest {
+            namespace: "public",
+            table: "t",
+            scope: ChunkScope::After(Some(&after)),
+            limit: 5,
+            filter: Some("v <> 'x'"),
+            publication: "pub",
+            statement_timeout: std::time::Duration::ZERO,
+            key: KeyRequest::default(),
+            max_bytes: None,
+            range: Some(&spec),
+        };
+        let keys = [("id", "bigint")];
+        let sql = chunk_sql(
+            &req,
+            &two_column_schema(),
+            &keys,
+            Some("id > 0"),
+            range.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            "select \"id\", \"v\", \"id\" from \"public\".\"t\" \
+             where (v <> 'x') and (id > 0) and (\"id\" >= '10'::bigint) and (\"id\" < '20'::bigint) \
+             and (\"id\") > ('12'::bigint) order by \"id\" limit 5"
+        );
+
+        // A point chunk names its keys: they come from its range, so no range predicate.
+        let named = [vec![Some("15".to_owned())]];
+        let point = ChunkRequest {
+            scope: ChunkScope::Keys(&named),
+            ..req
+        };
+        let sql = chunk_sql(&point, &two_column_schema(), &keys, None, range.as_deref()).unwrap();
+        assert_eq!(
+            sql,
+            "select \"id\", \"v\", \"id\" from \"public\".\"t\" \
+             where (v <> 'x') and (\"id\") in (('15'::bigint)) order by \"id\""
+        );
     }
 
     #[test]

@@ -495,6 +495,35 @@ export interface components {
          * @enum {string}
          */
         BackfillState: "pending" | "running" | "completed" | "cancelled" | "failed";
+        /**
+         * @description How a source's backfill reads are throttled.
+         * @enum {string}
+         */
+        BackfillThrottleState: "running" | "throttled" | "paused";
+        /**
+         * @description The throttle of one source's backfill reads (decision B3): the reader leader slows or pauses
+         *     them from the slot's lag, the source's load and walle's own backlog.
+         */
+        BackfillThrottleView: {
+            state: components["schemas"]["BackfillThrottleState"];
+            /**
+             * @description The signals that throttled or paused the reads, such as `slot_lag` or `log_blocked`;
+             *     empty while running.
+             */
+            reasons: string[];
+            /**
+             * Format: int32
+             * @description Chunk reads allowed at once now.
+             */
+            limit: number;
+            /**
+             * Format: int32
+             * @description The source's `backfill.max_connections`: the limit while running.
+             */
+            max: number;
+            /** @description When the state last changed (RFC 3339, UTC). */
+            updated_at: string;
+        };
         /** @description One table backfill. The resume cursor, which holds key values, is not shown. */
         BackfillView: {
             /** @description `bf-<n>`. */
@@ -532,6 +561,22 @@ export interface components {
              * @description Rows dropped because a pipeline's filter or table selection excluded them.
              */
             evicted: number;
+            /**
+             * Format: int32
+             * @description How many key ranges are read at once (1 to 64) as the start asked; `null` for the
+             *     source's `backfill.parallelism`.
+             */
+            parallelism: number | null;
+            /**
+             * @description The key ranges the table is read in, in order, with their own progress; empty until the
+             *     reader planned the table. One range for a table read as a whole.
+             */
+            ranges: components["schemas"]["RangeView"][];
+            /**
+             * Format: int64
+             * @description Keys waiting to be read again, over all ranges.
+             */
+            followups: number;
             /** @description The follow-up keys given up on; the backfill still completes. */
             gave_up: components["schemas"]["GaveUpView"];
             /**
@@ -822,7 +867,7 @@ export interface components {
          * @description Where a backfill's key columns come from.
          * @enum {string}
          */
-        KeySource: "primary_key" | "replica_identity" | "declared" | "ctid";
+        KeySource: "primary_key" | "replica_identity" | "declared";
         /** @description The holder of a source's reader lease. */
         LeaderView: {
             /** Format: uuid */
@@ -1204,6 +1249,45 @@ export interface components {
             /** @description On a `404`: the id that was not found. */
             id?: string | null;
         };
+        /** @description One key range of a backfill: the rows whose first key column is in `lo..hi`. */
+        RangeView: {
+            /**
+             * Format: int32
+             * @description The range's number, from 0, in key order.
+             */
+            no: number;
+            /**
+             * @description The first key column's lower bound, inclusive, as text; `null` for no lower bound. Bounds
+             *     are row data: only with `data:read`.
+             */
+            lo?: string | null;
+            /** @description The upper bound, exclusive; `null` for no upper bound. Only with `data:read`. */
+            hi?: string | null;
+            /** @description The range's scan reached its end (follow-ups may still be pending). */
+            exhausted: boolean;
+            /**
+             * Format: int64
+             * @description Rows copied from the range so far.
+             */
+            rows: number;
+            /** Format: int64 */
+            chunks: number;
+            /**
+             * Format: int64
+             * @description Rows of the range dropped because a pipeline's filter or table selection excluded them.
+             */
+            evicted: number;
+            /**
+             * Format: int64
+             * @description Keys of the range waiting to be read again.
+             */
+            followups: number;
+            /**
+             * Format: int64
+             * @description Keys of the range given up on.
+             */
+            gave_up: number;
+        };
         /** @description A process's readiness, as its `/readyz` reports it. */
         Readiness: {
             ready: boolean;
@@ -1347,6 +1431,7 @@ export interface components {
             standbys: components["schemas"]["StandbyView"][] | null;
             rates: components["schemas"]["SourceRates"];
             blocked: components["schemas"]["BlockedView"] | null;
+            backfill_throttle: components["schemas"]["BackfillThrottleView"] | null;
         };
         /** @description A member that can lead a source and does not. */
         StandbyView: {
@@ -1374,6 +1459,13 @@ export interface components {
              *     (checked by the reader). Absent: the primary key, else the replica identity index.
              */
             key?: string[] | null;
+            /**
+             * Format: int32
+             * @description Key ranges to read each table in at once, 1 to 64. Absent: the source's
+             *     `backfill.parallelism`. A value above the source's `backfill.max_connections` is accepted:
+             *     reads are capped by the source's connection permits, so the extra ranges wait for one.
+             */
+            parallelism?: number | null;
         };
         /** @description The tables a pipeline selects. */
         TablesView: {
@@ -1516,7 +1608,7 @@ export interface operations {
             /** @description The backfills, in id order */
             200: {
                 headers: {
-                    /** @description Without data:read: `filter,gave_up.recent_keys`, the fields left out */
+                    /** @description Without data:read: `filter,gave_up.recent_keys,ranges.lo,ranges.hi`, the fields left out */
                     "x-walle-redacted"?: string;
                     [name: string]: unknown;
                 };
@@ -1598,7 +1690,7 @@ export interface operations {
             /** @description The backfills created, one per table, in request order */
             201: {
                 headers: {
-                    /** @description Without data:read: `filter,gave_up.recent_keys`, the fields left out */
+                    /** @description Without data:read: `filter,gave_up.recent_keys,ranges.lo,ranges.hi`, the fields left out */
                     "x-walle-redacted"?: string;
                     [name: string]: unknown;
                 };
@@ -1606,7 +1698,7 @@ export interface operations {
                     "application/json": components["schemas"]["BackfillView"][];
                 };
             };
-            /** @description No table, a table that is not `schema.table` or is given twice, a pipeline that does not read the source, or a `key` with no column, an empty one or one given twice */
+            /** @description No table, a table that is not `schema.table` or is given twice, a pipeline that does not read the source, a `key` with no column, an empty one or one given twice, or a `parallelism` outside 1 to 64 */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -1688,7 +1780,7 @@ export interface operations {
             /** @description The backfill */
             200: {
                 headers: {
-                    /** @description Without data:read: `filter,gave_up.recent_keys`, the fields left out */
+                    /** @description Without data:read: `filter,gave_up.recent_keys,ranges.lo,ranges.hi`, the fields left out */
                     "x-walle-redacted"?: string;
                     [name: string]: unknown;
                 };
@@ -1760,7 +1852,7 @@ export interface operations {
             /** @description The cancelled backfill */
             200: {
                 headers: {
-                    /** @description Without data:read: `filter,gave_up.recent_keys`, the fields left out */
+                    /** @description Without data:read: `filter,gave_up.recent_keys,ranges.lo,ranges.hi`, the fields left out */
                     "x-walle-redacted"?: string;
                     [name: string]: unknown;
                 };

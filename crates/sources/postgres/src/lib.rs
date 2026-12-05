@@ -14,6 +14,9 @@ mod store;
 mod union;
 
 pub use backfill::manager::BackfillConfig;
+/// The most key ranges a backfill splits a table into.
+pub use backfill::manager::MAX_PARALLELISM as MAX_BACKFILL_PARALLELISM;
+pub use backfill::throttle::{GroupLimits, LogBacklog, RetentionBacklog, ThrottleConfig};
 pub use slot_stats::{SlotStats, SlotStatsHandle, slot_stats};
 pub use source::{
     InitialSnapshot, MemoryBackpressure, PostgresSource, PostgresSourceConfig, TakeoverPolicy,
@@ -31,9 +34,12 @@ pub fn apply_slot_name(pipeline_id: &str) -> String {
 pub mod backfill_testing {
     pub use crate::backfill::chunk::{ChunkError, ChunkRead, ChunkRequest, ChunkScope, read_chunk};
     pub use crate::backfill::key::KeyRequest;
+    pub use crate::backfill::ranges::plan_table_ranges;
     pub use crate::backfill::snapshot::PgSnapshot;
+    pub use crate::backfill::throttle::{SignalRequest, SourceSignals, read_signals};
     use bytes::Bytes;
     use etl::{data::Cell, schema::ReplicatedTableSchema};
+    pub use walle_core::backfill::RangeSpec;
     use walle_core::{Change, Row};
 
     use crate::PostgresSource;

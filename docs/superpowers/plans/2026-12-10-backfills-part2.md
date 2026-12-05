@@ -48,7 +48,7 @@ Plan 4a's invariant and insertion rule are unchanged. For every key k that a chu
 
 **Parallel chunks (Task B2).** Chunks of different ranges are disjoint in keys, and each is placed by its own window and snapshot. The 4a argument holds per chunk with no reference to other open chunks, so running them at once changes only memory (open windows) and source load. The XidHistory is pruned below the minimum `xmin` over *all* open windows (4a final fix I1), so concurrent windows keep the history they need.
 
-**`ctid` ranges (Task B6) for `REPLICA IDENTITY FULL` tables with no unique key.** A chunk reads the tuples of pages [p, q) visible in S. Eviction and the group key are 4a's (the group key is the whole row under FULL, and an update moves it). The new cases are rows that move between pages while the backfill runs:
+*(Dropped — D14, see Task B6.)* **`ctid` ranges (Task B6) for `REPLICA IDENTITY FULL` tables with no unique key.** A chunk reads the tuples of pages [p, q) visible in S. Eviction and the group key are 4a's (the group key is the whole row under FULL, and an update moves it). The new cases are rows that move between pages while the backfill runs:
 - *A row moves into an unread page range* (it is read again later): two chunks cover the key, which is 4a's "two chunks covering one key" case. Both rows are correctly placed. At-least-once allows the duplicate.
 - *A row moves into an already-read page range* (no chunk reads its new version): the move is an UPDATE, which the stream carries. So the sink gets the row's newer state from the stream, in order. If that update was partial (unchanged TOAST), the row's TOAST columns are not delivered. This is the residual D15 decides on.
 - *The table is rewritten* (`VACUUM FULL`, `CLUSTER`, a rewriting `ALTER TABLE`, or a repack-style swap). Rows change pages without a streamed change, which would lose rows. Every `ctid` chunk reads `pg_relation_filenode(oid)` *after* its `SELECT`, inside the transaction. The `SELECT`'s `ACCESS SHARE` lock is held to commit, so no rewrite can commit between the scan and that read. A filenode different from the range's stored one discards the chunk, so nothing is dispatched. Every range then restarts from page 0 with the new filenode. Rows already sent are sent again, correctly ordered, since each chunk is placed by its own snapshot. A `TRUNCATE` also changes the filenode, and the window's invisible truncate already evicts the chunk.
@@ -302,6 +302,33 @@ impl ChunkSizer {
 
 Part B starts from `main` after Part A's squash-merge. Its Phase 1 approval is part of this plan, but the coordinator may ask for a re-check of B-task interfaces against what Part A actually merged.
 
+### Part B pre-flight amendments (2026-12-05, after Part A merged as f726b10)
+
+Part A changed interfaces the B tasks were written against. Rulings, binding on every B task:
+- **Per-range state lives in one runner.** Part A's `Chunks` (manager.rs) already carries per-table state that B2 must make per *range*: the cursor and `exhausted`, the `ChunkSizer` (A5), the follow-up set and the in-flight follow-up keys (A3), the redo and backoff, the key re-check and `record_key` (A4), and the give-up WARN and metric after a durable `chunk_done` (A7). B2's `RangeRun` owns all of these per range. Follow-ups stay per range, as the store already keeps them (`RangeState.followups`).
+- **Key resolution is `key.rs::resolve_key`.** B1 consumes `ResolvedKey` from there. B6 extends it: a `REPLICA IDENTITY FULL` table with no usable unique key resolves to `KeySource::Ctid` instead of `NoKey`. The other refusals stay: changes that carry no key, and a column list that omits identity columns (`check_identity_published`).
+- **Empty plans are refused.** `StartPlan` with no ranges is rejected by both stores (Part A minor: an empty first plan was not first-writer-wins). This goes in B1, with a conformance test.
+- **Redo of a follow-up chunk** gets the manager test Part A deferred: an abandoned follow-up is redone with its keys kept and no attempt added. This goes in B2.
+- **Partitioned tables** get one ignored integration test in B2: a partitioned table published without and with `publish_via_partition_root`, backfilled with parallelism 2, landing once and in order.
+- **No Linux memory measurement and no benchmarks on GitHub runners.** B7's local measurement runs only on a quiet host, otherwise it is deferred.
+
+### Task B0: Part A follow-ups: fail-closed publication lookup, one order checker
+
+**Files:**
+- Modify: `crates/sources/postgres/src/seed.rs` (`read_publication`: look up each table's published columns by oid, not by schema and table name), `crates/sources/postgres/src/source.rs` (initial-snapshot selection), `crates/bin/walle/tests/e2e.rs` and `crates/bin/walle/tests/common/order.rs`
+- Test: `seed.rs`/`source.rs` unit tests; `crates/sources/postgres/tests/` (ignored); e2e compile
+
+- The initial-snapshot column-list lookup joins `pg_publication_tables` to `pg_class` on the table's oid (or uses `pg_get_publication_tables(pubname)` directly by `relid`). A table whose published columns cannot be found is skipped and listed in the existing WARN ("published columns unknown"); never treated as fully published.
+- `assert_backfill_order` exists once, in `tests/common/order.rs` (generic over the key). `e2e.rs` uses it, its local copy is deleted, and every e2e that called the old one passes unchanged.
+
+- [ ] **Step 1: Write failing tests:**
+  - `initial_snapshot_skips_tables_whose_published_columns_are_unknown` (unit, synthetic catalog);
+  - an ignored PG test where a table is renamed between the oid query and the column lookup is not practical, so pin the oid join with a test that a table published with a column list under a quoted mixed-case name gets the right columns.
+- [ ] **Step 2: Run** the tests. Expected: FAIL.
+- [ ] **Step 3: Implement.** Delete the duplicate checker and point `e2e.rs` at `common::order`.
+- [ ] **Step 4: Run** `just ci` and `WALLE_TEST_PG=17 cargo test -p walle --test e2e --test backfills_part2 -- --ignored backfill`. Expected: PASS.
+- [ ] **Step 5: Commit** `fix(backfill): look up published columns by oid; one backfill order checker`.
+
 ### Task B1: Range planning from `pg_stats` (most capable model)
 
 **Files:**
@@ -470,6 +497,8 @@ impl Controller { pub fn new(max: u32) -> Self; pub fn step(&mut self, s: &Signa
 
 ### Task B6: `REPLICA IDENTITY FULL` tables without a unique key: `ctid` ranges (most capable model; **owner** D14)
 
+> **Superseded (2026-12-05): D14 dropped by the owner.** Implemented, then reverted (61827eb): identical rows in a keyless FULL table share one group key and collapse on eviction, and a stale leader's unfenced `chunk_done` after another leader's restart can skip pages. Keyless FULL tables are refused; only the D15 pin test remains. See the decisions file's Part B execution record.
+
 **Files:**
 - Modify: `chunk.rs` (`ChunkScope::Pages { from: u32, to: Option<u32> }`, a `filenode` read after the select), `ranges.rs` (page ranges from `pg_relation_size / block_size`), `manager.rs` (a filenode mismatch calls `restart_ranges`), `crates/sources/postgres/src/convert.rs` (FULL old-image fill, conditional, see Step 1)
 - Test: `crates/sources/postgres/tests/backfill_ctid.rs` (ignored), in-module
@@ -504,6 +533,6 @@ impl Controller { pub fn new(max: u32) -> Self; pub fn step(&mut self, s: &Signa
 ## Execution notes (for subagent-driven development)
 
 - Models: sonnet for A1, A5, B4 and the docs; opus for A2, A3, A4, A6, B1, B2, B3, B5, B6 and every review of a task marked "most capable model". The final review and fix wave of each part: opus.
-- Task order within Part A: A1 → A2 → A3 → A4 → A5 → A6 (A2 and A5 touch `chunk.rs` and `manager.rs` too, so no two A-tasks run at once). Part B: B1 → B2 → B3 → B4 → B5 → B6 → B7. B6 may be dropped by the owner without changing the others.
+- Task order within Part A: A1 → A2 → A3 → A4 → A5 → A6 (+ A7, the D2 surface, added during execution) (A2 and A5 touch `chunk.rs` and `manager.rs` too, so no two A-tasks run at once). Part B: B0 → B1 → B2 → B3 → B4 → B5 → B6 → B7. B6 may be dropped by the owner without changing the others.
 - Briefs, reports and the ledger go in `.superpowers/sdd/2026-12-10-backfills-part2/`. Rulings go in the decisions file's execution record, as in 12c.
 - The coordinator is sent a short status note after every task and at each merge point.

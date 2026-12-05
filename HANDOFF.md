@@ -2704,4 +2704,177 @@ Part A, fixed in 6e40096; the 514 now include the tests added since (A7, the fix
 - Parked minors per task are in the decisions file's execution record and `progress.md` (index collation/opclass not
   checked against the column's, documented as a limitation; partitioned tables' `relreplident`; A7's review minors other
   than the upgrade note and the WARN wording).
-- Part B (4c): parallel ranges, throttling, `ctid` ranges for FULL tables, the chaos test and the local measurement.
+- Part B (4c): parallel ranges, throttling and the chaos test (done, see the next section; the local measurement was
+  deferred, the host was not quiet; `ctid` ranges for FULL tables were dropped).
+
+## Backfills part 2: 4c (plan 4c, 2026-12-10)
+
+Plan: `docs/superpowers/plans/2026-12-10-backfills-part2.md` (Part B, Tasks B0 to B7, plus B2b); decisions D8 to D17 and
+the Part B execution record (rulings R5 to R12, the owner's drop of D14) are in
+`2026-12-10-backfills-part2-decisions.md`; briefs, reports and the ledger are in
+`.superpowers/sdd/2026-12-10-backfills-part2/`. User-facing: the site's `operations/backfills.md` ("Key ranges",
+"Source connections", "Throttling", "Yielding to DDL", "Tables without a primary key"), `sources/postgres.md` (optional
+`pg_monitor`, "walle's source sessions"), `limitations.md` (Backfills), `operations/monitoring.md` (`ranges.active`,
+the `throttle.*` instruments, the `range` attribute, reason `yield_to_ddl`), `operations/api-and-tokens.md`,
+`operations/upgrades.md` (migration 0019, the `x-walle-redacted` value, the initial-snapshot change) and the generated
+configuration and CLI references (`backfill.parallelism`, `min_rows_per_range`, `max_connections`, `throttle.*`;
+`walle backfill start --parallelism`). Branch `claude/plan-4c-backfills`; nothing was pushed, tagged or released.
+
+**Design.**
+- **Fail-closed initial snapshot (B0, R5).** The published-columns lookup joins by oid; an unknown column list is no
+  longer read as "all columns". `initial_snapshot` creates a backfill for every published table and the manager's probe
+  ends an unusable one `failed` with its reason, like a manual start.
+- **Key ranges (B1).** `plan_ranges` splits the first key column by the `pg_stats` histogram (quantile picks, sorted and
+  deduplicated in the source with the column's collation, checked strictly increasing, in a read-only transaction with
+  pinned settings). No histogram, an array or NUL bound, or a rejected query falls back to one range with an INFO log.
+  Plans are stored first-writer-wins; a resume asks for 1 and reads no statistics.
+- **Parallel execution (B2).** `RangeRun` owns each range's cursor, sizer, pending queue, follow-ups and retries; `Ranges`
+  runs up to `parallelism` of them. `ReadPermits` (a semaphore plus an idle-connection pool) bounds chunk reads at
+  `max_connections` across the source; a read holds a permit only from before `BEGIN` until its query returns. Any
+  range ending the table halts the others without writing.
+- **xid-history pruning (B2b).** Pruning is bounded by `opened_floor = max(floor, newest reported xmin)` and the open
+  snapshots' xmins, so it proceeds while parallel reads are in flight; the cap's WARN names the real holder.
+- **Throttle (B3).** An AIMD controller sets the allowed reads from one read-only signals query on the aux connection
+  plus walle's log backlog; the state is recorded in `walle.backfill_throttle` (0019), written only on a change.
+  `yield_to_ddl` cancels walle's own chunk read, by (pid, read id), when a session waits on a lock it holds.
+- **Surface (B4).** `parallelism`, `ranges`, `followups` and `backfill_throttle` in the API; a range table, a throttle
+  badge and a Parallel ranges field in the UI; `--parallelism` and range and throttle lines in the CLI. Range bounds and
+  given-up keys are row data (`x-walle-redacted: filter,gave_up.recent_keys,ranges.lo,ranges.hi`).
+
+**Decisions that are not obvious.**
+- **D14 dropped (owner).** `ctid` page ranges for keyless `REPLICA IDENTITY FULL` tables (B6, 8d79914) were built and
+  reverted (61827eb): identical rows share one group key, so one invisible change evicts every copy and the survivors
+  never reach the sink, and a stale leader's unfenced `chunk_done` after `restart_ranges` could skip pages. Such tables
+  are refused as before (`--key` or a replica identity index); the identical-row ambiguity of the stream is in
+  `limitations.md`.
+- **R5: the initial snapshot fails closed.** It no longer skips unusable tables with a WARN; each ends `failed` visibly.
+  `initial_snapshot_tables` and `PublishedTable` were removed.
+- **R7:** `ReadPermit::drop` released its permit after the limit guard, so `set_limit` could over-admit; B3 releases it
+  under the guard, with a test.
+- **R8: `yield_to_ddl` is independent of `throttle.enabled`.** Turning the throttle off never lets a backfill hold a lock
+  against DDL. Walle's source sessions set `client_connection_check_interval = 500ms` so a silent read still ends when
+  yielded; documented in `sources/postgres.md`. A reader leader records `running` at start, so a stale row does not
+  outlive it.
+- **R10/R11.** R10 added the 200 ms range sampling and the delete-delivery check to the chaos test. R11 (D15): under FULL
+  etl already fills unchanged TOAST from the old tuple, so walle adds no fill and no option; pinned by
+  `full_identity_update_delivers_unchanged_toast`.
+- **The B1 text-sort bug (found in B2, 57cb2ca).** Bounds of non-collatable key types were sorted as text, giving
+  overlapping ranges and duplicate reads; they now sort by value in the source, with a regression test.
+- **R6:** a per-request `parallelism` above `max_connections` is accepted; the reads are capped by the permits.
+- **Deferred:** the throttle row write is not fenced (display only); all ranges of a table decode in one task. Fixed in
+  the final review's fix wave: a failed throttle read no longer 503s the `/sources` listing (it shows `null` and logs a
+  rate-limited WARN); `takeovers_with_pending` counts only follow-ups persisted before the epoch change; a probe or
+  planning error retried every poll is recorded on the backfill (`note_error`), so `walle backfill status` shows why it
+  stays pending.
+
+**Behaviour change (B0, R5):** `initial_snapshot` creates a backfill for every published table; it no longer
+skips unusable ones with a WARN. A table with no key, keyless changes or a column list that omits its identity ends
+`failed` with the reason through the manager's probe, like a manual `backfill start`. `initial_snapshot_tables` and
+`PublishedTable` were removed. Covered by `initial_snapshot_fails_unusable_tables_visibly`.
+
+**Suites.**
+- `crates/bin/walle/tests/backfill_chaos.rs` (`#[ignore]`, `heavy_slot`; details below), plus per task: range planning
+  and `range_predicate` unit and Docker tests (incl. a partitioned table, per leaf and via root), reconciler pruning
+  tests (`history_prunes_while_other_windows_are_mid_read`, `pruning_keeps_xids_a_waiting_window_needs`), the controller
+  and `yield_to_ddl` tests, store conformance for plans and `throttle`, API (`view_lists_ranges_and_throttle`,
+  `start_with_parallelism_validates_bounds`), CLI `status_prints_ranges`, and vitest cases.
+
+**Backfill chaos (plan 4c Task B5).** `crates/bin/walle/tests/backfill_chaos.rs`
+(`backfill_chaos_parallel_ranges_with_reader_failover`, `#[ignore]`, `heavy_slot`; seeded, `WALLE_CHAOS_SEED` replays;
+process logs kept in `$TMPDIR/walle-backfill-chaos-<seed>-<pid>/`). Distributed mode (`lease_ttl 6s`, `renew_interval
+1s`), 2 readers, 2 workers, separate source and system DB containers. Table `big`: 300,000 rows, an int key and a 4 KiB
+`STORAGE EXTERNAL` doc, analyzed. Backfill `parallelism 4`, `max_connections 4`, `chunk_bytes 1MiB`. Six writers for
+90 s: 40 % partial updates, 25 % full updates, 20 % inserts, 15 % deletes; half the updates and deletes are aimed within
+1,500 keys past a range's sampled cursor, so rows of chunks in flight are evicted. Events every 5 to 10 s: `kill -9` the
+reader leader, `SIGSTOP` it for `lease_ttl + 3 s`, or `SIGTERM` a worker (killed or stopped processes restart 1 to 3 s
+later). While the backfill runs, a reader event waits up to 3 s for a sample showing follow-ups pending. Checks:
+`Completed`; every final state delivered; `assert_backfill_order` with the full-image check; no change twice per
+(source, position) in the log; `walle.backfill_ranges` sampled every 200 ms (the plan tiles the key space and never
+changes; each range's cursor only moves forward and stays in its own `[lo, hi)`); TOAST complete except `gave_up`
+keys; every deleted key's last delivery is a delete; no process panicked. It also requires at least 100 evictions, a
+takeover with follow-ups pending, and read rows from at least 3 leaders.
+- **Deviation: `min_rows_per_range: 10000`.** The default 100,000 caps 300,000 estimated rows at 3 ranges
+  (`range_count = min(rows / min_rows_per_range, parallelism)`), so `parallelism 4` alone would not give 4 ranges.
+- **Runs** (debug binary, Apple M2 Pro, Docker Desktop, one at a time; all passed). Takeovers = reader lease epoch
+  changes while the backfill ran, "pending" = of those, with follow-ups pending in the last sample before the epoch
+  changed (persisted by the old leader). The runs in this table counted a takeover whose sample before *or* after the
+  change showed pending; the final verification's runs below use the corrected count. Leaders = backfill epochs with
+  read rows in the log:
+
+  | PG | seed | events (kill/stall/term) | writes | backfill | total | rows / chunks | evicted | max follow-ups pending | takeovers (pending) | leaders | gave_up |
+  |---|---|---|---|---|---|---|---|---|---|---|---|
+  | 17 | 1796445946508432000 | 13 (2/6/5) | 38,629 | 112.1 s | 140.9 s | 303,526 / 1,301 | 218 | 5 | 8 (7) | 7 | 0 |
+  | 17 | 1796446090910485000 | 10 (3/3/4) | 38,082 | 65.8 s | 116.6 s | 303,041 / 1,367 | 406 | 18 | 4 (4) | 4 | 0 |
+  | 17 | 1796446211156073000 | 10 (3/4/3) | 38,365 | 70.4 s | 125.0 s | 303,535 / 1,354 | 362 | 3 | 5 (4) | 5 | 0 |
+  | 15 | 1796446339498421000 | 10 (4/3/3) | 38,387 | 86.5 s | 116.5 s | 303,845 / 1,380 | 402 | 9 | 7 (7) | 5 | 0 |
+  | 19 | 1796446459365639000 | 11 (4/3/4) | 38,433 | 75.6 s | 116.6 s | 303,295 / 1,340 | 363 | 23 | 6 (6) | 6 | 0 |
+
+  Load 90 s; drain after completion about 0.15 s; no range violation, no cursor moved back (the 12a stale-write
+  residual was not seen), no key lacking its doc, every deleted key (5,588 to 5,774 per run) delivered as a delete.
+- **Mutation check.** `range_predicate` with `<=` for `hi` (not committed): the test fails at the range check, with
+  each inner range's cursor on the next range's `lo` (every boundary key read by two ranges).
+  Round 1 (seed 1796444384466746000) had 35 violations, after the fix round (seed 1796446598392999000) 267
+  (200 ms samples): ranges 0, 1 and 2 at cursors 74599, 149578 and 225066, the plan's inner bounds.
+  Every other check passes under the mutation (double reads keep the order), which is why the range check exists. Read
+  rows carry no range number, so the check is through each range's cursor staying in its own `[lo, hi)`.
+
+**Measurements.**
+- **Local throughput matrix (B7): deferred, host not quiet.** The brief's matrix (2M rows, `parallelism` 1/2/4 x
+  throttle on/off, 3 alternating rounds) runs only when the 1-minute load is below 2. At the time of B7 it was 14.8,
+  then 11.45 (`uptime`: 11.45 21.51 17.69), so nothing was run, as plan 12a did. Never run it on GitHub runners.
+- Chaos runs: the table above.
+
+**Verification** (final, after the final review's fix wave; final code SHA 289511d). The fix wave's code changes end
+at b59ac45; a8d122c and 289511d change only tests, which the matrix itself found stale (below), so the checks run
+before them were rerun for the targets they touch. Debug builds, Apple M2 Pro, Docker Desktop, one PG version at a time;
+the host was busy (1-minute load 4 to 10), fine for verification, not a measurement.
+
+| Check | SHA | Result | Time |
+|---|---|---|---|
+| `just ci` | 289511d | 1,888 passed, 0 failed (531 ignored) | 64 s |
+| `cargo deny check advisories licenses sources` | b59ac45 | advisories, licenses, sources ok | 2 s |
+| `cargo +1.95 check --workspace --locked` | b59ac45 | ok | 7 s |
+| `just ui-check` | b59ac45 | 33 files, 192 vitest tests passed; build, budget, licenses ok | 12 s |
+| `just docs-check` | b59ac45 | ok | 5 s |
+| `just helm-check` | b59ac45 | ok | 25 s |
+| `just ui-e2e` (Playwright) | b59ac45 | 39 passed | 71 s |
+| `cargo test --workspace --no-fail-fast -- --ignored`, PG 17 | b59ac45 | 530 passed, 1 failed (`e2e_auto_migrates_on_start`, stale `(18)`); fixed in a8d122c, `e2e` target rerun 67 passed; `backfill_ranges` at 289511d 6 passed: 531 passed | 1,531 s + 232 s |
+| same, PG 15 | a8d122c | 531 passed, 0 failed; `backfill_ranges` at 289511d 6 passed | 1,386 s |
+| same, PG 19 | a8d122c | 529 passed, 2 failed (`backfill_ranges`: PG 19 fixtures); fixed in 289511d, target rerun 6 passed: 531 passed | 1,324 s + 7 s |
+| `backfill_chaos`, PG 17, 15, 19 | a8d122c | passed (table below) | 147 s, 203 s, 127 s |
+
+- **Failures found and fixed (tests only, no Part B guarantee failed).** `e2e_auto_migrates_on_start` expected
+  `walle: up to date (18)`; migration 0019 made it 19, and it now reads the version the start applied (a8d122c). On
+  PG 19, `never_analyzed_table_gets_one_range` hit the "never analyzed" branch for `e` because Postgres 19's `CREATE
+  INDEX` no longer sets `reltuples` (now `VACUUM e` gives it an estimate without a histogram), and
+  `ranges_are_planned_under_the_pinned_settings` failed because Postgres 19 refuses `standard_conforming_strings = off`
+  (now set only below 19) (289511d). No flaky rerun was needed.
+- **Chaos runs** (corrected `takeovers_with_pending`: follow-ups pending in the sample before the epoch change):
+
+  | PG | seed | events (kill/stall/term) | writes | backfill | total | rows / chunks | evicted | max follow-ups pending | takeovers (pending) | leaders | gave_up |
+  |---|---|---|---|---|---|---|---|---|---|---|---|
+  | 17 | 1796467283186385000 | 11 (3/5/3) | 37,816 | 111.0 s | 140.4 s | 303,844 / 1,318 | 293 | 3 | 8 (6) | 6 | 0 |
+  | 15 | 1796467426905784000 | 14 (5/5/4) | 38,899 | 170.6 s | 199.7 s | 304,046 / 1,333 | 264 | 4 | 10 (6) | 10 | 0 |
+  | 19 | 1796467630283720000 | 10 (4/4/2) | 37,172 | 74.6 s | 122.7 s | 304,209 / 1,346 | 320 | 11 | 6 (5) | 6 | 0 |
+
+  With the corrected count every run still had takeovers with follow-ups pending (5 to 6), so the aiming was not
+  changed. No range violation, no key lacking its doc, every deleted key delivered as a delete.
+- Logs: `.superpowers/sdd/2026-12-10-backfills-part2/final-logs/`.
+
+**Task B6 reverted: D14 dropped (owner, 2026-12-05).** The `ctid` page-range backfill of keyless `REPLICA IDENTITY
+FULL` tables (8d79914) is reverted: identical rows of such a table share one group key, so an invisible change of one
+copy evicts every copy from a chunk and the survivors are never delivered, and a stale leader's unfenced `chunk_done`
+after another leader's `restart_ranges` could carry old-file page numbers (skipped pages, a range marked exhausted).
+Keyless FULL tables are refused again (manual start and initial snapshot end `failed`, naming `--key` and `REPLICA
+IDENTITY USING INDEX`). `KeySource::Ctid` (API enum value `ctid` too), `BackfillStore::restart_ranges` and the
+`filenode` fields are gone; migration 0018's `walle.backfill_ranges.filenode` column stays (merged), unused and NULL.
+- **D15 evidence (R11).** Under FULL, Postgres logs the flattened old tuple and etl at bb1eec6
+  (`parse_event_from_update_message`, `crates/etl/src/postgres/codec/event.rs`) fills the new tuple's `UnchangedToast`
+  fields from it, so an update that leaves a TOASTed column unchanged arrives with every column in `after` and
+  `changed_cols` unset, and `before` carries the value too. walle adds no fill and no option. Pinned by
+  `full_identity_update_delivers_unchanged_toast` (`backfill_manager.rs`: primary key plus FULL, an ~8 kB `STORAGE
+  EXTERNAL` text, the insert and the update in separate transactions).
+
+**Deferred.**
+- The local measurement (above) and the parked minors per task in `progress.md` and the decisions file.
+- Folding `tests/common/order.rs` and `e2e.rs`'s order checker together stays open from 4b.

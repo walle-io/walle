@@ -52,9 +52,9 @@ conformance!(
     requeue_keeps_the_higher_attempts_and_cap_gives_up,
     followups_survive_a_reload,
     gave_up_keys_are_kept_bounded_and_counted,
-    restart_ranges_clears_cursors_and_followups_keeps_counts,
     chunk_done_on_a_terminal_backfill_is_invalid_transition,
     record_key_fills_only_unset_key_columns,
+    record_throttle_upserts_per_source_only_on_change,
 );
 
 fn spec() -> NewBackfill {
@@ -123,7 +123,6 @@ async fn cancel_races_chunk_done_consistently() {
                         lo: None,
                         hi: None,
                     }],
-                    filenode: None,
                 },
             )
             .await

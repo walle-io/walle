@@ -5,6 +5,8 @@ import { json, operator, pipeline, source, viewer } from "../../test/fixtures";
 import { renderApp } from "../../test/render-app";
 
 type BackfillView = components["schemas"]["BackfillView"];
+type RangeView = components["schemas"]["RangeView"];
+type SourceStatus = components["schemas"]["SourceStatus"];
 type Principal = components["schemas"]["Principal"];
 type Handler = (req: Request) => Response | Promise<Response>;
 
@@ -28,6 +30,16 @@ const KEY_COLUMNS = /^key columns/iu;
 const GAVE_UP = /gave up/iu;
 const GAVE_UP_3 = /3 gave up/iu;
 const LAST_2_OF_3 = /last 2 of 3/iu;
+const PARALLEL = /^parallel ranges/iu;
+const SHOW_RANGES = /^show ranges of bf-1$/iu;
+const HIDE_RANGES = /^hide ranges of bf-1$/iu;
+const RANGES_NEED_DATA = /bounds need data:read/iu;
+const TWO_RANGES = /2 ranges/u;
+const THROTTLED = /^throttled$/iu;
+const SLOT_LAG_REASON = /slot_lag/u;
+const TWO_OF_FOUR = /2 of 4 reads/u;
+const PAUSED_BADGE = /^paused$/iu;
+const LOG_BLOCKED = /log_blocked/u;
 
 function backfill(id: string, over: Partial<BackfillView> = {}): BackfillView {
   return {
@@ -45,12 +57,52 @@ function backfill(id: string, over: Partial<BackfillView> = {}): BackfillView {
     rows: 1200,
     chunks: 3,
     evicted: 0,
+    parallelism: null,
+    ranges: [],
+    followups: 0,
     gave_up: { count: 0, recent_keys: [] },
     estimated_rows: 3000,
     error: null,
     created_at: "2026-11-29T10:00:00Z",
     updated_at: "2026-11-29T10:05:00Z",
     finished_at: null,
+    ...over,
+  };
+}
+
+function range(no: number, over: Partial<RangeView> = {}): RangeView {
+  return {
+    no,
+    lo: null,
+    hi: null,
+    exhausted: false,
+    rows: 0,
+    chunks: 0,
+    evicted: 0,
+    followups: 0,
+    gave_up: 0,
+    ...over,
+  };
+}
+
+/** The range as the API shows it without data:read: no bounds. */
+function redacted(r: RangeView): RangeView {
+  const copy = { ...r };
+  Reflect.deleteProperty(copy, "lo");
+  Reflect.deleteProperty(copy, "hi");
+  return copy;
+}
+
+function throttled(over: Partial<SourceStatus> = {}): SourceStatus {
+  return {
+    ...source("main"),
+    backfill_throttle: {
+      state: "throttled",
+      reasons: ["slot_lag"],
+      limit: 2,
+      max: 4,
+      updated_at: "2026-11-29T10:05:00Z",
+    },
     ...over,
   };
 }
@@ -439,5 +491,164 @@ describe("backfills page", () => {
     });
     expect(await main().findByText(GAVE_UP_3)).toBeInTheDocument();
     expect(main().getByText(GAVE_UP_3).closest("details")).toBeNull();
+  });
+
+  it("start sends the parallel ranges when filled, and omits them when empty", async () => {
+    const bodies: unknown[] = [];
+    const { user } = await open(operator, {
+      "POST /api/v1/backfills": async (req) => {
+        bodies.push(await req.json());
+        return json([backfill("bf-7")], 201);
+      },
+    });
+    const dialog = await openStartDialog(user);
+    await user.type(within(dialog).getByLabelText(TABLE), "public.events");
+    const field = within(dialog).getByLabelText(PARALLEL);
+    expect(field).toHaveAttribute("type", "number");
+    expect(field).toHaveAttribute("min", "1");
+    expect(field).toHaveAttribute("max", "64");
+    await user.type(field, "8");
+    await user.click(
+      within(dialog).getByRole("button", { name: START_SUBMIT })
+    );
+    await waitFor(() =>
+      expect(bodies).toEqual([
+        { source: "main", tables: ["public.events"], parallelism: 8 },
+      ])
+    );
+  });
+
+  it("a row of several ranges expands to a table with each range's progress", async () => {
+    const { user } = await open(operatorReader, {
+      "GET /api/v1/backfills": () =>
+        json([
+          backfill("bf-1", {
+            parallelism: 2,
+            followups: 1,
+            ranges: [
+              range(0, {
+                lo: null,
+                hi: "1000",
+                exhausted: true,
+                rows: 900,
+                chunks: 3,
+                evicted: 4,
+                followups: 1,
+              }),
+              range(1, { lo: "1000", hi: null, rows: 300, chunks: 1 }),
+            ],
+          }),
+        ]),
+    });
+    expect(await main().findByText(TWO_RANGES)).toBeInTheDocument();
+    expect(main().queryByRole("table", { name: "bf-1 ranges" })).toBeNull();
+    await user.click(main().getByRole("button", { name: SHOW_RANGES }));
+    const ranges = within(main().getByRole("table", { name: "bf-1 ranges" }));
+    const rows = ranges.getAllByRole("row").slice(1) as [
+      HTMLElement,
+      HTMLElement,
+    ];
+    expect(rows).toHaveLength(2);
+    expect(within(rows[0]).getByText("1000")).toBeInTheDocument();
+    expect(within(rows[0]).getByText("900")).toBeInTheDocument();
+    expect(within(rows[0]).getByText("re-reading")).toBeInTheDocument();
+    expect(within(rows[1]).getByText("reading")).toBeInTheDocument();
+    expect(within(rows[1]).getByText("300")).toBeInTheDocument();
+    expect(main().getByText("1 pending follow-up")).toBeInTheDocument();
+    await user.click(main().getByRole("button", { name: HIDE_RANGES }));
+    expect(main().queryByRole("table", { name: "bf-1 ranges" })).toBeNull();
+  });
+
+  it("hides range bounds without data:read but keeps the counts", async () => {
+    const { user } = await open(viewer, {
+      "GET /api/v1/backfills": () =>
+        json([
+          backfill("bf-1", {
+            ranges: [
+              redacted(range(0, { rows: 900 })),
+              redacted(range(1, { rows: 300, followups: 2 })),
+            ],
+          }),
+        ]),
+    });
+    await user.click(await main().findByRole("button", { name: SHOW_RANGES }));
+    const ranges = within(main().getByRole("table", { name: "bf-1 ranges" }));
+    expect(ranges.getByText("900")).toBeInTheDocument();
+    expect(ranges.getByText("300")).toBeInTheDocument();
+    expect(main().getByText(RANGES_NEED_DATA)).toBeInTheDocument();
+  });
+
+  it("a backfill of one range has nothing to expand", async () => {
+    await open(operator, {
+      "GET /api/v1/backfills": () =>
+        json([backfill("bf-1", { ranges: [range(0, { rows: 10 })] })]),
+    });
+    expect(await main().findByText("bf-1")).toBeInTheDocument();
+    expect(main().queryByRole("button", { name: SHOW_RANGES })).toBeNull();
+    expect(main().queryByText(TWO_RANGES)).toBeNull();
+  });
+
+  it("shows each source's throttle with its reasons, and nothing before the reader recorded one", async () => {
+    await open(operator, {
+      "GET /api/v1/sources": () =>
+        json([
+          throttled(),
+          source("replica"),
+          throttled({
+            id: "third",
+            backfill_throttle: {
+              state: "paused",
+              reasons: ["log_blocked"],
+              limit: 0,
+              max: 4,
+              updated_at: "2026-11-29T10:05:00Z",
+            },
+          }),
+        ]),
+    });
+    const strip = await main().findByRole("list", {
+      name: "Backfill throttle",
+    });
+    const items = within(strip).getAllByRole("listitem") as [
+      HTMLElement,
+      HTMLElement,
+    ];
+    expect(items).toHaveLength(2);
+    expect(within(items[0]).getByText("main")).toBeInTheDocument();
+    expect(within(items[0]).getByText(THROTTLED)).toBeInTheDocument();
+    expect(within(items[0]).getByText(SLOT_LAG_REASON)).toBeInTheDocument();
+    expect(within(items[0]).getByText(TWO_OF_FOUR)).toBeInTheDocument();
+    expect(within(items[1]).getByText(PAUSED_BADGE)).toBeInTheDocument();
+    expect(within(items[1]).getByText(LOG_BLOCKED)).toBeInTheDocument();
+  });
+
+  it("shows a running throttle without reasons, and only the filtered source's", async () => {
+    await open(
+      operator,
+      {
+        "GET /api/v1/sources": () =>
+          json([
+            {
+              ...source("main"),
+              backfill_throttle: {
+                state: "running",
+                reasons: [],
+                limit: 4,
+                max: 4,
+                updated_at: "2026-11-29T10:05:00Z",
+              },
+            },
+            throttled({ id: "replica" }),
+          ]),
+      },
+      "?source=main"
+    );
+    const strip = await main().findByRole("list", {
+      name: "Backfill throttle",
+    });
+    const items = within(strip).getAllByRole("listitem") as [HTMLElement];
+    expect(items).toHaveLength(1);
+    expect(within(items[0]).getByText("Running")).toBeInTheDocument();
+    expect(within(items[0]).queryByText(SLOT_LAG_REASON)).toBeNull();
   });
 });

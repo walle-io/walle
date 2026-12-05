@@ -49,6 +49,38 @@ pub struct SourceStatus {
     /// `discard: block`; `null` otherwise.
     #[schema(required = true)]
     pub blocked: Option<BlockedView>,
+    /// How the reader leader throttles this source's backfill reads, as it last recorded it;
+    /// `null` until a reader leader first recorded it.
+    #[schema(required = true)]
+    pub backfill_throttle: Option<BackfillThrottleView>,
+}
+
+/// How a source's backfill reads are throttled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BackfillThrottleState {
+    /// Reads run at the source's `max_connections`.
+    Running,
+    /// Fewer reads run at once than `max_connections`.
+    Throttled,
+    /// No new read starts.
+    Paused,
+}
+
+/// The throttle of one source's backfill reads (decision B3): the reader leader slows or pauses
+/// them from the slot's lag, the source's load and walle's own backlog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct BackfillThrottleView {
+    pub state: BackfillThrottleState,
+    /// The signals that throttled or paused the reads, such as `slot_lag` or `log_blocked`;
+    /// empty while running.
+    pub reasons: Vec<String>,
+    /// Chunk reads allowed at once now.
+    pub limit: u32,
+    /// The source's `backfill.max_connections`: the limit while running.
+    pub max: u32,
+    /// When the state last changed (RFC 3339, UTC).
+    pub updated_at: String,
 }
 
 /// Why appends are held: the pipelines whose backlog is full, the limits reached and the

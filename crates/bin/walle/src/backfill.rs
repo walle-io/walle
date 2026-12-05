@@ -11,7 +11,9 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use walle_api::ops::backfill as ops;
 use walle_core::SourceId;
-use walle_core::backfill::{Backfill, BackfillError, BackfillState, BackfillStore, KeySource};
+use walle_core::backfill::{
+    Backfill, BackfillError, BackfillState, BackfillStore, KeySource, RangeState, ThrottleView,
+};
 use walle_log_sql::PgBackfills;
 
 use crate::config::Config;
@@ -47,6 +49,11 @@ pub enum BackfillAction {
         /// index over NOT NULL columns. Default: the primary key, else the replica identity index.
         #[arg(long, value_delimiter = ',')]
         key: Option<Vec<String>>,
+        /// Key ranges to read each table in at once (1 to 64); default: the source's
+        /// `backfill.parallelism`. Above the source's `backfill.max_connections` is accepted:
+        /// reads are capped by the connection permits, so extra ranges wait for one.
+        #[arg(long)]
+        parallelism: Option<u32>,
     },
     /// Show backfills, in id order.
     List {
@@ -60,7 +67,8 @@ pub enum BackfillAction {
         #[arg(long)]
         json: bool,
     },
-    /// Show one backfill with its progress.
+    /// Show one backfill with its progress: its key ranges when it has more than one, and the
+    /// throttle of its source's backfill reads.
     Status {
         id: String,
         /// Print one JSON object.
@@ -147,6 +155,7 @@ pub async fn run_backfill(
             filter,
             pipeline,
             key,
+            parallelism,
         } => {
             let request = ops::StartRequest {
                 source,
@@ -154,6 +163,7 @@ pub async fn run_backfill(
                 filter,
                 pipelines: pipeline,
                 key,
+                parallelism,
             };
             start(store, sources, &request, out).await?;
         }
@@ -193,10 +203,21 @@ pub async fn run_backfill(
                 .get(&id)
                 .await?
                 .ok_or(BackfillError::NotFound(id.clone()))?;
+            let throttle = store.throttle(&backfill.source_id).await?;
             if json {
-                writeln!(out, "{}", serde_json::to_string(&to_json(&backfill))?)?;
+                let mut value = to_json(&backfill);
+                value["throttle"] = throttle.as_ref().map_or(serde_json::Value::Null, |t| {
+                    serde_json::json!({
+                        "state": t.state.as_str(),
+                        "reasons": t.reasons,
+                        "limit": t.limit,
+                        "max": t.max,
+                        "updated_at": t.updated_at,
+                    })
+                });
+                writeln!(out, "{}", serde_json::to_string(&value)?)?;
             } else {
-                out.write_all(describe(&backfill).as_bytes())?;
+                out.write_all(describe(&backfill, throttle.as_ref()).as_bytes())?;
             }
         }
         BackfillAction::Cancel { id } => {
@@ -274,7 +295,54 @@ fn key_text(b: &Backfill) -> String {
     }
 }
 
-fn describe(b: &Backfill) -> String {
+/// `running (4 of 4 reads)`, `throttled by slot_lag (2 of 4 reads)`, `paused by log_blocked (0 of
+/// 4 reads)`.
+fn throttle_text(t: &ThrottleView) -> String {
+    let by = match t.reasons.is_empty() {
+        true => String::new(),
+        false => format!(" by {}", t.reasons.join(", ")),
+    };
+    format!("{}{by} ({} of {} reads)", t.state.as_str(), t.limit, t.max)
+}
+
+/// Where a range is: reading its key space, re-reading keys it could not settle, or done.
+fn range_state(r: &RangeState) -> &'static str {
+    match (r.exhausted, r.followups.is_empty()) {
+        (true, true) => "done",
+        (true, false) => "re-reading",
+        (false, _) => "reading",
+    }
+}
+
+/// The range table: one tab-separated row per range, `-` for an open bound.
+fn range_table(ranges: &[RangeState]) -> String {
+    let bound = |b: &Option<String>| b.clone().unwrap_or_else(|| "-".to_owned());
+    let mut s =
+        String::from("ranges:\nno\tlo\thi\trows\tchunks\tevicted\tfollowups\tgave up\tstate\n");
+    for r in ranges {
+        let _ = writeln!(
+            s,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            r.spec.no,
+            bound(&r.spec.lo),
+            bound(&r.spec.hi),
+            r.rows,
+            r.chunks,
+            r.evicted,
+            r.followups.len(),
+            r.gave_up,
+            range_state(r)
+        );
+    }
+    s
+}
+
+/// Follow-up keys waiting to be read again, over all ranges.
+fn pending_followups(b: &Backfill) -> usize {
+    b.ranges.iter().map(|r| r.followups.len()).sum()
+}
+
+fn describe(b: &Backfill, throttle: Option<&ThrottleView>) -> String {
     let mut s = String::new();
     let mut line = |key: &str, value: String| {
         let _ = writeln!(s, "{key}: {value}");
@@ -295,7 +363,16 @@ fn describe(b: &Backfill) -> String {
     line("rows", b.rows.to_string());
     line("chunks", b.chunks.to_string());
     line("evicted", b.evicted.to_string());
+    line("followups", pending_followups(b).to_string());
     line("gave up", b.gave_up.to_string());
+    line(
+        "parallelism",
+        b.parallelism
+            .map_or_else(|| "default".to_owned(), |n| n.to_string()),
+    );
+    if let Some(throttle) = throttle {
+        line("throttle", throttle_text(throttle));
+    }
     line(
         "estimated_rows",
         b.estimated_rows
@@ -313,6 +390,9 @@ fn describe(b: &Backfill) -> String {
     );
     if let Some(error) = &b.error {
         line("error", error.clone());
+    }
+    if b.ranges.len() > 1 {
+        s.push_str(&range_table(&b.ranges));
     }
     if !b.gave_up_keys.is_empty() {
         let shown = b.gave_up_keys.len() as u64;
@@ -338,6 +418,20 @@ fn describe(b: &Backfill) -> String {
     s
 }
 
+fn range_json(r: &RangeState) -> serde_json::Value {
+    serde_json::json!({
+        "no": r.spec.no,
+        "lo": r.spec.lo,
+        "hi": r.spec.hi,
+        "exhausted": r.exhausted,
+        "rows": r.rows,
+        "chunks": r.chunks,
+        "evicted": r.evicted,
+        "followups": r.followups.len(),
+        "gave_up": r.gave_up,
+    })
+}
+
 fn to_json(b: &Backfill) -> serde_json::Value {
     serde_json::json!({
         "id": b.id,
@@ -355,6 +449,9 @@ fn to_json(b: &Backfill) -> serde_json::Value {
         "rows": b.rows,
         "chunks": b.chunks,
         "evicted": b.evicted,
+        "parallelism": b.parallelism,
+        "ranges": b.ranges.iter().map(range_json).collect::<Vec<_>>(),
+        "followups": pending_followups(b),
         "gave_up": {"count": b.gave_up, "recent_keys": b.gave_up_keys},
         "estimated_rows": b.estimated_rows,
         "progress_percent": progress_percent(b),
@@ -391,6 +488,7 @@ mod tests {
             filter: None,
             pipeline: Vec::new(),
             key: None,
+            parallelism: None,
         }
     }
 
@@ -420,6 +518,7 @@ mod tests {
                 filter: Some("id > 5".into()),
                 pipeline: vec!["p2".into()],
                 key: Some(vec!["id".into()]),
+                parallelism: Some(8),
             },
         )
         .await;
@@ -436,6 +535,29 @@ mod tests {
         assert_eq!(all[1].initial, None);
         assert_eq!(all[1].source_id, SourceId::from("pg"));
         assert_eq!(all[1].key, Some(vec!["id".to_owned()]));
+        assert_eq!(all[1].parallelism, Some(8));
+    }
+
+    #[tokio::test]
+    async fn start_rejects_parallelism_outside_1_to_64_naming_the_field() {
+        let store = MemoryBackfills::new();
+        for bad in [0, 65] {
+            let action = BackfillAction::Start {
+                source: "pg".into(),
+                table: vec!["public.t".into()],
+                filter: None,
+                pipeline: Vec::new(),
+                key: None,
+                parallelism: Some(bad),
+            };
+            let err = fails(&store, action).await;
+            assert!(
+                matches!(err, BackfillCliError::Op(ops::OpError::BadParallelism(n)) if n == bad),
+                "{bad}"
+            );
+            assert!(err.to_string().contains("parallelism"), "{err}");
+        }
+        assert!(store.list(None, &[]).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -454,6 +576,7 @@ mod tests {
             filter: None,
             pipeline: Vec::new(),
             key: None,
+            parallelism: None,
         };
         assert!(matches!(
             fails(&store, action).await,
@@ -473,6 +596,7 @@ mod tests {
                 filter: None,
                 pipeline: vec!["p1".into(), bad.into()],
                 key: None,
+                parallelism: None,
             };
             assert!(matches!(
                 fails(&store, action).await,
@@ -511,7 +635,6 @@ mod tests {
                 lo: None,
                 hi: None,
             }],
-            filenode: None,
         };
         store.start("bf-1", Some(200), plan).await.unwrap();
         store
@@ -576,6 +699,149 @@ mod tests {
         );
     }
 
+    /// A backfill of two ranges prints a table of them, and the source's throttle line; one range
+    /// prints neither table nor throttle line (nothing recorded).
+    #[tokio::test]
+    async fn status_prints_ranges() {
+        use walle_core::backfill::{FollowUp, ThrottleMode, ThrottleView};
+
+        let store = MemoryBackfills::new();
+        run(&store, start(&["public.orders", "public.items"])).await;
+        let plan = |ranges: Vec<(Option<&str>, Option<&str>)>| StartPlan {
+            key_source: KeySource::PrimaryKey,
+            key_columns: vec!["id".into()],
+            ranges: ranges
+                .into_iter()
+                .enumerate()
+                .map(|(no, (lo, hi))| RangeSpec {
+                    no: no as u32,
+                    lo: lo.map(Into::into),
+                    hi: hi.map(Into::into),
+                })
+                .collect(),
+        };
+        store
+            .start(
+                "bf-1",
+                Some(2000),
+                plan(vec![(None, Some("1000")), (Some("1000"), None)]),
+            )
+            .await
+            .unwrap();
+        store
+            .start("bf-2", Some(10), plan(vec![(None, None)]))
+            .await
+            .unwrap();
+        let chunk = |cursor: &str, rows, last, requeue: Vec<FollowUp>| ChunkDone {
+            cursor: Some(vec![Some(cursor.into())]),
+            rows,
+            evicted: 2,
+            last,
+            requeue,
+            settled: Vec::new(),
+            gave_up: 0,
+            gave_up_keys: Vec::new(),
+        };
+        let follow = FollowUp {
+            key: vec![Some("17".into())],
+            attempts: 1,
+        };
+        store
+            .chunk_done("bf-1", 0, chunk("999", 900, true, vec![follow]))
+            .await
+            .unwrap();
+        store
+            .chunk_done("bf-1", 1, chunk("1500", 500, false, Vec::new()))
+            .await
+            .unwrap();
+        let status = |id: &str, json| BackfillAction::Status {
+            id: id.into(),
+            json,
+        };
+
+        let out = run(&store, status("bf-1", false)).await;
+        assert!(out.contains("parallelism: default\n"), "{out}");
+        assert!(out.contains("followups: 1\n"), "{out}");
+        assert!(
+            out.contains(
+                "ranges:\n\
+                 no\tlo\thi\trows\tchunks\tevicted\tfollowups\tgave up\tstate\n\
+                 0\t-\t1000\t900\t1\t2\t1\t0\tre-reading\n\
+                 1\t1000\t-\t500\t1\t2\t0\t0\treading\n"
+            ),
+            "{out}"
+        );
+        // No throttle recorded yet, and a single range has no table.
+        assert!(!out.contains("throttle:"), "{out}");
+        let single = run(&store, status("bf-2", false)).await;
+        assert!(!single.contains("ranges:"), "{single}");
+
+        let throttle = |state, reasons: &[&str], limit| ThrottleView {
+            state,
+            reasons: reasons.iter().map(|r| (*r).to_owned()).collect(),
+            limit,
+            max: 4,
+            updated_at: 0,
+        };
+        let source = SourceId::from("pg");
+        store
+            .record_throttle(&source, &throttle(ThrottleMode::Running, &[], 4))
+            .await
+            .unwrap();
+        assert!(
+            run(&store, status("bf-1", false))
+                .await
+                .contains("throttle: running (4 of 4 reads)\n")
+        );
+        store
+            .record_throttle(
+                &source,
+                &throttle(ThrottleMode::Throttled, &["slot_lag"], 2),
+            )
+            .await
+            .unwrap();
+        assert!(
+            run(&store, status("bf-2", false))
+                .await
+                .contains("throttle: throttled by slot_lag (2 of 4 reads)\n")
+        );
+        store
+            .record_throttle(
+                &source,
+                &throttle(ThrottleMode::Paused, &["log_blocked", "source_load"], 0),
+            )
+            .await
+            .unwrap();
+        assert!(
+            run(&store, status("bf-1", false))
+                .await
+                .contains("throttle: paused by log_blocked, source_load (0 of 4 reads)\n")
+        );
+
+        let v: serde_json::Value =
+            serde_json::from_str(&run(&store, status("bf-1", true)).await).unwrap();
+        assert_eq!(v["parallelism"], serde_json::Value::Null);
+        assert_eq!(v["followups"], 1);
+        assert_eq!(v["ranges"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            v["ranges"][0],
+            serde_json::json!({"no": 0, "lo": null, "hi": "1000", "exhausted": true, "rows": 900,
+                "chunks": 1, "evicted": 2, "followups": 1, "gave_up": 0})
+        );
+        assert_eq!(v["throttle"]["state"], "paused");
+        assert_eq!(
+            v["throttle"]["reasons"],
+            serde_json::json!(["log_blocked", "source_load"])
+        );
+        assert_eq!(
+            (
+                v["throttle"]["limit"].as_u64(),
+                v["throttle"]["max"].as_u64()
+            ),
+            (Some(0), Some(4))
+        );
+    }
+
     #[tokio::test]
     async fn status_lists_the_given_up_keys_and_notes_truncation() {
         let store = MemoryBackfills::new();
@@ -588,7 +854,6 @@ mod tests {
                 lo: None,
                 hi: None,
             }],
-            filenode: None,
         };
         store.start("bf-1", Some(200), plan).await.unwrap();
         let chunk = |keys: Vec<Vec<Option<String>>>| ChunkDone {
@@ -797,13 +1062,6 @@ mod tests {
         ) -> Result<Backfill, BackfillError> {
             self.inner.chunk_done(id, range, d).await
         }
-        async fn restart_ranges(
-            &self,
-            id: &str,
-            filenode: Option<u64>,
-        ) -> Result<Backfill, BackfillError> {
-            self.inner.restart_ranges(id, filenode).await
-        }
         async fn record_key(
             &self,
             id: &str,
@@ -825,6 +1083,19 @@ mod tests {
         }
         async fn cancel(&self, id: &str) -> Result<Backfill, BackfillError> {
             self.inner.cancel(id).await
+        }
+        async fn record_throttle(
+            &self,
+            source: &SourceId,
+            view: &walle_core::backfill::ThrottleView,
+        ) -> Result<(), BackfillError> {
+            self.inner.record_throttle(source, view).await
+        }
+        async fn throttle(
+            &self,
+            source: &SourceId,
+        ) -> Result<Option<walle_core::backfill::ThrottleView>, BackfillError> {
+            self.inner.throttle(source).await
         }
     }
 

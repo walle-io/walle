@@ -15,6 +15,7 @@ import { BackfillRow } from "./backfill-row";
 import { StartBackfillDialog } from "./start-backfill-dialog";
 import type { BackfillStateFilter } from "./states";
 import { BACKFILL_STATES } from "./states";
+import { ThrottleBadge } from "./throttle-badge";
 
 const FIELD =
   "border-line-strong bg-surface h-8 rounded-md border px-2 text-base";
@@ -62,6 +63,9 @@ export function BackfillsPage({
           | undefined,
       }),
     [filter, source]
+  );
+  const throttles = (sources ?? []).filter(
+    (s) => s.backfill_throttle && (!source || s.id === source)
   );
   const openStart = useCallback(() => setStarting(true), []);
   const closeStart = useCallback(() => setStarting(false), []);
@@ -167,6 +171,21 @@ export function BackfillsPage({
           </select>
         </div>
       </div>
+      {throttles.length > 0 ? (
+        <ul
+          aria-label="Backfill throttle"
+          className="flex flex-col gap-1.5 text-sm"
+        >
+          {throttles.map((s) =>
+            s.backfill_throttle ? (
+              <li className="flex flex-wrap items-center gap-2" key={s.id}>
+                <span className="font-mono">{s.id}</span>
+                <ThrottleBadge throttle={s.backfill_throttle} />
+              </li>
+            ) : null
+          )}
+        </ul>
+      ) : null}
       <Card bodyClassName="p-0 md:p-0" title="Backfills">
         {body}
       </Card>

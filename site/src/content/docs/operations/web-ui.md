@@ -27,6 +27,11 @@ editing and no audit page yet. It adds no state of its own beyond sessions.
 | Paused backlog    | ![Paused backlog, light](../../../assets/screenshots/overview-backlog-light.png) | ![Paused backlog, dark](../../../assets/screenshots/overview-backlog-dark.png) |
 | Discards          | ![Discards, light](../../../assets/screenshots/pipeline-discards-light.png)      | ![Discards, dark](../../../assets/screenshots/pipeline-discards-dark.png)      |
 
+The backfills page starts a backfill (with an optional number of parallel key ranges), expands a
+backfill of several ranges to a table of their progress, and shows each source's backfill throttle
+(Running, Throttled or Paused, with the signals behind it); the source's card on the overview shows
+the same badge. See [Backfills](/walle/operations/backfills/).
+
 A pipeline over a `discard: block` backlog limit shows it in its backlog panel (see
 [Retention and backlog limits](/walle/concepts/retention/#what-block-stops)):
 

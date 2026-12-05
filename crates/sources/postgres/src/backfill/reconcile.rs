@@ -72,6 +72,16 @@
 //! the backfill's full image, so the unchanged TOAST columns stay absent until the key's next full
 //! image.
 //!
+//! # Parallel chunks
+//!
+//! Several windows may be open at once: chunks of other tables, and chunks of the key ranges of
+//! one table, read in parallel. Chunks of different ranges are disjoint in keys, and each is
+//! placed by its own window and snapshot. The argument above holds per chunk with no reference to
+//! any other open chunk, so running chunks at once changes only memory (open windows) and source
+//! load. The history below is pruned with every window's needs in mind (see "Pruning the
+//! history"), so concurrent windows keep the history they need, and it is pruned even while reads
+//! are saturated and some window always awaits its snapshot.
+//!
 //! # Lingering commits
 //!
 //! The remaining case is an invisible X dispatched *before* W opened. An xid ≥ xmax was assigned
@@ -91,6 +101,53 @@
 //! activation, so the history (fed from a raw buffer between `activate` and `set_floor`) holds
 //! every one of them that was dispatched. After a process restart, the gate `S.xmin ≥ floor`
 //! rules out xids the previous process may have dispatched.
+//!
+//! # Pruning the history
+//!
+//! **Raising the floor never makes the check unsound.** The history only ever drops xids below
+//! its floor, so "every dispatched xid at or above the floor is in the history" keeps holding.
+//! Take a lingering x ∈ xip of S, dispatched before W opened. If x ≥ floor when S is checked, x is
+//! in the history: it is caught by `pre` (W first saw x while x was already recorded, and x was
+//! at or above the floor then too, since the floor only rises) or by "in the history, never seen
+//! by W". If x < floor, then `S.xmin ≤ x < floor` and the gate abandons the chunk (`HistoryGap`).
+//! So a floor raised too far costs a redone chunk, never a missed lingering commit. The prune
+//! bound below is about not raising it *needlessly*: a chunk should abandon only for a real gap.
+//!
+//! **Snapshot xmin is monotonic in time.** `xmin` is the oldest xid still running when the
+//! snapshot was taken (or `xmax` if none). Let S' be taken before S. An xid running when S is
+//! taken was either assigned after S' (so it is ≥ S'.xmax ≥ S'.xmin) or assigned before S' and
+//! still running then, so it is in S'.xip (≥ S'.xmin), since Postgres guarantees that an xid
+//! below `xmax` and not in `xip` had ended. Hence `S.xmin ≥ S'.xmin`.
+//!
+//! **The bound.** The reconciler keeps `newest_xmin`, the highest `xmin` among the chunk
+//! snapshots reported so far (abandoned ones included: each was a real snapshot, taken before
+//! its report). When a window opens it records `opened_floor = max(history floor, newest_xmin)`.
+//! Its snapshot is taken after it opened, hence after every snapshot reported by then, so by
+//! monotonicity `S.xmin ≥ newest_xmin` at its opening; and a snapshot below the floor at its
+//! opening abandons regardless. So the history it needs starts at `opened_floor` or later. The
+//! history is pruned (on every report, `close` and `try_insert`) to the lowest of:
+//!
+//! - `opened_floor` of every window still awaiting its snapshot;
+//! - `xmin` of every window that has its snapshot (it no longer reads the history, so this term is
+//!   only conservative: it keeps a single chunk's behaviour as before);
+//! - `newest_xmin`, which bounds windows not yet opened in the same way.
+//!
+//! Before any chunk reported a snapshot nothing is pruned, and doomed windows never read the
+//! history. A window opened before a newer snapshot was reported may still get an earlier xmin
+//! (reports arrive out of order across chunks), and its `opened_floor` keeps those xids. A window
+//! opened after the report cannot, so a long run of overlapping parallel reads moves the floor
+//! forward as each read's `opened_floor` does: the history spans roughly the xids dispatched during
+//! one chunk read, not the whole backfill.
+//!
+//! **The cap.** The history is still capped at [`DEFAULT_HISTORY_CAP`] xids; past it the floor
+//! rises regardless (later chunks below it abandon with `HistoryGap`), and a WARN, at most once a
+//! minute and only then, names what held the floor. A window awaiting its snapshot that sets the
+//! bound is a chunk read in flight. When a snapshot's `xmin` sets it, the history's span is that
+//! snapshot's own `xmax − xmin` (a source transaction older than the xmin was still running) plus
+//! the xids dispatched since it was taken (chunks in flight that have not reported since, or none
+//! running); the WARN names the larger part: a long-running source transaction, the oldest chunk
+//! in flight by table (a read awaiting its snapshot, or a read done and awaiting insertion while
+//! the stream catches up to its insert LSN), or nothing in flight at all.
 //!
 //! # Wraparound
 //!
@@ -115,7 +172,7 @@ use walle_core::emit::{EmitFuture, Emitter};
 use walle_core::log::{LogError, WriterLease};
 use walle_core::{Change, Op, Position, SourceId};
 
-use super::snapshot::{DEFAULT_HISTORY_CAP, PgSnapshot, XidHistory, widen};
+use super::snapshot::{DEFAULT_HISTORY_CAP, HistoryHolder, PgSnapshot, XidHistory, widen};
 
 /// Stands in for the xid of a change without a transaction: never visible in any snapshot.
 const NO_TXN: u64 = u64::MAX;
@@ -185,6 +242,9 @@ struct Window {
     table: String,
     /// Opened without a history covering it: its snapshot can only abandon.
     doomed: bool,
+    /// A lower bound on the `xmin` of the snapshot this window will get: the history's floor or
+    /// the newest reported `xmin` when it opened, whichever is higher (see "Pruning the history").
+    opened_floor: u64,
     /// The chunk's snapshot, once taken. The lingering check is done by then, so `xids` and
     /// `pre` are cleared and no longer recorded.
     snapshot: Option<PgSnapshot>,
@@ -221,6 +281,10 @@ struct State {
     history: Option<XidHistory>,
     /// The widening reference: the largest `xmax` seen.
     reference: u64,
+    /// The highest `xmin` of the chunk snapshots reported since `activate`.
+    newest_xmin: Option<u64>,
+    /// The highest `xmax` of the chunk snapshots reported since `activate` (for the WARN).
+    newest_xmax: u64,
     windows: HashMap<u64, Window>,
     next_window: u64,
     frontier: u64,
@@ -229,6 +293,9 @@ struct State {
     paused: bool,
     /// How many times [`Reconciler::resume`] ran: the destination's completed recovers.
     recoveries: u64,
+    /// Overrides [`DEFAULT_HISTORY_CAP`] for the next history (tests only).
+    #[cfg(test)]
+    history_cap: Option<u64>,
     /// Keys and xids recorded into windows and the history (tests only).
     #[cfg(test)]
     recorded: u64,
@@ -259,8 +326,13 @@ impl State {
         }
         let reference = self.reference;
         let State {
-            history, windows, ..
+            history,
+            windows,
+            newest_xmin,
+            newest_xmax,
+            ..
         } = self;
+        let (newest_xmin, newest_xmax) = (*newest_xmin, *newest_xmax);
         #[cfg(test)]
         let mut recorded = 0u64;
         let mut moved = moved.iter().peekable();
@@ -318,7 +390,7 @@ impl State {
             // After the windows, so a window's first sight of x is judged against the history
             // as it was before this change.
             if let (Some(h), Some(x)) = (history.as_mut(), xid) {
-                h.record(x);
+                h.record(x, || holder(windows, newest_xmin, newest_xmax, x));
                 #[cfg(test)]
                 {
                     recorded += 1;
@@ -331,8 +403,158 @@ impl State {
         }
     }
 
+    /// [`Reconciler::snapshot_taken`] without the prune.
+    fn check_snapshot(&mut self, id: WindowId, snapshot: &PgSnapshot) -> Result<(), Abandon> {
+        self.reference = self.reference.max(snapshot.xmax);
+        // Every snapshot counts, the abandoned ones too: each was taken before this report.
+        self.newest_xmax = self.newest_xmax.max(snapshot.xmax);
+        self.newest_xmin = Some(
+            self.newest_xmin
+                .map_or(snapshot.xmin, |n| n.max(snapshot.xmin)),
+        );
+        let State {
+            history, windows, ..
+        } = self;
+        let gap = |history: &Option<XidHistory>| Abandon::HistoryGap {
+            floor: history.as_ref().map_or(u64::MAX, XidHistory::floor),
+            xmin: snapshot.xmin,
+        };
+        // An unknown window (closed, or dropped by `deactivate`) can only be redone.
+        let Some(window) = windows.get_mut(&id.0) else {
+            return Err(gap(history));
+        };
+        debug_assert!(window.snapshot.is_none(), "snapshot_taken twice");
+        let abandon = match history.as_ref() {
+            Some(h) if !window.doomed && snapshot.xmin >= h.floor() => snapshot
+                .xip
+                .iter()
+                .find(|&&x| {
+                    window.pre.contains(&x)
+                        || (h.contains(x) == Some(true) && !window.xids.contains(&x))
+                })
+                .map(|&xid| Abandon::Lingering { xid }),
+            _ => Some(gap(history)),
+        };
+        if let Some(abandon) = abandon {
+            windows.remove(&id.0);
+            return Err(abandon);
+        }
+        window.snapshot = Some(snapshot.clone());
+        window.xids = HashSet::new();
+        window.pre = HashSet::new();
+        Ok(())
+    }
+
     fn records(&self) -> bool {
         self.active || !self.windows.is_empty()
+    }
+
+    /// Raises the history's floor to the lowest xid a window may still need (see "Pruning the
+    /// history").
+    fn prune(&mut self) {
+        let State {
+            history: Some(history),
+            windows,
+            newest_xmin,
+            ..
+        } = self
+        else {
+            return;
+        };
+        if let Some((bound, _)) = history_bound(windows, *newest_xmin) {
+            history.prune_below(bound);
+        }
+    }
+}
+
+/// What sets the history's prune bound.
+enum Hold<'a> {
+    /// The newest reported `xmin`.
+    Newest,
+    /// A window awaiting its snapshot, by its `opened_floor`.
+    Waiting(&'a Window),
+    /// A window's snapshot, by its `xmin`.
+    Snapshot(&'a Window, &'a PgSnapshot),
+}
+
+/// The history's prune bound and what sets it: the lowest of the newest reported `xmin`, every
+/// open snapshot's `xmin`, and the `opened_floor` of every window awaiting its snapshot. `None`
+/// before any chunk snapshot was reported (nothing to prune to). Doomed windows never use the
+/// history and are skipped.
+fn history_bound(
+    windows: &HashMap<u64, Window>,
+    newest_xmin: Option<u64>,
+) -> Option<(u64, Hold<'_>)> {
+    let mut bound = newest_xmin?;
+    let mut hold = Hold::Newest;
+    for w in windows.values().filter(|w| !w.doomed) {
+        match &w.snapshot {
+            None if w.opened_floor < bound => {
+                bound = w.opened_floor;
+                hold = Hold::Waiting(w);
+            }
+            Some(s) if s.xmin < bound => {
+                bound = s.xmin;
+                hold = Hold::Snapshot(w, s);
+            }
+            _ => {}
+        }
+    }
+    Some((bound, hold))
+}
+
+/// Names what holds the history when recording `at_xid` hit its cap. A snapshot that sets the
+/// bound splits the history's span in two: its own `xmax − xmin` (a source transaction older than
+/// its xmin was still running) and the xids dispatched since it was taken (chunks in flight, or
+/// none reporting). The larger part is named. This only shapes the WARN, never the bound.
+fn holder<'a>(
+    windows: &'a HashMap<u64, Window>,
+    newest_xmin: Option<u64>,
+    newest_xmax: u64,
+    at_xid: u64,
+) -> HistoryHolder<'a> {
+    let reads = windows
+        .values()
+        .filter(|w| !w.doomed && w.snapshot.is_none())
+        .count();
+    let in_flight = |w: &'a Window| match &w.snapshot {
+        None => HistoryHolder::ChunkReading {
+            namespace: &w.namespace,
+            table: &w.table,
+            holds_from: w.opened_floor,
+            reads,
+        },
+        Some(s) => HistoryHolder::ChunkInserting {
+            namespace: &w.namespace,
+            table: &w.table,
+            holds_from: s.xmin,
+            reads,
+        },
+    };
+    // The oldest chunk in flight (read or insertion), when no single window sets the bound.
+    let oldest = || {
+        windows
+            .iter()
+            .filter(|(_, w)| !w.doomed)
+            .min_by_key(|(id, _)| **id)
+            .map_or(HistoryHolder::Unreported, |(_, w)| in_flight(w))
+    };
+    let old_xmin = |xmin: u64, xmax: u64| xmax - xmin >= at_xid.saturating_sub(xmax);
+    match history_bound(windows, newest_xmin) {
+        // Nothing reported yet: a first read may still be in flight.
+        None => oldest(),
+        Some((_, Hold::Waiting(w))) => in_flight(w),
+        Some((_, Hold::Snapshot(w, s))) if !old_xmin(s.xmin, s.xmax) => in_flight(w),
+        Some((_, Hold::Snapshot(_, s))) => HistoryHolder::SnapshotXmin {
+            xmin: s.xmin,
+            reads,
+        },
+        // A heuristic, for the WARN only: `newest_xmax` is the highest xmax of all reported
+        // snapshots, not necessarily the xmax of the snapshot whose xmin is `newest_xmin`.
+        Some((xmin, Hold::Newest)) if old_xmin(xmin, newest_xmax.max(xmin)) => {
+            HistoryHolder::SnapshotXmin { xmin, reads }
+        }
+        Some((_, Hold::Newest)) => oldest(),
     }
 }
 
@@ -441,9 +663,13 @@ impl Reconciler {
         let Some(pending) = state.pending.take() else {
             return;
         };
-        let mut history = XidHistory::new(snapshot.xmax, DEFAULT_HISTORY_CAP);
+        #[cfg(not(test))]
+        let cap = DEFAULT_HISTORY_CAP;
+        #[cfg(test)]
+        let cap = state.history_cap.unwrap_or(DEFAULT_HISTORY_CAP);
+        let mut history = XidHistory::new(snapshot.xmax, cap);
         for raw in pending {
-            history.record(widen(raw, state.reference));
+            history.record(widen(raw, state.reference), || HistoryHolder::Unreported);
             #[cfg(test)]
             {
                 state.recorded += 1;
@@ -458,6 +684,8 @@ impl Reconciler {
         state.active = false;
         state.pending = None;
         state.history = None;
+        state.newest_xmin = None;
+        state.newest_xmax = 0;
         state.windows.clear();
     }
 
@@ -467,12 +695,18 @@ impl Reconciler {
         let id = state.next_window;
         state.next_window += 1;
         let doomed = state.history.is_none();
+        let opened_floor = state
+            .history
+            .as_ref()
+            .map_or(0, XidHistory::floor)
+            .max(state.newest_xmin.unwrap_or(0));
         state.windows.insert(
             id,
             Window {
                 namespace: namespace.to_owned(),
                 table: table.to_owned(),
                 doomed,
+                opened_floor,
                 snapshot: None,
                 xids: HashSet::new(),
                 pre: HashSet::new(),
@@ -484,58 +718,13 @@ impl Reconciler {
     }
 
     /// Records the chunk's snapshot, or abandons the chunk (closing its window) when the history
-    /// cannot rule out a lingering commit. Then, once no live window awaits its snapshot, prunes
-    /// the history below the oldest open xmin.
+    /// cannot rule out a lingering commit. Either way, then prunes the history to the lowest xid a
+    /// window may still need (see "Pruning the history").
     pub fn snapshot_taken(&self, id: WindowId, snapshot: &PgSnapshot) -> Result<(), Abandon> {
         let mut state = self.lock();
-        state.reference = state.reference.max(snapshot.xmax);
-        let State {
-            history, windows, ..
-        } = &mut *state;
-        let gap = |history: &Option<XidHistory>| Abandon::HistoryGap {
-            floor: history.as_ref().map_or(u64::MAX, XidHistory::floor),
-            xmin: snapshot.xmin,
-        };
-        // An unknown window (closed, or dropped by `deactivate`) can only be redone.
-        let Some(window) = windows.get(&id.0) else {
-            return Err(gap(history));
-        };
-        debug_assert!(window.snapshot.is_none(), "snapshot_taken twice");
-        let abandon = match history.as_ref() {
-            Some(h) if !window.doomed && snapshot.xmin >= h.floor() => snapshot
-                .xip
-                .iter()
-                .find(|&&x| {
-                    window.pre.contains(&x)
-                        || (h.contains(x) == Some(true) && !window.xids.contains(&x))
-                })
-                .map(|&xid| Abandon::Lingering { xid }),
-            _ => Some(gap(history)),
-        };
-        if let Some(abandon) = abandon {
-            windows.remove(&id.0);
-            return Err(abandon);
-        }
-        if let Some(window) = windows.get_mut(&id.0) {
-            window.snapshot = Some(snapshot.clone());
-            window.xids = HashSet::new();
-            window.pre = HashSet::new();
-        }
-        // A window still awaiting its snapshot may get one taken earlier than this one, with a
-        // lower xmin (chunks of different tables report out of order), so nothing is pruned
-        // until every live window has its snapshot. The history's cap still bounds its memory.
-        if windows.values().any(|w| !w.doomed && w.snapshot.is_none()) {
-            return Ok(());
-        }
-        let oldest = windows
-            .values()
-            .filter_map(|w| w.snapshot.as_ref().map(|s| s.xmin))
-            .min()
-            .unwrap_or(snapshot.xmin);
-        if let Some(h) = history.as_mut() {
-            h.prune_below(oldest);
-        }
-        Ok(())
+        let result = state.check_snapshot(id, snapshot);
+        state.prune();
+        result
     }
 
     /// The insertion rule: `NotYet` (rows handed back) unless the frontier — the larger of the
@@ -565,6 +754,7 @@ impl Reconciler {
             return Insert::NotYet(rows);
         }
         let window = state.windows.remove(&id.0).expect("checked above");
+        state.prune();
         let snapshot = window.snapshot.as_ref().expect("checked above");
         let total = rows.len() as u64;
         let mut refetch = Vec::new();
@@ -624,7 +814,10 @@ impl Reconciler {
 
     /// Closes a window without inserting its chunk.
     pub fn close(&self, id: WindowId) {
-        self.lock().windows.remove(&id.0);
+        let mut state = self.lock();
+        if state.windows.remove(&id.0).is_some() {
+            state.prune();
+        }
     }
 
     /// The end LSN of the last commit the destination dispatched since the last
@@ -694,6 +887,12 @@ impl Reconciler {
     #[cfg(test)]
     pub(crate) fn open_windows(&self) -> usize {
         self.lock().windows.len()
+    }
+
+    /// Caps the next history (created by `set_floor`) at `cap` xids instead of the default.
+    #[cfg(test)]
+    fn set_history_cap(&self, cap: u64) {
+        self.lock().history_cap = Some(cap);
     }
 
     #[cfg(test)]
@@ -1584,5 +1783,225 @@ mod tests {
             e.await.unwrap();
         }
         assert!(r.in_flight().is_empty());
+    }
+
+    /// Parallel key ranges keep reads saturated: at every report some other window is still
+    /// waiting for its snapshot. The history must still be pruned, so it stays bounded instead of
+    /// growing with the stream.
+    #[test]
+    fn history_prunes_while_other_windows_are_mid_read() {
+        let (fake, r) = active();
+        let mut waiting: std::collections::VecDeque<WindowId> =
+            (0..3).map(|_| r.open("public", "t")).collect();
+        let mut xid = 10;
+        for _ in 0..2500 {
+            waiting.push_back(r.open("public", "t"));
+            for _ in 0..4 {
+                xid += 1;
+                stream(&r, &fake, xid, 1, Some(xid));
+            }
+            // The oldest window's snapshot, taken now: every dispatched xid has ended.
+            let w = waiting.pop_front().unwrap();
+            let s = snap(&format!("{x}:{x}:", x = xid + 1));
+            r.snapshot_taken(w, &s).unwrap();
+            r.close(w);
+            assert_eq!(
+                waiting.len(),
+                3,
+                "three windows are mid-read at every report"
+            );
+            let floor = r.history_floor().unwrap();
+            assert!(
+                xid - floor < 1000,
+                "history held at {floor} while the stream is at {xid}"
+            );
+        }
+    }
+
+    /// A window opened before a newer snapshot was reported may still get a snapshot whose xip
+    /// holds a commit dispatched before the window opened. Pruning driven by the newer report must
+    /// leave that xid in the history, so the lingering commit is still detected (not merely turned
+    /// into a history gap).
+    #[test]
+    fn pruning_keeps_xids_a_waiting_window_needs() {
+        let (fake, r) = active();
+        // 15 is decoded and dispatched while still in the proc array (a sync-rep wait).
+        stream(&r, &fake, 15, 1, Some(50));
+        let w = r.open("public", "t");
+        // w's snapshot is taken here (15 still running), but its read is slow. Meanwhile 15 leaves
+        // the proc array, the stream moves on, and other chunks report newer snapshots.
+        for x in 16..40 {
+            stream(&r, &fake, x, 2, Some(50 + x));
+        }
+        let v = r.open("public", "u");
+        r.snapshot_taken(v, &snap("40:40:")).unwrap();
+        r.close(v);
+        let v = r.open("public", "u");
+        r.snapshot_taken(v, &snap("40:40:")).unwrap();
+        r.close(v);
+        assert_eq!(
+            r.snapshot_taken(w, &snap("15:16:15")),
+            Err(Abandon::Lingering { xid: 15 })
+        );
+        // With w gone, nothing holds the history below the newest reported xmin.
+        let v = r.open("public", "u");
+        r.snapshot_taken(v, &snap("40:40:")).unwrap();
+        assert_eq!(r.history_floor(), Some(40));
+    }
+
+    /// Log lines written by `tracing` on the current thread.
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> LogBuf {
+            self.clone()
+        }
+    }
+
+    /// At the cap, while a window opened long ago still waits for its snapshot, the WARN blames
+    /// the backfill reads in flight and names the table, not a long-running source transaction.
+    #[test]
+    fn history_warn_names_the_waiting_window() {
+        let log = LogBuf::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(log.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let (fake, r) = setup();
+        r.set_history_cap(64);
+        r.activate();
+        r.set_floor(&snap("1:10:"));
+        let w = r.open("public", "slow");
+        let mut xid = 10;
+        for _ in 0..3 {
+            let v = r.open("public", "u");
+            for _ in 0..20 {
+                xid += 1;
+                stream(&r, &fake, xid, 1, Some(xid));
+            }
+            r.snapshot_taken(v, &snap(&format!("{x}:{x}:", x = xid + 1)))
+                .unwrap();
+            r.close(v);
+        }
+        for _ in 0..20 {
+            xid += 1;
+            stream(&r, &fake, xid, 1, Some(xid));
+        }
+        let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+        assert!(text.contains("WARN"), "the cap was hit: {text}");
+        assert!(text.contains("reads in flight"), "{text}");
+        assert!(text.contains("public.slow"), "{text}");
+        assert!(!text.contains("long-running"), "{text}");
+        r.close(w);
+    }
+
+    /// Captures the log lines `f` writes, on this thread.
+    fn logs(f: impl FnOnce()) -> String {
+        let log = LogBuf::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(log.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        f();
+        String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned()
+    }
+
+    /// One slow read and no snapshot reported since it opened: nothing newer could prune the
+    /// history, and the WARN blames the read in flight, not the newest snapshot's xmin.
+    #[test]
+    fn history_warn_names_a_lone_slow_read() {
+        let text = logs(|| {
+            let (fake, r) = setup();
+            r.set_history_cap(64);
+            r.activate();
+            r.set_floor(&snap("1:10:"));
+            let v = r.open("public", "u");
+            r.snapshot_taken(v, &snap("10:10:")).unwrap();
+            r.close(v);
+            let _slow = r.open("public", "slow");
+            for xid in 11..100 {
+                stream(&r, &fake, xid, 1, Some(xid));
+            }
+        });
+        assert!(text.contains("reads in flight"), "{text}");
+        assert!(text.contains("public.slow"), "{text}");
+        assert!(!text.contains("long-running"), "{text}");
+    }
+
+    /// The very first chunk read is slow: no snapshot was reported yet, so nothing can prune the
+    /// history, and the WARN still blames the read in flight, not "nothing in flight".
+    #[test]
+    fn history_warn_names_a_slow_first_read() {
+        let text = logs(|| {
+            let (fake, r) = setup();
+            r.set_history_cap(64);
+            r.activate();
+            r.set_floor(&snap("1:10:"));
+            let _slow = r.open("public", "slow");
+            for xid in 11..100 {
+                stream(&r, &fake, xid, 1, Some(xid));
+            }
+        });
+        assert!(text.contains("reads in flight"), "{text}");
+        assert!(text.contains("public.slow"), "{text}");
+        assert!(!text.contains("no backfill chunk is in flight"), "{text}");
+    }
+
+    /// A chunk whose read is done waits for the stream to reach its insert LSN: the WARN says the
+    /// insertion is in flight, not a read.
+    #[test]
+    fn history_warn_names_a_chunk_awaiting_insertion() {
+        let text = logs(|| {
+            let (fake, r) = setup();
+            r.set_history_cap(64);
+            r.activate();
+            r.set_floor(&snap("1:10:"));
+            let w = r.open("public", "waits");
+            r.snapshot_taken(w, &snap("10:11:")).unwrap();
+            for xid in 11..100 {
+                stream(&r, &fake, xid, 1, Some(xid));
+            }
+        });
+        assert!(text.contains("awaiting insertion"), "{text}");
+        assert!(text.contains("public.waits"), "{text}");
+        assert!(!text.contains("reads in flight"), "{text}");
+        assert!(!text.contains("long-running"), "{text}");
+    }
+
+    /// Chunks keep reporting snapshots whose xmin stays old: a long-running source transaction
+    /// holds the history, and the WARN says so.
+    #[test]
+    fn history_warn_names_a_long_running_transaction() {
+        let text = logs(|| {
+            let (fake, r) = setup();
+            r.set_history_cap(64);
+            r.activate();
+            r.set_floor(&snap("1:10:"));
+            for xid in 11..100 {
+                let v = r.open("public", "u");
+                stream(&r, &fake, xid, 1, Some(xid));
+                // Once the cap raised the floor past 10, these abandon with a history gap.
+                let _ = r.snapshot_taken(v, &snap(&format!("10:{}:10", xid + 1)));
+                r.close(v);
+            }
+        });
+        assert!(text.contains("long-running source transaction"), "{text}");
+        assert!(!text.contains("reads in flight"), "{text}");
     }
 }

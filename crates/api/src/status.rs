@@ -15,6 +15,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use walle_core::SourceId;
+use walle_core::backfill::{BackfillStore, ThrottleMode};
 use walle_core::cluster::ClusterView;
 use walle_core::control::{ControlStore, PipelineControl};
 use walle_core::emit::BlockMap;
@@ -28,10 +29,10 @@ use walle_core::retention::{
 use crate::catalog::{Catalog, PipelineEntry, SourceEntry};
 use crate::cluster::{self, ClusterSource};
 use crate::dto::{
-    Backlog, BacklogState, BacklogView, ClusterViewBody, ComponentState, DiscardView, LogLag,
-    LogStatus, ManagedBy, ObservedPause, ParkedSummary, PartitionLag, PauseView, PipelineRates,
-    PipelineState, PipelineStatus, SinkView, SlotStats, SourceRates, SourceStatus, TablesView,
-    Usage, pause_growth_warning,
+    BackfillThrottleState, BackfillThrottleView, Backlog, BacklogState, BacklogView,
+    ClusterViewBody, ComponentState, DiscardView, LogLag, LogStatus, ManagedBy, ObservedPause,
+    ParkedSummary, PartitionLag, PauseView, PipelineRates, PipelineState, PipelineStatus, SinkView,
+    SlotStats, SourceRates, SourceStatus, TablesView, Usage, pause_growth_warning,
 };
 use crate::error::ApiError;
 use crate::ops::log::{limits_view, live, live_block_map, source_blocked};
@@ -44,6 +45,8 @@ pub const LAG_CACHE: Duration = Duration::from_secs(2);
 pub const SAMPLE_EVERY: Duration = Duration::from_secs(5);
 /// The window rates are computed over.
 pub const RATE_WINDOW: Duration = Duration::from_secs(60);
+/// How often a failing backfill throttle read is logged.
+pub const THROTTLE_WARN_EVERY: Duration = Duration::from_secs(60);
 /// Samples kept per instance: one window of 5 s samples, both ends included.
 pub const SAMPLES_KEPT: usize = 13;
 
@@ -58,6 +61,10 @@ pub struct StatusService {
     catalog: Arc<Catalog>,
     /// The member and lease tables; `None` in `single` mode.
     cluster: Option<Arc<dyn ClusterSource>>,
+    /// Where each source's backfill throttle is recorded; `None` shows none.
+    backfills: Option<Arc<dyn BackfillStore>>,
+    /// When a failed throttle read was last logged; rate-limits the WARN.
+    throttle_warned: Mutex<Option<Instant>>,
     lag_cache: Mutex<HashMap<String, (Instant, LogLag)>>,
     /// The log's usage as last read, shared by every pipeline's backlog, with the live block
     /// state it was read under.
@@ -111,6 +118,8 @@ impl StatusService {
             controls,
             catalog,
             cluster: None,
+            backfills: None,
+            throttle_warned: Mutex::default(),
             lag_cache: Mutex::default(),
             usage_cache: Mutex::default(),
             backlog_cache: Mutex::default(),
@@ -123,6 +132,53 @@ impl StatusService {
     pub fn with_cluster(mut self, cluster: Option<Arc<dyn ClusterSource>>) -> Self {
         self.cluster = cluster;
         self
+    }
+
+    /// Reads each source's backfill throttle ([`SourceStatus::backfill_throttle`]) from
+    /// `backfills`.
+    #[must_use]
+    pub fn with_backfills(mut self, backfills: Arc<dyn BackfillStore>) -> Self {
+        self.backfills = Some(backfills);
+        self
+    }
+
+    /// `source`'s backfill throttle as the reader leader last recorded it.
+    ///
+    /// The field is informational: a failed read (a system DB not yet migrated to the throttle
+    /// table during a rollout, say) shows no throttle and logs a WARN at most every
+    /// [`THROTTLE_WARN_EVERY`], rather than failing the whole source status.
+    async fn backfill_throttle(&self, source: &str) -> Option<BackfillThrottleView> {
+        let store = self.backfills.as_ref()?;
+        let t = match store.throttle(&SourceId::from(source)).await {
+            Ok(throttle) => throttle?,
+            Err(error) => {
+                let mut warned = self
+                    .throttle_warned
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                if warned.is_none_or(|last| now.duration_since(last) >= THROTTLE_WARN_EVERY) {
+                    *warned = Some(now);
+                    tracing::warn!(
+                        source,
+                        %error,
+                        "reading the backfill throttle failed; the source status shows none"
+                    );
+                }
+                return None;
+            }
+        };
+        Some(BackfillThrottleView {
+            state: match t.state {
+                ThrottleMode::Running => BackfillThrottleState::Running,
+                ThrottleMode::Throttled => BackfillThrottleState::Throttled,
+                ThrottleMode::Paused => BackfillThrottleState::Paused,
+            },
+            reasons: t.reasons,
+            limit: t.limit,
+            max: t.max,
+            updated_at: rfc3339(t.updated_at),
+        })
     }
 
     /// The member and lease tables as of now; `None` in `single` mode.
@@ -483,12 +539,12 @@ impl StatusService {
     pub async fn sources(&self) -> Result<Vec<SourceStatus>, ApiError> {
         let listing = self.listing().await?;
         let view = self.cluster_view().await?;
-        Ok(self
-            .catalog
-            .sources
-            .iter()
-            .map(|entry| self.source_from(entry, &listing, view.as_ref()))
-            .collect())
+        let mut sources = Vec::with_capacity(self.catalog.sources.len());
+        for entry in &self.catalog.sources {
+            let throttle = self.backfill_throttle(&entry.description.id).await;
+            sources.push(self.source_from(entry, &listing, view.as_ref(), throttle));
+        }
+        Ok(sources)
     }
 
     /// The source `id`; `404` when it is not configured.
@@ -504,7 +560,8 @@ impl StatusService {
             })?;
         let listing = self.listing().await?;
         let view = self.cluster_view().await?;
-        Ok(self.source_from(entry, &listing, view.as_ref()))
+        let throttle = self.backfill_throttle(id).await;
+        Ok(self.source_from(entry, &listing, view.as_ref(), throttle))
     }
 
     async fn pipeline_status(
@@ -643,6 +700,7 @@ impl StatusService {
         entry: &SourceEntry,
         listing: &InstanceListing,
         view: Option<&ClusterView>,
+        backfill_throttle: Option<BackfillThrottleView>,
     ) -> SourceStatus {
         let d = &entry.description;
         let (leader, standbys) = match view {
@@ -678,6 +736,7 @@ impl StatusService {
             rates: self.source_rates(&d.id),
             // Its own entry only (decision N7): another source's block leaves it reading.
             blocked: source_blocked(listing, &d.id),
+            backfill_throttle,
         }
     }
 }
@@ -1155,7 +1214,7 @@ mod tests {
 
         let source = f
             .status
-            .source_from(&f.status.catalog.sources[0], &listed, None);
+            .source_from(&f.status.catalog.sources[0], &listed, None, None);
         assert_eq!(source.readers.len(), 0, "no reader components");
         let slot = source.slot_stats.unwrap();
         assert_eq!(slot.lag_bytes, Some(4), "the freshest non-stale sample");
@@ -1169,7 +1228,7 @@ mod tests {
         assert_eq!(status.state, PipelineState::Stopped);
         let source = f
             .status
-            .source_from(&f.status.catalog.sources[0], &only_stale, None);
+            .source_from(&f.status.catalog.sources[0], &only_stale, None, None);
         assert!(source.slot_stats.is_none());
 
         // A stale instance's samples do not count toward rates, nor make them null.
@@ -1299,5 +1358,124 @@ mod tests {
             f.status.pause("nope", &control).await,
             Err(ApiError::NotFound { .. })
         ));
+    }
+
+    /// Delegates to a [`MemoryBackfills`](walle_testkit::MemoryBackfills) except `throttle`,
+    /// which fails (a system DB without the throttle table, say).
+    struct ThrottleFails(walle_testkit::MemoryBackfills);
+
+    #[async_trait::async_trait]
+    impl BackfillStore for ThrottleFails {
+        async fn create(
+            &self,
+            new: walle_core::backfill::NewBackfill,
+        ) -> Result<walle_core::backfill::Backfill, walle_core::backfill::BackfillError> {
+            self.0.create(new).await
+        }
+        async fn create_initial(
+            &self,
+            source: &SourceId,
+            initial: &str,
+            pipelines: Option<Vec<String>>,
+            tables: Vec<(String, String)>,
+        ) -> Result<Vec<walle_core::backfill::Backfill>, walle_core::backfill::BackfillError>
+        {
+            self.0
+                .create_initial(source, initial, pipelines, tables)
+                .await
+        }
+        async fn get(
+            &self,
+            id: &str,
+        ) -> Result<Option<walle_core::backfill::Backfill>, walle_core::backfill::BackfillError>
+        {
+            self.0.get(id).await
+        }
+        async fn list(
+            &self,
+            source: Option<&SourceId>,
+            states: &[walle_core::backfill::BackfillState],
+        ) -> Result<Vec<walle_core::backfill::Backfill>, walle_core::backfill::BackfillError>
+        {
+            self.0.list(source, states).await
+        }
+        async fn start(
+            &self,
+            id: &str,
+            estimated_rows: Option<u64>,
+            plan: walle_core::backfill::StartPlan,
+        ) -> Result<walle_core::backfill::Backfill, walle_core::backfill::BackfillError> {
+            self.0.start(id, estimated_rows, plan).await
+        }
+        async fn chunk_done(
+            &self,
+            id: &str,
+            range: u32,
+            done: walle_core::backfill::ChunkDone,
+        ) -> Result<walle_core::backfill::Backfill, walle_core::backfill::BackfillError> {
+            self.0.chunk_done(id, range, done).await
+        }
+        async fn record_key(
+            &self,
+            id: &str,
+            key_source: walle_core::backfill::KeySource,
+            key_columns: Vec<String>,
+        ) -> Result<walle_core::backfill::Backfill, walle_core::backfill::BackfillError> {
+            self.0.record_key(id, key_source, key_columns).await
+        }
+        async fn note_error(
+            &self,
+            id: &str,
+            error: &str,
+        ) -> Result<walle_core::backfill::Backfill, walle_core::backfill::BackfillError> {
+            self.0.note_error(id, error).await
+        }
+        async fn fail(
+            &self,
+            id: &str,
+            error: &str,
+            fence: Option<&WriterLease>,
+        ) -> Result<walle_core::backfill::Backfill, walle_core::backfill::BackfillError> {
+            self.0.fail(id, error, fence).await
+        }
+        async fn cancel(
+            &self,
+            id: &str,
+        ) -> Result<walle_core::backfill::Backfill, walle_core::backfill::BackfillError> {
+            self.0.cancel(id).await
+        }
+        async fn record_throttle(
+            &self,
+            source: &SourceId,
+            view: &walle_core::backfill::ThrottleView,
+        ) -> Result<(), walle_core::backfill::BackfillError> {
+            self.0.record_throttle(source, view).await
+        }
+        async fn throttle(
+            &self,
+            _source: &SourceId,
+        ) -> Result<Option<walle_core::backfill::ThrottleView>, walle_core::backfill::BackfillError>
+        {
+            Err(walle_core::backfill::BackfillError::Backend(
+                "relation \"walle.backfill_throttle\" does not exist".into(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_throttle_read_shows_no_throttle_instead_of_failing() {
+        let f = fixture(1);
+        let status = f.status.with_backfills(Arc::new(ThrottleFails(
+            walle_testkit::MemoryBackfills::new(),
+        )));
+
+        let sources = status.sources().await.expect("the listing still answers");
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].backfill_throttle, None);
+        let source = status
+            .source("main")
+            .await
+            .expect("the source still answers");
+        assert_eq!(source.backfill_throttle, None);
     }
 }

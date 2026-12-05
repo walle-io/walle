@@ -31,7 +31,7 @@ use walle_core::parking::{
 use walle_core::retention::LimitKind;
 use walle_core::schema::SchemaRegistry;
 use walle_core::sink::ErrorClass;
-use walle_core::{Change, Op, Origin, Row, SourceId, Value};
+use walle_core::{Change, Op, Row, SourceId, Value};
 use walle_log_sql::{PgBackfills, PgParking, PgSchemaRegistry};
 use walle_telemetry::testing::{MetricsCapture, Snapshot};
 use walle_telemetry::{MetricsEncoder, Telemetry};
@@ -675,8 +675,10 @@ async fn e2e_auto_migrates_on_start() {
             .expect("walle migrate --dry-run")
     );
     let out = String::from_utf8(out).expect("utf-8 output");
+    // The newest walle migration, as applied above (not a literal: each new migration moves it).
+    let walle = after[0].applied;
     assert!(
-        out.starts_with("walle: up to date (18)\netl: up to date ("),
+        out.starts_with(&format!("walle: up to date ({walle})\netl: up to date (")),
         "{out}"
     );
 }
@@ -2479,7 +2481,7 @@ async fn backfill_waits_while_blocked_and_completes_in_order() {
         .wait_converged(&mut running, Duration::from_secs(120))
         .await;
     running.stop().await;
-    assert_backfill_order(&h.received.snapshot(), &final_rows);
+    assert_versioned_order(&h.received.snapshot(), &final_rows);
 }
 
 /// The next `change` event of the live tail `response`, skipping comments, or `None` once
@@ -2720,93 +2722,18 @@ fn version_of(change: &Change) -> Option<i64> {
     int_value(change)
 }
 
-/// Asserts the backfill guarantees on what a pipeline received for table `versioned`, given the
-/// source's rows at the end (`id → version`). Duplicates of a redelivery are removed first (the
-/// first delivery of each idempotency key counts). For every key:
-/// - (a) a `Read` row with version r comes after every stream change with version ≤ r (the
-///   changes its snapshot saw) and before every stream change with version > r (the changes it
-///   did not see); in particular no `Read` row comes after a newer stream change. Stream changes
-///   come in increasing version order.
-/// - (b) the last delivered state equals the source row (or the key is deleted).
-/// - (c) every source row was delivered at least once, by a `Read` row or a stream change.
-fn assert_backfill_order(changes: &[Change], final_rows: &HashMap<i64, i64>) {
-    let mut per_key: HashMap<i64, Vec<(Op, Option<i64>)>> = HashMap::new();
-    for change in distinct(changes) {
-        if change.table != VERSIONED {
-            continue;
-        }
-        let read = change.op == Op::Read;
-        assert_eq!(
-            read,
-            matches!(change.origin, Origin::Backfill { .. }),
-            "op {:?} with origin {:?}",
-            change.op,
-            change.origin
-        );
-        per_key
-            .entry(int_key(change))
-            .or_default()
-            .push((change.op, version_of(change)));
-    }
-    for (key, history) in &per_key {
-        let stream: Vec<Option<i64>> = history
-            .iter()
-            .filter(|(op, _)| *op != Op::Read)
-            .map(|(_, v)| *v)
-            .collect();
-        for pair in stream.windows(2) {
-            if let [Some(a), Some(b)] = pair {
-                assert!(
-                    a < b,
-                    "key {key}: stream versions out of order: {history:?}"
-                );
-            }
-        }
-        for (i, (op, version)) in history.iter().enumerate() {
-            if *op != Op::Read {
-                continue;
-            }
-            let r = version.unwrap_or_else(|| panic!("key {key}: read row without a row"));
-            for (other, v) in &history[..i] {
-                if let (false, Some(v)) = (*other == Op::Read, v) {
-                    assert!(
-                        *v <= r,
-                        "key {key}: read row (version {r}) after a newer stream change \
-                         (version {v}): {history:?}"
-                    );
-                }
-            }
-            for (other, v) in &history[i + 1..] {
-                if let (false, Some(v)) = (*other == Op::Read, v) {
-                    assert!(
-                        *v > r,
-                        "key {key}: stream change (version {v}) seen by the read row's snapshot \
-                         (version {r}) delivered after it: {history:?}"
-                    );
-                }
-            }
-        }
-    }
-    for (key, version) in final_rows {
-        let history = per_key
-            .get(key)
-            .unwrap_or_else(|| panic!("(c) key {key} (version {version}) was never delivered"));
-        let (_, last) = history.last().expect("non-empty history");
-        assert_eq!(
-            *last,
-            Some(*version),
-            "(b) key {key}: last delivered state differs from the source: {history:?}"
-        );
-    }
-    for (key, history) in &per_key {
-        if !final_rows.contains_key(key) {
-            assert_eq!(
-                history.last().map(|(op, _)| *op),
-                Some(Op::Delete),
-                "(b) key {key} is not in the source but its last change is not a delete"
-            );
-        }
-    }
+/// [`common::order::assert_backfill_order`] on `versioned` (`id` key, `version` in column 1).
+fn assert_versioned_order(changes: &[Change], final_rows: &HashMap<i64, i64>) {
+    common::order::assert_backfill_order(
+        changes,
+        &common::order::OrderCheck {
+            table: VERSIONED,
+            key: &int_key,
+            version_col: 1,
+            full_image: &[],
+        },
+        final_rows,
+    );
 }
 
 /// The source's rows of `versioned`, `id → version`.
@@ -2859,6 +2786,7 @@ impl Harness {
                 filter: filter.map(str::to_owned),
                 pipeline: vec![],
                 key: None,
+                parallelism: None,
             },
             &mut out,
         )
@@ -3086,7 +3014,7 @@ async fn e2e_backfill_under_concurrent_writes_keeps_per_key_order() {
     running.stop().await;
 
     let changes = h.received.snapshot();
-    assert_backfill_order(&changes, &final_rows);
+    assert_versioned_order(&changes, &final_rows);
     let evicted = metrics
         .counter("walle.backfill.evicted", &[])
         .unwrap_or(0.0);
@@ -3171,7 +3099,7 @@ async fn open_transaction_across_chunk(commit: bool) {
     running.stop().await;
 
     let changes = h.received.snapshot();
-    assert_backfill_order(&changes, &final_rows);
+    assert_versioned_order(&changes, &final_rows);
     for key in 1..=TOUCHED {
         let history: Vec<(Op, Option<i64>)> = distinct(&changes)
             .into_iter()
@@ -3274,7 +3202,7 @@ async fn e2e_sync_rep_lingering_commit_is_not_reordered() {
     let metrics = capture.collect().await;
     running.stop().await;
     assert_eq!(final_rows.get(&1), Some(&1));
-    assert_backfill_order(&h.received.snapshot(), &final_rows);
+    assert_versioned_order(&h.received.snapshot(), &final_rows);
     eprintln!(
         "lingering: abandoned lingering {}, history_gap {}",
         chunks_metric(&metrics, "abandoned", Some("lingering")),
@@ -3322,7 +3250,7 @@ async fn e2e_reader_crash_mid_backfill_resumes_in_order() {
         "crash: {updates} updates, {} chunks durable at the kill, {} in all",
         at_kill.chunks, backfill.chunks
     );
-    assert_backfill_order(&h.received.snapshot(), &final_rows);
+    assert_versioned_order(&h.received.snapshot(), &final_rows);
 }
 
 #[tokio::test]
@@ -3365,7 +3293,7 @@ async fn e2e_backfill_crash_mid_chunk_no_reorder() {
         "chunk append failure: {updates} updates, {} chunks",
         backfill.chunks
     );
-    assert_backfill_order(&h.received.snapshot(), &final_rows);
+    assert_versioned_order(&h.received.snapshot(), &final_rows);
 }
 
 #[tokio::test]
@@ -3470,7 +3398,7 @@ async fn e2e_visible_change_append_failure_while_chunk_pending_no_reorder() {
         chunks_metric(&metrics, "failed", None),
     );
     let changes = h.received.snapshot();
-    assert_backfill_order(&changes, &final_rows);
+    assert_versioned_order(&changes, &final_rows);
     // Key 1: the replayed update, then the row of a chunk that saw it, and nothing else.
     let key1: Vec<(Op, Option<i64>)> = distinct(&changes)
         .into_iter()
@@ -3511,7 +3439,7 @@ async fn e2e_backfill_on_idle_source_completes() {
     running.stop().await;
 
     assert_eq!(backfill.chunks, 4, "{backfill:?}");
-    assert_backfill_order(&h.received.snapshot(), &final_rows);
+    assert_versioned_order(&h.received.snapshot(), &final_rows);
     let wait = [("phase", "wait")];
     let name = "walle.backfill.chunk.duration";
     let count = metrics.histogram_count(name, &wait).expect("wait recorded");
@@ -3581,7 +3509,7 @@ async fn e2e_initial_snapshot_per_pipeline() {
     .await;
     running.stop().await;
 
-    assert_backfill_order(&h.received.snapshot(), &final_rows);
+    assert_versioned_order(&h.received.snapshot(), &final_rows);
     // Every pre-existing row the stream did not touch is copied. Keys 1..=5 are copied unless
     // their update was invisible to the chunk and evicted it (the stream carries their state);
     // the live inserts are copied too when they committed before the chunk read their range.
@@ -3638,7 +3566,7 @@ async fn e2e_initial_snapshot_with_writes_from_before_the_first_start() {
         "writes from before the first start: {updates} updates, {} chunks, {} rows, {} evicted",
         backfill.chunks, backfill.rows, backfill.evicted
     );
-    assert_backfill_order(&h.received.snapshot(), &final_rows);
+    assert_versioned_order(&h.received.snapshot(), &final_rows);
 }
 
 #[tokio::test]

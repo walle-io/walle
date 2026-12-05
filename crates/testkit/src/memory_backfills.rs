@@ -6,7 +6,7 @@ use tokio::sync::Mutex;
 use walle_core::SourceId;
 use walle_core::backfill::{
     Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, KeySource, NewBackfill,
-    RangeState, StartPlan, push_gave_up_keys, single_range_cursor,
+    RangeState, StartPlan, ThrottleView, push_gave_up_keys, single_range_cursor,
 };
 use walle_core::log::WriterLease;
 
@@ -22,6 +22,8 @@ struct State {
     markers: HashSet<(SourceId, String)>,
     /// Stands in for `walle.writer_epochs` in fenced writes ([`MemoryBackfills::record_epoch`]).
     writer_epochs: HashMap<String, u64>,
+    /// Each source's throttle, as last recorded.
+    throttles: HashMap<SourceId, ThrottleView>,
 }
 
 impl MemoryBackfills {
@@ -32,6 +34,7 @@ impl MemoryBackfills {
                 rows: BTreeMap::new(),
                 markers: HashSet::new(),
                 writer_epochs: HashMap::new(),
+                throttles: HashMap::new(),
             }),
         }
     }
@@ -176,6 +179,9 @@ impl BackfillStore for MemoryBackfills {
         estimated_rows: Option<u64>,
         plan: StartPlan,
     ) -> Result<Backfill, BackfillError> {
+        if plan.ranges.is_empty() {
+            return Err(BackfillError::EmptyPlan(id.to_owned()));
+        }
         let mut state = self.state.lock().await;
         let b = find(&mut state, id)?;
         if !matches!(b.state, BackfillState::Pending | BackfillState::Running) {
@@ -188,11 +194,7 @@ impl BackfillStore for MemoryBackfills {
         if b.ranges.is_empty() {
             b.key_source = Some(plan.key_source);
             b.key_columns = (!plan.key_columns.is_empty()).then_some(plan.key_columns);
-            b.ranges = plan
-                .ranges
-                .into_iter()
-                .map(|spec| RangeState::new(spec, plan.filenode))
-                .collect();
+            b.ranges = plan.ranges.into_iter().map(RangeState::new).collect();
         }
         b.updated_at = now();
         Ok(b.clone())
@@ -231,24 +233,6 @@ impl BackfillStore for MemoryBackfills {
         } else {
             b.updated_at = at;
         }
-        Ok(b.clone())
-    }
-
-    async fn restart_ranges(
-        &self,
-        id: &str,
-        filenode: Option<u64>,
-    ) -> Result<Backfill, BackfillError> {
-        let mut state = self.state.lock().await;
-        let b = find(&mut state, id)?;
-        if b.state.is_terminal() {
-            return Err(invalid(b, BackfillState::Running));
-        }
-        for r in &mut b.ranges {
-            r.restart(filenode);
-        }
-        b.cursor = None;
-        b.updated_at = now();
         Ok(b.clone())
     }
 
@@ -316,5 +300,30 @@ impl BackfillStore for MemoryBackfills {
         }
         finish(b, BackfillState::Cancelled, now());
         Ok(b.clone())
+    }
+
+    async fn record_throttle(
+        &self,
+        source: &SourceId,
+        view: &ThrottleView,
+    ) -> Result<(), BackfillError> {
+        let mut state = self.state.lock().await;
+        if state
+            .throttles
+            .get(source)
+            .is_some_and(|recorded| !recorded.differs(view))
+        {
+            return Ok(());
+        }
+        let recorded = ThrottleView {
+            updated_at: now(),
+            ..view.clone()
+        };
+        state.throttles.insert(source.clone(), recorded);
+        Ok(())
+    }
+
+    async fn throttle(&self, source: &SourceId) -> Result<Option<ThrottleView>, BackfillError> {
+        Ok(self.state.lock().await.throttles.get(source).cloned())
     }
 }

@@ -19,8 +19,55 @@
 //! # One table
 //!
 //! On pickup the table is validated (published, has a key: see [`super::key`]) and the backfill is
-//! started with `pg_class.reltuples` as its estimate and the resolved key (its source and
-//! columns), which the store records with the plan. Every chunk resolves the key again at its
+//! started with `pg_class.reltuples` as its estimate, the resolved key (its source and columns)
+//! and its key ranges, which the store records as the plan (the first writer's plan wins). The
+//! ranges come from the first key column's statistics ([`super::ranges`]): up to the backfill's
+//! `parallelism` (else [`BackfillConfig::parallelism`]), at most one per
+//! [`BackfillConfig::min_rows_per_range`] estimated rows. A table is read in one range by
+//! default. Each range is read by its own [`RangeRun`], every keyset chunk bounded by its range's
+//! predicate, to its end (its scan exhausted and its follow-ups settled); up to the same
+//! parallelism of them run at once, the others start in range order as earlier ones settle.
+//!
+//! # Parallel ranges
+//!
+//! A `RangeRun` owns everything of its range: the cursor and `exhausted`, the sizer, the pending
+//! chunks, the follow-up set and the keys its pending follow-up chunks read, the redo and its
+//! backoff, the key check (and recording a migrated backfill's key) and the give-up log and
+//! metric. So a redo of one range drops only that range's pending chunks, and each range's
+//! `chunk_done` calls come in its own chunk order. Chunks of different ranges are disjoint in
+//! keys, and each is placed by its own window and snapshot: the ordering argument holds per chunk
+//! with no reference to other open chunks, so running ranges at once changes only memory (open
+//! windows) and source load. The reconciler prunes its history below the lowest `xmin` of every
+//! open window, so concurrent windows keep the history they need.
+//!
+//! A range that ends the table (completed, failed, stopped, the lease lost, shut down) stops every
+//! other range of it: each closes its undispatched chunks, awaits its dispatched ones and writes
+//! no cursor or failure. A failure from any range fails the backfill (fenced, see below).
+//!
+//! Chunk reads take a [`ReadPermit`] of the source's [`ReadPermits`]
+//! ([`BackfillConfig::max_connections`], shared by every table and range of the source): held
+//! from before the chunk transaction's `BEGIN` to its commit, and released before the chunk waits
+//! for the frontier, so a waiting chunk holds no source connection. A connection whose read ended
+//! cleanly is kept idle for the next read; one whose read failed or was dropped is closed. The
+//! table probe uses a permit too, so the source's backfills use at most `max_connections`
+//! connections plus the manager's own (floor snapshot and slot frontier).
+//!
+//! # Throttling
+//!
+//! While backfills run and [`ThrottleConfig::enabled`], the scheduler reads the throttle's
+//! signals every [`ThrottleConfig::interval`] (one query on its own source connection, one
+//! [`LogBacklog`] reading and the source's block state) and sets the [`ReadPermits`] limit from
+//! the [`Controller`], from 0 (paused) to `max_connections`. Each chunk read registers its
+//! connection's backend pid with an id of its own; with `yield_to_ddl` (independent of
+//! `enabled`: with the throttle off the query only looks for waiting sessions), a read another
+//! session waits on is cancelled if it is still the read that was registered when the query
+//! started: its future is dropped (the transaction rolls back) and its connection closed, and
+//! the range redoes it after its backoff like an abandoned chunk. The manager records `Running`
+//! when it starts, replacing a record an earlier leader left. Each change of the state is logged and
+//! recorded with [`BackfillStore::record_throttle`]; once no backfill runs the limit goes back
+//! to `max_connections`.
+//!
+//! Every chunk resolves the key again at its
 //! snapshot; another key than the recorded one (its index was dropped, the primary key changed)
 //! ends the chunk with [`KeyChanged`](ChunkError::KeyChanged). A backfill planned before key
 //! strategies existed has no key columns recorded: its next chunk records the ones it resolved. Then, with up to `max_pending_chunks` chunks between
@@ -40,9 +87,10 @@
 //!
 //! # The cursor
 //!
-//! [`BackfillStore::chunk_done`] is called in chunk order, and for a chunk only once its emit and
-//! every earlier chunk's emit are `Ok`. So the persisted cursor always lies over a durable prefix
-//! and a restart (of the process or the backfill) never skips a row.
+//! [`BackfillStore::chunk_done`] is called per range in the range's chunk order, and for a chunk
+//! only once its emit and every earlier chunk's emit of the range are `Ok`. So each range's
+//! persisted cursor always lies over a durable prefix of the range, and a restart (of the process
+//! or the backfill) resumes each range from its cursor and never skips a row.
 //!
 //! # Follow-up chunks
 //!
@@ -69,21 +117,22 @@
 //! oldest first; a restart picks the set up from the store. A
 //! follow-up chunk's `chunk_done` settles every key it asked for that it emitted, that the stream
 //! superseded with a full change, that is absent (deleted, or no longer matching the filters), or
-//! that reached [`FOLLOWUP_ATTEMPTS`]. A key it evicts again with a partial update is requeued
+//! that reached [`FOLLOWUP_ATTEMPTS`]. Follow-ups are per range, as the store keeps them. A key it evicts again with a partial update is requeued
 //! with one more attempt. An abandoned follow-up chunk, or one whose emit failed, is redone like
 //! any chunk: its keys stay in the persisted set, with no attempt added. Giving up loses no
 //! change, since every change of the key reaches the sink from the stream; it loses only the
 //! backfill's full image, so the unchanged TOAST columns stay absent until the key's next full
 //! image. Each give-up is counted and logged (the count, not the keys); `walle backfill status`
-//! and the API (with `data:read`) show the last given-up keys. The backfill completes only once its
-//! range is exhausted and its follow-up set is empty.
+//! and the API (with `data:read`) show the last given-up keys. The backfill completes only once
+//! every range is exhausted with an empty follow-up set.
 //!
 //! # Failures
 //!
 //! - An abandoned chunk ([`Abandon`]: lingering commit, history gap), a source error, or a
 //!   [`SchemaMismatch`](ChunkError::SchemaMismatch) (at most five in a row; the sixth fails the
-//!   backfill) redoes the table from its durable cursor after a backoff (`retry_backoff`, doubling
-//!   to 30 s, reset by every durable chunk). Every later pending chunk is dropped first: its window
+//!   backfill) redoes the chunk's range from its durable cursor after a backoff (`retry_backoff`,
+//!   doubling to 30 s, reset by every durable chunk of the range); other ranges go on. Every later
+//!   pending chunk of the range is dropped first: its window
 //!   is closed if it was not dispatched, and its emit is awaited if it was. A redo is a new chunk
 //!   with a new snapshot and new positions, never a re-dispatch.
 //! - A failed emit redoes the same way, once the destination has recovered (the reconciler was
@@ -92,6 +141,8 @@
 //!   the manager asks for an [`IdleRecovery`], which recovers only while every stream write
 //!   resolved `Ok`.
 //! - A decode error of a chunk row is retried like a schema mismatch, then fails the backfill.
+//! - A read cancelled for a waiting session ([`Yielded`](ChunkError::Yielded)) redoes the range
+//!   the same way; it never counts toward failing the backfill.
 //! - A source failure is recorded as the backfill's error ([`BackfillStore::note_error`], shown by
 //!   `walle backfill status` until the next durable chunk) and redone. The tenth in a row of one
 //!   class (a SQLSTATE, e.g. a statement timeout) fails the backfill; the connection failing (the
@@ -101,7 +152,8 @@
 //! - A table that is not published, has no key, or a filter that fails fails the backfill with the
 //!   reason.
 //! - Distributed mode: once the reader's lease is gone ([`Reconciler::holds_lease`]) a table task
-//!   records neither a cursor nor a failure and ends; the new leader owns the backfill. A failure
+//!   records neither a cursor nor a failure and ends, with every range of it; the new leader owns
+//!   the backfill. A failure
 //!   is also fenced in the store ([`BackfillStore::fail`] with `backfill:<source>` at the
 //!   reader's epoch), so a stale leader can never fail a backfill a newer leader runs. The cursor
 //!   is guarded by the check alone, which runs right before the write: only a write stalled past
@@ -112,6 +164,7 @@
 //! synchronous) and never waits for the stream: stream dispatch only ever takes that lock.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -126,14 +179,15 @@ use futures::stream::FuturesUnordered;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::MeterProvider as _;
 use sqlx::PgConnection;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use walle_core::backfill::{
     Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, FollowUp, KeySource,
-    RangeSpec, RangeState, StartPlan,
+    RangeSpec, RangeState, StartPlan, ThrottleView,
 };
+use walle_core::emit::AppendGate;
 use walle_core::schema::{NewSchema, SchemaError, SchemaRegistry};
 use walle_core::{Change, Op, Origin, Position, Row, SourceId};
 use walle_telemetry::BackfillMetrics;
@@ -143,6 +197,9 @@ use super::key::{KeyRequest, check_identity_published, read_catalog_indexes, res
 use super::reconcile::{Abandon, ChunkRow, Insert, Reconciler, WindowId};
 use super::sizing::ChunkSizer;
 use super::snapshot::PgSnapshot;
+use super::throttle::{
+    Controller, LogBacklog, SignalRequest, Signals, SourceSignals, ThrottleConfig, ThrottleState,
+};
 use crate::convert::{cell_to_value, key_for, schema_columns};
 use crate::destination::{IdleRecovery, StreamSchemas};
 
@@ -165,7 +222,7 @@ type KeyText = Vec<Option<String>>;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// How the backfill manager paces itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BackfillConfig {
     /// The most rows per chunk (the cap of the sizer).
     pub chunk_size: u32,
@@ -188,6 +245,17 @@ pub struct BackfillConfig {
     /// The chunk query's `statement_timeout` (`SET LOCAL` in the chunk transaction); zero is no
     /// limit.
     pub statement_timeout: Duration,
+    /// Key ranges a table is split into when its backfill does not say
+    /// ([`Backfill::parallelism`]); 1 reads it in one range.
+    pub parallelism: u32,
+    /// The fewest estimated rows per range: a table is split into at most `estimated rows /
+    /// min_rows_per_range` ranges.
+    pub min_rows_per_range: u64,
+    /// Chunk reads in flight at once across the source's tables and ranges: each holds one
+    /// source connection from its transaction's `BEGIN` to its commit.
+    pub max_connections: u32,
+    /// How the reads are throttled below `max_connections`.
+    pub throttle: ThrottleConfig,
 }
 
 impl Default for BackfillConfig {
@@ -202,6 +270,10 @@ impl Default for BackfillConfig {
             frontier_poll: Duration::from_millis(250),
             retry_backoff: Duration::from_secs(1),
             statement_timeout: Duration::from_secs(300),
+            parallelism: 1,
+            min_rows_per_range: 100_000,
+            max_connections: 4,
+            throttle: ThrottleConfig::default(),
         }
     }
 }
@@ -251,6 +323,17 @@ pub(crate) trait SourceDb: Send + Sync {
     async fn connect(&self) -> Result<Box<dyn SourceConn>, ChunkError>;
 }
 
+/// The most ranges a table is split into, whatever a backfill or the config asks.
+pub const MAX_PARALLELISM: u32 = 64;
+
+/// How [`SourceConn::probe`] plans a table's key ranges (see [`super::ranges::plan_ranges`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RangeRequest {
+    /// The most ranges; 1 plans one range with no statistics read.
+    pub parallelism: u32,
+    pub min_rows_per_range: u64,
+}
+
 /// What [`SourceConn::probe`] found out about a table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Probed {
@@ -258,6 +341,8 @@ pub(crate) struct Probed {
     pub estimate: Option<u64>,
     pub key_source: KeySource,
     pub key_columns: Vec<String>,
+    /// The key ranges to read the table in, in range order; never empty.
+    pub ranges: Vec<RangeSpec>,
 }
 
 /// One read-only source connection.
@@ -268,13 +353,14 @@ pub(crate) trait SourceConn: Send {
 
     /// Checks that the table exists, is published and has a key (`declared`, else its own; see
     /// [`resolve_key`]), and that the publication's column list keeps the columns its changes key
-    /// by (see [`check_identity_published`]); returns its row estimate and key.
+    /// by (see [`check_identity_published`]); returns its row estimate, key and key ranges.
     async fn probe(
         &mut self,
         namespace: &str,
         table: &str,
         publication: &str,
         declared: Option<&[String]>,
+        ranges: RangeRequest,
     ) -> Result<Probed, ChunkError>;
 
     /// See [`chunk::read_chunk`].
@@ -287,6 +373,12 @@ pub(crate) trait SourceConn: Send {
 
     /// The slot's `confirmed_flush_lsn`, `None` without the slot.
     async fn confirmed_flush(&mut self, slot: &str) -> Result<Option<u64>, ChunkError>;
+
+    /// The connection's backend pid, read when it was opened; `None` when unknown.
+    fn backend_pid(&self) -> Option<i32>;
+
+    /// The throttle's source signals (see [`super::throttle::SIGNALS_SQL`]).
+    async fn signals(&mut self, req: SignalRequest<'_>) -> Result<SourceSignals, ChunkError>;
 }
 
 /// The real source: connections opened like etl's replication connection.
@@ -297,12 +389,28 @@ pub(crate) struct PgSourceDb {
 #[async_trait]
 impl SourceDb for PgSourceDb {
     async fn connect(&self) -> Result<Box<dyn SourceConn>, ChunkError> {
-        let conn = chunk::connect_source(&self.config).await?;
-        Ok(Box::new(PgSourceConn(conn)))
+        let mut conn = chunk::connect_source(&self.config).await?;
+        let pid: i32 = sqlx::query_scalar("select pg_catalog.pg_backend_pid()")
+            .fetch_one(&mut conn)
+            .await?;
+        // A cancelled chunk read only closes its connection (walle never signals a backend), and a
+        // backend notices a closed client only when it writes to it. With this check, a query that
+        // writes nothing for a while (a slow scan, a filter calling `pg_sleep`) notices within
+        // half a second and ends, releasing its locks. Session-scoped; not supported on every
+        // platform (then a cancelled read ends at its next write or its `statement_timeout`).
+        if let Err(e) = sqlx::query(
+            "select pg_catalog.set_config('client_connection_check_interval', '500', false)",
+        )
+        .execute(&mut conn)
+        .await
+        {
+            tracing::debug!(error = %e, "client_connection_check_interval is not available on the source");
+        }
+        Ok(Box::new(PgSourceConn(conn, pid)))
     }
 }
 
-struct PgSourceConn(PgConnection);
+struct PgSourceConn(PgConnection, i32);
 
 #[async_trait]
 impl SourceConn for PgSourceConn {
@@ -320,6 +428,7 @@ impl SourceConn for PgSourceConn {
         table: &str,
         publication: &str,
         declared: Option<&[String]>,
+        ranges: RangeRequest,
     ) -> Result<Probed, ChunkError> {
         // `attnames` is NULL when the table is not published (else every published column).
         let row: Option<(i64, f64, Option<Vec<String>>)> = sqlx::query_as(
@@ -344,11 +453,22 @@ impl SourceConn for PgSourceConn {
         let indexes = read_catalog_indexes(&mut self.0, oid).await?;
         let key = resolve_key(&catalog, &indexes, declared)?;
         check_identity_published(&catalog, &indexes, &key, &published)?;
+        // -1 (Postgres 14+) or 0 before the first analyze.
+        let estimate = (reltuples >= 0.0).then_some(reltuples as u64);
+        let ranges = super::ranges::plan_ranges(
+            &mut self.0,
+            catalog.oid,
+            &key,
+            ranges.parallelism,
+            estimate,
+            ranges.min_rows_per_range,
+        )
+        .await?;
         Ok(Probed {
-            // -1 (Postgres 14+) or 0 before the first analyze.
-            estimate: (reltuples >= 0.0).then_some(reltuples as u64),
+            estimate,
             key_source: key.source,
             key_columns: key.names(),
+            ranges,
         })
     }
 
@@ -370,6 +490,35 @@ impl SourceConn for PgSourceConn {
         .fetch_optional(&mut self.0)
         .await?;
         Ok(text.flatten().map(|t| parse_lsn(&t)).transpose()?)
+    }
+
+    fn backend_pid(&self) -> Option<i32> {
+        Some(self.1)
+    }
+
+    async fn signals(&mut self, req: SignalRequest<'_>) -> Result<SourceSignals, ChunkError> {
+        Ok(super::throttle::read_signals(&mut self.0, req).await?)
+    }
+}
+
+/// What a chunk's instruments are recorded under: its table, and its range when the backfill
+/// has more than one (a one-range backfill records no `range`).
+#[derive(Debug, Clone)]
+pub(crate) struct ChunkLabels {
+    table: String,
+    range: Option<u32>,
+}
+
+impl ChunkLabels {
+    fn new(table: &str, range: Option<u32>) -> Self {
+        Self {
+            table: table.to_owned(),
+            range,
+        }
+    }
+
+    fn range(&self) -> Option<KeyValue> {
+        self.range.map(|no| KeyValue::new("range", i64::from(no)))
     }
 }
 
@@ -400,48 +549,57 @@ impl BackfillRecorder {
         ]
     }
 
-    fn emitted(&self, table: &str, rows: u64, evicted: u64) {
-        let attributes = self.table(table);
+    /// `source`, `table` and, for a backfill of several ranges, `range`.
+    fn labelled(&self, labels: &ChunkLabels) -> Vec<KeyValue> {
+        let mut attributes = self.table(&labels.table).to_vec();
+        attributes.extend(labels.range());
+        attributes
+    }
+
+    /// `source`, `extra` and, for a backfill of several ranges, `range`.
+    fn sourced(&self, labels: &ChunkLabels, extra: Option<KeyValue>) -> Vec<KeyValue> {
+        let mut attributes = vec![self.source.clone()];
+        attributes.extend(extra);
+        attributes.extend(labels.range());
+        attributes
+    }
+
+    fn emitted(&self, labels: &ChunkLabels, rows: u64, evicted: u64) {
+        let attributes = self.labelled(labels);
         self.metrics.rows.add(rows, &attributes);
         self.metrics.evicted.add(evicted, &attributes);
-        self.chunk(table, "emitted", None);
+        self.chunk(labels, "emitted", None);
     }
 
     /// One chunk outcome: `emitted`, `abandoned` (with its `reason`) or `failed`.
-    fn chunk(&self, table: &str, outcome: &'static str, reason: Option<&'static str>) {
-        let [source, table] = self.table(table);
-        let outcome = KeyValue::new("outcome", outcome);
-        match reason {
-            Some(reason) => self.metrics.chunks.add(
-                1,
-                &[source, table, outcome, KeyValue::new("reason", reason)],
-            ),
-            None => self.metrics.chunks.add(1, &[source, table, outcome]),
-        }
+    fn chunk(&self, labels: &ChunkLabels, outcome: &'static str, reason: Option<&'static str>) {
+        let mut attributes = self.labelled(labels);
+        attributes.push(KeyValue::new("outcome", outcome));
+        attributes.extend(reason.map(|reason| KeyValue::new("reason", reason)));
+        self.metrics.chunks.add(1, &attributes);
     }
 
     /// `n` follow-up keys with `outcome` (`queued`, `emitted`, `absent`, `requeued`, `gave_up`).
-    fn followups(&self, table: &str, outcome: &'static str, n: u64) {
+    fn followups(&self, labels: &ChunkLabels, outcome: &'static str, n: u64) {
         if n == 0 {
             return;
         }
-        let [source, table] = self.table(table);
-        self.metrics
-            .followups
-            .add(n, &[source, table, KeyValue::new("outcome", outcome)]);
+        let mut attributes = self.labelled(labels);
+        attributes.push(KeyValue::new("outcome", outcome));
+        self.metrics.followups.add(n, &attributes);
     }
 
     /// The size of one chunk read: the received text of its replicated columns.
-    fn chunk_bytes(&self, bytes: u64) {
+    fn chunk_bytes(&self, labels: &ChunkLabels, bytes: u64) {
         self.metrics
             .chunk_bytes
-            .record(bytes as f64, std::slice::from_ref(&self.source));
+            .record(bytes as f64, &self.sourced(labels, None));
     }
 
-    fn phase(&self, phase: &'static str, elapsed: Duration) {
+    fn phase(&self, labels: &ChunkLabels, phase: &'static str, elapsed: Duration) {
         self.metrics.chunk_duration.record(
             elapsed.as_secs_f64(),
-            &[self.source.clone(), KeyValue::new("phase", phase)],
+            &self.sourced(labels, Some(KeyValue::new("phase", phase))),
         );
     }
 
@@ -452,10 +610,183 @@ impl BackfillRecorder {
         );
     }
 
+    fn ranges_active(&self, running: usize) {
+        self.metrics.ranges_active.record(
+            i64::try_from(running).unwrap_or(i64::MAX),
+            std::slice::from_ref(&self.source),
+        );
+    }
+
+    /// The throttle's limit and state after a step.
+    fn throttle(&self, limit: u32, state: &ThrottleState) {
+        let source = std::slice::from_ref(&self.source);
+        self.metrics.throttle_limit.record(i64::from(limit), source);
+        self.metrics.throttle_state.record(state.code(), source);
+    }
+
+    /// One interval in which `signal` lowered or paused the reads.
+    fn throttle_event(&self, signal: &'static str) {
+        self.metrics
+            .throttle_events
+            .add(1, &[self.source.clone(), KeyValue::new("signal", signal)]);
+    }
+
+    /// One interval in which the configured `signal` could not be read.
+    fn throttle_unavailable(&self, signal: &'static str) {
+        self.metrics
+            .throttle_signal_unavailable
+            .add(1, &[self.source.clone(), KeyValue::new("signal", signal)]);
+    }
+
     fn estimated(&self, table: &str, rows: u64) {
         self.metrics
             .estimated_rows
             .record(i64::try_from(rows).unwrap_or(i64::MAX), &self.table(table));
+    }
+}
+
+/// The source connections chunk reads use: at most `limit` reads hold one at once, each from
+/// its chunk transaction's `BEGIN` to its commit, so a chunk waiting for the stream frontier
+/// holds none. Idle connections are kept for the next read, up to the limit.
+pub(crate) struct ReadPermits {
+    db: Arc<dyn SourceDb>,
+    semaphore: Arc<Semaphore>,
+    /// The limit, and how many permits still to forget as they come back (after the limit
+    /// went down while they were held).
+    limit: Mutex<(u32, u32)>,
+    idle: Mutex<Vec<Box<dyn SourceConn>>>,
+}
+
+/// One chunk read's right to a source connection; see [`ReadPermits`].
+pub(crate) struct ReadPermit<'a> {
+    permits: &'a ReadPermits,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl ReadPermits {
+    pub fn new(db: Arc<dyn SourceDb>, limit: u32) -> Self {
+        let limit = limit.clamp(1, MAX_PARALLELISM);
+        Self {
+            db,
+            semaphore: Arc::new(Semaphore::new(limit as usize)),
+            limit: Mutex::new((limit, 0)),
+            idle: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Waits for a free connection slot.
+    pub async fn acquire(&self) -> ReadPermit<'_> {
+        let permit = Arc::clone(&self.semaphore)
+            .acquire_owned()
+            .await
+            .expect("the read semaphore is never closed");
+        ReadPermit {
+            permits: self,
+            permit: Some(permit),
+        }
+    }
+
+    /// Changes how many reads may hold a connection at once (0 to 64; 0 lets no new read
+    /// start). Reads holding one keep it; lowering the limit takes effect as they finish.
+    pub fn set_limit(&self, n: u32) {
+        let n = n.min(MAX_PARALLELISM);
+        let mut limit = self.limit.lock().unwrap_or_else(PoisonError::into_inner);
+        let (current, debt) = *limit;
+        if n > current {
+            let raise = n - current;
+            let repaid = raise.min(debt);
+            self.semaphore.add_permits((raise - repaid) as usize);
+            *limit = (n, debt - repaid);
+        } else {
+            let lower = current - n;
+            let forgotten = self.semaphore.forget_permits(lower as usize) as u32;
+            *limit = (n, debt + (lower - forgotten));
+            let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+            idle.truncate(n as usize);
+        }
+    }
+}
+
+impl ReadPermits {
+    /// Closes the idle connections: no backfill runs, so none is kept open in between.
+    fn clear_idle(&self) {
+        self.idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
+impl ReadPermit<'_> {
+    /// An idle connection, or a new one.
+    pub async fn conn(&mut self) -> Result<Box<dyn SourceConn>, ChunkError> {
+        let idle = self
+            .permits
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        match idle {
+            Some(conn) => Ok(conn),
+            None => self.permits.db.connect().await,
+        }
+    }
+
+    /// Keeps a connection whose last transaction ended cleanly for the next read. A connection
+    /// that failed, or whose read was dropped mid-query, is dropped instead (never put back).
+    pub fn put_back(&mut self, conn: Box<dyn SourceConn>) {
+        let limit = self
+            .permits
+            .limit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+        let mut idle = self
+            .permits
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if idle.len() < limit as usize {
+            idle.push(conn);
+        }
+    }
+}
+
+impl Drop for ReadPermit<'_> {
+    fn drop(&mut self) {
+        let Some(permit) = self.permit.take() else {
+            return;
+        };
+        // Released or forgotten under the lock: a `set_limit` in between would record a debt for
+        // this permit and then see it released anyway, one read too many.
+        let mut limit = self
+            .permits
+            .limit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        before_release();
+        if limit.1 > 0 {
+            limit.1 -= 1;
+            permit.forget();
+        } else {
+            drop(permit);
+        }
+        drop(limit);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs in [`ReadPermit::drop`] right before its permit is released or forgotten.
+    static BEFORE_RELEASE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn before_release() {
+    if let Some(hook) = BEFORE_RELEASE.with(|h| h.borrow_mut().take()) {
+        hook();
     }
 }
 
@@ -476,6 +807,10 @@ pub(crate) struct ManagerParts {
     pub registry: Arc<dyn SchemaRegistry>,
     pub config: BackfillConfig,
     pub recorder: BackfillRecorder,
+    /// The source's `discard: block` state: the throttle pauses the reads while it holds.
+    pub gate: AppendGate,
+    /// walle's own backlog of the source, a throttle signal; `None` reads none.
+    pub backlog: Option<Arc<dyn LogBacklog>>,
 }
 
 /// Shared by the manager loop and its table tasks.
@@ -484,6 +819,65 @@ struct Ctx {
     /// The slot's last polled `confirmed_flush_lsn`; 0 until known.
     slot_frontier: watch::Sender<u64>,
     limiter: Option<Limiter>,
+    /// The source connections of chunk reads (and table probes).
+    permits: ReadPermits,
+    /// Ranges being read across the source's tables.
+    ranges_active: AtomicUsize,
+    /// The chunk reads running now, by their connection's backend pid: each read's own id (a
+    /// pooled connection serves many reads under one pid) and the token that cancels it (the
+    /// throttle's `yield_to_ddl`).
+    reads: Mutex<HashMap<i32, (u64, CancellationToken)>>,
+    /// The id of the next chunk read registered in `reads`.
+    next_read: std::sync::atomic::AtomicU64,
+}
+
+/// Keeps one chunk read in [`Ctx::reads`] until dropped.
+struct RunningRead<'a> {
+    ctx: &'a Ctx,
+    pid: i32,
+    id: u64,
+}
+
+impl<'a> RunningRead<'a> {
+    fn new(ctx: &'a Ctx, pid: i32, cancel: CancellationToken) -> Self {
+        let id = ctx.next_read.fetch_add(1, Ordering::SeqCst);
+        ctx.reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(pid, (id, cancel));
+        Self { ctx, pid, id }
+    }
+}
+
+impl Drop for RunningRead<'_> {
+    fn drop(&mut self) {
+        let mut reads = self
+            .ctx
+            .reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if reads.get(&self.pid).is_some_and(|(id, _)| *id == self.id) {
+            reads.remove(&self.pid);
+        }
+    }
+}
+
+/// Counts one range being read (`walle.backfill.ranges.active`) until dropped.
+struct ActiveRange(Arc<Ctx>);
+
+impl ActiveRange {
+    fn new(ctx: &Arc<Ctx>) -> Self {
+        let n = ctx.ranges_active.fetch_add(1, Ordering::SeqCst) + 1;
+        ctx.parts.recorder.ranges_active(n);
+        Self(Arc::clone(ctx))
+    }
+}
+
+impl Drop for ActiveRange {
+    fn drop(&mut self) {
+        let n = self.0.ranges_active.fetch_sub(1, Ordering::SeqCst) - 1;
+        self.0.parts.recorder.ranges_active(n);
+    }
 }
 
 /// A token bucket of capacity zero: each read waits until the rows read before it are paid
@@ -542,18 +936,36 @@ pub(crate) struct Manager {
 impl Manager {
     pub fn new(parts: ManagerParts) -> Self {
         let limiter = parts.config.max_rows_per_second.map(Limiter::new);
+        let permits = ReadPermits::new(Arc::clone(&parts.db), parts.config.max_connections);
         Self {
             ctx: Arc::new(Ctx {
                 parts,
                 slot_frontier: watch::Sender::new(0),
                 limiter,
+                permits,
+                ranges_active: AtomicUsize::new(0),
+                reads: Mutex::new(HashMap::new()),
+                next_read: std::sync::atomic::AtomicU64::new(0),
             }),
         }
     }
 
     /// Runs until `shutdown` fires; then deactivates the reconciler.
     pub async fn run(self, shutdown: CancellationToken) {
+        let max = self
+            .ctx
+            .parts
+            .config
+            .max_connections
+            .clamp(1, MAX_PARALLELISM);
         let mut sched = Scheduler {
+            throttle: ThrottleRun {
+                controller: Controller::new(max),
+                recorded: None,
+                logged: ThrottleState::Running,
+                unavailable_logged: HashSet::new(),
+                signals_failing: false,
+            },
             ctx: self.ctx,
             tasks: JoinSet::new(),
             running: HashMap::new(),
@@ -590,6 +1002,21 @@ struct Scheduler {
     aux: Option<Box<dyn SourceConn>>,
     active: bool,
     shutdown: CancellationToken,
+    throttle: ThrottleRun,
+}
+
+/// The throttle's state across intervals.
+struct ThrottleRun {
+    controller: Controller,
+    /// The view last recorded in the store; `None` before the first record, or after a failed
+    /// one (so the next interval writes again).
+    recorded: Option<ThrottleView>,
+    /// The state last logged.
+    logged: ThrottleState,
+    /// The signals already logged as unavailable.
+    unavailable_logged: HashSet<&'static str>,
+    /// The last signal query failed (logged at WARN once until one succeeds).
+    signals_failing: bool,
 }
 
 impl Scheduler {
@@ -599,6 +1026,16 @@ impl Scheduler {
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut frontier = tokio::time::interval(config.frontier_poll);
         frontier.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The throttle ticks when it adapts the limit, or only to yield to DDL: the two are
+        // independent settings.
+        let throttling = config.throttle.enabled || config.throttle.yield_to_ddl;
+        let mut throttle =
+            tokio::time::interval(config.throttle.interval.max(Duration::from_millis(10)));
+        throttle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // A record left by an earlier leader or process (stopped while throttled) is replaced at
+        // once, even while no backfill runs.
+        let max = self.throttle.controller.max();
+        self.throttle_settled(max, ThrottleState::Running).await;
         loop {
             tokio::select! {
                 biased;
@@ -615,11 +1052,16 @@ impl Scheduler {
                     self.ctx.parts.recorder.active(self.running.len());
                     if self.running.is_empty() && self.active {
                         self.ctx.parts.reconciler.deactivate();
+                        self.ctx.permits.clear_idle();
                         self.active = false;
+                        if throttling {
+                            self.throttle_idle().await;
+                        }
                     }
                 }
                 _ = poll.tick() => self.schedule().await,
                 _ = frontier.tick(), if self.active => self.poll_frontier().await,
+                _ = throttle.tick(), if self.active && throttling => self.throttle_step().await,
             }
         }
         for token in self.running.values() {
@@ -704,6 +1146,187 @@ impl Scheduler {
         }
     }
 
+    /// One throttle interval: reads the signals, sets the read limit, cancels the chunk reads
+    /// another session waits on (`yield_to_ddl`), and records and logs a changed state.
+    async fn throttle_step(&mut self) {
+        let ctx = Arc::clone(&self.ctx);
+        let parts = &ctx.parts;
+        let cfg = &parts.config.throttle;
+        // A signal read never holds up the scheduler (and the frontier poll) for long.
+        let wait = cfg
+            .interval
+            .clamp(Duration::from_secs(1), Duration::from_secs(10));
+        // `enabled: false` reads only what yielding needs: the sessions waiting on walle's reads.
+        let load = cfg.enabled;
+        // The reads registered now, each by its own id: a read observed blocking is cancelled
+        // only if it is still the one on its connection.
+        let observed: HashMap<i32, u64> = if cfg.yield_to_ddl {
+            ctx.reads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .map(|(pid, (id, _))| (*pid, *id))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let pids: Vec<i32> = observed.keys().copied().collect();
+        let req = SignalRequest {
+            slot: &parts.slot,
+            chunk_pids: &pids,
+            load,
+            replay_lag: cfg.max_replay_lag.is_some(),
+        };
+        let read = match self.aux().await {
+            Ok(conn) => match tokio::time::timeout(wait, conn.signals(req)).await {
+                Ok(read) => read.map_err(|e| e.to_string()),
+                Err(_) => Err(format!("no answer within {wait:?}")),
+            },
+            Err(e) => Err(e.to_string()),
+        };
+        let source = match read {
+            Ok(source) => {
+                self.throttle.signals_failing = false;
+                source
+            }
+            Err(error) => {
+                if self.throttle.signals_failing {
+                    tracing::debug!(source = %parts.source_id, %error, "reading the backfill throttle signals failed");
+                } else {
+                    tracing::warn!(source = %parts.source_id, %error, "reading the backfill throttle signals failed; the source's signals are ignored until they can be read");
+                    self.throttle.signals_failing = true;
+                }
+                self.aux = None;
+                SourceSignals::default()
+            }
+        };
+        let log_backlog = match &parts.backlog {
+            Some(_) if !load => None,
+            Some(backlog) => {
+                match tokio::time::timeout(wait, backlog.fraction(&parts.source_id)).await {
+                    Ok(Ok(fraction)) => fraction,
+                    Ok(Err(e)) => {
+                        tracing::debug!(source = %parts.source_id, error = %e, "reading walle's backlog for the throttle failed");
+                        None
+                    }
+                    Err(_) => {
+                        tracing::debug!(source = %parts.source_id, "reading walle's backlog for the throttle timed out");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let configured = |signal: &str| match signal {
+            super::throttle::signal::ACTIVE_BACKENDS => cfg.max_active_backends.is_some(),
+            super::throttle::signal::QUERY_AGE => cfg.max_query_age.is_some(),
+            super::throttle::signal::REPLAY_LAG => cfg.max_replay_lag.is_some(),
+            _ => true,
+        };
+        for &hidden in source.hidden.iter().filter(|s| configured(s)) {
+            parts.recorder.throttle_unavailable(hidden);
+            if self.throttle.unavailable_logged.insert(hidden) {
+                tracing::warn!(
+                    source = %parts.source_id,
+                    signal = hidden,
+                    "backfill throttle signal unavailable: the source role cannot read other sessions' statistics, so it is ignored (granting the role pg_monitor makes it readable)"
+                );
+            }
+        }
+        let signals = Signals {
+            slot_lag: source.slot_lag,
+            active_backends: source.active_backends,
+            lock_waiters: source.lock_waiters,
+            longest_query: source.longest_query,
+            replay_lag: source.replay_lag,
+            log_backlog,
+            log_blocked: load && parts.gate.blocked().is_some(),
+            ddl_waiting_on: source.ddl_waiting_on,
+        };
+        // Disabled, no signal limits the reads: the controller only pauses them for a yield.
+        let unlimited;
+        let step_cfg = if load {
+            cfg
+        } else {
+            unlimited = ThrottleConfig {
+                max_slot_lag: None,
+                max_active_backends: None,
+                max_lock_waiters: None,
+                max_query_age: None,
+                max_log_backlog: None,
+                max_replay_lag: None,
+                ..cfg.clone()
+            };
+            &unlimited
+        };
+        let (limit, state) = self.throttle.controller.step(&signals, step_cfg);
+        ctx.permits.set_limit(limit);
+        for &signal in self.throttle.controller.acted() {
+            parts.recorder.throttle_event(signal);
+        }
+        if cfg.yield_to_ddl && !signals.ddl_waiting_on.is_empty() {
+            let reads = ctx.reads.lock().unwrap_or_else(PoisonError::into_inner);
+            for pid in &signals.ddl_waiting_on {
+                // The read seen blocking may have ended since, and its connection serve another.
+                if let Some((_, cancel)) = reads
+                    .get(pid)
+                    .filter(|(id, _)| observed.get(pid) == Some(id))
+                {
+                    tracing::info!(source = %parts.source_id, pid, "cancelling a backfill chunk read: another session waits on a lock it holds; it is read again after a backoff");
+                    cancel.cancel();
+                }
+            }
+        }
+        self.throttle_settled(limit, state).await;
+    }
+
+    /// No backfill runs: the reads go back to `max_connections`.
+    async fn throttle_idle(&mut self) {
+        self.throttle.controller.reset();
+        let max = self.throttle.controller.max();
+        self.ctx.permits.set_limit(max);
+        self.throttle_settled(max, ThrottleState::Running).await;
+    }
+
+    /// Records the throttle's limit and state: metrics always, a log line and the store's
+    /// record when the state changed.
+    async fn throttle_settled(&mut self, limit: u32, state: ThrottleState) {
+        let parts = &self.ctx.parts;
+        let max = self.throttle.controller.max();
+        parts.recorder.throttle(limit, &state);
+        if state != self.throttle.logged {
+            match &state {
+                ThrottleState::Running => {
+                    tracing::info!(source = %parts.source_id, limit, "backfill reads run at their full limit again");
+                }
+                ThrottleState::Throttled { reasons } => {
+                    tracing::info!(source = %parts.source_id, limit, max, ?reasons, "backfill reads throttled");
+                }
+                ThrottleState::Paused { reasons } => {
+                    tracing::info!(source = %parts.source_id, max, ?reasons, "backfill reads paused");
+                }
+            }
+            self.throttle.logged = state.clone();
+        }
+        let view = state.view(limit, max);
+        if self
+            .throttle
+            .recorded
+            .as_ref()
+            .is_some_and(|recorded| !recorded.differs(&view))
+            || !parts.reconciler.holds_lease()
+        {
+            return;
+        }
+        match parts.store.record_throttle(&parts.source_id, &view).await {
+            Ok(()) => self.throttle.recorded = Some(view),
+            Err(e) => {
+                tracing::warn!(source = %parts.source_id, error = %e, "recording the backfill throttle state failed; retrying at the next interval");
+                self.throttle.recorded = None;
+            }
+        }
+    }
+
     async fn schedule(&mut self) {
         let parts = &self.ctx.parts;
         let listed = match parts
@@ -782,7 +1405,6 @@ struct ReadDone {
     seq: u64,
     /// The keys a follow-up chunk asked for; `None` for a keyset chunk.
     followup: Option<Vec<FollowUp>>,
-    conn: Option<Box<dyn SourceConn>>,
     window: Option<WindowGuard>,
     /// The stream's registered version of the schema the chunk was read with, if it was the
     /// stream's.
@@ -871,45 +1493,65 @@ impl TableRun {
             () = shutdown.cancelled() => TableEnd::Shutdown,
             () = stop.cancelled() => TableEnd::Stopped,
             started = self.start() => match started {
-                Ok((table, conn)) => table.run(conn).await,
+                Ok(ranges) => ranges.run().await,
                 Err(end) => end,
             },
         }
     }
 
     /// Validates the table and starts the backfill.
-    async fn start(self) -> Result<(Chunks, Box<dyn SourceConn>), TableEnd> {
+    async fn start(self) -> Result<Ranges, TableEnd> {
         let parts = &self.ctx.parts;
         let b = &self.backfill;
-        let mut conn = parts.db.connect().await.map_err(|e| {
-            tracing::warn!(backfill = %b.id, error = %e, "backfill cannot connect to the source");
-            TableEnd::Retry
-        })?;
-        let probed = match conn
-            .probe(&b.namespace, &b.table, &parts.publication, b.key.as_deref())
-            .await
-        {
+        let labels = ChunkLabels::new(&b.table, None);
+        // The ranges read at once: the backfill's own parallelism, else the config's.
+        let parallelism = b
+            .parallelism
+            .unwrap_or(parts.config.parallelism)
+            .clamp(1, MAX_PARALLELISM);
+        // A backfill with a stored plan keeps it: plan nothing (no statistics read).
+        let request = RangeRequest {
+            parallelism: if b.ranges.is_empty() { parallelism } else { 1 },
+            min_rows_per_range: parts.config.min_rows_per_range,
+        };
+        let probed = {
+            // A probe uses a chunk read's connection, so it counts in the source's budget too.
+            let mut permit = self.ctx.permits.acquire().await;
+            let mut conn = permit.conn().await.map_err(|e| {
+                tracing::warn!(backfill = %b.id, error = %e, "backfill cannot connect to the source");
+                TableEnd::Retry
+            })?;
+            let probed = conn
+                .probe(
+                    &b.namespace,
+                    &b.table,
+                    &parts.publication,
+                    b.key.as_deref(),
+                    request,
+                )
+                .await;
+            if probed.is_ok() {
+                permit.put_back(conn);
+            }
+            probed
+        };
+        let probed = match probed {
             Ok(probed) => probed,
             Err(e @ (ChunkError::NotPublished | ChunkError::NoKey(_))) => {
-                parts.recorder.chunk(&b.table, "failed", None);
+                parts.recorder.chunk(&labels, "failed", None);
                 return Err(fail(parts, &b.id, &e.to_string()).await);
             }
             Err(e) => {
                 tracing::warn!(backfill = %b.id, error = %e, "backfill validation failed; retrying");
-                return Err(TableEnd::Retry);
+                return Err(note_retry(parts, &b.id, &e.to_string()).await);
             }
         };
         let estimate = probed.estimate;
-        // One range over the whole table, in the key the table resolved to.
+        // The planned ranges, in the key the table resolved to.
         let plan = StartPlan {
             key_source: probed.key_source,
             key_columns: probed.key_columns,
-            ranges: vec![RangeSpec {
-                no: 0,
-                lo: None,
-                hi: None,
-            }],
-            filenode: None,
+            ranges: probed.ranges,
         };
         let started = match parts.store.start(&b.id, estimate, plan).await {
             Ok(started) if started.state == BackfillState::Running => started,
@@ -924,55 +1566,129 @@ impl TableRun {
         if let Some(estimate) = estimate {
             parts.recorder.estimated(&b.table, estimate);
         }
-        tracing::info!(backfill = %b.id, table = %format!("{}.{}", b.namespace, b.table), ?estimate, "backfill running");
-        // The durable state of range 0 (the only one): a resume picks up its cursor and the keys
-        // still to read again.
-        let range = started
-            .ranges
-            .into_iter()
-            .find(|r| r.spec.no == 0)
-            .unwrap_or_else(|| {
-                let mut range = RangeState::new(
-                    RangeSpec {
-                        no: 0,
-                        lo: None,
-                        hi: None,
-                    },
-                    None,
-                );
-                range.cursor = started.cursor;
-                range
+        tracing::info!(backfill = %b.id, table = %format!("{}.{}", b.namespace, b.table), ?estimate, ranges = started.ranges.len().max(1), parallelism, "backfill running");
+        // The durable state of the ranges not yet settled, in range order: a resume picks up each
+        // one's cursor and the keys still to read again.
+        let mut ranges = started.ranges;
+        ranges.sort_by_key(|r| r.spec.no);
+        if ranges.is_empty() {
+            let mut range = RangeState::new(RangeSpec {
+                no: 0,
+                lo: None,
+                hi: None,
             });
-        let cursor = range.cursor.clone();
+            range.cursor = started.cursor;
+            ranges.push(range);
+        }
+        // Only a backfill of several ranges labels its chunk instruments with the range.
+        let multi = ranges.len() > 1;
+        // Every range settled is a completed backfill; should the store say otherwise, the last
+        // range is run (it reads nothing) rather than none.
+        let last = ranges.last().cloned().expect("one range at least");
+        let mut unsettled: VecDeque<RangeState> =
+            ranges.into_iter().filter(|r| !r.is_settled()).collect();
+        if unsettled.is_empty() {
+            unsettled.push_back(last);
+        }
         // The recorded key (the first writer's); a backfill planned before key strategies has no
         // columns recorded, and read in its primary key.
         let key_source = started.key_source.unwrap_or(KeySource::PrimaryKey);
         let key_columns = started.key_columns;
-        let chunks = Chunks {
-            key_source,
-            key_columns,
+        // Stops every range: the backfill was stopped, or one range ended the table.
+        let halt = self.stop.child_token();
+        let backfill = Arc::new(self.backfill);
+        let queue = unsettled
+            .into_iter()
+            .map(|range| {
+                let labels = ChunkLabels::new(&backfill.table, multi.then_some(range.spec.no));
+                RangeRun {
+                    key_source,
+                    key_columns: key_columns.clone(),
+                    ctx: Arc::clone(&self.ctx),
+                    stop: halt.clone(),
+                    shutdown: self.shutdown.clone(),
+                    next_after: range.cursor.clone(),
+                    durable: range.cursor.clone(),
+                    backfill: Arc::clone(&backfill),
+                    exhausted: range.exhausted,
+                    range,
+                    labels,
+                    pending: VecDeque::new(),
+                    inflight: FuturesUnordered::new(),
+                    reading: None,
+                    next_seq: 0,
+                    abort: CancellationToken::new(),
+                    redo: None,
+                    backoff: Backoff::new(parts.config.retry_backoff),
+                    mismatches: 0,
+                    failures: None,
+                    version: None,
+                    sizer: ChunkSizer::new(parts.config.chunk_bytes, parts.config.chunk_size),
+                }
+            })
+            .collect();
+        Ok(Ranges {
             ctx: Arc::clone(&self.ctx),
-            stop: self.stop.clone(),
-            shutdown: self.shutdown.clone(),
-            next_after: cursor.clone(),
-            durable: cursor,
-            backfill: self.backfill,
-            exhausted: range.exhausted,
-            range,
-            pending: VecDeque::new(),
-            inflight: FuturesUnordered::new(),
-            reading: None,
-            conn: None,
-            next_seq: 0,
-            abort: CancellationToken::new(),
-            redo: None,
-            backoff: Backoff::new(parts.config.retry_backoff),
-            mismatches: 0,
-            failures: None,
-            version: None,
-            sizer: ChunkSizer::new(parts.config.chunk_bytes, parts.config.chunk_size),
-        };
-        Ok((chunks, conn))
+            backfill,
+            queue,
+            parallelism: parallelism as usize,
+            halt,
+            shutdown: self.shutdown,
+        })
+    }
+}
+
+/// The ranges of one running table: up to `parallelism` of them read at once, each by its own
+/// [`RangeRun`], the rest in range order as earlier ones settle.
+struct Ranges {
+    ctx: Arc<Ctx>,
+    backfill: Arc<Backfill>,
+    /// The ranges not started yet, in range order.
+    queue: VecDeque<RangeRun>,
+    parallelism: usize,
+    /// Cancelled to stop every range (also by the backfill's stop, its parent).
+    halt: CancellationToken,
+    shutdown: CancellationToken,
+}
+
+impl Ranges {
+    async fn run(mut self) -> TableEnd {
+        let mut running: FuturesUnordered<BoxFuture<'static, Option<TableEnd>>> =
+            FuturesUnordered::new();
+        loop {
+            while running.len() < self.parallelism
+                && let Some(range) = self.queue.pop_front()
+            {
+                tracing::debug!(backfill = %self.backfill.id, range = range.range.spec.no, "backfill range started");
+                let active = ActiveRange::new(&self.ctx);
+                running.push(
+                    async move {
+                        let end = range.run().await;
+                        drop(active);
+                        end
+                    }
+                    .boxed(),
+                );
+            }
+            let Some(end) = running.next().await else {
+                // Every range settled, yet the store did not complete the backfill: nothing is
+                // left to read, so wait for a stop.
+                tracing::warn!(backfill = %self.backfill.id, "every backfill range is settled but the backfill did not complete");
+                return tokio::select! {
+                    biased;
+                    () = self.shutdown.cancelled() => TableEnd::Shutdown,
+                    () = self.halt.cancelled() => TableEnd::Stopped,
+                };
+            };
+            // `None`: that range settled; the next one (if any) starts above.
+            if let Some(end) = end {
+                // Completed, failed, stopped, lease lost or shut down: every other range stops
+                // (closes its undispatched chunks, awaits its dispatched ones) and writes nothing.
+                self.halt.cancel();
+                while running.next().await.is_some() {}
+                return end;
+            }
+        }
     }
 }
 
@@ -997,6 +1713,26 @@ fn failure_class(e: &sqlx::Error) -> Option<String> {
                 .take_while(|c| c.is_alphanumeric())
                 .collect(),
         ),
+    }
+}
+
+/// A table that could not start (its probe or planning failed transiently) is retried at the next
+/// poll: records `reason` on the backfill, so `walle backfill status` shows why it stays pending.
+/// A stale leader (distributed mode) records nothing; a backfill no longer pending or running
+/// stops.
+async fn note_retry(parts: &ManagerParts, id: &str, reason: &str) -> TableEnd {
+    if !parts.reconciler.holds_lease() {
+        return TableEnd::Retry;
+    }
+    match parts.store.note_error(id, reason).await {
+        Ok(_) => TableEnd::Retry,
+        Err(BackfillError::InvalidTransition { .. } | BackfillError::NotFound(_)) => {
+            TableEnd::Stopped
+        }
+        Err(e) => {
+            tracing::warn!(backfill = %id, error = %e, "recording the backfill retry reason failed");
+            TableEnd::Retry
+        }
     }
 }
 
@@ -1028,25 +1764,29 @@ async fn fail(parts: &ManagerParts, id: &str, reason: &str) -> TableEnd {
 
 type InsertFuture = BoxFuture<'static, (u64, Inserted)>;
 
-/// The chunk pipeline of one running table.
-struct Chunks {
+/// The chunk pipeline of one key range of a running table: everything of the range's own (its
+/// cursor, pending chunks, follow-ups, redo, backoff and sizer), so a redo of one range never
+/// touches another's.
+struct RangeRun {
     ctx: Arc<Ctx>,
-    backfill: Backfill,
+    backfill: Arc<Backfill>,
+    /// The table's halt: the backfill was stopped, or another range ended the table.
     stop: CancellationToken,
     shutdown: CancellationToken,
-    /// The persisted cursor: every row up to it is durable.
+    /// The persisted cursor: every row of the range up to it is durable.
     durable: Option<Vec<Option<String>>>,
     /// Where the next read starts.
     next_after: Option<Vec<Option<String>>>,
-    /// A read returned the table's last chunk.
+    /// A read returned the range's last chunk.
     exhausted: bool,
-    /// Range 0 as last persisted: its follow-up set (the keys to read again, oldest first) and
-    /// whether its scan is exhausted.
+    /// The range, as last persisted: its follow-up set (the keys to read again, oldest first)
+    /// and whether its scan is exhausted.
     range: RangeState,
+    /// What the range's chunk instruments are recorded under.
+    labels: ChunkLabels,
     pending: VecDeque<Pending>,
     inflight: FuturesUnordered<InsertFuture>,
     reading: Option<BoxFuture<'static, ReadDone>>,
-    conn: Option<Box<dyn SourceConn>>,
     next_seq: u64,
     /// Cancelled to stop every undispatched insert of the current attempt.
     abort: CancellationToken,
@@ -1068,15 +1808,26 @@ struct Chunks {
     sizer: ChunkSizer,
 }
 
-impl Chunks {
-    async fn run(mut self, conn: Box<dyn SourceConn>) -> TableEnd {
-        self.conn = Some(conn);
+impl RangeRun {
+    /// Reads the range to its end; `None` once it is settled (and the backfill not completed),
+    /// else how the table ends.
+    async fn run(mut self) -> Option<TableEnd> {
         let reconciler = Arc::clone(&self.ctx.parts.reconciler);
         let frontier_poll = self.ctx.parts.config.frontier_poll;
         let max_pending = self.ctx.parts.config.max_pending_chunks.max(1) as usize;
         let recovery = Arc::clone(&self.ctx.parts.recovery);
         let retry_backoff = self.ctx.parts.config.retry_backoff;
         loop {
+            // The range is done and nothing of it is in flight.
+            if self.range.is_settled()
+                && self.redo.is_none()
+                && self.pending.is_empty()
+                && self.reading.is_none()
+                && self.inflight.is_empty()
+            {
+                tracing::debug!(backfill = %self.backfill.id, range = self.range.spec.no, "backfill range settled");
+                return None;
+            }
             // A failed emit poisoned the emitter. The destination recovers at its next write; on
             // an idle stream there is none, so after about one more backoff ask for an idle
             // recover (refused while a stream write is unresolved: then that write recovers).
@@ -1127,21 +1878,21 @@ impl Chunks {
                 });
             tokio::select! {
                 biased;
-                () = self.shutdown.cancelled() => return TableEnd::Shutdown,
+                () = self.shutdown.cancelled() => return Some(TableEnd::Shutdown),
                 () = self.stop.cancelled() => {
                     self.drop_pending().await;
-                    return TableEnd::Stopped;
+                    return Some(TableEnd::Stopped);
                 }
                 Some((seq, inserted)) = self.inflight.next(), if !self.inflight.is_empty() => {
                     self.inserted(seq, inserted);
                     if let Some(end) = self.advance().await {
-                        return end;
+                        return Some(end);
                     }
                 }
                 Some(done) = OptionFuture::from(self.reading.as_mut()), if self.reading.is_some() => {
                     self.reading = None;
                     if let Some(end) = self.read_done(done).await {
-                        return end;
+                        return Some(end);
                     }
                 }
                 Some(()) = OptionFuture::from(redo_wake) => {}
@@ -1181,7 +1932,6 @@ impl Chunks {
         let seq = self.next_seq;
         self.next_seq += 1;
         let ctx = Arc::clone(&self.ctx);
-        let conn = self.conn.take();
         let after = self.next_after.clone();
         let namespace = self.backfill.namespace.clone();
         let table = self.backfill.table.clone();
@@ -1189,6 +1939,7 @@ impl Chunks {
         let declared = self.backfill.key.clone();
         let key_source = self.key_source;
         let key_columns = self.key_columns.clone();
+        let spec = self.range.spec.clone();
         let limit = self.sizer.limit();
         self.reading = Some(
             async move {
@@ -1196,23 +1947,22 @@ impl Chunks {
                 if let Some(limiter) = &ctx.limiter {
                     limiter.ready().await;
                 }
+                // Held from before the chunk transaction's BEGIN to its commit, released before
+                // the chunk waits for the stream frontier.
+                let mut permit = ctx.permits.acquire().await;
                 let started = Instant::now();
-                let mut conn = match conn {
-                    Some(conn) => conn,
-                    None => match parts.db.connect().await {
-                        Ok(conn) => conn,
-                        Err(e) => {
-                            return ReadDone {
-                                seq,
-                                followup,
-                                conn: None,
-                                window: None,
-                                stream_version: None,
-                                elapsed: started.elapsed(),
-                                result: Err(e),
-                            };
-                        }
-                    },
+                let mut conn = match permit.conn().await {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        return ReadDone {
+                            seq,
+                            followup,
+                            window: None,
+                            stream_version: None,
+                            elapsed: started.elapsed(),
+                            result: Err(e),
+                        };
+                    }
                 };
                 let stream = parts.stream_schemas.get(&namespace, &table);
                 let stream_version = stream.as_ref().map(|(_, version)| *version);
@@ -1227,31 +1977,50 @@ impl Chunks {
                     Some(_) => ChunkScope::Keys(&keys),
                     None => ChunkScope::After(after.as_deref()),
                 };
-                let result = conn
-                    .read_chunk(
-                        ChunkRequest {
-                            namespace: &namespace,
-                            table: &table,
-                            scope,
-                            limit,
-                            filter: filter.as_deref(),
-                            publication: &parts.publication,
-                            statement_timeout: parts.config.statement_timeout,
-                            key: KeyRequest {
-                                declared: declared.as_deref(),
-                                expected: Some(key_source),
-                                expected_columns: key_columns.as_deref(),
-                            },
-                            max_bytes: Some(parts.config.chunk_bytes),
+                // Cancelled by the throttle when another session waits on a lock the read holds.
+                let cancel = CancellationToken::new();
+                let registered = conn
+                    .backend_pid()
+                    .map(|pid| RunningRead::new(&ctx, pid, cancel.clone()));
+                let read = conn.read_chunk(
+                    ChunkRequest {
+                        namespace: &namespace,
+                        table: &table,
+                        scope,
+                        limit,
+                        filter: filter.as_deref(),
+                        publication: &parts.publication,
+                        statement_timeout: parts.config.statement_timeout,
+                        key: KeyRequest {
+                            declared: declared.as_deref(),
+                            expected: Some(key_source),
+                            expected_columns: key_columns.as_deref(),
                         },
-                        stream.map(|(schema, _)| schema),
-                        seeded,
-                    )
-                    .await;
+                        max_bytes: Some(parts.config.chunk_bytes),
+                        range: Some(&spec),
+                    },
+                    stream.map(|(schema, _)| schema),
+                    seeded,
+                );
+                let result = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err(ChunkError::Yielded),
+                    read = read => read,
+                };
+                drop(registered);
+                // A failed or cancelled read may leave the connection mid-query: closed, which
+                // also ends a yielded read's query on the source (its transaction rolls back) and
+                // releases its locks. Any other ending (rows read, or a refusal decided at the
+                // snapshot) left it idle.
+                if matches!(result, Err(ChunkError::Source(_) | ChunkError::Yielded)) {
+                    drop(conn);
+                } else {
+                    permit.put_back(conn);
+                }
+                drop(permit);
                 ReadDone {
                     seq,
                     followup,
-                    conn: Some(conn),
                     window: Some(window),
                     stream_version,
                     elapsed: started.elapsed(),
@@ -1265,9 +2034,8 @@ impl Chunks {
     async fn read_done(&mut self, done: ReadDone) -> Option<TableEnd> {
         let ctx = Arc::clone(&self.ctx);
         let parts = &ctx.parts;
-        let table = self.backfill.table.clone();
-        parts.recorder.phase("select", done.elapsed);
-        self.conn = done.conn;
+        let labels = self.labels.clone();
+        parts.recorder.phase(&labels, "select", done.elapsed);
         let read = match done.result {
             Ok(read) => read,
             Err(e) => {
@@ -1281,7 +2049,7 @@ impl Chunks {
             u32::try_from(read.rows.len()).unwrap_or(u32::MAX),
             read.bytes,
         );
-        parts.recorder.chunk_bytes(read.bytes);
+        parts.recorder.chunk_bytes(&labels, read.bytes);
         if self.key_columns.is_none()
             && let Some(end) = self.record_key(&read).await
         {
@@ -1297,7 +2065,7 @@ impl Chunks {
                 Abandon::HistoryGap { .. } => "history_gap",
             };
             tracing::debug!(backfill = %self.backfill.id, ?abandon, "chunk abandoned");
-            parts.recorder.chunk(&table, "abandoned", Some(reason));
+            parts.recorder.chunk(&labels, "abandoned", Some(reason));
             self.start_redo(None);
             return None;
         }
@@ -1322,7 +2090,7 @@ impl Chunks {
         };
         if read.rows.is_empty() {
             // Nothing to put in order: durable as soon as every earlier chunk is.
-            parts.recorder.emitted(&table, 0, 0);
+            parts.recorder.emitted(&labels, 0, 0);
             self.pending.push_back(Pending {
                 seq: done.seq,
                 window: window.id,
@@ -1338,7 +2106,7 @@ impl Chunks {
                 Ok(version) => version,
                 Err(e) => {
                     tracing::warn!(backfill = %self.backfill.id, error = %e, "registering the chunk schema failed");
-                    self.ctx.parts.recorder.chunk(&table, "failed", None);
+                    self.ctx.parts.recorder.chunk(&labels, "failed", None);
                     self.start_redo(None);
                     return None;
                 }
@@ -1362,7 +2130,7 @@ impl Chunks {
                     keys_text: read.keys_text,
                     insert_lsn: read.insert_lsn,
                 },
-                table,
+                labels,
             )
             .boxed(),
         );
@@ -1372,9 +2140,18 @@ impl Chunks {
     async fn read_failed(&mut self, e: ChunkError) -> Option<TableEnd> {
         let ctx = Arc::clone(&self.ctx);
         let parts = &ctx.parts;
-        let table = self.backfill.table.clone();
-        let table = &table;
+        let labels = self.labels.clone();
+        let table = &labels;
         match e {
+            ChunkError::Yielded => {
+                // Not a failure: the chunk gave way to another session's lock, and is read again.
+                parts
+                    .recorder
+                    .chunk(table, "abandoned", Some("yield_to_ddl"));
+                tracing::debug!(backfill = %self.backfill.id, "chunk read cancelled for a waiting session; redoing it");
+                self.start_redo(None);
+                None
+            }
             ChunkError::NotPublished | ChunkError::NoKey(_) | ChunkError::Filter(_) => {
                 parts.recorder.chunk(table, "failed", None);
                 self.drop_pending().await;
@@ -1395,7 +2172,6 @@ impl Chunks {
                         .chunk(table, "abandoned", Some("key_changed"));
                 } else {
                     parts.recorder.chunk(table, "failed", None);
-                    self.conn = None;
                 }
                 self.mismatches += 1;
                 if self.mismatches > SCHEMA_MISMATCH_RETRIES {
@@ -1411,8 +2187,6 @@ impl Chunks {
                 parts.recorder.chunk(table, "failed", None);
                 let message = format!("source query failed: {source}");
                 tracing::warn!(backfill = %self.backfill.id, error = %message, "chunk read failed; retrying");
-                // A failed or cancelled read may leave the connection mid-query.
-                self.conn = None;
                 if let Some(class) = failure_class(&source) {
                     let count = match &mut self.failures {
                         Some((last, count)) if *last == class => {
@@ -1609,18 +2383,19 @@ impl Chunks {
                 self.drop_pending().await;
                 return Some(TableEnd::Shutdown);
             }
+            let no = self.range.spec.no;
             match self
                 .ctx
                 .parts
                 .store
-                .chunk_done(&self.backfill.id, 0, done.clone())
+                .chunk_done(&self.backfill.id, no, done.clone())
                 .await
             {
                 Ok(mut backfill) => {
-                    // The store's range 0 is the persisted follow-up set; one without ranges gets
+                    // The store's range is the persisted follow-up set; one without ranges gets
                     // the same update applied here.
                     let gave_up_before = self.range.gave_up;
-                    match backfill.ranges.iter().position(|r| r.spec.no == 0) {
+                    match backfill.ranges.iter().position(|r| r.spec.no == no) {
                         Some(at) => self.range = backfill.ranges.swap_remove(at),
                         None => {
                             self.range.apply(&done);
@@ -1642,6 +2417,7 @@ impl Chunks {
                         }
                         tracing::warn!(
                             backfill = %self.backfill.id,
+                            range = no,
                             keys = overflow,
                             "gave up re-reading keys evicted by partial updates: too many are waiting to be read again; their unchanged TOAST columns stay absent until their next full image"
                         );
@@ -1651,6 +2427,7 @@ impl Chunks {
                     if done.gave_up > 0 {
                         tracing::warn!(
                             backfill = %self.backfill.id,
+                            range = no,
                             keys = done.gave_up,
                             attempts = FOLLOWUP_ATTEMPTS,
                             "gave up re-reading keys evicted by partial updates after every attempt; their unchanged TOAST columns stay absent until their next full image (walle backfill status lists the last 100 given-up keys)"
@@ -1659,7 +2436,7 @@ impl Chunks {
                     if let Some(cursor) = done.cursor {
                         self.durable = Some(cursor);
                     }
-                    counts.record(&self.ctx.parts.recorder, &self.backfill.table);
+                    counts.record(&self.ctx.parts.recorder, &self.labels);
                     self.backoff.reset();
                     match backfill.state {
                         BackfillState::Completed => {
@@ -1801,7 +2578,6 @@ impl Chunks {
     async fn drop_pending(&mut self) {
         self.close_pending();
         self.pending.clear();
-        self.conn = None;
         while self.inflight.next().await.is_some() {}
     }
 }
@@ -1825,12 +2601,12 @@ struct FollowUpCounts {
 }
 
 impl FollowUpCounts {
-    fn record(&self, recorder: &BackfillRecorder, table: &str) {
-        recorder.followups(table, "queued", self.queued);
-        recorder.followups(table, "emitted", self.emitted);
-        recorder.followups(table, "absent", self.absent);
-        recorder.followups(table, "requeued", self.requeued);
-        recorder.followups(table, "gave_up", self.gave_up);
+    fn record(&self, recorder: &BackfillRecorder, labels: &ChunkLabels) {
+        recorder.followups(labels, "queued", self.queued);
+        recorder.followups(labels, "emitted", self.emitted);
+        recorder.followups(labels, "absent", self.absent);
+        recorder.followups(labels, "requeued", self.requeued);
+        recorder.followups(labels, "gave_up", self.gave_up);
     }
 }
 
@@ -1841,7 +2617,7 @@ async fn insert(
     seq: u64,
     window: WindowGuard,
     chunk: ChunkRows,
-    table: String,
+    labels: ChunkLabels,
 ) -> (u64, Inserted) {
     let ChunkRows {
         mut rows,
@@ -1869,13 +2645,13 @@ async fn insert(
                 evicted,
                 refetch,
             } => {
-                parts.recorder.phase("wait", waiting.elapsed());
+                parts.recorder.phase(&labels, "wait", waiting.elapsed());
                 let emitting = Instant::now();
                 let result = emit.await;
-                parts.recorder.phase("emit", emitting.elapsed());
+                parts.recorder.phase(&labels, "emit", emitting.elapsed());
                 return match result {
                     Ok(()) => {
-                        parts.recorder.emitted(&table, rows, evicted);
+                        parts.recorder.emitted(&labels, rows, evicted);
                         let mut keys_text = keys_text;
                         let refetch = refetch
                             .into_iter()
@@ -1891,15 +2667,15 @@ async fn insert(
                         )
                     }
                     Err(e) => {
-                        tracing::warn!(table = %table, error = %e, "backfill chunk emit failed; redoing it after the reader recovers");
-                        parts.recorder.chunk(&table, "failed", None);
+                        tracing::warn!(table = %labels.table, range = ?labels.range, error = %e, "backfill chunk emit failed; redoing it after the reader recovers");
+                        parts.recorder.chunk(&labels, "failed", None);
                         (seq, Inserted::EmitFailed { recoveries })
                     }
                 };
             }
             Insert::NotYet(back) => rows = back,
             Insert::Closed(rows) => {
-                tracing::debug!(table = %table, rows = rows.len(), "backfill chunk closed before dispatch");
+                tracing::debug!(table = %labels.table, rows = rows.len(), "backfill chunk closed before dispatch");
                 return (seq, Inserted::Closed);
             }
         }

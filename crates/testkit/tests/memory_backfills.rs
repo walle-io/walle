@@ -64,12 +64,6 @@ async fn gave_up_keys_are_kept_bounded_and_counted() {
 }
 
 #[tokio::test]
-async fn restart_ranges_clears_cursors_and_followups_keeps_counts() {
-    c::restart_ranges_clears_cursors_and_followups_keeps_counts(async || MemoryBackfills::new())
-        .await;
-}
-
-#[tokio::test]
 async fn chunk_done_on_a_terminal_backfill_is_invalid_transition() {
     c::chunk_done_on_a_terminal_backfill_is_invalid_transition(async || MemoryBackfills::new())
         .await;
@@ -94,4 +88,9 @@ async fn fenced_fail_is_refused_once_a_newer_epoch_is_recorded() {
 #[tokio::test]
 async fn record_key_fills_only_unset_key_columns() {
     c::record_key_fills_only_unset_key_columns(async || MemoryBackfills::new()).await;
+}
+
+#[tokio::test]
+async fn record_throttle_upserts_per_source_only_on_change() {
+    c::record_throttle_upserts_per_source_only_on_change(async || MemoryBackfills::new()).await;
 }

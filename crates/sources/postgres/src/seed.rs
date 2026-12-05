@@ -41,7 +41,6 @@ use walle_core::{
     schema::{SchemaError, SchemaRegistry},
 };
 
-use crate::backfill::key::{CatalogIndex, read_catalog_indexes};
 use crate::union::{UnionError, UnionSchema, replayable, union_schema};
 
 /// One column as `etl.describe_table_schema` plus etl's base-type resolution report it.
@@ -254,41 +253,11 @@ pub(crate) async fn read_catalog_table(
     })
 }
 
-/// A table of a publication, with its indexes and the columns the publication replicates.
-#[derive(Debug, Clone)]
-pub(crate) struct PublishedTable {
-    pub table: CatalogTable,
-    pub indexes: Vec<CatalogIndex>,
-    /// The publication's column list (`pg_publication_tables.attnames`); every column of the
-    /// table when the publication has no row for it by this name.
-    pub published: Vec<String>,
-}
-
 /// Read every table of `publication` from the source catalogs in one read-only transaction.
 pub(crate) async fn read_publication_tables(
     source_url: &str,
     publication: &str,
 ) -> Result<Vec<CatalogTable>, sqlx::Error> {
-    Ok(read_publication(source_url, publication, false)
-        .await?
-        .into_iter()
-        .map(|p| p.table)
-        .collect())
-}
-
-/// [`read_publication_tables`], each table with its indexes and published columns.
-pub(crate) async fn read_publication_tables_with_indexes(
-    source_url: &str,
-    publication: &str,
-) -> Result<Vec<PublishedTable>, sqlx::Error> {
-    read_publication(source_url, publication, true).await
-}
-
-async fn read_publication(
-    source_url: &str,
-    publication: &str,
-    with_indexes: bool,
-) -> Result<Vec<PublishedTable>, sqlx::Error> {
     let mut conn = PgConnection::connect(source_url).await?;
     let mut tx = conn.begin().await?;
     sqlx::query("set transaction read only")
@@ -308,31 +277,7 @@ async fn read_publication(
 
     let mut tables = Vec::with_capacity(table_oids.len());
     for table_oid in table_oids {
-        let table = read_catalog_table(&mut tx, table_oid).await?;
-        let (indexes, attnames) = if with_indexes {
-            let attnames: Option<Option<Vec<String>>> = sqlx::query_scalar(
-                "select attnames::text[] from pg_catalog.pg_publication_tables \
-                 where pubname::text = $1 and schemaname::text = $2 and tablename::text = $3",
-            )
-            .bind(publication)
-            .bind(&table.schema_name)
-            .bind(&table.table_name)
-            .fetch_optional(&mut *tx)
-            .await?;
-            (
-                read_catalog_indexes(&mut tx, table_oid).await?,
-                attnames.flatten(),
-            )
-        } else {
-            (Vec::new(), None)
-        };
-        let published =
-            attnames.unwrap_or_else(|| table.columns.iter().map(|c| c.attname.clone()).collect());
-        tables.push(PublishedTable {
-            table,
-            indexes,
-            published,
-        });
+        tables.push(read_catalog_table(&mut tx, table_oid).await?);
     }
     tx.commit().await?;
     Ok(tables)

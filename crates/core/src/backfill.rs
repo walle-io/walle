@@ -78,7 +78,6 @@ pub enum KeySource {
     PrimaryKey,
     ReplicaIdentity,
     Declared,
-    Ctid,
 }
 
 impl KeySource {
@@ -88,7 +87,6 @@ impl KeySource {
             Self::PrimaryKey => "primary_key",
             Self::ReplicaIdentity => "replica_identity",
             Self::Declared => "declared",
-            Self::Ctid => "ctid",
         }
     }
 
@@ -98,7 +96,6 @@ impl KeySource {
             "primary_key" => Some(Self::PrimaryKey),
             "replica_identity" => Some(Self::ReplicaIdentity),
             "declared" => Some(Self::Declared),
-            "ctid" => Some(Self::Ctid),
             _ => None,
         }
     }
@@ -115,8 +112,7 @@ pub struct FollowUp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeSpec {
     pub no: u32,
-    /// Text of the first key column (a block number for [`KeySource::Ctid`]); `None` is an open
-    /// end.
+    /// Text of the first key column; `None` is an open end.
     pub lo: Option<String>,
     pub hi: Option<String>,
 }
@@ -135,13 +131,11 @@ pub struct RangeState {
     pub chunks: u64,
     pub evicted: u64,
     pub gave_up: u64,
-    /// The table's filenode when the range was planned ([`KeySource::Ctid`] only).
-    pub filenode: Option<u64>,
 }
 
 impl RangeState {
     /// A range before its first chunk.
-    pub fn new(spec: RangeSpec, filenode: Option<u64>) -> Self {
+    pub fn new(spec: RangeSpec) -> Self {
         Self {
             spec,
             cursor: None,
@@ -151,7 +145,6 @@ impl RangeState {
             chunks: 0,
             evicted: 0,
             gave_up: 0,
-            filenode,
         }
     }
 
@@ -208,14 +201,6 @@ impl RangeState {
         self.gave_up += gave_up.count;
         gave_up
     }
-
-    /// Back to the range's `lo`: no cursor, no follow-ups; the counters stay.
-    pub fn restart(&mut self, filenode: Option<u64>) {
-        self.cursor = None;
-        self.exhausted = false;
-        self.followups.clear();
-        self.filenode = filenode;
-    }
 }
 
 /// What [`BackfillStore::start`] records the first time: how the table is read.
@@ -226,7 +211,6 @@ pub struct StartPlan {
     /// chunk".
     pub key_columns: Vec<String>,
     pub ranges: Vec<RangeSpec>,
-    pub filenode: Option<u64>,
 }
 
 /// [`Backfill::cursor`] of `ranges`: range 0's cursor while there is exactly one range.
@@ -315,6 +299,63 @@ pub struct ChunkDone {
     pub gave_up_keys: Vec<Vec<Option<String>>>,
 }
 
+/// How a source's backfill reads are throttled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThrottleMode {
+    /// Reads run at the source's `max_connections`.
+    Running,
+    /// Fewer reads run at once than `max_connections`.
+    Throttled,
+    /// No new read starts.
+    Paused,
+}
+
+impl ThrottleMode {
+    /// The text a store records (the serde name).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Throttled => "throttled",
+            Self::Paused => "paused",
+        }
+    }
+
+    /// The inverse of [`ThrottleMode::as_str`].
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "running" => Some(Self::Running),
+            "throttled" => Some(Self::Throttled),
+            "paused" => Some(Self::Paused),
+            _ => None,
+        }
+    }
+}
+
+/// The throttle of one source's backfill reads, as the reader leader last recorded it
+/// ([`BackfillStore::record_throttle`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThrottleView {
+    pub state: ThrottleMode,
+    /// The signals that throttled or paused the reads (e.g. `slot_lag`, `log_blocked`); empty
+    /// while `Running`.
+    pub reasons: Vec<String>,
+    /// Chunk reads allowed at once now.
+    pub limit: u32,
+    /// The source's `max_connections`: the limit while `Running`.
+    pub max: u32,
+    /// When the state last changed (unix microseconds, the store's clock); ignored on write.
+    pub updated_at: i64,
+}
+
+impl ThrottleView {
+    /// Whether `self` and `other` differ in anything but `updated_at`.
+    pub fn differs(&self, other: &ThrottleView) -> bool {
+        (self.state, &self.reasons, self.limit, self.max)
+            != (other.state, &other.reasons, other.limit, other.max)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BackfillError {
     #[error("backfill {0} not found")]
@@ -333,6 +374,9 @@ pub enum BackfillError {
         writer: String,
         epoch: u64,
     },
+    /// [`BackfillStore::start`] with a plan of no ranges: nothing was changed.
+    #[error("backfill {0}: a plan needs at least one range")]
+    EmptyPlan(String),
     #[error("backfill store: {0}")]
     Backend(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -369,8 +413,9 @@ pub trait BackfillStore: Send + Sync {
     ///
     /// Records `plan` when the backfill has no ranges yet; otherwise the existing ranges (a
     /// resume, or another leader's plan) win and are returned, and `plan` is ignored: the first
-    /// writer's plan wins. The key source, key columns and filenode are recorded only with the
-    /// ranges.
+    /// writer's plan wins. The key source and key columns are recorded only with the
+    /// ranges. A plan with no ranges is refused with `Err(EmptyPlan)`, changing nothing, so the
+    /// first plan recorded always has a range.
     async fn start(
         &self,
         id: &str,
@@ -387,14 +432,6 @@ pub trait BackfillStore: Send + Sync {
         id: &str,
         range: u32,
         done: ChunkDone,
-    ) -> Result<Backfill, BackfillError>;
-
-    /// Pending | Running: every range back to its `lo` with no cursor or follow-ups and the new
-    /// `filenode`; counters are kept. `Err(InvalidTransition)` from a terminal state.
-    async fn restart_ranges(
-        &self,
-        id: &str,
-        filenode: Option<u64>,
     ) -> Result<Backfill, BackfillError>;
 
     /// Only while Pending | Running: records the key a chunk resolved (`key_source`,
@@ -428,4 +465,17 @@ pub trait BackfillStore: Send + Sync {
 
     /// Pending | Running → Cancelled.
     async fn cancel(&self, id: &str) -> Result<Backfill, BackfillError>;
+
+    /// Records `view` as `source`'s throttle (one record per source), stamping `updated_at` with
+    /// the store's clock; `view.updated_at` is ignored. A view equal to the recorded one in
+    /// everything but `updated_at` changes nothing, so `updated_at` is when the state last
+    /// changed.
+    async fn record_throttle(
+        &self,
+        source: &SourceId,
+        view: &ThrottleView,
+    ) -> Result<(), BackfillError>;
+
+    /// `source`'s throttle as last recorded; `None` before its first record.
+    async fn throttle(&self, source: &SourceId) -> Result<Option<ThrottleView>, BackfillError>;
 }

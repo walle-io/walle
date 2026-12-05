@@ -11,6 +11,9 @@ const DELIVERED = /^120\/s$/u;
 const PAUSED = /paused/u;
 const NO_READER = /no reader running/u;
 const SLOT_LAG = /1\.5 MiB/u;
+const THROTTLE_REASONS = /slot_lag, source_load/u;
+const ONE_OF_FOUR = /1 of 4 reads/u;
+const BACKFILL_READS = /backfill reads/iu;
 const STALE = /^stale$/u;
 const DIFFERS = /config differs/u;
 const ORDERS_LINK = /^orders$/u;
@@ -114,6 +117,33 @@ describe("overview", () => {
       "section"
     ) as HTMLElement;
     expect(within(idle).getByText(NO_READER)).toBeInTheDocument();
+  });
+
+  it("a source card shows its backfill throttle, only once one was recorded", async () => {
+    const slow = source("main");
+    slow.backfill_throttle = {
+      state: "throttled",
+      reasons: ["slot_lag", "source_load"],
+      limit: 1,
+      max: 4,
+      updated_at: "2026-11-29T10:05:00Z",
+    };
+    await renderApp({
+      me: operator,
+      routes: {
+        "GET /api/v1/sources": () => json([slow, source("free")]),
+      },
+    });
+    const card = (await main().findByRole("link", { name: "main" })).closest(
+      "section"
+    ) as HTMLElement;
+    expect(within(card).getByText("Throttled")).toBeInTheDocument();
+    expect(within(card).getByText(THROTTLE_REASONS)).toBeInTheDocument();
+    expect(within(card).getByText(ONE_OF_FOUR)).toBeInTheDocument();
+    const free = (await main().findByRole("link", { name: "free" })).closest(
+      "section"
+    ) as HTMLElement;
+    expect(within(free).queryByText(BACKFILL_READS)).toBeNull();
   });
 
   it("a source card shows its own block only", async () => {

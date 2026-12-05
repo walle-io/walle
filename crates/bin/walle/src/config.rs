@@ -13,7 +13,7 @@ use walle_core::cluster::ClusterMode;
 use walle_core::retention::{BacklogDiscard, BacklogLimits};
 use walle_core::sink::{DeliveryGuarantee, SinkRegistry};
 use walle_core::{Op, RouteField};
-use walle_source_postgres::{BackfillConfig, PostgresSourceConfig};
+use walle_source_postgres::{BackfillConfig, PostgresSourceConfig, ThrottleConfig};
 use walle_telemetry::TelemetryConfig;
 use walle_transform::{
     ColumnRule, CompileError, OnTransformError, TableSelection, Transform, TransformConfig,
@@ -611,7 +611,7 @@ pub struct SourceConfig {
 
 /// `backfill:` of a source: how its backfills (initial snapshot and `walle backfill`) are paced.
 // Every default equals [`BackfillConfig::default`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct BackfillSettings {
     /// Most rows per chunk (1 to 1,000,000). The row limit starts at 100 and follows
@@ -637,6 +637,152 @@ pub struct BackfillSettings {
     )]
     #[schemars(schema_with = "duration_or_zero_schema")]
     pub statement_timeout: Duration,
+    /// Key ranges a table is split into (1 to 64), from its first key column's statistics
+    /// (`pg_stats`), when the backfill does not say. `1`: one range. A table without statistics
+    /// (never analyzed) is read in one range.
+    pub parallelism: u32,
+    /// The fewest estimated rows per range (at least 1): a table is split into at most its
+    /// estimated rows divided by this.
+    pub min_rows_per_range: u64,
+    /// Chunk reads in flight at once across this source's tables and ranges (1 to 64), each on
+    /// its own source connection, held only while its chunk query runs. At least
+    /// `parallelism`. The reader opens one more connection for its own bookkeeping.
+    pub max_connections: u32,
+    /// How the chunk reads are throttled below `max_connections` from the source's load and
+    /// walle's own backlog. Omitted: all defaults (on).
+    pub throttle: ThrottleSettings,
+}
+
+/// `backfill.throttle:` of a source. Every interval while backfills run, walle reads the signals
+/// below and lowers (halves) the chunk reads allowed at once while any is over its limit, pauses
+/// them while the source is blocked by `discard: block`, and raises them by one per interval
+/// while every signal is under 80 % of its limit. A signal the source role cannot read (without
+/// `pg_monitor`) is ignored. `null` turns a signal off.
+// Every default equals [`ThrottleConfig::default`].
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ThrottleSettings {
+    /// `false`: reads run at `max_connections` and no load signal is read. `yield_to_ddl` is
+    /// separate and still applies.
+    pub enabled: bool,
+    /// How often the signals are read while backfills run (100ms to 10min). A humantime
+    /// duration, e.g. `5s`.
+    #[serde(
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
+    pub interval: Duration,
+    /// The most WAL walle's replication slot may be behind the source (at least 1MiB). A byte
+    /// size, e.g. `1GiB`.
+    #[serde(serialize_with = "ser_optional_byte_size")]
+    #[schemars(schema_with = "walle_core::config_schema::optional_byte_size")]
+    pub max_slot_lag: Option<ByteSize>,
+    /// The most active client sessions of the source database, walle's own excluded (at least
+    /// 1). Needs `pg_monitor` to see other roles' sessions.
+    pub max_active_backends: Option<u32>,
+    /// The most sessions of the source database waiting on a lock (at least 1).
+    pub max_lock_waiters: Option<u32>,
+    /// The longest an active client query (not walle's) may have run, above 0. Needs
+    /// `pg_monitor` to see other roles' queries. A humantime duration, e.g. `5min`.
+    #[serde(
+        deserialize_with = "optional_duration",
+        serialize_with = "walle_core::config_schema::ser_optional_duration"
+    )]
+    #[schemars(schema_with = "walle_core::config_schema::optional_duration")]
+    pub max_query_age: Option<Duration>,
+    /// The fullest backlog of this source's `discard: block` pipelines, as a fraction of its
+    /// limit (above 0, at most 1): slow down before the backlog stops the source.
+    pub max_log_backlog: Option<f64>,
+    /// The most replay lag of a physical standby (`pg_stat_replication.replay_lag`), above 0.
+    /// Needs `pg_monitor`. A humantime duration, e.g. `30s`.
+    #[serde(
+        deserialize_with = "optional_duration",
+        serialize_with = "walle_core::config_schema::ser_optional_duration"
+    )]
+    #[schemars(schema_with = "walle_core::config_schema::optional_duration")]
+    pub max_replay_lag: Option<Duration>,
+    /// Cancel walle's own chunk read when another session waits on a lock it holds (e.g. an
+    /// `ALTER TABLE`), and pause the reads for one interval; the chunk is read again after a
+    /// backoff. walle never cancels another session. Independent of `enabled`: checked every
+    /// `interval` while backfills run, whether or not the reads are throttled.
+    pub yield_to_ddl: bool,
+}
+
+impl Default for ThrottleSettings {
+    fn default() -> Self {
+        let defaults = ThrottleConfig::default();
+        Self {
+            enabled: defaults.enabled,
+            interval: defaults.interval,
+            max_slot_lag: defaults.max_slot_lag.map(ByteSize::b),
+            max_active_backends: defaults.max_active_backends,
+            max_lock_waiters: defaults.max_lock_waiters,
+            max_query_age: defaults.max_query_age,
+            max_log_backlog: defaults.max_log_backlog,
+            max_replay_lag: defaults.max_replay_lag,
+            yield_to_ddl: defaults.yield_to_ddl,
+        }
+    }
+}
+
+impl ThrottleSettings {
+    const MIN_INTERVAL: Duration = Duration::from_millis(100);
+    const MAX_INTERVAL: Duration = Duration::from_secs(600);
+    const MIN_SLOT_LAG: ByteSize = ByteSize::mib(1);
+
+    /// Names the offending field, without the `sources[n].` prefix.
+    fn validate(&self) -> Result<(), String> {
+        if !(Self::MIN_INTERVAL..=Self::MAX_INTERVAL).contains(&self.interval) {
+            return Err("backfill.throttle.interval must be between 100ms and 10min".into());
+        }
+        if self
+            .max_slot_lag
+            .is_some_and(|lag| lag < Self::MIN_SLOT_LAG)
+        {
+            return Err("backfill.throttle.max_slot_lag must be at least 1MiB (or null)".into());
+        }
+        for (name, value) in [
+            ("max_active_backends", self.max_active_backends),
+            ("max_lock_waiters", self.max_lock_waiters),
+        ] {
+            if value == Some(0) {
+                return Err(format!(
+                    "backfill.throttle.{name} must be at least 1 (or null)"
+                ));
+            }
+        }
+        for (name, value) in [
+            ("max_query_age", self.max_query_age),
+            ("max_replay_lag", self.max_replay_lag),
+        ] {
+            if value.is_some_and(|d| d.is_zero()) {
+                return Err(format!(
+                    "backfill.throttle.{name} must be above 0 (or null)"
+                ));
+            }
+        }
+        if self.max_log_backlog.is_some_and(|f| !(f > 0.0 && f <= 1.0)) {
+            return Err(
+                "backfill.throttle.max_log_backlog must be above 0 and at most 1 (or null)".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn config(&self) -> ThrottleConfig {
+        ThrottleConfig {
+            enabled: self.enabled,
+            interval: self.interval,
+            max_slot_lag: self.max_slot_lag.map(|b| b.as_u64()),
+            max_active_backends: self.max_active_backends,
+            max_lock_waiters: self.max_lock_waiters,
+            max_query_age: self.max_query_age,
+            max_log_backlog: self.max_log_backlog,
+            max_replay_lag: self.max_replay_lag,
+            yield_to_ddl: self.yield_to_ddl,
+        }
+    }
 }
 
 impl Default for BackfillSettings {
@@ -649,6 +795,10 @@ impl Default for BackfillSettings {
             max_pending_chunks: defaults.max_pending_chunks,
             max_rows_per_second: defaults.max_rows_per_second,
             statement_timeout: defaults.statement_timeout,
+            parallelism: defaults.parallelism,
+            min_rows_per_range: defaults.min_rows_per_range,
+            max_connections: defaults.max_connections,
+            throttle: ThrottleSettings::default(),
         }
     }
 }
@@ -659,6 +809,8 @@ impl BackfillSettings {
     const MAX_CHUNK_BYTES: ByteSize = ByteSize::gib(1);
     const MAX_TABLES: u32 = 64;
     const MAX_PENDING_CHUNKS: u32 = 16;
+    const MAX_PARALLELISM: u32 = walle_source_postgres::MAX_BACKFILL_PARALLELISM;
+    const MAX_CONNECTIONS: u32 = walle_source_postgres::MAX_BACKFILL_PARALLELISM;
     const MAX_STATEMENT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
     /// Names the offending field, without the `sources[n].` prefix.
@@ -671,6 +823,12 @@ impl BackfillSettings {
                 self.max_pending_chunks,
                 Self::MAX_PENDING_CHUNKS,
             ),
+            ("parallelism", self.parallelism, Self::MAX_PARALLELISM),
+            (
+                "max_connections",
+                self.max_connections,
+                Self::MAX_CONNECTIONS,
+            ),
         ];
         for (name, value, max) in ranges {
             if !(1..=max).contains(&value) {
@@ -679,6 +837,15 @@ impl BackfillSettings {
         }
         if !(Self::MIN_CHUNK_BYTES..=Self::MAX_CHUNK_BYTES).contains(&self.chunk_bytes) {
             return Err("backfill.chunk_bytes must be between 64KiB and 1GiB".into());
+        }
+        if self.parallelism > self.max_connections {
+            return Err(format!(
+                "backfill.parallelism ({}) must be <= backfill.max_connections ({}): a range reads on a connection of its own",
+                self.parallelism, self.max_connections
+            ));
+        }
+        if self.min_rows_per_range == 0 {
+            return Err("backfill.min_rows_per_range must be >= 1".into());
         }
         if self.max_rows_per_second == Some(0) {
             return Err("backfill.max_rows_per_second must be >= 1 (or null for unlimited)".into());
@@ -691,7 +858,7 @@ impl BackfillSettings {
                 "backfill.statement_timeout must be 0 (no limit) or between 1ms and 24h".into(),
             );
         }
-        Ok(())
+        self.throttle.validate()
     }
 }
 
@@ -709,6 +876,10 @@ impl SourceConfig {
             max_pending_chunks: self.backfill.max_pending_chunks,
             max_rows_per_second: self.backfill.max_rows_per_second,
             statement_timeout: self.backfill.statement_timeout,
+            parallelism: self.backfill.parallelism,
+            min_rows_per_range: self.backfill.min_rows_per_range,
+            max_connections: self.backfill.max_connections,
+            throttle: self.backfill.throttle.config(),
             ..BackfillConfig::default()
         }
     }
@@ -2966,7 +3137,7 @@ sources:
     connection: postgres://src
     publication: pub
     initial_snapshot: true
-    backfill: { chunk_size: 1000, max_tables: 3, max_pending_chunks: 4, max_rows_per_second: 200, statement_timeout: 90s }
+    backfill: { chunk_size: 1000, max_tables: 3, max_pending_chunks: 4, max_rows_per_second: 200, statement_timeout: 90s, parallelism: 4, min_rows_per_range: 5000, max_connections: 6 }
 ",
         )
         .unwrap();
@@ -2979,6 +3150,9 @@ sources:
         assert_eq!(backfill.max_pending_chunks, 4);
         assert_eq!(backfill.max_rows_per_second, Some(200));
         assert_eq!(backfill.statement_timeout, Duration::from_secs(90));
+        assert_eq!(backfill.parallelism, 4);
+        assert_eq!(backfill.min_rows_per_range, 5000);
+        assert_eq!(backfill.max_connections, 6);
 
         let yaml = |knob: &str, value: &str| {
             format!(
@@ -2994,6 +3168,13 @@ sources:
             ("chunk_size", ["0", "1000001"], ["1", "1000000"]),
             ("max_tables", ["0", "65"], ["1", "64"]),
             ("max_pending_chunks", ["0", "17"], ["1", "16"]),
+            ("parallelism", ["0", "5"], ["1", "4"]),
+            ("max_connections", ["0", "65"], ["4", "64"]),
+            (
+                "min_rows_per_range",
+                ["0", "0"],
+                ["1", "18446744073709551615"],
+            ),
             ("max_rows_per_second", ["0", "0"], ["1", "1000000"]),
             ("statement_timeout", ["500us", "25h"], ["0", "1ms"]),
             ("statement_timeout", ["1d 1s", "1d 1s"], ["24h", "0s"]),
@@ -3010,6 +3191,15 @@ sources:
             }
         }
         parse(&yaml("max_rows_per_second", "null")).unwrap();
+        // Each range reads on a connection of its own: parallelism fits the source's budget.
+        parse(&yaml("parallelism", "8, max_connections: 8")).unwrap();
+        let err = parse(&yaml("parallelism", "8, max_connections: 4"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("sources[1].backfill.parallelism") && err.contains("max_connections"),
+            "{err}"
+        );
         let sized = |value: &str| {
             parse(&yaml("chunk_bytes", value))
                 .map(|config| config.sources[1].backfill_config().chunk_bytes)
@@ -3032,6 +3222,89 @@ sources:
         }
         let err = parse(&yaml("chunk", "5")).unwrap_err().to_string();
         assert!(err.contains("chunk"), "{err}");
+    }
+
+    #[test]
+    fn backfill_throttle_parses_and_validates() {
+        let yaml = |throttle: &str| {
+            format!(
+                "
+system_db: postgres://sys
+sources:
+  - {{ id: main, kind: postgres, connection: postgres://src, publication: pub }}
+  - {{ id: other, kind: postgres, connection: postgres://src, publication: pub, backfill: {{ throttle: {{ {throttle} }} }} }}
+"
+            )
+        };
+        let defaults = parse(MINIMAL).unwrap().sources[0]
+            .backfill_config()
+            .throttle;
+        assert_eq!(defaults, ThrottleConfig::default());
+        assert!(defaults.enabled && defaults.yield_to_ddl);
+        assert_eq!(defaults.interval, Duration::from_secs(5));
+        assert_eq!(defaults.max_slot_lag, Some(1 << 30));
+        assert_eq!(defaults.max_lock_waiters, Some(5));
+        assert_eq!(defaults.max_log_backlog, Some(0.5));
+        assert_eq!(
+            (
+                defaults.max_active_backends,
+                defaults.max_query_age,
+                defaults.max_replay_lag
+            ),
+            (None, None, None)
+        );
+
+        let config = parse(&yaml(
+            "enabled: true, interval: 2s, max_slot_lag: 256MiB, max_active_backends: 40, \
+             max_lock_waiters: null, max_query_age: 5min, max_log_backlog: 0.75, \
+             max_replay_lag: 30s, yield_to_ddl: false",
+        ))
+        .unwrap();
+        let throttle = config.sources[1].backfill_config().throttle;
+        assert_eq!(
+            throttle,
+            ThrottleConfig {
+                enabled: true,
+                interval: Duration::from_secs(2),
+                max_slot_lag: Some(256 << 20),
+                max_active_backends: Some(40),
+                max_lock_waiters: None,
+                max_query_age: Some(Duration::from_secs(300)),
+                max_log_backlog: Some(0.75),
+                max_replay_lag: Some(Duration::from_secs(30)),
+                yield_to_ddl: false,
+            }
+        );
+        let off = parse(&yaml("enabled: false")).unwrap().sources[1]
+            .backfill_config()
+            .throttle;
+        assert!(!off.enabled);
+        assert!(off.yield_to_ddl, "yielding is a setting of its own");
+        let neither = parse(&yaml("enabled: false, yield_to_ddl: false"))
+            .unwrap()
+            .sources[1]
+            .backfill_config()
+            .throttle;
+        assert!(!neither.enabled && !neither.yield_to_ddl);
+        for (bad, field) in [
+            ("interval: 50ms", "interval"),
+            ("interval: 11min", "interval"),
+            ("max_slot_lag: 1KiB", "max_slot_lag"),
+            ("max_active_backends: 0", "max_active_backends"),
+            ("max_lock_waiters: 0", "max_lock_waiters"),
+            ("max_query_age: 0s", "max_query_age"),
+            ("max_replay_lag: 0s", "max_replay_lag"),
+            ("max_log_backlog: 0", "max_log_backlog"),
+            ("max_log_backlog: 1.5", "max_log_backlog"),
+        ] {
+            let err = parse(&yaml(bad)).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("sources[1].backfill.throttle.{field}")),
+                "{bad}: {err}"
+            );
+        }
+        let err = parse(&yaml("signals: 3")).unwrap_err().to_string();
+        assert!(err.contains("signals"), "{err}");
     }
 
     #[test]

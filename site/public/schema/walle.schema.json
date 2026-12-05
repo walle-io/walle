@@ -266,6 +266,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "max_connections": {
+          "default": 4,
+          "description": "Chunk reads in flight at once across this source's tables and ranges (1 to 64), each on\nits own source connection, held only while its chunk query runs. At least\n`parallelism`. The reader opens one more connection for its own bookkeeping.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "max_pending_chunks": {
           "default": 2,
           "description": "Chunks of one table between read and durable (1 to 16).",
@@ -290,6 +297,20 @@
           "minimum": 0,
           "type": "integer"
         },
+        "min_rows_per_range": {
+          "default": 100000,
+          "description": "The fewest estimated rows per range (at least 1): a table is split into at most its\nestimated rows divided by this.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "parallelism": {
+          "default": 1,
+          "description": "Key ranges a table is split into (1 to 64), from its first key column's statistics\n(`pg_stats`), when the backfill does not say. `1`: one range. A table without statistics\n(never analyzed) is read in one range.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "statement_timeout": {
           "anyOf": [
             {
@@ -301,6 +322,10 @@
           ],
           "default": "5m",
           "description": "The `statement_timeout` of each chunk query (`0`, or 1ms to 24h). `0`: no limit. A\nhumantime duration, e.g. `30s`."
+        },
+        "throttle": {
+          "$ref": "#/$defs/ThrottleSettings",
+          "description": "How the chunk reads are throttled below `max_connections` from the source's load and\nwalle's own backlog. Omitted: all defaults (on)."
         }
       },
       "type": "object"
@@ -1891,6 +1916,83 @@
         "traces": {
           "$ref": "#/$defs/TraceConfig",
           "description": "Trace sampling."
+        }
+      },
+      "type": "object"
+    },
+    "ThrottleSettings": {
+      "additionalProperties": false,
+      "description": "`backfill.throttle:` of a source. Every interval while backfills run, walle reads the signals\nbelow and lowers (halves) the chunk reads allowed at once while any is over its limit, pauses\nthem while the source is blocked by `discard: block`, and raises them by one per interval\nwhile every signal is under 80 % of its limit. A signal the source role cannot read (without\n`pg_monitor`) is ignored. `null` turns a signal off.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "description": "`false`: reads run at `max_connections` and no load signal is read. `yield_to_ddl` is\nseparate and still applies.",
+          "type": "boolean"
+        },
+        "interval": {
+          "default": "5s",
+          "description": "How often the signals are read while backfills run (100ms to 10min). A humantime\nduration, e.g. `5s`.",
+          "type": "string"
+        },
+        "max_active_backends": {
+          "default": null,
+          "description": "The most active client sessions of the source database, walle's own excluded (at least\n1). Needs `pg_monitor` to see other roles' sessions.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_lock_waiters": {
+          "default": 5,
+          "description": "The most sessions of the source database waiting on a lock (at least 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_log_backlog": {
+          "default": 0.5,
+          "description": "The fullest backlog of this source's `discard: block` pipelines, as a fraction of its\nlimit (above 0, at most 1): slow down before the backlog stops the source.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "max_query_age": {
+          "default": null,
+          "description": "The longest an active client query (not walle's) may have run, above 0. Needs\n`pg_monitor` to see other roles' queries. A humantime duration, e.g. `5min`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_replay_lag": {
+          "default": null,
+          "description": "The most replay lag of a physical standby (`pg_stat_replication.replay_lag`), above 0.\nNeeds `pg_monitor`. A humantime duration, e.g. `30s`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_slot_lag": {
+          "default": "1GiB",
+          "description": "The most WAL walle's replication slot may be behind the source (at least 1MiB). A byte\nsize, e.g. `1GiB`.",
+          "minimum": 0,
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ]
+        },
+        "yield_to_ddl": {
+          "default": true,
+          "description": "Cancel walle's own chunk read when another session waits on a lock it holds (e.g. an\n`ALTER TABLE`), and pause the reads for one interval; the chunk is read again after a\nbackoff. walle never cancels another session. Independent of `enabled`: checked every\n`interval` while backfills run, whether or not the reads are throttled.",
+          "type": "boolean"
         }
       },
       "type": "object"

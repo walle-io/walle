@@ -6,7 +6,7 @@
 use walle_core::SourceId;
 use walle_core::backfill::{
     Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, FollowUp, KeySource,
-    MAX_FOLLOWUPS, MAX_GAVE_UP_KEYS, NewBackfill, RangeSpec, StartPlan,
+    MAX_FOLLOWUPS, MAX_GAVE_UP_KEYS, NewBackfill, RangeSpec, StartPlan, ThrottleMode, ThrottleView,
 };
 use walle_core::log::WriterLease;
 
@@ -46,7 +46,6 @@ fn plan() -> StartPlan {
             lo: None,
             hi: None,
         }],
-        filenode: None,
     }
 }
 
@@ -366,7 +365,6 @@ fn two_ranges() -> StartPlan {
                 hi: None,
             },
         ],
-        filenode: Some(7),
     }
 }
 
@@ -407,7 +405,6 @@ pub async fn start_records_the_plan_once<S: BackfillStore>(make: impl AsyncFn() 
     assert_eq!(first.key_columns, Some(vec!["id".to_string()]));
     let specs: Vec<_> = first.ranges.iter().map(|r| r.spec.clone()).collect();
     assert_eq!(specs, two_ranges().ranges);
-    assert!(first.ranges.iter().all(|r| r.filenode == Some(7)));
     assert!(
         first
             .ranges
@@ -613,9 +610,6 @@ pub async fn gave_up_keys_are_kept_bounded_and_counted<S: BackfillStore>(
         r.gave_up_keys[MAX_GAVE_UP_KEYS - 3],
         expected[expected.len() - 1]
     );
-    // A restart keeps the record, like the counters.
-    let r = store.restart_ranges(&r.id, None).await.unwrap();
-    assert_eq!((r.gave_up, r.gave_up_keys.len()), (182, MAX_GAVE_UP_KEYS));
 }
 
 /// Follow-ups are durable: `get` returns them, in the order they were inserted.
@@ -649,50 +643,6 @@ pub async fn followups_survive_a_reload<S: BackfillStore>(make: impl AsyncFn() -
     assert!(got.ranges[1].followups.is_empty());
     let listed = store.list(None, &[]).await.unwrap();
     assert_eq!(listed, vec![got]);
-}
-
-/// `restart_ranges` clears cursors and follow-ups, sets the filenode and keeps the counters.
-pub async fn restart_ranges_clears_cursors_and_followups_keeps_counts<S: BackfillStore>(
-    make: impl AsyncFn() -> S,
-) {
-    let store = make().await;
-    let b = store.create(new("s", "a")).await.unwrap();
-    store.start(&b.id, None, two_ranges()).await.unwrap();
-    let mut c = chunk("c", 4, 1, true);
-    c.requeue = vec![followup("q", 1)];
-    c.gave_up = 2;
-    store.chunk_done(&b.id, 0, c).await.unwrap();
-    store
-        .chunk_done(&b.id, 1, chunk("p", 3, 0, false))
-        .await
-        .unwrap();
-
-    let r = store.restart_ranges(&b.id, Some(8)).await.unwrap();
-    assert_eq!(r.state, BackfillState::Running);
-    assert_eq!((r.rows, r.chunks, r.evicted, r.gave_up), (7, 2, 1, 2));
-    let specs: Vec<_> = r.ranges.iter().map(|r| r.spec.clone()).collect();
-    assert_eq!(specs, two_ranges().ranges, "ranges keep their bounds");
-    for range in &r.ranges {
-        assert_eq!(range.cursor, None);
-        assert!(!range.exhausted && range.followups.is_empty());
-        assert_eq!(range.filenode, Some(8));
-    }
-    assert_eq!(
-        (r.ranges[0].rows, r.ranges[0].chunks, r.ranges[0].gave_up),
-        (4, 1, 2)
-    );
-    assert_eq!((r.ranges[1].rows, r.ranges[1].chunks), (3, 1));
-    assert_eq!(store.get(&b.id).await.unwrap().unwrap(), r);
-
-    assert!(matches!(
-        store.restart_ranges("bf-0", None).await,
-        Err(BackfillError::NotFound(_))
-    ));
-    store.cancel(&b.id).await.unwrap();
-    assert!(is_invalid(
-        store.restart_ranges(&b.id, None).await,
-        BackfillState::Cancelled
-    ));
 }
 
 /// A terminal backfill refuses a chunk of any range, and stays as it was.
@@ -903,9 +853,98 @@ pub async fn run_all<S: BackfillStore>(make: impl AsyncFn() -> S) {
     requeue_keeps_the_higher_attempts_and_cap_gives_up(&make).await;
     followups_survive_a_reload(&make).await;
     gave_up_keys_are_kept_bounded_and_counted(&make).await;
-    restart_ranges_clears_cursors_and_followups_keeps_counts(&make).await;
     chunk_done_on_a_terminal_backfill_is_invalid_transition(&make).await;
     record_key_fills_only_unset_key_columns(&make).await;
+    start_refuses_an_empty_plan(&make).await;
+    record_throttle_upserts_per_source_only_on_change(&make).await;
+}
+
+fn throttle_view(state: ThrottleMode, reasons: &[&str], limit: u32) -> ThrottleView {
+    ThrottleView {
+        state,
+        reasons: reasons.iter().map(|r| (*r).to_owned()).collect(),
+        limit,
+        max: 4,
+        updated_at: 0,
+    }
+}
+
+/// `record_throttle` keeps one record per source; a view that changes nothing but `updated_at`
+/// leaves the record (and its `updated_at`) as it was.
+pub async fn record_throttle_upserts_per_source_only_on_change<S: BackfillStore>(
+    make: impl AsyncFn() -> S,
+) {
+    let store = make().await;
+    let (a, b) = (SourceId::from("a"), SourceId::from("b"));
+    assert_eq!(
+        store.throttle(&a).await.unwrap(),
+        None,
+        "nothing recorded yet"
+    );
+
+    let throttled = throttle_view(ThrottleMode::Throttled, &["slot_lag", "lock_waiters"], 2);
+    store.record_throttle(&a, &throttled).await.unwrap();
+    let first = store.throttle(&a).await.unwrap().expect("recorded");
+    assert!(!first.differs(&throttled), "{first:?}");
+    assert!(first.updated_at > 0, "stamped by the store");
+    assert_eq!(store.throttle(&b).await.unwrap(), None, "per source");
+
+    // The same view again, with another `updated_at`: nothing changes.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let again = ThrottleView {
+        updated_at: first.updated_at + 1_000_000,
+        ..throttled.clone()
+    };
+    store.record_throttle(&a, &again).await.unwrap();
+    assert_eq!(store.throttle(&a).await.unwrap(), Some(first.clone()));
+
+    // A change of the limit, the state or the reasons replaces it.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let paused = throttle_view(ThrottleMode::Paused, &["log_blocked"], 0);
+    store.record_throttle(&a, &paused).await.unwrap();
+    let second = store.throttle(&a).await.unwrap().expect("recorded");
+    assert!(!second.differs(&paused), "{second:?}");
+    assert!(second.updated_at > first.updated_at);
+
+    let running = throttle_view(ThrottleMode::Running, &[], 4);
+    store.record_throttle(&b, &running).await.unwrap();
+    let b_view = store.throttle(&b).await.unwrap().expect("recorded");
+    assert!(!b_view.differs(&running), "{b_view:?}");
+    assert!(b_view.reasons.is_empty());
+    assert!(
+        !store.throttle(&a).await.unwrap().unwrap().differs(&paused),
+        "another source's record leaves this one alone"
+    );
+}
+
+/// `start` refuses a plan with no ranges and changes nothing: the backfill stays Pending with no
+/// plan, so the next plan with ranges is still the first one recorded.
+pub async fn start_refuses_an_empty_plan<S: BackfillStore>(make: impl AsyncFn() -> S) {
+    let store = make().await;
+    let b = store.create(new("s", "a")).await.unwrap();
+    let empty = StartPlan {
+        ranges: Vec::new(),
+        ..two_ranges()
+    };
+    assert!(matches!(
+        store.start(&b.id, Some(5), empty.clone()).await,
+        Err(BackfillError::EmptyPlan(id)) if id == b.id
+    ));
+    assert_eq!(
+        store.get(&b.id).await.unwrap().unwrap(),
+        b,
+        "nothing changed"
+    );
+
+    let first = store.start(&b.id, None, plan()).await.unwrap();
+    assert_eq!(first.ranges.len(), 1);
+    assert_eq!(first.key_source, Some(KeySource::PrimaryKey));
+    // Running with a plan: still refused, and the plan stays.
+    assert!(matches!(
+        store.start(&b.id, Some(9), empty).await,
+        Err(BackfillError::EmptyPlan(_))
+    ));
+    assert_eq!(store.get(&b.id).await.unwrap().unwrap(), first);
 }
 
 /// `record_key` fills the key of a backfill planned without key columns (one planned before key

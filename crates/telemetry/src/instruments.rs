@@ -144,10 +144,14 @@ impl SourceMetrics {
 }
 
 /// Backfill side. Attributes: `source` on all; `table` on `rows`, `chunks`, `evicted`,
-/// `followups` and `estimated_rows`; `source` only on `chunk_bytes`; `outcome` (`emitted`, `abandoned`, `failed`) on `chunks`,
-/// with `reason` (`lingering`, `history_gap`, `schema_mismatch`) on abandoned chunks; `outcome`
-/// (`queued`, `emitted`, `absent`, `requeued`, `gave_up`) on `followups`; `phase` (`select`,
-/// `wait`, `emit`) on `chunk_duration`.
+/// `followups` and `estimated_rows`; `range` (the key range's number) on `rows`, `chunks`,
+/// `evicted`, `followups`, `chunk_duration` and `chunk_bytes` only for a backfill of more than
+/// one range; `source` only on `active`, `ranges_active`, `throttle_limit` and `throttle_state`;
+/// `outcome` (`emitted`, `abandoned`, `failed`) on `chunks`, with `reason` (`lingering`,
+/// `history_gap`, `schema_mismatch`, `key_changed`, `yield_to_ddl`) on abandoned chunks;
+/// `outcome` (`queued`, `emitted`, `absent`, `requeued`, `gave_up`) on `followups`; `phase`
+/// (`select`, `wait`, `emit`) on `chunk_duration`; `signal` on `throttle_events` and
+/// `throttle_signal_unavailable`.
 #[derive(Clone, Debug)]
 pub struct BackfillMetrics {
     /// Rows dispatched (after eviction) and durable.
@@ -165,6 +169,17 @@ pub struct BackfillMetrics {
     pub active: Gauge<i64>,
     /// `pg_class.reltuples` of the table when its backfill started.
     pub estimated_rows: Gauge<i64>,
+    /// Key ranges being read across the reader's backfills.
+    pub ranges_active: Gauge<i64>,
+    /// Chunk reads the throttle allows at once.
+    pub throttle_limit: Gauge<i64>,
+    /// The throttle's state: 0 running, 1 throttled, 2 paused.
+    pub throttle_state: Gauge<i64>,
+    /// Throttle steps that lowered or paused the reads, by the `signal` behind them.
+    pub throttle_events: Counter<u64>,
+    /// Throttle intervals a configured signal could not be read in (hidden by the role's
+    /// privileges), by `signal`.
+    pub throttle_signal_unavailable: Counter<u64>,
 }
 
 impl BackfillMetrics {
@@ -214,6 +229,33 @@ impl BackfillMetrics {
                 .i64_gauge("walle.backfill.estimated_rows")
                 .with_unit("{row}")
                 .with_description("pg_class.reltuples of the table when its backfill started")
+                .build(),
+            ranges_active: meter
+                .i64_gauge("walle.backfill.ranges.active")
+                .with_unit("{range}")
+                .with_description("Key ranges of backfills being read in this reader")
+                .build(),
+            throttle_limit: meter
+                .i64_gauge("walle.backfill.throttle.limit")
+                .with_unit("{read}")
+                .with_description("Backfill chunk reads the throttle allows at once")
+                .build(),
+            throttle_state: meter
+                .i64_gauge("walle.backfill.throttle.state")
+                .with_unit("1")
+                .with_description("Backfill throttle state: 0 running, 1 throttled, 2 paused")
+                .build(),
+            throttle_events: meter
+                .u64_counter("walle.backfill.throttle.events")
+                .with_unit("{event}")
+                .with_description("Backfill throttle steps that lowered or paused the reads")
+                .build(),
+            throttle_signal_unavailable: meter
+                .u64_counter("walle.backfill.throttle.signal_unavailable")
+                .with_unit("{interval}")
+                .with_description(
+                    "Backfill throttle intervals a configured signal could not be read in",
+                )
                 .build(),
         }
     }

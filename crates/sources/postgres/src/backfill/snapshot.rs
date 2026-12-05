@@ -74,6 +74,37 @@ pub(crate) fn widen(xid: u32, reference: u64) -> u64 {
     }
 }
 
+/// What keeps an [`XidHistory`]'s floor where it is, named by the WARN when the cap is hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryHolder<'a> {
+    /// No chunk snapshot was reported recently (or ever) and no chunk is in flight.
+    Unreported,
+    /// A backfill chunk read in flight: its window awaits its snapshot. The history must keep
+    /// every xid from `holds_from` (the window's `opened_floor`) for it.
+    ChunkReading {
+        namespace: &'a str,
+        table: &'a str,
+        holds_from: u64,
+        /// How many windows await their snapshot.
+        reads: usize,
+    },
+    /// A backfill chunk whose read is done, awaiting insertion until the stream reaches its
+    /// insert LSN. `holds_from` is its snapshot's xmin.
+    ChunkInserting {
+        namespace: &'a str,
+        table: &'a str,
+        holds_from: u64,
+        /// How many windows await their snapshot.
+        reads: usize,
+    },
+    /// A reported snapshot's xmin: a source transaction older than that xmin was still running.
+    SnapshotXmin {
+        xmin: u64,
+        /// How many windows await their snapshot.
+        reads: usize,
+    },
+}
+
 /// Dense bitset of dispatched xids, from a floor upward.
 #[derive(Debug)]
 pub(crate) struct XidHistory {
@@ -98,13 +129,14 @@ impl XidHistory {
 
     /// Records a dispatched xid. A no-op below the floor. Past the cap, the
     /// floor advances (dropping whole leading words) so the window stays
-    /// within the cap.
-    pub fn record(&mut self, xid: u64) {
+    /// within the cap, and a WARN (at most once a minute) names what kept the
+    /// floor down: `holder` is asked only then.
+    pub fn record<'a>(&mut self, xid: u64, holder: impl FnOnce() -> HistoryHolder<'a>) {
         if xid < self.floor {
             return;
         }
         if xid - self.floor >= self.cap {
-            self.warn_over_cap(xid);
+            self.warn_over_cap(xid, holder);
             self.raise_floor(xid + 1 - self.cap);
         }
         let idx = ((xid - self.base) / 64) as usize;
@@ -143,7 +175,7 @@ impl XidHistory {
         self.base = new_base;
     }
 
-    fn warn_over_cap(&mut self, xid: u64) {
+    fn warn_over_cap<'a>(&mut self, xid: u64, holder: impl FnOnce() -> HistoryHolder<'a>) {
         let now = Instant::now();
         if self
             .last_warn
@@ -152,13 +184,59 @@ impl XidHistory {
             return;
         }
         self.last_warn = Some(now);
-        tracing::warn!(
-            floor = self.floor,
-            xid,
-            cap = self.cap,
-            "backfill xid history over cap; a long-running source transaction is holding back the backfill history"
-        );
+        let (floor, cap) = (self.floor, self.cap);
+        match holder() {
+            HistoryHolder::ChunkReading {
+                namespace,
+                table,
+                holds_from,
+                reads,
+            } => tracing::warn!(
+                floor,
+                xid,
+                cap,
+                reads,
+                oldest_chunk = %format_args!("{namespace}.{table}"),
+                oldest_chunk_holds_from = holds_from,
+                "backfill xid history over cap; held by backfill chunk reads in flight (the oldest \
+                 read has not finished while the stream moved on); chunks whose snapshot falls \
+                 below the raised floor are redone"
+            ),
+            HistoryHolder::ChunkInserting {
+                namespace,
+                table,
+                holds_from,
+                reads,
+            } => tracing::warn!(
+                floor,
+                xid,
+                cap,
+                reads,
+                oldest_chunk = %format_args!("{namespace}.{table}"),
+                oldest_chunk_holds_from = holds_from,
+                "backfill xid history over cap; held by a backfill chunk awaiting insertion (its \
+                 read is done; the stream has not reached its insert LSN yet); chunks whose \
+                 snapshot falls below the raised floor are redone"
+            ),
+            HistoryHolder::SnapshotXmin { xmin, reads } => tracing::warn!(
+                floor,
+                xid,
+                cap,
+                reads,
+                xmin,
+                "backfill xid history over cap; held by a chunk snapshot's old xmin: a \
+                 long-running source transaction is holding back the backfill history"
+            ),
+            HistoryHolder::Unreported => tracing::warn!(
+                floor,
+                xid,
+                cap,
+                "backfill xid history over cap; no backfill chunk is in flight or has reported a \
+                 snapshot recently, so nothing but the cap bounds it"
+            ),
+        }
     }
+
     pub fn floor(&self) -> u64 {
         self.floor
     }
@@ -228,7 +306,7 @@ mod tests {
             let mut max = floor;
             for (is_record, x) in ops {
                 if is_record {
-                    h.record(x);
+                    h.record(x, || HistoryHolder::Unreported);
                     max = max.max(x);
                     model.insert(x);
                 } else {
@@ -275,8 +353,8 @@ mod tests {
         let mut h = XidHistory::new(1000, 64);
         assert_eq!(h.contains(999), None);
         assert_eq!(h.contains(1000), Some(false));
-        h.record(1003);
-        h.record(999);
+        h.record(1003, || HistoryHolder::Unreported);
+        h.record(999, || HistoryHolder::Unreported);
         assert_eq!(h.contains(1003), Some(true));
         assert_eq!(h.contains(1004), Some(false));
         assert_eq!(h.contains(999), None);
@@ -288,12 +366,12 @@ mod tests {
         assert_eq!(h.floor(), 1003);
 
         let mut h = XidHistory::new(0, 64);
-        h.record(3);
-        h.record(100);
+        h.record(3, || HistoryHolder::Unreported);
+        h.record(100, || HistoryHolder::Unreported);
         assert_eq!(h.contains(3), None);
         assert!(h.floor() > 3 && 100 - h.floor() < 64);
         assert_eq!(h.contains(100), Some(true));
-        h.record(100_000);
+        h.record(100_000, || HistoryHolder::Unreported);
         assert_eq!(h.contains(100), None);
         assert_eq!(h.contains(100_000), Some(true));
         assert!(h.words.len() <= 3);

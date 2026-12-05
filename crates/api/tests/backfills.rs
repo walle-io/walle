@@ -30,7 +30,7 @@ async fn start_creates_one_per_table_201() {
     assert!(items[1].get("filter").is_none(), "{}", reply.body);
     assert_eq!(
         reply.headers["x-walle-redacted"],
-        "filter,gave_up.recent_keys"
+        "filter,gave_up.recent_keys,ranges.lo,ranges.hi"
     );
     assert_eq!(items[1]["pipelines"], serde_json::json!(["audit"]));
     assert!(items[1].get("cursor").is_none(), "{}", reply.body);
@@ -353,7 +353,7 @@ async fn filter_shown_only_with_data_read() {
             redacted.body
         );
         assert_eq!(
-            redacted.headers["x-walle-redacted"], "filter,gave_up.recent_keys",
+            redacted.headers["x-walle-redacted"], "filter,gave_up.recent_keys,ranges.lo,ranges.hi",
             "{path}"
         );
 
@@ -386,7 +386,7 @@ async fn filter_shown_only_with_data_read() {
     assert!(cancelled.body.get("filter").is_none(), "{}", cancelled.body);
     assert_eq!(
         cancelled.headers["x-walle-redacted"],
-        "filter,gave_up.recent_keys"
+        "filter,gave_up.recent_keys,ranges.lo,ranges.hi"
     );
 
     let row = app
@@ -531,8 +531,211 @@ async fn view_shows_gave_up_and_hides_keys_without_data_read() {
         assert_eq!(view["gave_up"], serde_json::json!({"count": 2}), "{path}");
         assert!(!redacted.body.to_string().contains("ada"), "{path}");
         assert_eq!(
-            redacted.headers["x-walle-redacted"], "filter,gave_up.recent_keys",
+            redacted.headers["x-walle-redacted"], "filter,gave_up.recent_keys,ranges.lo,ranges.hi",
             "{path}"
         );
     }
+}
+
+/// A backfill read in two ranges shows each range's progress. The bounds are row data, so they
+/// need `data:read`; the counts do not.
+#[tokio::test]
+async fn view_lists_ranges_and_throttle() {
+    use walle_core::SourceId;
+    use walle_core::backfill::{
+        ChunkDone, FollowUp, KeySource, RangeSpec, StartPlan, ThrottleMode, ThrottleView,
+    };
+
+    let app = app().await;
+    let reply = app
+        .post(
+            OPERATOR,
+            START,
+            r#"{"source":"main","tables":["public.orders"],"parallelism":4}"#,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    assert_eq!(reply.body[0]["parallelism"], 4);
+    // Not planned yet: no ranges, nothing pending.
+    assert_eq!(reply.body[0]["ranges"], serde_json::json!([]));
+    assert_eq!(reply.body[0]["followups"], 0);
+
+    let plan = StartPlan {
+        key_source: KeySource::PrimaryKey,
+        key_columns: vec!["id".into()],
+        ranges: vec![
+            RangeSpec {
+                no: 0,
+                lo: None,
+                hi: Some("1000".into()),
+            },
+            RangeSpec {
+                no: 1,
+                lo: Some("1000".into()),
+                hi: None,
+            },
+        ],
+    };
+    app.backfills.start("bf-1", Some(2000), plan).await.unwrap();
+    let chunk = |cursor: &str, rows, last, requeue: Vec<FollowUp>| ChunkDone {
+        cursor: Some(vec![Some(cursor.into())]),
+        rows,
+        evicted: 1,
+        last,
+        requeue,
+        settled: Vec::new(),
+        gave_up: 0,
+        gave_up_keys: Vec::new(),
+    };
+    let follow = |key: &str| FollowUp {
+        key: vec![Some(key.into())],
+        attempts: 1,
+    };
+    app.backfills
+        .chunk_done("bf-1", 0, chunk("999", 900, true, vec![follow("17")]))
+        .await
+        .unwrap();
+    app.backfills
+        .chunk_done(
+            "bf-1",
+            1,
+            chunk("1500", 500, false, vec![follow("1200"), follow("1300")]),
+        )
+        .await
+        .unwrap();
+
+    let shown = app.get(DATA_VIEWER, "/api/v1/backfills/bf-1").await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+    assert!(shown.headers.get("x-walle-redacted").is_none());
+    assert_eq!(shown.body["parallelism"], 4);
+    assert_eq!(shown.body["followups"], 3);
+    assert_eq!(
+        shown.body["ranges"],
+        serde_json::json!([
+            {"no": 0, "lo": null, "hi": "1000", "exhausted": true, "rows": 900, "chunks": 1,
+             "evicted": 1, "followups": 1, "gave_up": 0},
+            {"no": 1, "lo": "1000", "hi": null, "exhausted": false, "rows": 500, "chunks": 1,
+             "evicted": 1, "followups": 2, "gave_up": 0},
+        ])
+    );
+
+    // Without data:read the bounds are left out and named; the counts stay.
+    let redacted = app.get(VIEWER, "/api/v1/backfills/bf-1").await;
+    assert_eq!(
+        redacted.headers["x-walle-redacted"],
+        "filter,gave_up.recent_keys,ranges.lo,ranges.hi"
+    );
+    let ranges = redacted.body["ranges"].as_array().unwrap();
+    assert_eq!(ranges.len(), 2);
+    for range in ranges {
+        assert!(
+            range.get("lo").is_none() && range.get("hi").is_none(),
+            "{range}"
+        );
+    }
+    assert_eq!(ranges[1]["followups"], 2);
+    assert_eq!(ranges[1]["rows"], 500);
+    assert!(
+        !redacted.body.to_string().contains("1000"),
+        "{}",
+        redacted.body
+    );
+    assert_eq!(redacted.body["followups"], 3);
+
+    // The source shows its throttle once the reader recorded one; null before.
+    let before = app.get(VIEWER, "/api/v1/sources/main").await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+    assert!(
+        before.body["backfill_throttle"].is_null(),
+        "{}",
+        before.body
+    );
+    app.backfills
+        .record_throttle(
+            &SourceId::from("main"),
+            &ThrottleView {
+                state: ThrottleMode::Throttled,
+                reasons: vec!["slot_lag".into()],
+                limit: 2,
+                max: 4,
+                updated_at: 0,
+            },
+        )
+        .await
+        .unwrap();
+    for path in ["/api/v1/sources/main", "/api/v1/sources"] {
+        let reply = app.get(VIEWER, path).await;
+        let source = if reply.body.is_array() {
+            reply
+                .body
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"] == "main")
+                .unwrap()
+                .clone()
+        } else {
+            reply.body.clone()
+        };
+        let throttle = &source["backfill_throttle"];
+        assert_eq!(throttle["state"], "throttled", "{path}: {source}");
+        assert_eq!(throttle["reasons"], serde_json::json!(["slot_lag"]));
+        assert_eq!(
+            (throttle["limit"].as_u64(), throttle["max"].as_u64()),
+            (Some(2), Some(4))
+        );
+        assert!(throttle["updated_at"].as_str().unwrap().ends_with('Z'));
+    }
+    // Another source has none.
+    let other = app.get(VIEWER, "/api/v1/sources/other").await;
+    assert!(other.body["backfill_throttle"].is_null(), "{}", other.body);
+}
+
+#[tokio::test]
+async fn start_with_parallelism_validates_bounds() {
+    let app = app().await;
+    for bad in [0, 65] {
+        let body = format!(r#"{{"source":"main","tables":["public.t"],"parallelism":{bad}}}"#);
+        let reply = app.post(OPERATOR, START, &body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{bad}: {}",
+            reply.body
+        );
+        assert!(
+            reply.body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("parallelism"),
+            "{bad}: {}",
+            reply.body
+        );
+    }
+    assert!(app.backfills.list(None, &[]).await.unwrap().is_empty());
+
+    // The bounds themselves are accepted, and recorded for the reader.
+    for ok in [1, 64] {
+        let body = format!(r#"{{"source":"main","tables":["public.t{ok}"],"parallelism":{ok}}}"#);
+        let reply = app.post(OPERATOR, START, &body).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{ok}: {}", reply.body);
+        assert_eq!(reply.body[0]["parallelism"], ok);
+    }
+    let stored = app.backfills.get("bf-2").await.unwrap().unwrap();
+    assert_eq!(stored.parallelism, Some(64));
+
+    // Absent: the source's default applies when the reader plans the table.
+    let reply = app
+        .post(
+            OPERATOR,
+            START,
+            r#"{"source":"main","tables":["public.u"]}"#,
+        )
+        .await;
+    assert!(reply.body[0]["parallelism"].is_null(), "{}", reply.body);
+
+    // The audit row records the request's parallelism.
+    let rows = app.audit_rows().await;
+    let row = rows.iter().find(|r| r.params["parallelism"] == 64).unwrap();
+    assert_eq!(row.action, "start_backfill");
 }

@@ -1,15 +1,19 @@
 //! `BackfillStore` on Postgres, in schema `walle` of walle's system DB (tables `walle.backfills`
-//! `walle.backfill_ranges` and `walle.initial_snapshots`, sequence `walle.backfill_ids`,
-//! migrations `0008_backfills.sql` and `0018_backfill_ranges.sql`).
+//! `walle.backfill_ranges`, `walle.initial_snapshots` and `walle.backfill_throttle`, sequence
+//! `walle.backfill_ids`, migrations `0008_backfills.sql`, `0018_backfill_ranges.sql` and
+//! `0019_backfill_throttle.sql`).
 //!
 //! Every transition is one `UPDATE … WHERE state = ANY(allowed) RETURNING`, so a transition and a
 //! competing one (a `cancel` against a `chunk_done`) are serialised by the row lock and exactly
 //! one wins; the loser re-tests its `WHERE` against the committed row. When the `UPDATE` matches
 //! nothing, a follow-up `SELECT` tells a missing backfill from a refused transition.
 //! `create_initial` is one transaction: the marker insert (`ON CONFLICT DO NOTHING`) decides, and
-//! two concurrent callers of one key serialise on the marker row. `start` and `chunk_done` (and
-//! `restart_ranges`) are transactions that lock the backfill row first, so they serialise with
-//! each other and with `cancel`.
+//! two concurrent callers of one key serialise on the marker row. `start` and `chunk_done` are
+//! transactions that lock the backfill row first, so they serialise with each other and with
+//! `cancel`.
+//!
+//! `walle.backfill_ranges.filenode` (migration 0018) is unused: it was for page-range backfills
+//! of tables without a key, which were dropped before release. It stays NULL.
 //!
 //! Timestamps are read from the process clock (unix microseconds), never from the database.
 
@@ -23,7 +27,8 @@ use sqlx::{Connection, PgExecutor, Row};
 use walle_core::SourceId;
 use walle_core::backfill::{
     Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, FollowUp, KeySource,
-    NewBackfill, RangeSpec, RangeState, StartPlan, push_gave_up_keys, single_range_cursor,
+    NewBackfill, RangeSpec, RangeState, StartPlan, ThrottleMode, ThrottleView, push_gave_up_keys,
+    single_range_cursor,
 };
 use walle_core::log::WriterLease;
 
@@ -43,7 +48,7 @@ macro_rules! columns {
 macro_rules! range_columns {
     () => {
         "backfill_id, range_no, lo, hi, cursor, exhausted, followups, rows, chunks, evicted, \
-         gave_up, filenode"
+         gave_up"
     };
 }
 
@@ -199,7 +204,6 @@ fn range_row(row: &PgRow) -> Result<(String, RangeState), BackfillError> {
     let no: i32 = row.try_get("range_no").map_err(backend)?;
     let cursor: Option<Json<Vec<Option<String>>>> = row.try_get("cursor").map_err(backend)?;
     let followups: Json<Vec<FollowUp>> = row.try_get("followups").map_err(backend)?;
-    let filenode: Option<i64> = row.try_get("filenode").map_err(backend)?;
     Ok((
         row.try_get("backfill_id").map_err(backend)?,
         RangeState {
@@ -215,7 +219,6 @@ fn range_row(row: &PgRow) -> Result<(String, RangeState), BackfillError> {
             chunks: count("chunks")?,
             evicted: count("evicted")?,
             gave_up: count("gave_up")?,
-            filenode: filenode.map(|n| u64::try_from(n).unwrap_or(0)),
         },
     ))
 }
@@ -375,6 +378,9 @@ impl BackfillStore for PgBackfills {
         estimated_rows: Option<u64>,
         plan: StartPlan,
     ) -> Result<Backfill, BackfillError> {
+        if plan.ranges.is_empty() {
+            return Err(BackfillError::EmptyPlan(id.to_owned()));
+        }
         let mut tx = self.pool.begin().await.map_err(backend)?;
         // The row lock serialises concurrent starts: the first writer's plan is the only one
         // that finds no ranges.
@@ -406,14 +412,13 @@ impl BackfillStore for PgBackfills {
         if !has_ranges {
             for range in &plan.ranges {
                 sqlx::query(
-                    "INSERT INTO walle.backfill_ranges (backfill_id, range_no, lo, hi, filenode) \
-                     VALUES ($1, $2, $3, $4, $5)",
+                    "INSERT INTO walle.backfill_ranges (backfill_id, range_no, lo, hi) \
+                     VALUES ($1, $2, $3, $4)",
                 )
                 .bind(id)
                 .bind(i32::try_from(range.no).map_err(backend)?)
                 .bind(&range.lo)
                 .bind(&range.hi)
-                .bind(plan.filenode.map(clamp))
                 .execute(&mut *tx)
                 .await
                 .map_err(backend)?;
@@ -536,42 +541,6 @@ impl BackfillStore for PgBackfills {
         let updated = with_range(&mut *tx, &row).await?;
         tx.commit().await.map_err(backend)?;
         Ok(updated)
-    }
-
-    async fn restart_ranges(
-        &self,
-        id: &str,
-        filenode: Option<u64>,
-    ) -> Result<Backfill, BackfillError> {
-        let mut tx = self.pool.begin().await.map_err(backend)?;
-        let row = sqlx::query(concat!(
-            "UPDATE walle.backfills SET updated_at = $2 \
-             WHERE id = $1 AND state = ANY(ARRAY['pending', 'running']) \
-             RETURNING ",
-            columns!()
-        ))
-        .bind(id)
-        .bind(now())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(backend)?;
-        let Some(row) = row else {
-            drop(tx);
-            return Err(self.refused(id, BackfillState::Running).await);
-        };
-        sqlx::query(
-            "UPDATE walle.backfill_ranges \
-             SET cursor = NULL, exhausted = false, followups = '[]', filenode = $2 \
-             WHERE backfill_id = $1",
-        )
-        .bind(id)
-        .bind(filenode.map(clamp))
-        .execute(&mut *tx)
-        .await
-        .map_err(backend)?;
-        let restarted = with_range(&mut *tx, &row).await?;
-        tx.commit().await.map_err(backend)?;
-        Ok(restarted)
     }
 
     async fn record_key(
@@ -706,5 +675,59 @@ impl BackfillStore for PgBackfills {
             Some(row) => with_range(&self.pool, &row).await,
             None => Err(self.refused(id, BackfillState::Cancelled).await),
         }
+    }
+
+    async fn record_throttle(
+        &self,
+        source: &SourceId,
+        view: &ThrottleView,
+    ) -> Result<(), BackfillError> {
+        // The `WHERE` leaves an unchanged row (and its `updated_at`) alone.
+        sqlx::query(
+            "INSERT INTO walle.backfill_throttle AS t \
+                 (source_id, state, reasons, \"limit\", max, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (source_id) DO UPDATE \
+             SET state = excluded.state, reasons = excluded.reasons, \
+                 \"limit\" = excluded.\"limit\", max = excluded.max, \
+                 updated_at = excluded.updated_at \
+             WHERE (t.state, t.reasons, t.\"limit\", t.max) \
+                   IS DISTINCT FROM \
+                   (excluded.state, excluded.reasons, excluded.\"limit\", excluded.max)",
+        )
+        .bind(&source.0)
+        .bind(view.state.as_str())
+        .bind(&view.reasons)
+        .bind(clamp_u32(view.limit))
+        .bind(clamp_u32(view.max))
+        .bind(now())
+        .execute(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(())
+    }
+
+    async fn throttle(&self, source: &SourceId) -> Result<Option<ThrottleView>, BackfillError> {
+        let row: Option<(String, Vec<String>, i32, i32, i64)> = sqlx::query_as(
+            "SELECT state, reasons, \"limit\", max, updated_at FROM walle.backfill_throttle \
+             WHERE source_id = $1",
+        )
+        .bind(&source.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(backend)?;
+        row.map(|(state, reasons, limit, max, updated_at)| {
+            let state = ThrottleMode::parse(&state).ok_or_else(|| {
+                BackfillError::Backend(format!("unknown throttle state {state:?}").into())
+            })?;
+            Ok(ThrottleView {
+                state,
+                reasons,
+                limit: u32::try_from(limit).unwrap_or(0),
+                max: u32::try_from(max).unwrap_or(0),
+                updated_at,
+            })
+        })
+        .transpose()
     }
 }

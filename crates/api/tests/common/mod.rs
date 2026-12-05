@@ -305,13 +305,6 @@ impl BackfillStore for FailingCreate {
     ) -> Result<Backfill, BackfillError> {
         self.inner.chunk_done(id, range, d).await
     }
-    async fn restart_ranges(
-        &self,
-        id: &str,
-        filenode: Option<u64>,
-    ) -> Result<Backfill, BackfillError> {
-        self.inner.restart_ranges(id, filenode).await
-    }
     async fn record_key(
         &self,
         id: &str,
@@ -334,6 +327,19 @@ impl BackfillStore for FailingCreate {
     async fn cancel(&self, id: &str) -> Result<Backfill, BackfillError> {
         self.inner.cancel(id).await
     }
+    async fn record_throttle(
+        &self,
+        source: &SourceId,
+        view: &walle_core::backfill::ThrottleView,
+    ) -> Result<(), BackfillError> {
+        self.inner.record_throttle(source, view).await
+    }
+    async fn throttle(
+        &self,
+        source: &SourceId,
+    ) -> Result<Option<walle_core::backfill::ThrottleView>, BackfillError> {
+        self.inner.throttle(source).await
+    }
 }
 
 /// The plan the manager records: one range over the whole table.
@@ -346,6 +352,5 @@ pub fn one_range() -> StartPlan {
             lo: None,
             hi: None,
         }],
-        filenode: None,
     }
 }

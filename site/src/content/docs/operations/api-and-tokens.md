@@ -223,15 +223,17 @@ behind a separate permission, `data:read`, that no role implies, admin included:
 token (`permissions: ["data:read"]`, or `walle token create --data-read`) or per group
 (`group_permissions`). Row data means DLQ `change` payloads, group keys (they come from primary
 keys, which can be emails), the full `last_error` text (sink errors can quote row values),
-backfill `filter`s (SQL that can quote row values) and the live tail.
+backfill `filter`s (SQL that can quote row values), the keys a backfill gave up on and the bounds of
+its key ranges (key values), and the live tail.
 
 Without `data:read`, DLQ reads leave out `last_error`, `key` and `change` and name the fields left
 out in the `x-walle-redacted` response header (`last_error,key,change`; `key` for tombstones).
 `error_kind` (`retryable`, `fatal`, `transform`, or `unknown` for entries that never failed or
 predate this release) and `error_status` (the sink's status, such as the webhook's HTTP status)
-are always shown, so a viewer can still triage. Backfill responses leave out `filter` and the given-up keys
-(`gave_up.recent_keys`, row data; the count stays) the same way
-(`x-walle-redacted: filter,gave_up.recent_keys`); the audit log, which only admins read, keeps it. `GET /api/v1/me` shows the caller's role and
+are always shown, so a viewer can still triage. Backfill responses leave out `filter`, the given-up keys
+(`gave_up.recent_keys`) and the bounds of each key range (`ranges[].lo`, `ranges[].hi`), which are
+row data (the counts stay), the same way
+(`x-walle-redacted: filter,gave_up.recent_keys,ranges.lo,ranges.hi`); the audit log, which only admins read, keeps it. `GET /api/v1/me` shows the caller's role and
 permissions.
 
 ## Endpoints
@@ -256,8 +258,8 @@ Each operation's parameters and responses are in the [API reference](/walle/refe
 | `POST /pipelines/{pipeline}/dlq/skip`          | O                  | `{"ids": [12]}`                                                                                                                                                 |
 | `POST /pipelines/{pipeline}/dlq/discard`       | O                  | `{"ids": [...]}`, `{"all_dead": true}` or `{"all": true, "confirm": true}`                                                                                      |
 | `POST /pipelines/{pipeline}/pause`, `…/resume` | O                  | `{"reason": "..."}` (optional), see below                                                                                                                       |
-| `GET /backfills`, `GET /backfills/{id}`        | V (D for `filter`) | backfills, filtered by `source` and `state`                                                                                                                     |
-| `POST /backfills`                              | O                  | `{"source": "main", "tables": ["public.orders"], "filter": "...", "pipelines": [...]}`; `201` with one backfill per table                                       |
+| `GET /backfills`, `GET /backfills/{id}`        | V (D for row data) | backfills, filtered by `source` and `state`                                                                                                                     |
+| `POST /backfills`                              | O                  | `{"source": "main", "tables": ["public.orders"], "filter": "...", "pipelines": [...], "parallelism": 4}`; `201` with one backfill per table                     |
 | `POST /backfills/{id}/cancel`                  | O                  | cancel a pending or running backfill                                                                                                                            |
 | `GET /pipelines/{pipeline}/tail`               | V + D              | the live tail (Server-Sent Events), see below                                                                                                                   |
 | `GET /audit`                                   | A                  | the audit log, see below                                                                                                                                        |

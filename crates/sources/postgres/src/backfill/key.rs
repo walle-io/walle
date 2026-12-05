@@ -118,7 +118,10 @@ pub(crate) async fn read_catalog_indexes(
 }
 
 /// The key of `catalog`: `declared` when given (or [`ChunkError::NoKey`] naming why that is not a
-/// key), else the primary key, else the replica identity index, else [`ChunkError::NoKey`].
+/// key), else the primary key, else the replica identity index, else [`ChunkError::NoKey`]. A
+/// `REPLICA IDENTITY FULL` table without any of them is refused too: its rows have no key but the
+/// whole row, so identical rows share one and a change to one copy would evict every copy from a
+/// chunk, losing the survivors (page-range reads were tried and dropped for this, D14).
 pub(crate) fn resolve_key(
     catalog: &CatalogTable,
     indexes: &[CatalogIndex],
@@ -169,7 +172,8 @@ pub(crate) fn resolve_key(
     }
     Err(ChunkError::NoKey(format!(
         "table {table} has no primary key or replica identity index; declare a unique key with \
-         --key <columns> (a unique index over NOT NULL columns)"
+         --key <columns> (a unique index over NOT NULL columns), or set one with ALTER TABLE \
+         {table} REPLICA IDENTITY USING INDEX <index> (walle never alters the source)"
     )))
 }
 
@@ -383,7 +387,6 @@ fn describe(source: KeySource) -> &'static str {
         KeySource::PrimaryKey => "primary key",
         KeySource::ReplicaIdentity => "replica identity index",
         KeySource::Declared => "declared key",
-        KeySource::Ctid => "ctid",
     }
 }
 
@@ -657,7 +660,8 @@ mod tests {
         assert_eq!(
             message,
             "table s.t has no primary key or replica identity index; declare a unique key with \
-             --key <columns> (a unique index over NOT NULL columns)"
+             --key <columns> (a unique index over NOT NULL columns), or set one with ALTER TABLE \
+             s.t REPLICA IDENTITY USING INDEX <index> (walle never alters the source)"
         );
         // A replica identity index that is not usable (here: over a nullable column) is no key.
         let identity = CatalogIndex {

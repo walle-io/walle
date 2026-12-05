@@ -144,6 +144,11 @@ See [Postgres](/walle/sources/postgres/).
   are lost until walle restarts; restart walle before writing to the new table.
 - **A publication must not include walle's own tables** (schemas `walle` and `etl`); walle refuses
   to start if it does, e.g. `FOR ALL TABLES` when the system DB is the source DB.
+- **Identical rows of a table without a unique key are one key.** Under `REPLICA IDENTITY FULL`
+  without a primary key, a change keys by the whole row, so a delete (or update) of one of several
+  identical rows reaches a sink keyed by the row as a change of that whole key: the sink cannot
+  tell the copies apart. This predates backfills (which refuse such tables); give the table a
+  unique key if the copies matter.
 - **TRUNCATE is not ordered with row changes on other partitions.** Order holds per primary key;
   a TRUNCATE has no key, lands in one partition for its table, and may arrive before or after
   earlier row changes of that table that live in other partitions.
@@ -208,7 +213,10 @@ own, so DDL run while walle is stopped always leaves something pending.
   index, or a key declared with `--key`. A declared key must be the columns, in order, of a unique
   btree index that is valid, not partial, not on expressions and not deferrable, over `NOT NULL`
   columns (a `UNIQUE` constraint's index qualifies); a nullable column, a partial index or a
-  column list in another order is refused. A table with none of these cannot be backfilled; its backfill fails, naming `--key`.
+  column list in another order is refused. A table with none of these cannot be backfilled; its backfill fails, naming `--key`
+  and `REPLICA IDENTITY USING INDEX`. That includes a `REPLICA IDENTITY FULL` table without a unique key: its rows have
+  no key but the whole row, so identical rows would share one and a change to one copy would drop the others from a
+  chunk. The initial snapshot ends such a table's backfill `failed` the same way.
   See [Tables without a primary key](/walle/operations/backfills/#tables-without-a-primary-key).
 - _Tables whose changes carry no key cannot be backfilled._ With `REPLICA IDENTITY NOTHING`,
   `REPLICA IDENTITY DEFAULT` without a primary key, or `REPLICA IDENTITY USING INDEX` on a dropped
@@ -218,7 +226,7 @@ own, so DDL run while walle is stopped always leaves something pending.
   check, a primary-key table with `REPLICA IDENTITY NOTHING` could lose backfilled rows that way.
 - _A publication column list must keep the replica identity._ Postgres 15+ accepts a column list
   without the replica identity's columns on a publication that publishes only inserts. A backfill
-  of such a table fails at once (and `initial_snapshot` skips it), naming the columns left out: its
+  of such a table fails at once (so does its `initial_snapshot` backfill), naming the columns left out: its
   changes would key by the identity columns that remain (none, or not unique), and one insert
   would evict every chunk row sharing them. Under `REPLICA IDENTITY FULL` the list must keep the
   backfill's key. Add the columns to the column list or change `REPLICA IDENTITY`; walle never
@@ -231,7 +239,8 @@ own, so DDL run while walle is stopped always leaves something pending.
   restarted, the chunk was abandoned or its append failed) its rows are sent again from the
   last durable cursor, carrying the same state or a newer one.
 - _Unchanged TOAST values._ As for streaming, an update that leaves a TOASTed column unchanged
-  carries NULL for it (and leaves it out of `changed`). A sink that replaces whole rows
+  carries NULL for it (and leaves it out of `changed`), except under `REPLICA IDENTITY FULL`, where
+  etl fills it from the old row. A sink that replaces whole rows
   overwrites the value a backfill copied; merge by `changed` instead.
 - _A given-up key lacks its unchanged TOAST columns._ A row whose key changed in the stream
   while its chunk waited is dropped from the chunk (`evicted`). If the change was an update that
@@ -269,6 +278,24 @@ own, so DDL run while walle is stopped always leaves something pending.
   `walle.backfill.chunks{outcome="abandoned",reason="history_gap"}` growing while
   `walle.backfill.rows` stands still, and look for them in `pg_prepared_xacts` and in
   `pg_stat_activity` (`state = 'idle in transaction'`, `backend_xid` set).
+- _Key ranges come from statistics._ `parallelism` above 1 splits a table by the histogram in
+  `pg_stats`; a table never analyzed is read in one range, and stale statistics give unbalanced
+  ranges (never a missed or repeated row). The ranges of a table decode in one task, so the speedup
+  is bounded by the source and the reader's CPU, not only by `parallelism`. A partitioned table
+  published through its root is read in one range. See
+  [Key ranges](/walle/operations/backfills/#key-ranges).
+- _Throttling needs `pg_monitor` for some signals._ `active_backends`, `query_age` and
+  `replay_lag` read other roles' sessions and the standbys, so without `pg_monitor` they are
+  unavailable (a WARN names them once). Slot lag, lock waiters and the log backlog work with the
+  replication role alone. The throttle reduces load; it cannot guarantee a latency. See
+  [Throttling](/walle/operations/backfills/#throttling).
+- _Yielding to DDL cancels only walle's own read._ A session waiting on a lock held by something
+  else, such as a long application transaction, is not helped. Where the server rejects
+  `client_connection_check_interval`, a yielded read ends only at its next write or at its
+  `statement_timeout`.
+- _Chunk reads that wait pin the history._ While parallel chunk reads wait for the stream, walle
+  keeps the xids it needs to place them. A WARN (once a minute) names the holder when that history
+  reaches its cap: a long-running source transaction, or chunk reads in flight.
 - _Only the source's reader copies._ Backfills run in the process that has the `reader` role
   for their source; `walle backfill start` only records the request. Without a running reader
   a backfill stays pending.
@@ -276,11 +303,10 @@ own, so DDL run while walle is stopped always leaves something pending.
   backfill writes into the log. When readers and workers run as separate processes, upgrade
   every worker before any reader, or at least before starting a backfill or enabling
   `initial_snapshot`.
-- _The initial snapshot skips tables without a primary key or replica identity index._ It
-  cannot know which unique key to declare, so `initial_snapshot: true` creates no backfill for
-  them (nor for tables whose changes carry no key, or whose publication column list leaves out
-  their replica identity), and the reader logs one warning naming them.
-  Copy them with `walle backfill start --key`.
+- _The initial snapshot fails tables without a primary key or replica identity index._ It
+  cannot know which unique key to declare, so their backfills (and those of tables whose changes
+  carry no key, or whose publication column list leaves out their replica identity) end `failed`
+  with the reason, and copy nothing. Copy them with `walle backfill start --key`.
 - _One row is read whole._ A chunk stops after the row that reaches `backfill.chunk_bytes`, so a
   single row larger than that (a value of hundreds of megabytes) is still held in memory whole,
   several times while it is encoded for the log.

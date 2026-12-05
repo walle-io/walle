@@ -49,7 +49,14 @@ pub struct StartRequest {
     /// Key columns to read the tables in, in order (checked by the reader); `None` resolves the
     /// primary key, else the replica identity index.
     pub key: Option<Vec<String>>,
+    /// Key ranges to read each table in at once, 1 to [`MAX_PARALLELISM`]; `None` is the source's
+    /// `backfill.parallelism`. A value above the source's `backfill.max_connections` is accepted:
+    /// reads are capped by the source's connection permits, so the extra ranges wait their turn.
+    pub parallelism: Option<u32>,
 }
+
+/// The most key ranges one backfill may read at once.
+pub const MAX_PARALLELISM: u32 = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpError {
@@ -65,6 +72,8 @@ pub enum OpError {
     NoTables,
     #[error("key: {0}")]
     BadKey(String),
+    #[error("parallelism: {0} is not between 1 and {MAX_PARALLELISM}")]
+    BadParallelism(u32),
 }
 
 /// A store failure while creating the backfills of a start. Those before it exist: `create` is
@@ -108,6 +117,11 @@ pub fn plan_start(sources: &[SourceInfo], req: &StartRequest) -> Result<Vec<NewB
     if let Some(key) = &req.key {
         check_key(key)?;
     }
+    if let Some(n) = req.parallelism
+        && !(1..=MAX_PARALLELISM).contains(&n)
+    {
+        return Err(OpError::BadParallelism(n));
+    }
     let pipelines = (!req.pipelines.is_empty()).then(|| req.pipelines.clone());
     Ok(parsed
         .into_iter()
@@ -119,7 +133,7 @@ pub fn plan_start(sources: &[SourceInfo], req: &StartRequest) -> Result<Vec<NewB
             pipelines: pipelines.clone(),
             initial: None,
             key: req.key.clone(),
-            parallelism: None,
+            parallelism: req.parallelism,
         })
         .collect())
 }

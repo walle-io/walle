@@ -5,7 +5,8 @@
 //! A backfill's `filter` is SQL that can hold row values (`email = '…'`), so it is shown only with
 //! `read_backfill_data` (`data:read`); without it, it is left out and the `x-walle-redacted`
 //! header names it. The audit log, which only admins read, keeps it. So are the given-up keys
-//! (`gave_up.recent_keys`), which are row data; their count stays visible.
+//! (`gave_up.recent_keys`) and the bounds of each key range (`ranges[].lo`, `ranges[].hi`), which
+//! are row data; their counts stay visible.
 
 use axum::Json;
 use axum::extract::{Path, RawQuery};
@@ -14,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use walle_core::SourceId;
-use walle_core::backfill::{Backfill, BackfillError, BackfillState, KeySource};
+use walle_core::backfill::{Backfill, BackfillError, BackfillState, KeySource, RangeState};
 
 use crate::authz::{Action, Resource};
 use crate::context::ApiContext;
@@ -24,7 +25,7 @@ use crate::routes::audit::rfc3339;
 use crate::routes::dlq::X_WALLE_REDACTED;
 
 /// The fields a backfill loses without `data:read`, as the `x-walle-redacted` header names them.
-const REDACTED: &str = "filter,gave_up.recent_keys";
+const REDACTED: &str = "filter,gave_up.recent_keys,ranges.lo,ranges.hi";
 
 /// Where a backfill is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
@@ -66,8 +67,6 @@ pub enum KeySourceDto {
     ReplicaIdentity,
     /// The unique key the operator declared (`key`).
     Declared,
-    /// The physical row position, for a table with no key at all.
-    Ctid,
 }
 
 impl From<KeySource> for KeySourceDto {
@@ -76,7 +75,6 @@ impl From<KeySource> for KeySourceDto {
             KeySource::PrimaryKey => Self::PrimaryKey,
             KeySource::ReplicaIdentity => Self::ReplicaIdentity,
             KeySource::Declared => Self::Declared,
-            KeySource::Ctid => Self::Ctid,
         }
     }
 }
@@ -104,6 +102,49 @@ pub struct GaveUpView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Vec<Vec<Option<String>>>>)]
     pub recent_keys: Option<Vec<Vec<Option<String>>>>,
+}
+
+/// One key range of a backfill: the rows whose first key column is in `lo..hi`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RangeView {
+    /// The range's number, from 0, in key order.
+    pub no: u32,
+    /// The first key column's lower bound, inclusive, as text; `null` for no lower bound. Bounds
+    /// are row data: only with `data:read`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub lo: Option<Option<String>>,
+    /// The upper bound, exclusive; `null` for no upper bound. Only with `data:read`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub hi: Option<Option<String>>,
+    /// The range's scan reached its end (follow-ups may still be pending).
+    pub exhausted: bool,
+    /// Rows copied from the range so far.
+    pub rows: u64,
+    pub chunks: u64,
+    /// Rows of the range dropped because a pipeline's filter or table selection excluded them.
+    pub evicted: u64,
+    /// Keys of the range waiting to be read again.
+    pub followups: u64,
+    /// Keys of the range given up on.
+    pub gave_up: u64,
+}
+
+impl RangeView {
+    fn new(r: RangeState, data: bool) -> Self {
+        Self {
+            no: r.spec.no,
+            lo: data.then_some(r.spec.lo),
+            hi: data.then_some(r.spec.hi),
+            exhausted: r.exhausted,
+            rows: r.rows,
+            chunks: r.chunks,
+            evicted: r.evicted,
+            followups: r.followups.len() as u64,
+            gave_up: r.gave_up,
+        }
+    }
 }
 
 /// One table backfill. The resume cursor, which holds key values, is not shown.
@@ -141,6 +182,15 @@ pub struct BackfillView {
     pub chunks: u64,
     /// Rows dropped because a pipeline's filter or table selection excluded them.
     pub evicted: u64,
+    /// How many key ranges are read at once (1 to 64) as the start asked; `null` for the
+    /// source's `backfill.parallelism`.
+    #[schema(required = true)]
+    pub parallelism: Option<u32>,
+    /// The key ranges the table is read in, in order, with their own progress; empty until the
+    /// reader planned the table. One range for a table read as a whole.
+    pub ranges: Vec<RangeView>,
+    /// Keys waiting to be read again, over all ranges.
+    pub followups: u64,
     /// The follow-up keys given up on; the backfill still completes.
     pub gave_up: GaveUpView,
     /// The planner's row estimate, once the reader started; `null` before.
@@ -159,7 +209,8 @@ pub struct BackfillView {
 }
 
 impl BackfillView {
-    /// The view of `b`; its `filter` and given-up keys only when `data` (the caller has `data:read`).
+    /// The view of `b`; its `filter`, given-up keys and range bounds only when `data` (the caller
+    /// has `data:read`).
     fn new(b: Backfill, data: bool) -> Self {
         Self {
             id: b.id,
@@ -176,6 +227,13 @@ impl BackfillView {
             rows: b.rows,
             chunks: b.chunks,
             evicted: b.evicted,
+            parallelism: b.parallelism,
+            followups: b.ranges.iter().map(|r| r.followups.len() as u64).sum(),
+            ranges: b
+                .ranges
+                .into_iter()
+                .map(|r| RangeView::new(r, data))
+                .collect(),
             gave_up: GaveUpView {
                 count: b.gave_up,
                 recent_keys: data.then_some(b.gave_up_keys),
@@ -241,6 +299,11 @@ pub struct StartBackfillRequest {
     /// (checked by the reader). Absent: the primary key, else the replica identity index.
     #[serde(default)]
     pub key: Option<Vec<String>>,
+    /// Key ranges to read each table in at once, 1 to 64. Absent: the source's
+    /// `backfill.parallelism`. A value above the source's `backfill.max_connections` is accepted:
+    /// reads are capped by the source's connection permits, so the extra ranges wait for one.
+    #[serde(default)]
+    pub parallelism: Option<u32>,
 }
 
 fn store_unavailable(error: &BackfillError) -> ApiError {
@@ -257,7 +320,7 @@ fn backfill_error(error: BackfillError) -> ApiError {
         BackfillError::InvalidTransition { .. } | BackfillError::Fenced { .. } => {
             ApiError::Conflict(error.to_string())
         }
-        BackfillError::Backend(_) => store_unavailable(&error),
+        BackfillError::Backend(_) | BackfillError::EmptyPlan(_) => store_unavailable(&error),
     }
 }
 
@@ -271,7 +334,8 @@ fn op_error(error: OpError) -> ApiError {
         | OpError::BadTable(_)
         | OpError::DuplicateTable(_)
         | OpError::NoTables
-        | OpError::BadKey(_) => ApiError::BadRequest(error.to_string()),
+        | OpError::BadKey(_)
+        | OpError::BadParallelism(_) => ApiError::BadRequest(error.to_string()),
     }
 }
 
@@ -298,7 +362,7 @@ fn start_error(failed: StartError) -> ApiError {
     params(BackfillQuery),
     responses(
         (status = 200, description = "The backfills, in id order", body = [BackfillView],
-         headers(("x-walle-redacted" = String, description = "Without data:read: `filter,gave_up.recent_keys`, the fields left out"))),
+         headers(("x-walle-redacted" = String, description = "Without data:read: `filter,gave_up.recent_keys,ranges.lo,ranges.hi`, the fields left out"))),
         (status = 400, description = "A query parameter is not valid", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 404, description = "No source has the id in `source`", body = crate::error::Problem, content_type = "application/problem+json"),
         ProblemResponses,
@@ -360,7 +424,7 @@ pub async fn list(context: ApiContext, RawQuery(query): RawQuery) -> Result<Resp
     params(("id" = String, Path, description = "The backfill id, `bf-<n>`")),
     responses(
         (status = 200, description = "The backfill", body = BackfillView,
-         headers(("x-walle-redacted" = String, description = "Without data:read: `filter,gave_up.recent_keys`, the fields left out"))),
+         headers(("x-walle-redacted" = String, description = "Without data:read: `filter,gave_up.recent_keys,ranges.lo,ranges.hi`, the fields left out"))),
         (status = 404, description = "No backfill has this id", body = crate::error::Problem, content_type = "application/problem+json"),
         ProblemResponses,
     ),
@@ -395,8 +459,8 @@ pub async fn get(context: ApiContext, Path(id): Path<String>) -> Result<Response
     request_body = StartBackfillRequest,
     responses(
         (status = 201, description = "The backfills created, one per table, in request order", body = [BackfillView],
-         headers(("x-walle-redacted" = String, description = "Without data:read: `filter,gave_up.recent_keys`, the fields left out"))),
-        (status = 400, description = "No table, a table that is not `schema.table` or is given twice, a pipeline that does not read the source, or a `key` with no column, an empty one or one given twice", body = crate::error::Problem, content_type = "application/problem+json"),
+         headers(("x-walle-redacted" = String, description = "Without data:read: `filter,gave_up.recent_keys,ranges.lo,ranges.hi`, the fields left out"))),
+        (status = 400, description = "No table, a table that is not `schema.table` or is given twice, a pipeline that does not read the source, a `key` with no column, an empty one or one given twice, or a `parallelism` outside 1 to 64", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 404, description = "No source has this id", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 429, description = "Over the caller's mutation rate limit", body = crate::error::Problem, content_type = "application/problem+json"),
         ProblemResponses,
@@ -415,6 +479,9 @@ pub async fn start(
     if let Some(key) = &body.key {
         params["key"] = serde_json::json!(key);
     }
+    if let Some(parallelism) = body.parallelism {
+        params["parallelism"] = serde_json::json!(parallelism);
+    }
     let resource = Resource::Source(body.source.clone());
     let data = data_access(&context, resource.clone());
     let state = context.state.clone();
@@ -428,6 +495,7 @@ pub async fn start(
                 filter: body.filter,
                 pipelines: body.pipelines,
                 key: body.key,
+                parallelism: body.parallelism,
             },
         )
         .map_err(op_error)?;
@@ -460,7 +528,7 @@ pub async fn start(
     params(("id" = String, Path, description = "The backfill id, `bf-<n>`")),
     responses(
         (status = 200, description = "The cancelled backfill", body = BackfillView,
-         headers(("x-walle-redacted" = String, description = "Without data:read: `filter,gave_up.recent_keys`, the fields left out"))),
+         headers(("x-walle-redacted" = String, description = "Without data:read: `filter,gave_up.recent_keys,ranges.lo,ranges.hi`, the fields left out"))),
         (status = 404, description = "No backfill has this id", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 409, description = "The backfill already completed, failed or was cancelled", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 429, description = "Over the caller's mutation rate limit", body = crate::error::Problem, content_type = "application/problem+json"),

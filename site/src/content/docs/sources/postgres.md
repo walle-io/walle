@@ -22,6 +22,29 @@ CREATE PUBLICATION walle_pub FOR TABLE public.orders;
 
 This is the compose demo's setup (`deploy/compose/init/01-source.sql`), adapted.
 
+Optionally, `GRANT pg_monitor TO walle_replicator;` lets the
+[backfill throttle](/walle/operations/backfills/#throttling) read other roles' sessions: the
+`max_active_backends`, `max_query_age` and `max_replay_lag` signals need it. Without it those
+signals are unavailable and ignored (a WARN names each one once, and
+`walle.backfill.throttle.signal_unavailable` counts them); the default signals (slot lag, lock
+waiters, walle's own backlog) and yielding to DDL work without it. walle never grants it itself.
+
+## walle's source sessions
+
+Besides its replication connection, the reader opens `walle_backfill` sessions (their
+`application_name`) for backfill chunk reads and for its own bookkeeping. On each, walle sets
+`client_connection_check_interval = 500ms` for that session only (`set_config(…, false)`;
+nothing is written to `postgresql.conf` or the database, and it ends with the session). It makes
+the backend check every half second whether walle's side of the connection is still open. When
+walle [yields to DDL](/walle/operations/backfills/#throttling), it cancels its own chunk read by
+closing that connection; without the check, a query that sends nothing for a while (a long scan,
+a slow filter) keeps running, and keeps its lock, until it next writes to walle. With it, the
+query ends within about half a second.
+
+Postgres supports the check only where the operating system reports closed sockets (Linux among
+them). Elsewhere setting it fails; walle logs that at DEBUG and goes on without it, and a yielded
+read then ends at its next write or at the backfill's `statement_timeout`.
+
 A publication must not include walle's own tables (schemas `walle` and `etl`); walle refuses to
 start if it does, for example `FOR ALL TABLES` when the system DB is the source DB.
 
@@ -59,7 +82,12 @@ Keep passwords out of the file with `${ENV}` references, for example
   `REPLICA IDENTITY FULL`) and is ordered with the new key's changes, so a receiver keyed on the
   primary key does not see the old key go away.
 - An update that leaves a TOASTed column unchanged carries NULL for it and leaves it out of
-  `changed`. Use `REPLICA IDENTITY FULL` where a receiver needs `before` or whole rows.
+  `changed`. Use `REPLICA IDENTITY FULL` where a receiver needs `before` or whole rows: under it
+  the update carries the column's value, filled by etl from the full old row.
+- A `REPLICA IDENTITY FULL` table without a primary key keys its changes by the whole row, so
+  identical rows share one key. A delete (or update) of one of several identical rows reaches a
+  sink keyed by the row as a change of that whole key: such a sink cannot tell the copies apart.
+  This predates backfills; give the table a unique key if the copies matter.
 - Backfills read in the primary key, the replica identity index or a declared unique key, and
   refuse tables whose changes carry no key (`REPLICA IDENTITY NOTHING`, or `DEFAULT` without a
   primary key, or a publication column list that leaves out the replica identity's columns); see [Tables without a primary key](/walle/operations/backfills/#tables-without-a-primary-key).

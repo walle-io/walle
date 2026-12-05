@@ -68,7 +68,9 @@ backfill fails at once, with a message naming the fix: `ALTER TABLE ... REPLICA 
 INDEX <index>` (a unique index over `NOT NULL` columns) or `ALTER TABLE ... REPLICA IDENTITY
 FULL`. walle never alters the source. A table that becomes keyless while it is copied fails the
 same way at its next chunk. A `REPLICA IDENTITY FULL` table without a primary key or replica
-identity index needs `--key`.
+identity index is refused unless you declare a unique key with `--key` or give it a replica identity
+index: its changes key by the whole row, so identical rows would share one key and a change to one
+copy would drop the others from a chunk.
 
 The publication must also replicate the columns the changes key by. Postgres 15+ accepts a
 publication column list that leaves out the replica identity's columns (the primary key under
@@ -78,9 +80,11 @@ table fails at once naming the columns left out, as does a chunk after the list 
 `REPLICA IDENTITY FULL` the list must keep the backfill's key. Add the columns to the publication's
 column list (`ALTER PUBLICATION ... SET TABLE t (...)`) or change `REPLICA IDENTITY`.
 
-`initial_snapshot` copies the tables that have a primary key or a replica identity index (and whose
-changes carry a key, with the publication replicating its columns). It skips the others and names them in one warning, which points to
-`walle backfill start --key`.
+`initial_snapshot` creates a backfill for every published table. A table that cannot be copied (no
+primary key or replica identity index, changes that carry no key, or a column list that leaves out
+its identity columns) is not skipped: its backfill ends `failed` with the reason, in
+`walle backfill status`, the API and the UI, exactly like `walle backfill start` on it, and it emits
+nothing. Fix the table, or copy it with `walle backfill start --key`.
 
 ## Unchanged TOAST columns and follow-ups
 
@@ -132,7 +136,11 @@ walle backfill list --source main --state running pending --config walle.yaml
 # One backfill: state, key, rows, chunks, evicted rows, given-up keys (count and the last 100),
 # estimated rows and progress %, cursor,
 # error, and times. The estimate is the planner's (`pg_class.reltuples`), so progress is approximate.
+# With more than one key range it also prints a table of them, and, once the reader has recorded
+# one, the source's throttle line (see below).
 walle backfill status bf-1 --config walle.yaml
+# Read each table in up to 8 key ranges at once (1 to 64; default: the source's `parallelism`).
+walle backfill start --source main --table public.orders --parallelism 8 --config walle.yaml
 # Stop a pending or running backfill. Rows already delivered stay delivered. A finished backfill
 # cannot be cancelled (an error).
 walle backfill cancel bf-1 --config walle.yaml
@@ -166,6 +174,19 @@ sources:
       max_pending_chunks: 2 # chunks between read and durable, 1 to 16
       max_rows_per_second: null # rows read per second across the source's tables, null: unlimited
       statement_timeout: 5min # limit of each chunk query, 0 (no limit) or 1ms to 24h
+      parallelism: 1 # key ranges a table is split into and read at once, 1 to 64
+      min_rows_per_range: 100000 # fewest estimated rows per range
+      max_connections: 4 # chunk reads at once across the source's tables, 1 to 64
+      throttle: # see Throttling
+        enabled: true
+        interval: 5s # how often the signals are read, 100ms to 10min
+        max_slot_lag: 1GiB # WAL walle's slot may be behind, at least 1MiB
+        max_active_backends: null # active client sessions (needs pg_monitor)
+        max_lock_waiters: 5 # sessions waiting on a lock
+        max_query_age: null # longest active client query (needs pg_monitor)
+        max_log_backlog: 0.5 # walle's backlog of the source, as a fraction of its block limit
+        max_replay_lag: null # physical standbys' replay lag (needs pg_monitor)
+        yield_to_ddl: true # cancel walle's own chunk read a waiting session is blocked by
 pipelines:
   - id: users-to-hook
     initial_snapshot: false # true: every published table of its source, this pipeline only
@@ -185,11 +206,125 @@ limit. That bounds the first chunk, read before any row was measured, and a chun
 wider than the ones before. So a keyset chunk holds at most `chunk_bytes` plus one row. A
 follow-up chunk reads every key it names (at most the sizer's row limit of keys), so it is bounded
 by that limit times the row size instead; the limit follows the measured rows, so it stays near
-`chunk_bytes` unless the keys' rows are much wider than the table's average. The reader's
-memory for a source's backfills is about `max_tables × max_pending_chunks × chunk_bytes` (32 MiB
-with the defaults) plus working copies. In the tests, 2,000 rows of 1 MiB with `chunk_bytes:
+`chunk_bytes` unless the keys' rows are much wider than the table's average. Each range being
+read keeps up to `max_pending_chunks` chunks between read and durable, so the reader's memory for
+a source's backfills is about `max_tables × parallelism × max_pending_chunks × chunk_bytes`
+(32 MiB with the defaults) plus working copies. In the tests, 2,000 rows of 1 MiB with `chunk_bytes:
 8MiB` read in chunks of about 8 MiB, and the reader's memory grew by 53 to 67 MiB.
 `walle.backfill.chunk.bytes` shows the sizes read.
+
+### Key ranges
+
+With `parallelism` above 1, a table is split into key ranges on its first key column, at most
+one per `min_rows_per_range` rows of its estimate (`pg_class.reltuples`). The bounds come from
+the column's histogram in `pg_stats`; walle reads the statistics but never runs `ANALYZE` or
+samples the table. The source sorts and deduplicates the bounds with the column's collation and
+checks them strictly increasing before the plan is stored, so the ranges cover every key exactly
+once: stale or skewed statistics give unbalanced ranges, never a missed or repeated row. A table
+without a histogram (never analyzed) is read in one range, and an INFO log says why; `ANALYZE` it
+to split it. A first key column with few distinct values gives at most that many ranges.
+
+The plan is fixed when the backfill starts, so a resumed backfill reads the same ranges, each
+from its own cursor.
+
+`walle backfill start --parallelism N` (`parallelism` in the API, "Parallel ranges" in the web UI)
+sets how many ranges one backfill reads at once; it must be between 1 and 64, or the start is
+refused (`400`, naming `parallelism`). Without it the source's `backfill.parallelism` applies. A
+value above the source's `max_connections` is accepted: the reads are capped by the connection
+permits, so the extra ranges wait for one (see [Source connections](#source-connections)).
+
+`walle backfill status` prints one row per range when there is more than one: its bounds, rows,
+chunks, evicted rows, follow-ups waiting and given up, and `reading`, `re-reading` (the scan
+ended, follow-up keys remain) or `done`. `--json` and the API's `ranges` field carry the same
+(`no`, `lo`, `hi`, `exhausted`, `rows`, `chunks`, `evicted`, `followups`, `gave_up`), the
+backfill's `parallelism` (`null` for the source's default) and `followups`, the follow-ups waiting
+over all ranges. The bounds are key values, so the API leaves `lo` and `hi` out without `data:read`
+(the `x-walle-redacted` header names them) and keeps every count. In the web UI a backfill of
+several ranges has a button that expands its row to the same table.
+
+Up to `parallelism` ranges of a table (the backfill's own, else the source's) are read at once;
+the others wait for one to finish. Each range has its own chunks, cursor, follow-up keys and
+retries: a range that redoes a chunk leaves the other ranges' chunks alone. Each chunk is placed
+among the stream's changes by its own snapshot, as with one range, so per-key order holds
+whatever the ranges do. A failure that fails the backfill stops every range, and so does a
+cancel.
+
+### Source connections
+
+`max_connections` bounds the chunk reads in flight at once across all of the source's tables and
+ranges. A read holds a source connection only while its chunk query runs (its transaction's
+`BEGIN` to its commit); a chunk waiting for the stream to pass its snapshot holds none. So the
+backfills of a source use at most `max_connections` connections, plus one the reader keeps for
+the slot position and history floor. `parallelism` must be at most `max_connections`; a backfill
+that asks for more ranges reads them all, but never more than `max_connections` chunks at once.
+`walle.backfill.ranges.active` shows how many ranges are being read.
+
+### Throttling
+
+Every `throttle.interval` (5 s) while backfills run, walle reads a few signals and sets how many
+chunk reads of the source may run at once, between 0 and `max_connections`:
+
+| signal                                                                                                    | default limit | read from                     |
+| --------------------------------------------------------------------------------------------------------- | ------------- | ----------------------------- |
+| `slot_lag`: WAL walle's slot is behind (`pg_current_wal_lsn() - confirmed_flush_lsn`)                     | 1GiB          | `pg_replication_slots`        |
+| `log_backlog`: the fullest backlog of the source's `discard: block` pipelines, as a fraction of its limit | 0.5           | walle's system DB (one query) |
+| `log_blocked`: the source is blocked by `discard: block`                                                  | pauses        | walle                         |
+| `lock_waiters`: sessions of the source database waiting on a lock                                         | 5             | `pg_locks`                    |
+| `active_backends`: active client sessions of the source database, walle's own excluded                    | off           | `pg_stat_activity`            |
+| `query_age`: the longest-running active client query, walle's own excluded                                | off           | `pg_stat_activity`            |
+| `replay_lag`: the largest replay lag of a physical standby                                                | off           | `pg_stat_replication`         |
+
+Any signal over its limit halves the limit (from 1, to 0: paused). When every signal is under
+80 % of its limit, the limit grows by one per interval, back up to `max_connections`; in between
+it holds. A blocked source pauses the reads until the block lifts (a chunk read then could not
+be placed in the log anyway), and the limit then goes back to where it was. A paused or throttled
+source keeps the reads already running; only new ones wait. `max_rows_per_second` stays a hard
+cap on top. The signals are one read-only query on the reader's own source connection, so the
+throttle opens no connection of its own. An idle, healthy source is never throttled.
+
+A signal the source role cannot read is unavailable, never zero: it neither throttles nor holds
+back a recovery. Without `pg_monitor` (`pg_read_all_stats`), other roles' rows of
+`pg_stat_activity` and every row of `pg_stat_replication` are hidden, so `active_backends`,
+`query_age` and `replay_lag` are unavailable; a WARN names each configured one once and
+`walle.backfill.throttle.signal_unavailable` counts the intervals. See
+[the source's privileges](/walle/sources/postgres/#what-the-source-needs); walle never grants
+them.
+
+**Yielding to DDL.** A chunk read holds an `ACCESS SHARE` lock on its table until it commits. An
+`ALTER TABLE` waiting for it would make every later query on the table queue behind the
+`ALTER`. With `yield_to_ddl` (on by default), when a session waits on a lock a chunk read holds
+(`pg_blocking_pids`), walle cancels that read: it drops it (its transaction rolls back) and
+closes its connection, pauses the reads for one interval, and reads the chunk again after its
+backoff. The chunk's connection asks Postgres to check for a closed client every 500 ms
+(`client_connection_check_interval`, see
+[the source's sessions](/walle/sources/postgres/#walles-source-sessions)), so a query that sends
+nothing for a while still ends then: the DDL waits at most about one interval plus that. Where
+the server's platform rejects that check, a yielded read ends only at its next write to walle or
+at its `statement_timeout`, so the DDL can wait that long. A read seen blocking is cancelled only
+if it is still running; a later read on the same connection is left alone.
+`yield_to_ddl` is a setting of its own: with `enabled: false` (no throttling), walle still looks
+for waiting sessions every `interval` and yields, so turning the throttle off for speed never
+lets a backfill hold a lock against DDL.
+walle only ever cancels its own reads; it never signals another session. A yielded chunk counts
+as `abandoned` with reason `yield_to_ddl` in `walle.backfill.chunks`.
+
+The state is logged at INFO when it changes (`backfill reads throttled`, `backfill reads
+paused`, with the reasons), shown by the metrics `walle.backfill.throttle.limit`, `.state` and
+`.events`, and recorded per source in the system DB (`walle.backfill_throttle`, written only
+when it changes), so every walle process can read it. A reader leader records `running` when
+it starts, so a record an earlier leader left while throttled does not outlive it.
+`enabled: false` turns the throttling off (the reads run at `max_connections` and no load
+signal is read) but not the yielding; turn that off with `yield_to_ddl: false`.
+
+With the throttle on, raising `parallelism` for a large table is safe to try: the throttle bounds
+the extra load.
+
+The recorded state is shown where an operator looks: `walle backfill status` prints a line such as
+`throttle: throttled by slot_lag (2 of 4 reads)` (the state, the signals, and the reads allowed
+now of `max_connections`; nothing before the reader recorded one), the source status of the API
+carries it as `backfill_throttle` (`state`, `reasons`, `limit`, `max`, `updated_at`; `null`
+until a reader leader first recorded it), and the web UI shows it as a Running, Throttled or Paused badge with the
+reasons on the backfills page and on the source's card on the overview.
 
 ### Statement timeout
 
