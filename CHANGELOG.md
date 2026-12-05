@@ -28,6 +28,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Bug fixes
 
+- **api:** Never show a new block with a backlog cached before it (d2ba67e)
 - **kafka:** Per-key stop-and-wait so a timed-out change is never overtaken (72029ae)
 - Deferred cleanup — test reliability, NATS start, image label, discard ordering (126ef43)
 - **webhook:** Let the sink config override host (340ec85)
@@ -37,6 +38,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after plan 4b part A (842f4df)
 - Regenerate the changelog after the Kafka ordering fix (99a8ff2)
 - Regenerate the changelog after the deferred cleanup (c625ca0)
 - Regenerate the changelog after plan 12c (e14d869)
