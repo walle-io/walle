@@ -757,3 +757,88 @@ async fn backlog_reports_the_shared_remainder() {
     let (_, fresh) = get(&namespaced_app().await, "/api/v1/pipelines/orders").await;
     assert_eq!(fresh["backlog"]["shared_changes"], 0);
 }
+
+/// A block a heartbeat reports after the log's usage was cached is never shown with that older
+/// usage: `GET /log` and a pipeline's backlog re-read the log when the block state changes, so a
+/// group reported holding its source is over its limit in the same response. Under an unchanged
+/// block state the usage stays cached for `LAG_CACHE`.
+#[tokio::test(start_paused = true)]
+async fn a_new_block_is_never_shown_with_an_older_backlog() {
+    let log = Arc::new(MemoryLog::new(2));
+    let instances = Arc::new(MemoryInstances::new());
+    instances
+        .heartbeat(&reader(1, &["main"], walle_core::emit::BlockMap::new()))
+        .await
+        .unwrap();
+    let state = ApiState::for_tests_with(
+        catalog(None),
+        Stores {
+            retention: log.clone(),
+            logs: Stores::log_of("main", log.clone()),
+            instances: instances.clone(),
+            ..Stores::memory()
+        },
+    );
+    let app = walle_api::openapi::router(state);
+    let lease = WriterLease {
+        writer: "reader:main".into(),
+        epoch: 1,
+    };
+    let append = |from: i64, n: i64| {
+        let log = log.clone();
+        let lease = lease.clone();
+        async move {
+            let batch = (from..from + n)
+                .map(|lsn| walle_testkit::change("main", u64::try_from(lsn).unwrap(), 1))
+                .collect();
+            log.append(&lease, 1, batch).await.unwrap();
+        }
+    };
+    let orders = |log: &serde_json::Value| {
+        log["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["group"] == "orders")
+            .unwrap_or_else(|| panic!("orders in {log}"))["entries"]
+            .as_u64()
+            .unwrap()
+    };
+
+    // `orders` (max_messages 5, block) under its limit: 2 behind, cached by both reads.
+    append(1, 2).await;
+    commit(&log, "orders", 1, 0).await;
+    let (_, before) = get(&app, "/api/v1/log").await;
+    assert_eq!(orders(&before), 2, "{before}");
+    assert_eq!(before["blocked"], serde_json::Value::Null, "{before}");
+    let (_, pipeline) = get(&app, "/api/v1/pipelines/orders").await;
+    assert_eq!(pipeline["backlog"]["changes"], 2, "{pipeline}");
+
+    // 4 more land, and the janitor holds `main` for them before the cache expires.
+    append(3, 4).await;
+    let block = walle_core::emit::BlockMap::from([(
+        "main".into(),
+        held(&["orders"], &[LimitKind::Messages]),
+    )]);
+    instances
+        .heartbeat(&reader(1, &["main"], block))
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let (_, held_log) = get(&app, "/api/v1/log").await;
+    assert_eq!(
+        held_log["blocked"]["pipelines"],
+        serde_json::json!(["orders"]),
+        "{held_log}"
+    );
+    assert_eq!(orders(&held_log), 6, "the block's backlog: {held_log}");
+    let (_, pipeline) = get(&app, "/api/v1/pipelines/orders").await;
+    assert_eq!(pipeline["backlog"]["changes"], 6, "{pipeline}");
+    assert_eq!(pipeline["backlog"]["state"], "blocking", "{pipeline}");
+
+    // The block unchanged: the usage stays cached.
+    append(7, 1).await;
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let (_, cached) = get(&app, "/api/v1/log").await;
+    assert_eq!(orders(&cached), 6, "cached: {cached}");
+}

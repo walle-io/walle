@@ -17,6 +17,7 @@ use uuid::Uuid;
 use walle_core::SourceId;
 use walle_core::cluster::ClusterView;
 use walle_core::control::{ControlStore, PipelineControl};
+use walle_core::emit::BlockMap;
 use walle_core::instances::{InstanceListing, InstanceRegistry, Totals};
 use walle_core::log::{ConsumerGroup, LogStore};
 use walle_core::parking::{ParkedUsage, ParkingStore};
@@ -33,7 +34,7 @@ use crate::dto::{
     Usage, pause_growth_warning,
 };
 use crate::error::ApiError;
-use crate::ops::log::{limits_view, live, source_blocked};
+use crate::ops::log::{limits_view, live, live_block_map, source_blocked};
 use crate::routes::audit::rfc3339;
 use crate::routes::instances::is_stale;
 
@@ -58,9 +59,11 @@ pub struct StatusService {
     /// The member and lease tables; `None` in `single` mode.
     cluster: Option<Arc<dyn ClusterSource>>,
     lag_cache: Mutex<HashMap<String, (Instant, LogLag)>>,
-    /// The log's usage as last read, shared by every pipeline's backlog.
-    usage_cache: Mutex<Option<(Instant, LogUsage)>>,
-    backlog_cache: Mutex<HashMap<String, (Instant, BacklogView)>>,
+    /// The log's usage as last read, shared by every pipeline's backlog, with the live block
+    /// state it was read under.
+    usage_cache: Mutex<Option<(Instant, BlockMap, LogUsage)>>,
+    /// Each pipeline's backlog as last built, with the live block state it was built under.
+    backlog_cache: Mutex<HashMap<String, (Instant, BlockMap, BacklogView)>>,
     samples: Mutex<Samples>,
 }
 
@@ -288,12 +291,18 @@ impl StatusService {
         Ok(lag)
     }
 
-    /// What the log holds, cached for [`LAG_CACHE`].
-    async fn usage(&self) -> Result<LogUsage, ApiError> {
+    /// What the log holds, cached for [`LAG_CACHE`] while the live block state stays `blocks`.
+    ///
+    /// A block is reported from the heartbeats, which a janitor publishes after it read the log
+    /// over a limit. Usage cached before a block changed would show the block with the backlog
+    /// before it (a group holding its source while under its limits), so a changed block state
+    /// reads the log again: the usage served is never older than the block it is shown with.
+    async fn usage(&self, blocks: &BlockMap) -> Result<LogUsage, ApiError> {
         {
             let cache = self.usage_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((at, usage)) = cache.as_ref()
+            if let Some((at, read_under, usage)) = cache.as_ref()
                 && at.elapsed() < LAG_CACHE
+                && read_under == blocks
             {
                 return Ok(usage.clone());
             }
@@ -304,22 +313,28 @@ impl StatusService {
             .await
             .map_err(|e| unavailable("log")(&e))?;
         *self.usage_cache.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((Instant::now(), usage.clone()));
+            Some((Instant::now(), blocks.clone(), usage.clone()));
         Ok(usage)
     }
 
-    /// The backlog of `entry` against its limits, cached for [`LAG_CACHE`].
-    async fn backlog(&self, entry: &PipelineEntry) -> Result<BacklogView, ApiError> {
+    /// The backlog of `entry` against its limits, cached for [`LAG_CACHE`] while the live block
+    /// state stays `blocks` (as [`Self::usage`] is).
+    async fn backlog(
+        &self,
+        entry: &PipelineEntry,
+        blocks: &BlockMap,
+    ) -> Result<BacklogView, ApiError> {
         let id = &entry.description.id;
         {
             let cache = self.backlog_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((at, view)) = cache.get(id)
+            if let Some((at, built_under, view)) = cache.get(id)
                 && at.elapsed() < LAG_CACHE
+                && built_under == blocks
             {
                 return Ok(view.clone());
             }
         }
-        let usage = self.usage().await?;
+        let usage = self.usage(blocks).await?;
         // The partitions too: the namespace part of a backlog with a shared remainder is
         // measured on its namespace's partition (decision N7).
         let own = LogUsage {
@@ -358,13 +373,15 @@ impl StatusService {
         self.backlog_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id.clone(), (Instant::now(), view.clone()));
+            .insert(id.clone(), (Instant::now(), blocks.clone(), view.clone()));
         Ok(view)
     }
 
     /// `GET /api/v1/log`: what the log holds, who holds it back and what is orphaned.
     pub async fn log_status(&self) -> Result<LogStatus, ApiError> {
-        let usage = self.usage().await?;
+        // The block state first: the usage is then read (or cached) under it.
+        let listing = self.listing().await?;
+        let usage = self.usage(&live_block_map(&listing)).await?;
         let physical_bytes = self
             .retention
             .physical_bytes()
@@ -375,7 +392,6 @@ impl StatusService {
             .orphans()
             .await
             .map_err(|e| unavailable("log")(&e))?;
-        let listing = self.listing().await?;
         let configured = self
             .catalog
             .pipelines
@@ -505,7 +521,7 @@ impl StatusService {
             let partitions = u32::try_from(status.lag.partitions.len()).unwrap_or(u32::MAX);
             cluster::assignment(id, partitions, view, listing)
         });
-        status.backlog = self.backlog(entry).await?;
+        status.backlog = self.backlog(entry, &live_block_map(listing)).await?;
         status.paused.backlog.changes = status.lag.changes;
         let stats = self
             .parking

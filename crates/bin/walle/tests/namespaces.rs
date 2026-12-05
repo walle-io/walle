@@ -213,14 +213,31 @@ struct Running {
 
 impl Running {
     /// Poll `done` until it holds, failing on the deadline or if `run` exits.
-    async fn wait(&mut self, what: &str, mut done: impl FnMut() -> bool) {
+    async fn wait(&mut self, what: &str, done: impl FnMut() -> bool) {
+        self.wait_showing(what, done, String::new).await;
+    }
+
+    /// [`Running::wait`], with `state` in the failure message.
+    async fn wait_showing(
+        &mut self,
+        what: &str,
+        mut done: impl FnMut() -> bool,
+        state: impl Fn() -> String,
+    ) {
         let deadline = Instant::now() + WAIT;
         while !done() {
             if self.task.is_finished() {
                 let result = (&mut self.task).await;
-                panic!("run exited while waiting for {what}: {result:?}");
+                panic!(
+                    "run exited while waiting for {what}: {result:?}; {}",
+                    state()
+                );
             }
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}; {}",
+                state()
+            );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -584,10 +601,39 @@ async fn seeded_shared_range_drains_then_switches() {
 
     let seeded_count = usize::try_from(SEEDED_KEYS * SEEDED_VERSIONS).unwrap();
     let (a, b) = (h.a.clone(), h.b.clone());
+    let seeded_lsns = u64::try_from(SEEDED_KEYS * SEEDED_VERSIONS).unwrap();
+    // On a timeout: per pipeline, the distinct changes, the live ones among them (by op, with
+    // their offsets' range) and every delivery, duplicates included.
+    let state = || {
+        [("a", &a), ("b", &b)]
+            .map(|(source, d)| {
+                let first = d.distinct();
+                let live: Vec<&(Change, u64)> = first
+                    .iter()
+                    .filter(|(c, _)| c.position.as_postgres().unwrap().0 > seeded_lsns)
+                    .collect();
+                let ops: BTreeMap<String, usize> =
+                    live.iter().fold(BTreeMap::new(), |mut ops, (c, _)| {
+                        *ops.entry(format!("{:?}", c.op)).or_default() += 1;
+                        ops
+                    });
+                let offsets = live.iter().map(|(_, o)| *o);
+                format!(
+                    "{source}: {} distinct, live {ops:?} at offsets {:?}..={:?}, {} deliveries",
+                    first.len(),
+                    offsets.clone().min(),
+                    offsets.max(),
+                    d.snapshot().len()
+                )
+            })
+            .join("; ")
+    };
     running
-        .wait("the seeded changes", || {
-            a.distinct().len() >= seeded_count && b.distinct().len() >= seeded_count
-        })
+        .wait_showing(
+            "the seeded changes",
+            || a.distinct().len() >= seeded_count && b.distinct().len() >= seeded_count,
+            state,
+        )
         .await;
     // Live changes of the same keys.
     let live = format!(
@@ -599,15 +645,16 @@ async fn seeded_shared_range_drains_then_switches() {
     }
     let total = seeded_count + 2 * usize::try_from(SEEDED_KEYS).unwrap();
     running
-        .wait("the live changes", || {
-            a.distinct().len() >= total && b.distinct().len() >= total
-        })
+        .wait_showing(
+            "the live changes",
+            || a.distinct().len() >= total && b.distinct().len() >= total,
+            state,
+        )
         .await;
     // A moment for any duplicate to arrive.
     tokio::time::sleep(Duration::from_secs(1)).await;
     running.stop().await;
 
-    let seeded_lsns = u64::try_from(SEEDED_KEYS * SEEDED_VERSIONS).unwrap();
     for (receiver, source) in [(&h.a, "a"), (&h.b, "b")] {
         let deliveries = receiver.snapshot();
         assert_eq!(sources_of(&deliveries), BTreeSet::from([source.to_owned()]));

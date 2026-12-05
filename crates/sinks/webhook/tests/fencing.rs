@@ -51,7 +51,8 @@ impl Received {
     }
 }
 
-/// One request per connection; a complete request is answered `200` and the connection closed.
+/// One request per connection, recorded when the connection ends, even one that ends before its
+/// head; a complete request is answered `200` and the connection closed.
 struct RawServer {
     url: String,
     received: Arc<Mutex<Vec<Received>>>,
@@ -112,6 +113,30 @@ impl RawServer {
     }
 }
 
+/// A connection that ends before its head is recorded as an incomplete request: an abort before
+/// hyper wrote anything (the fence lost before the last chunk, every earlier chunk still in its
+/// buffer) is a connection closed with no bytes, and a test waiting for the request must see it.
+#[tokio::test]
+async fn a_connection_closed_before_its_head_is_recorded() {
+    let server = RawServer::start(false).await;
+    let addr = server
+        .url
+        .trim_start_matches("http://")
+        .trim_end_matches("/hook");
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"POST /hook HTTP/1.1\r\nhost")
+        .await
+        .unwrap();
+    drop(stream);
+    drop(TcpStream::connect(addr).await.unwrap());
+    let received = server.finished(2).await;
+    assert!(received.iter().all(|r| !r.complete && r.head.is_empty()));
+    let mut bodies: Vec<&[u8]> = received.iter().map(|r| r.body.as_slice()).collect();
+    bodies.sort_unstable();
+    assert_eq!(bodies, [&b""[..], &b"POST /hook HTTP/1.1\r\nhost"[..]]);
+}
+
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
@@ -130,7 +155,17 @@ async fn serve(
             break i + 4;
         }
         match stream.read(&mut tmp).await {
-            Ok(0) | Err(_) => return,
+            // Cut off before its head: hyper buffers the head and the approved chunks until the
+            // body stream yields, so a fence lost before the last chunk can abort a request
+            // before any of it was written. It is recorded, never complete.
+            Ok(0) | Err(_) => {
+                received.lock().unwrap().push(Received {
+                    head: String::new(),
+                    body: buf,
+                    complete: false,
+                });
+                return;
+            }
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
         }
     };
@@ -600,7 +635,10 @@ fn chaos_sized_batch() -> Vec<Change> {
 
 /// The documented residual, pinned: the fence is checked before each chunk, so a loss before the
 /// last chunk aborts the request, but once every chunk was approved the request completes even
-/// if the fence turns invalid right after (it is handed to the HTTP stack).
+/// if the fence turns invalid right after (it is handed to the HTTP stack). The aborted request
+/// may reach the receiver as a connection with no bytes at all: hyper writes only when the body
+/// stream yields, so approvals answered at once leave the head and every approved chunk in its
+/// buffer when the refused chunk aborts the connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fence_lost_before_the_last_chunk_aborts_after_it_completes() {
     let batch = chaos_sized_batch();

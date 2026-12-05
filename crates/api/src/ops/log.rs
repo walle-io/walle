@@ -48,6 +48,16 @@ pub fn live_blocks(listing: &InstanceListing) -> impl Iterator<Item = (&SourceId
     live(listing).flat_map(|i| i.report.readiness.blocked.iter())
 }
 
+/// The live instances' block maps merged, by source.
+pub fn live_block_map(listing: &InstanceListing) -> BlockMap {
+    let mut map = BlockMap::new();
+    for (source, b) in live_blocks(listing) {
+        let merged = Blocked::merge(map.get(source).into_iter().chain([b]));
+        map.insert(source.clone(), merged.unwrap_or_else(|| b.clone()));
+    }
+    map
+}
+
 /// `source`'s own block: its entries in the live instances' block maps.
 pub fn source_blocked(listing: &InstanceListing, source: &str) -> Option<BlockedView> {
     merge_blocked(live_blocks(listing).filter(|(s, _)| s.0 == source))
@@ -151,14 +161,7 @@ pub fn log_status(
         bytes: p.bytes,
         oldest_age_secs: age(p.oldest),
     };
-    let blocks: BlockMap = {
-        let mut map = BlockMap::new();
-        for (source, b) in live_blocks(listing) {
-            let merged = Blocked::merge(map.get(source).into_iter().chain([b]));
-            map.insert(source.clone(), merged.unwrap_or_else(|| b.clone()));
-        }
-        map
-    };
+    let blocks = live_block_map(listing);
     let unconsumed: BTreeMap<String, BacklogState> = evaluate_unconsumed(usage, &settings.backlog)
         .into_iter()
         .filter_map(|state| {
