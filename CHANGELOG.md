@@ -6,6 +6,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Features
 
+- **backfill:** Backfills part 2, part A (plan 4b) (f726b10)
 - Per-source log namespaces (plan 12c) (8b1d0fa)
 - Helm chart (plan 12b) (cf01187)
 - Distributed mode, part 1 (plan 12a) — leased readers and workers over the system DB (69deda0)
@@ -36,6 +37,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after the Kafka ordering fix (99a8ff2)
 - Regenerate the changelog after the deferred cleanup (c625ca0)
 - Regenerate the changelog after plan 12c (e14d869)
 - Regenerate the changelog after plan 12b (0824046)
