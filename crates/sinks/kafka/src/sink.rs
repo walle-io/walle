@@ -178,7 +178,7 @@ impl KafkaSink {
             Err(message) => return vec![Err(SinkError::retryable(message)); batch.len()],
         };
         produce_all(
-            &producer,
+            &*producer,
             &self.template,
             batch,
             current_traceparent().as_deref(),

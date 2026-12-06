@@ -65,6 +65,24 @@ fn delivery_outcome<Canceled>(
     }
 }
 
+/// A record as [`produce_all`] builds it: key and payload borrowed from the encoded change.
+pub(crate) type Record<'a> = FutureRecord<'a, [u8], [u8]>;
+
+/// Hands one record to librdkafka's queue: the only way [`produce_all`] produces. A seam so
+/// tests can count exactly which records reached the producer; librdkafka's own queue length
+/// (`rd_kafka_outq_len`) also counts queued log and error events, so it cannot tell.
+pub(crate) trait Enqueue {
+    /// [`FutureProducer::send_result`] (whose error hands the record back, hence its size).
+    #[allow(clippy::result_large_err)]
+    fn enqueue<'a>(&self, record: Record<'a>) -> Result<DeliveryFuture, (KafkaError, Record<'a>)>;
+}
+
+impl Enqueue for FutureProducer<WalleContext> {
+    fn enqueue<'a>(&self, record: Record<'a>) -> Result<DeliveryFuture, (KafkaError, Record<'a>)> {
+        self.send_result(record)
+    }
+}
+
 /// The delivery report of the change at `index`.
 async fn report(
     index: usize,
@@ -89,7 +107,7 @@ async fn report(
 /// recalled. It can still be sent, also after the owner resumed or a new owner took over, so
 /// receivers must still reject by `walle-epoch` or deduplicate by `offset`.
 pub(crate) async fn produce_all(
-    producer: &FutureProducer<WalleContext>,
+    producer: &impl Enqueue,
     template: &TopicTemplate,
     batch: &[Change],
     traceparent: Option<&str>,
@@ -206,7 +224,7 @@ pub(crate) async fn produce_all(
                 busy.remove(key);
                 continue 'changes;
             }
-            match producer.send_result(record) {
+            match producer.enqueue(record) {
                 Ok(future) => {
                     in_flight.push(report(index, encoded.topic.clone(), future));
                     break;
@@ -305,12 +323,40 @@ mod tests {
         }
     }
 
+    /// A real producer that counts the records handed to it. The count, not librdkafka's
+    /// `in_flight_count`, tells what was produced: `rd_kafka_outq_len` also counts the log and
+    /// error events an offline producer queues on its main queue, so it can be 2 with nothing
+    /// produced.
+    struct Counting {
+        inner: crate::sink::Producer,
+        enqueued: AtomicUsize,
+    }
+
+    impl Counting {
+        fn enqueued(&self) -> usize {
+            self.enqueued.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Enqueue for Counting {
+        fn enqueue<'a>(
+            &self,
+            record: Record<'a>,
+        ) -> Result<DeliveryFuture, (KafkaError, Record<'a>)> {
+            self.enqueued.fetch_add(1, Ordering::SeqCst);
+            self.inner.enqueue(record)
+        }
+    }
+
     /// A producer with no broker: records queue and time out after 200 ms.
-    fn offline_producer() -> crate::sink::Producer {
+    fn offline_producer() -> Counting {
         let mut props = std::collections::BTreeMap::new();
         props.insert("bootstrap.servers".to_owned(), "127.0.0.1:1".to_owned());
         props.insert("message.timeout.ms".to_owned(), "200".to_owned());
-        crate::sink::build_producer(&props).unwrap()
+        Counting {
+            inner: crate::sink::build_producer(&props).unwrap(),
+            enqueued: AtomicUsize::new(0),
+        }
     }
 
     fn distinct_keys(n: u64) -> Vec<Change> {
@@ -355,10 +401,10 @@ mod tests {
         }
         // Checked once per record, and not again after the first invalid answer.
         assert_eq!(fence.checks.load(Ordering::SeqCst), 3);
+        assert_eq!(producer.enqueued(), 2);
     }
 
-    /// The fence is checked once per produce attempt, so its count is the number of records
-    /// handed to librdkafka.
+    /// The records handed to librdkafka; the fence is checked once before each.
     async fn produce_attempts(order: KeyOrder) -> (BatchOutcome, usize) {
         let producer = offline_producer();
         let template = TopicTemplate::parse("cdc").unwrap();
@@ -389,7 +435,8 @@ mod tests {
             order,
         )
         .await;
-        (outcome, fence.checks.load(Ordering::SeqCst))
+        assert_eq!(fence.checks.load(Ordering::SeqCst), producer.enqueued());
+        (outcome, producer.enqueued())
     }
 
     #[tokio::test]
@@ -448,7 +495,9 @@ mod tests {
         )
         .await;
         assert_eq!(outcome, vec![Err(SinkError::retryable(FENCE_LOST)); 3]);
-        assert_eq!(rdkafka::producer::Producer::in_flight_count(&producer), 0);
+        // Nothing reached librdkafka, and the fence was asked once: the batch stopped there.
+        assert_eq!(producer.enqueued(), 0);
+        assert_eq!(fence.checks.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

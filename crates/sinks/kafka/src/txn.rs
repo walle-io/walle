@@ -623,7 +623,7 @@ impl KafkaSession {
         let produced = tokio::time::timeout(
             left(deadline),
             produce_all(
-                &producer,
+                &*producer,
                 &self.template,
                 batch,
                 current_traceparent().as_deref(),
@@ -725,7 +725,7 @@ impl KafkaSession {
             return vec![Err(SinkError::retryable(e.to_string())); batch.len()];
         }
         let outcomes = produce_all(
-            &producer,
+            &*producer,
             &self.template,
             batch,
             None,
