@@ -39,6 +39,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after plan 4c (dd7ae87)
 - Regenerate the changelog after the CI failure fixes (053544d)
 - Regenerate the changelog after plan 4b part A (842f4df)
 - Regenerate the changelog after the Kafka ordering fix (99a8ff2)
@@ -61,6 +62,8 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Other
 
+- test(kafka): count enqueued records instead of librdkafka's outq length (5468809)
+- test(namespaces): start only once the readers stream, not on an active slot (b9cb652)
 - chore(deps): update pin-project-lite 0.2.18 -> 0.2.19 (0.2.18 was yanked) (22a8d1d)
 - chore: move to the walle-io GitHub organization (4ec618f)
 - test: fix recurring flaky tests and add Kafka restart diagnostics (e6e51f4)
