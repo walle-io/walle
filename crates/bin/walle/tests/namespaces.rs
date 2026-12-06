@@ -191,18 +191,45 @@ pipelines:
         let telemetry = Telemetry::start(None).await.expect("no-op telemetry");
         let (config, shutdown) = (self.config.clone(), CancellationToken::new());
         let token = shutdown.clone();
+        let readiness = Readiness::new();
+        let run_readiness = readiness.clone();
         let task = tokio::spawn(async move {
-            let readiness = Readiness::new();
             let result =
-                run_with_hooks(config, roles, api, token, &telemetry, &readiness, hooks).await;
+                run_with_hooks(config, roles, api, token, &telemetry, &run_readiness, hooks).await;
             telemetry.shutdown().await;
             result
         });
         let running = Running { task, shutdown };
-        for src in [&self.src_a, &self.src_b] {
-            wait_for_active_slot(src, &running).await;
-        }
+        wait_for_readers(&readiness, &running).await;
         running
+    }
+}
+
+/// Wait until both readers are ready: each one's slot is streaming by walle's own definition
+/// (active, past its consistent point, not still being created), so every change committed in
+/// its source from now on reaches its stream. An `active` slot alone is not enough: it is active
+/// while `CREATE_REPLICATION_SLOT` waits for the cluster's running transactions, and a change
+/// committed then is never streamed (see `start_returns_once_changes_reach_the_stream`).
+async fn wait_for_readers(readiness: &Readiness, running: &Running) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let report = readiness.report();
+        let ready = |reader: &str| {
+            report
+                .components
+                .iter()
+                .any(|c| c.name == reader && c.ready)
+        };
+        if ready("reader:a") && ready("reader:b") {
+            return;
+        }
+        assert!(!running.task.is_finished(), "run exited before streaming");
+        assert!(
+            Instant::now() < deadline,
+            "the readers never became ready: {:?}",
+            report.components
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -249,27 +276,6 @@ impl Running {
             .expect("run stops after shutdown")
             .expect("run task")
             .expect("run returns Ok after shutdown");
-    }
-}
-
-/// Wait until a replication slot of the source DB at `src` is streaming.
-async fn wait_for_active_slot(src: &str, running: &Running) {
-    let deadline = Instant::now() + WAIT;
-    let mut conn = PgConnection::connect(src).await.expect("connect");
-    loop {
-        let active: i64 = sqlx::query_scalar(
-            "select count(*) from pg_replication_slots \
-             where database = current_database() and active",
-        )
-        .fetch_one(&mut conn)
-        .await
-        .expect("query slots");
-        if active > 0 {
-            return;
-        }
-        assert!(!running.task.is_finished(), "run exited before streaming");
-        assert!(Instant::now() < deadline, "no active replication slot");
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -689,6 +695,79 @@ async fn seeded_shared_range_drains_then_switches() {
         assert_per_key_order(&changes);
         assert_offsets_increase_per_key(&first);
     }
+}
+
+/// Wait until a replication slot of the source DB at `src` is active but still being created: no
+/// consistent point yet, so a change committed in the DB now is not part of its stream.
+async fn wait_for_building_slot(src: &str) {
+    let deadline = Instant::now() + WAIT;
+    let mut conn = PgConnection::connect(src).await.expect("connect");
+    loop {
+        let building: i64 = sqlx::query_scalar(
+            "select count(*) from pg_replication_slots \
+             where database = current_database() and active and confirmed_flush_lsn is null",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .expect("query slots");
+        if building > 0 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no slot being created");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The harness's start returns only once each source's changes reach its stream. A logical slot
+/// shows `active` while `CREATE_REPLICATION_SLOT` still waits for the cluster's running
+/// transactions (here one holding an xid in another database), and a change committed in that
+/// window is before the slot's consistent point, so it is never streamed: a start that trusted
+/// `active` lost every change written right after it (the CI failures of
+/// `seeded_shared_range_drains_then_switches`, where source `a` never delivered its live changes).
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn start_returns_once_changes_reach_the_stream() {
+    let h = Harness::new().await;
+    // In a database of its own: slot creation waits for every transaction of the cluster, while
+    // walle's own system DB work (which waits for older transactions of its database) does not.
+    h._pg.create_db("hold").await;
+    let mut hold = PgConnection::connect(&h._pg.url("hold"))
+        .await
+        .expect("connect hold");
+    sqlx::raw_sql("begin; select pg_current_xact_id()")
+        .execute(&mut hold)
+        .await
+        .expect("hold an xid");
+    let (src_a, src_b) = (h.src_a.clone(), h.src_b.clone());
+    let release = tokio::spawn(async move {
+        for src in [&src_a, &src_b] {
+            wait_for_building_slot(src).await;
+        }
+        // Long enough for a start that returned on an active slot to commit the rows below first.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        sqlx::raw_sql("commit")
+            .execute(&mut hold)
+            .await
+            .expect("release the xid");
+    });
+    let mut running = h.start(RunHooks::default()).await;
+    for src in [&h.src_a, &h.src_b] {
+        exec(
+            src,
+            "insert into items select g, 0 from generate_series(1, 3) g",
+        )
+        .await;
+    }
+    release.await.expect("the release task");
+    let (a, b) = (h.a.clone(), h.b.clone());
+    running
+        .wait_showing(
+            "the rows written right after start",
+            || a.distinct().len() == 3 && b.distinct().len() == 3,
+            || format!("a: {}, b: {}", a.distinct().len(), b.distinct().len()),
+        )
+        .await;
+    running.stop().await;
 }
 
 async fn api_get(url: &str) -> Json {
