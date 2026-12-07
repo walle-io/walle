@@ -29,6 +29,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Bug fixes
 
+- **deps:** Bump serde_json to 1.0.157 (RUSTSEC-2026-0649) (b6d780a)
 - **api:** Never show a new block with a backlog cached before it (d2ba67e)
 - **kafka:** Per-key stop-and-wait so a timed-out change is never overtaken (72029ae)
 - Deferred cleanup — test reliability, NATS start, image label, discard ordering (126ef43)
@@ -39,6 +40,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after the test harness fixes (e4ad3ed)
 - Regenerate the changelog after plan 4c (dd7ae87)
 - Regenerate the changelog after the CI failure fixes (053544d)
 - Regenerate the changelog after plan 4b part A (842f4df)
