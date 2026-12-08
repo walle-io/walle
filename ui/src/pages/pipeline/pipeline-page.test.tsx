@@ -88,6 +88,18 @@ describe("pipeline detail", () => {
     expect(main().getByText(ONCE)).toBeInTheDocument();
   });
 
+  it("shows an sqs sink like any other kind, with at-least-once", async () => {
+    const sqs = pipeline("orders");
+    sqs.sink = { kind: "sqs", delivery: "at_least_once" };
+    await renderApp({
+      path: "/pipelines/orders",
+      me: operator,
+      routes: { "GET /api/v1/pipelines/orders": () => json(sqs) },
+    });
+    expect(await main().findByText("sqs")).toBeInTheDocument();
+    expect(main().getByText(ONCE)).toBeInTheDocument();
+  });
+
   it("pause asks for an optional reason, posts JSON, and shows the long-pause warning from the response", async () => {
     let body: unknown;
     const view: PauseView = {

@@ -8,7 +8,7 @@ pub mod cluster;
 pub mod config_schema;
 pub mod control;
 pub mod emit;
-mod group_key;
+pub mod group_key;
 pub mod health;
 pub mod instances;
 pub mod log;
@@ -23,6 +23,7 @@ pub mod route;
 pub mod schema;
 pub mod sink;
 pub mod source;
+pub mod template;
 pub mod value;
 
 pub use change::{Change, LogicalMessage, Op, Origin, Row, SourceId, Txn};

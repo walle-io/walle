@@ -23,8 +23,7 @@ use tokio::sync::OnceCell;
 use walle_core::Change;
 use walle_core::log::Offset;
 use walle_core::sink::{
-    BatchOutcome, Delivery, ErrorClass, SinkCommit, SinkError, SinkSession, TransactionalSink,
-    TxnOutcome,
+    Delivery, ErrorClass, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
 };
 use walle_telemetry::trace::current_traceparent;
 
@@ -718,7 +717,10 @@ impl KafkaSession {
     /// Begin a transaction, produce `batch` and flush it, then return without committing or
     /// aborting: the records are on the broker inside an open transaction, as after a crash.
     #[cfg(feature = "testing")]
-    pub async fn produce_without_commit_for_test(&mut self, batch: &[Change]) -> BatchOutcome {
+    pub async fn produce_without_commit_for_test(
+        &mut self,
+        batch: &[Change],
+    ) -> walle_core::sink::BatchOutcome {
         let producer = self.producer();
         let p = Arc::clone(&producer);
         if let Err(e) = blocking(move || p.begin_transaction()).await {

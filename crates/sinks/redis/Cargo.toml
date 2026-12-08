@@ -1,0 +1,44 @@
+[package]
+name = "walle-sink-redis"
+description = "walle sink that appends changes to Redis Streams"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Helpers for integration tests (`walle_sink_redis::testing`); the delivery suite adds them.
+testing = []
+
+[dependencies]
+# redis features (workspace root): `streams` (the XADD command types), `tokio-comp` (the tokio
+# runtime), `connection-manager` (the reconnecting standalone connection), `cluster-async` (the
+# Cluster connection), `tokio-rustls-comp` (TLS with rustls; it includes `tls-rustls`, which
+# reads the native root store through rustls-native-certs). rustls is built by redis without a
+# crypto provider: the workspace's `rustls` below selects aws-lc-rs, so there is no `ring`.
+# Left out: the defaults (acl, geospatial, script, num-bigint), `tls-rustls-webpki-roots`
+# (native roots are enough), `tls-rustls-insecure`, `tokio-native-tls-comp` (OpenSSL), `json`,
+# `cache-aio`, `sentinel`.
+redis.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
+rustls.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+walle-core.workspace = true
+walle-telemetry.workspace = true
+
+[dev-dependencies]
+# Self dev-dependency: turns the `testing` feature on for this crate's own tests.
+walle-sink-redis = { workspace = true, features = ["testing"] }
+walle-telemetry = { workspace = true, features = ["testing"] }
+walle-testkit = { workspace = true, features = ["redis"] }
+
+[lints]
+workspace = true

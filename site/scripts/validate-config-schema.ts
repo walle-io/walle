@@ -93,6 +93,78 @@ const sinks: [string, Case["expect"], unknown][] = [
     "reject",
     { kind: "kafka", config: { brokers: "b", topic: "t", subject: "x" } },
   ],
+  [
+    "minimal sqs",
+    "accept",
+    {
+      kind: "sqs",
+      config: { queue_url: "https://sqs.us-east-1.amazonaws.com/1/q.fifo" },
+    },
+  ],
+  [
+    "sqs with AWS settings",
+    "accept",
+    {
+      kind: "sqs",
+      config: {
+        queue_url: "https://sqs.us-east-1.amazonaws.com/1/q",
+        region: "us-east-1",
+        auth: { assume_role: { role_arn: "arn:aws:iam::1:role/r" } },
+        max_in_flight: 4,
+      },
+    },
+  ],
+  ["sqs without queue_url", "reject", { kind: "sqs", config: {} }],
+  [
+    "sqs with a topic_arn",
+    "reject",
+    {
+      kind: "sqs",
+      config: { queue_url: "https://x/1/q", topic_arn: "arn:aws:sns:r:1:t" },
+    },
+  ],
+  [
+    "minimal sns",
+    "accept",
+    { kind: "sns", config: { topic_arn: "arn:aws:sns:us-east-1:1:t.fifo" } },
+  ],
+  ["sns without topic_arn", "reject", { kind: "sns", config: {} }],
+  [
+    "sns with a queue_url",
+    "reject",
+    {
+      kind: "sns",
+      config: { topic_arn: "arn:aws:sns:us-east-1:1:t", queue_url: "x" },
+    },
+  ],
+  [
+    "minimal redis",
+    "accept",
+    { kind: "redis", config: { url: "redis://h:6379", stream: "cdc" } },
+  ],
+  [
+    "redis cluster with auth and wait_aof",
+    "accept",
+    {
+      kind: "redis",
+      config: {
+        url: ["redis://a:6379", "redis://b:6379"],
+        cluster: true,
+        stream: "cdc.{table}",
+        auth: { password: "p" },
+        wait_aof: { local: true },
+      },
+    },
+  ],
+  ["redis without stream", "reject", { kind: "redis", config: { url: "r" } }],
+  [
+    "redis with a topic_arn",
+    "reject",
+    {
+      kind: "redis",
+      config: { url: "r", stream: "s", topic_arn: "arn:aws:sns:r:1:t" },
+    },
+  ],
   ["unknown sink kind", "reject", { kind: "bogus" }],
   ["stdout without config", "accept", { kind: "stdout" }],
   ["stdout with options", "reject", { kind: "stdout", config: { x: 1 } }],

@@ -1,0 +1,42 @@
+# walle.yaml plus an SQS pipeline; use with --profile aws and WALLE_CONFIG_FILE=walle.sqs.yaml.
+# The FIFO queue cdc.fifo, and a FIFO topic cdc.fifo subscribed to it, are created by the
+# aws-init one-shot of the profile, in moto (an AWS emulator). The demo credentials are
+# AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY of docker-compose.yml: against real AWS, remove
+# endpoint_url and give walle an IAM role (or IRSA) instead; walle's config never holds keys. Remove
+# the two demo variables from docker-compose.yml then: they take precedence over a role and would
+# shadow it.
+system_db: ${WALLE_SYSTEM_DB}
+system_db_migrations: auto
+sources:
+  - id: main
+    kind: postgres
+    connection: ${WALLE_SOURCE_DB}
+    publication: walle_pub
+# The management API on every interface of the container (published on the host's loopback by
+# docker-compose.yml), with one bearer token whose hash comes from the environment.
+api:
+  listen: "0.0.0.0:8464"
+  auth:
+    methods: [tokens]
+    tokens:
+      - { id: demo, hash: "${WALLE_API_TOKEN_DEMO}", role: operator }
+pipelines:
+  - id: orders-to-hook
+    source: main
+    sink: { kind: webhook, delivery: at_least_once, config: { url: "http://receiver:8080/hook" } }
+  - id: orders-to-sqs
+    source: main
+    sink:
+      kind: sqs
+      delivery: at_least_once
+      config:
+        # The queue URL has no region (moto's host), so the region is given.
+        queue_url: "http://moto:5000/123456789012/cdc.fifo"
+        region: eu-west-1
+        endpoint_url: "http://moto:5000"
+  # To publish through the topic instead (it fans out to the same queue), replace the sink with:
+  #   kind: sns
+  #   delivery: at_least_once
+  #   config:
+  #     topic_arn: "arn:aws:sns:eu-west-1:123456789012:cdc.fifo"
+  #     endpoint_url: "http://moto:5000"

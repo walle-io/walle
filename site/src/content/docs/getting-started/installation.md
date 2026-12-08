@@ -23,7 +23,19 @@ Versions are prereleases (`0.1.0-alpha.N`).
   and the management API port 8464; mount the config file at that path. See
   [Docker](/walle/deployment/docker/) for the tags, verifying the image and running it, and
   [Kubernetes](/walle/deployment/kubernetes/) for example manifests.
-- **From source**: `cargo install --path crates/bin/walle`.
+- **From source**: `cargo install --path crates/bin/walle`. The default build has every sink
+  and the web UI. The `kafka` feature builds librdkafka and needs a C toolchain (a C compiler,
+  `make` and `perl`); the AWS and Redis sinks are pure Rust.
+- **A slimmer binary**: the sinks are cargo features, `kafka`, `nats`, `sqs`, `sns` and `redis`,
+  and `ui` is the embedded web UI; all six are on by default. `stdout` and `webhook` are always
+  built. The AWS SDK makes the SQS and SNS sinks the largest addition, so to build only the
+  kinds you use:
+
+  ```sh
+  cargo build --release -p walle --no-default-features --features nats,redis
+  ```
+
+  A pipeline whose sink kind is not built is a config error at startup.
 
 ## What the databases need
 

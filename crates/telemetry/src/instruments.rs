@@ -429,3 +429,50 @@ impl NatsMetrics {
         }
     }
 }
+
+/// Request-level retries of the batch sinks (SQS, SNS): one per request attempt retried
+/// inside a delivery. Attributes: `sink` (the sink kind) and `reason`.
+#[derive(Clone, Debug)]
+pub struct SinkRequestMetrics {
+    pub retries: Counter<u64>,
+}
+
+impl SinkRequestMetrics {
+    pub fn new(meter: &Meter) -> Self {
+        Self {
+            retries: counter(
+                meter,
+                "walle.sink.request.retries",
+                "Sink requests retried inside a delivery, by sink and reason",
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use opentelemetry::KeyValue;
+
+    use super::*;
+    use crate::testing::MetricsCapture;
+
+    #[tokio::test]
+    async fn sink_request_retries_count_by_sink_and_reason() {
+        let capture = MetricsCapture::new();
+        let metrics = SinkRequestMetrics::new(&capture.meter());
+        let attrs = [
+            KeyValue::new("sink", "sqs"),
+            KeyValue::new("reason", "throttled"),
+        ];
+        metrics.retries.add(1, &attrs);
+        metrics.retries.add(2, &attrs);
+        let snapshot = capture.collect().await;
+        assert_eq!(
+            snapshot.counter(
+                "walle.sink.request.retries",
+                &[("sink", "sqs"), ("reason", "throttled")]
+            ),
+            Some(3.0)
+        );
+    }
+}

@@ -1,8 +1,17 @@
 //! End to end through `walle::run::run`: a Postgres publication streams through the reader, the
-//! log and a worker into a webhook receiver, or (module `kafka`, feature `kafka`) a Kafka broker, or (module `nats`, feature `nats`) a NATS server.
+//! log and a worker into a webhook receiver, or (module `kafka`, feature `kafka`) a Kafka broker, or (module `nats`, feature `nats`) a NATS server, or (modules `sqs`, `sns`, `redis`) moto or a Redis server.
 
 // Helpers shared by the sink modules are unused without any sink feature.
-#![cfg_attr(not(any(feature = "kafka", feature = "nats")), allow(dead_code))]
+#![cfg_attr(
+    not(any(
+        feature = "kafka",
+        feature = "nats",
+        feature = "sqs",
+        feature = "sns",
+        feature = "redis"
+    )),
+    allow(dead_code)
+)]
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -3978,7 +3987,7 @@ async fn e2e_backfill_rows_pass_through_filter() {
     }
 }
 
-// ---- Helpers shared by the sink modules (`kafka`, `nats`) ----
+// ---- Helpers shared by the sink modules (`kafka`, `nats`, `sqs`, `sns`, `redis`) ----
 
 /// Per key, the records are in log order with at-least-once replays: a record is either the
 /// next change after the latest one seen so far (at a greater source position), or a repeat
@@ -6123,4 +6132,828 @@ async fn clean_stop_leaves_no_members() {
         leases.iter().all(|(_, holder, _)| holder.is_none()),
         "{leases:?}"
     );
+}
+
+/// Postgres source → walle (the binary, as a child process) → moto: the shared parts of the
+/// `sqs` and `sns` modules. The child gets test credentials through its own environment, so the
+/// test process's environment is never touched.
+#[cfg(any(feature = "sqs", feature = "sns"))]
+mod aws {
+    use super::*;
+    use walle_core::group_key::key_token;
+    use walle_core::payload::{HEADER_IDEMPOTENCY_KEY, hex};
+    use walle_sink_aws::testing::{Received, read_all};
+    use walle_testkit::moto::{MotoContainer, REGION};
+
+    /// Upper bound for every change reaching the queue, outages included.
+    pub(super) const AWS_WAIT: Duration = Duration::from_secs(180);
+
+    /// The environment of the walle child: moto's test credentials, and no instance metadata
+    /// lookups.
+    pub(super) const CHILD_ENV: &[(&str, &str)] = &[
+        ("AWS_ACCESS_KEY_ID", "test"),
+        ("AWS_SECRET_ACCESS_KEY", "test"),
+        ("AWS_EC2_METADATA_DISABLED", "true"),
+    ];
+
+    /// One message read back.
+    pub(super) struct Record {
+        pub(super) change: Change,
+    }
+
+    /// A Postgres container (source and system DB with [`ITEMS_DDL`]) and a moto container.
+    /// `sink` (a YAML flow mapping, `kind` and `config`) is what pipeline [`PIPELINE`] delivers
+    /// to; the queue messages are read from is `read_queue`.
+    pub(super) struct AwsHarness {
+        pub(super) _pg: PgContainer,
+        pub(super) moto: MotoContainer,
+        pub(super) src: String,
+        pub(super) sys: String,
+        pub(super) yaml: String,
+        pub(super) read_queue: String,
+    }
+
+    impl AwsHarness {
+        /// `sink` is called with the moto endpoint once moto runs, and returns the sink's YAML
+        /// flow mapping and the queue to read from (it may create queues, topics and so on).
+        pub(super) async fn new(
+            on_failure: Option<&'static str>,
+            sink: impl AsyncFnOnce(&str) -> (String, String),
+        ) -> AwsHarness {
+            let pg = PgContainer::start().await;
+            pg.create_db(SOURCE_DB).await;
+            pg.create_db("sys").await;
+            let src = pg.url(SOURCE_DB);
+            exec(&src, ITEMS_DDL).await;
+            let moto = MotoContainer::start().await;
+            let (sink, read_queue) = sink(&moto.endpoint()).await;
+            // The tests compare the queue with the whole log after delivery: the janitor keeps
+            // delivered entries for the test's life.
+            let yaml = format!(
+                r#"
+system_db: "{sys}"
+log: {{ partitions: 4, retention: {{ keep: 1h }} }}
+sources:
+  - {{ id: e2e, kind: postgres, connection: "{src}", publication: e2e_pub }}
+pipelines:
+  - id: {PIPELINE}
+    source: e2e
+    sink: {sink}
+{on_failure}
+"#,
+                sys = pg.url("sys"),
+                on_failure = on_failure
+                    .map(|f| format!("    on_failure: {f}"))
+                    .unwrap_or_default(),
+            );
+            AwsHarness {
+                sys: pg.url("sys"),
+                _pg: pg,
+                moto,
+                src,
+                yaml,
+                read_queue,
+            }
+        }
+
+        /// The sink's YAML flow mapping for `kind` with `target` (`queue_url: ...` or
+        /// `topic_arn: ...`) on `endpoint`.
+        pub(super) fn sink(kind: &str, target: &str, endpoint: &str) -> String {
+            format!(
+                "{{ kind: {kind}, config: {{ {target}, endpoint_url: \"{endpoint}\", \
+                 region: {REGION} }} }}"
+            )
+        }
+
+        pub(super) async fn spawn(&self) -> Proc {
+            let mut walle = Proc::spawn_bin(
+                env!("CARGO_BIN_EXE_walle").as_ref(),
+                &self.yaml,
+                "30s",
+                &[],
+                CHILD_ENV,
+            );
+            walle.wait_ready("e2e").await;
+            walle
+        }
+
+        pub(super) async fn parking(&self) -> PgParking {
+            PgParking::connect(&self.sys)
+                .await
+                .expect("connect parking store")
+        }
+
+        /// Read what is in the queue now (deleting it there), into `seen`; wait until `seen`
+        /// holds `total` distinct changes, failing on [`AWS_WAIT`] or if walle exits.
+        pub(super) async fn collect(&self, walle: &mut Proc, seen: &mut Vec<Record>, total: usize) {
+            let deadline = Instant::now() + AWS_WAIT;
+            loop {
+                for message in read_all(&self.moto.endpoint(), &self.read_queue).await {
+                    seen.push(decode_record(message));
+                }
+                if distinct(&changes(seen)).len() >= total {
+                    return;
+                }
+                assert!(
+                    walle.child.try_wait().expect("try_wait").is_none(),
+                    "walle exited while waiting for {total} changes"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {total} changes; {} read, {} distinct",
+                    seen.len(),
+                    distinct(&changes(seen)).len()
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+
+        /// What is in the queue now (deleting it there).
+        pub(super) async fn drain(&self) -> Vec<Record> {
+            read_all(&self.moto.endpoint(), &self.read_queue)
+                .await
+                .into_iter()
+                .map(decode_record)
+                .collect()
+        }
+
+        /// Wait until the parked store holds an entry, or `walle` exits.
+        pub(super) async fn wait_parked(&self, walle: &mut Proc, store: &PgParking) {
+            let deadline = Instant::now() + AWS_WAIT;
+            loop {
+                let entries = parked(store).await;
+                if !entries.is_empty() {
+                    assert!(
+                        entries.iter().all(|e| e.status == ParkedStatus::Retrying),
+                        "{entries:?}"
+                    );
+                    return;
+                }
+                assert!(
+                    walle.child.try_wait().expect("try_wait").is_none(),
+                    "walle exited while waiting for parked entries"
+                );
+                assert!(Instant::now() < deadline, "nothing was parked");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+
+        /// Wait until nothing is parked any more.
+        pub(super) async fn wait_unparked(&self, walle: &mut Proc, store: &PgParking) {
+            let deadline = Instant::now() + AWS_WAIT;
+            while !parked(store).await.is_empty() {
+                assert!(
+                    walle.child.try_wait().expect("try_wait").is_none(),
+                    "walle exited while entries were parked"
+                );
+                assert!(Instant::now() < deadline, "entries stayed parked");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+
+    /// Decode a message body (a payload v1 change object) and check the FIFO ids against the
+    /// change: the group id is the key token and the deduplication id the idempotency key.
+    fn decode_record(message: Received) -> Record {
+        let element: Element = serde_json::from_str(&message.body)
+            .unwrap_or_else(|e| panic!("message body is not a payload v1 change: {e}"));
+        let change = decode_element(element)
+            .unwrap_or_else(|e| panic!("message body: {e}"))
+            .change;
+        let idempotency = hex(&change.idempotency_key());
+        assert_eq!(
+            message.group_id.as_deref(),
+            Some(key_token(&change).as_str())
+        );
+        assert_eq!(message.dedup_id.as_deref(), Some(idempotency.as_str()));
+        if let Some(attribute) = message.attributes.get(HEADER_IDEMPOTENCY_KEY) {
+            assert_eq!(attribute, &idempotency);
+        }
+        Record { change }
+    }
+
+    pub(super) fn changes(records: &[Record]) -> Vec<Change> {
+        records.iter().map(|r| r.change.clone()).collect()
+    }
+
+    /// Writers for `TOTAL` changes over `KEYS` keys, done when this returns.
+    pub(super) async fn write_concurrently(src: &str, keys: i64, total: u64, writers: u64) {
+        let keys_u = u64::try_from(keys).unwrap();
+        exec(
+            src,
+            &format!("insert into items select g, 0 from generate_series(1, {keys}) g"),
+        )
+        .await;
+        let updates = total - keys_u;
+        let handles: Vec<_> = (0..writers)
+            .map(|n| {
+                let count = updates / writers + u64::from(n < updates % writers);
+                spawn_updates(src, n, keys, count)
+            })
+            .collect();
+        for handle in handles {
+            handle.await.expect("writer");
+        }
+    }
+
+    /// Every record's change is in the log's per-key order, once each, ending at the source row.
+    pub(super) async fn assert_delivered_in_order(
+        h: &AwsHarness,
+        records: &[Record],
+        total: usize,
+    ) {
+        let delivered = changes(records);
+        assert_eq!(delivered.len(), total, "messages read");
+        assert_eq!(distinct(&delivered).len(), total, "duplicates");
+        assert_per_key_order(&delivered);
+        assert_contiguous_values(&delivered);
+        assert_last_is_source_row(&delivered, &source_rows(&h.src).await);
+    }
+}
+
+/// Postgres source → walle → Amazon SQS (`kind: sqs`, moto), read back from the queue.
+#[cfg(feature = "sqs")]
+mod sqs {
+    use super::aws::*;
+    use super::*;
+    use walle_sink_aws::testing::{QueueOpts, create_queue, delete_queue};
+
+    const QUEUE: &str = "cdc.fifo";
+    const FIFO: QueueOpts = QueueOpts {
+        fifo: true,
+        max_message_size: None,
+    };
+
+    async fn harness(on_failure: Option<&'static str>) -> AwsHarness {
+        AwsHarness::new(on_failure, async |endpoint| {
+            let queue = create_queue(endpoint, QUEUE, FIFO).await;
+            let sink = AwsHarness::sink("sqs", &format!("queue_url: \"{queue}\""), endpoint);
+            (sink, queue)
+        })
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_sqs_fifo_keeps_per_key_order() {
+        const KEYS: i64 = 25;
+        const TOTAL: usize = 500;
+        let _slot = heavy_slot();
+        let started = Instant::now();
+        let h = harness(None).await;
+        let mut walle = h.spawn().await;
+        write_concurrently(&h.src, KEYS, TOTAL as u64, 4).await;
+        let mut seen = Vec::new();
+        h.collect(&mut walle, &mut seen, TOTAL).await;
+        walle.terminate().await;
+        seen.extend(h.drain().await);
+        // FIFO deduplication: each change once, in per-key order.
+        assert_delivered_in_order(&h, &seen, TOTAL).await;
+
+        // Per key, the idempotency keys read are the log's, in the log's order.
+        let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
+        let per_key = |changes: Vec<&Change>| {
+            let mut out: HashMap<i64, Vec<[u8; 16]>> = HashMap::new();
+            for c in changes {
+                out.entry(int_key(c)).or_default().push(c.idempotency_key());
+            }
+            out
+        };
+        let logged = read_log(&mut sys).await;
+        assert_eq!(logged.len(), TOTAL, "log length");
+        let delivered = changes(&seen);
+        assert_eq!(
+            per_key(delivered.iter().collect()),
+            per_key(logged.iter().collect()),
+            "per-key idempotency key sequences: queue vs log"
+        );
+        eprintln!("e2e_sqs_fifo_keeps_per_key_order: {:?}", started.elapsed());
+    }
+
+    /// The queue is deleted (changes park, as retryable) and created again under the same name:
+    /// everything is delivered, in order.
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_sqs_outage_parks_and_recovers_in_order() {
+        const KEYS: i64 = 100;
+        let _slot = heavy_slot();
+        let started = Instant::now();
+        let h = harness(Some("{ retry: { initial: 200ms, max: 2s } }")).await;
+        let store = h.parking().await;
+        let mut walle = h.spawn().await;
+
+        // 500 changes delivered: inserts, then 4 rounds of updates.
+        write_rounds_on(&h.src, KEYS, 4).await;
+        let mut seen = Vec::new();
+        h.collect(&mut walle, &mut seen, 500).await;
+
+        // The queue goes away; 500 more changes cannot be sent and are parked.
+        delete_queue(&h.moto.endpoint(), &h.read_queue).await;
+        for _ in 0..5 {
+            exec(&h.src, "update items set v = v + 1").await;
+        }
+        h.wait_parked(&mut walle, &store).await;
+
+        // The queue comes back (the same URL): everything is delivered, nothing stays parked.
+        let again = create_queue(&h.moto.endpoint(), QUEUE, FIFO).await;
+        assert_eq!(again, h.read_queue, "the queue URL changed");
+        h.collect(&mut walle, &mut seen, 1_000).await;
+        h.wait_unparked(&mut walle, &store).await;
+        walle.terminate().await;
+        seen.extend(h.drain().await);
+
+        let delivered = changes(&seen);
+        assert_eq!(
+            distinct(&delivered).len(),
+            1_000,
+            "unexpected extra changes"
+        );
+        assert_log_order_with_replays(&delivered);
+        assert_histories(&delivered, KEYS, 9);
+        assert_last_is_source_row(&delivered, &source_rows(&h.src).await);
+        assert!(parked(&store).await.is_empty());
+        assert!(tombstones(&store).await.is_empty());
+        eprintln!(
+            "e2e_sqs_outage_parks_and_recovers_in_order: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// `exactly_once` is refused at start: the process exits with an error naming the kind and
+    /// the guarantee, and starts nothing.
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_sqs_refuses_exactly_once() {
+        let _slot = heavy_slot();
+        let h = harness(None).await;
+        let yaml = h.yaml.replace(
+            "sink: { kind: sqs,",
+            "sink: { kind: sqs, delivery: exactly_once,",
+        );
+        assert!(yaml.contains("exactly_once"), "{yaml}");
+        let path = std::env::temp_dir().join(format!(
+            "walle-e2e-{}-sqs-exactly-once.yaml",
+            std::process::id()
+        ));
+        std::fs::write(&path, &yaml).expect("write config");
+        // A deadline, so a regression (walle starting instead of refusing) fails the test
+        // instead of hanging it.
+        let log_path = path.with_extension("log");
+        let log = std::fs::File::create(&log_path).expect("create log file");
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_walle"))
+            .arg("--config")
+            .arg(&path)
+            .envs(CHILD_ENV.iter().copied())
+            .stdout(log.try_clone().expect("clone log file"))
+            .stderr(log)
+            .spawn()
+            .expect("spawn walle");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                break Some(status);
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let stderr = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&log_path);
+        let status = status.unwrap_or_else(|| panic!("walle did not exit within 30 s: {stderr}"));
+        assert_eq!(status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("sqs") && stderr.contains("exactly_once"),
+            "{stderr}"
+        );
+        // Nothing started: no slot, no schema in the system DB.
+        let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
+        let schemas: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pg_namespace WHERE nspname = 'walle'")
+                .fetch_one(&mut sys)
+                .await
+                .expect("query");
+        assert_eq!(
+            schemas, 0,
+            "walle started although exactly_once was refused"
+        );
+    }
+}
+
+/// Postgres source → walle → Amazon SNS (`kind: sns`, moto) → an SQS queue, read from the queue.
+#[cfg(feature = "sns")]
+mod sns {
+    use super::aws::*;
+    use super::*;
+    use walle_sink_aws::testing::create_topic_with_queue;
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_sns_fifo_to_sqs_keeps_per_key_order() {
+        const KEYS: i64 = 25;
+        const TOTAL: usize = 500;
+        let _slot = heavy_slot();
+        let started = Instant::now();
+        let h = AwsHarness::new(None, async |endpoint| {
+            let (topic, queue) = create_topic_with_queue(endpoint, "cdc", true).await;
+            let sink = AwsHarness::sink("sns", &format!("topic_arn: \"{topic}\""), endpoint);
+            (sink, queue)
+        })
+        .await;
+        let mut walle = h.spawn().await;
+        write_concurrently(&h.src, KEYS, TOTAL as u64, 4).await;
+        let mut seen = Vec::new();
+        h.collect(&mut walle, &mut seen, TOTAL).await;
+        walle.terminate().await;
+        seen.extend(h.drain().await);
+        assert_delivered_in_order(&h, &seen, TOTAL).await;
+        eprintln!(
+            "e2e_sns_fifo_to_sqs_keeps_per_key_order: {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+/// Postgres source → walle → Redis Streams (`kind: redis`), read back from the streams.
+#[cfg(feature = "redis")]
+mod redis {
+    use super::*;
+    use walle_core::payload::{HEADER_IDEMPOTENCY_KEY, HEADER_OP, HEADER_PAYLOAD_VERSION, hex};
+    use walle_sink_redis::testing::read_stream;
+    use walle_testkit::redis::{RedisContainer, RedisServerConfig, command};
+
+    /// The stream `cdc.{table}` renders to for `items`.
+    const STREAM: &str = "cdc.items";
+    /// Upper bound for every change reaching the stream, outages included.
+    const REDIS_WAIT: Duration = Duration::from_secs(120);
+
+    /// Pipeline settings of a [`RedisHarness`].
+    #[derive(Default)]
+    struct RedisSetup {
+        /// The pipeline's `on_failure` value (a YAML flow mapping); omitted when `None`.
+        on_failure: Option<&'static str>,
+        /// Extra entries of `sink.config`'s flow mapping, each starting with `, `.
+        sink_extra: &'static str,
+        /// SQL run in the source DB after [`ITEMS_DDL`].
+        extra_ddl: Option<&'static str>,
+        /// Extra entries of the pipeline's mapping, as YAML lines indented by four spaces.
+        pipeline_extra: &'static str,
+        /// Append-only persistence, so the data survives a server restart.
+        aof: bool,
+    }
+
+    struct RedisHarness {
+        _pg: PgContainer,
+        redis: RedisContainer,
+        src: String,
+        sys: String,
+        config: Config,
+    }
+
+    /// One entry read back.
+    struct Record {
+        stream: String,
+        fields: Vec<(String, Vec<u8>)>,
+        change: Change,
+    }
+
+    impl Record {
+        fn field(&self, name: &str) -> Option<&str> {
+            self.fields
+                .iter()
+                .find(|(n, _)| n == name)
+                .and_then(|(_, v)| std::str::from_utf8(v).ok())
+        }
+    }
+
+    impl RedisHarness {
+        async fn new(setup: RedisSetup) -> RedisHarness {
+            let pg = PgContainer::start().await;
+            pg.create_db(SOURCE_DB).await;
+            pg.create_db("sys").await;
+            let src = pg.url(SOURCE_DB);
+            exec(&src, ITEMS_DDL).await;
+            if let Some(ddl) = setup.extra_ddl {
+                exec(&src, ddl).await;
+            }
+            let redis = if setup.aof {
+                RedisContainer::start_with(RedisServerConfig::Aof).await
+            } else {
+                RedisContainer::start().await
+            };
+            // The tests compare the streams with the whole log after delivery: the janitor keeps
+            // delivered entries for the test's life.
+            let yaml = format!(
+                r#"
+system_db: "{sys}"
+log: {{ partitions: 4, retention: {{ keep: 1h }} }}
+sources:
+  - {{ id: e2e, kind: postgres, connection: "{src}", publication: e2e_pub }}
+pipelines:
+  - id: {PIPELINE}
+    source: e2e
+    sink: {{ kind: redis, config: {{ url: "{url}", stream: "cdc.{{table}}"{extra} }} }}
+{on_failure}
+{pipeline_extra}
+"#,
+                pipeline_extra = setup.pipeline_extra,
+                sys = pg.url("sys"),
+                url = redis.url(),
+                extra = setup.sink_extra,
+                on_failure = setup
+                    .on_failure
+                    .map(|f| format!("    on_failure: {f}"))
+                    .unwrap_or_default(),
+            );
+            let config = Config::parse_with_env(&yaml, |_| None).expect("valid config");
+            RedisHarness {
+                sys: pg.url("sys"),
+                _pg: pg,
+                redis,
+                src,
+                config,
+            }
+        }
+
+        async fn start(&self) -> Running {
+            let running = Running::start(self.config.clone()).await;
+            wait_for_active_slot(&self.src, &running).await;
+            running
+        }
+
+        async fn parking(&self) -> PgParking {
+            PgParking::connect(&self.sys)
+                .await
+                .expect("connect parking store")
+        }
+
+        fn len(&self, stream: &str) -> u64 {
+            command(self.redis.port(), &["XLEN", stream])
+                .ok()
+                .and_then(|r| r.strip_prefix(':').and_then(|n| n.parse().ok()))
+                .unwrap_or(0)
+        }
+
+        /// Every entry of `stream`, in stream order.
+        async fn read(&self, stream: &str) -> Vec<Record> {
+            read_stream(&self.redis.url(), stream)
+                .await
+                .into_iter()
+                .map(|(_, fields)| decode_record(stream, fields))
+                .collect()
+        }
+
+        /// Wait until [`STREAM`] holds `total` distinct changes (it may hold duplicates),
+        /// failing on [`REDIS_WAIT`] or if `run` exits.
+        async fn wait_for(&self, running: &mut Running, total: usize) {
+            let deadline = Instant::now() + REDIS_WAIT;
+            loop {
+                // A cheap count first: reading every entry is slow.
+                if self.len(STREAM) >= u64::try_from(total).unwrap() {
+                    let records = self.read(STREAM).await;
+                    if distinct(&changes(&records)).len() >= total {
+                        return;
+                    }
+                }
+                if running.task.is_finished() {
+                    let result = (&mut running.task).await;
+                    panic!("run exited while waiting for {total} changes: {result:?}");
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {total} changes in {STREAM}; {} entries",
+                    self.len(STREAM)
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+
+    /// Decode an entry (`payload` is a payload v1 change object) and check its fields against
+    /// the change.
+    fn decode_record(stream: &str, fields: Vec<(String, bytes::Bytes)>) -> Record {
+        let fields: Vec<(String, Vec<u8>)> = fields
+            .into_iter()
+            .map(|(name, value)| (name, value.to_vec()))
+            .collect();
+        let record = |change| Record {
+            stream: stream.to_owned(),
+            fields: fields.clone(),
+            change,
+        };
+        let payload = &fields
+            .iter()
+            .find(|(n, _)| n == "payload")
+            .expect("a payload field")
+            .1;
+        let element: Element = serde_json::from_slice(payload)
+            .unwrap_or_else(|e| panic!("payload is not a payload v1 change: {e}"));
+        let op = serde_json::to_value(element.op).expect("op");
+        let change = decode_element(element)
+            .unwrap_or_else(|e| panic!("payload: {e}"))
+            .change;
+        let record = record(change);
+        let idempotency = hex(&record.change.idempotency_key());
+        assert_eq!(
+            record.field(HEADER_IDEMPOTENCY_KEY),
+            Some(idempotency.as_str())
+        );
+        assert_eq!(record.field(HEADER_PAYLOAD_VERSION), Some("1"));
+        assert_eq!(record.field(HEADER_OP), op.as_str());
+        record
+    }
+
+    fn changes(records: &[Record]) -> Vec<Change> {
+        records.iter().map(|r| r.change.clone()).collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_redis_keeps_per_key_order() {
+        const KEYS: i64 = 50;
+        const TOTAL: usize = 2_000;
+        const WRITERS: u64 = 4;
+        let started = Instant::now();
+        let h = RedisHarness::new(RedisSetup::default()).await;
+        let mut running = h.start().await;
+
+        exec(
+            &h.src,
+            &format!("insert into items select g, 0 from generate_series(1, {KEYS}) g"),
+        )
+        .await;
+        let updates = u64::try_from(TOTAL).unwrap() - u64::try_from(KEYS).unwrap();
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|n| {
+                let count = updates / WRITERS + u64::from(n < updates % WRITERS);
+                spawn_updates(&h.src, n, KEYS, count)
+            })
+            .collect();
+        for writer in writers {
+            writer.await.expect("writer");
+        }
+        h.wait_for(&mut running, TOTAL).await;
+        running.stop().await;
+
+        let records = h.read(STREAM).await;
+        let delivered = changes(&records);
+        // No failure was injected: one entry per change.
+        assert_eq!(delivered.len(), TOTAL, "entries in {STREAM}");
+        assert_eq!(distinct(&delivered).len(), TOTAL, "duplicates");
+        assert_per_key_order(&delivered);
+        assert_contiguous_values(&delivered);
+
+        // Per key, the idempotency keys in the stream are the log's, in the log's order.
+        let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
+        let per_key = |changes: Vec<&Change>| {
+            let mut out: HashMap<i64, Vec<[u8; 16]>> = HashMap::new();
+            for c in changes {
+                out.entry(int_key(c)).or_default().push(c.idempotency_key());
+            }
+            out
+        };
+        let logged = read_log(&mut sys).await;
+        assert_eq!(logged.len(), TOTAL, "log length");
+        assert_eq!(
+            per_key(delivered.iter().collect()),
+            per_key(logged.iter().collect()),
+            "per-key idempotency key sequences: stream vs log"
+        );
+        assert_last_is_source_row(&delivered, &source_rows(&h.src).await);
+        eprintln!("e2e_redis_keeps_per_key_order: {:?}", started.elapsed());
+    }
+
+    /// The server is stopped (changes park, as retryable) and started again: everything is
+    /// delivered, in order.
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_redis_outage_parks_and_recovers_in_order() {
+        const KEYS: i64 = 100;
+        let started = Instant::now();
+        let h = RedisHarness::new(RedisSetup {
+            on_failure: Some("{ retry: { initial: 200ms, max: 2s } }"),
+            sink_extra: ", response_timeout_ms: 2000, connect_timeout_ms: 1000",
+            aof: true,
+            ..RedisSetup::default()
+        })
+        .await;
+        let store = h.parking().await;
+        let mut running = h.start().await;
+
+        write_rounds_on(&h.src, KEYS, 4).await;
+        h.wait_for(&mut running, 500).await;
+
+        h.redis.stop().await;
+        for _ in 0..5 {
+            exec(&h.src, "update items set v = v + 1").await;
+        }
+        let entries = poll(&mut running, "parked entries", async || {
+            let entries = parked(&store).await;
+            (!entries.is_empty()).then_some(entries)
+        })
+        .await;
+        assert!(
+            entries.iter().all(|e| e.status == ParkedStatus::Retrying),
+            "{entries:?}"
+        );
+
+        h.redis.start_again().await;
+        h.wait_for(&mut running, 1_000).await;
+        poll_for(
+            &mut running,
+            "an empty parked store",
+            REDIS_WAIT,
+            async || parked(&store).await.is_empty().then_some(()),
+        )
+        .await;
+        running.stop().await;
+
+        let delivered = changes(&h.read(STREAM).await);
+        assert_eq!(
+            distinct(&delivered).len(),
+            1_000,
+            "unexpected extra changes"
+        );
+        assert_log_order_with_replays(&delivered);
+        assert_histories(&delivered, KEYS, 9);
+        assert_last_is_source_row(&delivered, &source_rows(&h.src).await);
+        assert!(parked(&store).await.is_empty());
+        assert!(tombstones(&store).await.is_empty());
+        eprintln!(
+            "e2e_redis_outage_parks_and_recovers_in_order: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn e2e_redis_route_stream_per_table() {
+        let h = RedisHarness::new(RedisSetup {
+            extra_ddl: Some(
+                "create table regional(id int primary key, region text not null); \
+                 alter publication e2e_pub add table regional;",
+            ),
+            // `items` has no region: its route is null and the `cdc.{table}` template applies.
+            pipeline_extra: "    route:
+      stream: \"table == 'regional' ? 'cdc.regional.' + after.region : null\"
+      fields: \"{'region': table == 'regional' ? after.region : 'none'}\"",
+            ..RedisSetup::default()
+        })
+        .await;
+        let running = h.start().await;
+        exec(
+            &h.src,
+            "insert into items values (1, 0), (2, 0); \
+             insert into regional values (1, 'eu'), (2, 'us'), (3, 'eu'); \
+             update regional set region = 'us' where id = 3;",
+        )
+        .await;
+        let deadline = Instant::now() + REDIS_WAIT;
+        while h.len(STREAM) + h.len("cdc.regional.eu") + h.len("cdc.regional.us") < 6 {
+            assert!(!running.task.is_finished(), "run exited");
+            assert!(Instant::now() < deadline, "timed out waiting for 6 entries");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        running.stop().await;
+
+        // Per stream: (key, op, region field), sorted by key (keys of different log partitions
+        // arrive in any order; a key's own changes keep the stream order, which the sort keeps).
+        let on = |records: Vec<Record>| -> Vec<(i64, Op, String)> {
+            let mut out: Vec<(i64, Op, String)> = records
+                .iter()
+                .map(|r| {
+                    let region = r.field("region").expect("region field");
+                    (int_key(&r.change), r.change.op, region.to_owned())
+                })
+                .collect();
+            out.sort_by_key(|r| r.0);
+            out
+        };
+        let eu = h.read("cdc.regional.eu").await;
+        assert!(eu.iter().all(|r| r.stream == "cdc.regional.eu"));
+        assert_eq!(
+            on(eu),
+            vec![
+                (1, Op::Insert, "eu".to_owned()),
+                (3, Op::Insert, "eu".to_owned())
+            ]
+        );
+        assert_eq!(
+            on(h.read("cdc.regional.us").await),
+            vec![
+                (2, Op::Insert, "us".to_owned()),
+                (3, Op::Update, "us".to_owned())
+            ]
+        );
+        assert_eq!(
+            on(h.read(STREAM).await),
+            vec![
+                (1, Op::Insert, "none".to_owned()),
+                (2, Op::Insert, "none".to_owned()),
+            ]
+        );
+    }
 }

@@ -2878,3 +2878,140 @@ IDENTITY USING INDEX`). `KeySource::Ctid` (API enum value `ctid` too), `Backfill
 **Deferred.**
 - The local measurement (above) and the parked minors per task in `progress.md` and the decisions file.
 - Folding `tests/common/order.rs` and `e2e.rs`'s order checker together stays open from 4b.
+
+
+## Sinks batch 1: SQS, SNS, Redis (plan 13a, 2026-12-11)
+
+Plan: `docs/superpowers/plans/2026-12-11-sinks-batch-1.md` (Tasks 1 to 9); decisions D1 to D26, the owner rulings (D1, D7)
+and the execution record (rulings R1 to R13, deferred minors) are in `2026-12-11-sinks-batch-1-decisions.md`; briefs,
+reports and the ledger are in `.superpowers/sdd/2026-12-11-sinks-batch-1/`. User-facing: the site pages `sinks/sqs.md`,
+`sinks/sns.md`, `sinks/redis.md`, the generated configuration reference (Sink `sqs`, `sns`, `redis`), `concepts/delivery.md`
+(guarantee table), `concepts/routing.md` (route fields), `concepts/exactly-once.md`, `limitations.md` (SQS and SNS,
+Redis), `operations/monitoring.md` (`walle.sink.request.retries`), `security.md` (sink credentials), `deployment/helm.md`
+(IRSA and Pod Identity), `deployment/compose.md` (profiles `aws` and `redis`) and `getting-started/installation.md` (slim
+build). Branch `claude/plan-13a-sinks-d0f1f0`; nothing was pushed, tagged or released; the version stays `0.1.0-alpha.N`.
+
+**Design.**
+- **Core (Task 1).** A shared wave engine, `walle_core::sink::waves::deliver_in_waves` (`WaveSender`, `WaveLimits`):
+  wave *n* holds the *n*-th change of every key, packed into requests of at most `max_entries` and `max_request_bytes`
+  with up to `max_in_flight` in flight; a key's next change is sent only after its previous one was accepted, a failed key
+  stops (later changes get `EARLIER_KEY_FAILED`), and the next wave starts after the previous one finished. The fence is
+  checked before every request. `NameTemplate` (`{source}`, `{namespace}`, `{schema}`, `{table}`, `{key}`), `key_token`
+  (moved, unchanged, to `walle_core::group_key`) and `EARLIER_KEY_FAILED` live in core; Kafka and NATS only import them.
+  Telemetry gets `walle.sink.request.retries{sink,reason}` (`SinkRequestMetrics`).
+- **AWS (Tasks 3 to 5): one crate `walle-sink-aws`**, features `sqs` and `sns` (`crates/sinks/aws`). `aws-config`
+  1.13.4, `aws-sdk-sqs` 1.123.0, `aws-sdk-sns` 1.125.0 pinned; rustls with aws-lc-rs, no `ring`, OpenSSL or native-tls.
+  - Shared: `AwsConfig` (`region`, `endpoint_url`, `auth {profile, assume_role}`, timeouts, `max_attempts`,
+    `max_in_flight`, `max_message_bytes`), the lazy client (built at the first delivery), `attrs` (the attribute set
+    capped at 10: `walle-idempotency-key`, `walle-op`, `walle-source`, `walle-payload-version`, the fencing trio, and
+    `traceparent`, so at least two remain for `route.attributes`), `body` (payload v1 JSON, with U+FFFE and U+FFFF written
+    as `\ufffe` and `\uffff`: D18), `classify`, `retry`, `logging` (rate-limited ERROR), `redact`.
+  - **SDK retries are off** (D17); the sink retries a whole request up to `max_attempts` (default 3) for throttling,
+    5xx, timeouts and dispatch failures, with full-jitter backoff (100 ms base, 2 s cap), checking the fence before
+    every attempt and after waiting for an in-flight slot (R1). Per-entry failures go back to the worker's parking.
+  - FIFO targets (name ends in `.fifo`): `MessageGroupId` is `key_token` or `route.message_group_id`,
+    `MessageDeduplicationId` is the idempotency key (D20); a route group on a standard SNS topic is Fatal. Standard
+    targets are unordered.
+  - Targets are fixed strings plus `route.queue_url` / `route.topic_arn` (D14); a request never mixes targets and a key
+    routed to several keeps its order (R10). Credentials: the default chain (env, profile with SSO and
+    `credential_process`, IRSA, Pod Identity and ECS, EC2) with no IMDS region lookup, plus `auth.profile` and
+    `auth.assume_role`; STS and credential providers never use `endpoint_url` (set `AWS_ENDPOINT_URL_STS` for an
+    emulator with `assume_role`).
+  - **Region order (R11).** Config `region` (a mismatch with the target's region refuses to start and is a `walle check`
+    Fail) then the region in `queue_url`/`topic_arn` then env/profile only for a target without a region (R8, R9);
+    a routed target in another region is Fatal for that change.
+  - Errors (D13): `SenderFault` entries and local checks (size, attributes, group id, characters) are Fatal;
+    throttling, 5xx, a missing queue or topic, `AccessDenied`/`AuthorizationError` and KMS errors are Retryable, the
+    operator-fixable ones logged at ERROR every 10 s.
+- **Redis (Tasks 6 and 7): `walle-sink-redis`** (`crates/sinks/redis`), `redis` 1.8.4 pinned, BSL-1.0 allowed for
+  `xxhash-rust` (owner ruling D1). One `XADD` per change (`payload` plus the Kafka header set, then `route.fields`),
+  stream key from a template or `route.stream`, optional `MAXLEN ~` (`max_len`, off by default), pipelines of
+  `max_pipeline` sent one at a time, per-change outcomes, optional `WAITAOF` after each pipeline (`wait_aof`, off by
+  default: D9). Standalone and Cluster (D11); no Sentinel. A pipeline is split by hash slot under Cluster and
+  `WAITAOF` goes per slot (R13). **Client retries are 0** (a Cluster client's default 16 resent `XADD`s after the fence
+  check) so slot migration (`MOVED`/`ASK`/`TRYAGAIN`) surfaces as Retryable redelivery noise; a standalone reconnect begun
+  by a concurrent delivery can delay a pipeline up to `connect_timeout_ms`. A connection-level error stops the batch and
+  resets the connection. `tls.ca_file` replaces the native roots (R12). URL: only the `protocol` query parameter,
+  no `#fragment`, a numeric `/db`; secrets are scrubbed from every message.
+- **Capabilities (all three):** `at_most_once` and `at_least_once`, per-message outcomes; `exactly_once` is refused at
+  startup (D4). Redis has no idempotent `XADD` (D10): consumers dedup on `walle-idempotency-key`.
+- **Check (Task 8):** `SinkFactory::check` for each kind. AWS: `connect` (region, credentials, optional STS identity
+  bounded to 2 s, off the service endpoint), `queue`/`topic` (attributes; Fail when missing, Warn when
+  `GetQueueAttributes`/`GetTopicAttributes` is denied), `max_message_bytes`, `subscriptions` (SNS), `order`. Redis:
+  `connect` (version and mode, cluster mismatch), `eviction`, `persistence` (Fail for `wait_aof.local` without AOF),
+  `stream` (`TYPE`; ACL-denied is Ok "unknown").
+- **Binary (Task 8):** features `sqs`, `sns`, `redis` are default-on (owner ruling D7); the release binary is
+  61,017,072 B without them and 75,684,800 B with them (+14.7 MB, +24%). The installation page documents
+  `cargo build --release -p walle --no-default-features --features <kinds>`. `walle:dev` (dist profile) is 91.5 MB
+  against 79.4 MB before.
+- **Testkit (Task 2, 8):** `walle_testkit::moto` (`motoserver/moto:5.2.7`) and `walle_testkit::redis`
+  (`valkey/valkey:9.2.1-alpine`; `WALLE_TEST_REDIS` is a tag, or a full image reference when it holds `:` or `/`, for
+  example `redis:8.6-alpine`), one labelled container per test, the server process restarted inside the supervisor
+  (never the container), TLS from `fixtures/nats/tls`. Servers: plain, ACL, TLS and mTLS, maxmemory, AOF, single-node
+  Cluster. CI pulls the two images in the docker job.
+- **Compose (Task 9):** profile `aws` (`moto`, one-shot `aws-init` from `amazon/aws-cli:2.43.3` creating the FIFO queue
+  and FIFO topic `cdc.fifo` with a raw-delivery subscription; `walle.sqs.yaml`, demo credentials in the shared env) and
+  profile `redis` (`valkey/valkey:9.2.1-alpine --appendonly yes`; `walle.redis.yaml` with `wait_aof: {local: true}`).
+  `deploy/compose/smoke.sh` checks both (`receive-message`, `XRANGE`).
+
+**Rulings (R1 to R13, short; the decisions file has ruling, why and cost).**
+- R1 `send` gets the fence. R2 the moto fidelity check runs first in Task 3. R3 Redis parts of Task 8 after Task 7.
+  R4 the timeout-then-redelivery test does not assume the first attempt landed. R5 moto stays; per-entry `Failed` through
+  the real SDK is tested with wiremock. R6 extra AWS crates pinned exactly. R7 `aws-smithy-mocks` dropped (it turns on
+  `serde_json/preserve_order`). R8 no IMDS region. R9 synchronous region pre-check at build. R10 one wave loop, requests
+  split by target. R11 region order (config, target, env/profile). R12 `ca_file` replaces roots. R13 Cluster pipelines
+  split by slot, client retries 0.
+- Owner: D1 (redis-rs, BSL-1.0 allowed) and D7 (the three sinks stay default-on; +14.7 MB accepted).
+
+**Moto fidelity (R5, 5.2.7, real SDK).** FIFO dedup, group order and SNS raw delivery to SQS behave like AWS. Gaps:
+moto never returns a per-entry `Failed` (it accepts attribute names such as `aws.x` and control characters), an oversize
+batch is one whole-request 400, and `SubscriptionsConfirmed` stays 0. walle checks all of those locally, so no Docker test
+needs a server-side per-entry rejection; the mapping is tested against canned responses. Moto's cost per message grows
+with queue depth (a 1,000-message FIFO test takes about 28 s: emulator cost, not sink cost).
+
+**Suites** (ignored, Docker; one container per test; Apple M2 Pro, Docker Desktop; times from the task reports).
+- `crates/sinks/aws/tests/moto_fidelity.rs` (6 tests, about 3 s).
+- `crates/sinks/aws/tests/sqs.rs` (14 tests, 29 to 30 s: `per_key_order_in_fifo_group` is about 28 s of it; the rest
+  1.5 to 4.1 s alone, container start included; hot key of 200 changes delivered in about 1.3 s).
+- `crates/sinks/aws/tests/sns.rs` (6 tests, 3.2 to 6.4 s as a set), `tests/check.rs` (aws check, 6 tests, 3 s).
+- `crates/sinks/redis/tests/redis.rs` (20 tests when measured, 14.4 to 14.6 s sequentially; each 0.25 to 4 s, the restart
+  test about 4 s; hot key of 500 changes in 180 to 215 ms; 22 after the fix round, which added the Cluster-retries and
+  reply-count tests), `tests/check.rs` (8 tests, 3 s). Also 20/20 on `redis:8.6-alpine` before the fix round.
+- `crates/testkit` moto and redis (7 tests, 2.6 s).
+- `crates/bin/walle/tests/e2e.rs`: `e2e_sqs_fifo_keeps_per_key_order`, `e2e_sqs_outage_parks_and_recovers_in_order`,
+  `e2e_sqs_refuses_exactly_once` (24 s together, the last 6.5 s), `e2e_sns_fifo_to_sqs_keeps_per_key_order` (14.7 s),
+  `e2e_redis_keeps_per_key_order` (7.6 s), `e2e_redis_outage_parks_and_recovers_in_order` (9.0 s),
+  `e2e_redis_route_stream_per_table` (a few seconds).
+- Non-Docker: the aws crate has 91 lib tests (config, attrs, body, classify, retry, client, wiremock wire tests and the
+  sink and check tests), the redis crate 33, core's waves 15.
+
+**Deferred.**
+- `exactly_once` for Redis (a Lua script plus an offset key, D4); S3 offload for large SQS and SNS messages (D6); Redis
+  `IDMP` (D10) and Sentinel (D11); SNS topics with a raised maximum size above 256 KiB; moving Kafka's and NATS's
+  template parsers onto `NameTemplate` (D16); per-key pipelining across waves for hot keys (D5); renaming
+  `fixtures/nats/tls` to a shared folder (D21); Kinesis and Pub/Sub, which reuse the `walle.sink.request.retries` counter.
+- The minors per task are in the decisions file under "Deferred minors" (duplicated URL redactor and test scaffolding,
+  connection reset generation check, Cluster with `wait_aof` untested, credential resolution bounded only by
+  `request_timeout_ms`, and the rest).
+- **The image size gate (owner ruling, 2026-12-08).** Raised to 120 MB for the 91.5 MB image (headroom for the next sink
+  batch): `just docker-smoke` is changed on this branch. `.github/workflows/docker.yml` still says 80 MB, because the
+  permission classifier refused that edit; the coordinator changes that one line at merge.
+- **The tagline (owner ruling, 2026-12-08)** is now "Postgres change data capture to webhooks, queues and streams, with
+  per-sink delivery guarantees and horizontal scale-out" in the README, the Dockerfile and workflow image labels, the
+  Helm `Chart.yaml` (and its generated README), the binary crate's `description` and the site index description. The
+  `cli.rs` about text and the site index title use the short form "Postgres change data capture to webhooks, queues and
+  streams". The GitHub repository description is the owner's to update.
+
+**Verification** (Task 9, head `b523b39`, Apple M2 Pro, Docker Desktop; one run each).
+- `just ci` (fmt, clippy `-D warnings` for the workspace and for `-p walle --no-default-features`, `cargo test --workspace`):
+  exit 0, 2,049 passed, 0 failed, 609 ignored, 7 min 18 s from a clean `target`. `just deny` (advisories, licenses,
+  sources), `just secrets` (gitleaks, 81 commits), `just helm-check`, `just docs-check`, `just ui-check`,
+  `cargo +1.95 check --workspace --locked` and `cargo check -p walle --no-default-features`: all exit 0. The only warning is the
+  known unused `describe_labelled` in the testkit when no container feature is on (also on `main`).
+- Full `cargo test --workspace --locked --no-fail-fast -- --ignored`, one PG version at a time: PG 17 609 passed, 0 failed
+  in 1,941 s; PG 15 609/0 in 1,885 s; PG 19 609/0 in 1,607 s (the three sinks' Docker suites and e2e included). No test
+  containers were left (`docker ps -a` with the `walle.test.*` labels).
+- Compose smoke (`deploy/compose/smoke.sh` on a rebuilt `walle:dev`): `WALLE_CONFIG_FILE=walle.redis.yaml --profile redis`
+  and `WALLE_CONFIG_FILE=walle.sqs.yaml --profile aws` each reach `smoke: ok`: the insert reached the stream (`XRANGE`) and
+  the FIFO queue (`aws sqs receive-message` against moto, with the `walle-*` attributes); `down -v` left nothing. The
+  commented SNS variant in `walle.sqs.yaml` was not run.

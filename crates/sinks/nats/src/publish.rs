@@ -18,14 +18,11 @@ use futures::stream::FuturesUnordered;
 use opentelemetry::KeyValue;
 use tokio::time::Instant;
 use walle_core::Change;
-use walle_core::sink::{BatchOutcome, Delivery, ErrorClass, SinkError};
+use walle_core::sink::{BatchOutcome, Delivery, EARLIER_KEY_FAILED, ErrorClass, SinkError};
 use walle_telemetry::NatsMetrics;
 
 use crate::message::{EncodeOptions, encode};
 use crate::subject::SubjectTemplate;
-
-/// Reported for a change after an earlier change of its key failed in the same batch.
-pub(crate) const EARLIER_KEY_FAILED: &str = "not delivered: an earlier change of its key failed";
 
 /// Reported for changes not published because the delivery fence became invalid first.
 pub(crate) const FENCE_LOST: &str =

@@ -268,6 +268,10 @@ jobs:
         run: docker pull apache/kafka-native:4.3.2 && docker pull apache/kafka:4.3.2
       - name: Pull NATS image
         run: docker pull nats:2.15.3-alpine
+      - name: Pull moto image
+        run: docker pull motoserver/moto:5.2.7
+      - name: Pull Valkey image
+        run: docker pull valkey/valkey:9.2.1-alpine
       - name: integration tests
         run: cargo test --workspace --locked -- --ignored
       - name: Disk usage

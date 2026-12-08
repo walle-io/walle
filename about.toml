@@ -3,6 +3,8 @@
 # deny.toml ([licenses] allow) MUST keep exactly this allow-list; keep the two files in sync.
 accepted = [
     "Apache-2.0",
+    # xxhash-rust (a non-optional dependency of redis-rs); owner ruling D1
+    "BSL-1.0",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "CDLA-Permissive-2.0",

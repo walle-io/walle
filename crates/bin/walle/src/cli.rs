@@ -53,7 +53,7 @@ pub enum LogFormat {
 #[command(
     name = "walle",
     version,
-    about = "Postgres change data capture to webhooks, Kafka and NATS"
+    about = "Postgres change data capture to webhooks, queues and streams"
 )]
 pub struct Cli {
     /// Comma-separated roles to run.

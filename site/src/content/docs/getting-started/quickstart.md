@@ -99,6 +99,17 @@ The same directory holds variants of the demo:
   `WALLE_CONFIG_FILE=walle.nats.yaml docker compose --profile nats up -d --wait`. Then
   `docker compose --profile nats run --rm -T nats-init nats --server nats stream subjects CDC`
   lists what arrived (`stream get CDC --last-for <subject>` prints a message).
+- The `aws` profile adds moto (an AWS emulator), creates the FIFO queue `cdc.fifo` and a FIFO
+  topic subscribed to it, and adds an `at_least_once` [SQS](/walle/sinks/sqs/) pipeline:
+  `WALLE_CONFIG_FILE=walle.sqs.yaml docker compose --profile aws up -d --wait`. Then
+  `docker compose --profile aws run --rm -T --entrypoint aws aws-init sqs receive-message --queue-url http://moto:5000/123456789012/cdc.fifo --message-attribute-names All`
+  prints a message (it hides the message for the visibility timeout, so a second run shows nothing). `walle.sqs.yaml` shows how to publish through the [SNS](/walle/sinks/sns/)
+  topic instead.
+- The `redis` profile adds Valkey with the append-only file on and an `at_least_once`
+  [Redis Streams](/walle/sinks/redis/) pipeline with `wait_aof`:
+  `WALLE_CONFIG_FILE=walle.redis.yaml docker compose --profile redis up -d --wait`. Then
+  `docker compose --profile redis exec redis valkey-cli xrange cdc.main.public.orders - +` lists
+  the entries.
 - The `oidc` profile adds a demo Dex for single sign-on in the web UI:
   `WALLE_CONFIG_FILE=walle.oidc.yaml docker compose --profile oidc up -d --wait`.
 

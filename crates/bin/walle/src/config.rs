@@ -2767,6 +2767,82 @@ pipelines:
             .expect("the example builds");
     }
 
+    /// The commented `block` of pipeline `id` in `examples/walle.yaml`, uncommented, in a config
+    /// that holds only it, with `${AWS_EXTERNAL_ID}` and `${REDIS_PASSWORD}` set.
+    #[cfg(any(feature = "sqs", feature = "sns", feature = "redis"))]
+    fn example_pipeline(id: &str, kind: &str) -> Config {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/walle.yaml");
+        let example = std::fs::read_to_string(path).unwrap();
+        let block: String = example
+            .lines()
+            .skip_while(|l| *l != format!("  # - id: {id}"))
+            .take_while(|l| l.starts_with("  #"))
+            .map(|l| format!("  {}\n", l.get(4..).unwrap_or("")))
+            .collect();
+        assert!(block.contains(&format!("kind: {kind}")), "{block}");
+        let yaml = MINIMAL.replace(
+            "  - id: p1\n    source: main\n    sink: { kind: stdout }\n",
+            &block,
+        );
+        let env = |name: &str| match name {
+            "AWS_EXTERNAL_ID" => Some("xid".to_owned()),
+            "REDIS_PASSWORD" => Some("pw".to_owned()),
+            _ => None,
+        };
+        Config::parse_with_env(&yaml, env).unwrap()
+    }
+
+    #[cfg(any(feature = "sqs", feature = "sns", feature = "redis"))]
+    fn field_count(sink: &SinkConfig) -> usize {
+        sink.config.as_object().unwrap().len()
+    }
+
+    /// The commented SQS pipeline in `examples/walle.yaml` is valid and every field it shows
+    /// reaches the sink.
+    #[test]
+    #[cfg(feature = "sqs")]
+    fn example_sqs_pipeline_is_valid() {
+        let config = example_pipeline("users-to-sqs", "sqs");
+        let sink = &config.pipelines[0].sink;
+        assert_eq!(sink.kind, "sqs");
+        assert_eq!(sink.delivery, DeliveryGuarantee::AtLeastOnce);
+        assert_eq!(field_count(sink), 9, "{:?}", sink.config);
+        let sqs = walle_sink_aws::SqsConfig::from_value(sink.config.clone()).unwrap();
+        assert!(sqs.queue_url.ends_with("/users.fifo"));
+        assert_eq!(sqs.max_message_bytes, 1_048_576);
+        assert_eq!(sqs.aws.max_in_flight, 16);
+        assert_eq!(sqs.aws.region.as_deref(), Some("us-east-1"));
+        let role = sqs.aws.auth.unwrap().assume_role.unwrap();
+        assert_eq!(role.external_id.as_deref(), Some("xid"));
+        assert_eq!(role.duration_s, 3600);
+    }
+
+    #[test]
+    #[cfg(feature = "sns")]
+    fn example_sns_pipeline_is_valid() {
+        let config = example_pipeline("users-to-sns", "sns");
+        let sink = &config.pipelines[0].sink;
+        assert_eq!(sink.kind, "sns");
+        assert_eq!(field_count(sink), 2, "{:?}", sink.config);
+        let sns = walle_sink_aws::SnsConfig::from_value(sink.config.clone()).unwrap();
+        assert!(sns.topic_arn.ends_with(":users.fifo"));
+        assert_eq!(sns.max_message_bytes, 262_144);
+    }
+
+    #[test]
+    #[cfg(feature = "redis")]
+    fn example_redis_pipeline_is_valid() {
+        let config = example_pipeline("users-to-redis", "redis");
+        let sink = &config.pipelines[0].sink;
+        assert_eq!(sink.kind, "redis");
+        assert_eq!(field_count(sink), 10, "{:?}", sink.config);
+        let redis = walle_sink_redis::RedisConfig::from_value(sink.config.clone()).unwrap();
+        assert_eq!(redis.max_pipeline, 1000);
+        assert_eq!(redis.max_len, Some(1_000_000));
+        assert!(redis.auth.is_some() && redis.tls.is_some());
+        assert!(redis.wait_aof.is_some_and(|w| w.local));
+    }
+
     #[test]
     fn at_most_once_accepted_for_webhook() {
         let yaml = MINIMAL.replace(

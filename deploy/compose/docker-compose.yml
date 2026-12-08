@@ -6,6 +6,13 @@
 # NATS: WALLE_CONFIG_FILE=walle.nats.yaml docker compose --profile nats up -d --wait
 #   (a JetStream server plus a one-shot that creates the CDC stream; see walle.nats.yaml;
 #   `docker compose --profile nats run --rm -T nats-init nats --server nats stream subjects CDC` lists them)
+# AWS: WALLE_CONFIG_FILE=walle.sqs.yaml docker compose --profile aws up -d --wait
+#   (moto, an AWS emulator, plus a one-shot that creates the FIFO queue cdc.fifo and a FIFO topic
+#   subscribed to it; see walle.sqs.yaml. Read what arrived with
+#   `docker compose --profile aws run --rm -T --entrypoint aws aws-init sqs receive-message --queue-url http://moto:5000/123456789012/cdc.fifo --message-attribute-names All`)
+# Redis: WALLE_CONFIG_FILE=walle.redis.yaml docker compose --profile redis up -d --wait
+#   (Valkey with the append-only file on; see walle.redis.yaml.
+#   `docker compose --profile redis exec redis valkey-cli xrange cdc.main.public.orders - +` reads the stream)
 # OIDC sign-in with Dex (demo users alice / bob, see dex/config.yaml): the smoke script selects
 # walle.oidc.yaml itself; by hand, `WALLE_CONFIG_FILE=walle.oidc.yaml docker compose --profile oidc up -d --wait`,
 # then open http://localhost:8464 (the browser must resolve dex.localhost to loopback, as
@@ -26,6 +33,11 @@ x-walle-env: &walle-env
   WALLE_API_SESSION_KEY: ${WALLE_API_SESSION_KEY:-MsE0XIaAFdhdqDvcTeZIaQe5Zm2xtFnS5CtEC3lQuuJn0T8Yo5kNYYQHMaJD7dv3/5JfBQuhOXyrALxFDuMdUA==}
   # The OIDC client secret shared with dex/config.yaml (profile oidc). DEMO ONLY, public.
   WALLE_OIDC_CLIENT_SECRET: ${WALLE_OIDC_CLIENT_SECRET:-walle-dex-test-secret}
+  # The credentials the AWS SDK finds for profile aws: moto accepts any. DEMO ONLY, and shared by
+  # every profile because compose cannot scope an anchor's variables to one profile: when you leave
+  # moto for real AWS, remove these two, or they shadow the IAM role, IRSA or profile walle should use.
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
 
 services:
   postgres:
@@ -100,6 +112,52 @@ services:
       nats: { condition: service_healthy }
     restart: "no"
 
+  # Profile aws: moto, an AWS SQS and SNS emulator (same image as walle_testkit::moto), and a
+  # one-shot that creates what walle sends to (walle never creates queues or topics): the FIFO
+  # queue cdc.fifo and the FIFO topic cdc.fifo, with the queue subscribed to the topic (raw
+  # message delivery, so the queue receives the message as published). moto accepts any
+  # credentials and answers in the region of the request.
+  moto:
+    profiles: ["aws"]
+    image: motoserver/moto:5.2.7
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:5000/moto-api/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  aws-init:
+    profiles: ["aws"]
+    image: amazon/aws-cli:2.43.3
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        queue=$$(aws sqs create-queue --queue-name cdc.fifo --attributes FifoQueue=true --query QueueUrl --output text)
+        arn=$$(aws sqs get-queue-attributes --queue-url "$$queue" --attribute-names QueueArn --query Attributes.QueueArn --output text)
+        topic=$$(aws sns create-topic --name cdc.fifo --attributes FifoTopic=true --query TopicArn --output text)
+        aws sns subscribe --topic-arn "$$topic" --protocol sqs --notification-endpoint "$$arn" --attributes RawMessageDelivery=true
+        echo "queue $$queue, topic $$topic"
+    environment:
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: eu-west-1
+      AWS_ENDPOINT_URL: http://moto:5000
+    depends_on:
+      moto: { condition: service_healthy }
+    restart: "no"
+
+  # Profile redis: Valkey with the append-only file on, so wait_aof works (same image as
+  # walle_testkit::redis). Streams live in memory: no persistence volume in this demo.
+  redis:
+    profiles: ["redis"]
+    image: valkey/valkey:9.2.1-alpine
+    command: ["valkey-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
   # Profile oidc: a demo identity provider for the web UI's "Single sign-on". The issuer is
   # http://dex.localhost:5556/dex for both sides: the browser resolves *.localhost to loopback
   # (and reaches the published port), the walle container resolves the dex.localhost network
@@ -160,6 +218,8 @@ services:
       receiver: { condition: service_started }
       kafka: { condition: service_healthy, required: false }
       nats-init: { condition: service_completed_successfully, required: false }
+      aws-init: { condition: service_completed_successfully, required: false }
+      redis: { condition: service_healthy, required: false }
       dex: { condition: service_started, required: false }
     restart: unless-stopped
     stop_grace_period: 30s

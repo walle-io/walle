@@ -51,7 +51,7 @@ jobs:
           docker run --rm -v "$PWD/examples:/etc/walle:ro" "$IMAGE" check
           if docker run --rm "$IMAGE" health --url http://127.0.0.1:1/readyz; then exit 1; fi
           docker image inspect "$IMAGE" --format '{{.Config.User}} {{.Size}}' \
-            | awk '$1 == "65532" && $2 < 80000000 { ok = 1; print } END { exit !ok }'
+            | awk '$1 == "65532" && $2 < 120000000 { ok = 1; print } END { exit !ok }'
       - name: Web UI is served
         run: deploy/image-ui-smoke.sh
       # Fails on fixable High or Critical vulnerabilities; the report keeps every severity.

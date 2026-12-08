@@ -84,6 +84,39 @@
       },
       "type": "object"
     },
+    "AssumeRole": {
+      "additionalProperties": false,
+      "description": "`auth.assume_role`.",
+      "properties": {
+        "duration_s": {
+          "default": 3600,
+          "description": "The session length in seconds, 900 to 43200.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "external_id": {
+          "description": "The external id, when the role's trust policy requires one; normally `${VAR}`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role_arn": {
+          "description": "The ARN of the role.",
+          "type": "string"
+        },
+        "session_name": {
+          "default": "walle",
+          "description": "The session name, as shown in CloudTrail.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "role_arn"
+      ],
+      "type": "object"
+    },
     "AuditConfig": {
       "additionalProperties": false,
       "description": "The audit log.",
@@ -245,6 +278,31 @@
           "type": "string"
         }
       ]
+    },
+    "AwsAuth": {
+      "additionalProperties": false,
+      "description": "`sink.config.auth`: where the credentials come from.",
+      "properties": {
+        "assume_role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AssumeRole"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Assume a role on top of the base credentials."
+        },
+        "profile": {
+          "description": "A named profile of the shared AWS config and credentials files.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     },
     "BackfillSettings": {
       "additionalProperties": false,
@@ -1365,6 +1423,142 @@
       },
       "type": "object"
     },
+    "RedisAuth": {
+      "additionalProperties": false,
+      "description": "`sink.config.auth`.",
+      "properties": {
+        "password": {
+          "description": "The password; normally `${VAR}`.",
+          "type": "string"
+        },
+        "username": {
+          "description": "The ACL user; omitted: the `default` user.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "password"
+      ],
+      "type": "object"
+    },
+    "RedisConfig": {
+      "additionalProperties": false,
+      "description": "`sink.config` of a `kind: redis` sink: one stream entry per change (`XADD`). walle never\ncreates, alters or deletes a key beyond the entries it appends (and the trimming `max_len`\nasks for).",
+      "properties": {
+        "auth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RedisAuth"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Credentials; not together with credentials in the URL."
+        },
+        "cluster": {
+          "default": false,
+          "description": "Redis Cluster: `url` items are seeds, and `/db` is refused.",
+          "type": "boolean"
+        },
+        "connect_timeout_ms": {
+          "default": 5000,
+          "description": "The longest a connection attempt takes, 1 to 600000.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_len": {
+          "description": "`MAXLEN ~ n` on every `XADD`, 1 to 2^63. Omitted: the stream grows without bound.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_pipeline": {
+          "default": 1000,
+          "description": "`XADD`s per pipeline round trip within a wave, 1 to 10000.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "response_timeout_ms": {
+          "default": 10000,
+          "description": "The longest a pipeline waits for its replies, 1 to 600000.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stream": {
+          "description": "Stream key template: `{source}`, `{namespace}`, `{schema}`, `{table}`, `{key}`; `{{` and\n`}}` are literal braces. A rendered key is 1 to 1024 bytes.",
+          "type": "string"
+        },
+        "tls": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RedisTls"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Certificates; requires `rediss://`."
+        },
+        "url": {
+          "$ref": "#/$defs/Urls",
+          "description": "A `redis://` or `rediss://` URL, or a list of them (Cluster seeds). User, password and\n`/db` in the URL work."
+        },
+        "wait_aof": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WaitAof"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Omitted: no `WAITAOF`."
+        }
+      },
+      "required": [
+        "url",
+        "stream"
+      ],
+      "type": "object"
+    },
+    "RedisTls": {
+      "additionalProperties": false,
+      "description": "`sink.config.tls`: files in PEM format.",
+      "properties": {
+        "ca_file": {
+          "description": "CA certificates that sign the server's certificate. Omitted: the native root store. Given:\nthese replace the native roots (redis-rs does not merge them).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cert_file": {
+          "description": "The client certificate chain (mutual TLS); needs `key_file`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key_file": {
+          "description": "The client's private key; needs `cert_file`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RetentionConfig": {
       "additionalProperties": false,
       "description": "`log.retention`: how the janitor trims the log.",
@@ -1624,6 +1818,90 @@
           "if": {
             "properties": {
               "kind": {
+                "const": "redis"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/RedisConfig"
+              },
+              "delivery": {
+                "enum": [
+                  "at_most_once",
+                  "at_least_once"
+                ]
+              }
+            },
+            "required": [
+              "config"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "sns"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/SnsConfig"
+              },
+              "delivery": {
+                "enum": [
+                  "at_most_once",
+                  "at_least_once"
+                ]
+              }
+            },
+            "required": [
+              "config"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "sqs"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/SqsConfig"
+              },
+              "delivery": {
+                "enum": [
+                  "at_most_once",
+                  "at_least_once"
+                ]
+              }
+            },
+            "required": [
+              "config"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
                 "const": "stdout"
               }
             },
@@ -1699,6 +1977,9 @@
           "enum": [
             "kafka",
             "nats",
+            "redis",
+            "sns",
+            "sqs",
             "stdout",
             "webhook"
           ],
@@ -1707,6 +1988,80 @@
       },
       "required": [
         "kind"
+      ],
+      "type": "object"
+    },
+    "SnsConfig": {
+      "additionalProperties": false,
+      "description": "The `sns` sink's settings: the topic, the message size limit and the common AWS settings.",
+      "properties": {
+        "auth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AwsAuth"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Omitted: the default credential chain."
+        },
+        "connect_timeout_ms": {
+          "default": 5000,
+          "description": "The connect timeout, 1 to 600000.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "endpoint_url": {
+          "description": "An `http://` or `https://` endpoint, for emulators, VPC endpoints and FIPS endpoints.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_attempts": {
+          "default": 3,
+          "description": "Attempts per batch request inside one `deliver` (fence-checked; whole-request retryable\nerrors only), 1 to 10. The SDK's own retries are off.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_in_flight": {
+          "default": 16,
+          "description": "Batch requests in flight in one `deliver`, 1 to 256.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_message_bytes": {
+          "default": 262144,
+          "description": "The largest message (body plus attributes, as AWS counts them) and request, 1024 to\n262144. A larger change is `Fatal`.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "region": {
+          "description": "The region. Omitted: the region inside the queue URL or topic ARN, else the SDK chain\n(`AWS_REGION`, the profile). A region that differs from the one in the queue URL or topic\nARN is refused.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_timeout_ms": {
+          "default": 10000,
+          "description": "The SDK's `operation_attempt_timeout`, 1 to 600000.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "topic_arn": {
+          "description": "The topic ARN, `arn:<partition>:sns:<region>:<account>:<name>`. FIFO when the name ends in\n`.fifo`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "topic_arn"
       ],
       "type": "object"
     },
@@ -1776,6 +2131,80 @@
         "kind",
         "connection",
         "publication"
+      ],
+      "type": "object"
+    },
+    "SqsConfig": {
+      "additionalProperties": false,
+      "description": "The `sqs` sink's settings: the queue, the message size limit and the common AWS settings.",
+      "properties": {
+        "auth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AwsAuth"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Omitted: the default credential chain."
+        },
+        "connect_timeout_ms": {
+          "default": 5000,
+          "description": "The connect timeout, 1 to 600000.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "endpoint_url": {
+          "description": "An `http://` or `https://` endpoint, for emulators, VPC endpoints and FIPS endpoints.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_attempts": {
+          "default": 3,
+          "description": "Attempts per batch request inside one `deliver` (fence-checked; whole-request retryable\nerrors only), 1 to 10. The SDK's own retries are off.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_in_flight": {
+          "default": 16,
+          "description": "Batch requests in flight in one `deliver`, 1 to 256.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_message_bytes": {
+          "default": 1048576,
+          "description": "The largest message (body plus attributes, as AWS counts them) and request, 1024 to\n1048576. A larger change is `Fatal`.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "queue_url": {
+          "description": "The queue URL (`https://` or `http://`). FIFO when its last path segment ends in `.fifo`.",
+          "type": "string"
+        },
+        "region": {
+          "description": "The region. Omitted: the region inside the queue URL or topic ARN, else the SDK chain\n(`AWS_REGION`, the profile). A region that differs from the one in the queue URL or topic\nARN is refused.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_timeout_ms": {
+          "default": 10000,
+          "description": "The SDK's `operation_attempt_timeout`, 1 to 600000.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "queue_url"
       ],
       "type": "object"
     },
@@ -2083,6 +2512,46 @@
           "default": true,
           "description": "Offer the paste-a-token sign-in when the `tokens` method is on. Default true.",
           "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "Urls": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "`\"redis://h:6379\"` or `[\"redis://a:6379\", \"redis://b:6379\"]`."
+    },
+    "WaitAof": {
+      "additionalProperties": false,
+      "description": "`sink.config.wait_aof`: after each pipeline, `WAITAOF local replicas timeout_ms`.",
+      "properties": {
+        "local": {
+          "default": false,
+          "description": "Wait for the primary's own `fsync`.",
+          "type": "boolean"
+        },
+        "replicas": {
+          "default": 0,
+          "description": "Replicas that must acknowledge an `fsync`, 0 to 16.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "timeout_ms": {
+          "default": 1000,
+          "description": "The longest `WAITAOF` blocks, 1 to 60000; must be less than `response_timeout_ms`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "type": "object"

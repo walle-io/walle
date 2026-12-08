@@ -18,9 +18,7 @@ testing = []
 # provider), `kv`, `object-store`, `service`, `websockets` (no ws:// yet), `nuid`, `crypto`.
 async-nats.workspace = true
 async-trait.workspace = true
-blake3.workspace = true
 bytes.workspace = true
-data-encoding.workspace = true
 futures.workspace = true
 nkeys.workspace = true
 opentelemetry.workspace = true

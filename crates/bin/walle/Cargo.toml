@@ -1,6 +1,6 @@
 [package]
 name = "walle"
-description = "walle: Postgres change data capture to webhooks, Kafka and NATS"
+description = "walle: Postgres change data capture to webhooks, queues and streams, with per-sink delivery guarantees and horizontal scale-out"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,11 +16,17 @@ name = "walle"
 path = "src/main.rs"
 
 [features]
-default = ["kafka", "nats", "ui"]
+default = ["kafka", "nats", "sqs", "sns", "redis", "ui"]
 # The `kafka` sink kind (builds librdkafka from source: needs a C compiler, make and perl).
 kafka = ["dep:walle-sink-kafka"]
 # The `nats` sink kind (NATS JetStream).
 nats = ["dep:walle-sink-nats"]
+# The `sqs` sink kind (Amazon SQS, through the AWS SDK).
+sqs = ["dep:walle-sink-aws", "walle-sink-aws/sqs"]
+# The `sns` sink kind (Amazon SNS, through the AWS SDK).
+sns = ["dep:walle-sink-aws", "walle-sink-aws/sns"]
+# The `redis` sink kind (Redis Streams).
+redis = ["dep:walle-sink-redis"]
 # The web UI (`ui/dist` embedded; a placeholder page when it is not built).
 ui = ["walle-api/ui"]
 
@@ -53,8 +59,10 @@ uuid = { workspace = true, features = ["std"] }
 walle-api.workspace = true
 walle-core.workspace = true
 walle-log-sql.workspace = true
+walle-sink-aws = { workspace = true, optional = true }
 walle-sink-kafka = { workspace = true, optional = true }
 walle-sink-nats = { workspace = true, optional = true }
+walle-sink-redis = { workspace = true, optional = true }
 walle-sink-stdout.workspace = true
 walle-sink-webhook.workspace = true
 walle-source-postgres.workspace = true
@@ -66,11 +74,13 @@ walle-worker.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+walle-sink-aws = { workspace = true, features = ["testing", "sqs", "sns"] }
 walle-sink-kafka = { workspace = true, features = ["testing"] }
 walle-sink-nats = { workspace = true, features = ["testing"] }
+walle-sink-redis = { workspace = true, features = ["testing"] }
 walle-log-sql = { workspace = true, features = ["testing"] }
 walle-telemetry = { workspace = true, features = ["testing"] }
-walle-testkit = { workspace = true, features = ["pg", "kafka", "nats"] }
+walle-testkit = { workspace = true, features = ["pg", "kafka", "nats", "moto", "redis"] }
 wiremock.workspace = true
 
 [lints]

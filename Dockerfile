@@ -88,7 +88,7 @@ FROM ${RUNTIME_IMAGE} AS runtime
 # GHCR shows the description of a multi-arch image from its index annotation, which edge.yml and
 # release.yml set to the same text (IMAGE_DESCRIPTION); this label covers each platform image.
 LABEL org.opencontainers.image.source="https://github.com/walle-io/walle" \
-      org.opencontainers.image.description="Postgres change data capture to webhooks, Kafka and NATS, with per-sink delivery guarantees, built to scale out."
+      org.opencontainers.image.description="Postgres change data capture to webhooks, queues and streams, with per-sink delivery guarantees and horizontal scale-out."
 COPY --from=build /out/walle /usr/local/bin/walle
 COPY LICENSE /usr/share/doc/walle/LICENSE
 COPY --from=build /out/THIRD-PARTY-LICENSES.html /usr/share/doc/walle/THIRD-PARTY-LICENSES.html

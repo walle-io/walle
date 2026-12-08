@@ -71,13 +71,13 @@ deny:
 docker:
     docker buildx build --load -t walle:dev .
 
-# Checks the image from `just docker`: runs as 65532, serves the web UI with its CSP, under 80 MB (measured 69.1 MB with the dist profile's one codegen unit; the gate catches accidental bloat), config check, health exit code, and
+# Checks the image from `just docker`: runs as 65532, serves the web UI with its CSP, under 120 MB (91.5 MB measured with the SQS, SNS and Redis sinks, plan 13a; 69.1 MB before them; owner ruling: headroom for the next sink batch, the gate catches accidental bloat), config check, health exit code, and
 # that the bookworm tarball binary runs on Debian.
 docker-smoke:
     docker run --rm walle:dev --version
     docker run --rm -v $PWD/examples:/etc/walle:ro walle:dev check
     ! docker run --rm walle:dev health --url http://127.0.0.1:1/readyz
-    docker image inspect walle:dev --format '{{ "{{.Config.User}} {{.Size}}" }}' | awk '$1 == "65532" && $2 < 80000000 { ok = 1; print } END { exit !ok }'
+    docker image inspect walle:dev --format '{{ "{{.Config.User}} {{.Size}}" }}' | awk '$1 == "65532" && $2 < 120000000 { ok = 1; print } END { exit !ok }'
     deploy/image-ui-smoke.sh
     rm -rf target/tarball
     docker buildx build --target tarball --output type=local,dest=target/tarball .

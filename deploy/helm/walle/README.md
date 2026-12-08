@@ -2,7 +2,7 @@
 
 ![Version: 0.0.1](https://img.shields.io/badge/Version-0.0.1-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.0.1](https://img.shields.io/badge/AppVersion-0.0.1-informational?style=flat-square)
 
-Change data capture from Postgres to webhooks, Kafka and NATS, through a durable Postgres-backed log.
+Postgres change data capture to webhooks, queues and streams, with per-sink delivery guarantees and horizontal scale-out.
 
 walle is a change-data-capture tool: it streams a source database's changes to sinks (webhooks, Kafka,
 NATS and more) with a durable log in between. This chart runs it on Kubernetes in one of two modes:
@@ -110,7 +110,7 @@ site: <https://walle-io.github.io/walle/deployment/helm/>.
 | service.annotations | object | `{}` | The API Service annotations. |
 | service.port | int | `8464` | The API Service port. |
 | service.type | string | `"ClusterIP"` | The API Service type (it exposes only the `api` port). |
-| serviceAccount.annotations | object | `{}` | Its annotations, e.g. a cloud identity. |
+| serviceAccount.annotations | object | `{}` | Its annotations, e.g. a cloud identity (`eks.amazonaws.com/role-arn` for IRSA, so the SQS and SNS sinks find AWS credentials). |
 | serviceAccount.create | bool | `true` | Create a ServiceAccount (its token is never mounted). |
 | serviceAccount.name | string | `""` | Its name; empty means the full name. |
 | shutdownTimeoutSeconds | int | `25` | How long a stop may take, in seconds; rendered as the config's `shutdown_timeout`. |

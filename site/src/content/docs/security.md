@@ -67,6 +67,29 @@ See [Sessions, cookies and CSRF](/walle/operations/web-ui/#sessions-cookies-and-
   (see [Connection URLs and TLS](/walle/sources/postgres/#connection-urls-and-tls)).
 - **Kafka and NATS** sinks take their own TLS and authentication settings (see
   [Kafka](/walle/sinks/kafka/#config) and [NATS](/walle/sinks/nats/#config)).
+- **SQS and SNS** talk to AWS over HTTPS (rustls) and sign with the AWS credential chain; walle's
+  config never holds access keys. **Redis** takes `rediss://` and a `tls` block with a private CA
+  and client certificate (see [Redis](/walle/sinks/redis/#config)).
+
+## Sink credentials and permissions
+
+Give each sink the least it needs, and keep keys out of walle's config:
+
+- **SQS**: `sqs:SendMessage` on the queue (it covers `SendMessageBatch`), plus
+  `sqs:GetQueueAttributes` if you run `walle check --connect`. **SNS**: `sns:Publish` on the topic,
+  plus `sns:GetTopicAttributes` for the check. For a queue or topic encrypted with a customer
+  managed KMS key, also `kms:GenerateDataKey` and `kms:Decrypt` on the key. walle never creates,
+  alters or purges a queue or topic, so it needs nothing else (see
+  [SQS: IAM permissions](/walle/sinks/sqs/#iam-permissions)).
+- **AWS credentials** come from the SDK's default chain (environment, profile, SSO,
+  `credential_process`, web identity, EKS Pod Identity, ECS and EC2 credentials), optionally
+  followed by `auth.assume_role`. Prefer a role attached to the workload: IRSA or Pod Identity on
+  Kubernetes (see [Helm](/walle/deployment/helm/#cloud-identities-irsa-and-pod-identity)). There is
+  no access-key field. `assume_role.external_id` is a secret: use `${ENV}`.
+- **Redis**: an ACL user limited to `+xadd` on the stream keys (plus `+waitaof` with `wait_aof` and
+  `+cluster|slots` with `cluster: true`, `+select` with a non-zero `/db` in the URL; see
+  [Redis: ACL permissions](/walle/sinks/redis/#acl-permissions)), with the password in
+  `auth.password` as `${ENV}`.
 
 ## What is redacted
 
@@ -74,6 +97,8 @@ See [Sessions, cookies and CSRF](/walle/operations/web-ui/#sessions-cookies-and-
   and connection errors, and every log line is masked the same way. Passwords are never printed by
   `walle check`. A value under 8 characters is masked only where it is a whole token (see
   [Run it](/walle/getting-started/installation/#run-it)).
+- **Sink secrets** (`auth.password`, `assume_role.external_id`, credentials inside a Redis URL or
+  an SQS or SNS endpoint) never appear in `Debug` output, errors or logs.
 - **The API** never returns a secret: sink config, connection strings and passwords, tokens and
   their hashes. A pipeline's `filter` and `route` are served as written, with `${ENV}` references
   uninterpolated; text written literally into an expression is visible to every viewer, so put

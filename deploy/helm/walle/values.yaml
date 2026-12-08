@@ -78,7 +78,7 @@ serviceAccount:
   create: true
   # -- Its name; empty means the full name.
   name: ""
-  # -- Its annotations, e.g. a cloud identity.
+  # -- Its annotations, e.g. a cloud identity (`eks.amazonaws.com/role-arn` for IRSA, so the SQS and SNS sinks find AWS credentials).
   annotations: {}
 
 # -- The pod security context (Pod Security Standard "restricted").

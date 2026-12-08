@@ -57,7 +57,7 @@ See [Scaling out](/walle/concepts/scaling/).
   duplicate: no change is lost or invented. But a receiver that applies deliveries in arrival
   order can be left holding the older version of a key until that key changes again, or for good
   if it never does. walle aborts a webhook request when it notices the loss before the request
-  is complete, and checks the lease before each Kafka or NATS produce; it cannot recall bytes
+  is complete, and checks the lease before each Kafka or NATS produce and each SQS, SNS or Redis request; it cannot recall bytes
   already handed to the HTTP stack or the client's buffers. A receiver that must keep exact
   per-key order rejects stale deliveries by `walle-epoch` per (`walle-pipeline`,
   `walle-partition`), or applies a change only if its `offset` is greater than the last one
@@ -359,6 +359,47 @@ See [NATS](/walle/sinks/nats/).
   after a reconnect and land behind a later change of its key.
 - _No core-NATS fire-and-forget mode_, no `ws://` or `wss://` servers, and no escaping of
   illegal names in subjects (a CEL `route.subject` can encode them).
+
+## SQS and SNS sinks
+
+See [SQS](/walle/sinks/sqs/) and [SNS](/walle/sinks/sns/).
+
+- _No `exactly_once`._ SQS and SNS have no transactions; a FIFO queue or topic drops a repeated
+  `MessageDeduplicationId` for 5 minutes (a fixed window), and past it a redelivered change is
+  stored again.
+- _Standard queues and topics do not keep order_, not even for one key, and can deliver a message
+  twice. Use a FIFO queue or topic for per-key order.
+- _No S3 offload for large messages._ A change over `max_message_bytes` (at most 1 MiB for SQS and
+  256 KiB for SNS) goes to the dead-letter queue. A topic whose maximum was raised above 256 KiB is
+  still capped at 256 KiB.
+- _A hot key costs round trips:_ one key's changes in a batch are sent one request at a time, one round trip per change.
+- _walle never creates a queue, a topic or a subscription._ A missing queue or topic is a
+  retryable failure that parks changes until it exists.
+- _The attribute set is capped at 10_, of which walle uses up to eight; a route that adds more than
+  the rest is a fatal delivery error for that change.
+- _One sink sends to one region._ A routed queue URL or topic ARN in another region is a fatal
+  error for that change, and a configured `region` that differs from the target's refuses to start.
+- _Emulators and STS._ `endpoint_url` never applies to STS or the credential providers: with an
+  emulator and `assume_role`, set `AWS_ENDPOINT_URL_STS`. walle's tests use moto, which never
+  returns a per-entry failure; the per-entry mapping is tested against scripted responses, and
+  no test calls AWS.
+
+## Redis sink
+
+See [Redis Streams](/walle/sinks/redis/).
+
+- _No `exactly_once`_, and no idempotent `XADD`: any redelivery of an entry already written
+  (an unknown outcome, a short `WAITAOF`, a lease loss) is a second entry. Dedup on `walle-idempotency-key`.
+- _Durability needs `wait_aof`._ Without it, an acknowledged entry can be lost when the primary
+  crashes or fails over, and `wait_aof` is off by default (it fails without AOF). A
+  `maxmemory-policy` that evicts keys drops streams silently.
+- _`max_len` trims data consumers have not read_; with none set, streams grow without a bound.
+- _No Sentinel._ Standalone and Cluster only. Only a single-node cluster is part of walle's tests.
+- _Cluster slot migration is noisy._ Client retries and redirects are off, so `MOVED`, `ASK` and
+  `TRYAGAIN` surface as retryable and the changes are redelivered; expect some retry noise during
+  a reshard or failover.
+- _A hot key costs round trips:_ one key's changes in a batch go in one pipeline each.
+- _`tls.ca_file` replaces the system root store_ (it is not added to it).
 
 ## Management API
 

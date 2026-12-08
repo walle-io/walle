@@ -41,8 +41,26 @@ pipelines:
 - **`at_most_once`**: a failed change is dropped (tombstoned), never retried. With a sink that
   takes a batch all or nothing (the webhook sink), any failure drops the whole batch.
 - **`exactly_once`**: needs a sink that supports transactions: the [Kafka](/walle/sinks/kafka/)
-  and [NATS](/walle/sinks/nats/) sinks do; `stdout` and `webhook` reject it at startup. It works
+  and [NATS](/walle/sinks/nats/) sinks do; `stdout`, `webhook`, [SQS](/walle/sinks/sqs/),
+  [SNS](/walle/sinks/sns/) and [Redis](/walle/sinks/redis/) reject it at startup. It works
   differently from the other two, see [Exactly once](/walle/concepts/exactly-once/).
+
+What each sink guarantees:
+
+| sink    | `at_least_once`                                                                               | `at_most_once`              | `exactly_once` |
+| ------- | --------------------------------------------------------------------------------------------- | --------------------------- | -------------- |
+| stdout  | a change may be printed twice after a retry                                                   | a failed change is dropped  | no             |
+| webhook | a batch may be posted twice; the receiver dedups on `idempotency-key`                         | a failed batch is dropped   | no             |
+| Kafka   | a record may be produced twice after a retry                                                  | a failed record is dropped  | yes            |
+| NATS    | no duplicate inside the stream's `duplicate_window` (`Nats-Msg-Id`), twice past it            | a failed publish is dropped | yes            |
+| SQS     | FIFO: no duplicate within 5 minutes (`MessageDeduplicationId`); standard: may be stored twice | a failed message is dropped | no             |
+| SNS     | FIFO: no duplicate within 5 minutes; standard: may be published twice                         | a failed message is dropped | no             |
+| Redis   | an unknown outcome is redelivered as a second entry; dedup on `walle-idempotency-key`         | a failed entry is dropped   | no             |
+
+Order per key holds on every sink except standard SQS queues and standard SNS topics, which do not
+order messages at all. A `route` that splits one key across targets (topics, subjects, queues,
+streams or paths) breaks per-key order on any sink: see [Ordering](/walle/concepts/routing/#ordering).
+See each sink's page.
 
 ## Retries
 
@@ -110,6 +128,10 @@ What walle does about it:
 - **Kafka and NATS, `at_least_once`**: walle checks the lease before each record is produced or
   published. Records already in the client's buffers before the loss (librdkafka, async-nats) can
   still be flushed after a resume.
+- **SQS, SNS and Redis, `at_least_once`**: walle checks the lease before every request or
+  pipeline, and before every in-sink retry of an SQS or SNS request. A request already on the wire
+  when the lease is lost can still be accepted. These sinks keep no client-side buffer that could
+  flush later, and the Redis client's own retries are off.
 - **`exactly_once`** is not affected: the sink fences the stale writer.
 - **Single mode** is not affected by the stale-duplicate case: one process owns every partition.
   It still gets what this section adds: the `walle-pipeline`, `walle-partition` and `walle-epoch`
@@ -142,6 +164,8 @@ epochs of different pipelines (or partitions) are unrelated. Use one of these:
 | ----------- | ------------------------------- | -------------------------------- | ---------------------------- | ------------------------------------- |
 | webhook     | `walle-pipeline` request header | `walle-partition` request header | `walle-epoch` request header | `offset` of each element of `changes` |
 | Kafka, NATS | `walle-pipeline` record header  | `walle-partition` record header  | `walle-epoch` record header  | `offset` in the value                 |
+| SQS, SNS    | `walle-pipeline` attribute      | `walle-partition` attribute      | `walle-epoch` attribute      | `offset` in the body                  |
+| Redis       | `walle-pipeline` entry field    | `walle-partition` entry field    | `walle-epoch` entry field    | `offset` in the `payload` field       |
 
 A 409 does not hurt walle. The stale owner treats it as a fatal error but cannot park the change,
 because its lease is gone, so nothing changes. The new owner never sees the 409 from a receiver

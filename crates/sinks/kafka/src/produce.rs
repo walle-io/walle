@@ -12,13 +12,10 @@ use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::future_producer::OwnedDeliveryResult;
 use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord};
 use walle_core::Change;
-use walle_core::sink::{BatchOutcome, Delivery, ErrorClass, SinkError};
+use walle_core::sink::{BatchOutcome, Delivery, EARLIER_KEY_FAILED, ErrorClass, SinkError};
 
 use crate::record::{TopicTemplate, encode};
 use crate::sink::{WalleContext, classify};
-
-/// Reported for a change after an earlier change of its key failed in the same batch.
-const EARLIER_KEY_FAILED: &str = "not delivered: an earlier change of its key failed";
 
 /// Reported for changes not enqueued because the local queue stayed full past the deadline.
 pub(crate) const QUEUE_FULL: &str = "kafka producer queue full";

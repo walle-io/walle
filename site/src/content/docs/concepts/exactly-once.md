@@ -1,14 +1,15 @@
 ---
 title: Exactly once
-description: How walle commits a pipeline's progress together with the sink's data, on Kafka and NATS.
+description: How walle commits a pipeline's progress together with the sink's data, on Kafka and NATS, and why SQS, SNS and Redis do not offer it.
 sidebar:
   order: 7
 ---
 
 With `delivery: exactly_once`, walle writes each batch to the sink in one transaction together
 with the pipeline's position, so records and progress become visible together or not at all. The
-[Kafka](/walle/sinks/kafka/) and [NATS](/walle/sinks/nats/) sinks support it; `stdout` and
-`webhook` reject it at startup. Consumers must read only committed data, and a sink outage stops
+[Kafka](/walle/sinks/kafka/) and [NATS](/walle/sinks/nats/) sinks support it; `stdout`,
+`webhook`, [SQS](/walle/sinks/sqs/), [SNS](/walle/sinks/sns/) and [Redis](/walle/sinks/redis/)
+reject it at startup. Consumers must read only committed data, and a sink outage stops
 the partition instead of parking changes per key.
 
 Set it per pipeline with [`sink.delivery`](/walle/reference/configuration/#pipelinessink); each
@@ -35,6 +36,15 @@ On Kafka the position is the consumer offset of a group on an offsets topic, com
 transaction (see [Kafka: Exactly once](/walle/sinks/kafka/#exactly-once)). On NATS it is an offset
 marker message, the last message of a JetStream atomic batch (see
 [NATS: Exactly once on NATS](/walle/sinks/nats/#exactly-once-on-nats)).
+
+## Sinks without it
+
+SQS and SNS have no transactions. Their FIFO targets drop a repeated `MessageDeduplicationId`
+for 5 minutes, which is "no duplicate within 5 minutes", not exactly once, and it comes with
+`at_least_once` on a FIFO queue or topic already. Redis could offer it with a Lua script that
+appends a batch and an offset key together, but under Cluster that needs every stream and the
+offset key in one hash slot; it is not built. On these sinks, dedup at the consumer on
+`walle-idempotency-key`.
 
 ## What consumers must do
 

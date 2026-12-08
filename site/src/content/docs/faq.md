@@ -22,15 +22,16 @@ with `REPLICATION` and `SELECT`, and a publication; nothing ever migrates a sour
 
 ## Where do changes go?
 
-To [stdout](/walle/sinks/stdout/), a [webhook](/walle/sinks/webhook/), [Kafka](/walle/sinks/kafka/)
-or [NATS JetStream](/walle/sinks/nats/), per pipeline, after optional
+To [stdout](/walle/sinks/stdout/), a [webhook](/walle/sinks/webhook/), [Kafka](/walle/sinks/kafka/),
+[NATS JetStream](/walle/sinks/nats/), [Amazon SQS](/walle/sinks/sqs/), [Amazon SNS](/walle/sinks/sns/)
+or [Redis Streams](/walle/sinks/redis/), per pipeline, after optional
 [filtering and routing](/walle/concepts/routing/).
 
 ## Can a change be lost or delivered twice?
 
 Under the default `at_least_once`, a change is acknowledged to the source only once it is durable
 in walle's log, and a sink can see a change twice after a retry or restart, so sinks should upsert.
-`exactly_once` (Kafka and NATS) writes each batch to the sink in one transaction together with
+`exactly_once` (Kafka and NATS only) writes each batch to the sink in one transaction together with
 the pipeline's position; `at_most_once`
 never retries. See [Delivery](/walle/concepts/delivery/) and
 [Exactly once](/walle/concepts/exactly-once/).

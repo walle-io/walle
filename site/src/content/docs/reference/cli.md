@@ -7,10 +7,10 @@ description: Every walle command and flag, generated from the code.
 
 ## `walle`
 
-Postgres change data capture to webhooks, Kafka and NATS
+Postgres change data capture to webhooks, queues and streams
 
 ```text
-Postgres change data capture to webhooks, Kafka and NATS
+Postgres change data capture to webhooks, queues and streams
 
 Usage: walle [OPTIONS] [COMMAND]
 

@@ -11,7 +11,14 @@ mod gated_leases;
 pub mod instances_conformance;
 #[cfg(feature = "kafka")]
 pub mod kafka;
-#[cfg(any(feature = "pg", feature = "kafka", feature = "dex", feature = "nats"))]
+#[cfg(any(
+    feature = "pg",
+    feature = "kafka",
+    feature = "dex",
+    feature = "nats",
+    feature = "moto",
+    feature = "redis"
+))]
 pub(crate) mod labelled;
 pub mod lease_conformance;
 pub mod log_conformance;
@@ -24,19 +31,30 @@ mod memory_log;
 mod memory_parking;
 mod memory_schemas;
 mod memory_txn_sink;
+#[cfg(feature = "moto")]
+pub mod moto;
 pub mod namespace_conformance;
 #[cfg(feature = "nats")]
 pub mod nats;
 pub mod parking_conformance;
 #[cfg(feature = "pg")]
 pub mod pg;
-#[cfg(any(feature = "pg", feature = "kafka", feature = "dex", feature = "nats"))]
+#[cfg(any(
+    feature = "pg",
+    feature = "kafka",
+    feature = "dex",
+    feature = "nats",
+    feature = "moto",
+    feature = "redis"
+))]
 pub mod ports;
 mod recording_sink;
+#[cfg(feature = "redis")]
+pub mod redis;
 pub mod retention_conformance;
 pub mod schema_conformance;
 pub mod sink_conformance;
-#[cfg(any(feature = "kafka", feature = "nats"))]
+#[cfg(any(feature = "kafka", feature = "nats", feature = "redis"))]
 pub(crate) mod supervised;
 pub mod txn_sink_conformance;
 

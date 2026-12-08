@@ -189,7 +189,7 @@ Where the changes are delivered.
 | --- | --- | --- | --- |
 | `pipelines[].sink.config` | object or null | `null` | The options of the sink kind, handed to its factory as is: see Sinks. |
 | `pipelines[].sink.delivery` | string | `at_least_once` | Delivery guarantee the pipeline promises; the sink kind must support it. Values: `at_most_once`, `at_least_once`, `exactly_once`. |
-| `pipelines[].sink.kind` | string | required | The sink kind. Values: `kafka`, `nats`, `stdout`, `webhook`. |
+| `pipelines[].sink.kind` | string | required | The sink kind. Values: `kafka`, `nats`, `redis`, `sns`, `sqs`, `stdout`, `webhook`. |
 
 ### `pipelines[].tables`
 
@@ -540,6 +540,130 @@ Settings of the transactional (exactly_once) sink; valid only with that delivery
 | --- | --- | --- | --- |
 | `pipelines[].sink.config.transactions.offsets_prefix` | string | `walle.offsets` | The marker subject is `{offsets_prefix}.{pipeline}.{partition}`. |
 | `pipelines[].sink.config.transactions.timeout_ms` | integer | `5000` | Bounds the whole atomic batch, 1 to 9000. |
+
+### Sink `redis`
+
+`sink.config` of a `kind: redis` sink: one stream entry per change (`XADD`). walle never creates, alters or deletes a key beyond the entries it appends (and the trimming `max_len` asks for).
+
+Delivery: `at_most_once`, `at_least_once`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].sink.config.auth` | object or null |  | Credentials; not together with credentials in the URL. |
+| `pipelines[].sink.config.cluster` | boolean | `false` | Redis Cluster: `url` items are seeds, and `/db` is refused. |
+| `pipelines[].sink.config.connect_timeout_ms` | integer | `5000` | The longest a connection attempt takes, 1 to 600000. |
+| `pipelines[].sink.config.max_len` | integer or null |  | `MAXLEN ~ n` on every `XADD`, 1 to 2^63. Omitted: the stream grows without bound. |
+| `pipelines[].sink.config.max_pipeline` | integer | `1000` | `XADD`s per pipeline round trip within a wave, 1 to 10000. |
+| `pipelines[].sink.config.response_timeout_ms` | integer | `10000` | The longest a pipeline waits for its replies, 1 to 600000. |
+| `pipelines[].sink.config.stream` | string | required | Stream key template: `{source}`, `{namespace}`, `{schema}`, `{table}`, `{key}`; `{{` and `}}` are literal braces. A rendered key is 1 to 1024 bytes. |
+| `pipelines[].sink.config.tls` | object or null |  | Certificates; requires `rediss://`. |
+| `pipelines[].sink.config.url` | string or array of string | required | A `redis://` or `rediss://` URL, or a list of them (Cluster seeds). User, password and `/db` in the URL work. |
+| `pipelines[].sink.config.wait_aof` | object or null |  | Omitted: no `WAITAOF`. |
+
+#### `pipelines[].sink.config.auth`
+
+Credentials; not together with credentials in the URL.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].sink.config.auth.password` | string | required | The password; normally `${VAR}`. |
+| `pipelines[].sink.config.auth.username` | string or null |  | The ACL user; omitted: the `default` user. |
+
+#### `pipelines[].sink.config.tls`
+
+Certificates; requires `rediss://`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].sink.config.tls.ca_file` | string or null |  | CA certificates that sign the server's certificate. Omitted: the native root store. Given: these replace the native roots (redis-rs does not merge them). |
+| `pipelines[].sink.config.tls.cert_file` | string or null |  | The client certificate chain (mutual TLS); needs `key_file`. |
+| `pipelines[].sink.config.tls.key_file` | string or null |  | The client's private key; needs `cert_file`. |
+
+#### `pipelines[].sink.config.wait_aof`
+
+Omitted: no `WAITAOF`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].sink.config.wait_aof.local` | boolean | `false` | Wait for the primary's own `fsync`. |
+| `pipelines[].sink.config.wait_aof.replicas` | integer | `0` | Replicas that must acknowledge an `fsync`, 0 to 16. |
+| `pipelines[].sink.config.wait_aof.timeout_ms` | integer | `1000` | The longest `WAITAOF` blocks, 1 to 60000; must be less than `response_timeout_ms`. |
+
+### Sink `sns`
+
+The `sns` sink's settings: the topic, the message size limit and the common AWS settings.
+
+Delivery: `at_most_once`, `at_least_once`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].sink.config.auth` | object or null |  | Omitted: the default credential chain. |
+| `pipelines[].sink.config.connect_timeout_ms` | integer | `5000` | The connect timeout, 1 to 600000. |
+| `pipelines[].sink.config.endpoint_url` | string or null |  | An `http://` or `https://` endpoint, for emulators, VPC endpoints and FIPS endpoints. |
+| `pipelines[].sink.config.max_attempts` | integer | `3` | Attempts per batch request inside one `deliver` (fence-checked; whole-request retryable errors only), 1 to 10. The SDK's own retries are off. |
+| `pipelines[].sink.config.max_in_flight` | integer | `16` | Batch requests in flight in one `deliver`, 1 to 256. |
+| `pipelines[].sink.config.max_message_bytes` | integer | `262144` | The largest message (body plus attributes, as AWS counts them) and request, 1024 to 262144. A larger change is `Fatal`. |
+| `pipelines[].sink.config.region` | string or null |  | The region. Omitted: the region inside the queue URL or topic ARN, else the SDK chain (`AWS_REGION`, the profile). A region that differs from the one in the queue URL or topic ARN is refused. |
+| `pipelines[].sink.config.request_timeout_ms` | integer | `10000` | The SDK's `operation_attempt_timeout`, 1 to 600000. |
+| `pipelines[].sink.config.topic_arn` | string | required | The topic ARN, `arn:<partition>:sns:<region>:<account>:<name>`. FIFO when the name ends in `.fifo`. |
+
+#### `pipelines[].sink.config.auth`
+
+Omitted: the default credential chain.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].sink.config.auth.assume_role` | object or null |  | Assume a role on top of the base credentials. |
+| `pipelines[].sink.config.auth.profile` | string or null |  | A named profile of the shared AWS config and credentials files. |
+
+#### `pipelines[].sink.config.auth.assume_role`
+
+Assume a role on top of the base credentials.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].sink.config.auth.assume_role.duration_s` | integer | `3600` | The session length in seconds, 900 to 43200. |
+| `pipelines[].sink.config.auth.assume_role.external_id` | string or null |  | The external id, when the role's trust policy requires one; normally `${VAR}`. |
+| `pipelines[].sink.config.auth.assume_role.role_arn` | string | required | The ARN of the role. |
+| `pipelines[].sink.config.auth.assume_role.session_name` | string | `walle` | The session name, as shown in CloudTrail. |
+
+### Sink `sqs`
+
+The `sqs` sink's settings: the queue, the message size limit and the common AWS settings.
+
+Delivery: `at_most_once`, `at_least_once`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].sink.config.auth` | object or null |  | Omitted: the default credential chain. |
+| `pipelines[].sink.config.connect_timeout_ms` | integer | `5000` | The connect timeout, 1 to 600000. |
+| `pipelines[].sink.config.endpoint_url` | string or null |  | An `http://` or `https://` endpoint, for emulators, VPC endpoints and FIPS endpoints. |
+| `pipelines[].sink.config.max_attempts` | integer | `3` | Attempts per batch request inside one `deliver` (fence-checked; whole-request retryable errors only), 1 to 10. The SDK's own retries are off. |
+| `pipelines[].sink.config.max_in_flight` | integer | `16` | Batch requests in flight in one `deliver`, 1 to 256. |
+| `pipelines[].sink.config.max_message_bytes` | integer | `1048576` | The largest message (body plus attributes, as AWS counts them) and request, 1024 to 1048576. A larger change is `Fatal`. |
+| `pipelines[].sink.config.queue_url` | string | required | The queue URL (`https://` or `http://`). FIFO when its last path segment ends in `.fifo`. |
+| `pipelines[].sink.config.region` | string or null |  | The region. Omitted: the region inside the queue URL or topic ARN, else the SDK chain (`AWS_REGION`, the profile). A region that differs from the one in the queue URL or topic ARN is refused. |
+| `pipelines[].sink.config.request_timeout_ms` | integer | `10000` | The SDK's `operation_attempt_timeout`, 1 to 600000. |
+
+#### `pipelines[].sink.config.auth`
+
+Omitted: the default credential chain.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].sink.config.auth.assume_role` | object or null |  | Assume a role on top of the base credentials. |
+| `pipelines[].sink.config.auth.profile` | string or null |  | A named profile of the shared AWS config and credentials files. |
+
+#### `pipelines[].sink.config.auth.assume_role`
+
+Assume a role on top of the base credentials.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].sink.config.auth.assume_role.duration_s` | integer | `3600` | The session length in seconds, 900 to 43200. |
+| `pipelines[].sink.config.auth.assume_role.external_id` | string or null |  | The external id, when the role's trust policy requires one; normally `${VAR}`. |
+| `pipelines[].sink.config.auth.assume_role.role_arn` | string | required | The ARN of the role. |
+| `pipelines[].sink.config.auth.assume_role.session_name` | string | `walle` | The session name, as shown in CloudTrail. |
 
 ### Sink `stdout`
 

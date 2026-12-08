@@ -1,7 +1,14 @@
 //! The generated config JSON Schema and configuration reference (D4). Both are committed under
-//! `site/` and describe the default build, so these tests need the `kafka` and `nats` features.
+//! `site/` and describe the default build, so these tests need the `kafka`, `nats`, `sqs`, `sns` and
+//! `redis` features.
 //! `WALLE_BLESS_DOCS=1` (`just docs-ref`) rewrites them; otherwise a stale file fails.
-#![cfg(all(feature = "kafka", feature = "nats"))]
+#![cfg(all(
+    feature = "kafka",
+    feature = "nats",
+    feature = "sqs",
+    feature = "sns",
+    feature = "redis"
+))]
 
 use std::path::{Path, PathBuf};
 
@@ -113,6 +120,45 @@ fn config_reference_lists_known_keys() {
         "{nats}"
     );
     assert!(!nats.contains("linger_ms"), "{nats}");
+    // Each of the newer kinds lists its own fields and none of the others'.
+    let sqs = section("### Sink `sqs`");
+    assert!(
+        sqs.contains("| `pipelines[].sink.config.queue_url` |")
+            && sqs.contains("| `pipelines[].sink.config.max_in_flight` |")
+            && sqs.contains("| `pipelines[].sink.config.auth.assume_role.role_arn` |"),
+        "{sqs}"
+    );
+    for foreign in ["topic_arn", "max_pipeline", "linger_ms", "ack_timeout_ms"] {
+        assert!(
+            !sqs.contains(foreign),
+            "{foreign} in the sqs section:\n{sqs}"
+        );
+    }
+    let sns = section("### Sink `sns`");
+    assert!(
+        sns.contains("| `pipelines[].sink.config.topic_arn` |")
+            && sns.contains("| `pipelines[].sink.config.max_in_flight` |"),
+        "{sns}"
+    );
+    for foreign in ["queue_url", "max_pipeline", "linger_ms", "ack_timeout_ms"] {
+        assert!(
+            !sns.contains(foreign),
+            "{foreign} in the sns section:\n{sns}"
+        );
+    }
+    let redis = section("### Sink `redis`");
+    assert!(
+        redis.contains("| `pipelines[].sink.config.max_pipeline` |")
+            && redis.contains("| `pipelines[].sink.config.wait_aof.local` |")
+            && redis.contains("| `pipelines[].sink.config.tls.ca_file` |"),
+        "{redis}"
+    );
+    for foreign in ["queue_url", "topic_arn", "max_in_flight", "linger_ms"] {
+        assert!(
+            !redis.contains(foreign),
+            "{foreign} in the redis section:\n{redis}"
+        );
+    }
 }
 
 /// A plain enum's description is the row's; it is not repeated after each value.

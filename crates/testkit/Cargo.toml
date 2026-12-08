@@ -27,6 +27,10 @@ kafka = ["dep:testcontainers"]
 dex = ["dep:testcontainers"]
 # NATS JetStream testcontainers helper (`walle_testkit::nats`).
 nats = ["dep:testcontainers"]
+# moto (AWS SQS/SNS emulator) testcontainers helper (`walle_testkit::moto`).
+moto = ["dep:testcontainers"]
+# Redis/Valkey testcontainers helper (`walle_testkit::redis`).
+redis = ["dep:testcontainers"]
 
 [lints]
 workspace = true

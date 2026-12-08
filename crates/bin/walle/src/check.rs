@@ -1048,6 +1048,99 @@ pipelines:
         );
     }
 
+    #[tokio::test]
+    #[cfg(feature = "redis")]
+    async fn check_reports_unreachable_redis_as_fail() {
+        let yaml = "
+system_db: postgres://u:pw4321@127.0.0.1:1/walle
+sources:
+  - { id: main, kind: postgres, connection: 'postgres://u:pw4321@127.0.0.1:1/app', publication: pub }
+pipelines:
+  - id: p1
+    source: main
+    sink:
+      kind: redis
+      config:
+        url: 'redis://walle:redis-s3cret@127.0.0.1:1'
+        stream: 'cdc'
+        connect_timeout_ms: 500
+  - id: p2
+    source: main
+    sink:
+      kind: redis
+      config:
+        url: 'redis://127.0.0.1:1'
+        stream: 'cdc'
+        connect_timeout_ms: 500
+        auth: { username: walle, password: '${REDIS_PASSWORD}' }
+";
+        let config = Config::parse_with_env(yaml, |n| {
+            (n == "REDIS_PASSWORD").then(|| "pw-s3cret-value".to_owned())
+        })
+        .unwrap();
+        let findings = sink_findings(&config).await;
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        for (f, pipeline) in findings.iter().zip(["pipeline p1", "pipeline p2"]) {
+            assert_eq!(
+                (f.subject.as_str(), f.check, f.severity),
+                (pipeline, "connect", Severity::Fail)
+            );
+        }
+        assert!(
+            findings[0].message.contains("***@127.0.0.1:1"),
+            "{}",
+            findings[0].message
+        );
+        let shown = format!("{findings:?}");
+        assert!(
+            !shown.contains("redis-s3cret") && !shown.contains("pw-s3cret-value"),
+            "{shown}"
+        );
+    }
+
+    /// A named profile satisfies the build's region check (the profile files are read at first
+    /// use); one that names no region is a `connect` failure naming `region`, and the external id
+    /// never shows. Not asserted when the environment sets a region itself.
+    #[tokio::test]
+    #[cfg(feature = "sqs")]
+    async fn check_reports_missing_aws_region_as_fail() {
+        if ["AWS_REGION", "AWS_DEFAULT_REGION"]
+            .iter()
+            .any(|v| std::env::var_os(v).is_some())
+        {
+            return;
+        }
+        let yaml = "
+system_db: postgres://u:pw4321@127.0.0.1:1/walle
+sources:
+  - { id: main, kind: postgres, connection: 'postgres://u:pw4321@127.0.0.1:1/app', publication: pub }
+pipelines:
+  - id: p1
+    source: main
+    sink:
+      kind: sqs
+      config:
+        queue_url: 'http://127.0.0.1:1/123456789012/q'
+        request_timeout_ms: 2000
+        auth:
+          profile: walle-no-such-profile
+          assume_role: { role_arn: 'arn:aws:iam::123456789012:role/r', external_id: '${AWS_EXTERNAL_ID}' }
+";
+        let config = Config::parse_with_env(yaml, |n| {
+            (n == "AWS_EXTERNAL_ID").then(|| "xid-s3cret-value".to_owned())
+        })
+        .unwrap();
+        let findings = sink_findings(&config).await;
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let f = &findings[0];
+        assert_eq!(
+            (f.subject.as_str(), f.check, f.severity),
+            ("pipeline p1", "connect", Severity::Fail)
+        );
+        assert!(f.message.contains("region"), "{}", f.message);
+        assert!(!format!("{findings:?}").contains("xid-s3cret-value"));
+    }
+
     fn load(yaml: &str) -> Config {
         let path = std::env::temp_dir().join(format!(
             "walle-check-cfg-{}-{}.yaml",

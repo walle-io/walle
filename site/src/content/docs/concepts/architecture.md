@@ -57,7 +57,8 @@ See [Scaling out](/walle/concepts/scaling/).
   guarantee it promises and what happens to changes the sink fails to take
   ([delivery](/walle/concepts/delivery/)).
 - A **sink** is where changes go: [stdout](/walle/sinks/stdout/),
-  [webhook](/walle/sinks/webhook/), [Kafka](/walle/sinks/kafka/) or [NATS](/walle/sinks/nats/).
+  [webhook](/walle/sinks/webhook/), [Kafka](/walle/sinks/kafka/), [NATS](/walle/sinks/nats/),
+  [SQS](/walle/sinks/sqs/), [SNS](/walle/sinks/sns/) or [Redis](/walle/sinks/redis/).
 
 ## The path of a change
 

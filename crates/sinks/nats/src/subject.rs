@@ -3,22 +3,12 @@
 
 use std::borrow::Cow;
 
-use data_encoding::BASE32_NOPAD;
 use walle_core::Change;
+pub use walle_core::group_key::key_token;
 use walle_core::sink::SinkError;
 
 /// The longest subject walle publishes to, in bytes.
 pub const MAX_SUBJECT_BYTES: usize = 1024;
-
-/// The `{key}` token of `c`: the first 16 bytes of `blake3(group_key)` as 26 lowercase base32
-/// characters (RFC 4648 alphabet, no padding). Fixed length and subject-safe; equal group keys
-/// give equal tokens.
-pub fn key_token(c: &Change) -> String {
-    let digest = blake3::hash(&c.group_key());
-    let mut token = BASE32_NOPAD.encode(&digest.as_bytes()[..16]);
-    token.make_ascii_lowercase();
-    token
-}
 
 /// Whether `s` can be one subject token: non-empty, with no `.`, `*`, `>`, whitespace or control
 /// character.

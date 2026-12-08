@@ -230,6 +230,71 @@ pipelines:
   #       transactions:                   # optional; the values below are the defaults
   #         offsets_prefix: walle.offsets   # markers: {offsets_prefix}.{pipeline}.{partition}
   #         timeout_ms: 5000              # 1 to 9000: bounds one atomic batch
+
+  # An Amazon SQS pipeline: one message per change. walle never creates a queue (`walle check
+  # --connect` looks at it). A FIFO queue (its name ends in .fifo) keeps per-key order; a standard
+  # queue does not. Credentials come from the AWS default chain (env, profile, IRSA, Pod
+  # Identity, instance role), never from this file. The values below are the defaults except
+  # where marked.
+  # - id: users-to-sqs
+  #   source: main
+  #   sink:
+  #     kind: sqs
+  #     delivery: at_least_once           # at_most_once | at_least_once
+  #     config:
+  #       queue_url: "https://sqs.us-east-1.amazonaws.com/123456789012/users.fifo"   # required
+  #       region: us-east-1               # omitted: the region in queue_url, else AWS_REGION or the profile
+  #       endpoint_url: null              # an emulator, VPC or FIPS endpoint
+  #       max_message_bytes: 1048576      # 1024 to 1048576; a larger change is parked
+  #       request_timeout_ms: 10000       # 1 to 600000
+  #       connect_timeout_ms: 5000        # 1 to 600000
+  #       max_attempts: 3                 # 1 to 10 tries of a batch request inside one delivery
+  #       max_in_flight: 16               # 1 to 256 batch requests at a time
+  #       auth:                           # omitted: the default credential chain
+  #         profile: prod                 #   a named profile (example value)
+  #         assume_role:                  #   a role on top of the base credentials
+  #           role_arn: "arn:aws:iam::123456789012:role/walle"
+  #           external_id: "${AWS_EXTERNAL_ID}"
+  #           session_name: walle
+  #           duration_s: 3600            # 900 to 43200
+
+  # An Amazon SNS pipeline: one message per change, to a topic. A FIFO topic keeps per-key order
+  # for its FIFO subscribers. The settings are those of sqs, with topic_arn in place of queue_url
+  # and a 262144-byte message limit.
+  # - id: users-to-sns
+  #   source: main
+  #   sink:
+  #     kind: sns
+  #     config:
+  #       topic_arn: "arn:aws:sns:us-east-1:123456789012:users.fifo"   # required
+  #       max_message_bytes: 262144       # 1024 to 262144
+
+  # A Redis Streams pipeline: one XADD per change. walle never creates anything but the entries
+  # it appends. Per-key order holds within a stream; `walle check --connect` warns about an
+  # evicting maxmemory-policy and about a missing AOF. The values below are the defaults except
+  # where marked.
+  # - id: users-to-redis
+  #   source: main
+  #   sink:
+  #     kind: redis
+  #     config:
+  #       url: "rediss://redis.internal:6379"   # required; or a list of Cluster seeds
+  #       cluster: false                  # true: url items are Cluster seeds
+  #       stream: "cdc.{source}.{namespace}.{table}"   # required; also {key}; {{ and }} are literal
+  #       auth:                           # omitted: none (or user and password in the URL)
+  #         username: walle
+  #         password: "${REDIS_PASSWORD}"
+  #       tls:                            # ca_file replaces the native roots
+  #         ca_file: /etc/walle/ca.pem
+  #         # cert_file + key_file together: mutual TLS
+  #       max_len: 1000000                # MAXLEN ~ n on every XADD (example value); omitted: unbounded
+  #       max_pipeline: 1000              # 1 to 10000 XADDs per round trip
+  #       response_timeout_ms: 10000      # 1 to 600000
+  #       connect_timeout_ms: 5000        # 1 to 600000
+  #       wait_aof:                       # omitted: no WAITAOF
+  #         local: true                   # the primary's own fsync (needs appendonly yes)
+  #         replicas: 0                   # 0 to 16 replicas that must fsync
+  #         timeout_ms: 1000              # 1 to 60000
 # The internal admin listener: GET /livez, GET /readyz and, with telemetry.prometheus, GET /metrics.
 # On by default; keep this port internal. Two walle processes on one host need distinct ports.
 # admin: { enabled: true, listen: "0.0.0.0:9464" }

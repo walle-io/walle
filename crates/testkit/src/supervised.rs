@@ -1,4 +1,4 @@
-//! What the Kafka and NATS container helpers share: a server *process* supervised by a shell
+//! What the Kafka, NATS and Redis container helpers share: a server *process* supervised by a shell
 //! script inside a container that keeps running (see [`crate::kafka`] for why), with the exec
 //! helpers, the supervisor's exit records, the crash-loop-aware wait for the server to answer, and
 //! the diagnostics a failed wait panics with. A helper describes itself with a [`Spec`].

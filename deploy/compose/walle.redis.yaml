@@ -1,0 +1,31 @@
+# walle.yaml plus a Redis Streams pipeline; use with --profile redis and
+# WALLE_CONFIG_FILE=walle.redis.yaml. The redis service is Valkey with the append-only file on.
+system_db: ${WALLE_SYSTEM_DB}
+system_db_migrations: auto
+sources:
+  - id: main
+    kind: postgres
+    connection: ${WALLE_SOURCE_DB}
+    publication: walle_pub
+# The management API on every interface of the container (published on the host's loopback by
+# docker-compose.yml), with one bearer token whose hash comes from the environment.
+api:
+  listen: "0.0.0.0:8464"
+  auth:
+    methods: [tokens]
+    tokens:
+      - { id: demo, hash: "${WALLE_API_TOKEN_DEMO}", role: operator }
+pipelines:
+  - id: orders-to-hook
+    source: main
+    sink: { kind: webhook, delivery: at_least_once, config: { url: "http://receiver:8080/hook" } }
+  - id: orders-to-redis
+    source: main
+    sink:
+      kind: redis
+      delivery: at_least_once
+      config:
+        url: "redis://redis:6379"
+        stream: "cdc.{source}.{namespace}.{table}"
+        # An entry counts as delivered once the server has fsynced it to the append-only file.
+        wait_aof: { local: true }

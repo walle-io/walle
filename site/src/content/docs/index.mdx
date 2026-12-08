@@ -1,10 +1,10 @@
 ---
 title: walle
-description: Open-source Postgres change data capture to webhooks, Kafka and NATS, with per-sink delivery guarantees, built to scale out (distributed mode is on the roadmap).
+description: Open-source Postgres change data capture to webhooks, queues and streams, with per-sink delivery guarantees and horizontal scale-out.
 template: splash
 eyebrow: Open source · Apache-2.0 · alpha
 hero:
-  title: Postgres change data capture to webhooks, Kafka and NATS
+  title: Postgres change data capture to webhooks, queues and streams
   tagline: With per-sink delivery guarantees, chosen per pipeline. walle is one binary that needs two Postgres databases and no broker. Its roles run apart; today only the API scales out, and readers and workers run as one replica.
   actions:
     - text: Quickstart
@@ -82,7 +82,7 @@ docker run -d --name walle \
     The internal log, delivery guarantees, routing and the dead-letter queue. [Read the architecture](/walle/concepts/architecture/)
   </Card>
   <Card title="Sinks" icon="random">
-    Webhook, Kafka, NATS JetStream and stdout, and what each one guarantees. [Choose a sink](/walle/sinks/webhook/)
+    Webhook, Kafka, NATS JetStream, SQS, SNS, Redis Streams and stdout, and what each one guarantees. [Choose a sink](/walle/sinks/webhook/)
   </Card>
   <Card title="Deployment" icon="server">
     The container image, Docker Compose and Kubernetes manifests. [Deploy walle](/walle/deployment/docker/)

@@ -86,7 +86,7 @@ This page is generated from the comments in the chart's `values.yaml` by helm-do
 | service.annotations | object | `{}` | The API Service annotations. |
 | service.port | int | `8464` | The API Service port. |
 | service.type | string | `"ClusterIP"` | The API Service type (it exposes only the `api` port). |
-| serviceAccount.annotations | object | `{}` | Its annotations, e.g. a cloud identity. |
+| serviceAccount.annotations | object | `{}` | Its annotations, e.g. a cloud identity (`eks.amazonaws.com/role-arn` for IRSA, so the SQS and SNS sinks find AWS credentials). |
 | serviceAccount.create | bool | `true` | Create a ServiceAccount (its token is never mounted). |
 | serviceAccount.name | string | `""` | Its name; empty means the full name. |
 | shutdownTimeoutSeconds | int | `25` | How long a stop may take, in seconds; rendered as the config's `shutdown_timeout`. |

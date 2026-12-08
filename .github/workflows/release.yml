@@ -21,7 +21,7 @@ env:
   GHCR_IMAGE: ghcr.io/walle-io/walle
   # The package description GHCR shows: the index annotation below. Same text as the Dockerfile's
   # org.opencontainers.image.description label.
-  IMAGE_DESCRIPTION: "Postgres change data capture to webhooks, Kafka and NATS, with per-sink delivery guarantees, built to scale out."
+  IMAGE_DESCRIPTION: "Postgres change data capture to webhooks, queues and streams, with per-sink delivery guarantees and horizontal scale-out."
   # The chart is pushed to oci://$GHCR_CHARTS/walle (ghcr.io/walle-io/charts/walle).
   GHCR_CHARTS: ghcr.io/walle-io/charts
 

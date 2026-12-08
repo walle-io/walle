@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::Change;
 use crate::log::Offset;
 
+#[path = "waves.rs"]
+pub mod waves;
+
 /// Whether retrying the same message can succeed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorClass {
@@ -58,6 +61,10 @@ impl SinkError {
 /// first failure. The worker additionally treats every message after the first failure in a group
 /// as undelivered.
 pub type BatchOutcome = Vec<Result<(), SinkError>>;
+
+/// Reported for a change not delivered because an earlier change of its key in the same batch
+/// failed (the ordering contract of [`BatchOutcome`]).
+pub const EARLIER_KEY_FAILED: &str = "not delivered: an earlier change of its key failed";
 
 /// Whether the worker still owns the partition it is delivering for. A sink checks it as late as
 /// it can before an effect leaves the process (a request body chunk, a produce, a publish), so a

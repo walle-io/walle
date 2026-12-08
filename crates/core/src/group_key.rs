@@ -8,6 +8,7 @@
 //! strings/bytes length-prefixed, floats as canonical bits: one NaN, `-0.0 == 0.0`).
 
 use bytes::{BufMut, Bytes, BytesMut};
+use data_encoding::BASE32_NOPAD;
 
 use crate::{Change, Value};
 
@@ -24,6 +25,16 @@ pub(crate) fn encode(change: &Change) -> Bytes {
         put_value(&mut buf, value);
     }
     buf.freeze()
+}
+
+/// The `{key}` token of `c`: the first 16 bytes of `blake3(group_key)` as 26 lowercase base32
+/// characters (RFC 4648 alphabet, no padding). Fixed length and safe in a NATS subject, a stream
+/// key or a topic name; equal group keys give equal tokens.
+pub fn key_token(c: &Change) -> String {
+    let digest = blake3::hash(&c.group_key());
+    let mut token = BASE32_NOPAD.encode(&digest.as_bytes()[..16]);
+    token.make_ascii_lowercase();
+    token
 }
 
 fn put_len(buf: &mut BytesMut, len: usize) {
@@ -115,9 +126,42 @@ fn put_value(buf: &mut BytesMut, value: &Value) {
     }
 }
 
+/// A change like `walle_testkit::change` builds (core cannot depend on the testkit, which depends
+/// on core): an insert of key `key` into `public.t` of `source` at `lsn`.
+#[cfg(test)]
+pub(crate) fn test_change(source: &str, lsn: u64, key: i64) -> Change {
+    use crate::{Op, Origin, Position, Row, SourceId};
+    Change {
+        source_id: SourceId::from(source),
+        namespace: "public".into(),
+        table: "t".into(),
+        op: Op::Insert,
+        key: Row(vec![Value::Int(key)]),
+        before: None,
+        after: Some(Row(vec![Value::Int(key)])),
+        changed_cols: None,
+        schema_version: 1,
+        position: Position::postgres(lsn, 0),
+        txn: None,
+        origin: Origin::Stream,
+        message: None,
+        schema: None,
+        trace: None,
+        route: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same token as `key_token_golden` in walle-sink-nats, where the function lived before:
+    /// the move changed no byte.
+    #[test]
+    fn key_token_moved_unchanged() {
+        let token = key_token(&test_change("main", 1, 7));
+        assert_eq!(token, "7yagnwrz22leygm6wpnd23rmiq"); // gitleaks:allow
+    }
 
     /// A JSON key value is encoded as its compact text with keys sorted at every level. That text
     /// comes from serde_json, so this pins it: serde_json's `preserve_order` feature (insertion

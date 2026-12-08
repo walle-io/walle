@@ -1,6 +1,6 @@
 apiVersion: v2
 name: walle
-description: Change data capture from Postgres to webhooks, Kafka and NATS, through a durable Postgres-backed log.
+description: Postgres change data capture to webhooks, queues and streams, with per-sink delivery guarantees and horizontal scale-out.
 type: application
 # version and appVersion equal the workspace version (Cargo.toml); deploy/helm/check.sh fails otherwise.
 version: 0.0.1

@@ -1,7 +1,7 @@
 # walle
 
-Postgres change data capture to webhooks, Kafka and NATS, with per-sink delivery guarantees, built
-to scale out.
+Postgres change data capture to webhooks, queues and streams, with per-sink delivery guarantees and
+horizontal scale-out.
 Open-source, built in Rust on top of [supabase/etl](https://github.com/supabase/etl):
 Postgres → durable internal log → workers → sinks. With `cluster.mode: distributed`, readers fail
 over and workers scale out (see [Scaling out](https://walle-io.github.io/walle/concepts/scaling/)).

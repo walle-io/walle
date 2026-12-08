@@ -163,6 +163,33 @@ Pods run with the Pod Security Standard "restricted" settings and no service acc
 `resources` are unmeasured defaults (100m CPU, 128 Mi request, 512 Mi limit): size them from the
 `walle.process.*` metrics.
 
+## Cloud identities: IRSA and Pod Identity
+
+The [SQS](/walle/sinks/sqs/#credentials) and [SNS](/walle/sinks/sns/#credentials-and-iam) sinks
+take AWS credentials from the SDK's default chain, so on EKS a role attached to the pod's
+ServiceAccount is all they need. The chart sets `automountServiceAccountToken: false`, and both
+mechanisms still work: they inject their own projected token volume.
+
+- **IRSA** (IAM roles for service accounts): annotate the chart's ServiceAccount with the role.
+
+  ```yaml
+  serviceAccount:
+    annotations:
+      eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/walle-sender
+  ```
+
+  The role's trust policy names the cluster's OIDC provider and the ServiceAccount
+  (`system:serviceaccount:<ns>:<fullname>`).
+- **EKS Pod Identity**: no annotation. Create a pod identity association for the ServiceAccount
+  (`<fullname>`, or `serviceAccount.name`) and the role with the EKS API or CLI.
+- Neither is tested in walle's CI (there is no EKS); the sinks resolve whichever the environment
+  provides. Check the result with
+  [`walle check --connect`](/walle/reference/cli/#walle-check): its `connect` finding names the
+  identity.
+
+As noted under [Migrations](#migrations), the migrate hook Job does not get the ServiceAccount's
+annotations; it never calls AWS.
+
 ## Migrations
 
 `migrations.strategy` chooses who applies the system DB's migrations (see

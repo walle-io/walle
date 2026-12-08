@@ -4,6 +4,8 @@
 #   smoke.sh -f docker-compose.yml -f docker-compose.separate-db.yml
 #   WALLE_CONFIG_FILE=walle.kafka.yaml smoke.sh --profile kafka
 #   WALLE_CONFIG_FILE=walle.nats.yaml smoke.sh --profile nats
+#   WALLE_CONFIG_FILE=walle.sqs.yaml smoke.sh --profile aws
+#   WALLE_CONFIG_FILE=walle.redis.yaml smoke.sh --profile redis
 #   smoke.sh --profile oidc    (also selects walle.oidc.yaml, and checks sign-in redirects to Dex)
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -82,6 +84,32 @@ if printf '%s\n' "$@" | grep -qx kafka; then
     --consumer-property isolation.level=read_committed)
   grep -q "\\b$id\\b" <<<"$msg" || { echo "smoke: kafka record missing order $id: $msg" >&2; exit 1; }
   echo "smoke: kafka received order $id"
+fi
+
+if printf '%s\n' "$@" | grep -qx aws; then
+  # The change is one message of the FIFO queue; read it with the aws CLI on the compose network.
+  msg=
+  for _ in $(seq 30); do
+    msg=$(dc "$@" run --rm -T --entrypoint aws aws-init sqs receive-message \
+      --queue-url http://moto:5000/123456789012/cdc.fifo --message-attribute-names All \
+      --wait-time-seconds 1 2>/dev/null || true)
+    grep -q "\\b$id\\b" <<<"$msg" && break
+  done
+  grep -q "\\b$id\\b" <<<"$msg" || { echo "smoke: sqs message missing order $id: $msg" >&2; exit 1; }
+  grep -q 'walle-idempotency-key' <<<"$msg" \
+    || { echo "smoke: sqs message has no walle attributes: $msg" >&2; exit 1; }
+  echo "smoke: sqs received order $id"
+fi
+
+if printf '%s\n' "$@" | grep -qx redis; then
+  entries=
+  for _ in $(seq 30); do
+    entries=$(dc "$@" exec -T redis valkey-cli xrange cdc.main.public.orders - + 2>/dev/null || true)
+    grep -q "\\b$id\\b" <<<"$entries" && break
+    sleep 1
+  done
+  grep -q "\\b$id\\b" <<<"$entries" || { echo "smoke: redis stream missing order $id: $entries" >&2; exit 1; }
+  echo "smoke: redis received order $id"
 fi
 
 out=$(dc "$@" run --rm walle migrate --dry-run)
