@@ -6,6 +6,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Features
 
+- **sinks:** SQS, SNS and Redis Streams sinks (plan 13a) (889afe2)
 - **backfill:** Backfills part 2, part B (plan 4c) (7f32dd5)
 - **backfill:** Backfills part 2, part A (plan 4b) (f726b10)
 - Per-source log namespaces (plan 12c) (8b1d0fa)
@@ -40,6 +41,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after the serde_json bump (05dd54f)
 - Regenerate the changelog after the test harness fixes (e4ad3ed)
 - Regenerate the changelog after plan 4c (dd7ae87)
 - Regenerate the changelog after the CI failure fixes (053544d)
