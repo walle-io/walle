@@ -8,7 +8,11 @@ export const collections = {
     loader: docsLoader(),
     schema: docsSchema({
       // A short label the landing page's hero shows above its headline.
-      extend: z.object({ eyebrow: z.string().optional() }),
+      // `heroCode` puts the config and CLI panel beside the hero (the landing page only).
+      extend: z.object({
+        eyebrow: z.string().optional(),
+        heroCode: z.boolean().optional(),
+      }),
     }),
   }),
 };

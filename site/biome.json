@@ -28,7 +28,11 @@
       }
     },
     {
-      "includes": ["src/styles/walle.css"],
+      "includes": [
+        "src/styles/walle.css",
+        "src/styles/landing.css",
+        "src/styles/docs.css"
+      ],
       "linter": { "rules": { "style": { "noDescendingSpecificity": "off" } } }
     }
   ]

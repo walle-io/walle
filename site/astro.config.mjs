@@ -3,7 +3,6 @@ import { existsSync } from "node:fs";
 import starlight from "@astrojs/starlight";
 import { defineConfig } from "astro/config";
 import starlightLinksValidator from "starlight-links-validator";
-import starlightOpenAPI, { openAPISidebarGroups } from "starlight-openapi";
 import starlightSidebarTopics from "starlight-sidebar-topics";
 import starlightThemeBlack from "starlight-theme-black";
 import promql from "./src/lib/promql.mjs";
@@ -13,9 +12,9 @@ const API_BASE = "/walle/reference/api/";
 // The quickstart's "open the web UI" link points at the reader's own machine.
 const LOCAL_LINKS = new Set(["http://localhost:8464"]);
 
-// starlight-links-validator only knows content pages, not the routes starlight-openapi injects
-// (D10). It runs after the build has written dist/, so a link under the API base is accepted only
-// when that page was generated; a link to an operation that does not exist still fails the build.
+// starlight-links-validator only knows content pages, not the API reference (src/pages, drawn by
+// Scalar) or the redirects from its old per-operation URLs. It runs after the build has written
+// dist/, so a link under the API base is accepted only when that page was generated.
 const excludeLink = ({ link }) => {
   if (LOCAL_LINKS.has(link)) {
     return true;
@@ -98,9 +97,9 @@ export default defineConfig({
                   items: [
                     { label: "Configuration", slug: "reference/configuration" },
                     { label: "CLI", slug: "reference/cli" },
+                    { label: "API", link: "/reference/api/" },
                   ],
                 },
-                ...openAPISidebarGroups,
               ],
             },
             {
@@ -118,22 +117,9 @@ export default defineConfig({
           {
             // The landing page is a splash page with no sidebar.
             exclude: ["/"],
-            topics: { reference: ["/reference/api", "/reference/api/**/*"] },
           }
         ),
         walleTheme(),
-        starlightOpenAPI([
-          {
-            base: "reference/api",
-            schema: "../openapi.json",
-            // Short operation ids (list_pipelines) read better in the sidebar than full summaries.
-            sidebar: {
-              label: "API",
-              collapsed: false,
-              operations: { labels: "operationId" },
-            },
-          },
-        ]),
         // Fails every build on a broken internal link or anchor (D10).
         starlightLinksValidator({ exclude: excludeLink }),
       ],
@@ -152,6 +138,7 @@ export default defineConfig({
         "@fontsource-variable/geist",
         "@fontsource-variable/geist-mono",
         "./src/styles/walle.css",
+        "./src/styles/docs.css",
       ],
       expressiveCode: {
         themes: ["github-dark-default", "github-light"],

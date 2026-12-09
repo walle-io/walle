@@ -1,6 +1,9 @@
 ---
-// The landing page hero: eyebrow, headline, muted subline and the frontmatter actions.
-import { LinkButton } from "@astrojs/starlight/components";
+// The landing page hero: eyebrow, headline, muted subline and the frontmatter actions. With
+// `heroCode`, a tabbed panel of a real config (validated against the schema) and CLI sits beside it.
+import "../styles/landing.css";
+import { Code, LinkButton, TabItem, Tabs } from "@astrojs/starlight/components";
+import config from "../snippets/landing.yaml?raw";
 
 const { data } = Astro.locals.starlightRoute.entry;
 const {
@@ -10,40 +13,81 @@ const {
 } = data.hero ?? {};
 // Hero pages (the landing page, 404) have no sidebar, so narrow screens get the topics here.
 const topics = Astro.locals.starlightSidebarTopics?.topics ?? [];
+
+const cli = `# validate the config, every transform and sink
+walle check --connect --config walle.yaml
+
+# run every role in one process
+walle --config walle.yaml
+
+# copy a table to its pipelines, 8 key ranges at once
+walle backfill start --source main \\
+  --table public.orders --parallelism 8
+
+# changes that ran out of retries
+walle dlq list --pipeline orders-to-kafka --status dead`;
 ---
 
-<section aria-labelledby="_top" class="walle-hero">
-  {topics.length > 0 && (
-    <nav aria-label="Documentation sections" class="walle-hero__topics">
-      {topics.map((topic) => (
-        <a
-          aria-current={topic.isCurrent ? "true" : undefined}
-          href={topic.link}
-        >
-          {topic.label}
-        </a>
-      ))}
-    </nav>
-  )}
-  {data.eyebrow && (
-    <p class="walle-hero__eyebrow">
-      <span aria-hidden="true" class="walle-bars">
-        <i />
-        <i />
-        <i />
-      </span>
-      {data.eyebrow}
-    </p>
-  )}
-  <h1 data-page-title id="_top" set:html={title} />
-  {tagline && <p class="walle-hero__tagline" set:html={tagline} />}
-  {actions.length > 0 && (
-    <div class="walle-hero__actions">
-      {actions.map(({ text, link, variant, icon, attrs }) => (
-        <LinkButton href={link} icon={icon?.name} variant={variant} {...attrs}>
-          {text}
-        </LinkButton>
-      ))}
+<section
+  aria-labelledby="_top"
+  class:list={["walle-hero", { "walle-hero--split": data.heroCode }]}
+>
+  <div class="walle-hero__copy">
+    {topics.length > 0 && (
+      <nav aria-label="Documentation sections" class="walle-hero__topics">
+        {topics.map((topic) => (
+          <a
+            aria-current={topic.isCurrent ? "true" : undefined}
+            href={topic.link}
+          >
+            {topic.label}
+          </a>
+        ))}
+      </nav>
+    )}
+    {data.eyebrow && (
+      <p class="walle-hero__eyebrow">
+        <span aria-hidden="true" class="walle-bars">
+          <i />
+          <i />
+          <i />
+        </span>
+        {data.eyebrow}
+      </p>
+    )}
+    <h1 data-page-title id="_top" set:html={title} />
+    {tagline && <p class="walle-hero__tagline" set:html={tagline} />}
+    {actions.length > 0 && (
+      <div class="walle-hero__actions">
+        {actions.map(({ text, link, variant, icon, attrs }) => (
+          <LinkButton
+            href={link}
+            icon={icon?.name}
+            variant={variant}
+            {...attrs}
+          >
+            {text}
+          </LinkButton>
+        ))}
+      </div>
+    )}
+    {data.heroCode && (
+      <p class="walle-hero__install">
+        <span aria-hidden="true">$</span>
+        <code>docker pull ghcr.io/walle-io/walle:edge</code>
+      </p>
+    )}
+  </div>
+  {data.heroCode && (
+    <div class="walle-hero__panel not-content">
+      <Tabs>
+        <TabItem label="walle.yaml">
+          <Code code={config} lang="yaml" title="walle.yaml" />
+        </TabItem>
+        <TabItem label="CLI">
+          <Code code={cli} frame="terminal" lang="bash" title="walle" />
+        </TabItem>
+      </Tabs>
     </div>
   )}
 </section>

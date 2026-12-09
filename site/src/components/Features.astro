@@ -1,0 +1,182 @@
+---
+// The landing page's feature bento: one short line per feature over a small drawing of it. The
+// drawings are markup and CSS (aria-hidden; the text carries the meaning) and use real names:
+// config keys, CLI commands and metric names from the references.
+import "../styles/landing.css";
+import { Image } from "astro:assets";
+import overviewDark from "../assets/screenshots/overview-dark.png";
+import overviewLight from "../assets/screenshots/overview-light.png";
+import Logo from "./Logo.astro";
+
+const keys = [
+  { key: "orders 7", ops: ["I", "U", "U", "D"] },
+  { key: "users 3", ops: ["U", "U"] },
+  { key: "orders 12", ops: ["I", "U", "U"] },
+];
+const ranges = [100, 72, 88, 46];
+---
+
+<ul class="walle-bento not-content">
+  <li class="walle-bento__cell walle-bento__cell--wide">
+    <a href="/walle/concepts/delivery/">
+      <div aria-hidden="true" class="walle-art walle-art--order">
+        {keys.map((row, r) => (
+          <div class:list={["walle-art__row", { "is-lit": r === 0 }]}>
+            <span class="walle-art__key">{row.key}</span>
+            <span class="walle-art__seq">
+              {row.ops.map((op, i) => (
+                <span class="walle-flow__chip" data-op={op}>
+                  <b>{op}</b>
+                  {i + 1}
+                </span>
+              ))}
+            </span>
+            <span class="walle-art__arrow" />
+          </div>
+        ))}
+      </div>
+      <h3>Per-key ordering</h3>
+      <p>A key's changes arrive in order. Other keys never wait on it.</p>
+    </a>
+  </li>
+
+  <li class="walle-bento__cell">
+    <a href="/walle/concepts/exactly-once/">
+      <div aria-hidden="true" class="walle-art walle-art--modes">
+        <div><code>at_most_once</code></div>
+        <div class="is-lit">
+          <code>at_least_once</code><span class="walle-art__tag">default</span>
+        </div>
+        <div>
+          <code>exactly_once</code>
+          <span class="walle-art__logos">
+            <Logo name="kafka" />
+            <Logo name="nats" />
+          </span>
+        </div>
+      </div>
+      <h3>Guarantees per sink</h3>
+      <p>Pick one per pipeline; exactly-once on Kafka and NATS.</p>
+    </a>
+  </li>
+
+  <li class="walle-bento__cell">
+    <a href="/walle/concepts/internal-log/">
+      <div aria-hidden="true" class="walle-art walle-art--log">
+        <Logo name="postgresql" size="2rem" />
+        <span class="walle-art__line" />
+        <span class="walle-bars walle-art__bars"><i /><i /><i /></span>
+        <span class="walle-art__ack">durable → ack</span>
+      </div>
+      <h3>A durable log, no broker</h3>
+      <p>The slot advances once changes are in walle's own Postgres log.</p>
+    </a>
+  </li>
+
+  <li class="walle-bento__cell">
+    <a href="/walle/operations/backfills/">
+      <div aria-hidden="true" class="walle-art walle-art--ranges">
+        {ranges.map((fill, i) => (
+          <div>
+            <span>range {i + 1}</span>
+            <span class="walle-art__bar">
+              <i style={`--fill: ${fill}%; --i: ${i}`} />
+            </span>
+          </div>
+        ))}
+        <code>throttle: max_slot_lag 1GiB</code>
+      </div>
+      <h3>Backfills at any time</h3>
+      <p>Parallel key ranges, paced by the source's load.</p>
+    </a>
+  </li>
+
+  <li class="walle-bento__cell walle-bento__cell--wide">
+    <a href="/walle/concepts/routing/">
+      <div aria-hidden="true" class="walle-art walle-art--route">
+        <code class="walle-art__expr">
+          filter: <em>after.status != 'draft'</em>
+        </code>
+        <span class="walle-art__fan">
+          <span />
+          <span />
+          <span class="is-drop" />
+        </span>
+        <span class="walle-art__dests">
+          <code>/public/orders</code>
+          <code>/sales/refunds</code>
+          <code class="is-drop">draft · dropped</code>
+        </span>
+      </div>
+      <h3>CEL filters and routes</h3>
+      <p>
+        Filter rows, reshape columns, route each change to a topic, path or
+        header.
+      </p>
+    </a>
+  </li>
+
+  <li class="walle-bento__cell">
+    <a href="/walle/concepts/dlq/">
+      <div aria-hidden="true" class="walle-art walle-art--dlq">
+        <div class="is-dead">
+          <span class="walle-flow__chip is-poison"><b>U</b>orders<i>7</i></span>
+          <span>dead · 409 Conflict</span>
+        </div>
+        <div>
+          <span class="walle-flow__chip"><b>U</b>orders<i>7</i></span>
+          <span>parked behind</span>
+        </div>
+        <code>walle dlq retry</code>
+      </div>
+      <h3>A real dead-letter queue</h3>
+      <p>
+        Dead changes keep their error until you retry, skip or discard them.
+      </p>
+    </a>
+  </li>
+
+  <li class="walle-bento__cell walle-bento__cell--wide walle-bento__cell--shot">
+    <a href="/walle/operations/web-ui/">
+      <div aria-hidden="true" class="walle-art walle-art--ui">
+        <Image alt="" class="walle-shot__dark" src={overviewDark} width={900} />
+        <Image
+          alt=""
+          class="walle-shot__light"
+          src={overviewLight}
+          width={900}
+        />
+      </div>
+      <h3>Management API and web UI</h3>
+      <p>
+        Pause, resume, DLQ, backfills and a live tail, behind tokens or OIDC.
+      </p>
+    </a>
+  </li>
+
+  <li class="walle-bento__cell walle-bento__cell--wide">
+    <a href="/walle/operations/monitoring/">
+      <div aria-hidden="true" class="walle-art walle-art--metrics">
+        <svg aria-hidden="true" preserveAspectRatio="none" viewBox="0 0 200 48">
+          <path
+            class="walle-art__area"
+            d="M0 40 L20 38 L40 30 L60 34 L80 18 L100 22 L120 12 L140 26 L160 20 L180 28 L200 24 L200 48 L0 48 Z"
+          />
+          <path
+            class="walle-art__spark"
+            d="M0 40 L20 38 L40 30 L60 34 L80 18 L100 22 L120 12 L140 26 L160 20 L180 28 L200 24"
+          />
+        </svg>
+        <span class="walle-art__metric">
+          <code>walle.source.slot.lag</code>
+          <span class="walle-art__logos">
+            <Logo name="opentelemetry" />
+            <Logo name="prometheus" />
+          </span>
+        </span>
+      </div>
+      <h3>OpenTelemetry metrics</h3>
+      <p>OTLP and Prometheus metrics, health probes and sampled traces.</p>
+    </a>
+  </li>
+</ul>

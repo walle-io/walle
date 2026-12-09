@@ -2,10 +2,11 @@
 title: walle
 description: Open-source Postgres change data capture to webhooks, queues and streams, with per-sink delivery guarantees and horizontal scale-out.
 template: splash
-eyebrow: Open source · Apache-2.0 · alpha
+eyebrow: Open source · Rust · Apache-2.0 · alpha
+heroCode: true
 hero:
-  title: Postgres change data capture to webhooks, queues and streams
-  tagline: With per-sink delivery guarantees, chosen per pipeline. walle is one binary that needs two Postgres databases and no broker. Its roles run apart; today only the API scales out, and readers and workers run as one replica.
+  title: Postgres CDC, built for scale and speed.
+  tagline: "Stream changes to webhooks, queues and streams with high throughput and low latency: batched writes to a durable log in Postgres, parallel delivery per partition, processes that scale out, and per-sink delivery guarantees. One Rust binary; nothing else to run but Postgres."
   actions:
     - text: Quickstart
       link: /walle/getting-started/quickstart/
@@ -16,34 +17,157 @@ hero:
       variant: secondary
 ---
 
-import { Card, CardGrid, Tabs, TabItem } from "@astrojs/starlight/components";
-import Pipeline from "../../components/Pipeline.astro";
+import { TabItem, Tabs } from "@astrojs/starlight/components";
+import Deploy from "../../components/Deploy.astro";
+import Features from "../../components/Features.astro";
+import Flow from "../../components/Flow.astro";
+import Logo from "../../components/Logo.astro";
+import Sinks from "../../components/Sinks.astro";
 
-<section class="walle-section">
+<Sinks />
 
-## How it works
+<section class="walle-section" aria-labelledby="see-it-run">
 
-A reader streams the source's replication slot into walle's internal log; each pipeline's workers
-deliver from the log to one sink, in order per primary key.
+<p class="walle-label">How it works</p>
 
-<Pipeline />
+## See it run
+
+A reader streams the source's replication slot into walle's internal log. Each partition of the log
+has one worker per pipeline, which delivers to the sink in order per key. Try an outage or a poison
+change.
+
+<Flow />
 
 </section>
 
-<section class="walle-section walle-split">
+<section class="walle-section" aria-labelledby="built-for-changes-you-cannot-lose">
+
+<p class="walle-label">Features</p>
+
+## Built for changes you cannot lose
+
+Ordering, delivery guarantees and recovery, built into the pipeline.
+
+<Features />
+
+</section>
+
+<section class="walle-section" aria-labelledby="runs-the-way-you-deploy">
+
+<p class="walle-label">Deployment</p>
+
+## Runs the way you deploy
+
+One binary with five roles, all on one system DB. Start with everything in one process, split the
+roles apart when they need their own resources, or run several processes in distributed mode.
+
+<Deploy />
+
+</section>
+
+<section class="walle-section walle-split" aria-labelledby="configuration-as-code">
 <div>
 
-## Run the demo
+<p class="walle-label">Configuration</p>
 
-The compose demo runs Postgres, walle and a webhook receiver from a clone of the repository.
-Insert a row, watch it reach the receiver, then open the web UI.
+## Configuration as code
 
-[Follow the quickstart](/walle/getting-started/quickstart/)
+Sources, pipelines, filters, routes and retry policy are declared in version control, not clicked
+together. Review a change in a pull request, run `walle check` on it in CI, and roll it out like
+any other deploy. Any value can reference an environment variable as `${NAME}`.
+
+[Read the configuration reference](/walle/reference/configuration/)
+
+</div>
+<div class="walle-views">
+
+<div class="walle-views__bar not-content" role="group" aria-label="Configuration formats">
+  <span class="walle-views__opt is-active"><Logo name="yaml" />YAML</span>
+  <span class="walle-views__opt is-soon" aria-disabled="true" title="Coming soon"><Logo name="terraform" />Terraform <span class="walle-soon-pill">soon</span></span>
+</div>
+
+<Tabs syncKey="landing-config">
+<TabItem label="Filter and route">
+
+```yaml title="walle.yaml"
+pipelines:
+  - id: orders-filtered
+    source: main
+    sink: { kind: webhook, config: { url: http://localhost:9000/orders } }
+    tables:
+      include: [public.orders, "sales.*"]
+      exclude: ["public.*_audit"]
+    filter: "op == 'delete' || after.status != 'draft'"
+    columns:
+      - tables: [public.orders]
+        exclude: [internal_note]
+        rename: { customer_email: email }
+    route:
+      path: "'/' + schema + '/' + table"
+      headers: "{'x-table': table}"
+```
+
+</TabItem>
+<TabItem label="Retries and DLQ">
+
+```yaml title="walle.yaml"
+pipelines:
+  - id: users-to-hook
+    source: main
+    sink: { kind: webhook, config: { url: http://localhost:9000/hook } }
+    on_failure:
+      retry: { initial: 1s, max: 10m, max_attempts: null }
+      exhausted: block
+      limits: { max_messages: 100000, max_bytes: 256MiB, max_age: null }
+      discard: block
+```
+
+</TabItem>
+<TabItem label="Scale out">
+
+```yaml title="walle.yaml"
+cluster:
+  mode: distributed
+  lease_ttl: 10s
+  renew_interval: 2s
+  safety_margin: 2s
+```
+
+</TabItem>
+</Tabs>
+
+</div>
+</section>
+
+<section class="walle-section walle-split" aria-labelledby="from-one-command-to-production">
+<div>
+
+<p class="walle-label">Get started</p>
+
+## From one command to production
+
+Point one `docker run` at your own Postgres, or start the Compose stack with a sample database and
+a webhook receiver. The image you try is the image you deploy: health probes, Prometheus and OTLP
+metrics, migrations on start, graceful shutdown, and a Helm chart for Kubernetes.
+
+[Follow the quickstart](/walle/getting-started/quickstart/) · [Deploy walle](/walle/deployment/docker/)
+
+Coming from Sequin? [How walle relates to it](/walle/faq/#how-does-walle-relate-to-sequin).
 
 </div>
 <div>
 
 <Tabs syncKey="install">
+<TabItem label="docker run">
+
+```bash
+docker run -d --name walle \
+  -v $PWD/walle.yaml:/etc/walle/walle.yaml:ro \
+  -e WALLE_SYSTEM_DB -e WALLE_SOURCE_DB \
+  ghcr.io/walle-io/walle:0.1.0-alpha.1
+```
+
+</TabItem>
 <TabItem label="Docker Compose">
 
 ```bash
@@ -55,13 +179,10 @@ docker compose logs receiver
 ```
 
 </TabItem>
-<TabItem label="docker run">
+<TabItem label="Helm">
 
 ```bash
-docker run -d --name walle \
-  -v $PWD/walle.yaml:/etc/walle/walle.yaml:ro \
-  -e WALLE_SYSTEM_DB -e WALLE_SOURCE_DB \
-  ghcr.io/walle-io/walle:0.1.0-alpha.1
+helm install walle ./deploy/helm/walle -f my-values.yaml --set image.tag=edge
 ```
 
 </TabItem>
@@ -70,29 +191,19 @@ docker run -d --name walle \
 </div>
 </section>
 
-<section class="walle-section">
+<section class="walle-section walle-docs" aria-labelledby="explore-the-docs">
+
+<p class="walle-label">Docs</p>
 
 ## Explore the docs
 
-<CardGrid>
-  <Card title="Quickstart" icon="rocket">
-    Stream a row from Postgres to a webhook and open the web UI. [Start the demo](/walle/getting-started/quickstart/)
-  </Card>
-  <Card title="Concepts" icon="puzzle">
-    The internal log, delivery guarantees, routing and the dead-letter queue. [Read the architecture](/walle/concepts/architecture/)
-  </Card>
-  <Card title="Sinks" icon="random">
-    Webhook, Kafka, NATS JetStream, SQS, SNS, Redis Streams and stdout, and what each one guarantees. [Choose a sink](/walle/sinks/webhook/)
-  </Card>
-  <Card title="Deployment" icon="server">
-    The container image, Docker Compose and Kubernetes manifests. [Deploy walle](/walle/deployment/docker/)
-  </Card>
-  <Card title="Operations" icon="analytics">
-    Monitoring, backfills, upgrades, migrations and the web UI. [Run walle](/walle/operations/monitoring/)
-  </Card>
-  <Card title="API reference" icon="document">
-    Every endpoint of the management API, generated from its OpenAPI schema. [Browse the API](/walle/reference/api/)
-  </Card>
-</CardGrid>
+<ul class="walle-links not-content">
+  <li><a href="/walle/getting-started/quickstart/"><b>Quickstart</b><span>Stream a row from Postgres to a webhook and open the web UI.</span></a></li>
+  <li><a href="/walle/concepts/architecture/"><b>Concepts</b><span>The internal log, delivery guarantees, routing and the dead-letter queue.</span></a></li>
+  <li><a href="/walle/sinks/webhook/"><b>Sinks</b><span>Webhook, Kafka, NATS JetStream, SQS, SNS, Redis Streams and stdout.</span></a></li>
+  <li><a href="/walle/deployment/docker/"><b>Deployment</b><span>The container image, Docker Compose, Kubernetes and Helm.</span></a></li>
+  <li><a href="/walle/operations/monitoring/"><b>Operations</b><span>Monitoring, backfills, upgrades, migrations and the web UI.</span></a></li>
+  <li><a href="/walle/reference/api/"><b>API reference</b><span>Every endpoint of the management API, from its OpenAPI schema.</span></a></li>
+</ul>
 
 </section>

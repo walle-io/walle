@@ -360,10 +360,10 @@ Postgres detects a dead replication connection.
 ## Through the API and the web UI
 
 The same operations are in the [management API](/walle/operations/api-and-tokens/#endpoints):
-[start](/walle/reference/api/operations/start_backfills/),
-[list](/walle/reference/api/operations/list_backfills/),
-[status](/walle/reference/api/operations/get_backfill/) and
-[cancel](/walle/reference/api/operations/cancel_backfill/). A backfill's `filter` is row data:
+[start](/walle/reference/api/#tag/backfills/POST/api/v1/backfills),
+[list](/walle/reference/api/#tag/backfills/GET/api/v1/backfills),
+[status](/walle/reference/api/#tag/backfills/GET/api/v1/backfills/{id}) and
+[cancel](/walle/reference/api/#tag/backfills/POST/api/v1/backfills/{id}/cancel). A backfill's `filter` is row data:
 reading it needs `data:read` (see [Roles](/walle/operations/api-and-tokens/#roles-and-dataread)).
 The [web UI](/walle/operations/web-ui/) has a backfills page. Known edge cases are under
 [Known limitations](/walle/limitations/#backfills).

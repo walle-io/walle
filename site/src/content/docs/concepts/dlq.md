@@ -48,8 +48,8 @@ the walle host's, the retry starts that much later. Commands exit non-zero on an
 pipeline, unreachable system DB); with `--json`, only the JSON goes to stdout, logs go to stderr.
 
 The same operations are in the management API, with roles and an audit log: see for example
-[list parked changes](/walle/reference/api/operations/list_dlq/) and
-[retry](/walle/reference/api/operations/retry_dlq/). The web UI has a page for them too.
+[list parked changes](/walle/reference/api/#tag/dlq/GET/api/v1/pipelines/{pipeline}/dlq) and
+[retry](/walle/reference/api/#tag/dlq/POST/api/v1/pipelines/{pipeline}/dlq/retry). The web UI has a page for them too.
 
 ## Tombstones
 

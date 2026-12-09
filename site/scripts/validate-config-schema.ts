@@ -24,6 +24,8 @@ interface Case {
 
 const shipped = [
   "examples/walle.yaml",
+  // The config the landing page's hero shows.
+  "site/src/snippets/landing.yaml",
   ...[...new Glob("deploy/compose/walle*.yaml").scanSync({ cwd: REPO })].sort(),
 ];
 const cases: Case[] = await Promise.all(

@@ -1,0 +1,71 @@
+---
+// The fan-out under the hero: one source, one log, every sink at once. Each pipeline is its own
+// consumer group of the log (concepts/internal-log), so sinks run side by side with their own
+// guarantee and pace; exactly_once is refused at startup where the sink lacks it.
+import "../styles/landing.css";
+import type { LogoName } from "../lib/logos";
+import Logo from "./Logo.astro";
+
+const sinks: { name: string; href: string; logo: LogoName; eo: boolean }[] = [
+  {
+    name: "Webhook",
+    href: "/walle/sinks/webhook/",
+    logo: "webhook",
+    eo: false,
+  },
+  { name: "Kafka", href: "/walle/sinks/kafka/", logo: "kafka", eo: true },
+  {
+    name: "NATS JetStream",
+    href: "/walle/sinks/nats/",
+    logo: "nats",
+    eo: true,
+  },
+  { name: "Amazon SQS", href: "/walle/sinks/sqs/", logo: "sqs", eo: false },
+  { name: "Amazon SNS", href: "/walle/sinks/sns/", logo: "sns", eo: false },
+  {
+    name: "Redis Streams",
+    href: "/walle/sinks/redis/",
+    logo: "redis",
+    eo: false,
+  },
+];
+---
+
+<div class="walle-fan not-content">
+  <div class="walle-fan__top">
+    <span class="walle-fan__in">
+      <a class="walle-fan__node" href="/walle/sources/postgres/">
+        <Logo name="postgresql" size="1.5rem" />
+        <span>
+          <span class="walle-fan__name">Postgres</span>
+          <span class="walle-fan__meta">one replication slot</span>
+        </span>
+      </a>
+      <span aria-hidden="true" class="walle-fan__link"><i /></span>
+    </span>
+    <a class="walle-fan__node is-log" href="/walle/concepts/internal-log/">
+      <span aria-hidden="true" class="walle-bars"><i /><i /><i /></span>
+      <span>
+        <span class="walle-fan__name">walle</span>
+        <span class="walle-fan__meta">one durable log</span>
+      </span>
+    </a>
+  </div>
+  <ul aria-label="Sinks, all fed at the same time" class="walle-fan__sinks">
+    {sinks.map((sink, index) => (
+      <li style={`--i: ${index}`}>
+        <a href={sink.href}>
+          <Logo name={sink.logo} size="1.625rem" />
+          <span class="walle-fan__name">{sink.name}</span>
+          <span class="walle-fan__meta">
+            {sink.eo ? "+ exactly-once" : "at-least-once"}
+          </span>
+        </a>
+      </li>
+    ))}
+  </ul>
+  <p class="walle-fan__caption">
+    <b>Every sink at once.</b> Each pipeline reads the same log on its own, with
+    its own filter, guarantee and pace.
+  </p>
+</div>

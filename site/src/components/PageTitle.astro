@@ -1,25 +1,86 @@
 ---
-// The theme's title block (H1, description, "Copy page", prev/next), with an eyebrow above it:
-// the sidebar group that holds the current page, or the current topic's label.
-
+// The theme's title block (H1, description, "Copy page", prev/next), with an eyebrow above it (the
+// sidebar group that holds the page, with its icon) and, on source, sink and deployment pages, a
+// banner that draws walle and the integration with what it supports.
 import type { StarlightRouteData } from "@astrojs/starlight/route-data";
 import BlackPageTitle from "starlight-theme-black/overrides/PageTitle.astro";
+import { groupIcon, markSvg } from "../lib/icons";
+import { integrations } from "../lib/integrations";
 
 type Entry = StarlightRouteData["sidebar"][number];
 
-const holds = (entry: Entry): boolean =>
-  entry.type === "link" ? entry.isCurrent : entry.entries.some(holds);
+const holds = (item: Entry): boolean =>
+  item.type === "link" ? item.isCurrent : item.entries.some(holds);
 
-const { sidebar } = Astro.locals.starlightRoute;
-const group = sidebar.find((entry) => entry.type === "group" && holds(entry));
+const { sidebar, entry } = Astro.locals.starlightRoute;
+const group = sidebar.find((e) => e.type === "group" && holds(e));
 const topic = Astro.locals.starlightSidebarTopics?.topics.find(
   (t) => t.isCurrent
 );
 const label = group?.label ?? topic?.label;
 // No eyebrow that only repeats the H1 (the Changelog page sits in a "Changelog" group).
-const { title } = Astro.locals.starlightRoute.entry.data;
-const eyebrow = label && label !== title ? label : undefined;
+const eyebrow = label && label !== entry.data.title ? label : undefined;
+const icon = eyebrow ? groupIcon(eyebrow) : undefined;
+const integration = integrations[entry.id];
+const walle =
+  '<span class="walle-bars" aria-hidden="true"><i></i><i></i><i></i></span>';
+const headline: Record<string, string> = integration
+  ? {
+      in: `${integration.name} → walle`,
+      out: `walle → ${integration.name}`,
+      host: `walle on ${integration.name}`,
+    }
+  : {};
+// Changes flow left to right: the source feeds walle, walle feeds a sink.
+const [left, right] =
+  integration?.flow === "in"
+    ? [markSvg(integration.mark), walle]
+    : [walle, integration ? markSvg(integration.mark) : ""];
 ---
 
-{eyebrow && <p class="walle-eyebrow">{eyebrow}</p>}
+{eyebrow && (
+  <p class="walle-eyebrow">
+    {icon && <span class="walle-eyebrow__icon" set:html={icon} />}
+    {eyebrow}
+  </p>
+)}
 <BlackPageTitle />
+{integration && (
+  <div class="walle-banner not-content" data-flow={integration.flow}>
+    <div aria-hidden="true" class="walle-banner__art">
+      {integration.flow === "host" ? (
+        <span class="walle-banner__node is-host">
+          <span
+            class="walle-banner__mark"
+            set:html={markSvg(integration.mark)}
+          />
+          <span class="walle-banner__inner is-walle" set:html={walle} />
+        </span>
+      ) : (
+        <>
+          <span
+            class:list={["walle-banner__node", { "is-walle": left === walle }]}
+            set:html={left}
+          />
+          <span class="walle-banner__link">
+            <i />
+          </span>
+          <span
+            class:list={["walle-banner__node", { "is-walle": right === walle }]}
+            set:html={right}
+          />
+        </>
+      )}
+    </div>
+    <div class="walle-banner__text">
+      <p class="walle-banner__name">
+        {integration.title ?? headline[integration.flow]}
+      </p>
+      <ul class="walle-banner__facts">
+        {integration.facts.map((fact) => (
+          <li>{fact}</li>
+        ))}
+      </ul>
+    </div>
+  </div>
+)}

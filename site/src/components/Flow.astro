@@ -1,0 +1,540 @@
+---
+// "See it run": an interactive model of a change's path. Postgres → reader → the internal log's
+// partitions → each partition's worker → one sink, with the dead-letter queue. It is a teaching
+// model, not a live system: rates and counts are made up, the behaviour follows the docs
+// (slot acknowledged once a change is durable in the log; per-key order; `exhausted: block`).
+// Vanilla JS, no dependencies; it runs only while on screen, and under prefers-reduced-motion it
+// starts paused and moves changes without flight animations.
+import "../styles/landing.css";
+import type { LogoName } from "../lib/logos";
+import Logo from "./Logo.astro";
+
+const sinks: { id: LogoName; name: string; modes: string }[] = [
+  { id: "webhook", name: "Webhook", modes: "at-least-once · at-most-once" },
+  {
+    id: "kafka",
+    name: "Kafka",
+    modes: "at-least-once · at-most-once · exactly-once",
+  },
+  {
+    id: "nats",
+    name: "NATS JetStream",
+    modes: "at-least-once · at-most-once · exactly-once",
+  },
+  { id: "sqs", name: "Amazon SQS", modes: "at-least-once · at-most-once" },
+  { id: "sns", name: "Amazon SNS", modes: "at-least-once · at-most-once" },
+  { id: "redis", name: "Redis Streams", modes: "at-least-once · at-most-once" },
+];
+const partitions = [0, 1, 2, 3];
+---
+
+<figure class="walle-flow not-content" data-flow>
+  <div class="walle-flow__bar">
+    <fieldset class="walle-flow__sinks">
+      <legend class="sr-only">Sink</legend>
+      {sinks.map((sink, index) => (
+        <button
+          aria-pressed={index === 1 ? "true" : "false"}
+          data-modes={sink.modes}
+          data-name={sink.name}
+          data-sink={sink.id}
+          type="button"
+        >
+          <Logo name={sink.id} />
+          {sink.name}
+        </button>
+      ))}
+    </fieldset>
+  </div>
+
+  <div class="walle-flow__stage" data-stage>
+    <div class="walle-flow__col walle-flow__src">
+      <p class="walle-flow__head">
+        <span><Logo name="postgresql" />Postgres</span><span>source</span>
+      </p>
+      <ul class="walle-flow__tables">
+        <li data-table="orders"><code>public.orders</code></li>
+        <li data-table="users"><code>public.users</code></li>
+      </ul>
+      <div class="walle-flow__slot" data-slot>
+        <span>slot <code>walle_slot</code></span>
+        <span class="walle-flow__lsn">
+          confirmed <code data-lsn>0/16B3F20</code>
+        </span>
+      </div>
+    </div>
+
+    <div class="walle-flow__col walle-flow__log">
+      <p class="walle-flow__head">
+        <span
+          ><span class="walle-bars"><i /><i /><i /></span>Internal log</span
+        ><span>system DB</span>
+      </p>
+      <div class="walle-flow__lanes">
+        {partitions.map((p) => (
+          <div class="walle-flow__lane" data-lane={p}>
+            <span class="walle-flow__pid">p{p}</span>
+            <span class="walle-flow__track" data-track />
+            <span class="walle-flow__more" data-more />
+          </div>
+        ))}
+      </div>
+      <p class="walle-flow__note">
+        reader appends · workers read in order per partition
+      </p>
+      <p class="walle-flow__soon">
+        <span>change retention and replay</span>
+        <span class="walle-soon-pill">soon</span>
+      </p>
+    </div>
+
+    <div class="walle-flow__col walle-flow__worker">
+      <p class="walle-flow__head">
+        <span>Workers</span><span>per partition</span>
+      </p>
+      <ul class="walle-flow__workers">
+        {partitions.map((p) => (
+          <li data-worker={p}>
+            <span class="walle-flow__dot" />w{p}
+            <span>· p{p}</span>
+          </li>
+        ))}
+      </ul>
+      <ul aria-label="Steps each worker runs" class="walle-flow__steps">
+        <li>filter</li>
+        <li>columns</li>
+        <li>route</li>
+        <li class="is-soon">
+          transform <span class="walle-soon-pill">soon</span>
+        </li>
+        <li class="is-soon">
+          enrich <span class="walle-soon-pill">soon</span>
+        </li>
+        <li>deliver</li>
+      </ul>
+    </div>
+
+    <div class="walle-flow__col walle-flow__out">
+      <div class="walle-flow__sink" data-sinkcard>
+        <p class="walle-flow__head">
+          <span class="walle-flow__sinklogo" data-active="kafka">
+            {sinks.map((sink) => (
+              <Logo class={`is-${sink.id}`} name={sink.id} />
+            ))}
+            <span data-sinkname>Kafka</span>
+          </span><span data-sinkstate>up</span>
+        </p>
+        <p class="walle-flow__modes" data-sinkmodes>
+          at-least-once · at-most-once · exactly-once
+        </p>
+        <p class="walle-flow__count"><code data-delivered>0</code> delivered</p>
+      </div>
+      <div class="walle-flow__dlq" data-dlqcard>
+        <p class="walle-flow__head">
+          <span>Dead-letter queue</span><span data-dlqcount>0</span>
+        </p>
+        <ul class="walle-flow__parked" data-dlq></ul>
+      </div>
+    </div>
+
+    <div aria-hidden="true" class="walle-flow__layer" data-layer></div>
+  </div>
+
+  <div class="walle-flow__controls">
+    <button data-act="play" type="button">Pause</button>
+    <button aria-pressed="false" data-act="outage" type="button">
+      Sink outage
+    </button>
+    <button data-act="poison" type="button">Send a poison change</button>
+    <button data-act="backfill" type="button">Backfill public.orders</button>
+    <button data-act="retry" disabled type="button">Retry dead</button>
+  </div>
+  <figcaption>
+    <span class="walle-flow__status" data-status></span>
+    <span aria-live="polite" data-caption>
+      Changes stream from the slot into the log's partitions. Each partition has
+      one worker, so a key's changes reach the sink in order.
+    </span>
+  </figcaption>
+</figure>
+
+<script>
+  interface Change {
+    attempts?: number;
+    el?: HTMLElement;
+    key: string;
+    op: string;
+    poison?: boolean;
+  }
+
+  const PARTITIONS = 4;
+  const SHOWN = 6;
+
+  for (const root of document.querySelectorAll<HTMLElement>("[data-flow]")) {
+    const $ = <T extends Element = HTMLElement>(sel: string) =>
+      root.querySelector(sel) as T;
+    const stage = $("[data-stage]");
+    const layer = $("[data-layer]");
+    const slot = $("[data-slot]");
+    const lsnEl = $("[data-lsn]");
+    const sinkCard = $("[data-sinkcard]");
+    const dlqCard = $("[data-dlqcard]");
+    const dlqList = $("[data-dlq]");
+    const caption = $("[data-caption]");
+    const status = $("[data-status]");
+    const tracks = [...root.querySelectorAll<HTMLElement>("[data-track]")];
+    const workers = [...root.querySelectorAll<HTMLElement>("[data-worker]")];
+    const mores = [...root.querySelectorAll<HTMLElement>("[data-more]")];
+    const btn = (act: string) => $<HTMLButtonElement>(`[data-act="${act}"]`);
+
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const lanes: Change[][] = Array.from({ length: PARTITIONS }, () => []);
+    const busy = new Array(PARTITIONS).fill(false);
+    const dlq: Change[] = [];
+    const blocked = new Set<string>();
+    const backfill: Change[] = [];
+    let lsn = 0x1_6b_3f_20;
+    let delivered = 0;
+    let running = !reduce.matches;
+    let visible = false;
+    let outage = false;
+    let poisonNext = false;
+
+    const partitionOf = (key: string) => {
+      let h = 7;
+      for (const c of key) {
+        h = (h * 31 + c.charCodeAt(0)) % 4_294_967_296;
+      }
+      return h % PARTITIONS;
+    };
+    const say = (text: string) => {
+      caption.textContent = text;
+    };
+    // Dead changes, and those parked behind them, of keys with nothing still retrying.
+    const retryable = () =>
+      dlq.filter(
+        (c) =>
+          c.attempts === -1 &&
+          !dlq.some((d) => d.key === c.key && (d.attempts ?? 0) > 0)
+      );
+    const waiting = () => lanes.reduce((n, lane) => n + lane.length, 0);
+    const renderStatus = () => {
+      status.textContent = `${waiting()} waiting in the log · ${delivered} delivered · ${dlq.length} parked`;
+      $("[data-delivered]").textContent = String(delivered);
+      $("[data-dlqcount]").textContent = String(dlq.length);
+      btn("retry").disabled = outage || retryable().length === 0;
+      lanes.forEach((lane, i) => {
+        const extra = lane.length - SHOWN;
+        mores[i].textContent = extra > 0 ? `+${extra}` : "";
+      });
+    };
+
+    const chip = (c: Change) => {
+      const el = document.createElement("span");
+      el.className = "walle-flow__chip";
+      el.dataset.op = c.op;
+      const [table, id] = c.key.split(":");
+      el.innerHTML = `<b>${c.op}</b>${table}<i>${id}</i>`;
+      if (c.poison) {
+        el.classList.add("is-poison");
+      }
+      return el;
+    };
+
+    // A copy of a chip flies from one element to another over the stage.
+    const fly = (c: Change, from: Element, to: Element, ms = 520) => {
+      if (reduce.matches || !visible) {
+        return Promise.resolve();
+      }
+      const s = stage.getBoundingClientRect();
+      const a = from.getBoundingClientRect();
+      const b = to.getBoundingClientRect();
+      const el = chip(c);
+      el.classList.add("is-flying");
+      layer.append(el);
+      const w = el.offsetWidth / 2;
+      const h = el.offsetHeight / 2;
+      const x1 = a.left + a.width / 2 - s.left - w;
+      const y1 = a.top + a.height / 2 - s.top - h;
+      const x2 = b.left + b.width / 2 - s.left - w;
+      const y2 = b.top + b.height / 2 - s.top - h;
+      const anim = el.animate(
+        [
+          { transform: `translate(${x1}px, ${y1}px)`, opacity: 0 },
+          { opacity: 1, offset: 0.15 },
+          { opacity: 1, offset: 0.85 },
+          { transform: `translate(${x2}px, ${y2}px)`, opacity: 0 },
+        ],
+        { duration: ms, easing: "cubic-bezier(0.4, 0, 0.2, 1)" }
+      );
+      return anim.finished.then(() => el.remove());
+    };
+
+    const pulse = (el: Element, cls = "is-pulse") => {
+      el.classList.remove(cls);
+      // Restart the CSS animation.
+      void (el as HTMLElement).offsetWidth;
+      el.classList.add(cls);
+    };
+
+    const append = (c: Change, animate = true) => {
+      const p = partitionOf(c.key);
+      c.el = chip(c);
+      const done = () => {
+        lanes[p].push(c);
+        tracks[p].append(c.el as HTMLElement);
+        lsn += 0x1_a8 + Math.floor(Math.random() * 0x3_00);
+        lsnEl.textContent = `0/${lsn.toString(16).toUpperCase()}`;
+        if (animate) {
+          pulse(slot);
+        }
+        renderStatus();
+      };
+      if (!animate) {
+        done();
+        return Promise.resolve();
+      }
+      const from =
+        c.op === "r"
+          ? ($(`[data-table="${c.key.split(":")[0]}"]`) ?? slot)
+          : slot;
+      return fly(c, from, tracks[p]).then(done);
+    };
+
+    const take = (p: number) => {
+      const c = lanes[p].shift();
+      c?.el?.remove();
+      renderStatus();
+      return c;
+    };
+
+    const park = (c: Change, label: string) => {
+      const li = document.createElement("li");
+      li.append(chip(c));
+      const note = document.createElement("span");
+      note.textContent = label;
+      li.append(note);
+      dlqList.append(li);
+      c.el = li;
+      dlq.push(c);
+      renderStatus();
+      return note;
+    };
+
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const retryUntilDead = async (c: Change, note: HTMLElement) => {
+      await wait(1400);
+      note.textContent = "retrying · attempt 2";
+      await wait(1400);
+      note.textContent = "retrying · attempt 3";
+      await wait(1400);
+      c.attempts = -1;
+      note.textContent = "dead · blocks its key";
+      (c.el as HTMLElement).classList.add("is-dead");
+      renderStatus();
+      say(
+        "With retry.max_attempts: 3 the change is now dead. Under exhausted: block it holds its key until an operator retries, skips or discards it."
+      );
+    };
+
+    // The partition's worker takes the change from its lane and is the one that sends it on.
+    const viaWorker = async (c: Change, p: number, to: Element) => {
+      await fly(c, tracks[p], workers[p], 340);
+      pulse(workers[p]);
+      await fly(c, workers[p], to, 340);
+    };
+
+    const deliver = async (p: number) => {
+      const [head] = lanes[p];
+      if (!head || busy[p] || outage) {
+        return;
+      }
+      busy[p] = true;
+      if (blocked.has(head.key)) {
+        const c = take(p) as Change;
+        await viaWorker(c, p, dlqCard);
+        c.attempts = -1;
+        park(c, "parked behind its key");
+      } else if (head.poison) {
+        const c = take(p) as Change;
+        await viaWorker(c, p, sinkCard);
+        pulse(sinkCard, "is-error");
+        blocked.add(c.key);
+        c.attempts = 1;
+        const note = park(c, "retrying · attempt 1");
+        say(
+          `The sink rejected ${c.key.replace(":", " ")}. It is parked to retry with backoff; later changes of the same key wait behind it, other keys keep flowing.`
+        );
+        retryUntilDead(c, note);
+      } else {
+        const c = take(p) as Change;
+        await viaWorker(c, p, sinkCard);
+        delivered += 1;
+        pulse(sinkCard);
+        renderStatus();
+      }
+      busy[p] = false;
+    };
+
+    const keys = {
+      orders: 12,
+      users: 6,
+    };
+    const ops = ["I", "U", "U", "U", "D"];
+    const randomChange = (): Change => {
+      const table = Math.random() < 0.65 ? "orders" : "users";
+      const id = 1 + Math.floor(Math.random() * keys[table]);
+      return {
+        key: `${table}:${id}`,
+        op: ops[Math.floor(Math.random() * ops.length)],
+      };
+    };
+
+    // Clocks: the source emits, every partition's worker delivers. Ticks are skipped while paused
+    // or off screen.
+    const live = () => running && visible && !document.hidden;
+    const every = (ms: number | (() => number), fn: () => void, jitter = 0) => {
+      const delay = () =>
+        (typeof ms === "number" ? ms : ms()) + Math.random() * jitter;
+      const loop = () => {
+        if (live()) {
+          fn();
+        }
+        setTimeout(loop, delay());
+      };
+      setTimeout(loop, delay());
+    };
+    // Bursts of one to three changes, a little faster than the workers' base pace, so the log
+    // usually holds a few changes; a worker with a long lane speeds up, so it never runs away.
+    every(
+      1000,
+      () => {
+        const burst = 1 + Math.floor(Math.random() * 3);
+        for (let i = 0; i < burst; i += 1) {
+          const c = randomChange();
+          if (poisonNext) {
+            c.poison = true;
+            poisonNext = false;
+          }
+          setTimeout(() => append(c), i * 140);
+        }
+      },
+      600
+    );
+    every(260, () => {
+      const c = backfill.shift();
+      if (c) {
+        append(c);
+        if (backfill.length === 0) {
+          btn("backfill").disabled = false;
+        }
+      }
+    });
+    for (let p = 0; p < PARTITIONS; p += 1) {
+      every(
+        () => (lanes[p].length > 4 ? 650 : 2000),
+        () => deliver(p),
+        700
+      );
+    }
+
+    // Controls.
+    const play = btn("play");
+    const setRunning = (on: boolean) => {
+      running = on;
+      play.textContent = on ? "Pause" : "Play";
+    };
+    setRunning(running);
+    play.addEventListener("click", () => setRunning(!running));
+
+    btn("outage").addEventListener("click", (e) => {
+      outage = !outage;
+      const b = e.currentTarget as HTMLButtonElement;
+      b.setAttribute("aria-pressed", String(outage));
+      sinkCard.classList.toggle("is-down", outage);
+      root.classList.toggle("is-outage", outage);
+      $("[data-sinkstate]").textContent = outage ? "unreachable" : "up";
+      renderStatus();
+      say(
+        outage
+          ? "The sink is down and workers retry. The reader still acknowledges the slot as soon as changes are durable in the log, so the backlog waits in walle's log, within its limits, not in the source's WAL."
+          : "The sink is back. Each partition drains its backlog in order."
+      );
+      if (!running) {
+        setRunning(true);
+      }
+    });
+
+    btn("poison").addEventListener("click", () => {
+      poisonNext = true;
+      if (!running) {
+        setRunning(true);
+      }
+      say("The next change will be one the sink keeps rejecting.");
+    });
+
+    btn("backfill").addEventListener("click", (e) => {
+      (e.currentTarget as HTMLButtonElement).disabled = true;
+      for (let id = 1; id <= keys.orders; id += 1) {
+        backfill.push({ key: `orders:${id}`, op: "r" });
+      }
+      if (!running) {
+        setRunning(true);
+      }
+      say(
+        "A backfill copies public.orders in key ranges while streaming goes on. Its rows enter the same log as read changes (r), so every sink of the source can receive them."
+      );
+    });
+
+    btn("retry").addEventListener("click", async () => {
+      const ready = retryable();
+      for (const c of ready) {
+        dlq.splice(dlq.indexOf(c), 1);
+        c.el?.remove();
+      }
+      renderStatus();
+      say(
+        "Retried from the dead-letter queue: the parked changes go out in their original order and their keys flow again."
+      );
+      // One after another, in their parked order.
+      const resend = async (c: Change) => {
+        c.poison = false;
+        const w = workers[partitionOf(c.key)];
+        await fly(c, dlqCard, w, 320);
+        pulse(w);
+        await fly(c, w, sinkCard, 320);
+        delivered += 1;
+        pulse(sinkCard);
+        renderStatus();
+      };
+      await ready.reduce(
+        (prev, c) => prev.then(() => resend(c)),
+        Promise.resolve()
+      );
+      for (const c of ready) {
+        blocked.delete(c.key);
+      }
+    });
+
+    for (const b of root.querySelectorAll<HTMLButtonElement>("[data-sink]")) {
+      b.addEventListener("click", () => {
+        for (const other of root.querySelectorAll("[data-sink]")) {
+          other.setAttribute("aria-pressed", String(other === b));
+        }
+        $("[data-sinkname]").textContent = b.dataset.name ?? "";
+        $(".walle-flow__sinklogo").dataset.active = b.dataset.sink;
+        $("[data-sinkmodes]").textContent = b.dataset.modes ?? "";
+      });
+    }
+
+    new IntersectionObserver((entries) => {
+      visible = entries.some((e) => e.isIntersecting);
+    }).observe(root);
+
+    // A few changes already in the log, so the first paint (and a paused diagram) shows the model.
+    for (let i = 0; i < 9; i += 1) {
+      append(randomChange(), false);
+    }
+    renderStatus();
+  }
+</script>

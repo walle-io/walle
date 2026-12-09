@@ -1,11 +1,14 @@
 ---
-// The theme's sidebar (every nested group, including the API's tags). Wide screens show the
-// topics as header tabs; narrower ones, where the sidebar is Starlight's stock mobile popover,
-// list them above the groups. The header keeps search, social links and the theme switch at
-// every width, so Starlight's mobile menu footer would only repeat them.
+// The sidebar: on narrow screens, where it is Starlight's mobile popover, the topics come first;
+// then walle's own tree (SidebarTree.astro) in place of the theme's flat lists. The header keeps
+// search, social links and the theme switch at every width, so the mobile footer is not repeated.
 import Topics from "starlight-sidebar-topics/components/Sidebar.astro";
-import BlackSidebar from "starlight-theme-black/overrides/Sidebar.astro";
+import SidebarTree from "./SidebarTree.astro";
+
+const { sidebar } = Astro.locals.starlightRoute;
 ---
 
 <div class="walle-sidebar-topics"><Topics /></div>
-<BlackSidebar />
+<nav aria-label="Docs" class="walle-sidebar">
+  <SidebarTree entries={sidebar} />
+</nav>

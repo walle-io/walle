@@ -13,9 +13,17 @@ export const REMOTE_FONT_HOSTS = [
 // The directory the Astro Fonts API writes downloaded fonts to.
 export const FONTS_API_DIR = "_astro/fonts";
 
-// Returns every remote font host the text mentions.
-export const findRemoteFontHosts = (text: string): string[] =>
-  REMOTE_FONT_HOSTS.filter((host) => text.includes(host));
+// Known mentions that are not font loads. Scalar's bundle carries its own CDN URL as the default of
+// an option for server-rendered pages; the client-side reference never fetches it.
+export const NOT_FONTS = [
+  "https://cdn.jsdelivr.net/npm/@scalar/api-reference`",
+];
+
+// Returns every remote font host the text mentions, apart from the known non-font mentions.
+export const findRemoteFontHosts = (text: string): string[] => {
+  const rest = NOT_FONTS.reduce((t, known) => t.replaceAll(known, ""), text);
+  return REMOTE_FONT_HOSTS.filter((host) => rest.includes(host));
+};
 
 if (import.meta.main) {
   const dir = process.argv[2] ?? "dist";

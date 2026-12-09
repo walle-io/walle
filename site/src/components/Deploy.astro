@@ -1,0 +1,137 @@
+---
+// Deployment shapes: one process, roles apart, distributed. Each card draws its processes as
+// boxes of role pills over the one system DB; stacked boxes are replicas. Facts follow
+// concepts/architecture, concepts/scaling and deployment/kubernetes.
+import "../styles/landing.css";
+import type { LogoName } from "../lib/logos";
+import Logo from "./Logo.astro";
+
+interface Proc {
+  note?: string;
+  roles: string[];
+  stack?: boolean;
+  standby?: boolean;
+}
+const shapes: {
+  title: string;
+  body: string;
+  code: string;
+  href: string;
+  procs: Proc[];
+}[] = [
+  {
+    title: "One process",
+    body: "Every role in one process. The layout to start with.",
+    code: "walle --config walle.yaml",
+    href: "/walle/deployment/docker/",
+    procs: [{ roles: ["reader", "worker", "backfiller", "api", "ui"] }],
+  },
+  {
+    title: "Roles apart",
+    body: "One process per role, each sized on its own. The API scales out in either mode.",
+    code: "walle --roles=api,ui",
+    href: "/walle/deployment/kubernetes/#splitting-roles",
+    procs: [
+      { roles: ["reader"] },
+      { roles: ["worker"] },
+      { roles: ["api", "ui"], note: "×N", stack: true },
+    ],
+  },
+  {
+    title: "Distributed",
+    body: "Leases decide who leads: a standby reader takes over, workers share the partitions.",
+    code: "cluster: { mode: distributed }",
+    href: "/walle/concepts/scaling/",
+    procs: [
+      { roles: ["reader"], note: "leader" },
+      { roles: ["reader"], note: "standby", standby: true },
+      { roles: ["worker"], note: "×N", stack: true },
+      { roles: ["api", "ui"], note: "×N", stack: true },
+    ],
+  },
+];
+
+const packages: { name: string; logo: LogoName; href: string }[] = [
+  {
+    name: "Container image",
+    logo: "docker",
+    href: "/walle/deployment/docker/",
+  },
+  {
+    name: "Docker Compose",
+    logo: "docker",
+    href: "/walle/deployment/compose/",
+  },
+  {
+    name: "Kubernetes",
+    logo: "kubernetes",
+    href: "/walle/deployment/kubernetes/",
+  },
+  { name: "Helm chart", logo: "helm", href: "/walle/deployment/helm/" },
+  {
+    name: "Linux binary",
+    logo: "linux",
+    href: "/walle/getting-started/installation/",
+  },
+  {
+    name: "macOS binary",
+    logo: "apple",
+    href: "/walle/getting-started/installation/",
+  },
+];
+---
+
+<div class="walle-deploy not-content">
+  <ul class="walle-deploy__shapes">
+    {shapes.map((shape) => (
+      <li>
+        <a href={shape.href}>
+          <div aria-hidden="true" class="walle-topo">
+            <div class="walle-topo__procs">
+              {shape.procs.map((proc) => (
+                <div
+                  class:list={[
+                    "walle-topo__proc",
+                    { "is-stack": proc.stack, "is-standby": proc.standby },
+                  ]}
+                >
+                  <span class="walle-topo__bin">
+                    <span class="walle-bars">
+                      <i />
+                      <i />
+                      <i />
+                    </span>
+                    walle
+                    {proc.note && <em>{proc.note}</em>}
+                  </span>
+                  <span class="walle-topo__roles">
+                    {proc.roles.map((role) => (
+                      <span>{role}</span>
+                    ))}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <div class="walle-topo__db">
+              <Logo name="postgresql" />
+              system DB
+            </div>
+          </div>
+          <h3>{shape.title}</h3>
+          <p>{shape.body}</p>
+          <code>{shape.code}</code>
+        </a>
+      </li>
+    ))}
+  </ul>
+  <ul aria-label="Packages" class="walle-deploy__packages">
+    {packages.map((pkg) => (
+      <li>
+        <a href={pkg.href}>
+          <Logo name={pkg.logo} size="1.125rem" />
+          {pkg.name}
+        </a>
+      </li>
+    ))}
+  </ul>
+</div>

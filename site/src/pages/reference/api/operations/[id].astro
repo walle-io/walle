@@ -1,0 +1,29 @@
+---
+// The old per-operation pages (starlight-openapi's) now redirect to the operation on the Scalar
+// reference page, so links from before the switch keep working.
+import { operationAnchors } from "../../../../lib/api-anchors";
+
+export function getStaticPaths() {
+  return [...operationAnchors.keys()].map((operationId) => ({
+    params: { id: operationId },
+  }));
+}
+
+const { id } = Astro.params;
+const base = import.meta.env.BASE_URL.replace(/\/$/u, "");
+const target = `${base}/reference/api/#${operationAnchors.get(id as string) ?? ""}`;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Moved | walle API reference</title>
+    <meta content="noindex" name="robots">
+    <meta content={`0; url=${target}`} http-equiv="refresh">
+    <link href={`https://walle-io.github.io${target}`} rel="canonical">
+  </head>
+  <body>
+    <p>This operation is now on the <a href={target}>API reference</a>.</p>
+  </body>
+</html>

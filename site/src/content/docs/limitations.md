@@ -405,7 +405,7 @@ See [Redis Streams](/walle/sinks/redis/).
 
 - _The config is per instance._ Each process serves the API from its own YAML: tokens, roles
   and limits can differ between instances, and nothing reconciles them.
-  [`GET /api/v1/instances`](/walle/reference/api/operations/list_instances/) shows each instance's
+  [`GET /api/v1/instances`](/walle/reference/api/#tag/status/GET/api/v1/instances) shows each instance's
   config digest and whether it matches, so drift is visible, not prevented. Config changes need a
   restart (no config CRUD yet).
 - _Rate limits and tail limits are per process_, so N instances allow N times the rate and N

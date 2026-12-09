@@ -5,6 +5,8 @@ sidebar:
   order: 8
 ---
 
+import Deploy from "../../../components/Deploy.astro";
+
 By default walle runs as one process (`cluster.mode: single`). With `cluster.mode: distributed`,
 several processes share one system DB and divide the work between them. A process that dies is
 replaced in seconds by another that is already running, instead of when someone or something
@@ -21,6 +23,8 @@ cluster:
 Every process on one system DB must use the same mode. A process refuses to start beside a live
 one in the other mode (exit code 1, with a message). The settings are in the
 [configuration reference](/walle/reference/configuration/#cluster).
+
+<Deploy />
 
 ## What scales and what does not
 

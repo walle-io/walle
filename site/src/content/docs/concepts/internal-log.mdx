@@ -5,6 +5,8 @@ sidebar:
   order: 2
 ---
 
+import Sinks from "../../../components/Sinks.astro";
+
 walle's internal log is a partitioned, append-only log stored in the system DB, in the table
 `walle.log_batches`. Each source has its own **namespace** in it: a source's readers append to
 its namespace only, and every pipeline reads its source's namespace as its own consumer group with
@@ -66,6 +68,8 @@ A **consumer group** is a pipeline: its id is the group id. It reads its source'
 walle records on the group's rows. Each group has a committed offset per logical partition, and a
 delivered entry is one the group has committed past. A pipeline added later starts at the log
 start, the oldest retained entry; earlier history comes from `initial_snapshot` or a backfill.
+
+<Sinks />
 
 A group whose pipeline no running instance has any more is _orphaned_; walle forgets it after
 `log.orphan_grace` (see [Orphaned groups](/walle/concepts/retention/#orphaned-groups)).

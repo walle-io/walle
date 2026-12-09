@@ -119,7 +119,7 @@ A discard is never silent:
   entries, the limit reached and the time, in `walle.log_discards`;
 - `walle.log.discarded{pipeline, reason}` counts skipped entries and `walle.log.floor.raised`
   counts raised ones; a WARN is logged at most once a minute per partition;
-- [`GET /api/v1/pipelines/{pipeline}/discards`](/walle/reference/api/operations/list_discards/),
+- [`GET /api/v1/pipelines/{pipeline}/discards`](/walle/reference/api/#tag/status/GET/api/v1/pipelines/{pipeline}/discards),
   the pipeline's `backlog.discarded` and the web UI's discards table show them.
 
 ![The backlog panel and the discards table of a pipeline with discard: old](../../../assets/screenshots/pipeline-discards-light.png)
@@ -239,6 +239,6 @@ stops taking locks.
 Every janitor reports the same gauges (`walle.log.size`, `walle.log.entries`, `walle.log.age`,
 each by `namespace`, `walle.log.blocked` by `source`, `walle.backlog.*`, `walle.log.orphans`),
 read from the system DB: **aggregate them across instances with `max`**, never `sum`. The API's
-[`GET /api/v1/log`](/walle/reference/api/operations/get_log/) shows each namespace with its
+[`GET /api/v1/log`](/walle/reference/api/#tag/status/GET/api/v1/log) shows each namespace with its
 partitions, size on disk and block, who blocks and orphans, and the web UI has a log card on the
 overview listing the namespaces, with a blocked banner.

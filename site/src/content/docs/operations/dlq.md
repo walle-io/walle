@@ -52,11 +52,11 @@ watch `walle dlq list --status dead`.
 ## Through the API and the web UI
 
 The same operations are in the [management API](/walle/operations/api-and-tokens/#endpoints), with
-roles and an audit log: [list](/walle/reference/api/operations/list_dlq/),
-[retry](/walle/reference/api/operations/retry_dlq/),
-[skip](/walle/reference/api/operations/skip_dlq/),
-[discard](/walle/reference/api/operations/discard_dlq/) and
-[tombstones](/walle/reference/api/operations/list_dlq_tombstones/). Reading parked payloads, keys
+roles and an audit log: [list](/walle/reference/api/#tag/dlq/GET/api/v1/pipelines/{pipeline}/dlq),
+[retry](/walle/reference/api/#tag/dlq/POST/api/v1/pipelines/{pipeline}/dlq/retry),
+[skip](/walle/reference/api/#tag/dlq/POST/api/v1/pipelines/{pipeline}/dlq/skip),
+[discard](/walle/reference/api/#tag/dlq/POST/api/v1/pipelines/{pipeline}/dlq/discard) and
+[tombstones](/walle/reference/api/#tag/dlq/GET/api/v1/pipelines/{pipeline}/dlq/tombstones). Reading parked payloads, keys
 and full errors needs the `data:read` permission (see
 [Roles](/walle/operations/api-and-tokens/#roles-and-dataread)). The
 [web UI](/walle/operations/web-ui/) has a dead-letter queue view on each pipeline.

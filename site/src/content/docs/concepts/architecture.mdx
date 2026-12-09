@@ -5,16 +5,14 @@ sidebar:
   order: 1
 ---
 
+import Flow from "../../../components/Flow.astro";
+
 walle reads changes from Postgres logical replication, writes them durably to an internal log in
 its own system database, and has workers deliver them from that log to sinks. Each stage is a
 role of one binary, so a single process can run everything or the roles can run apart. The source's
 replication slot advances once a change is durable in the log, not when a sink has taken it.
 
-```text
-Postgres source ──(replication slot)──▶ reader ──▶ internal log ──▶ workers ──▶ sinks
-                                                   (system DB)        │
-                                                                      └─▶ parked changes (DLQ)
-```
+<Flow />
 
 walle is built in Rust on top of [supabase/etl](https://github.com/supabase/etl), which handles
 the Postgres replication protocol.

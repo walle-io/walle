@@ -1,0 +1,1883 @@
+/*
+ * The landing page (and the hero of the 404 page). Structure is drawn with 1px rules: a framed
+ * column with side rails, full-width section rules, and grids whose cells share their borders.
+ * Mono labels and real config fragments carry the detail; the cobalt accent marks state only.
+ * Loaded by the landing components, so other pages do not pay for it.
+ */
+
+/* ---------- frame ---------- */
+
+[data-has-hero] .main-pane {
+  max-width: 76rem;
+}
+
+@media (min-width: 72rem) {
+  [data-has-hero] .main-pane {
+    border-inline: 1px solid var(--border);
+  }
+}
+
+[data-has-hero] .main-frame::before {
+  height: 40rem;
+}
+
+.walle-label {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  margin: 0 0 0.875rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.walle-label::before {
+  width: 0.375rem;
+  height: 0.375rem;
+  content: "";
+  background-color: var(--walle-accent);
+  border-radius: 1px;
+}
+
+[data-has-hero] .sl-markdown-content h2 {
+  margin-top: 0;
+  font-size: clamp(1.375rem, 2.6vw, 1.75rem);
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.025em;
+}
+
+[data-has-hero] .sl-markdown-content .walle-label + h2 {
+  margin-top: 0.25rem;
+}
+
+[data-has-hero] .sl-markdown-content h2 + p {
+  max-width: 44rem;
+  font-size: 1rem;
+  line-height: 1.65;
+}
+
+.walle-section {
+  padding-block: 4rem;
+}
+
+@media (min-width: 48rem) {
+  .walle-section {
+    padding-block: 5rem;
+  }
+}
+
+/* ---------- hero ---------- */
+
+.walle-hero--split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2.5rem;
+  align-items: center;
+  max-width: none;
+}
+
+@media (min-width: 64rem) {
+  .walle-hero--split {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr);
+    gap: 3.5rem;
+    padding-block: 5.5rem 4rem;
+  }
+}
+
+.walle-hero--split h1 {
+  font-size: clamp(2.25rem, 4.6vw, 3.625rem);
+  letter-spacing: -0.04em;
+}
+
+.walle-hero--split .walle-hero__tagline {
+  font-size: 1.0625rem;
+}
+
+.walle-hero__install {
+  display: inline-flex;
+  gap: 0.625rem;
+  align-items: center;
+  max-width: 100%;
+  padding: 0.5rem 0.875rem;
+  margin: 1.5rem 0 0;
+  overflow-x: auto;
+  font-family: var(--sl-font-mono);
+  font-size: 0.8125rem;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+  background-color: var(--code-background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.walle-hero__install code {
+  padding: 0;
+  font-size: inherit;
+  color: var(--foreground);
+  background: none;
+  border: 0;
+}
+
+/* the panel: Starlight tabs drawn as a window's tab bar over the code */
+.walle-hero__panel {
+  min-width: 0;
+  overflow: hidden;
+  background-color: var(--code-background);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) + 2px);
+  box-shadow:
+    0 1px 0 color-mix(in oklab, var(--foreground) 4%, transparent) inset,
+    0 24px 60px -32px color-mix(in oklab, var(--walle-accent) 45%, transparent);
+}
+
+.walle-hero__panel starlight-tabs {
+  display: block;
+}
+
+.walle-hero__panel .tablist-wrapper {
+  padding-inline: 0.5rem;
+  background-color: var(--code-titlebar);
+  border-bottom: 1px solid var(--border);
+}
+
+.walle-hero__panel [role="tablist"] {
+  gap: 0.25rem;
+  border: 0;
+}
+
+.walle-hero__panel [role="tab"] {
+  padding: 0.625rem 0.75rem !important;
+  margin: 0;
+  font-family: var(--sl-font-mono);
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+  border: 0;
+  border-bottom: 1px solid transparent;
+}
+
+.walle-hero__panel [role="tab"][aria-selected="true"] {
+  color: var(--foreground);
+  border-bottom-color: var(--walle-accent);
+}
+
+.walle-hero__panel [role="tabpanel"] {
+  margin: 0;
+}
+
+.walle-hero__panel .expressive-code {
+  margin: 0;
+}
+
+.walle-hero__panel .expressive-code figure,
+.walle-hero__panel .expressive-code pre {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+.walle-hero__panel .expressive-code .header {
+  display: none;
+}
+
+.walle-hero__panel .expressive-code pre {
+  padding-block: 0.5rem;
+}
+
+/* one orchestrated entrance; nothing moves afterwards */
+@media (prefers-reduced-motion: no-preference) {
+  .walle-hero__copy > *,
+  .walle-hero__panel {
+    animation: walle-rise 0.7s var(--walle-ease) both;
+  }
+
+  .walle-hero__copy > :nth-child(2) {
+    animation-delay: 60ms;
+  }
+
+  .walle-hero__copy > :nth-child(3) {
+    animation-delay: 120ms;
+  }
+
+  .walle-hero__copy > :nth-child(4) {
+    animation-delay: 180ms;
+  }
+
+  .walle-hero__copy > :nth-child(n + 5) {
+    animation-delay: 240ms;
+  }
+
+  .walle-hero__panel {
+    animation-duration: 0.9s;
+    animation-delay: 200ms;
+  }
+}
+
+@keyframes walle-rise {
+  from {
+    opacity: 0;
+    translate: 0 10px;
+  }
+}
+
+/* ---------- logos ---------- */
+
+.walle-logo {
+  display: inline-block;
+  flex: none;
+  vertical-align: -0.125em;
+}
+
+/* ---------- fan-out: one source, every sink at once ---------- */
+
+.walle-fan {
+  --walle-drop: 2rem;
+  padding-block: 1rem 3.5rem;
+  container: walle-fan / inline-size;
+}
+
+.walle-fan a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.walle-fan__in {
+  display: flex;
+  align-items: center;
+}
+
+.walle-fan__caption b {
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.walle-fan__top {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+@container walle-fan (min-width: 44rem) {
+  .walle-fan__top {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+  }
+
+  .walle-fan__in {
+    justify-self: end;
+  }
+}
+
+.walle-fan__node {
+  display: inline-flex;
+  gap: 0.75rem;
+  align-items: center;
+  padding: 0.625rem 1rem 0.625rem 0.75rem;
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  transition: background-color 0.15s var(--walle-ease);
+}
+
+.walle-fan__node:hover,
+.walle-fan__sinks a:hover {
+  background-color: var(--walle-hover);
+}
+
+.walle-fan__node > span:last-child {
+  display: grid;
+  text-align: start;
+}
+
+.walle-fan__node.is-log {
+  border-color: color-mix(in oklab, var(--walle-accent) 50%, var(--border));
+  box-shadow: 0 0 0 4px var(--walle-accent-soft);
+}
+
+.walle-fan__node .walle-bars {
+  gap: 3px;
+  width: 1.375rem;
+}
+
+.walle-fan__node .walle-bars i {
+  height: 4px;
+}
+
+.walle-fan__name {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.walle-fan__meta {
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+}
+
+/* dashed links; a dot runs along each one, all of them at the same time */
+.walle-fan__link {
+  position: relative;
+  width: 2.5rem;
+  height: 1px;
+  background-image: linear-gradient(
+    90deg,
+    var(--muted-foreground) 50%,
+    transparent 50%
+  );
+  background-size: 6px 1px;
+}
+
+@container walle-fan (min-width: 44rem) {
+  .walle-fan__link {
+    width: 4rem;
+  }
+}
+
+.walle-fan__link i,
+.walle-fan__sinks li::after,
+.walle-fan__sinks::after {
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  content: "";
+  background-color: var(--walle-accent);
+  border-radius: 50%;
+  box-shadow: 0 0 0 3px var(--walle-accent-soft);
+  opacity: 0;
+}
+
+.walle-fan__link i {
+  top: -2px;
+  left: 0;
+}
+
+.walle-fan__sinks {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+  padding: 0;
+  margin: 1.5rem 0 0;
+  list-style: none;
+}
+
+@container walle-fan (min-width: 30rem) {
+  .walle-fan__sinks {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.walle-fan__sinks li {
+  position: relative;
+  margin: 0;
+}
+
+.walle-fan__sinks a {
+  display: grid;
+  gap: 0.25rem;
+  justify-items: start;
+  height: 100%;
+  padding: 1rem;
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  transition: background-color 0.15s var(--walle-ease);
+}
+
+.walle-fan__sinks .walle-logo {
+  margin-bottom: 0.625rem;
+  color: color-mix(in oklab, var(--foreground) 82%, transparent);
+}
+
+/* wide screens: a trunk from the log down to a bus, and a drop to every sink */
+@container walle-fan (min-width: 44rem) {
+  /* the background strip is the trunk, from the log down to the bus */
+  .walle-fan__sinks {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    padding-top: calc(var(--walle-drop) * 2);
+    margin-top: 0;
+    background-image: linear-gradient(var(--border), var(--border));
+    background-repeat: no-repeat;
+    background-position: 50% 0;
+    background-size: 1px var(--walle-drop);
+  }
+
+  .walle-fan__sinks::before {
+    position: absolute;
+    top: var(--walle-drop);
+    right: calc(100% / 12);
+    left: calc(100% / 12);
+    height: 1px;
+    content: "";
+    background-color: var(--border);
+  }
+
+  .walle-fan__sinks li::before {
+    position: absolute;
+    bottom: 100%;
+    left: 50%;
+    width: 1px;
+    height: var(--walle-drop);
+    content: "";
+    background-color: var(--border);
+  }
+
+  .walle-fan__sinks::after {
+    top: 0;
+    left: calc(50% - 2px);
+  }
+
+  .walle-fan__sinks li::after {
+    top: calc(var(--walle-drop) * -1);
+    left: calc(50% - 2px);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @container walle-fan (min-width: 44rem) {
+    .walle-fan__link i {
+      animation: walle-run-x 3s var(--walle-ease) infinite;
+    }
+
+    .walle-fan__sinks::after {
+      animation: walle-run-trunk 3s linear infinite;
+    }
+
+    .walle-fan__sinks li::after {
+      animation: walle-run-drop 3s var(--walle-ease) infinite;
+      animation-delay: calc(var(--i) * 25ms);
+    }
+  }
+}
+
+@keyframes walle-run-x {
+  0%,
+  10% {
+    opacity: 0;
+    translate: 0 0;
+  }
+
+  15% {
+    opacity: 1;
+  }
+
+  35% {
+    opacity: 1;
+    translate: calc(4rem - 5px) 0;
+  }
+
+  40%,
+  100% {
+    opacity: 0;
+    translate: calc(4rem - 5px) 0;
+  }
+}
+
+@keyframes walle-run-trunk {
+  0%,
+  40% {
+    opacity: 0;
+    translate: 0 0;
+  }
+
+  45% {
+    opacity: 1;
+  }
+
+  60% {
+    opacity: 1;
+    translate: 0 calc(var(--walle-drop) - 3px);
+  }
+
+  62%,
+  100% {
+    opacity: 0;
+    translate: 0 calc(var(--walle-drop) - 3px);
+  }
+}
+
+@keyframes walle-run-drop {
+  0%,
+  60% {
+    opacity: 0;
+    translate: 0 0;
+  }
+
+  64% {
+    opacity: 1;
+  }
+
+  82% {
+    opacity: 1;
+    translate: 0 calc(var(--walle-drop) - 3px);
+  }
+
+  86%,
+  100% {
+    opacity: 0;
+    translate: 0 calc(var(--walle-drop) - 3px);
+  }
+}
+
+.walle-fan__caption {
+  max-width: 40rem;
+  margin: 1rem auto 0;
+  font-size: 0.8125rem;
+  line-height: 1.55;
+  color: var(--muted-foreground);
+  text-align: center;
+}
+
+/* ---------- feature bento ---------- */
+
+.walle-bento {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+  padding: 0;
+  margin: 2rem 0 0;
+  overflow: hidden;
+  list-style: none;
+  background-color: var(--border);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+@media (min-width: 44rem) {
+  .walle-bento {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 64rem) {
+  .walle-bento {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .walle-bento__cell--wide {
+    grid-column: span 2;
+  }
+}
+
+.walle-bento__cell {
+  margin: 0;
+  background-color: var(--background);
+}
+
+.walle-bento__cell > a {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 1.25rem 1.25rem 1.5rem;
+  color: inherit;
+  text-decoration: none;
+  transition: background-color 0.2s var(--walle-ease);
+}
+
+.walle-bento__cell > a:hover {
+  background-color: color-mix(in oklab, var(--foreground) 2.5%, transparent);
+}
+
+.walle-bento h3 {
+  margin: 1.25rem 0 0.25rem;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--foreground);
+  letter-spacing: -0.01em;
+}
+
+.walle-bento h3::after {
+  margin-inline-start: 0.375rem;
+  color: var(--walle-accent);
+  content: "→";
+  opacity: 0;
+  transition: opacity 0.15s var(--walle-ease);
+}
+
+.walle-bento a:hover h3::after {
+  opacity: 1;
+}
+
+.walle-bento p {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.55;
+  color: var(--muted-foreground);
+}
+
+.walle-bento code,
+.walle-deploy code {
+  padding: 0;
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--foreground);
+  background: none;
+  border: 0;
+}
+
+/* the drawings: a framed, dotted plate above each feature */
+.walle-art {
+  position: relative;
+  display: grid;
+  flex: 1;
+  gap: 0.5rem;
+  align-content: center;
+  min-height: 8.5rem;
+  padding: 1rem;
+  overflow: hidden;
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+  background-color: var(--code-background);
+  background-image: radial-gradient(
+    color-mix(in oklab, var(--foreground) 8%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 14px 14px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.walle-art .walle-flow__chip {
+  height: 1.375rem;
+  font-size: 0.6875rem;
+}
+
+.walle-art__logos {
+  display: inline-flex;
+  gap: 0.375rem;
+  font-size: 0.9375rem;
+  color: var(--foreground);
+}
+
+/* per-key order: three key lanes, the first lit */
+.walle-art__row {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr) 1.5rem;
+  gap: 0.5rem;
+  align-items: center;
+  opacity: 0.55;
+}
+
+.walle-art__row.is-lit {
+  color: var(--foreground);
+  opacity: 1;
+}
+
+.walle-art__seq {
+  display: flex;
+  gap: 0.25rem;
+  overflow: hidden;
+}
+
+.walle-art__arrow {
+  height: 1px;
+  background-color: currentColor;
+}
+
+.walle-art__row.is-lit .walle-flow__chip {
+  border-color: color-mix(in oklab, var(--walle-accent) 55%, var(--border));
+}
+
+/* delivery modes: three rows, the default lit */
+.walle-art--modes > div {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.375rem 0.625rem;
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
+
+.walle-art--modes > div.is-lit {
+  border-color: color-mix(in oklab, var(--walle-accent) 55%, var(--border));
+}
+
+/* durable log: Postgres mark → the log's bars, with the ack coming back */
+.walle-art--log {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  justify-items: center;
+  color: var(--foreground);
+}
+
+.walle-art__line {
+  justify-self: stretch;
+  height: 1px;
+  margin-inline: 0.75rem;
+  background-image: linear-gradient(
+    90deg,
+    var(--muted-foreground) 50%,
+    transparent 50%
+  );
+  background-size: 6px 1px;
+}
+
+.walle-art__bars {
+  gap: 4px;
+  width: 2.25rem;
+}
+
+.walle-art__bars i {
+  height: 7px;
+  border-radius: 2px;
+}
+
+.walle-art__ack {
+  grid-column: 1 / -1;
+  color: var(--walle-accent);
+}
+
+/* backfill: key ranges filling at their own pace */
+.walle-art--ranges > div {
+  display: grid;
+  grid-template-columns: 4rem minmax(0, 1fr);
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.walle-art__bar {
+  height: 0.5rem;
+  overflow: hidden;
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+
+.walle-art__bar i {
+  display: block;
+  width: var(--fill);
+  height: 100%;
+  background-color: var(--walle-accent);
+  border-radius: inherit;
+  opacity: 0.8;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .walle-art__bar i {
+    animation: walle-fill 2.4s var(--walle-ease) both;
+    animation-delay: calc(var(--i) * 180ms);
+  }
+}
+
+@keyframes walle-fill {
+  from {
+    width: 0;
+  }
+}
+
+.walle-art--ranges > code {
+  margin-top: 0.25rem;
+  color: var(--muted-foreground);
+}
+
+/* routing: one expression fanning out to destinations, one dropped */
+.walle-art--route {
+  grid-template-columns: auto 3rem auto;
+  align-items: center;
+  justify-content: center;
+}
+
+.walle-art__expr em {
+  font-style: normal;
+  color: var(--walle-accent);
+}
+
+.walle-art__fan {
+  display: grid;
+  gap: 0.875rem;
+}
+
+.walle-art__fan span {
+  height: 1px;
+  background-color: var(--muted-foreground);
+}
+
+.walle-art__fan span:first-child {
+  rotate: -14deg;
+}
+
+.walle-art__fan span:last-child {
+  rotate: 14deg;
+}
+
+.walle-art__fan .is-drop,
+.walle-art__dests .is-drop {
+  opacity: 0.4;
+}
+
+.walle-art__dests {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.walle-art__dests .is-drop {
+  text-decoration: line-through;
+}
+
+/* DLQ: a dead change with its key's next change parked behind it */
+.walle-art--dlq > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.walle-art--dlq > div.is-dead > span:last-child {
+  color: var(--walle-bad);
+}
+
+.walle-art--dlq > code {
+  justify-self: start;
+  padding: 0.25rem 0.5rem;
+  margin-top: 0.25rem;
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+/* web UI: the real screenshot, cropped */
+.walle-art--ui {
+  align-content: start;
+  min-height: 12rem;
+  max-height: 14rem;
+  padding: 0.75rem 0 0 0.75rem;
+}
+
+.walle-art--ui img {
+  width: 135%;
+  max-width: none;
+  height: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px 0 0;
+}
+
+:root[data-theme="light"] .walle-shot__dark,
+:root[data-theme="dark"] .walle-shot__light {
+  display: none;
+}
+
+/* metrics: a sparkline with the metric's name */
+.walle-art--metrics {
+  align-content: end;
+  min-height: 12rem;
+}
+
+.walle-art--metrics > svg {
+  width: 100%;
+  height: 5.5rem;
+  overflow: visible;
+}
+
+.walle-art__spark {
+  fill: none;
+  stroke: var(--walle-accent);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
+.walle-art__area {
+  fill: var(--walle-accent-soft);
+}
+
+.walle-art__metric {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+/* ---------- deployment shapes ---------- */
+
+.walle-deploy__shapes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+  padding: 0;
+  margin: 2rem 0 0;
+  overflow: hidden;
+  list-style: none;
+  background-color: var(--border);
+  border: 1px solid var(--border);
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+
+@container walle-deploy (min-width: 44rem) {
+  .walle-deploy__shapes {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.walle-deploy__shapes > li {
+  margin: 0;
+  background-color: var(--background);
+}
+
+.walle-deploy__shapes a {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 1.25rem 1.25rem 1.5rem;
+  color: inherit;
+  text-decoration: none;
+  transition: background-color 0.2s var(--walle-ease);
+}
+
+.walle-deploy__shapes a:hover {
+  background-color: color-mix(in oklab, var(--foreground) 2.5%, transparent);
+}
+
+.walle-deploy h3 {
+  margin: 1.25rem 0 0.25rem;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.walle-deploy p {
+  margin: 0 0 0.875rem;
+  font-size: 0.8125rem;
+  line-height: 1.55;
+  color: var(--muted-foreground);
+}
+
+.walle-deploy__shapes a > code {
+  align-self: flex-start;
+  padding: 0.25rem 0.5rem;
+  margin-top: auto;
+  background-color: var(--code-background);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+/* a topology: processes (stacked boxes are replicas) over the one system DB */
+.walle-topo {
+  display: grid;
+  gap: 1.25rem;
+  align-content: end;
+  min-height: 15.5rem;
+  padding: 1.25rem 1rem 1rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+  background-color: var(--code-background);
+  background-image: radial-gradient(
+    color-mix(in oklab, var(--foreground) 8%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 14px 14px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.walle-topo__procs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 0.5rem;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.walle-topo__proc {
+  position: relative;
+  display: grid;
+  gap: 0.375rem;
+  padding: 0.5rem;
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
+
+.walle-topo__proc.is-stack {
+  box-shadow:
+    3px -3px 0 -1px var(--background),
+    3px -3px 0 0 var(--border),
+    6px -6px 0 -1px var(--background),
+    6px -6px 0 0 var(--border);
+}
+
+.walle-topo__proc.is-standby {
+  border-style: dashed;
+  opacity: 0.7;
+}
+
+.walle-topo__bin {
+  display: flex;
+  gap: 0.375rem;
+  align-items: center;
+  color: var(--foreground);
+}
+
+.walle-topo__bin em {
+  padding-inline-start: 0.5rem;
+  margin-inline-start: auto;
+  font-style: normal;
+  color: var(--walle-accent);
+}
+
+.walle-topo__roles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  max-width: 11rem;
+}
+
+.walle-topo__roles span {
+  padding: 0.0625rem 0.375rem;
+  background-color: var(--code-background);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+
+.walle-topo__db {
+  position: relative;
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  justify-content: center;
+  padding: 0.5rem;
+  color: var(--foreground);
+  background-color: var(--background);
+  border: 1px solid color-mix(in oklab, var(--walle-accent) 45%, var(--border));
+  border-radius: 5px;
+}
+
+.walle-topo__db::before {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  width: 1px;
+  height: 1.25rem;
+  content: "";
+  background-image: linear-gradient(
+    var(--muted-foreground) 50%,
+    transparent 50%
+  );
+  background-size: 1px 5px;
+}
+
+.walle-deploy__packages {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  padding: 0;
+  margin: 0;
+  overflow: hidden;
+  list-style: none;
+  background-color: var(--border);
+  border: 1px solid var(--border);
+  border-top: 0;
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+
+@container walle-deploy (min-width: 30rem) {
+  .walle-deploy__packages {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@container walle-deploy (min-width: 60rem) {
+  .walle-deploy__packages {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+}
+
+.walle-deploy__packages li {
+  margin: 0;
+  background-color: var(--background);
+}
+
+.walle-deploy__packages a {
+  display: flex;
+  gap: 0.625rem;
+  align-items: center;
+  padding: 0.875rem 1rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--foreground);
+  text-decoration: none;
+  transition: background-color 0.15s var(--walle-ease);
+}
+
+.walle-deploy__packages a:hover {
+  background-color: var(--walle-hover);
+}
+
+.walle-deploy__packages .walle-logo {
+  color: var(--muted-foreground);
+}
+
+/* ---------- interactive pipeline ---------- */
+
+.walle-flow {
+  margin: 2rem 0 0;
+  container: walle-flow / inline-size;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) + 2px);
+}
+
+.walle-flow button {
+  font: inherit;
+  cursor: pointer;
+}
+
+.walle-flow__bar,
+.walle-flow__controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  padding: 0.75rem;
+  background-color: var(--code-titlebar);
+}
+
+.walle-flow__bar {
+  border-bottom: 1px solid var(--border);
+}
+
+.walle-flow__controls {
+  border-top: 1px solid var(--border);
+}
+
+.walle-flow__sinks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  min-inline-size: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+
+.walle-flow__bar button,
+.walle-flow__controls button {
+  min-height: 2rem;
+  padding: 0 0.75rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  transition:
+    color 0.15s var(--walle-ease),
+    border-color 0.15s var(--walle-ease),
+    background-color 0.15s var(--walle-ease);
+}
+
+.walle-flow__bar button:hover,
+.walle-flow__controls button:hover:not(:disabled) {
+  color: var(--foreground);
+  border-color: color-mix(in oklab, var(--foreground) 22%, var(--border));
+}
+
+.walle-flow__bar button[aria-pressed="true"],
+.walle-flow__controls button[aria-pressed="true"] {
+  color: var(--foreground);
+  background-color: var(--walle-accent-soft);
+  border-color: color-mix(in oklab, var(--walle-accent) 60%, var(--border));
+}
+
+.walle-flow__controls button:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.walle-flow__controls button[data-act="play"] {
+  min-width: 4.5rem;
+  color: var(--foreground);
+}
+
+.walle-flow__stage {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2rem;
+  padding: 1.5rem 1rem;
+  background-image: radial-gradient(
+    color-mix(in oklab, var(--foreground) 9%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 18px 18px;
+}
+
+@container walle-flow (min-width: 56rem) {
+  .walle-flow__stage {
+    grid-template-columns: 11.5rem minmax(0, 1fr) 9.5rem 13rem;
+    gap: 2.25rem;
+    align-items: center;
+    padding: 2.25rem 1.5rem;
+  }
+}
+
+.walle-flow__col {
+  position: relative;
+  min-width: 0;
+}
+
+/* connectors between the columns: down on narrow screens, right on wide ones */
+.walle-flow__log::before,
+.walle-flow__worker::before,
+.walle-flow__out::before {
+  position: absolute;
+  top: -2rem;
+  left: 50%;
+  width: 1px;
+  height: 2rem;
+  content: "";
+  background-image: linear-gradient(
+    var(--muted-foreground) 50%,
+    transparent 50%
+  );
+  background-size: 1px 6px;
+  opacity: 0.6;
+}
+
+@container walle-flow (min-width: 56rem) {
+  .walle-flow__log::before,
+  .walle-flow__worker::before,
+  .walle-flow__out::before {
+    top: 50%;
+    left: -2.25rem;
+    width: 2.25rem;
+    height: 1px;
+    background-image: linear-gradient(
+      90deg,
+      var(--muted-foreground) 50%,
+      transparent 50%
+    );
+    background-size: 6px 1px;
+  }
+}
+
+.walle-flow__src,
+.walle-flow__log,
+.walle-flow__sink,
+.walle-flow__dlq {
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.walle-flow__log {
+  border-color: color-mix(in oklab, var(--walle-accent) 45%, var(--border));
+  box-shadow: 0 0 0 4px var(--walle-accent-soft);
+}
+
+.walle-flow__head {
+  display: flex;
+  gap: 0.5rem;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 0.625rem 0.875rem;
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--foreground);
+  border-bottom: 1px solid var(--border);
+}
+
+.walle-flow__head > span + span {
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  font-weight: 400;
+  color: var(--muted-foreground);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.walle-flow code {
+  padding: 0;
+  font-family: var(--sl-font-mono);
+  font-size: 0.75rem;
+  color: var(--foreground);
+  background: none;
+  border: 0;
+}
+
+.walle-flow__tables {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.625rem 0.875rem;
+  margin: 0;
+  list-style: none;
+}
+
+.walle-flow__tables li {
+  margin: 0;
+}
+
+.walle-flow__slot {
+  display: grid;
+  gap: 0.125rem;
+  padding: 0.625rem 0.875rem;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+
+.walle-flow__lsn code {
+  font-variant-numeric: tabular-nums;
+}
+
+.walle-flow__slot.is-pulse {
+  animation: walle-ack 0.9s var(--walle-ease);
+}
+
+@keyframes walle-ack {
+  from {
+    background-color: var(--walle-accent-soft);
+  }
+}
+
+.walle-flow__lanes {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.875rem;
+}
+
+.walle-flow__lane {
+  display: grid;
+  grid-template-columns: 1.5rem minmax(0, 1fr) 2rem;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.walle-flow__pid,
+.walle-flow__more {
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+}
+
+.walle-flow__more {
+  text-align: end;
+}
+
+.walle-flow__track {
+  display: flex;
+  flex-direction: row-reverse;
+  gap: 0.25rem;
+  justify-content: flex-start;
+  height: 1.75rem;
+  padding: 0.1875rem;
+  overflow: hidden;
+  background-color: var(--code-background);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  mask-image: linear-gradient(90deg, transparent, #000 2rem);
+}
+
+/* the oldest changes sit at the worker's end; the newest past the sixth are counted, not shown */
+.walle-flow__track > :nth-child(n + 7) {
+  display: none;
+}
+
+.walle-flow__note {
+  padding: 0 0.875rem 0.75rem;
+  margin: 0;
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+}
+
+.walle-flow__chip {
+  display: inline-flex;
+  flex: none;
+  gap: 0.25rem;
+  align-items: center;
+  height: 1.25rem;
+  padding: 0 0.375rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.625rem;
+  line-height: 1;
+  color: var(--foreground);
+  white-space: nowrap;
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.walle-flow__chip b {
+  font-weight: 600;
+  color: var(--walle-accent);
+}
+
+.walle-flow__chip[data-op="D"] b {
+  color: var(--walle-bad);
+}
+
+.walle-flow__chip[data-op="r"] b {
+  color: var(--walle-ok);
+}
+
+.walle-flow__chip i {
+  font-size: inherit;
+  font-style: normal;
+  color: var(--muted-foreground);
+}
+
+.walle-flow__chip.is-poison {
+  border-color: var(--walle-bad);
+  border-style: dashed;
+}
+
+.walle-flow__chip.is-flying {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 2;
+  pointer-events: none;
+  border-color: color-mix(in oklab, var(--walle-accent) 60%, var(--border));
+  box-shadow: 0 4px 14px -6px
+    color-mix(in oklab, var(--walle-accent) 70%, transparent);
+}
+
+.walle-flow__layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.walle-flow__out {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.walle-flow__modes,
+.walle-flow__count {
+  padding: 0 0.875rem;
+  margin: 0.625rem 0 0;
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+}
+
+.walle-flow__count {
+  padding-bottom: 0.75rem;
+  margin-top: 0.375rem;
+}
+
+.walle-flow__count code {
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.walle-flow__sink {
+  transition: border-color 0.3s var(--walle-ease);
+}
+
+.walle-flow__sink.is-pulse {
+  animation: walle-take 0.6s var(--walle-ease);
+}
+
+.walle-flow__sink.is-error {
+  animation: walle-reject 0.8s var(--walle-ease);
+}
+
+.walle-flow__sink.is-down {
+  border-color: var(--walle-bad);
+  border-style: dashed;
+}
+
+.walle-flow__sink.is-down [data-sinkstate] {
+  color: var(--walle-bad);
+}
+
+@keyframes walle-take {
+  from {
+    border-color: var(--walle-accent);
+  }
+}
+
+@keyframes walle-reject {
+  from {
+    background-color: color-mix(in oklab, var(--walle-bad) 10%, transparent);
+    border-color: var(--walle-bad);
+  }
+}
+
+.walle-flow__parked {
+  display: grid;
+  gap: 0.375rem;
+  min-height: 2.5rem;
+  max-height: 7.25rem;
+  padding: 0.625rem 0.875rem;
+  margin: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.walle-flow__parked:empty::before {
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+  content: "empty";
+}
+
+.walle-flow__parked li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  margin: 0;
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+}
+
+.walle-flow__parked li.is-dead > span:last-child {
+  color: var(--walle-bad);
+}
+
+.walle-flow figcaption {
+  display: grid;
+  gap: 0.375rem;
+  min-height: 5.5rem;
+  padding: 0.875rem 1rem 1rem;
+  font-size: 0.875rem;
+  line-height: 1.55;
+  color: var(--muted-foreground);
+  border-top: 1px solid var(--border);
+}
+
+.walle-flow__status {
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--foreground);
+}
+
+/* ---------- docs links ---------- */
+
+.walle-links {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+  padding: 0;
+  margin: 2rem 0 0;
+  overflow: hidden;
+  list-style: none;
+  background-color: var(--border);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+@media (min-width: 44rem) {
+  .walle-links {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 64rem) {
+  .walle-links {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.walle-links li {
+  margin: 0;
+  background-color: var(--background);
+}
+
+.walle-links a {
+  display: grid;
+  gap: 0.375rem;
+  height: 100%;
+  padding: 1.25rem 1.5rem;
+  color: inherit;
+  text-decoration: none;
+  transition: background-color 0.15s var(--walle-ease);
+}
+
+.walle-links a:hover {
+  background-color: var(--walle-hover);
+}
+
+.walle-links b {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.walle-links b::after {
+  margin-inline-start: 0.375rem;
+  color: var(--walle-accent);
+  content: "→";
+  opacity: 0;
+  transition: opacity 0.15s var(--walle-ease);
+}
+
+.walle-links a:hover b::after {
+  opacity: 1;
+}
+
+.walle-links span {
+  font-size: 0.875rem;
+  line-height: 1.55;
+  color: var(--muted-foreground);
+}
+
+.walle-flow__parked li > span:last-child {
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+}
+
+/* the diagram's logos */
+.walle-flow__bar button,
+.walle-flow__head > span:first-child {
+  display: inline-flex;
+  gap: 0.4375rem;
+  align-items: center;
+}
+
+.walle-flow__bar button .walle-logo {
+  font-size: 0.875rem;
+}
+
+.walle-flow__sinklogo .walle-logo {
+  display: none;
+}
+
+.walle-flow__sinklogo[data-active="webhook"] .is-webhook,
+.walle-flow__sinklogo[data-active="kafka"] .is-kafka,
+.walle-flow__sinklogo[data-active="nats"] .is-nats,
+.walle-flow__sinklogo[data-active="sqs"] .is-sqs,
+.walle-flow__sinklogo[data-active="sns"] .is-sns,
+.walle-flow__sinklogo[data-active="redis"] .is-redis {
+  display: inline-block;
+}
+
+/* the drawings' mono text: plain, unless a drawing frames it */
+.walle-bento .walle-art code {
+  padding: 0;
+  font-size: inherit;
+  white-space: nowrap;
+  background: none;
+  border: 0;
+}
+
+.walle-bento .walle-art .walle-art__expr,
+.walle-bento .walle-art .walle-art__dests code,
+.walle-bento .walle-art--dlq > code,
+.walle-bento .walle-art--ranges > code,
+.walle-bento .walle-art__metric > code {
+  padding: 0.25rem 0.5rem;
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.walle-bento .walle-art .walle-art__expr {
+  padding: 0.5rem 0.75rem;
+  border-color: color-mix(in oklab, var(--walle-accent) 55%, var(--border));
+}
+
+.walle-bento .walle-art--ranges > code {
+  justify-self: start;
+}
+
+.walle-art__tag {
+  color: var(--walle-accent);
+}
+
+.walle-bento .walle-art--route code {
+  font-size: 0.6875rem;
+}
+
+@media (max-width: 43.99rem) {
+  .walle-art--route {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: start;
+  }
+
+  .walle-art__fan {
+    display: none;
+  }
+
+  .walle-art__dests {
+    grid-auto-flow: column;
+    gap: 0.375rem;
+  }
+}
+
+/* ---------- coming soon ---------- */
+
+.walle-flow__worker {
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.walle-flow__workers {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.625rem 0.875rem 0.25rem;
+  margin: 0;
+  list-style: none;
+}
+
+.walle-flow__workers li {
+  display: flex;
+  gap: 0.375rem;
+  align-items: center;
+  height: 1.5rem;
+  padding: 0 0.375rem;
+  margin: 0;
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--foreground);
+  border: 1px solid transparent;
+  border-radius: 4px;
+}
+
+.walle-flow__workers li > span:last-child {
+  font-size: inherit;
+  color: var(--muted-foreground);
+}
+
+.walle-flow__dot {
+  width: 0.375rem;
+  height: 0.375rem;
+  background-color: var(--walle-ok);
+  border-radius: 50%;
+}
+
+.walle-flow.is-outage .walle-flow__dot {
+  background-color: var(--walle-warn);
+}
+
+.walle-flow__workers li.is-pulse {
+  animation: walle-work 0.7s var(--walle-ease);
+}
+
+@keyframes walle-work {
+  from {
+    background-color: var(--walle-accent-soft);
+    border-color: color-mix(in oklab, var(--walle-accent) 50%, var(--border));
+  }
+}
+
+.walle-flow__steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3125rem;
+  padding: 0.625rem 0.875rem 0.75rem;
+  margin: 0;
+  list-style: none;
+}
+
+.walle-flow__steps li {
+  display: inline-flex;
+  gap: 0.3125rem;
+  align-items: center;
+  padding: 0.125rem 0.4375rem;
+  margin: 0;
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--foreground);
+  background-color: var(--code-background);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.walle-flow__steps li.is-soon {
+  color: var(--muted-foreground);
+  background-color: transparent;
+  border-style: dashed;
+}
+
+.walle-flow__soon {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  padding: 0.625rem 0.875rem;
+  margin: 0;
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+  border-top: 1px dashed var(--border);
+}
+
+.walle-flow__soon > span:first-child {
+  font-size: inherit;
+}
+
+.walle-flow__worker .walle-flow__steps {
+  margin-top: 0.375rem;
+  border-top: 1px solid var(--border);
+}
+
+/* ---------- configuration views ---------- */
+
+.walle-views__bar {
+  display: inline-flex;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  margin-bottom: 0.75rem;
+  background-color: var(--code-titlebar);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) + 2px);
+}
+
+.walle-views__opt {
+  display: inline-flex;
+  gap: 0.5rem;
+  align-items: center;
+  height: 2rem;
+  padding: 0 0.75rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+}
+
+.walle-views__opt.is-active {
+  color: var(--foreground);
+  background-color: var(--background);
+  border-color: var(--border);
+}
+
+.walle-views__opt.is-soon {
+  cursor: not-allowed;
+  opacity: 0.7;
+}
+
+.walle-views starlight-tabs {
+  margin-top: 0 !important;
+}
+
+/* links that fill a clipped grid cell draw their focus ring inside it */
+.walle-bento a:focus-visible,
+.walle-fan__sinks a:focus-visible,
+.walle-deploy a:focus-visible,
+.walle-links a:focus-visible {
+  outline-offset: -2px;
+}
+
+/* ---------- in narrower columns (the docs) ---------- */
+
+.walle-deploy {
+  container: walle-deploy / inline-size;
+}
+
+/* the diagram between stacked and four columns: two rows of two, without the connectors */
+@container walle-flow (min-width: 38rem) and (max-width: 55.99rem) {
+  .walle-flow__stage {
+    grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+    align-items: start;
+  }
+
+  .walle-flow__log::before,
+  .walle-flow__worker::before,
+  .walle-flow__out::before {
+    display: none;
+  }
+}

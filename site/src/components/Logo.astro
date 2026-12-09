@@ -1,0 +1,42 @@
+---
+// A monochrome mark for an integration, in currentColor (see src/lib/logos.ts).
+import type { LogoName } from "../lib/logos";
+import { brands, glyphs } from "../lib/logos";
+
+interface Props {
+  class?: string;
+  name: LogoName;
+  size?: string;
+}
+
+const { name, size = "1em", class: className } = Astro.props;
+const brand = name in brands ? brands[name as keyof typeof brands] : null;
+const glyph = brand ? null : glyphs[name as keyof typeof glyphs];
+---
+
+{brand ? (
+  <svg
+    aria-hidden="true"
+    class:list={["walle-logo", className]}
+    fill="currentColor"
+    height={size}
+    viewBox="0 0 24 24"
+    width={size}
+  >
+    <path d={brand.path} />
+  </svg>
+) : (
+  <svg
+    aria-hidden="true"
+    class:list={["walle-logo", className]}
+    fill="none"
+    height={size}
+    set:html={glyph}
+    stroke="currentColor"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    stroke-width="1.6"
+    viewBox="0 0 24 24"
+    width={size}
+  />
+)}

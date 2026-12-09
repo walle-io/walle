@@ -1,0 +1,76 @@
+---
+// The docs sidebar: groups fold (the one holding the current page starts open), each group and
+// page has an icon or the integration's mark.
+import type { StarlightRouteData } from "@astrojs/starlight/route-data";
+import { groupIcon, pageIcon } from "../lib/icons";
+import { NESTED, nestedEntry } from "../lib/reference-nav";
+
+type Entry = StarlightRouteData["sidebar"][number];
+
+interface Props {
+  depth?: number;
+  entries: Entry[];
+}
+
+const { entries: given, depth = 0 } = Astro.props;
+
+const base = import.meta.env.BASE_URL.replace(/\/$/u, "");
+const slugOf = (href: string) =>
+  href.startsWith(base) ? href.slice(base.length).replace(/^\/|\/$/gu, "") : "";
+
+const holds = (entry: Entry): boolean =>
+  entry.type === "link" ? entry.isCurrent : entry.entries.some(holds);
+
+// The configuration and CLI references fold out into their sections and commands.
+const entries = await Promise.all(
+  given.map((entry) => {
+    const slug = entry.type === "link" ? slugOf(entry.href) : "";
+    return entry.type === "link" &&
+      NESTED.has(slug) &&
+      !("data-overview" in (entry.attrs ?? {}))
+      ? nestedEntry(entry, slug)
+      : entry;
+  })
+);
+---
+
+<ul class:list={["walle-nav", { "walle-nav--top": depth === 0 }]}>
+  {entries.map((entry) => {
+    if (entry.type === "link") {
+      const slug = slugOf(entry.href);
+      const icon = pageIcon(slug);
+      return (
+        <li>
+          <a
+            aria-current={entry.isCurrent ? "page" : undefined}
+            class:list={[
+              "walle-nav__link",
+              { "walle-nav__link--anchor": entry.href.includes("#") },
+            ]}
+            href={entry.href}
+            {...entry.attrs}
+          >
+            <span class="walle-nav__icon" set:html={icon ?? ""} />
+            <span class="walle-nav__label">{entry.label}</span>
+            {entry.badge && (
+              <span class="walle-nav__badge">{entry.badge.text}</span>
+            )}
+          </a>
+        </li>
+      );
+    }
+    const icon = groupIcon(entry.label);
+    return (
+      <li>
+        <details class="walle-nav__group" open={holds(entry) || undefined}>
+          <summary>
+            <span class="walle-nav__icon" set:html={icon ?? ""} />
+            <span class="walle-nav__label">{entry.label}</span>
+            <span aria-hidden="true" class="walle-nav__chevron" />
+          </summary>
+          <Astro.self depth={depth + 1} entries={entry.entries} />
+        </details>
+      </li>
+    );
+  })}
+</ul>

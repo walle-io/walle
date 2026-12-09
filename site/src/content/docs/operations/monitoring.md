@@ -288,14 +288,14 @@ pipeline's progress through the [shared range](/walle/concepts/internal-log/#the
 
 In the API:
 
-- [`GET /api/v1/log`](/walle/reference/api/operations/get_log/) shows the namespaces (each with
+- [`GET /api/v1/log`](/walle/reference/api/#tag/status/GET/api/v1/log) shows the namespaces (each with
   its partitions, size, entries, oldest age, block and, for a namespace no pipeline reads, its
   limits and state), the totals, size on disk, who blocks and orphans.
-- [`GET /api/v1/pipelines`](/walle/reference/api/operations/list_pipelines/) and
-  [`/{pipeline}`](/walle/reference/api/operations/get_pipeline/) carry `backlog` (changes, bytes,
+- [`GET /api/v1/pipelines`](/walle/reference/api/#tag/status/GET/api/v1/pipelines) and
+  [`/{pipeline}`](/walle/reference/api/#tag/status/GET/api/v1/pipelines/{pipeline}) carry `backlog` (changes, bytes,
   oldest age, effective limits, `state` of `ok`, `blocking` or `discarding`, entries discarded,
   `shared_changes`), and a source carries `blocked`, its own block only.
-- [`GET /api/v1/pipelines/{pipeline}/discards`](/walle/reference/api/operations/list_discards/)
+- [`GET /api/v1/pipelines/{pipeline}/discards`](/walle/reference/api/#tag/status/GET/api/v1/pipelines/{pipeline}/discards)
   lists the ranges given up under `discard: old` (`limit` default 100, at most 500; `after` is the
   last `seq`).
 

@@ -1,0 +1,127 @@
+---
+// The changelog page, drawn from the generated CHANGELOG.md (git-cliff; never hand-edited). It
+// reads releases ("## "), groups ("### ") and entries ("- **scope:** subject (hash)") and lays them
+// out as a release log: features and fixes open, housekeeping groups folded, every commit linked.
+import changelog from "../../../CHANGELOG.md?raw";
+
+const REPO = "https://github.com/walle-io/walle";
+// Groups worth reading first stay open; the rest are folded under their count.
+const OPEN = new Set(["Features", "Bug fixes"]);
+const TONE: Record<string, string> = {
+  Features: "feat",
+  "Bug fixes": "fix",
+  Documentation: "docs",
+  Infrastructure: "infra",
+  Other: "other",
+};
+
+interface Entry {
+  hash?: string;
+  plan?: string;
+  scope?: string;
+  subject: string;
+}
+interface Group {
+  entries: Entry[];
+  name: string;
+}
+interface Release {
+  groups: Group[];
+  name: string;
+}
+
+const escapeHtml = (text: string) =>
+  text.replace(
+    /[&<>"]/gu,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c] ?? c
+  );
+// Inline code only: the subjects are conventional commit subjects.
+const inline = (text: string) =>
+  escapeHtml(text).replace(/`(?<code>[^`]+)`/gu, "<code>$<code></code>");
+
+const ENTRY =
+  /^- (?:\*\*(?<scope>[^*]+):\*\* )?(?<rest>.*?)(?: \((?<hash>[0-9a-f]{7,40})\))?$/u;
+const PLAN = / \(plan (?<plan>[\w-]+)\)/u;
+
+const intro: string[] = [];
+const releases: Release[] = [];
+for (const line of changelog.split("\n")) {
+  if (line.startsWith("<!--") || line.trim() === "") {
+    continue;
+  }
+  if (line.startsWith("## ")) {
+    releases.push({ name: line.slice(3), groups: [] });
+  } else if (line.startsWith("### ")) {
+    releases.at(-1)?.groups.push({ name: line.slice(4), entries: [] });
+  } else if (line.startsWith("- ")) {
+    const match = ENTRY.exec(line);
+    if (match) {
+      const { scope, rest = "", hash } = match.groups ?? {};
+      const plan = PLAN.exec(rest)?.groups?.plan;
+      const subject = rest.replace(PLAN, "");
+      releases
+        .at(-1)
+        ?.groups.at(-1)
+        ?.entries.push({ scope, subject, hash, plan });
+    }
+  } else if (releases.length === 0) {
+    intro.push(line);
+  }
+}
+
+const summary = (release: Release) =>
+  release.groups
+    .map((g) => `${g.entries.length} ${g.name.toLowerCase()}`)
+    .join(" · ");
+---
+
+<div class="walle-changelog not-content">
+  {intro.length > 0 && (
+    <p class="walle-changelog__intro" set:html={inline(intro.join(" "))} />
+  )}
+  {releases.map((release) => (
+    <section aria-label={release.name} class="walle-release">
+      <header class="walle-release__head">
+        <span class="walle-release__name">{release.name}</span>
+        <span class="walle-release__summary">{summary(release)}</span>
+      </header>
+      {release.groups.map((group) => (
+        <details
+          class="walle-release__group"
+          data-tone={TONE[group.name] ?? "other"}
+          open={OPEN.has(group.name)}
+        >
+          <summary>
+            <span aria-hidden="true" class="walle-release__dot" />
+            {group.name}
+            <span class="walle-release__count">{group.entries.length}</span>
+          </summary>
+          <ul>
+            {group.entries.map((entry) => (
+              <li>
+                {entry.scope && (
+                  <span class="walle-release__scope">{entry.scope}</span>
+                )}
+                <span
+                  class="walle-release__subject"
+                  set:html={inline(entry.subject)}
+                />
+                {entry.plan && (
+                  <span class="walle-release__plan">plan {entry.plan}</span>
+                )}
+                {entry.hash && (
+                  <a
+                    class="walle-release__hash"
+                    href={`${REPO}/commit/${entry.hash}`}
+                  >
+                    {entry.hash}
+                  </a>
+                )}
+              </li>
+            ))}
+          </ul>
+        </details>
+      ))}
+    </section>
+  ))}
+</div>

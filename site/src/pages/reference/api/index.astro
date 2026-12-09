@@ -1,0 +1,131 @@
+---
+// The API reference: Scalar draws the committed openapi.json under walle's own header (the docs'
+// topics, GitHub, the theme switch). Nothing loads from the network: Scalar and the fonts are
+// bundled; telemetry, the agent chat, the MCP button, the developer toolbar and Scalar's default
+// fonts are off. Old per-operation URLs redirect here (operations/[id].astro).
+import "@fontsource-variable/geist";
+import "@fontsource-variable/geist-mono";
+import openapi from "../../../../../openapi.json";
+import "../../../styles/scalar.css";
+
+const base = import.meta.env.BASE_URL.replace(/\/$/u, "");
+const spec = JSON.stringify(openapi);
+const description =
+  "Every endpoint of the walle management API, from its OpenAPI schema.";
+const tabs = [
+  { label: "Docs", href: `${base}/getting-started/quickstart/` },
+  {
+    label: "Reference",
+    href: `${base}/reference/configuration/`,
+    current: true,
+  },
+  { label: "Changelog", href: `${base}/changelog/` },
+];
+const github =
+  '<svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .3a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2c-3.3.7-4-1.6-4-1.6-.6-1.4-1.4-1.8-1.4-1.8-1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.8 1.3 3.5 1 0-.8.4-1.3.7-1.6-2.7-.3-5.5-1.3-5.5-6 0-1.2.5-2.3 1.3-3.1-.2-.4-.6-1.6 0-3.2 0 0 1-.3 3.4 1.2a11.5 11.5 0 0 1 6 0c2.3-1.5 3.3-1.2 3.3-1.2.6 1.6.2 2.8 0 3.2.9.8 1.3 1.9 1.3 3.2 0 4.6-2.8 5.6-5.5 5.9.5.4.9 1.2.9 2.3v3.3c0 .3.1.7.8.6A12 12 0 0 0 12 .3"/></svg>';
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta content="width=device-width, initial-scale=1" name="viewport">
+    <title>API reference | walle</title>
+    <meta content={description} name="description">
+    <link
+      href={`https://walle-io.github.io${base}/reference/api/`}
+      rel="canonical"
+    >
+    <link href={`${base}/favicon.svg`} rel="icon" type="image/svg+xml">
+    <script is:inline>
+      // The site's theme choice (Starlight stores it), else the system's.
+      const stored = localStorage.getItem("starlight-theme");
+      const dark = stored
+        ? stored === "dark"
+        : matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+    </script>
+  </head>
+  <body>
+    <header class="bar">
+      <a class="brand" href={`${base}/`}>
+        <span aria-hidden="true" class="bars"><i></i><i></i><i></i></span>
+        walle
+      </a>
+      <nav aria-label="Sections" class="tabs">
+        {tabs.map((tab) => (
+          <a aria-current={tab.current ? "page" : undefined} href={tab.href}>
+            {tab.label}
+          </a>
+        ))}
+      </nav>
+      <span class="end">
+        <a class="icon" href="https://github.com/walle-io/walle">
+          <Fragment set:html={github} />
+          <span class="sr-only">GitHub</span>
+        </a>
+        <button aria-label="Switch theme" class="icon" id="theme" type="button">
+          <svg
+            aria-hidden="true"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            viewBox="0 0 24 24"
+          >
+            <circle cx="12" cy="12" r="9"></circle>
+            <path d="M12 3v18"></path>
+            <path d="M12 3a9 9 0 0 1 0 18" fill="currentColor"></path>
+          </svg>
+        </button>
+      </span>
+    </header>
+    <main data-spec={spec} id="scalar"></main>
+
+    <script>
+      import { createApiReference } from "@scalar/api-reference";
+      import "@scalar/api-reference/style.css";
+
+      const el = document.querySelector("#scalar") as HTMLElement;
+      const dark = document.documentElement.dataset.theme === "dark";
+      const app = createApiReference(el, {
+        content: JSON.parse(el.dataset.spec ?? "{}"),
+        theme: "none",
+        forceDarkModeState: dark ? "dark" : "light",
+        hideDarkModeToggle: true,
+        withDefaultFonts: false,
+        telemetry: false,
+        mcp: { disabled: true },
+        // No calls to Scalar's services: no agent chat, no developer toolbar (SDKs, sharing).
+        agent: { disabled: true },
+        showDeveloperTools: "never",
+        showToolbar: "never",
+        // The summaries are sentences; the sidebar reads better with paths.
+        operationTitleSource: "path",
+        hideClientButton: false,
+        defaultOpenAllTags: false,
+        documentDownloadType: "json",
+      });
+
+      // The theme switch: flips the site-wide choice and Scalar's mode together.
+      document.querySelector("#theme")?.addEventListener("click", () => {
+        const next =
+          document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+        document.documentElement.dataset.theme = next;
+        try {
+          localStorage.setItem("starlight-theme", next);
+        } catch {
+          // Storage can be blocked; the switch still applies to this page.
+        }
+        // Scalar marks its mode with a class; swap it at once, then tell Scalar.
+        document.body.classList.replace(
+          next === "dark" ? "light-mode" : "dark-mode",
+          next === "dark" ? "dark-mode" : "light-mode"
+        );
+        app.updateConfiguration({
+          ...app.getConfiguration(),
+          forceDarkModeState: next,
+        });
+      });
+    </script>
+  </body>
+</html>

@@ -1,0 +1,23 @@
+system_db: ${WALLE_SYSTEM_DB}
+sources:
+  - id: main
+    kind: postgres
+    connection: ${WALLE_SOURCE_DB}
+    publication: walle_pub
+pipelines:
+  - id: orders-to-kafka
+    source: main
+    tables: { include: [ public.orders ] }
+    filter: "op == 'delete' || after.status != 'draft'"
+    sink:
+      kind: kafka
+      delivery: exactly_once
+      config:
+        brokers: "kafka:9092"
+        topic: "cdc.{source}.{namespace}.{table}"
+  - id: users-to-hook
+    source: main
+    tables: { include: [ public.users ] }
+    sink:
+      kind: webhook
+      config: { url: "https://hooks.example.com/users" }

@@ -1,0 +1,841 @@
+/*
+ * Docs, reference and changelog pages in the landing page's language: a dotted band behind the
+ * title, mono labels, 1px rules between sections, framed tables, a folding sidebar with icons and
+ * integration marks. Loaded on every page after walle.css (unlayered, so it wins over the theme
+ * without !important). Generated pages (configuration, CLI) are styled here only; their content is
+ * never edited. The API reference is its own page (src/styles/scalar.css).
+ */
+
+/* ---------- page header ---------- */
+
+/* a faint dot band behind the title, like the landing hero's, fading out before the text */
+[data-has-sidebar]:not([data-has-hero]) .main-pane {
+  position: relative;
+  isolation: isolate;
+}
+
+[data-has-sidebar]:not([data-has-hero]) .main-pane::before {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: -1;
+  height: 15rem;
+  pointer-events: none;
+  content: "";
+  background-image: radial-gradient(
+    color-mix(in oklab, var(--foreground) 14%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 20px 20px;
+  mask-image: radial-gradient(
+    ellipse 60% 100% at 30% 0%,
+    #000 20%,
+    transparent 75%
+  );
+}
+
+/* the eyebrow: the landing page's mono label, with its accent square */
+.walle-eyebrow {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.walle-eyebrow::before {
+  width: 0.375rem;
+  height: 0.375rem;
+  content: "";
+  background-color: var(--walle-accent);
+  border-radius: 1px;
+}
+
+/* ---------- sections ---------- */
+
+/* a rule above each section after the first, so long pages read as a stack of parts */
+.sl-markdown-content > .sl-heading-wrapper.level-h2 {
+  padding-top: 2.25rem;
+  margin-top: 3rem;
+  border-top: 1px solid var(--border);
+}
+
+.sl-markdown-content > .sl-heading-wrapper.level-h2:first-child {
+  padding-top: 0;
+  margin-top: 0;
+  border-top: 0;
+}
+
+.sl-markdown-content h2 {
+  font-size: 1.375rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.sl-markdown-content h3 {
+  font-size: 1.0625rem;
+  font-weight: 600;
+}
+
+/* ---------- tables ---------- */
+
+/* framed like the landing grids: a rounded border, a mono header, rows split by hairlines */
+.sl-markdown-content table {
+  display: table;
+  width: 100%;
+  border-spacing: 0;
+  border-collapse: separate;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.sl-markdown-content thead th {
+  padding: 0.5rem 0.875rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  text-align: start;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+  background-color: var(--code-titlebar);
+  border: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.sl-markdown-content tbody td {
+  padding: 0.625rem 0.875rem;
+  vertical-align: top;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.sl-markdown-content tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.sl-markdown-content tbody tr:hover td {
+  background-color: var(--walle-hover);
+}
+
+.sl-markdown-content tbody td:first-child code {
+  white-space: nowrap;
+}
+
+@media (max-width: 49.99rem) {
+  .sl-markdown-content table {
+    display: block;
+    width: auto;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+}
+
+/* ---------- sidebar ---------- */
+
+/* groups are folds split by hairlines, each with its icon; pages carry an icon or a mark */
+.walle-sidebar {
+  padding-block: 0.75rem 2rem;
+}
+
+.walle-nav {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.walle-nav li {
+  margin: 0;
+}
+
+.walle-nav--top > li {
+  border-bottom: 1px solid var(--border);
+}
+
+.walle-nav__group > summary,
+.walle-nav__link {
+  display: flex;
+  gap: 0.625rem;
+  align-items: center;
+  min-height: 2.125rem;
+  padding: 0.3125rem 0.625rem;
+  color: var(--muted-foreground);
+  text-decoration: none;
+  border-radius: calc(var(--radius) - 2px);
+  transition:
+    color 0.15s var(--walle-ease),
+    background-color 0.15s var(--walle-ease);
+}
+
+.walle-nav__group > summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.walle-nav__group > summary::-webkit-details-marker {
+  display: none;
+}
+
+.walle-nav--top > li > .walle-nav__group > summary {
+  min-height: 2.75rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.walle-nav__group > summary:hover,
+.walle-nav__link:hover {
+  color: var(--foreground);
+  background-color: var(--walle-hover);
+}
+
+.walle-nav__group > .walle-nav {
+  padding: 0 0 0.625rem;
+}
+
+/* nested groups (the API's tags) indent under a thin guide */
+.walle-nav .walle-nav .walle-nav__group > .walle-nav {
+  padding-inline-start: 0.75rem;
+  margin-inline-start: 1.125rem;
+  border-inline-start: 1px solid var(--border);
+}
+
+.walle-nav .walle-nav .walle-nav__group > summary {
+  font-size: 0.8125rem;
+}
+
+.walle-nav__link {
+  font-size: 0.8125rem;
+}
+
+.walle-nav__link[aria-current="page"] {
+  font-weight: 500;
+  color: var(--foreground);
+  background-color: var(--walle-active);
+}
+
+.walle-nav__link[aria-current="page"] .walle-nav__icon {
+  color: var(--walle-accent);
+}
+
+.walle-nav__icon {
+  display: inline-flex;
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+}
+
+.walle-nav__icon:empty {
+  width: 0.25rem;
+}
+
+.walle-nav__icon svg {
+  width: 100%;
+  height: 100%;
+}
+
+.walle-nav__icon svg[stroke] {
+  stroke-width: 1.75;
+}
+
+.walle-nav__label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.walle-nav__chevron {
+  width: 0.4375rem;
+  height: 0.4375rem;
+  margin-inline: auto 0.25rem;
+  border-block-end: 1.5px solid var(--muted-foreground);
+  border-inline-end: 1.5px solid var(--muted-foreground);
+  rotate: -45deg;
+  transition: rotate 0.15s var(--walle-ease);
+}
+
+.walle-nav__group[open] > summary .walle-nav__chevron {
+  rotate: 45deg;
+}
+
+.walle-nav__badge {
+  padding: 0 0.375rem;
+  margin-inline-start: auto;
+  font-family: var(--sl-font-mono);
+  font-size: 0.625rem;
+  color: var(--muted-foreground);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+
+/* ---------- configuration reference ---------- */
+
+/* each section heading is a key path, drawn as a mono chip with the accent square */
+:root:has(link[rel="canonical"][href$="/reference/configuration/"])
+  .sl-markdown-content
+  :is(h2, h3)
+  > code {
+  display: inline-flex;
+  gap: 0.5rem;
+  align-items: center;
+  padding: 0.25rem 0.625rem;
+  font-size: 0.8em;
+  font-weight: 500;
+  background-color: var(--code-background);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+:root:has(link[rel="canonical"][href$="/reference/configuration/"])
+  .sl-markdown-content
+  :is(h2, h3)
+  > code::before {
+  width: 0.375rem;
+  height: 0.375rem;
+  content: "";
+  background-color: var(--walle-accent);
+  border-radius: 1px;
+}
+
+/* key | type | default | description: types and defaults as quiet mono */
+:root:has(link[rel="canonical"][href$="/reference/configuration/"])
+  .sl-markdown-content
+  tbody
+  td:nth-child(2) {
+  font-family: var(--sl-font-mono);
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
+
+:root:has(link[rel="canonical"][href$="/reference/configuration/"])
+  .sl-markdown-content
+  tbody
+  td:nth-child(3) {
+  font-family: var(--sl-font-mono);
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+/* ---------- CLI reference ---------- */
+
+/* command headings read as a prompt line */
+:root:has(link[rel="canonical"][href$="/reference/cli/"])
+  .sl-markdown-content
+  h2
+  > code {
+  padding: 0.25rem 0.625rem;
+  font-size: 0.8em;
+  font-weight: 500;
+  background-color: var(--code-background);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+:root:has(link[rel="canonical"][href$="/reference/cli/"])
+  .sl-markdown-content
+  h2
+  > code::before {
+  margin-inline-end: 0.5em;
+  color: var(--walle-accent);
+  content: "$";
+}
+
+/* ---------- changelog ---------- */
+
+.walle-changelog__intro {
+  max-width: 44rem;
+  margin: 0 0 2.5rem;
+  font-size: 0.9375rem;
+  line-height: 1.7;
+  color: var(--muted-foreground);
+}
+
+.walle-changelog code {
+  padding: 0.0625rem 0.3125rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.85em;
+  background-color: var(--code-background);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+/* a release: a sticky head, then its groups as folds along a vertical rail */
+.walle-release {
+  position: relative;
+  padding-inline-start: 1.5rem;
+  margin-bottom: 3rem;
+  border-inline-start: 1px solid var(--border);
+}
+
+.walle-release__head {
+  position: sticky;
+  top: calc(var(--sl-nav-height) + 0.5rem);
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem 1rem;
+  align-items: baseline;
+  padding: 0.5rem 0;
+  margin-bottom: 1rem;
+  background-color: var(--background);
+}
+
+.walle-release__head::before {
+  position: absolute;
+  top: 1.05rem;
+  left: calc(-1.5rem - 5px);
+  width: 9px;
+  height: 9px;
+  content: "";
+  background-color: var(--background);
+  border: 2px solid var(--walle-accent);
+  border-radius: 50%;
+}
+
+.walle-release__name {
+  font-size: 1.375rem;
+  font-weight: 600;
+  color: var(--foreground);
+  letter-spacing: -0.02em;
+}
+
+.walle-release__summary {
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+}
+
+.walle-release__group {
+  margin-bottom: 0.75rem;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.walle-release__group summary {
+  display: flex;
+  gap: 0.625rem;
+  align-items: center;
+  padding: 0.625rem 0.875rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--foreground);
+  cursor: pointer;
+  list-style: none;
+  background-color: var(--code-titlebar);
+}
+
+.walle-release__group summary::-webkit-details-marker {
+  display: none;
+}
+
+.walle-release__group summary::after {
+  width: 0.4375rem;
+  height: 0.4375rem;
+  margin-inline-start: auto;
+  content: "";
+  border-block-end: 1.5px solid var(--muted-foreground);
+  border-inline-end: 1.5px solid var(--muted-foreground);
+  rotate: -45deg;
+  transition: rotate 0.15s var(--walle-ease);
+}
+
+.walle-release__group[open] summary::after {
+  rotate: 45deg;
+}
+
+.walle-release__group[open] summary {
+  border-bottom: 1px solid var(--border);
+}
+
+.walle-release__group summary:focus-visible {
+  outline-offset: -2px;
+}
+
+.walle-release__dot {
+  --walle-tone: var(--muted-foreground);
+  width: 0.5rem;
+  height: 0.5rem;
+  background-color: var(--walle-tone);
+  border-radius: 2px;
+}
+
+[data-tone="feat"] .walle-release__dot {
+  --walle-tone: var(--walle-accent);
+}
+
+[data-tone="fix"] .walle-release__dot {
+  --walle-tone: var(--walle-ok);
+}
+
+[data-tone="docs"] .walle-release__dot,
+[data-tone="infra"] .walle-release__dot {
+  --walle-tone: color-mix(in oklab, var(--muted-foreground) 70%, transparent);
+}
+
+.walle-release__count {
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  font-weight: 400;
+  color: var(--muted-foreground);
+}
+
+.walle-release__group ul {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.walle-release__group li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.5rem;
+  align-items: baseline;
+  padding: 0.5rem 0.875rem;
+  margin: 0;
+  font-size: 0.875rem;
+  line-height: 1.55;
+  border-bottom: 1px solid var(--border);
+}
+
+.walle-release__group li:last-child {
+  border-bottom: 0;
+}
+
+.walle-release__group li:hover {
+  background-color: var(--walle-hover);
+}
+
+.walle-release__scope {
+  padding: 0 0.375rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--foreground);
+  background-color: var(--code-background);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.walle-release__subject {
+  flex: 1 1 18rem;
+  color: var(--foreground);
+}
+
+.walle-release__plan {
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--walle-accent);
+}
+
+.walle-release__hash {
+  margin-inline-start: auto;
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+  text-decoration: none;
+}
+
+.walle-release__hash:hover {
+  color: var(--walle-accent);
+  text-decoration: underline;
+}
+
+/* narrow screens: each key becomes a small card (key, then type and default, then description) */
+@media (max-width: 49.99rem) {
+  :root:has(link[rel="canonical"][href$="/reference/configuration/"])
+    .sl-markdown-content
+    table {
+    display: block;
+    overflow: visible;
+  }
+
+  :root:has(link[rel="canonical"][href$="/reference/configuration/"])
+    .sl-markdown-content
+    thead {
+    display: none;
+  }
+
+  :root:has(link[rel="canonical"][href$="/reference/configuration/"])
+    .sl-markdown-content
+    tbody,
+  :root:has(link[rel="canonical"][href$="/reference/configuration/"])
+    .sl-markdown-content
+    tbody
+    tr {
+    display: block;
+  }
+
+  :root:has(link[rel="canonical"][href$="/reference/configuration/"])
+    .sl-markdown-content
+    tbody
+    tr {
+    padding: 0.75rem 0.875rem;
+    border-bottom: 1px solid var(--border);
+  }
+
+  :root:has(link[rel="canonical"][href$="/reference/configuration/"])
+    .sl-markdown-content
+    tbody
+    tr:last-child {
+    border-bottom: 0;
+  }
+
+  :root:has(link[rel="canonical"][href$="/reference/configuration/"])
+    .sl-markdown-content
+    tbody
+    td {
+    display: inline;
+    padding: 0;
+    border: 0;
+  }
+
+  :root:has(link[rel="canonical"][href$="/reference/configuration/"])
+    .sl-markdown-content
+    tbody
+    td:first-child {
+    display: block;
+    margin-bottom: 0.375rem;
+  }
+
+  :root:has(link[rel="canonical"][href$="/reference/configuration/"])
+    .sl-markdown-content
+    tbody
+    td:nth-child(3):not(:empty)::before {
+    color: var(--muted-foreground);
+    content: " · default ";
+  }
+
+  :root:has(link[rel="canonical"][href$="/reference/configuration/"])
+    .sl-markdown-content
+    tbody
+    td:last-child {
+    display: block;
+    margin-top: 0.375rem;
+  }
+}
+
+/* ---------- eyebrow icon ---------- */
+
+.walle-eyebrow__icon {
+  display: inline-flex;
+  width: 0.875rem;
+  height: 0.875rem;
+  color: var(--walle-accent);
+}
+
+.walle-eyebrow__icon svg {
+  width: 100%;
+  height: 100%;
+  stroke-width: 2;
+}
+
+/* the icon takes the place of the accent square */
+.walle-eyebrow:has(.walle-eyebrow__icon)::before {
+  display: none;
+}
+
+/* ---------- integration banner ---------- */
+
+.walle-banner {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem 1.5rem;
+  align-items: center;
+  padding: 1.125rem 1.25rem;
+  margin: 1.75rem 0 0;
+  background-color: var(--code-background);
+  background-image: radial-gradient(
+    color-mix(in oklab, var(--foreground) 8%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 14px 14px;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) + 2px);
+}
+
+.walle-banner__art {
+  display: flex;
+  align-items: center;
+}
+
+.walle-banner__node {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 3rem;
+  height: 3rem;
+  color: var(--foreground);
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.walle-banner__node svg {
+  width: 1.625rem;
+  height: 1.625rem;
+}
+
+.walle-banner__node.is-walle {
+  border-color: color-mix(in oklab, var(--walle-accent) 50%, var(--border));
+  box-shadow: 0 0 0 4px var(--walle-accent-soft);
+}
+
+.walle-banner__node .walle-bars,
+.walle-banner__inner .walle-bars {
+  gap: 3px;
+  width: 1.5rem;
+}
+
+.walle-banner__node .walle-bars i,
+.walle-banner__inner .walle-bars i {
+  height: 4px;
+}
+
+/* walle hosted: the platform's mark with walle inside it */
+.walle-banner__node.is-host {
+  gap: 0.625rem;
+  width: auto;
+  padding-inline: 0.75rem;
+}
+
+.walle-banner__mark {
+  display: inline-flex;
+}
+
+.walle-banner__inner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  border: 1px solid color-mix(in oklab, var(--walle-accent) 50%, var(--border));
+  border-radius: 7px;
+}
+
+.walle-banner__link {
+  position: relative;
+  width: 4rem;
+  height: 1px;
+  background-image: linear-gradient(
+    90deg,
+    var(--muted-foreground) 50%,
+    transparent 50%
+  );
+  background-size: 6px 1px;
+}
+
+.walle-banner__link i {
+  position: absolute;
+  top: -2px;
+  left: 0;
+  width: 5px;
+  height: 5px;
+  background-color: var(--walle-accent);
+  border-radius: 50%;
+  box-shadow: 0 0 0 3px var(--walle-accent-soft);
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .walle-banner__link i {
+    animation: walle-banner-run 2.4s var(--walle-ease) infinite;
+  }
+}
+
+@keyframes walle-banner-run {
+  0%,
+  15% {
+    opacity: 0;
+    translate: 0 0;
+  }
+
+  25% {
+    opacity: 1;
+  }
+
+  70% {
+    opacity: 1;
+    translate: calc(4rem - 5px) 0;
+  }
+
+  80%,
+  100% {
+    opacity: 0;
+    translate: calc(4rem - 5px) 0;
+  }
+}
+
+.walle-banner__name {
+  margin: 0 0 0.375rem;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.walle-banner__facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.walle-banner__facts li {
+  padding: 0.0625rem 0.5rem;
+  margin: 0;
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+
+/* ---------- landing visuals inside docs pages ---------- */
+
+.sl-markdown-content .walle-flow,
+.sl-markdown-content .walle-fan,
+.sl-markdown-content .walle-deploy {
+  margin-block: 1.75rem;
+}
+
+.sl-markdown-content .walle-fan {
+  padding-block: 0.5rem;
+}
+
+/* a "soon" or "preview" tag, shared with the landing page */
+.walle-soon-pill {
+  display: inline-block;
+  padding: 0.0625rem 0.4375rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.625rem;
+  font-weight: 500;
+  line-height: 1.5;
+  vertical-align: 0.125em;
+  color: var(--walle-accent);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  border: 1px solid color-mix(in oklab, var(--walle-accent) 40%, var(--border));
+  border-radius: 999px;
+}
+
+/* the reference pages' sections and commands: mono, a step quieter */
+.walle-nav__link--anchor {
+  font-family: var(--sl-font-mono);
+  font-size: 0.71875rem;
+}
+
+.walle-nav__link--anchor .walle-nav__icon:empty,
+.walle-nav .walle-nav .walle-nav__group > summary .walle-nav__icon:empty {
+  width: 0;
+  margin-inline-end: -0.625rem;
+}
+
+/* config sections and CLI commands that fold (log, pipelines, dlq…) read as code too */
+.walle-nav .walle-nav .walle-nav .walle-nav__group > summary {
+  font-family: var(--sl-font-mono);
+  font-size: 0.71875rem;
+}

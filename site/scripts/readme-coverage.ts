@@ -13,7 +13,7 @@ export interface Entry {
   pages: string[];
 }
 
-const SITE_PAGES = new Set(["reference/api"]); // generated at build by starlight-openapi
+const SITE_PAGES = new Set(["reference/api"]); // src/pages/reference/api: Scalar, from openapi.json
 
 const QUICKSTART = "getting-started/quickstart";
 const INSTALL = "getting-started/installation";
