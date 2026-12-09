@@ -30,6 +30,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Bug fixes
 
+- **testkit:** Run test Kafka brokers on the JVM image (c6a7639)
 - **deps:** Bump serde to 1.0.230 (1.0.229 was yanked) (1d48fa0)
 - **deps:** Bump serde_json to 1.0.157 (RUSTSEC-2026-0649) (b6d780a)
 - **api:** Never show a new block with a backlog cached before it (d2ba67e)
@@ -42,6 +43,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after the serde bump (98039f3)
 - Regenerate the changelog after the CI split (d0d5cac)
 - Regenerate the changelog after plan 13a (be8fea0)
 - Regenerate the changelog after the serde_json bump (05dd54f)
