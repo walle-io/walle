@@ -238,14 +238,25 @@ jobs:
       - name: check
         run: cargo +1.95 check --workspace --locked
 
-  integration:
+  # The --ignored suite, split in two groups per Postgres version. In one job it reached 39–45 min
+  # by plan 13a (the walle binary's e2e and chaos tests alone vary 9–20 min between runs). Each
+  # group runs ~12–28 min of tests; the walle group is the longer one.
+  integration-tests:
+    name: integration tests (${{ matrix.pg }}, ${{ matrix.group }})
     runs-on: ubuntu-latest
-    # The full --ignored suite takes ~28–31 min on a hosted runner since plan 10.
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         pg: [15, 16, 17, 18, 19]
+        group: [walle, crates]
+        include:
+          # The walle binary: e2e, chaos, failover and CLI tests.
+          - group: walle
+            packages: -p walle
+          # Every other crate: the log, the source, the sinks, the API.
+          - group: crates
+            packages: --workspace --exclude walle
     env:
       WALLE_TEST_PG: ${{ matrix.pg }}
     steps:
@@ -273,10 +284,28 @@ jobs:
       - name: Pull Valkey image
         run: docker pull valkey/valkey:9.2.1-alpine
       - name: integration tests
-        run: cargo test --workspace --locked -- --ignored
+        run: cargo test ${{ matrix.packages }} --locked -- --ignored
       - name: Disk usage
         if: always()
         run: df -h /
+
+  # The required checks `integration (15)` … `integration (19)` of the main ruleset: green only when
+  # every group of every version passed (a matrix job's result covers all of its jobs).
+  integration:
+    needs: integration-tests
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        pg: [15, 16, 17, 18, 19]
+    steps:
+      - name: Every integration group passed
+        env:
+          RESULT: ${{ needs.integration-tests.result }}
+        run: |
+          echo "integration tests: $RESULT"
+          test "$RESULT" = success
 
   deny:
     runs-on: ubuntu-latest

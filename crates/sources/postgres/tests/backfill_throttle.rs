@@ -35,11 +35,16 @@ async fn exec(url: &str, sql: &str) {
 struct HeldEmitter {
     inner: Arc<dyn Emitter>,
     open: watch::Receiver<bool>,
+    /// How many stream emits were dispatched while closed.
+    held: watch::Sender<usize>,
 }
 
 impl Emitter for HeldEmitter {
     fn dispatch(&self, batch: Vec<Change>) -> EmitFuture {
         let emit = self.inner.dispatch(batch);
+        if !*self.open.borrow() {
+            self.held.send_modify(|n| *n += 1);
+        }
         let mut open = self.open.clone();
         Box::pin(async move {
             let _ = open.wait_for(|open| *open).await;
@@ -70,6 +75,8 @@ struct Reader {
     backfills: Arc<PgBackfills>,
     /// Lets the reader's stream emits resolve.
     open: watch::Sender<bool>,
+    /// The stream emits dispatched while `open` was false.
+    held: watch::Receiver<usize>,
     shutdown: CancellationToken,
     run: tokio::task::JoinHandle<Result<(), SourceError>>,
 }
@@ -91,6 +98,7 @@ async fn reader(ddl: &str, config: BackfillConfig) -> Reader {
         .await
         .expect("open the source's log view");
     let (open, open_rx) = watch::channel(true);
+    let (held_tx, held) = watch::channel(0);
     let emitter = Arc::new(HeldEmitter {
         inner: Arc::new(LogEmitter::new(
             log,
@@ -100,6 +108,7 @@ async fn reader(ddl: &str, config: BackfillConfig) -> Reader {
             },
         )),
         open: open_rx,
+        held: held_tx,
     });
     let schemas = Arc::new(
         PgSchemaRegistry::from_pool(root.read_pool().clone())
@@ -151,6 +160,7 @@ async fn reader(ddl: &str, config: BackfillConfig) -> Reader {
         src,
         backfills,
         open,
+        held,
         shutdown,
         run,
     }
@@ -211,13 +221,34 @@ impl Reader {
                 .throttle(&SourceId::from("src"))
                 .await
                 .expect("throttle");
-            if let Some(view) = view.filter(|v| done(v)) {
-                return view;
+            if let Some(view) = view.as_ref().filter(|v| done(v)) {
+                return view.clone();
             }
             assert!(!self.run.is_finished(), "reader exited early");
-            assert!(Instant::now() < deadline, "{what}");
+            if Instant::now() >= deadline {
+                let slots = self.slot_lags().await;
+                let backfills = self.backfills.list(None, &[]).await;
+                panic!(
+                    "{what}: last throttle record {view:?}; slot lag (bytes) {slots:?}; \
+                     backfills {backfills:?}"
+                );
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Every logical slot of the source database and how far it is behind, in bytes, measured
+    /// as the throttle does (`pg_current_wal_lsn() - confirmed_flush_lsn`).
+    async fn slot_lags(&self) -> Vec<(String, bool, Option<i64>)> {
+        let mut conn = PgConnection::connect(&self.src).await.expect("connect");
+        sqlx::query_as(
+            "select slot_name::text, active, \
+                    (pg_current_wal_lsn() - confirmed_flush_lsn)::int8 \
+             from pg_replication_slots where database = 'src' order by slot_name",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .expect("query slots")
     }
 
     async fn stop(self) {
@@ -254,11 +285,24 @@ async fn slot_lag_throttles_and_recovers() {
         .await;
     assert_eq!((running.limit, running.max), (4, 4));
 
-    // The reader stops acking; about 3 MiB of WAL piles up behind its slot.
+    // The reader stops acking. A quiescent reader (no change emitted and unresolved) confirms
+    // the keepalives' WAL position, which can run ahead into a transaction not yet committed:
+    // WAL written while it is idle never piles up behind its slot. So one held emit is in
+    // flight first.
     r.open.send_replace(false);
+    exec(&r.src, "insert into t values (200001, 'z')").await;
+    let mut held = r.held.clone();
+    tokio::time::timeout(Duration::from_secs(30), held.wait_for(|n| *n > 0))
+        .await
+        .expect("the reader never dispatched the held change")
+        .expect("emitter alive");
+    // About 3 MiB of WAL piles up behind the slot. The transaction stays open a while after its
+    // inserts, so the walsender has caught up and sent keepalives inside it before it commits:
+    // a reader confirming them would keep its slot near the WAL end.
     exec(
         &r.src,
-        "insert into t select g, repeat('y', 1000) from generate_series(100001, 103000) g",
+        "insert into t select g, repeat('y', 1000) from generate_series(100001, 103000) g;
+         select pg_sleep(1);",
     )
     .await;
     let lowered = r
