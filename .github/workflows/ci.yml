@@ -297,6 +297,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     strategy:
+      # Every version reports its own result: one failed gate must not cancel the others.
+      fail-fast: false
       matrix:
         pg: [15, 16, 17, 18, 19]
     steps:
