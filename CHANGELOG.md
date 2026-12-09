@@ -30,6 +30,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Bug fixes
 
+- **site:** Wide-screen landing page and one Reference bar (29cab4c)
 - **testkit:** Run test Kafka brokers on the JVM image (c6a7639)
 - **deps:** Bump serde to 1.0.230 (1.0.229 was yanked) (1d48fa0)
 - **deps:** Bump serde_json to 1.0.157 (RUSTSEC-2026-0649) (b6d780a)
@@ -43,6 +44,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after the site redesign (84d32a5)
 - **site:** Redesign the landing page and docs site (2ff6b57)
 - Regenerate the changelog after the Kafka test fix (bc1a464)
 - Regenerate the changelog after the serde bump (98039f3)
