@@ -43,6 +43,8 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- **site:** Redesign the landing page and docs site (2ff6b57)
+- Regenerate the changelog after the Kafka test fix (bc1a464)
 - Regenerate the changelog after the serde bump (98039f3)
 - Regenerate the changelog after the CI split (d0d5cac)
 - Regenerate the changelog after plan 13a (be8fea0)
