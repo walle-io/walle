@@ -16,6 +16,29 @@ const EXITS_POLL: Duration = Duration::from_millis(500);
 /// Container log lines carried by a wait's panic message.
 pub(crate) const LOG_TAIL: &str = "150";
 
+/// Every process in the container, from `/proc` (POSIX `sh`, busybox-safe, no `ps` needed): pid,
+/// parent, state, age in seconds, kernel wait channel, and the wait channels of its threads, then
+/// its command line. A server that runs but never answers shows here what it is blocked on
+/// (a stuck start step, a pipe write, disk I/O) and since when.
+const PROCESSES: &str = r#"up=$(cut -d' ' -f1 /proc/uptime)
+hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+for d in /proc/[0-9]*; do
+  [ -r "$d/status" ] || continue
+  state=$(sed -n 's/^State:[[:space:]]*//p' "$d/status")
+  ppid=$(sed -n 's/^PPid:[[:space:]]*//p' "$d/status")
+  start=$(sed 's/^.*) //' "$d/stat" 2>/dev/null | cut -d' ' -f20)
+  age=$(awk -v u="$up" -v s="${start:-0}" -v h="$hz" 'BEGIN { printf "%.1f", u - s / h }')
+  threads=$(for t in "$d"/task/*; do cat "$t/wchan" 2>/dev/null; echo; done | sort | uniq -c | tr -s ' \n' ' ')
+  cmd=$(tr '\0\n' '  ' < "$d/cmdline" 2>/dev/null | cut -c1-200)
+  echo "pid=${d#/proc/} ppid=$ppid state=$state age=${age}s threads(wchan):$threads| $cmd"
+done"#;
+
+/// Host load as the container sees it: load average, pressure stall information (system-wide
+/// on cgroup v2) and memory, to tell a slow or stalled host from a stuck process.
+const PRESSURE: &str = "cat /proc/loadavg
+for r in cpu io memory; do echo \"$r: $(tr '\\n' ' ' < /proc/pressure/$r 2>/dev/null)\"; done
+grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree|Dirty|Writeback):' /proc/meminfo";
+
 /// How one helper's server is supervised and probed.
 pub(crate) struct Spec {
     /// What the server is called in panics, e.g. `kafka broker`.
@@ -195,7 +218,8 @@ impl Supervised<'_> {
 
     /// Why a wait is failing, as far as can be found out (each part best effort): how long it
     /// waited (and what preceded it), the supervisor's exit records, its files, free disk space,
-    /// and the container's last log lines.
+    /// the container's processes and what each is blocked on, host load, and the container's
+    /// last log lines.
     async fn diagnostics(&self, started: Instant, waiting: &Waiting) -> String {
         let mut out = format!("--- waited {:?}", started.elapsed());
         if let Waiting::Again {
@@ -221,6 +245,8 @@ impl Supervised<'_> {
             ),
             ("files", self.spec.files_cmd.to_owned()),
             ("disk", "df -h / /tmp".to_owned()),
+            ("processes", PROCESSES.to_owned()),
+            ("host load", PRESSURE.to_owned()),
         ];
         for (title, script) in checks {
             let found = self.sh_output(&script).await.unwrap_or_else(|e| e);
