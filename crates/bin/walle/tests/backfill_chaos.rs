@@ -2,7 +2,8 @@
 //! processes in `cluster.mode: distributed`: two readers, two workers and one system DB, and a
 //! source table `big` of 300,000 rows (an int primary key, a `version` and a 4 KiB `doc` stored
 //! out of line, so TOASTed). Six writers run full updates, partial updates (the TOASTed `doc`
-//! unchanged), inserts and deletes for 90 s while a backfill of `big` reads it in four key ranges
+//! unchanged), inserts and deletes for at least 90 s, and on until the backfill has evicted 100 rows,
+//! while a backfill of `big` reads it in four key ranges
 //! at once (`parallelism: 4`, `max_connections: 4`, `chunk_bytes: 1MiB`). Every 5 to 10 s the
 //! reader leader is killed (`kill -9`, restarted 1 to 3 s later) or stalled (`SIGSTOP` for
 //! `lease_ttl + 3 s`, then `SIGCONT`), or a worker is stopped (`SIGTERM`, restarted 1 to 3 s
@@ -74,10 +75,14 @@ const INSERT_STRIDE: i64 = 1_000_000;
 /// cursor the watch samples.
 const FRONTIER_PERCENT: u64 = 50;
 const FRONTIER_SPAN: u64 = 1_500;
-/// How long the writers run (longer if the minimum events are not reached).
+/// How long the writers run, at least: longer until the minimum events are reached and the
+/// backfill has evicted [`MIN_EVICTED`] rows. Evictions need writes landing on chunks in flight,
+/// and how far the backfill gets in a fixed time varies widely: on a slow runner, under the
+/// chaos, it read about 10 % of `big` in 90 s.
 const LOAD: Duration = Duration::from_secs(90);
-/// After the writers stop, chaos goes on while the backfill runs, up to this long.
-const CHAOS_AFTER_LOAD: Duration = Duration::from_secs(300);
+/// After the writers stop, chaos goes on while the backfill runs, until this long after the
+/// backfill started (and the writers stop by then as well).
+const CHAOS: Duration = Duration::from_secs(390);
 /// How long the backfill gets to complete once the chaos ended.
 const COMPLETE: Duration = Duration::from_secs(600);
 /// How long the pipeline gets to deliver every row's final state once the backfill completed.
@@ -1143,7 +1148,7 @@ async fn backfill_chaos_parallel_ranges_with_reader_failover() {
     };
     let mut next_sample = Instant::now();
 
-    // Chaos: while the writers run, then while the backfill does (up to CHAOS_AFTER_LOAD).
+    // Chaos: while the writers run, then while the backfill does (up to CHAOS after its start).
     let mut queue: VecDeque<Event> = {
         let mut bag: Vec<Event> = EVENTS
             .iter()
@@ -1161,9 +1166,11 @@ async fn backfill_chaos_parallel_ranges_with_reader_failover() {
     let mut ops = OpCounts::default();
     let mut deleted = BTreeSet::new();
     let mut load_took = Duration::ZERO;
-    let mut load_ended = None;
+    let mut load_ended = false;
     let mut completed_at = None;
     let mut waiting_since: Option<Instant> = None;
+    // The backfill's rows and evictions when the writers stopped.
+    let mut under_load = (0, 0);
     loop {
         chaos.settle_due();
         chaos.check_alive();
@@ -1177,18 +1184,29 @@ async fn backfill_chaos_parallel_ranges_with_reader_failover() {
         }
         let total: usize = done.values().sum();
         let enough = total >= MIN_EVENTS && done.values().all(|n| *n >= MIN_PER_KIND);
-        if load.is_some() && load_started.elapsed() >= LOAD && enough {
+        // The writers go on until the backfill evicted enough rows: it may have read little
+        // so far. Past the chaos deadline or once the backfill completed they stop anyway (the
+        // eviction check below then fails).
+        let evicted = watch.backfill.as_ref().map_or(0, |b| b.evicted);
+        let exercised =
+            evicted >= MIN_EVICTED || completed_at.is_some() || backfill_started.elapsed() >= CHAOS;
+        if load.is_some() && load_started.elapsed() >= LOAD && enough && exercised {
             (ops, deleted) = load.take().expect("running").stop().await;
+            under_load = watch
+                .backfill
+                .as_ref()
+                .map_or((0, 0), |b| (b.rows, b.evicted));
             load_took = load_started.elapsed();
-            load_ended = Some(Instant::now());
+            load_ended = true;
             chaos.note(format!(
-                "writers stopped after {load_took:?}: {ops:?} ({} changes); events {done:?}",
-                ops.total()
+                "writers stopped after {load_took:?}: {ops:?} ({} changes); events {done:?}; \
+                 the backfill read {} rows and evicted {} meanwhile",
+                ops.total(),
+                under_load.0,
+                under_load.1
             ));
         }
-        if let Some(ended) = load_ended
-            && (completed_at.is_some() || ended.elapsed() >= CHAOS_AFTER_LOAD)
-        {
+        if load_ended && (completed_at.is_some() || backfill_started.elapsed() >= CHAOS) {
             break;
         }
         if Instant::now() >= next_event {
@@ -1315,7 +1333,8 @@ async fn backfill_chaos_parallel_ranges_with_reader_failover() {
     eprintln!(
         "backfill chaos summary: seed {seed}, PG {pg}, total {total:?} (load {load_took:?}, \
          backfill {backfill_took:?}, drain {drain_took:?}), events {events} {done:?}, processes \
-         started {processes}, reader lease epochs {epochs:?}; writes {writes} {ops:?}; backfill \
+         started {processes}, reader lease epochs {epochs:?}; writes {writes} {ops:?}, meanwhile \
+         the backfill read {rows_under_load} rows and evicted {evicted_under_load}; backfill \
          rows {rows}, chunks {chunks}, evicted {evicted}, gave_up {gave_up}, ranges {ranges:?}; \
          range samples {samples} ({moves} cursor moves), follow-ups pending at most {max_followups}, \
          takeovers while running {takeovers} ({with_pending} with follow-ups pending); deleted \
@@ -1328,6 +1347,8 @@ async fn backfill_chaos_parallel_ranges_with_reader_failover() {
         events = done.values().sum::<usize>(),
         epochs = watch.epochs,
         writes = ops.total(),
+        rows_under_load = under_load.0,
+        evicted_under_load = under_load.1,
         rows = backfill.rows,
         chunks = backfill.chunks,
         evicted = backfill.evicted,
@@ -1358,8 +1379,11 @@ async fn backfill_chaos_parallel_ranges_with_reader_failover() {
     );
     assert!(
         backfill.evicted >= MIN_EVICTED,
-        "only {} rows evicted, expected at least {MIN_EVICTED}",
-        backfill.evicted
+        "only {} rows evicted, expected at least {MIN_EVICTED} (the writers ran {load_took:?} \
+         and stopped with {} rows read and {} evicted)",
+        backfill.evicted,
+        under_load.0,
+        under_load.1
     );
     assert!(
         watch.takeovers_with_pending >= 1,

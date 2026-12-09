@@ -1287,6 +1287,73 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCapture {
     }
 }
 
+/// The last [`LogTail::KEEP`] INFO, WARN and ERROR events of the code under test, with their
+/// fields, for failure messages.
+#[derive(Clone)]
+struct LogTail {
+    started: Instant,
+    lines: Arc<Mutex<std::collections::VecDeque<String>>>,
+}
+
+impl LogTail {
+    const KEEP: usize = 200;
+
+    fn new() -> LogTail {
+        LogTail {
+            started: Instant::now(),
+            lines: Arc::default(),
+        }
+    }
+
+    /// Records this thread's events until the guard drops: a `#[tokio::test]` runtime runs on
+    /// one thread, so this covers every task of an in-process `run`.
+    fn install(&self) -> tracing::subscriber::DefaultGuard {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+    }
+
+    fn render(&self) -> String {
+        let lines = self.lines.lock().unwrap();
+        lines.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// An event's message and its other fields as ` name=value`.
+struct FieldsOf(String, String);
+
+impl tracing::field::Visit for FieldsOf {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        } else {
+            self.1.push_str(&format!(" {}={value:?}", field.name()));
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogTail {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let level = *event.metadata().level();
+        if level > tracing::Level::INFO {
+            return;
+        }
+        let mut fields = FieldsOf(String::new(), String::new());
+        event.record(&mut fields);
+        let line = format!(
+            "[{:>7.2}s] {level} {}: {}{}",
+            self.started.elapsed().as_secs_f64(),
+            event.metadata().target(),
+            fields.0,
+            fields.1
+        );
+        let mut lines = self.lines.lock().unwrap();
+        if lines.len() == Self::KEEP {
+            lines.pop_front();
+        }
+        lines.push_back(line);
+    }
+}
+
 /// The risk probe of `discard: block` (D7): holding the log append for minutes stops the reader's
 /// destination from acknowledging, so the replication connection sits idle against a source whose
 /// `wal_sender_timeout` is 10 s. The slot must not advance while blocked, the reader must not
@@ -5330,6 +5397,50 @@ pipelines:
         records.iter().map(|r| r.change.clone()).collect()
     }
 
+    /// What the pipeline was doing, for a failure message, read without fencing anything: walle's
+    /// committed offset and the log end per partition, the `consumer_offsets` rows, the sink's
+    /// last offset marker per partition, the leases and members, how many messages the stream
+    /// holds, and the last events of `run` (`tail`).
+    async fn pipeline_state(h: &NatsHarness, tail: &LogTail) -> String {
+        let mut partitions = Vec::new();
+        for p in 0..h.config.log.partitions {
+            partitions.push(format!(
+                "p{p}: walle committed {}, log end {}",
+                walle_committed(&h.sys, p).await,
+                log_end(&h.sys, p).await
+            ));
+        }
+        let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
+        let offsets: Vec<(String, i32, i64, i64, String)> = sqlx::query_as(
+            "select grp, partition, next_offset, epoch, member from walle.consumer_offsets \
+             order by grp, partition",
+        )
+        .fetch_all(&mut sys)
+        .await
+        .expect("read consumer_offsets");
+        let connected = connect(&h.nats.url()).await;
+        let mut markers = std::collections::BTreeMap::new();
+        for m in read_all(connected.jetstream(), STREAM).await {
+            if !m.subject.starts_with("cdc.") {
+                markers.insert(
+                    m.subject.clone(),
+                    format!("seq {} {}", m.seq, String::from_utf8_lossy(&m.payload)),
+                );
+            }
+        }
+        format!(
+            "{}; consumer_offsets (grp, partition, next, epoch, member) {offsets:?}; sink markers \
+             {markers:?}; leases {:?}; members {:?}; {} messages stored\n\
+             ---- last {} events of run ----\n{}",
+            partitions.join(", "),
+            lease_rows(&h.sys).await,
+            member_rows(&h.sys).await,
+            h.stored().await,
+            LogTail::KEEP,
+            tail.render()
+        )
+    }
+
     /// *K* (read after `run` stopped) equals walle's committed offset and the log end on every
     /// log partition.
     async fn assert_sink_caught_up(h: &NatsHarness) {
@@ -5563,9 +5674,11 @@ pipelines:
         const KILLS: usize = 3;
         const TOTAL: usize = 330;
         /// Pause between the writer's single-row transactions: a steady stream of small
-        /// transactions across the kills (30 keys x 10 rounds x 30 ms = 9 s).
+        /// transactions (30 keys x 10 rounds x 30 ms = 9 s in all).
         const ROW_PAUSE: Duration = Duration::from_millis(30);
         let started = Instant::now();
+        let tail = LogTail::new();
+        let _tail = tail.install();
         let h = NatsHarness::new(NatsSetup {
             delivery: Some("exactly_once"),
             ..NatsSetup::default()
@@ -5573,48 +5686,72 @@ pipelines:
         .await;
 
         // Every key: an insert, then one update per round, each update its own transaction. The
-        // writer starts once the first run streams (the slot exists) and runs across the kills.
-        let mut writer: Option<JoinHandle<()>> = None;
+        // writer may write through the round `allowed` holds, raised once each run streams and
+        // its baseline is read: run k (of KILLS + 1) releases rounds up to k * ROUNDS / (KILLS +
+        // 1), the last run the rest. So every kill round has changes written after its baseline
+        // to commit; a writer free-running across the kills could finish before a slow run
+        // starts, which then drains the backlog before its baseline and never commits again.
+        let (allow, mut allowed) = tokio::sync::watch::channel(0_i64);
+        let written = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let writer = {
+            let (src, written) = (h.src.clone(), Arc::clone(&written));
+            tokio::spawn(async move {
+                let _ = allowed.wait_for(|a| *a > 0).await.expect("allowance");
+                exec(
+                    &src,
+                    &format!("insert into items select g, 0 from generate_series(1, {KEYS}) g"),
+                )
+                .await;
+                let mut conn = PgConnection::connect(&src).await.expect("connect writer");
+                for round in 1..=ROUNDS {
+                    let _ = allowed.wait_for(|a| *a >= round).await.expect("allowance");
+                    for id in 1..=KEYS {
+                        tokio::time::sleep(ROW_PAUSE).await;
+                        sqlx::query("update items set v = v + 1 where id = $1")
+                            .bind(i32::try_from(id).unwrap())
+                            .execute(&mut conn)
+                            .await
+                            .expect("writer update");
+                    }
+                    written.store(round, Ordering::SeqCst);
+                }
+            })
+        };
+        let committed = async || {
+            let mut total = 0;
+            for p in 0..h.config.log.partitions {
+                total += walle_committed(&h.sys, p).await;
+            }
+            total
+        };
         for kill in 1..=KILLS {
             // The killed reader's walsender lingers until Postgres notices the closed connection,
             // and the next run's epochs come from the clock and must be greater.
             wait_for_inactive_slot(&h.src).await;
             let mut running = h.start().await;
-            let src = h.src.clone();
-            writer.get_or_insert_with(|| {
-                tokio::spawn(async move {
-                    exec(
-                        &src,
-                        &format!("insert into items select g, 0 from generate_series(1, {KEYS}) g"),
-                    )
-                    .await;
-                    let mut conn = PgConnection::connect(&src).await.expect("connect writer");
-                    for _ in 1..=ROUNDS {
-                        for id in 1..=KEYS {
-                            tokio::time::sleep(ROW_PAUSE).await;
-                            sqlx::query("update items set v = v + 1 where id = $1")
-                                .bind(i32::try_from(id).unwrap())
-                                .execute(&mut conn)
-                                .await
-                                .expect("writer update");
-                        }
-                    }
-                })
-            });
             // Let this run commit something new, then kill it a little later, so the kill falls
             // among the atomic batches in flight.
-            let committed = async || {
-                let mut total = 0;
-                for p in 0..h.config.log.partitions {
-                    total += walle_committed(&h.sys, p).await;
-                }
-                total
-            };
             let before = committed().await;
-            poll(&mut running, "a new commit", async || {
-                (committed().await > before).then_some(())
-            })
-            .await;
+            let share = ROUNDS * i64::try_from(kill).unwrap() / i64::try_from(KILLS + 1).unwrap();
+            allow.send_replace(share);
+            let deadline = Instant::now() + WAIT;
+            while committed().await <= before {
+                if running.task.is_finished() {
+                    let result = (&mut running.task).await;
+                    panic!("run exited while waiting for a new commit: {result:?}");
+                }
+                if Instant::now() >= deadline {
+                    panic!(
+                        "kill {kill}: no new commit within {WAIT:?} (walle had committed {before} \
+                         changes when this run started streaming; rounds released {share}, \
+                         written {}; at {:.1?}): {}",
+                        written.load(Ordering::SeqCst),
+                        started.elapsed(),
+                        pipeline_state(&h, &tail).await
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             tokio::time::sleep(Duration::from_millis(40 * kill as u64)).await;
             // Hard kill: drop `run` mid-flight, without shutdown or drain.
             running.task.abort();
@@ -5624,16 +5761,19 @@ pipelines:
                 "{killed:?}"
             );
             println!(
-                "kill {kill}: {} messages stored, walle committed {} changes; at {:.1?}",
+                "kill {kill}: {} messages stored, walle committed {} changes, writer through \
+                 round {} of {share} released; at {:.1?}",
                 h.stored().await,
                 committed().await,
+                written.load(Ordering::SeqCst),
                 started.elapsed()
             );
         }
 
         wait_for_inactive_slot(&h.src).await;
         let mut running = h.start().await;
-        writer.expect("writer started").await.expect("writer");
+        allow.send_replace(ROUNDS);
+        writer.await.expect("writer");
         h.wait_for(&mut running, TOTAL).await;
         poll_for(&mut running, "K at the log end", NATS_WAIT, async || {
             for p in 0..h.config.log.partitions {
