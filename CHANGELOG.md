@@ -44,6 +44,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after the wide-screen landing page (04a5b35)
 - Regenerate the changelog after the site redesign (84d32a5)
 - **site:** Redesign the landing page and docs site (2ff6b57)
 - Regenerate the changelog after the Kafka test fix (bc1a464)
