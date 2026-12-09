@@ -30,6 +30,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Bug fixes
 
+- **e2e:** Two flaky e2e tests that could miss their scenario (a95a425)
 - **site:** Wide-screen landing page and one Reference bar (29cab4c)
 - **testkit:** Run test Kafka brokers on the JVM image (c6a7639)
 - **deps:** Bump serde to 1.0.230 (1.0.229 was yanked) (1d48fa0)
@@ -44,6 +45,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after the wide landing page (79eebc9)
 - Regenerate the changelog after the wide-screen landing page (04a5b35)
 - Regenerate the changelog after the site redesign (84d32a5)
 - **site:** Redesign the landing page and docs site (2ff6b57)
