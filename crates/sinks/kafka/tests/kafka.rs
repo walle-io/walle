@@ -537,7 +537,7 @@ async fn restart_reports_a_broker_whose_launch_hangs() {
     assert!(message.contains("never answered within"), "{message}");
     let setup = message
         .lines()
-        .find(|line| line.starts_with("pid=") && line.contains("kafka.Kafka setup"))
+        .find(|line| line.starts_with("pid=") && line.contains("KafkaDockerWrapper setup"))
         .unwrap_or_else(|| panic!("no setup process in: {message}"));
     // Blocked opening the FIFO for writing: no reader ever comes.
     assert!(setup.contains("wait_for_partner"), "{setup}");

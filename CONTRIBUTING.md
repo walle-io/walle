@@ -77,8 +77,9 @@ and commit the result:
 `just it` runs the `--ignored` tests against Postgres, Kafka and NATS in Docker:
 
 - Postgres is `postgres:${WALLE_TEST_PG:-17}`; CI runs 15 to 19.
-- Kafka is `apache/kafka-native:${WALLE_TEST_KAFKA:-4.3.2}`. The SASL tests use the JVM image
-  `apache/kafka` of the same version, because the native image cannot run a SASL listener.
+- Kafka is the JVM image `apache/kafka:${WALLE_TEST_KAFKA:-4.3.2}`. Not `apache/kafka-native`:
+  on GitHub's runners it sometimes segfaults while starting and then hangs instead of exiting,
+  and it cannot run a SASL listener.
 - NATS is `nats:${WALLE_TEST_NATS:-2.15.3-alpine}`.
 
 ## The `kafka` feature

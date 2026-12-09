@@ -1148,7 +1148,7 @@ User-facing: README "Kafka sink" and "Known limitations" → Kafka sink.
   are retryable. A fatal producer state makes the call retryable and rebuilds the producer before the next.
 - `acks: all` turns on the idempotent producer; `acks: leader` turns it off and uses one request in flight.
   `message_timeout_ms` defaults to 30 s (librdkafka's 5 min would hold a partition through an outage).
-- Test support: `walle_testkit::kafka` (`KafkaContainer`, image `apache/kafka-native:4.3.2`, with restart,
+- Test support: `walle_testkit::kafka` (`KafkaContainer`, image `apache/kafka:4.3.2` (the JVM broker; the native image hung after segfaults on CI runners), with restart,
   env overrides and SASL variants).
 
 **5b (done, see "Exactly once (plan 5b)" below):** `TransactionalSink` in core, the worker's `exactly_once`

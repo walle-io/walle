@@ -18,7 +18,8 @@ pub(crate) const LOG_TAIL: &str = "150";
 
 /// Every process in the container, from `/proc` (POSIX `sh`, busybox-safe, no `ps` needed): pid,
 /// parent, state, age in seconds, kernel wait channel, and the wait channels of its threads, then
-/// its command line. A server that runs but never answers shows here what it is blocked on
+/// its command line (both ends of a long one: a JVM's main class and arguments follow its
+/// classpath). A server that runs but never answers shows here what it is blocked on
 /// (a stuck start step, a pipe write, disk I/O) and since when.
 const PROCESSES: &str = r#"up=$(cut -d' ' -f1 /proc/uptime)
 hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
@@ -29,7 +30,7 @@ for d in /proc/[0-9]*; do
   start=$(sed 's/^.*) //' "$d/stat" 2>/dev/null | cut -d' ' -f20)
   age=$(awk -v u="$up" -v s="${start:-0}" -v h="$hz" 'BEGIN { printf "%.1f", u - s / h }')
   threads=$(for t in "$d"/task/*; do cat "$t/wchan" 2>/dev/null; echo; done | sort | uniq -c | tr -s ' \n' ' ')
-  cmd=$(tr '\0\n' '  ' < "$d/cmdline" 2>/dev/null | cut -c1-200)
+  cmd=$(tr '\0\n' '  ' < "$d/cmdline" 2>/dev/null | awk '{ if (length($0) > 400) print substr($0, 1, 150) " ... " substr($0, length($0) - 199); else print }')
   echo "pid=${d#/proc/} ppid=$ppid state=$state age=${age}s threads(wchan):$threads| $cmd"
 done"#;
 

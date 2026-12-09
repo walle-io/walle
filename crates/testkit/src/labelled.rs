@@ -104,7 +104,7 @@ mod tests {
                 "sh",
             ])
             .args([
-                "apache/kafka-native:4.3.2",
+                "apache/kafka:4.3.2",
                 "-c",
                 "echo to-stdout; echo to-stderr >&2; exit 3",
             ])
