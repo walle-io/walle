@@ -510,6 +510,40 @@ async fn restart_reports_a_broker_that_cannot_start() {
     );
 }
 
+/// A restart whose launch blocks without exiting: the shape of CI run 48264046988, where the
+/// image's setup step hung after "===> Launching ...". Here a FIFO in place of the config file the
+/// setup step rewrites blocks that write. The wait fails at the ready timeout, and its panic names
+/// the stuck step and what it is blocked on, not only the last log line.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn restart_reports_a_broker_whose_launch_hangs() {
+    use futures::FutureExt;
+    let kafka = KafkaContainer::start().await;
+    kafka.stop().await;
+    exec_in(
+        &kafka,
+        "rm -f /opt/kafka/config/server.properties \
+         && mkfifo /opt/kafka/config/server.properties",
+    );
+    let outcome = std::panic::AssertUnwindSafe(kafka.restart())
+        .catch_unwind()
+        .await;
+    let payload = outcome.expect_err("restart of a broker whose launch hangs returned");
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default();
+    assert!(message.contains("never answered within"), "{message}");
+    let setup = message
+        .lines()
+        .find(|line| line.starts_with("pid=") && line.contains("KafkaDockerWrapper setup"))
+        .unwrap_or_else(|| panic!("no setup process in: {message}"));
+    // Blocked opening the FIFO for writing: no reader ever comes.
+    assert!(setup.contains("wait_for_partner"), "{setup}");
+    assert!(message.contains("--- host load:"), "{message}");
+}
+
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn start_reports_a_broker_that_cannot_start() {

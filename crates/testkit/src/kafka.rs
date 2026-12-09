@@ -1,10 +1,15 @@
 //! A throwaway single-node Kafka broker (KRaft) in Docker for integration tests (feature `kafka`).
 //!
-//! The image is `apache/kafka-native:${WALLE_TEST_KAFKA:-4.3.2}`; the SASL broker uses the JVM
-//! image `apache/kafka` of the same version, because the native image cannot run the SASL server
-//! (its GraalVM build lacks `Subject#doAs`/`callAs`, so every `SaslAuthenticate` closes the
-//! connection). The host port is picked before the container starts so the broker can advertise
-//! it; it stays the same across [`restart`](KafkaContainer::restart).
+//! The image is the JVM broker `apache/kafka:${WALLE_TEST_KAFKA:-4.3.2}`, not the GraalVM
+//! `apache/kafka-native` image (which Apache labels experimental). On GitHub's amd64 runners
+//! the native broker sometimes segfaults while starting, and its segfault handler then hangs
+//! instead of exiting: no exit for the supervisor to see, no port, a 60 s wait that fails (CI run
+//! 48264046988; reproduced in a restart soak on the runners, which logged "Segfault detected,
+//! aborting process." with no exit after it). When that happens inside the image's setup step,
+//! whose output the launch script captures, the log just stops at `===> Launching ...`. The native
+//! image also cannot run the SASL server (its build lacks `Subject#doAs`/`callAs`). The host port
+//! is picked before the container starts so the broker can advertise it; it stays the same across
+//! [`restart`](KafkaContainer::restart).
 //!
 //! [`stop`](KafkaContainer::stop) and [`restart`](KafkaContainer::restart) stop and start the
 //! broker *process* inside a container that keeps running (a small shell supervisor is the
@@ -14,8 +19,8 @@
 //! container for a while. Two of these brokers are indistinguishable to a client (same node id
 //! and cluster id, auto-created topics), so a producer would silently write to the wrong broker.
 //! Restarting the process relies on the image's `/etc/kafka/docker/run` `exec`ing the broker, so
-//! the pid the supervisor records is the broker's (true for the 4.3.2 native and JVM images;
-//! re-check when `WALLE_TEST_KAFKA` names another version). The supervisor records every broker
+//! the pid the supervisor records is the broker's (true for the 4.3.2 JVM image; re-check
+//! when `WALLE_TEST_KAFKA` names another version). The supervisor records every broker
 //! exit, so a restart whose broker keeps exiting fails within seconds, and a wait that fails
 //! panics with the exits, disk space and the container's last log lines.
 //!
@@ -74,7 +79,7 @@ static SPEC: Spec = Spec {
 /// the broker's) and start it again whenever it exits, unless [`DOWN_FILE`] exists. Each exit is
 /// appended to [`EXITS_FILE`]; a run that lived under 5 s is followed by a 1 s pause, so a broker
 /// that cannot start does not relaunch in a tight loop (unless [`DOWN_FILE`] exists: a requested
-/// stop does not delay the next start). POSIX shell plus `date +%s`, which both images have.
+/// stop does not delay the next start). POSIX shell plus `date +%s`, which the image has.
 fn supervisor() -> String {
     format!(
         "trap 'kill -TERM \"$(cat {PID_FILE})\" 2>/dev/null; exit 0' TERM
@@ -190,11 +195,7 @@ impl KafkaContainer {
         } else {
             ("PLAINTEXT", "PLAINTEXT")
         };
-        let image = if sasl.is_some() {
-            "apache/kafka"
-        } else {
-            "apache/kafka-native"
-        };
+        let image = "apache/kafka";
         let mut request = GenericImage::new(image, version.as_str())
             .with_wait_for(WaitFor::Nothing)
             .with_mapped_port(port, 9092.tcp())

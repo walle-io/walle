@@ -274,9 +274,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Pull postgres:${{ matrix.pg }}
         run: docker pull postgres:${{ matrix.pg }}
-      # The SASL test broker runs the JVM image; see walle_testkit::kafka.
-      - name: Pull Kafka images
-        run: docker pull apache/kafka-native:4.3.2 && docker pull apache/kafka:4.3.2
+      # Every test broker runs the JVM image; see walle_testkit::kafka.
+      - name: Pull Kafka image
+        run: docker pull apache/kafka:4.3.2
       - name: Pull NATS image
         run: docker pull nats:2.15.3-alpine
       - name: Pull moto image
@@ -297,6 +297,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     strategy:
+      # Every version reports its own result: one failed gate must not cancel the others.
+      fail-fast: false
       matrix:
         pg: [15, 16, 17, 18, 19]
     steps:

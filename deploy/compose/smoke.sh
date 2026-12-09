@@ -77,9 +77,7 @@ done
 echo "smoke: webhook received order $id"
 
 if printf '%s\n' "$@" | grep -qx kafka; then
-  # kafka-native ships no CLI tools: read with the JVM image on the compose network.
-  msg=$(docker run --rm --network "${COMPOSE_PROJECT_NAME}_default" apache/kafka:4.3.2 \
-    /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 \
+  msg=$(dc "$@" exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 \
     --topic cdc.main.public.orders --from-beginning --max-messages 1 --timeout-ms 30000 \
     --consumer-property isolation.level=read_committed)
   grep -q "\\b$id\\b" <<<"$msg" || { echo "smoke: kafka record missing order $id: $msg" >&2; exit 1; }

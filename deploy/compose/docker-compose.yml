@@ -60,9 +60,11 @@ services:
     volumes:
       - ./receiver.py:/receiver.py:ro
 
+  # The JVM broker, not apache/kafka-native: that GraalVM image (experimental upstream) was seen
+  # to segfault while starting and then hang instead of exiting. Same image as walle_testkit::kafka.
   kafka:
     profiles: ["kafka"]
-    image: apache/kafka-native:4.3.2
+    image: apache/kafka:4.3.2
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
