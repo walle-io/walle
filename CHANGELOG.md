@@ -41,6 +41,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after plan 13a (be8fea0)
 - Regenerate the changelog after the serde_json bump (05dd54f)
 - Regenerate the changelog after the test harness fixes (e4ad3ed)
 - Regenerate the changelog after plan 4c (dd7ae87)
@@ -56,6 +57,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Infrastructure
 
+- Split integration by package group; fix the slot-lag throttle test (e02eaca)
 - **gitleaks:** Allow the shared-log fixture's idempotency keys (7bf5655)
 - **docs-links:** Check this repo's own file links against the checkout (2be9e20)
 - Give the integration jobs 45 minutes (e9006ce)
