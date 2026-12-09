@@ -1,10 +1,11 @@
-// Sidebar entries for the long generated reference pages: the configuration reference nests its
-// keys (each `##` section with its `###` sub-keys) and the CLI reference nests its commands (each
-// `walle <command>` with its subcommands). Built from the pages' own headings at build time, so
-// they follow the generated content.
+// Sidebar entries for the reference pages: the configuration reference nests its keys (each `##`
+// section with its `###` sub-keys), the CLI reference its commands (each `walle <command>` with
+// its subcommands), and the API reference its operations by tag, from openapi.json. Built at build
+// time from the pages' own headings and the schema, so they follow the generated content.
 
 import { getEntry, render } from "astro:content";
 import type { StarlightRouteData } from "@astrojs/starlight/route-data";
+import openapi from "../../../openapi.json";
 
 type Entry = StarlightRouteData["sidebar"][number];
 type Link = Extract<Entry, { type: "link" }>;
@@ -14,7 +15,11 @@ interface Heading {
   text: string;
 }
 
-export const NESTED = new Set(["reference/configuration", "reference/cli"]);
+export const NESTED = new Set([
+  "reference/configuration",
+  "reference/cli",
+  "reference/api",
+]);
 
 const link = (label: string, href: string, isCurrent = false): Entry => ({
   type: "link",
@@ -88,17 +93,62 @@ function cliEntries(page: Link, headings: Heading[]): Entry[] {
   ) as Entry[];
 }
 
+interface Operation {
+  operationId?: string;
+  tags?: string[];
+}
+const METHODS = ["get", "post", "put", "patch", "delete"] as const;
+
+// Operations by tag, in schema order; each link carries its method for the sidebar's chip and
+// points at the operation's anchor on the Scalar page.
+function apiEntries(page: Link): Entry[] {
+  const tags = new Map<string, Entry[]>();
+  for (const [path, item] of Object.entries(
+    openapi.paths as Record<string, Record<string, Operation>>
+  )) {
+    for (const method of METHODS) {
+      const op = item[method];
+      if (!op?.operationId) {
+        continue;
+      }
+      const tag = op.tags?.[0] ?? "default";
+      const entry = {
+        ...link(
+          op.operationId,
+          `${page.href}#tag/${tag}/${method.toUpperCase()}${path}`
+        ),
+        attrs: { "data-method": method },
+      } as Entry;
+      tags.set(tag, [...(tags.get(tag) ?? []), entry]);
+    }
+  }
+  // In the schema's own tag order (meta, status, dlq, …), not the order paths happen to sort in.
+  const order = ((openapi as { tags?: { name: string }[] }).tags ?? []).map(
+    (t) => t.name
+  );
+  const rank = (tag: string) =>
+    order.includes(tag) ? order.indexOf(tag) : order.length;
+  return [...tags]
+    .sort(([a], [b]) => rank(a) - rank(b))
+    .map(([tag, entries]) => group(tag, entries));
+}
+
 /** The page's link, turned into a folding group: an overview link, then its sections. */
 export async function nestedEntry(page: Link, slug: string): Promise<Entry> {
-  const entry = await getEntry("docs", slug);
-  if (!entry) {
-    return page;
+  let sections: Entry[];
+  if (slug === "reference/api") {
+    sections = apiEntries(page);
+  } else {
+    const entry = await getEntry("docs", slug);
+    if (!entry) {
+      return page;
+    }
+    const { headings } = await render(entry);
+    sections =
+      slug === "reference/cli"
+        ? cliEntries(page, headings)
+        : configEntries(page, headings);
   }
-  const { headings } = await render(entry);
-  const sections =
-    slug === "reference/cli"
-      ? cliEntries(page, headings)
-      : configEntries(page, headings);
   return {
     type: "group",
     label: page.label,

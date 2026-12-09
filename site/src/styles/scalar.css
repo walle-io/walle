@@ -1,237 +1,57 @@
-/* The API reference page (src/pages/reference/api/index.astro): its header, drawn like the docs'
-   header, and Scalar's tokens mapped onto walle's. */
+/* The API reference page (src/pages/reference/api/index.astro): Scalar's tokens mapped onto
+   walle's, and the page's content area widened for Scalar's two columns. */
 
-:root {
-  --w-font: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
-  --w-mono: "Geist Mono Variable", ui-monospace, menlo, monospace;
-  --w-bg: #fff;
-  --w-bg-2: oklch(98.5% 0 0);
-  --w-bg-3: oklch(97% 0 0);
-  --w-fg: oklch(14.5% 0 0);
-  --w-muted: oklch(48% 0 0);
-  --w-border: oklch(92.2% 0 0);
-  --w-accent: #3048c8;
-  --w-ok: #15803d;
-  --w-warn: #b45309;
-  --w-bad: #b91c1c;
-}
-
-:root[data-theme="dark"] {
-  --w-bg: oklch(14.5% 0 0);
-  --w-bg-2: oklch(17.5% 0 0);
-  --w-bg-3: oklch(19.5% 0 0);
-  --w-fg: oklch(98.5% 0 0);
-  --w-muted: oklch(70.8% 0 0);
-  --w-border: oklch(26.9% 0 0);
-  --w-accent: #7c8dff;
-  --w-ok: #4ade80;
-  --w-warn: #fbbf24;
-  --w-bad: #f87171;
-  color-scheme: dark;
-}
-
-/* Scalar's tokens, mapped onto walle's */
 .light-mode,
 .dark-mode {
-  --scalar-background-1: var(--w-bg);
-  --scalar-background-2: var(--w-bg-2);
-  --scalar-background-3: var(--w-bg-3);
-  --scalar-background-accent: color-mix(
+  --scalar-background-1: var(--background);
+  --scalar-background-2: var(--code-background);
+  --scalar-background-3: var(--code-titlebar);
+  --scalar-background-accent: var(--walle-accent-soft);
+  --scalar-color-1: var(--foreground);
+  --scalar-color-2: color-mix(
     in oklab,
-    var(--w-accent) 12%,
-    transparent
+    var(--foreground) 78%,
+    var(--muted-foreground)
   );
-  --scalar-color-1: var(--w-fg);
-  --scalar-color-2: color-mix(in oklab, var(--w-fg) 78%, var(--w-muted));
-  --scalar-color-3: var(--w-muted);
-  --scalar-color-accent: var(--w-accent);
-  --scalar-border-color: var(--w-border);
-  --scalar-color-green: var(--w-ok);
-  --scalar-color-blue: var(--w-accent);
-  --scalar-color-orange: var(--w-warn);
-  --scalar-color-yellow: var(--w-warn);
-  --scalar-color-red: var(--w-bad);
-  --scalar-color-purple: var(--w-accent);
-  --scalar-button-1: var(--w-fg);
-  --scalar-button-1-color: var(--w-bg);
-  --scalar-button-1-hover: color-mix(in oklab, var(--w-fg) 85%, var(--w-bg));
-  --scalar-sidebar-background-1: var(--w-bg);
-  --scalar-sidebar-item-hover-background: color-mix(
+  --scalar-color-3: var(--muted-foreground);
+  --scalar-color-accent: var(--walle-accent);
+  --scalar-border-color: var(--border);
+  --scalar-color-green: var(--walle-ok);
+  --scalar-color-blue: var(--walle-accent);
+  --scalar-color-orange: var(--walle-warn);
+  --scalar-color-yellow: var(--walle-warn);
+  --scalar-color-red: var(--walle-bad);
+  --scalar-color-purple: var(--walle-accent);
+  --scalar-button-1: var(--foreground);
+  --scalar-button-1-color: var(--background);
+  --scalar-button-1-hover: color-mix(
     in oklab,
-    var(--w-fg) 4%,
-    transparent
+    var(--foreground) 85%,
+    var(--background)
   );
-  --scalar-sidebar-item-active-background: color-mix(
-    in oklab,
-    var(--w-fg) 7%,
-    transparent
-  );
-  --scalar-sidebar-color-1: var(--w-fg);
-  --scalar-sidebar-color-2: var(--w-muted);
-  --scalar-sidebar-color-active: var(--w-fg);
-  --scalar-sidebar-border-color: var(--w-border);
-  --scalar-sidebar-search-background: var(--w-bg-2);
-  --scalar-sidebar-search-border-color: var(--w-border);
-  --scalar-font: var(--w-font);
-  --scalar-font-code: var(--w-mono);
+  --scalar-font: var(--sl-font);
+  --scalar-font-code: var(--sl-font-mono);
   --scalar-radius: 6px;
   --scalar-radius-lg: 8px;
   --scalar-radius-xl: 10px;
 }
 
-html,
-body {
-  margin: 0;
-  font-family: var(--w-font);
-  color: var(--w-fg);
-  background: var(--w-bg);
+/* Scalar's sticky parts sit under the docs header (two rows on reference pages) */
+.walle-scalar {
+  --scalar-custom-header-height: var(--sl-nav-height);
 }
 
-.bar {
-  position: sticky;
-  top: 0;
-  z-index: 100;
-  display: flex;
-  gap: 1rem;
-  align-items: center;
-  height: 3.5rem;
-  padding: 0 1.5rem;
-  background: var(--w-bg);
-  border-bottom: 1px solid var(--w-border);
+/* the content area: as wide as the page allows, no title block (Scalar has its own intro) */
+:root:has(#scalar) .main-pane {
+  --sl-content-width: 100%;
 }
 
-.brand {
-  display: inline-flex;
-  gap: 0.5rem;
-  align-items: center;
-  font-size: 0.9375rem;
-  font-weight: 600;
-  color: var(--w-fg);
-  text-decoration: none;
-}
-
-.bars {
-  display: inline-grid;
-  gap: 2px;
-  width: 1.125rem;
-}
-
-.bars i {
-  display: block;
-  width: 75%;
-  height: 3px;
-  background: var(--w-accent);
-  border-radius: 1px;
-}
-
-.bars i:nth-child(2) {
-  margin-left: 12.5%;
-  opacity: 0.7;
-}
-
-.bars i:nth-child(3) {
-  margin-left: 25%;
-  opacity: 0.45;
-}
-
-/* Scalar's own sticky offsets sit under the bar */
-#scalar {
-  --scalar-custom-header-height: 3.5rem;
-}
-
-/* the docs' topics, as header tabs */
-.tabs {
-  display: flex;
-  gap: 1.5rem;
-  align-self: stretch;
-  margin-left: 1.25rem;
-}
-
-.tabs a {
-  position: relative;
-  display: flex;
-  align-items: center;
-  font-size: 0.875rem;
-  font-weight: 500;
-  color: var(--w-muted);
-  text-decoration: none;
-}
-
-.tabs a:hover,
-.tabs a[aria-current] {
-  color: var(--w-fg);
-}
-
-.tabs a[aria-current]::after {
-  position: absolute;
-  right: 0;
-  bottom: -1px;
-  left: 0;
-  height: 2px;
-  content: "";
-  background: var(--w-accent);
-  border-radius: 2px 2px 0 0;
-}
-
-.end {
-  display: flex;
-  gap: 0.5rem;
-  align-items: center;
-  margin-left: auto;
-}
-
-.icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 2.25rem;
-  height: 2.25rem;
+:root:has(#scalar) .content-panel {
   padding: 0;
-  color: var(--w-muted);
-  cursor: pointer;
-  background: none;
-  border: 0;
-  border-radius: 6px;
 }
 
-.icon:hover {
-  color: var(--w-fg);
-  background: color-mix(in oklab, var(--w-fg) 4%, transparent);
-}
-
-.icon svg {
-  width: 1.125rem;
-  height: 1.125rem;
-}
-
-.brand:focus-visible,
-.tabs a:focus-visible,
-.icon:focus-visible {
-  outline: 2px solid var(--w-accent);
-  outline-offset: 2px;
-}
-
-@media (max-width: 40rem) {
-  .bar {
-    gap: 0.5rem;
-    padding: 0 0.75rem;
-  }
-
-  .tabs {
-    gap: 0.875rem;
-    margin-left: 0.25rem;
-  }
-
-  .tabs a {
-    font-size: 0.8125rem;
-  }
-}
-
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  white-space: nowrap;
-  clip-path: inset(50%);
+:root:has(#scalar) .content-panel:has(.page-title),
+:root:has(#scalar) .walle-eyebrow,
+:root:has(#scalar) footer.sl-flex {
+  display: none;
 }

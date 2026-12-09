@@ -14,6 +14,9 @@ const keys = [
   { key: "orders 12", ops: ["I", "U", "U"] },
 ];
 const ranges = [100, 72, 88, 46];
+// The web UI crop is drawn wider than its cell, so it loads a source sharp enough for that.
+const SHOT_WIDTHS = [1200, 1800, 2560];
+const SHOT_SIZES = "(min-width: 64rem) 60rem, 150vw";
 ---
 
 <ul class="walle-bento not-content">
@@ -139,12 +142,19 @@ const ranges = [100, 72, 88, 46];
   <li class="walle-bento__cell walle-bento__cell--wide walle-bento__cell--shot">
     <a href="/walle/operations/web-ui/">
       <div aria-hidden="true" class="walle-art walle-art--ui">
-        <Image alt="" class="walle-shot__dark" src={overviewDark} width={900} />
+        <Image
+          alt=""
+          class="walle-shot__dark"
+          sizes={SHOT_SIZES}
+          src={overviewDark}
+          widths={SHOT_WIDTHS}
+        />
         <Image
           alt=""
           class="walle-shot__light"
+          sizes={SHOT_SIZES}
           src={overviewLight}
-          width={900}
+          widths={SHOT_WIDTHS}
         />
       </div>
       <h3>Management API and web UI</h3>

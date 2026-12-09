@@ -1,20 +1,18 @@
 /*
- * The landing page (and the hero of the 404 page). Structure is drawn with 1px rules: a framed
- * column with side rails, full-width section rules, and grids whose cells share their borders.
+ * The landing page (and the hero of the 404 page). It fills the screen; structure is drawn with
+ * 1px rules: full-width section rules and grids whose cells share their borders.
  * Mono labels and real config fragments carry the detail; the cobalt accent marks state only.
  * Loaded by the landing components, so other pages do not pay for it.
  */
 
 /* ---------- frame ---------- */
 
+/* the page and its rules fill the screen, with no frame; the content itself stops at 100rem and
+   centres, so grids and drawings keep their proportions on very wide screens */
 [data-has-hero] .main-pane {
-  max-width: 76rem;
-}
-
-@media (min-width: 72rem) {
-  [data-has-hero] .main-pane {
-    border-inline: 1px solid var(--border);
-  }
+  --sl-content-width: 100rem;
+  max-width: none;
+  padding-inline: clamp(1rem, 4vw, 5rem);
 }
 
 [data-has-hero] .main-frame::before {
@@ -561,6 +559,14 @@
 
   .walle-bento__cell--wide {
     grid-column: span 2;
+  }
+}
+
+/* wide screens: two denser rows of six columns instead of three tall rows of four */
+@media (min-width: 100rem) {
+  .walle-bento {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-auto-flow: dense;
   }
 }
 
@@ -1209,11 +1215,14 @@
 }
 
 @container walle-flow (min-width: 56rem) {
+  /* the log takes the spare width up to 44rem; beyond that the columns centre and spread */
   .walle-flow__stage {
-    grid-template-columns: 11.5rem minmax(0, 1fr) 9.5rem 13rem;
-    gap: 2.25rem;
+    --flow-gap: clamp(2.25rem, 4cqi, 4.5rem);
+    grid-template-columns: 12rem minmax(0, 44rem) 11rem 14rem;
+    gap: var(--flow-gap);
     align-items: center;
-    padding: 2.25rem 1.5rem;
+    justify-content: center;
+    padding: 2.5rem 1.5rem;
   }
 }
 
@@ -1245,8 +1254,8 @@
   .walle-flow__worker::before,
   .walle-flow__out::before {
     top: 50%;
-    left: -2.25rem;
-    width: 2.25rem;
+    left: calc(-1 * var(--flow-gap, 2.25rem));
+    width: var(--flow-gap, 2.25rem);
     height: 1px;
     background-image: linear-gradient(
       90deg,

@@ -38,7 +38,9 @@ const entries = await Promise.all(
   {entries.map((entry) => {
     if (entry.type === "link") {
       const slug = slugOf(entry.href);
-      const icon = pageIcon(slug);
+      // API operations carry their HTTP method (reference-nav.ts) and show it in the icon's place.
+      const method = entry.attrs?.["data-method"] as string | undefined;
+      const icon = method ? undefined : pageIcon(slug);
       return (
         <li>
           <a
@@ -50,7 +52,13 @@ const entries = await Promise.all(
             href={entry.href}
             {...entry.attrs}
           >
-            <span class="walle-nav__icon" set:html={icon ?? ""} />
+            {method ? (
+              <span class="walle-nav__method" data-method={method}>
+                {method}
+              </span>
+            ) : (
+              <span class="walle-nav__icon" set:html={icon ?? ""} />
+            )}
             <span class="walle-nav__label">{entry.label}</span>
             {entry.badge && (
               <span class="walle-nav__badge">{entry.badge.text}</span>

@@ -1,14 +1,44 @@
 ---
 // The sidebar: on narrow screens, where it is Starlight's mobile popover, the topics come first;
-// then walle's own tree (SidebarTree.astro) in place of the theme's flat lists. The header keeps
-// search, social links and the theme switch at every width, so the mobile footer is not repeated.
+// then walle's own tree (SidebarTree.astro) in place of the theme's flat lists. On the Reference
+// topic the Reference bar under the header switches between its pages, so the sidebar holds only
+// the current page's parts: config sections, CLI commands or API operations.
+
+import type { StarlightRouteData } from "@astrojs/starlight/route-data";
 import Topics from "starlight-sidebar-topics/components/Sidebar.astro";
+import { groupIcon, pageIcon } from "../lib/icons";
+import { nestedEntry } from "../lib/reference-nav";
 import SidebarTree from "./SidebarTree.astro";
 
+type Entry = StarlightRouteData["sidebar"][number];
+
 const { sidebar } = Astro.locals.starlightRoute;
+const topics = Astro.locals.starlightSidebarTopics?.topics ?? [];
+const inReference = topics.some((t) => t.isCurrent && t.label === "Reference");
+
+const base = import.meta.env.BASE_URL.replace(/\/$/u, "");
+const links = (entries: Entry[]): Extract<Entry, { type: "link" }>[] =>
+  entries.flatMap((e) => (e.type === "link" ? [e] : links(e.entries)));
+const current = inReference
+  ? links(sidebar).find((l) => l.isCurrent)
+  : undefined;
+const slug = current?.href.slice(base.length).replace(/^\/|\/$/gu, "") ?? "";
+const scoped = current ? await nestedEntry(current, slug) : undefined;
+const scopedEntries = scoped?.type === "group" ? scoped.entries : undefined;
+const icon = current ? (groupIcon(current.label) ?? pageIcon(slug)) : undefined;
 ---
 
 <div class="walle-sidebar-topics"><Topics /></div>
 <nav aria-label="Docs" class="walle-sidebar">
-  <SidebarTree entries={sidebar} />
+  {scopedEntries && current ? (
+    <>
+      <p class="walle-sidebar__scope">
+        <span class="walle-nav__icon" set:html={icon ?? ""} />
+        {current.label}
+      </p>
+      <SidebarTree depth={1} entries={scopedEntries} />
+    </>
+  ) : (
+    <SidebarTree entries={sidebar} />
+  )}
 </nav>

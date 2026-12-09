@@ -839,3 +839,212 @@
   font-family: var(--sl-font-mono);
   font-size: 0.71875rem;
 }
+
+/* starlight-theme-black sizes every element of the page content at 15px (base.css, "paragraph
+   styles"). walle's own components (.not-content) size their text themselves, so their children
+   inherit instead. Zero specificity: any rule of ours that sets a size still wins. */
+:where(.sl-markdown-content .not-content *) {
+  font-size: inherit;
+}
+
+/* ---------- Reference bar (second header row on the reference pages) ---------- */
+
+.walle-header-stack {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.walle-header-stack > .walle-header {
+  flex: 1;
+}
+
+/* the Reference topic's pages: a 6rem header of two rows, the sidebar and contents below it */
+:root:has(.walle-header-stack.has-subbar) {
+  --sl-nav-height: 6rem;
+}
+
+.page > .header:has(.has-subbar) {
+  padding-block: 0;
+}
+
+.has-subbar > .walle-header {
+  flex: none;
+  height: 3.5rem;
+}
+
+.has-subbar .walle-tabs {
+  margin-block: 0;
+}
+
+.walle-subbar {
+  display: flex;
+  flex: none;
+  gap: 0.25rem;
+  align-items: center;
+  height: 2.5rem;
+  padding-inline: 1rem;
+  margin-inline: -1rem;
+  overflow-x: auto;
+  border-top: 1px solid var(--border);
+}
+
+.walle-subbar__label {
+  margin-inline-end: 0.75rem;
+  font-family: var(--sl-font-mono);
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.walle-subbar a {
+  display: inline-flex;
+  gap: 0.4375rem;
+  align-items: center;
+  padding: 0.25rem 0.625rem;
+  font-size: 0.8125rem;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+  text-decoration: none;
+  border-radius: calc(var(--radius) - 2px);
+}
+
+.walle-subbar a:hover {
+  color: var(--foreground);
+  background-color: var(--walle-hover);
+}
+
+.walle-subbar a[aria-current] {
+  font-weight: 500;
+  color: var(--foreground);
+  background-color: var(--walle-active);
+}
+
+.walle-subbar a:focus-visible {
+  outline-offset: -2px;
+}
+
+.walle-subbar__icon {
+  display: inline-flex;
+  width: 0.9375rem;
+  height: 0.9375rem;
+}
+
+.walle-subbar__icon svg {
+  width: 100%;
+  height: 100%;
+  stroke-width: 1.75;
+}
+
+.walle-subbar a[aria-current] .walle-subbar__icon {
+  color: var(--walle-accent);
+}
+
+@media (max-width: 40rem) {
+  .walle-subbar__label {
+    display: none;
+  }
+}
+
+/* the bar's rule spans the header's full width, past its side padding */
+
+@media (min-width: 64rem) {
+  .walle-subbar {
+    padding-inline: 1.5rem;
+    margin-inline: -1.5rem;
+  }
+}
+
+@media (max-width: 49.99rem) {
+  [data-has-sidebar] .walle-subbar {
+    margin-inline-end: calc(-1.5rem - var(--sl-menu-button-size));
+  }
+}
+
+/* the phone menu button stays in the top row */
+:root:has(.walle-header-stack.has-subbar) .sl-menu-button {
+  top: calc((3.5rem - var(--sl-menu-button-size)) / 2);
+}
+
+/* ---------- scoped sidebar (Reference pages) ---------- */
+
+.walle-sidebar__scope {
+  display: flex;
+  gap: 0.625rem;
+  align-items: center;
+  min-height: 2.75rem;
+  padding: 0 0.625rem;
+  margin: 0 0 0.25rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--foreground);
+  border-bottom: 1px solid var(--border);
+}
+
+.walle-sidebar__scope .walle-nav__icon {
+  color: var(--walle-accent);
+}
+
+.walle-sidebar__scope + .walle-nav {
+  padding-top: 0.25rem;
+}
+
+/* its folds (config sections, CLI commands, API tags) read as code, children under a guide */
+.walle-sidebar__scope + .walle-nav > li > .walle-nav__group > summary {
+  font-family: var(--sl-font-mono);
+  font-size: 0.71875rem;
+}
+
+.walle-sidebar__scope + .walle-nav > li > .walle-nav__group > .walle-nav {
+  padding-inline-start: 0.5rem;
+  margin-inline-start: 0.875rem;
+  border-inline-start: 1px solid var(--border);
+}
+
+/* an API operation's method, as a chip in the icon's place */
+.walle-nav__method {
+  --walle-method: var(--muted-foreground);
+  flex: none;
+  width: 2.75rem;
+  padding: 0.0625rem 0;
+  font-family: var(--sl-font-mono);
+  font-size: 0.625rem;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--walle-method);
+  text-align: center;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  background-color: color-mix(in oklab, var(--walle-method) 10%, transparent);
+  border: 1px solid color-mix(in oklab, var(--walle-method) 35%, var(--border));
+  border-radius: 4px;
+}
+
+.walle-nav__method[data-method="get"] {
+  --walle-method: var(--walle-accent);
+}
+
+.walle-nav__method[data-method="post"] {
+  --walle-method: var(--walle-ok);
+}
+
+.walle-nav__method:is([data-method="put"], [data-method="patch"]) {
+  --walle-method: var(--walle-warn);
+}
+
+.walle-nav__method[data-method="delete"] {
+  --walle-method: var(--walle-bad);
+}
+
+/* scoped trees: no empty icon slots, so folds and links line up */
+.walle-sidebar__scope + .walle-nav .walle-nav__icon:empty {
+  display: none;
+}
+
+.walle-sidebar__scope
+  + .walle-nav
+  .walle-nav__link--anchor
+  .walle-nav__icon:empty {
+  margin: 0;
+}

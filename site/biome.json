@@ -31,7 +31,8 @@
       "includes": [
         "src/styles/walle.css",
         "src/styles/landing.css",
-        "src/styles/docs.css"
+        "src/styles/docs.css",
+        "src/styles/scalar.css"
       ],
       "linter": { "rules": { "style": { "noDescendingSpecificity": "off" } } }
     }
