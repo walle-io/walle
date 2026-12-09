@@ -1,4 +1,4 @@
-# DIAGNOSTIC ONLY - DO NOT MERGE. Branch diag/kafka-setup-hang-do-not-merge replaces the real CI
+# DIAGNOSTIC ONLY - DO NOT MERGE. Run 2: validates the fix (JVM broker image) on the runners.
 # with a soak that hunts the kafka-native startup hang seen in run 48264046988 (the image's
 # `kafka.Kafka setup` step blocking for 60+ s on GitHub runners) and captures where it blocks.
 name: ci
@@ -83,6 +83,7 @@ jobs:
         run: |
           echo "=== watcher"; cat /tmp/diag/watcher.out || true
           for f in /tmp/diag/hang-*.txt; do [ -e "$f" ] || continue; echo "=== $f"; cat "$f"; done
+          echo "=== segfaults"; grep -rl "Segfault detected" /tmp/diag || echo none
           echo "=== testkit retries"; cat /tmp/diag/testkit-retries.log 2>/dev/null || echo none
           for f in /tmp/diag/e2e-*.log /tmp/diag/sink-*.log; do
             [ -e "$f" ] || continue

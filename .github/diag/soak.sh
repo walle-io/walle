@@ -37,7 +37,7 @@ one() {
     -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,BROKER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
     -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
     -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 -e KAFKA_NUM_PARTITIONS=4 \
-    apache/kafka-native:4.3.2 bash -c "$sup" >/dev/null
+    "${SOAK_IMAGE:-apache/kafka:4.3.2}" bash -c "$sup" >/dev/null
   started() { docker logs "$name" 2>&1 | grep -c "Kafka Server started"; }
   waitn() { local i; for i in $(seq 900); do [ "$(started)" -ge "$1" ] && return 0; sleep 0.1; done; return 1; }
   waitn 1 || { echo "port $port: first start did not finish in 90 s"; docker logs --tail 20 "$name"; }

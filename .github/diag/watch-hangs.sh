@@ -8,13 +8,13 @@ mkdir -p "$out"
 declare -A seen
 while true; do
   echo "$(date -u +%T) load=$(cut -d' ' -f1-3 /proc/loadavg) cpu=[$(head -1 /proc/pressure/cpu)] io=[$(head -1 /proc/pressure/io)] mem=[$(head -1 /proc/pressure/memory)]" >> "$out/pressure.log"
-  for p in $(pgrep -f 'kafka.Kafka setup|/etc/kafka/docker/run'); do
+  for p in $(pgrep -f 'kafka.Kafka setup|KafkaDockerWrapper setup|/etc/kafka/docker/run'); do
     age=$(ps -o etimes= -p "$p" 2>/dev/null | tr -d ' ')
     [ -n "$age" ] && [ "$age" -ge 10 ] || continue
     args=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)
     # A long-lived `run` is normal: it execs the broker. Only `setup`, or a `run` that has not
     # exec'd yet (still bash), counts.
-    case "$args" in *"kafka.Kafka setup"*|"bash /etc/kafka/docker/run"*) ;; *) continue ;; esac
+    case "$args" in *"kafka.Kafka setup"*|*"KafkaDockerWrapper setup"*|"bash /etc/kafka/docker/run"*) ;; *) continue ;; esac
     [ -n "${seen[$p]}" ] && continue
     seen[$p]=1
     f="$out/hang-$p-$(date -u +%H%M%S).txt"
