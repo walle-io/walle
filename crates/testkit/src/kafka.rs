@@ -160,6 +160,18 @@ impl KafkaContainer {
                         "walle-testkit: kafka on host port {port} \
                          (attempt {attempt}/{ATTEMPTS}): {reason}"
                     );
+                    // DIAGNOSTIC ONLY (do not merge): keep retried starts' reasons, which libtest
+                    // hides for passing tests.
+                    if let Ok(path) = std::env::var("WALLE_TESTKIT_DIAG_FILE") {
+                        use std::io::Write as _;
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(path)
+                        {
+                            let _ = writeln!(f, "=== kafka start retry, port {port}:\n{reason}\n");
+                        }
+                    }
                     failures.push(format!("port {port}: {reason}"));
                 }
             }

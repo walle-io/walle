@@ -1,8 +1,9 @@
+# DIAGNOSTIC ONLY - DO NOT MERGE. Branch diag/kafka-setup-hang-do-not-merge replaces the real CI
+# with a soak that hunts the kafka-native startup hang seen in run 48264046988 (the image's
+# `kafka.Kafka setup` step blocking for 60+ s on GitHub runners) and captures where it blocks.
 name: ci
 
 on:
-  push:
-    branches: [main]
   pull_request:
 
 permissions:
@@ -10,261 +11,25 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Full debug info makes every test binary large; line tables keep panic backtraces readable
-  # and keep the integration jobs' build output well inside the runner's disk.
+  CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
-  check:
+  diag:
+    name: diag kafka hang (${{ matrix.n }})
     runs-on: ubuntu-latest
-    steps:
-      # clippy plus every test binary of the workspace outgrow the runner's free disk.
-      - name: Free runner disk
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
-            /opt/hostedtoolcache/CodeQL /usr/share/swift
-          df -h /
-      - uses: actions/checkout@v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show
-      - uses: Swatinem/rust-cache@v2
-      - name: fmt
-        run: cargo fmt --all --check
-      - name: clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # The binary without its optional sinks and UI, so feature-gated imports cannot go stale.
-      - name: clippy (no default features)
-        run: cargo clippy -p walle --all-targets --locked --no-default-features -- -D warnings
-      - name: test
-        run: cargo test --workspace --locked
-
-  # The web UI: lint, types, tests, the production build (with its size budget and license check),
-  # an audit of every dependency, then the Rust tests with the real dist embedded and served.
-  ui:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: ui/package.json
-      - name: Install dependencies
-        working-directory: ui
-        run: bun install --frozen-lockfile
-      - name: Generated API client is up to date
-        working-directory: ui
-        run: |
-          bun run gen:api
-          git diff --exit-code -- src/api
-      - name: lint
-        working-directory: ui
-        run: bun run lint
-      - name: typecheck
-        working-directory: ui
-        run: bun run typecheck
-      - name: test
-        working-directory: ui
-        run: bun run test
-      - name: build
-        working-directory: ui
-        run: bun run build
-      - name: audit
-        working-directory: ui
-        run: bun audit --audit-level=high
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show
-      - uses: Swatinem/rust-cache@v2
-      - name: walle-ui tests against the built dist
-        env:
-          WALLE_UI_REQUIRE_DIST: '1'
-        run: cargo test -p walle-ui --locked
-
-  # The heavier UI check: Playwright (with axe and a CSP-violation guard) against a real walle
-  # built with the UI, Postgres 17, and Dex, in three auth modes. Then the OIDC Docker test.
-  ui-e2e:
-    needs: ui
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: ui/package.json
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show
-      - uses: Swatinem/rust-cache@v2
-      - name: Install dependencies
-        working-directory: ui
-        run: bun install --frozen-lockfile
-      - name: Install Chromium
-        working-directory: ui
-        run: bun --bun x playwright install --with-deps chromium
-      - name: Pull Postgres and Dex
-        run: |
-          docker pull postgres:17
-          docker pull "$(grep -Eo 'ghcr\.io/dexidp/dex:[^"[:space:]]+@sha256:[0-9a-f]{64}' crates/testkit/src/dex.rs)"
-      - name: Playwright
-        env:
-          CI: '1'
-        run: deploy/ui-e2e.sh
-      - name: OIDC against Dex
-        run: cargo test -p walle-api --locked dex -- --ignored
-      - name: Upload traces
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ui-e2e-results
-          path: ui/test-results
-          if-no-files-found: ignore
-
-  # The docs site (site/): lint, script tests, config schema, README coverage, the build on the bun
-  # runtime with node off PATH, internal links, the Kubernetes examples and the changelog config.
-  docs:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          # The release banner reads tags; the README coverage check reads a53b8cd.
-          fetch-depth: 0
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: site/package.json
-      - name: Install dependencies
-        working-directory: site
-        run: bun install --frozen-lockfile
-      - name: lint
-        working-directory: site
-        run: bun run lint
-      - name: Script tests
-        working-directory: site
-        run: bun test scripts
-      - name: Config schema accepts the shipped configs
-        working-directory: site
-        run: bun run validate:schema
-      - name: README coverage
-        working-directory: site
-        run: bun scripts/readme-coverage.ts
-      - name: Every docs build runs on bun
-        run: site/scripts/no-node-build.sh
-      # Astro rejects the runner's node (D1); with node off PATH a build that fell back to it fails.
-      - name: build (no node on PATH)
-        working-directory: site
-        run: |
-          bare="$(dirname "$(command -v bun)"):/usr/bin:/bin"
-          if env PATH="$bare" sh -c 'command -v node'; then
-            echo "::error::node is still on the stripped PATH"
-            exit 1
-          fi
-          env PATH="$bare" bun --bun run build
-      # Internal links of the built site, served under /walle/ as on Pages (Review Focus 2).
-      # External links are checked weekly by docs-links.yml, never on PRs (D10).
-      - name: Internal links
-        uses: lycheeverse/lychee-action@v2
-        with:
-          lycheeVersion: v0.24.2
-          args: >-
-            --no-progress --offline --index-files index.html
-            --root-dir ${{ github.workspace }}/site/dist
-            --remap '^(file://.*/site/dist)/walle(/|$) ${1}/'
-            'site/dist/**/*.html'
-      - name: Kubernetes examples
-        run: >-
-          docker run --rm -v "$PWD/site/examples/k8s:/m:ro"
-          ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e
-          -strict -summary /m
-      # Freshness is not checked (D9): unreleased entries would fail every PR.
-      - name: Changelog config parses
-        run: >-
-          docker run --rm -v "$PWD:/app" -w /app
-          orhunp/git-cliff:2.14.2@sha256:1e696a381a1b0366bb6ccbb6bd4e50e73473fda88eab3a757b95e0d0d66c9531
-          --unreleased --output /dev/null
-
-  # The Helm chart (deploy/helm/walle): helm lint --strict on Helm 3.8 and 4.x, helm-unittest,
-  # kubeconform over every ci/*-values.yaml, the values reference drift check and the chart version.
-  # All of it is deploy/helm/check.sh (`just helm-check`), with every tool from a pinned image. This
-  # job's name is a candidate required check (H11).
-  helm:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-      - name: Helm chart checks
-        run: deploy/helm/check.sh
-
-  # gitleaks over the commits this event adds, with .gitleaks.toml. The full history is scanned
-  # weekly by secrets.yml. Run from the pinned image, never gitleaks-action, which needs a paid
-  # license for organization accounts. `just secrets` uses the same image; keep both in step. This
-  # job's name is the required check (D18).
-  secrets:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      GITLEAKS_IMAGE: zricethezav/gitleaks:v8.28.0@sha256:cdbb7c955abce02001a9f6c9f602fb195b7fadc1e812065883f695d1eeaba854
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: gitleaks
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
-          BEFORE: ${{ github.event.before }}
-          SHA: ${{ github.sha }}
-        run: |
-          if [ "$EVENT_NAME" = pull_request ]; then
-            range="origin/${BASE_REF}..HEAD"
-          elif git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-            range="${BEFORE}..${SHA}"
-          else
-            # A new branch (before is all zeros) or a force-push that dropped the old tip.
-            range="-1 ${SHA}"
-          fi
-          echo "scanning: $range"
-          docker run --rm -v "$PWD:/repo:ro" \
-            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
-            "$GITLEAKS_IMAGE" git /repo --log-opts="$range" --redact --config /repo/.gitleaks.toml
-
-  msrv:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install MSRV toolchain
-        run: rustup toolchain install 1.95 --profile minimal
-      - uses: Swatinem/rust-cache@v2
-      - name: check
-        run: cargo +1.95 check --workspace --locked
-
-  # The --ignored suite, split in two groups per Postgres version. In one job it reached 39–45 min
-  # by plan 13a (the walle binary's e2e and chaos tests alone vary 9–20 min between runs). Each
-  # group runs ~12–28 min of tests; the walle group is the longer one.
-  integration-tests:
-    name: integration tests (${{ matrix.pg }}, ${{ matrix.group }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:
-        pg: [15, 16, 17, 18, 19]
-        group: [walle, crates]
-        include:
-          # The walle binary: e2e, chaos, failover and CLI tests.
-          - group: walle
-            packages: -p walle
-          # Every other crate: the log, the source, the sinks, the API.
-          - group: crates
-            packages: --workspace --exclude walle
+        n: [1, 2, 3, 4, 5, 6]
     env:
-      WALLE_TEST_PG: ${{ matrix.pg }}
+      WALLE_TEST_PG: 18
+      WALLE_TESTKIT_DIAG_FILE: /tmp/diag/testkit-retries.log
     steps:
-      # The build output plus the Postgres and Kafka containers' data outgrow the runner's free
-      # disk; drop preinstalled toolchains walle never uses.
       - name: Free runner disk
         run: |
-          df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
             /opt/hostedtoolcache/CodeQL /usr/share/swift
           df -h /
@@ -272,47 +37,62 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show
       - uses: Swatinem/rust-cache@v2
-      - name: Pull postgres:${{ matrix.pg }}
-        run: docker pull postgres:${{ matrix.pg }}
-      # The SASL test broker runs the JVM image; see walle_testkit::kafka.
-      - name: Pull Kafka images
-        run: docker pull apache/kafka-native:4.3.2 && docker pull apache/kafka:4.3.2
-      - name: Pull NATS image
-        run: docker pull nats:2.15.3-alpine
-      - name: Pull moto image
-        run: docker pull motoserver/moto:5.2.7
-      - name: Pull Valkey image
-        run: docker pull valkey/valkey:9.2.1-alpine
-      - name: integration tests
-        run: cargo test ${{ matrix.packages }} --locked -- --ignored
-      - name: Disk usage
+      - name: Pull images
+        run: |
+          for i in postgres:18 apache/kafka-native:4.3.2 apache/kafka:4.3.2 nats:2.15.3-alpine \
+            motoserver/moto:5.2.7 valkey/valkey:9.2.1-alpine; do docker pull -q "$i"; done
+      - name: Install gdb
+        run: sudo apt-get install -y -qq gdb >/dev/null
+      - name: Host facts
+        run: |
+          uname -a; nproc; free -m; docker info --format '{{.ServerVersion}} {{.LoggingDriver}} {{.CgroupVersion}}'
+          cat /proc/sys/kernel/yama/ptrace_scope || true
+      - name: Start hang watcher
+        run: |
+          mkdir -p /tmp/diag
+          nohup bash .github/diag/watch-hangs.sh /tmp/diag > /tmp/diag/watcher.out 2>&1 &
+      - name: Build tests
+        run: |
+          cargo test -p walle --test e2e --locked --no-run
+          cargo test -p walle-sink-kafka --test kafka --locked --no-run
+      - name: Start restart soak
+        run: nohup bash .github/diag/soak.sh /tmp/diag 3 120 > /tmp/diag/soak.out 2>&1 &
+      - name: e2e suite x3
+        continue-on-error: true
+        run: |
+          for i in 1 2 3; do
+            cargo test -p walle --test e2e --locked -- --ignored > /tmp/diag/e2e-$i.log 2>&1
+            echo "e2e run $i exit $?"
+            grep -E "^test .* FAILED|^test result|never answered|not answering" /tmp/diag/e2e-$i.log || true
+          done
+      - name: kafka sink suite x3
+        continue-on-error: true
+        run: |
+          for i in 1 2 3; do
+            cargo test -p walle-sink-kafka --test kafka --locked -- --ignored > /tmp/diag/sink-$i.log 2>&1
+            echo "sink run $i exit $?"
+            grep -E "^test .* FAILED|^test result|never answered|not answering" /tmp/diag/sink-$i.log || true
+          done
+      - name: Wait for soak
+        continue-on-error: true
+        run: |
+          for _ in $(seq 120); do pgrep -f diag/soak.sh >/dev/null || break; sleep 10; done
+          cat /tmp/diag/soak.out
+      - name: Evidence
         if: always()
-        run: df -h /
-
-  # The required checks `integration (15)` … `integration (19)` of the main ruleset: green only when
-  # every group of every version passed (a matrix job's result covers all of its jobs).
-  integration:
-    needs: integration-tests
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    strategy:
-      # Every version reports its own result: one failed gate must not cancel the others.
-      fail-fast: false
-      matrix:
-        pg: [15, 16, 17, 18, 19]
-    steps:
-      - name: Every integration group passed
-        env:
-          RESULT: ${{ needs.integration-tests.result }}
         run: |
-          echo "integration tests: $RESULT"
-          test "$RESULT" = success
-
-  deny:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
+          echo "=== watcher"; cat /tmp/diag/watcher.out || true
+          for f in /tmp/diag/hang-*.txt; do [ -e "$f" ] || continue; echo "=== $f"; cat "$f"; done
+          echo "=== testkit retries"; cat /tmp/diag/testkit-retries.log 2>/dev/null || echo none
+          for f in /tmp/diag/e2e-*.log /tmp/diag/sink-*.log; do
+            [ -e "$f" ] || continue
+            grep -q "never answered\|not answering" "$f" && { echo "=== $f"; sed -n '/never answered\|not answering/,/^--- stdout/p' "$f"; }
+          done
+          echo "=== pressure (max io/cpu some avg10 lines)"; sort -t= -k5 /tmp/diag/pressure.log | tail -5 || true
+          sudo dmesg | tail -60 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          command: check advisories licenses sources
+          name: diag-${{ matrix.n }}
+          path: /tmp/diag
+          retention-days: 7
