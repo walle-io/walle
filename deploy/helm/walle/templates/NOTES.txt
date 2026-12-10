@@ -28,6 +28,14 @@ Reach the management API and the web UI:
 then open http://127.0.0.1:{{ .Values.service.port }}.
 {{- end }}
 
+{{- if .Values.sqlite.enabled }}
+
+The system DB is the SQLite file {{ include "walle.sqliteUrl" . }} on the PersistentVolumeClaim {{ include "walle.sqliteClaim" . }}; walle run applies its migrations itself. Back up that volume before an upgrade. helm uninstall keeps the PersistentVolumeClaim, and a reinstall with the same release name and namespace adopts it; kubectl --namespace {{ .Release.Namespace }} delete pvc {{ include "walle.sqliteClaim" . }} discards the system DB. See the log:
+
+  kubectl --namespace {{ .Release.Namespace }} exec deploy/{{ include "walle.fullname" . }} -- walle log status
+{{- else }}
+
 See the cluster's processes and leases:
 
   kubectl --namespace {{ .Release.Namespace }} exec deploy/{{ include "walle.fullname" . }}{{ if eq .Values.mode "distributed" }}{{ if include "walle.apiPods" . }}-api{{ else }}-reader{{ end }}{{ end }} -- walle cluster status
+{{- end }}

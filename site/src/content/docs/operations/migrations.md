@@ -9,6 +9,10 @@ walle keeps its state in the system DB under two migration sets: its own (schema
 etl's state store (schema `etl`). Migrations are forward-only and each runs in one transaction.
 Nothing ever migrates a source.
 
+A SQLite system DB has one set, `walle`, which holds etl's state too, and uses its data-file lock
+instead of heartbeats and the advisory lock: see
+[Single-container mode](/walle/deployment/single-container/#migrations-and-upgrades).
+
 ## Modes
 
 [`system_db_migrations`](/walle/reference/configuration/#system_db_migrations) picks when they run:
@@ -72,3 +76,21 @@ migrate --require-stopped`. See
 An older walle refuses a system DB that a newer one migrated, and names the versions (it will not
 run on a schema it does not know). Roll forward, or restore the backup from step 3 and start the
 old version.
+
+Restore only if no walle has run on the source since the backup. The source's replication slot is
+not part of the backup: a walle that ran after it acknowledged changes to the slot, which then
+moved past them, so the restored system DB misses those changes for good. It also hands out log
+offsets that were already used, so an `exactly_once` sink's stored position is ahead of the
+restored log. This holds on both backends.
+
+- If the new version (or any walle) has already run, roll forward instead, with a fixed config or
+  a newer version.
+- If a restore is unavoidable, re-copy the affected tables with a
+  [backfill](/walle/operations/backfills/) and give every `exactly_once` pipeline a new sink
+  position (Kafka `transactions.group_prefix` and `transactions.transactional_id_prefix`, NATS
+  `transactions.offsets_prefix`). A pipeline whose sink offset is past the restored log's end
+  refuses to start with `the sink has committed offset {K} but walle's log ends at {end} …`.
+
+The single-container page explains this in more detail:
+[Restoring](/walle/deployment/single-container/#restoring) and
+[A sink offset ahead of the log](/walle/deployment/single-container/#a-sink-offset-ahead-of-the-log).

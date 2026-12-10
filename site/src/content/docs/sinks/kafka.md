@@ -317,6 +317,15 @@ which side is right:
 
 Check the topic first (read it with `read_committed` and compare) before picking.
 
+#### "the sink's position belongs to another log"
+
+_`the sink has committed offset {K} but walle's log ends at {end} (walle has committed {W}): the
+sink's position belongs to another log (a new or restored system DB) …`._ At start _K_ is past the
+end of walle's log, so the group's offset was stored against another log: a new system DB or one
+restored from a backup. walle refuses before it delivers or commits anything. Change
+`transactions.group_prefix` and `transactions.transactional_id_prefix`, then start again. See
+[A sink offset ahead of the log](/walle/deployment/single-container/#a-sink-offset-ahead-of-the-log).
+
 #### "a parked redelivery is pending"
 
 _`a parked redelivery with seq {r} is pending but the sink is at seq {S}`._ The partition's

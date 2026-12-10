@@ -28,15 +28,16 @@ not merged into it. Takes (dict "root" $ "role" "<single|reader|worker|api>").
 
 {{/*
 The container `env` and `envFrom` lists shared by the pods and the migration Job: log settings,
-extraEnv, the Secret (existing or chart-created) and extraEnvFrom (decision H4). Fails without any
-secret source, since system_db must come from one.
+extraEnv, WALLE_SYSTEM_DB with sqlite.enabled, the Secret (existing or chart-created) and
+extraEnvFrom (decision H4). Fails without any secret source, since system_db must come from one,
+unless sqlite.enabled sets it.
 */}}
 {{- define "walle.env" -}}
 {{- $v := .Values }}
 {{- if and $v.secrets.existingSecret $v.secrets.create }}
 {{- fail "set either secrets.existingSecret or secrets.create, not both" }}
 {{- end }}
-{{- if not (or $v.secrets.existingSecret $v.secrets.create $v.extraEnv $v.extraEnvFrom) }}
+{{- if not (or $v.secrets.existingSecret $v.secrets.create $v.extraEnv $v.extraEnvFrom $v.sqlite.enabled) }}
 {{- fail "no secret source: neither secrets.existingSecret, secrets.create, extraEnv nor extraEnvFrom is set, and config.system_db must come from one" }}
 {{- end }}
 env:
@@ -46,6 +47,11 @@ env:
     value: {{ $v.logLevel | quote }}
   {{- with $v.extraEnv }}
   {{- toYaml . | nindent 2 }}
+  {{- end }}
+  {{- if $v.sqlite.enabled }}
+  {{- /* After extraEnv, and env wins over envFrom: the volume's file is the system DB. */}}
+  - name: WALLE_SYSTEM_DB
+    value: {{ include "walle.sqliteUrl" . | quote }}
   {{- end }}
 {{- $secret := include "walle.secretName" . }}
 {{- if or $secret $v.extraEnvFrom }}
@@ -137,8 +143,14 @@ spec:
   imagePullSecrets:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+  {{- $podSecurity := deepCopy $root.Values.podSecurityContext }}
+  {{- if and $root.Values.sqlite.enabled (not (hasKey $podSecurity "fsGroup")) }}
+  {{- /* The volume's files belong to the pod's group, so the non-root user can write a fresh volume. */}}
+  {{- $_ := set $podSecurity "fsGroup" ($podSecurity.runAsGroup | default 65532) }}
+  {{- $_ := set $podSecurity "fsGroupChangePolicy" "OnRootMismatch" }}
+  {{- end }}
   securityContext:
-    {{- toYaml $root.Values.podSecurityContext | nindent 4 }}
+    {{- toYaml $podSecurity | nindent 4 }}
   terminationGracePeriodSeconds: {{ include "walle.terminationGracePeriodSeconds" $root }}
   {{- with $v.priorityClassName }}
   priorityClassName: {{ . }}
@@ -211,6 +223,10 @@ spec:
         - name: config
           mountPath: /etc/walle
           readOnly: true
+        {{- if $root.Values.sqlite.enabled }}
+        - name: sqlite
+          mountPath: {{ include "walle.sqliteDir" $root }}
+        {{- end }}
         {{- with $v.extraVolumeMounts }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -218,6 +234,11 @@ spec:
     - name: config
       configMap:
         name: {{ include "walle.fullname" $root }}
+    {{- if $root.Values.sqlite.enabled }}
+    - name: sqlite
+      persistentVolumeClaim:
+        claimName: {{ include "walle.sqliteClaim" $root }}
+    {{- end }}
     {{- with $v.extraVolumes }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

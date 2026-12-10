@@ -211,3 +211,61 @@ async fn check_reports_namespace_mismatch_and_unconsumed_namespaces() {
     );
     assert!(!out.contains("source src: pipelines"), "{out}");
 }
+
+/// `walle check --connect` on a SQLite system DB (no sources, so no Docker): the file is
+/// reported, a missing one is not created, and the migrations and the log are read.
+#[tokio::test]
+async fn check_connect_on_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("walle.db");
+    let yaml = format!("system_db: \"sqlite://{}\"\n", db.display());
+
+    let (ok, out) = check(&yaml).await;
+    assert!(ok, "{out}");
+    assert!(out.contains("system_db: connect:"), "{out}");
+    assert!(
+        out.contains("warn  system_db: migrations: walle: ")
+            && out.contains("applied at the next start"),
+        "{out}"
+    );
+    assert!(!db.exists(), "check created the file");
+
+    let (ok, out) = check(&format!("{yaml}system_db_migrations: verify\n")).await;
+    assert!(!ok, "{out}");
+    assert!(out.contains("run `walle migrate`"), "{out}");
+
+    let url = walle_log_sqlite::SqliteUrl { path: db.clone() };
+    let sqlite = walle_log_sqlite::SqliteDb::open(
+        &url,
+        walle_log_sqlite::OpenOptions {
+            create: true,
+            readers: 1,
+        },
+    )
+    .await
+    .unwrap();
+    walle_log_sqlite::migrations::apply(&sqlite).await.unwrap();
+    sqlite.writer().close().await;
+    sqlite.reader().close().await;
+    let (ok, out) = check(&yaml).await;
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("ok    system_db: migrations: walle: up to date"),
+        "{out}"
+    );
+    // The log never started: nothing is created by the check.
+    let sqlite = walle_log_sqlite::SqliteDb::open(
+        &url,
+        walle_log_sqlite::OpenOptions {
+            create: false,
+            readers: 1,
+        },
+    )
+    .await
+    .unwrap();
+    let metas: i64 = sqlx::query_scalar("SELECT count(*) FROM log_meta")
+        .fetch_one(sqlite.reader())
+        .await
+        .unwrap();
+    assert_eq!(metas, 0);
+}

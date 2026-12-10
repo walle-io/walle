@@ -19,7 +19,7 @@ use walle_source_postgres::backfill_testing::{
     ChunkError, ChunkRead, ChunkRequest, ChunkScope, KeyRequest, connect, group_key_with, key_for,
     read_chunk,
 };
-use walle_source_postgres::{PostgresSource, PostgresSourceConfig};
+use walle_source_postgres::{PostgresSource, PostgresSourceConfig, StateStoreConfig};
 use walle_testkit::pg::PgContainer;
 
 const PARTITIONS: u32 = 4;
@@ -112,7 +112,7 @@ async fn streamed_changes(
             source_id: SourceId::from("src"),
             connection_url: src.to_owned(),
             publication: "pub".into(),
-            system_db_url: sys.to_owned(),
+            state_store: StateStoreConfig::Postgres(sys.to_owned()),
             pipeline_id: "src".into(),
             batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
             max_in_flight: PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,

@@ -1,0 +1,287 @@
+suite: sqlite (single-container mode)
+templates:
+  - templates/pvc-sqlite.yaml
+  - templates/deployment-single.yaml
+  - templates/configmap.yaml
+  - templates/migrate-job.yaml
+  - templates/migrate-hook-config.yaml
+  - templates/NOTES.txt
+release:
+  name: walle
+set:
+  sqlite.enabled: true
+  secrets.existingSecret: walle
+tests:
+  - it: no PVC, volume or variable while sqlite is off
+    set:
+      sqlite.enabled: false
+      config.system_db: ${WALLE_SYSTEM_DB}
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/pvc-sqlite.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WALLE_SYSTEM_DB
+          any: true
+        template: templates/deployment-single.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: sqlite
+          any: true
+        template: templates/deployment-single.yaml
+
+  - it: renders a ReadWriteOnce PVC of the default size
+    template: templates/pvc-sqlite.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: PersistentVolumeClaim
+      - equal:
+          path: metadata.name
+          value: walle-sqlite
+      - equal:
+          path: spec.accessModes
+          value: [ReadWriteOnce]
+      - equal:
+          path: spec.resources.requests.storage
+          value: 1Gi
+      - notExists:
+          path: spec.storageClassName
+      - equal:
+          path: metadata.annotations["helm.sh/resource-policy"]
+          value: keep
+
+  - it: the PVC takes the size and storage class
+    template: templates/pvc-sqlite.yaml
+    set:
+      sqlite.persistence.size: 20Gi
+      sqlite.persistence.storageClass: fast-ssd
+    asserts:
+      - equal:
+          path: spec.resources.requests.storage
+          value: 20Gi
+      - equal:
+          path: spec.storageClassName
+          value: fast-ssd
+      - equal:
+          path: spec.accessModes
+          value: [ReadWriteOnce]
+
+  # A rolling update would start a second pod on the ReadWriteOnce volume, which crashloops on the
+  # data-file lock: the single Deployment must stay one replica, replaced with Recreate.
+  - it: one replica with Recreate
+    template: templates/deployment-single.yaml
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+      - notExists:
+          path: spec.strategy.rollingUpdate
+
+  - it: still one replica with Recreate when rollingUpdate values are set
+    template: templates/deployment-single.yaml
+    set:
+      rollingUpdate.maxSurge: 2
+      rollingUpdate.maxUnavailable: 1
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+      - notExists:
+          path: spec.strategy.rollingUpdate
+
+  - it: suspend still scales to zero
+    template: templates/deployment-single.yaml
+    set:
+      suspend: true
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 0
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+
+  - it: mounts the claim at /var/lib/walle and points WALLE_SYSTEM_DB at it
+    template: templates/deployment-single.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: sqlite
+            mountPath: /var/lib/walle
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: sqlite
+            persistentVolumeClaim:
+              claimName: walle-sqlite
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WALLE_SYSTEM_DB
+            value: sqlite:///var/lib/walle/walle.db
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WALLE_SYSTEM_DB_MIGRATIONS
+          any: true
+
+  - it: the volume is group-writable by the pod's group
+    template: templates/deployment-single.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.fsGroup
+          value: 65532
+      - equal:
+          path: spec.template.spec.securityContext.fsGroupChangePolicy
+          value: OnRootMismatch
+      - equal:
+          path: spec.template.spec.securityContext.runAsUser
+          value: 65532
+
+  - it: a podSecurityContext fsGroup is kept
+    template: templates/deployment-single.yaml
+    set:
+      podSecurityContext.fsGroup: 2000
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.fsGroup
+          value: 2000
+
+  - it: an existing claim is mounted and no PVC is rendered
+    set:
+      sqlite.persistence.existingClaim: walle-data
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/pvc-sqlite.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: sqlite
+            persistentVolumeClaim:
+              claimName: walle-data
+        template: templates/deployment-single.yaml
+
+  - it: fails in distributed mode
+    template: templates/pvc-sqlite.yaml
+    set:
+      mode: distributed
+    asserts:
+      - failedTemplate:
+          errorMessage: "sqlite.enabled needs mode: single"
+
+  - it: fails in distributed mode with an existing claim too
+    template: templates/pvc-sqlite.yaml
+    set:
+      mode: distributed
+      sqlite.persistence.existingClaim: walle-data
+    asserts:
+      - failedTemplate:
+          errorMessage: "sqlite.enabled needs mode: single"
+
+  - it: fails with the hook strategy
+    template: templates/pvc-sqlite.yaml
+    set:
+      migrations.strategy: hook
+    asserts:
+      - failedTemplate:
+          errorMessage: "sqlite.enabled needs migrations.strategy auto (walle run migrates the SQLite file under its lock)"
+
+  - it: fails with the initContainer strategy
+    template: templates/pvc-sqlite.yaml
+    set:
+      migrations.strategy: initContainer
+    asserts:
+      - failedTemplate:
+          errorMessage: "sqlite.enabled needs migrations.strategy auto (walle run migrates the SQLite file under its lock)"
+
+  - it: renders no migration hook Job or init container with the default strategy
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/migrate-job.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/migrate-hook-config.yaml
+      - notExists:
+          path: spec.template.spec.initContainers
+        template: templates/deployment-single.yaml
+
+  - it: renders no migration hook Job or init container, with auto set explicitly too
+    set:
+      migrations.strategy: auto
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/migrate-job.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/migrate-hook-config.yaml
+      - notExists:
+          path: spec.template.spec.initContainers
+        template: templates/deployment-single.yaml
+
+  - it: system_db defaults to the variable the chart sets
+    template: templates/configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["walle.yaml"]
+          pattern: '(?m)^system_db: \$\{WALLE_SYSTEM_DB\}$'
+
+  - it: system_db may name the variable or the file itself
+    template: templates/configmap.yaml
+    set:
+      config.system_db: sqlite:///var/lib/walle/walle.db
+    asserts:
+      - matchRegex:
+          path: data["walle.yaml"]
+          pattern: '(?m)^system_db: sqlite:///var/lib/walle/walle.db$'
+
+  - it: a system_db other than the chart's fails
+    template: templates/deployment-single.yaml
+    set:
+      config.system_db: postgres://walle@db/walle
+    asserts:
+      - failedTemplate:
+          errorPattern: 'config.system_db .* conflicts with sqlite.enabled'
+
+  - it: needs no secret source
+    template: templates/deployment-single.yaml
+    set:
+      secrets.existingSecret: ""
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].envFrom
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WALLE_SYSTEM_DB
+            value: sqlite:///var/lib/walle/walle.db
+
+  - it: notes point at walle log status, not cluster status
+    template: templates/NOTES.txt
+    asserts:
+      - matchRegex:
+          path: raw
+          pattern: "helm uninstall keeps the PersistentVolumeClaim"
+      - matchRegex:
+          path: raw
+          pattern: "delete pvc walle-sqlite discards the system DB"
+      - matchRegex:
+          path: raw
+          pattern: "-- walle log status"
+      - notMatchRegex:
+          path: raw
+          pattern: "cluster status"

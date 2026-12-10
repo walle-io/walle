@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/testkit", "crates/log-sql", "crates/telemetry", "crates/transform", "crates/worker", "crates/sinks/stdout", "crates/sinks/webhook", "crates/sinks/kafka", "crates/sinks/nats", "crates/sinks/aws", "crates/sinks/redis", "crates/sources/postgres", "crates/api", "crates/ui", "crates/bin/walle", "bench"]
+members = ["crates/core", "crates/testkit", "crates/log-sql", "crates/log-sqlite", "crates/telemetry", "crates/transform", "crates/worker", "crates/sinks/stdout", "crates/sinks/webhook", "crates/sinks/kafka", "crates/sinks/nats", "crates/sinks/aws", "crates/sinks/redis", "crates/sources/postgres", "crates/api", "crates/ui", "crates/bin/walle", "bench"]
 
 [workspace.package]
 version = "0.0.1"
@@ -14,6 +14,7 @@ walle-core = { path = "crates/core" }
 walle-testkit = { path = "crates/testkit" }
 walle-sink-stdout = { path = "crates/sinks/stdout" }
 walle-log-sql = { path = "crates/log-sql" }
+walle-log-sqlite = { path = "crates/log-sqlite" }
 walle-sink-webhook = { path = "crates/sinks/webhook" }
 walle-sink-kafka = { path = "crates/sinks/kafka" }
 walle-sink-nats = { path = "crates/sinks/nats" }
@@ -83,6 +84,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde-saphyr = "2.2.0"
 serde_json = "1.0.154"
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "migrate", "json", "macros"] }
+tempfile = "3.27.0"
 testcontainers = "0.28.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "signal", "time"] }

@@ -59,6 +59,8 @@ uuid = { workspace = true, features = ["std"] }
 walle-api.workspace = true
 walle-core.workspace = true
 walle-log-sql.workspace = true
+# The SQLite system DB (single-container mode): `system_db: sqlite:…`.
+walle-log-sqlite.workspace = true
 walle-sink-aws = { workspace = true, optional = true }
 walle-sink-kafka = { workspace = true, optional = true }
 walle-sink-nats = { workspace = true, optional = true }
@@ -79,6 +81,7 @@ walle-sink-kafka = { workspace = true, features = ["testing"] }
 walle-sink-nats = { workspace = true, features = ["testing"] }
 walle-sink-redis = { workspace = true, features = ["testing"] }
 walle-log-sql = { workspace = true, features = ["testing"] }
+tempfile.workspace = true
 walle-telemetry = { workspace = true, features = ["testing"] }
 walle-testkit = { workspace = true, features = ["pg", "kafka", "nats", "moto", "redis"] }
 wiremock.workspace = true

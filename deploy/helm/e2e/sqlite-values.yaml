@@ -1,0 +1,26 @@
+# e2e.sh, phase "sqlite": single-container mode. The system DB is a SQLite file on the chart's
+# ReadWriteOnce PersistentVolumeClaim (kind's default storage class), migrated by walle run itself
+# under its data-file lock (migrations.strategy stays auto); config.system_db is left out, so the
+# chart sets it to ${WALLE_SYSTEM_DB}, which it points at the file. Only the source URL comes from
+# the chart-created Secret (development only).
+mode: single
+sqlite:
+  enabled: true
+secrets:
+  create: true
+  env:
+    WALLE_SOURCE_DB: postgres://walle_replicator:walle@postgres:5432/app
+config:
+  sources:
+    - id: main
+      kind: postgres
+      connection: ${WALLE_SOURCE_DB}
+      publication: walle_pub
+  pipelines:
+    - id: orders-to-hook
+      source: main
+      sink:
+        kind: webhook
+        delivery: at_least_once
+        config:
+          url: http://webhook-receiver:8080/hook

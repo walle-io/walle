@@ -10,11 +10,12 @@ use walle_api::ops::dlq::{self as ops, OpError, Target};
 use walle_core::parking::{
     ParkError, Parked, ParkedFilter, ParkedId, ParkedStatus, ParkingStore, Tombstone,
 };
-use walle_log_sql::PgParking;
 
 pub use walle_api::ops::dlq::PipelineInfo;
 
 use crate::config::{Config, ExhaustedConfig};
+use crate::run::RunError;
+use crate::system::{PoolRole, Purpose, SystemDb};
 
 /// `walle dlq <action> --pipeline <id>`, as parsed: `--pipeline` may follow the action, which clap
 /// only allows for a global argument, and a global argument cannot be required, so it is checked
@@ -139,6 +140,8 @@ pub enum DlqError {
     #[error(transparent)]
     Park(#[from] ParkError),
     #[error(transparent)]
+    System(#[from] RunError),
+    #[error(transparent)]
     Op(#[from] OpError),
     #[error("cannot write output: {0}")]
     Io(#[from] std::io::Error),
@@ -152,13 +155,16 @@ pub async fn connect_and_run_dlq(
     cmd: DlqCommand,
     out: &mut dyn Write,
 ) -> Result<(), DlqError> {
-    let store = PgParking::connect(&config.system_db).await?;
+    let store = SystemDb::connect(config, Purpose::Cli)
+        .await?
+        .parking(PoolRole::Api)
+        .await?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|d| i64::try_from(d.as_micros()).ok())
         .unwrap_or_default();
-    run_dlq(&store, &pipeline_infos(config), cmd, now, out).await
+    run_dlq(store.as_ref(), &pipeline_infos(config), cmd, now, out).await
 }
 
 /// Run `cmd` against `store`. `now` is unix microseconds.

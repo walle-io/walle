@@ -1,0 +1,23 @@
+# Single-container mode: the system DB in SQLite on a PersistentVolumeClaim of a named storage class.
+mode: single
+sqlite:
+  enabled: true
+  persistence:
+    size: 5Gi
+    storageClass: local-ssd
+secrets:
+  existingSecret: walle
+config:
+  sources:
+    - id: main
+      kind: postgres
+      connection: ${WALLE_SOURCE_DB}
+      publication: walle_pub
+  pipelines:
+    - id: orders-to-hook
+      source: main
+      sink:
+        kind: webhook
+        delivery: at_least_once
+        config:
+          url: http://webhook-receiver:8080/hook

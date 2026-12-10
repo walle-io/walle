@@ -221,7 +221,7 @@ async fn replay_after_poison_keeps_chunk_order() {
             source_id: SourceId::from("src"),
             connection_url: src.clone(),
             publication: "pub".into(),
-            system_db_url: sys.clone(),
+            state_store: crate::StateStoreConfig::Postgres(sys.clone()),
             pipeline_id: "src".into(),
             batch_max_fill_ms: 5,
             max_in_flight: 1,

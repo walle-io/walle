@@ -20,7 +20,9 @@ use walle_core::schema::SchemaRegistry;
 use walle_core::source::Source;
 use walle_core::{Change, Op, Row, SourceId, Value};
 use walle_log_sql::{PgLog, PgSchemaRegistry};
-use walle_source_postgres::{PostgresSource, PostgresSourceConfig, SlotStats, slot_stats};
+use walle_source_postgres::{
+    PostgresSource, PostgresSourceConfig, SlotStats, StateStoreConfig, slot_stats,
+};
 use walle_testkit::pg::PgContainer;
 
 const PARTITIONS: u32 = 4;
@@ -113,7 +115,7 @@ async fn streams_insert_update_delete() {
             source_id: SourceId::from("src"),
             connection_url: src.clone(),
             publication: "pub".into(),
-            system_db_url: sys.clone(),
+            state_store: StateStoreConfig::Postgres(sys.clone()),
             pipeline_id: "src".into(),
             batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
             max_in_flight: PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,
@@ -263,7 +265,7 @@ async fn changes_carry_registered_schema_version() {
             source_id: SourceId::from("src"),
             connection_url: src.clone(),
             publication: "pub".into(),
-            system_db_url: sys.clone(),
+            state_store: StateStoreConfig::Postgres(sys.clone()),
             pipeline_id: "src".into(),
             batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
             max_in_flight: PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,
@@ -416,7 +418,7 @@ async fn slot_stats_reports_lag_and_status() {
             source_id: SourceId::from("src"),
             connection_url: src.clone(),
             publication: "pub".into(),
-            system_db_url: sys.clone(),
+            state_store: StateStoreConfig::Postgres(sys.clone()),
             pipeline_id: "src".into(),
             batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
             max_in_flight: PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,
@@ -720,7 +722,7 @@ async fn pipelined_emit_survives_injected_append_failure() {
             source_id: SourceId::from("src"),
             connection_url: src.clone(),
             publication: "pub".into(),
-            system_db_url: sys.clone(),
+            state_store: StateStoreConfig::Postgres(sys.clone()),
             pipeline_id: "src".into(),
             batch_max_fill_ms: 5,
             max_in_flight: 4,
@@ -913,7 +915,7 @@ async fn reader_start_fences_backfill_writer() {
             source_id: SourceId::from("src"),
             connection_url: src.clone(),
             publication: "pub".into(),
-            system_db_url: sys.clone(),
+            state_store: StateStoreConfig::Postgres(sys.clone()),
             pipeline_id: "src".into(),
             batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
             max_in_flight: PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,

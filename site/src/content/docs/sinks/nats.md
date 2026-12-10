@@ -175,6 +175,12 @@ committed offset with a warning. The writes between the last NATS commit and wal
 most one batch) can then be stored twice, the same fallback as Kafka's offsets retention. Every
 write refreshes the marker, so only a partition idle for longer than `max_age` is exposed.
 
+A marker whose `next` is past the end of walle's log was stored against another log (a new
+system DB or one restored from a backup): the partition refuses to start with `the sink has
+committed offset {K} but walle's log ends at {end} …` before it sends anything. Change
+`transactions.offsets_prefix`, then start again. See
+[A sink offset ahead of the log](/walle/deployment/single-container/#a-sink-offset-ahead-of-the-log).
+
 ## Streams
 
 - Each sink logs one line per subject pattern on first use (the template with each placeholder

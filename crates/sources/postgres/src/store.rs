@@ -1,5 +1,5 @@
-//! etl's store for walle: table state and replication progress in the system DB, table schemas
-//! in memory.
+//! etl's store for walle: table state and replication progress in the system DB (Postgres or
+//! SQLite, see [`crate::state_store`]), table schemas in memory.
 //!
 //! walle seeds every table schema on every start (see [`crate::seed`]), and nothing else writes
 //! one (no table sync, no DDL event trigger), so the schemas need no persistence. Keeping them in

@@ -72,6 +72,13 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     if cli.command.is_some() {
         init_logging(&cli.log, cli.log_format, true, None, config.log_masker())?;
     }
+    // A SQLite system DB has no cluster: say so rather than check its migrations.
+    if matches!(cli.command, Some(Command::Cluster(_)))
+        && let Err(e) = cluster_cmd::refuse_sqlite(&config)
+    {
+        tracing::error!(error = %e, "cluster command failed");
+        return Err(e.into());
+    }
     // Their stores would migrate on connect: only `walle migrate` and a start with `auto` write
     // the system DB's schemas, so these refuse a system DB that is not current.
     if matches!(
@@ -199,6 +206,9 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         config.log_masker(),
     )?;
     tracing::info!(?roles, config = %cli.config.display(), "starting walle");
+    if let Some(warning) = config.ignored_sqlite_settings() {
+        tracing::warn!("{warning}");
+    }
 
     let shutdown = CancellationToken::new();
     let readiness = Readiness::new();

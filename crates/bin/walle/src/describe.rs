@@ -18,11 +18,12 @@ use walle_core::Op;
 
 use crate::config::{
     BacklogConfig, BacklogOverride, Config, DiscardConfig, ExhaustedConfig, OnFailureConfig,
-    PipelineConfig, RetentionConfig, SystemDbMigrations,
+    PipelineConfig, RetentionConfig, SystemBackend, SystemDbMigrations,
 };
 use crate::redact::{passwords, redact_url};
 use crate::registry::default_sink_registry;
 use crate::run::build_transform;
+use crate::system::{Purpose, SystemDb};
 
 /// Ops a pipeline passes when `ops` is omitted.
 const DEFAULT_OPS: [Op; 6] = [
@@ -387,6 +388,9 @@ const NAMESPACES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 /// system DB that cannot be read leaves them unset, with a warning: the sources were described.
 async fn add_namespaces(config: &Config, description: &mut Description) {
     let read = async {
+        if let SystemBackend::Sqlite(url) = config.system_backend() {
+            return sqlite_namespaces(config, &url.path).await;
+        }
         let mut conn = sqlx::PgConnection::connect(&config.system_db).await?;
         let exists: bool =
             sqlx::query_scalar("SELECT to_regclass('walle.log_namespaces') IS NOT NULL")
@@ -432,6 +436,40 @@ async fn add_namespaces(config: &Config, description: &mut Description) {
             physical,
         });
     }
+}
+
+/// The namespaces of a SQLite system DB at `path` (read only): none while the file or its log
+/// table does not exist.
+async fn sqlite_namespaces(
+    config: &Config,
+    path: &std::path::Path,
+) -> Result<Vec<(String, i32, i32)>, sqlx::Error> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let SystemDb::Sqlite { db, .. } = SystemDb::connect(config, Purpose::Cli)
+        .await
+        .map_err(|e| sqlx::Error::Configuration(e.to_string().into()))?
+    else {
+        unreachable!("a sqlite: system_db opens a SQLite system DB");
+    };
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = \
+         'log_namespaces')",
+    )
+    .fetch_one(db.reader())
+    .await?;
+    let rows = match exists {
+        false => Vec::new(),
+        true => {
+            sqlx::query_as("SELECT namespace, base, partitions FROM log_namespaces")
+                .fetch_all(db.reader())
+                .await?
+        }
+    };
+    db.writer().close().await;
+    db.reader().close().await;
+    Ok(rows)
 }
 
 /// The part of a compile error that names the field, never more than the first line.

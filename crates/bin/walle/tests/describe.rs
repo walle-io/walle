@@ -116,3 +116,55 @@ async fn describe_prints_each_sources_namespace() {
     let value: serde_json::Value = serde_json::from_str(&describe(false, true).await).unwrap();
     assert!(value["sources"][0].get("namespace").is_none(), "{value}");
 }
+
+/// [`describe_prints_each_sources_namespace`] with a SQLite system DB (the source is Postgres).
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn describe_prints_each_sources_namespace_on_sqlite() {
+    use walle_core::log::LogNamespaces as _;
+    let pg = PgContainer::start().await;
+    pg.create_db("src").await;
+    let src = pg.url("src");
+    let mut conn = PgConnection::connect(&src).await.expect("connect");
+    sqlx::raw_sql("create table a(id int primary key); create publication pub for table a;")
+        .execute(&mut conn)
+        .await
+        .expect("setup");
+    let dir = tempfile::tempdir().unwrap();
+    let url = walle_log_sqlite::SqliteUrl {
+        path: dir.path().join("walle.db"),
+    };
+    let options = walle_log_sqlite::OpenOptions {
+        create: true,
+        readers: 1,
+    };
+    let sqlite = walle_log_sqlite::SqliteDb::open(&url, options)
+        .await
+        .unwrap();
+    walle_log_sqlite::migrations::apply(&sqlite).await.unwrap();
+    let log = walle_log_sqlite::SqliteLog::open(sqlite, 16).await.unwrap();
+    log.open(&"main".into()).await.expect("open main");
+    let yaml = format!(
+        "system_db: \"sqlite://{}\"\n\
+         sources:\n  - {{ id: main, kind: postgres, connection: '{src}', publication: pub }}\n  \
+         - {{ id: later, kind: postgres, connection: '{src}', publication: pub }}\n\
+         pipelines:\n  - {{ id: p1, source: main, sink: {{ kind: stdout }} }}\n",
+        url.path.display()
+    );
+    let path = dir.path().join("walle.yaml");
+    std::fs::write(&path, yaml).unwrap();
+    let config = Config::load(&path).unwrap();
+    let mut out = Vec::new();
+    run_describe(&config, true, true, &mut out)
+        .await
+        .expect("describe");
+    let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        value["sources"][0]["namespace"],
+        serde_json::json!({ "id": "main", "physical": [16, 31] })
+    );
+    assert_eq!(
+        value["sources"][1]["namespace"],
+        serde_json::json!({ "id": "later", "physical": null })
+    );
+}

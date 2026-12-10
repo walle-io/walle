@@ -73,6 +73,26 @@ migrations:
 # -- Scale every Deployment to 0 replicas (the upgrade procedure for pending migrations).
 suspend: false
 
+# Single-container mode: the system DB in a SQLite file instead of Postgres.
+sqlite:
+  # -- Keep the system DB in a SQLite file on a volume mounted at `/var/lib/walle`
+  # (`WALLE_SYSTEM_DB=sqlite:///var/lib/walle/walle.db`; `config.system_db` defaults to `${WALLE_SYSTEM_DB}`).
+  # Needs `mode: single` (one replica, `Recreate`) and `migrations.strategy` `auto` or empty: `walle run`
+  # migrates the file under its data-file lock.
+  enabled: false
+  # SQLite in WAL mode needs local or block storage: a network filesystem (NFS, SMB, some CSI
+  # drivers) does not give it the locking and shared memory it relies on, and is not safe.
+  # The chart's PVC is kept on `helm uninstall` (helm.sh/resource-policy: keep), and a reinstall
+  # with the same release name and namespace adopts it; `kubectl delete pvc <fullname>-sqlite`
+  # discards the system DB.
+  persistence:
+    # -- Size of the ReadWriteOnce PersistentVolumeClaim the chart creates. `helm uninstall` keeps that claim and a reinstall with the same release name and namespace adopts it; `kubectl delete pvc <fullname>-sqlite` discards the system DB.
+    size: 1Gi
+    # -- Its storage class; empty means the cluster default. SQLite WAL needs local or block storage: it is not safe on network filesystems (NFS, SMB, some CSI drivers).
+    storageClass: ""
+    # -- An existing PersistentVolumeClaim to mount instead (the chart then creates none). SQLite WAL needs local or block storage: it is not safe on network filesystems (NFS, SMB, some CSI drivers).
+    existingClaim: ""
+
 serviceAccount:
   # -- Create a ServiceAccount (its token is never mounted).
   create: true

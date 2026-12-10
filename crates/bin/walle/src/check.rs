@@ -9,16 +9,17 @@ use std::path::Path;
 use walle_core::migrations::MigrationStatus;
 use walle_core::preflight::{Finding, Severity};
 use walle_core::retention::{
-    BacklogDiscard, LimitKind, LogRetention, LogUsage, evaluate_backlogs, evaluate_unconsumed,
+    BacklogDiscard, LimitKind, LogUsage, evaluate_backlogs, evaluate_unconsumed,
 };
 use walle_core::sink::SinkCheck;
 use walle_source_postgres::preflight::{SourceTarget, check_source};
 
-use crate::config::{Config, SystemDbMigrations};
+use crate::config::{Config, SystemBackend, SystemDbMigrations};
 use crate::migrate::{pending_list, status_all};
 use crate::redact::passwords;
 use crate::registry::default_sink_registry;
 use crate::run::{ROUTE_SPLITS_KEYS, build_sink, build_transform};
+use crate::system::{PoolRole, Purpose, SystemDb};
 
 const SYSTEM_DB: &str = "system_db";
 /// Upper bound for one pipeline's sink check (connect and lookups).
@@ -194,9 +195,19 @@ fn scrub_leaves(mut message: String, leaves: &[String]) -> String {
 /// The system DB (with its migrations), then every source.
 async fn connected_findings(config: &Config) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let system = walle_log_sql::preflight::check_system_db(&config.system_db).await;
-    let reachable = !system.failed_to_connect();
-    findings.extend(system.findings.iter().cloned());
+    let (reachable, system_identifier) = match config.system_backend() {
+        SystemBackend::Postgres => {
+            let system = walle_log_sql::preflight::check_system_db(&config.system_db).await;
+            findings.extend(system.findings.iter().cloned());
+            (!system.failed_to_connect(), system.system_identifier)
+        }
+        SystemBackend::Sqlite(url) => {
+            let finding = sqlite_file_finding(&url.path);
+            let reachable = finding.severity != Severity::Fail;
+            findings.push(finding);
+            (reachable, None)
+        }
+    };
     if reachable {
         let finding =
             |severity, message: String| Finding::new(SYSTEM_DB, "migrations", severity, message);
@@ -236,7 +247,7 @@ async fn connected_findings(config: &Config) -> Vec<Finding> {
         })
         .await;
         findings.extend(report.findings);
-        if let (Some(ours), Some(theirs)) = (&report.system_identifier, &system.system_identifier)
+        if let (Some(ours), Some(theirs)) = (&report.system_identifier, &system_identifier)
             && ours == theirs
         {
             findings.push(Finding::new(
@@ -250,6 +261,28 @@ async fn connected_findings(config: &Config) -> Vec<Finding> {
     }
     findings.extend(sink_findings(config).await);
     findings
+}
+
+/// The `connect` finding of a SQLite system DB: its file, which a missing one is not (the first
+/// start or `walle migrate` creates it). Only looks at the path.
+fn sqlite_file_finding(path: &Path) -> Finding {
+    let finding = |severity, message: String| Finding::new(SYSTEM_DB, "connect", severity, message);
+    let shown = path.display();
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => finding(Severity::Ok, format!("SQLite file {shown}")),
+        Ok(_) => finding(
+            Severity::Fail,
+            format!("{shown} is not a file; point system_db at a SQLite file"),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => finding(
+            Severity::Ok,
+            format!(
+                "SQLite file {shown} does not exist yet; the first start (system_db_migrations: \
+                 auto) or `walle migrate` creates it"
+            ),
+        ),
+        Err(e) => finding(Severity::Fail, format!("cannot read {shown}: {e}")),
+    }
 }
 
 /// Each pipeline's connected sink check, for the kinds that have one (`SinkFactory::check`),
@@ -339,32 +372,30 @@ const LOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 async fn log_findings(config: &Config) -> Vec<Finding> {
     let finding = |severity, message: String| Finding::new("log", "backlog", severity, message);
     let read = async {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&config.system_db)
+        let system = SystemDb::connect(config, Purpose::Cli)
             .await
             .map_err(|e| e.to_string())?;
-        let started: Option<i32> = sqlx::query_scalar("SELECT partitions FROM walle.log_meta")
-            .fetch_optional(&pool)
+        if !system
+            .log_started(PoolRole::Api)
             .await
-            .map_err(|e| e.to_string())?;
-        if started.is_none() {
-            pool.close().await;
+            .map_err(|e| e.to_string())?
+        {
+            system.close().await;
             return Ok(None);
         }
         // The pipelines of every running instance's config, and of this one.
-        let instances = walle_log_sql::PgInstances::from_pool(pool)
+        let instances = system
+            .instances(PoolRole::Api)
             .await
             .map_err(|e| e.to_string())?;
-        let listing = walle_core::instances::InstanceRegistry::list(&instances)
-            .await
-            .map_err(|e| e.to_string())?;
+        let listing = instances.list().await.map_err(|e| e.to_string())?;
         let configured = walle_api::ops::log::configured_pipelines(
             &listing,
             &config.pipelines.iter().map(|p| p.id.clone()).collect(),
         );
         // The log exists and the migrations are current, so connecting changes nothing.
-        let log = walle_log_sql::PgLog::connect(&config.system_db, config.log.partitions)
+        let log = system
+            .retention(PoolRole::Api)
             .await
             .map_err(|e| e.to_string())?;
         let usage = log.usage().await.map_err(|e| e.to_string())?;
@@ -394,6 +425,10 @@ const CLUSTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Fail (this config could not start beside it); in `distributed`, items no member has held for
 /// two `lease_ttl`s are a Warn. Only reads.
 async fn cluster_findings(config: &Config) -> Vec<Finding> {
+    // A SQLite system DB runs one `single` process and has no cluster tables.
+    if matches!(config.system_backend(), SystemBackend::Sqlite(_)) {
+        return Vec::new();
+    }
     let read = async {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)

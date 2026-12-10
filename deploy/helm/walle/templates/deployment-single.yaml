@@ -1,6 +1,9 @@
+{{- include "walle.sqliteChecks" . }}
 {{- if eq .Values.mode "single" }}
 # One walle process with every role. One replica, replaced and never overlapped (Recreate): two
-# processes for the same source must not run at the same time.
+# processes for the same source must not run at the same time. With sqlite.enabled the pod also
+# mounts the ReadWriteOnce volume holding the system DB, whose data-file lock a second pod would
+# fail on: rollingUpdate never applies here.
 {{- $values := include "walle.roleValues" (dict "root" . "role" "single") | fromYaml }}
 apiVersion: apps/v1
 kind: Deployment

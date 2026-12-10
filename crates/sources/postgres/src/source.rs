@@ -37,6 +37,8 @@ use crate::backfill::reconcile::Reconciler;
 use crate::backfill::throttle::LogBacklog;
 use crate::destination::{IdleRecovery, InFlight, Recorder, StreamSchemas, WalleDestination};
 use crate::seed;
+use crate::sqlite_store::SqliteStateStore;
+use crate::state_store::{StateStoreConfig, WalleStore};
 use crate::store::SeededStore;
 
 #[derive(Debug, Clone)]
@@ -46,7 +48,7 @@ pub struct PostgresSourceConfig {
     pub connection_url: String,
     pub publication: String,
     /// walle's own database; etl's state store lives here.
-    pub system_db_url: String,
+    pub state_store: StateStoreConfig,
     /// etl pipeline id, which names the replication slot; stable per source.
     pub pipeline_id: String,
     /// Longest a partially filled batch waits before it is written.
@@ -249,7 +251,11 @@ impl PostgresSource {
             id: c.pipeline_id.clone(),
             publication_name: c.publication.clone(),
             pg_connection: pg_connection(&c.connection_url)?,
-            store_pg_connection: Some(pg_connection(&c.system_db_url)?),
+            store_pg_connection: match &c.state_store {
+                StateStoreConfig::Postgres(url) => Some(pg_connection(url)?),
+                // etl reads this only to build its Postgres store.
+                StateStoreConfig::Sqlite(_) => None,
+            },
             replication_slot: Default::default(),
             batch: BatchConfig {
                 max_fill_ms: c.batch_max_fill_ms,
@@ -817,10 +823,17 @@ impl PostgresSource {
     async fn seed(
         &self,
         config: &PipelineConfig,
-    ) -> Result<(SeededStore<PostgresStore>, seed::Seeded), SourceError> {
-        let store = PostgresStore::new(config.id.clone(), config.store_pg_connection().clone())
-            .await
-            .map_err(etl_failure)?;
+    ) -> Result<(SeededStore<WalleStore>, seed::Seeded), SourceError> {
+        let store = match &self.config.state_store {
+            StateStoreConfig::Postgres(_) => WalleStore::Postgres(
+                PostgresStore::new(config.id.clone(), config.store_pg_connection().clone())
+                    .await
+                    .map_err(etl_failure)?,
+            ),
+            StateStoreConfig::Sqlite(db) => {
+                WalleStore::Sqlite(SqliteStateStore::new(db.clone(), config.id.clone()))
+            }
+        };
         let store = SeededStore::new(store);
         // etl would otherwise read table schemas through helper functions in the source DB.
         let seeded = seed::seed_store(
@@ -845,7 +858,7 @@ impl PostgresSource {
     async fn run_pipeline(
         &self,
         config: PipelineConfig,
-        store: SeededStore<PostgresStore>,
+        store: SeededStore<WalleStore>,
         text_fallback: HashMap<TableId, BTreeSet<String>>,
         run: &RunShared,
         shutdown: &CancellationToken,
@@ -1318,7 +1331,7 @@ mod tests {
             source_id: SourceId::from("src"),
             connection_url: "postgres://u:p@localhost:5432/src".into(),
             publication: "pub".into(),
-            system_db_url: "postgres://u:p@localhost:5432/sys".into(),
+            state_store: StateStoreConfig::Postgres("postgres://u:p@localhost:5432/sys".into()),
             pipeline_id: "src".into(),
             batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
             max_in_flight: PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,
@@ -1580,7 +1593,7 @@ mod tests {
     /// A source whose system DB refuses connections: `run` fails at the first seed.
     fn unreachable() -> PostgresSource {
         source(PostgresSourceConfig {
-            system_db_url: "postgres://u:p@127.0.0.1:1/sys".into(),
+            state_store: StateStoreConfig::Postgres("postgres://u:p@127.0.0.1:1/sys".into()),
             ..config()
         })
     }

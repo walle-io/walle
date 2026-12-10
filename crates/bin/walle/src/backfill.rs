@@ -14,9 +14,10 @@ use walle_core::SourceId;
 use walle_core::backfill::{
     Backfill, BackfillError, BackfillState, BackfillStore, KeySource, RangeState, ThrottleView,
 };
-use walle_log_sql::PgBackfills;
 
 use crate::config::Config;
+use crate::run::RunError;
+use crate::system::{PoolRole, Purpose, SystemDb};
 
 /// `walle backfill <action>`, as parsed.
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
@@ -125,6 +126,8 @@ pub enum BackfillCliError {
     Op(#[from] ops::OpError),
     #[error(transparent)]
     Store(#[from] BackfillError),
+    #[error(transparent)]
+    System(#[from] RunError),
     #[error("cannot write output: {0}")]
     Io(#[from] std::io::Error),
     #[error("cannot encode output: {0}")]
@@ -137,8 +140,11 @@ pub async fn connect_and_run_backfill(
     action: BackfillAction,
     out: &mut dyn Write,
 ) -> Result<(), BackfillCliError> {
-    let store = PgBackfills::connect(&config.system_db).await?;
-    run_backfill(&store, &source_infos(config), action, out).await
+    let store = SystemDb::connect(config, Purpose::Cli)
+        .await?
+        .backfills(PoolRole::Api)
+        .await?;
+    run_backfill(store.as_ref(), &source_infos(config), action, out).await
 }
 
 /// Run `action` against `store`; `sources` are the configured sources.

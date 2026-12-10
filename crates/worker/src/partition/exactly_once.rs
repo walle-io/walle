@@ -6,7 +6,9 @@
 //! - **Start.** Open a session (fencing older ones), read *W* (a group with no committed offset
 //!   joins at the log start, which is then *W*: [`LogStore::join`](walle_core::log::LogStore)),
 //!   and reconcile: `K == W` starts at *K*; `K > W` (a crash after the sink's commit, before
-//!   walle's) starts at *K*; `K < W` stops with [`WorkerError::SinkDiverged`], a joined *W*
+//!   walle's) starts at *K*, unless *K* is past the log's end, which stops with
+//!   [`WorkerError::SinkAheadOfLog`] (the sink's position belongs to another log: a new or
+//!   restored system DB); `K < W` stops with [`WorkerError::SinkDiverged`], a joined *W*
 //!   included; no *K* starts at *W* with `S = 0` (and a warning unless the group just joined).
 //!   Except on a divergence, the start always commits `W :=` the start offset (equal
 //!   is allowed): that records this worker's lease epoch in the log, so the lease check of a
@@ -189,7 +191,9 @@ impl PartitionWorker {
             }
         };
         let sink_absent = sink.is_none();
-        let (committed, walle_behind) = self.reconcile(sink, walle, joined).await?;
+        let Some((committed, walle_behind)) = self.reconcile(sink, walle, joined).await? else {
+            return Ok(None);
+        };
         self.eos = Some(Eos {
             session: Mutex::new(session),
             committed,
@@ -259,13 +263,15 @@ impl PartitionWorker {
     /// offset (recording this worker's lease epoch; `ConsumerFenced` stops: a
     /// newer worker owns the partition). Returns *K*/*S* and whether walle's offset is still
     /// behind *K* (that commit failed transiently; retried before anything else at the next
-    /// tick).
+    /// tick). A *K* above *W* is checked against the log's end first: past it, the sink's
+    /// position belongs to another log and the start stops with [`WorkerError::SinkAheadOfLog`].
+    /// `None` if shutdown fired while reading the end.
     async fn reconcile(
         &mut self,
         sink: Option<SinkCommit>,
         w: Offset,
         joined: bool,
-    ) -> Result<(SinkCommit, bool), WorkerError> {
+    ) -> Result<Option<(SinkCommit, bool)>, WorkerError> {
         let Some(k) = sink else {
             let next = w;
             if !joined {
@@ -283,7 +289,7 @@ impl PartitionWorker {
                 seq: 0,
                 epoch: 0,
             };
-            return Ok((start, self.commit_walle(next).await?));
+            return Ok(Some((start, self.commit_walle(next).await?)));
         };
         // A K below a joined W (the log start) is a divergence too: the sink is behind what the
         // log still holds for this pipeline.
@@ -299,6 +305,21 @@ impl PartitionWorker {
             });
         }
         if k.next > w {
+            // Catching up is only right when the sink's K is an offset of this log. A K past the
+            // log's end was stored against another log (a new or restored system DB): refuse
+            // before committing anything, on either backend.
+            let Some(end) = self.read_end().await? else {
+                return Ok(None);
+            };
+            if k.next > end {
+                return Err(WorkerError::SinkAheadOfLog {
+                    pipeline: self.config.pipeline.clone(),
+                    partition: self.partition,
+                    sink: k.next.0,
+                    walle: w.0,
+                    end: end.0,
+                });
+            }
             tracing::info!(
                 partition = self.partition,
                 sink = k.next.0,
@@ -306,7 +327,29 @@ impl PartitionWorker {
                 "walle's committed offset is behind the sink's, catching up"
             );
         }
-        Ok((k, self.commit_walle(k.next).await?))
+        Ok(Some((k, self.commit_walle(k.next).await?)))
+    }
+
+    /// The partition's log end, retrying backend errors with backoff. `None` if shutdown fired
+    /// first.
+    async fn read_end(&mut self) -> Result<Option<Offset>, WorkerError> {
+        let mut attempt = 0;
+        loop {
+            if self.start_interrupted() {
+                return Ok(None);
+            }
+            self.guard_ok()?;
+            match self.log.end(self.partition).await {
+                Ok(end) => return Ok(Some(end)),
+                Err(LogError::Backend(error)) => {
+                    tracing::warn!(partition = self.partition, %error, "reading the log end failed, retrying");
+                    attempt += 1;
+                    let delay = self.infra_delay(attempt);
+                    self.sleep_between_ticks(delay).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     /// Commit `next` as walle's offset. A transient error is logged and returns `true` (walle is

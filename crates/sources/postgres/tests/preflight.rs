@@ -13,7 +13,9 @@ use walle_core::preflight::{PreflightReport, Severity};
 use walle_core::source::Source;
 use walle_log_sql::{PgLog, PgSchemaRegistry};
 use walle_source_postgres::preflight::{SourceTarget, check_source};
-use walle_source_postgres::{PostgresSource, PostgresSourceConfig, apply_slot_name};
+use walle_source_postgres::{
+    PostgresSource, PostgresSourceConfig, StateStoreConfig, apply_slot_name,
+};
 use walle_testkit::pg::PgContainer;
 
 async fn exec(url: &str, sql: &'static str) {
@@ -238,7 +240,7 @@ async fn active_slot_warns() {
             source_id: SourceId::from("src"),
             connection_url: src.clone(),
             publication: "pub".into(),
-            system_db_url: sys,
+            state_store: StateStoreConfig::Postgres(sys),
             pipeline_id: "src".into(),
             batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
             max_in_flight: PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,

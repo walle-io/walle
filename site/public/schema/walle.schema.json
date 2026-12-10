@@ -2641,7 +2641,7 @@
       "type": "array"
     },
     "system_db": {
-      "description": "walle's own Postgres (a connection URL): etl state and the log.",
+      "description": "walle's system DB: the log, etl state, parking, schemas, backfills, audit, instances,\ncontrols and sessions. Either a Postgres connection URL (`postgres://` or\n`postgresql://`), or `sqlite:` and a file path for single-container mode: one local file,\ncreated with its directory at the first `walle run` or `walle migrate`.\n`sqlite:///var/lib/walle/walle.db` is absolute; `sqlite://walle.db` and `sqlite:walle.db`\nare relative to the working directory. A SQLite system DB takes no query parameters, refuses\n`sqlite::memory:` (not durable) and `cluster.mode: distributed`, and admits one `walle run`\nat a time (a lock on `<file>.lock`).",
       "type": "string"
     },
     "system_db_migrations": {

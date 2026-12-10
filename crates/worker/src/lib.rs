@@ -59,6 +59,7 @@ use walle_telemetry::WorkerMetrics;
 use walle_transform::Transform;
 
 pub use assignment::{Assignment, PartitionStatus};
+pub use partition::IDLE_WAIT;
 pub use policy::{
     Clock, Discard, Exhausted, FailurePolicy, INFRA_RETRY, ParkLimits, RetryPolicy, backoff,
     system_clock,
@@ -145,6 +146,30 @@ pub enum WorkerError {
     /// silently: an operator decides.
     #[error("partition {partition}: sink and walle disagree: {detail}")]
     SinkDiverged { partition: u32, detail: String },
+    /// exactly_once: the sink's committed offset (`sink`) is past the end of walle's log for the
+    /// partition, so it was stored against another log: a new system DB (a move to another
+    /// backend) or one restored from a backup. Resuming at it would skip the entries the new log
+    /// writes below it, so the partition refuses before it delivers or commits anything. There is
+    /// no override: the remedy is a new sink position.
+    ///
+    /// Residual risk: if the new log has already grown past `sink` before the worker starts,
+    /// the check passes and `[walle, sink)` is skipped. Only a log identity recorded in the
+    /// sink's commit would close that; it is not built yet.
+    #[error(
+        "pipeline {pipeline}, partition {partition}: the sink has committed offset {sink} but \
+         walle's log ends at {end} (walle has committed {walle}): the sink's position belongs to \
+         another log (a new or restored system DB), and resuming at it would skip entries; \
+         nothing was delivered. Give the pipeline a new sink position (Kafka: new \
+         `transactions.group_prefix` and `transactions.transactional_id_prefix`; NATS: a new \
+         `transactions.offsets_prefix`), then restart"
+    )]
+    SinkAheadOfLog {
+        pipeline: String,
+        partition: u32,
+        sink: u64,
+        walle: u64,
+        end: u64,
+    },
     /// exactly_once: a newer session of the sink owns the partition.
     #[error("partition {partition}: fenced by a newer sink session: {message}")]
     SinkFenced { partition: u32, message: String },

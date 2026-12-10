@@ -129,7 +129,9 @@ config goes to a ConfigMap mounted at `/etc/walle`, and a change to it rolls the
 
 `mode: single` (the default) renders one Deployment with `--roles=all`, one replica and
 `Recreate`, so two processes never overlap. Migrations are `auto` (the process applies them when it
-starts). This is the layout to start with.
+starts). This is the layout to start with. With `sqlite.enabled` the system DB is a SQLite file on
+a `ReadWriteOnce` volume, so walle needs no Postgres of its own: see
+[Single-container mode](/walle/deployment/single-container/#helm).
 
 `mode: distributed` renders a Deployment per role, with `cluster.mode: distributed` in the config
 (see [Scaling out](/walle/concepts/scaling/)):

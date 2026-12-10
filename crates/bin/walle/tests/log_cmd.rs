@@ -367,3 +367,89 @@ async fn log_status_on_a_never_started_log_writes_nothing() {
     assert_eq!(count("select count(*) from walle.log_meta").await, 0);
     assert_eq!(count("select count(*) from walle.log_heads").await, 0);
 }
+
+/// `walle <args>` on the config at `config`: (exit success, stdout, stderr).
+fn walle(config: &std::path::Path, args: &[&str]) -> (bool, String, String) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_walle"))
+        .arg("--config")
+        .arg(config)
+        .args(args)
+        .output()
+        .expect("run walle");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// `walle migrate` then `walle log status` through the binary on a SQLite system DB: no Docker.
+#[tokio::test]
+async fn log_status_on_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("walle.db");
+    let config = dir.path().join("walle.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "system_db: \"sqlite://{}\"\nlog: {{ partitions: 4 }}\n{}",
+            db.display(),
+            config_text("postgres://u@127.0.0.1:1/src", "")
+                .split_once('\n')
+                .unwrap()
+                .1
+        ),
+    )
+    .unwrap();
+
+    // Not migrated yet: refused, and nothing is created.
+    let (ok, _, stderr) = walle(&config, &["log", "status"]);
+    assert!(!ok);
+    assert!(stderr.contains("run `walle migrate`"), "{stderr}");
+    assert!(!db.exists());
+
+    let (ok, stdout, stderr) = walle(&config, &["migrate"]);
+    assert!(ok, "{stdout}{stderr}");
+    assert!(stdout.starts_with("walle: applied "), "{stdout}");
+
+    // Migrated, but no process ran yet: the log is not created by a read.
+    let (ok, stdout, stderr) = walle(&config, &["log", "status"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("log has not started yet"), "{stdout}");
+    let (ok, stdout, _) = walle(&config, &["log", "status", "--json"]);
+    assert!(ok);
+    assert_eq!(stdout.trim(), r#"{"started":false}"#);
+
+    // A started log with namespace `src`.
+    let url = walle_log_sqlite::SqliteUrl { path: db.clone() };
+    let sqlite = walle_log_sqlite::SqliteDb::open(
+        &url,
+        walle_log_sqlite::OpenOptions {
+            create: false,
+            readers: 1,
+        },
+    )
+    .await
+    .unwrap();
+    let log = walle_log_sqlite::SqliteLog::open(sqlite.clone(), 4)
+        .await
+        .unwrap();
+    log.view(&walle_core::SourceId::from("src")).await.unwrap();
+    sqlite.writer().close().await;
+    sqlite.reader().close().await;
+
+    let (ok, stdout, stderr) = walle(&config, &["log", "status"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("namespace src: 0 entries"), "{stdout}");
+    assert!(stdout.contains("PARTITION"), "{stdout}");
+    let (ok, stdout, stderr) = walle(&config, &["log", "status", "--json"]);
+    assert!(ok, "{stderr}");
+    let status: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let src = status["namespaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ns| ns["id"] == "src")
+        .expect("src listed");
+    assert_eq!(src["partitions"].as_array().unwrap().len(), 4, "{stdout}");
+}

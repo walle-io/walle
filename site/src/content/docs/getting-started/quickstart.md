@@ -92,6 +92,10 @@ The same directory holds variants of the demo:
 
 - `docker-compose.separate-db.yml` moves the system DB to its own Postgres:
   `docker compose -f docker-compose.yml -f docker-compose.separate-db.yml up -d --wait`.
+- `docker-compose.sqlite.yml` keeps the system DB in a SQLite file on a named volume, so walle
+  needs no Postgres of its own (the `postgres` service is then only the source):
+  `docker compose -f docker-compose.yml -f docker-compose.sqlite.yml up -d --wait`. See
+  [Single-container mode](/walle/deployment/single-container/).
 - The `kafka` profile adds a Kafka broker and a [Kafka sink](/walle/sinks/kafka/):
   `WALLE_CONFIG_FILE=walle.kafka.yaml docker compose --profile kafka up -d --wait`.
 - The `nats` profile adds a JetStream server, creates the `CDC` stream (it binds `cdc.>` and the

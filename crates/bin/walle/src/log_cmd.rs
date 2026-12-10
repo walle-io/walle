@@ -7,6 +7,9 @@
 
 use std::io::{BufRead, Write};
 
+use crate::config::Config;
+use crate::run::RunError;
+use crate::system::{PoolRole, Purpose, SystemDb};
 use bytesize::ByteSize;
 use walle_api::catalog::LogSettings;
 use walle_api::dto::{BacklogState, BlockedView, LimitsView, LogStatus};
@@ -14,9 +17,6 @@ use walle_api::ops::log::{live, log_status};
 use walle_core::instances::{InstanceError, InstanceRegistry};
 use walle_core::log::{LogError, SHARED_LABEL};
 use walle_core::retention::{ForgetBy, LogRetention};
-use walle_log_sql::{PgInstances, PgLog};
-
-use crate::config::Config;
 
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct LogArgs {
@@ -65,6 +65,8 @@ pub enum LogCmdError {
     Instances(#[from] InstanceError),
     #[error("cannot reach the system DB: {0}")]
     Connect(#[from] sqlx::Error),
+    #[error(transparent)]
+    System(#[from] RunError),
     #[error("cannot write output: {0}")]
     Io(#[from] std::io::Error),
     #[error("cannot encode output: {0}")]
@@ -97,16 +99,10 @@ pub async fn connect_and_run_log(
 ) -> Result<(), LogCmdError> {
     use std::io::IsTerminal as _;
 
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&config.system_db)
-        .await?;
+    let system = SystemDb::connect(config, Purpose::Cli).await?;
     // A log that never started has no `log_meta` row: opening it would create the log with this
     // config's partition count, so read-only commands stop here.
-    let started: Option<i32> = sqlx::query_scalar("SELECT partitions FROM walle.log_meta")
-        .fetch_optional(&pool)
-        .await?;
-    if started.is_none() {
+    if !system.log_started(PoolRole::Api).await? {
         return match action {
             LogAction::Status { json: true } => {
                 writeln!(out, "{}", serde_json::json!({ "started": false }))?;
@@ -123,14 +119,14 @@ pub async fn connect_and_run_log(
         };
     }
     // The system DB is current (checked by `main`), so neither store applies anything.
-    let log = PgLog::connect(&config.system_db, config.log.partitions).await?;
-    let instances = PgInstances::from_pool(pool).await?;
+    let log = system.retention(PoolRole::Api).await?;
+    let instances = system.instances(PoolRole::Api).await?;
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let interactive = stdin.is_terminal();
     run_log(
-        &log,
-        &instances,
+        log.as_ref(),
+        instances.as_ref(),
         config,
         action,
         &actor(),

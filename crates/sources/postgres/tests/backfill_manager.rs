@@ -13,7 +13,7 @@ use walle_core::source::{Source, SourceError};
 use walle_core::{Change, Op, Origin, SourceId, Value};
 use walle_log_sql::{PgBackfills, PgLog, PgSchemaRegistry};
 use walle_source_postgres::{
-    BackfillConfig, InitialSnapshot, PostgresSource, PostgresSourceConfig,
+    BackfillConfig, InitialSnapshot, PostgresSource, PostgresSourceConfig, StateStoreConfig,
 };
 use walle_testkit::pg::PgContainer;
 
@@ -72,7 +72,7 @@ async fn reader(ddl: &str, config: BackfillConfig) -> Reader {
             source_id: SourceId::from("src"),
             connection_url: src.clone(),
             publication: "pub".into(),
-            system_db_url: sys.clone(),
+            state_store: StateStoreConfig::Postgres(sys.clone()),
             pipeline_id: "src".into(),
             batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
             max_in_flight: PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,
@@ -642,7 +642,7 @@ fn spawn_reader_with(
             source_id: SourceId::from("src"),
             connection_url: src.to_owned(),
             publication: "pub".into(),
-            system_db_url: sys.to_owned(),
+            state_store: StateStoreConfig::Postgres(sys.to_owned()),
             pipeline_id: "src".into(),
             batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
             max_in_flight: PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,

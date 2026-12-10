@@ -9,6 +9,10 @@ This page is generated from the comments in the chart's `values.yaml` by helm-do
 (`just helm-docs`); CI fails when it is out of date. For how the values fit together, see
 [Helm](/walle/deployment/helm/).
 
+`sqlite.enabled` is single-container mode: single mode with the system DB in a SQLite file on a
+ReadWriteOnce PersistentVolumeClaim, so walle needs no Postgres of its own. The volume must be local
+or block storage: SQLite WAL is not safe on network filesystems (NFS, SMB, some CSI drivers).
+
 ## Values
 
 | Key | Type | Default | Description |
@@ -91,6 +95,10 @@ This page is generated from the comments in the chart's `values.yaml` by helm-do
 | serviceAccount.name | string | `""` | Its name; empty means the full name. |
 | shutdownTimeoutSeconds | int | `25` | How long a stop may take, in seconds; rendered as the config's `shutdown_timeout`. |
 | single | object | `{}` | Overrides of the pod defaults for the single Deployment. |
+| sqlite.enabled | bool | `false` | Keep the system DB in a SQLite file on a volume mounted at `/var/lib/walle` (`WALLE_SYSTEM_DB=sqlite:///var/lib/walle/walle.db`; `config.system_db` defaults to `${WALLE_SYSTEM_DB}`). Needs `mode: single` (one replica, `Recreate`) and `migrations.strategy` `auto` or empty: `walle run` migrates the file under its data-file lock. |
+| sqlite.persistence.existingClaim | string | `""` | An existing PersistentVolumeClaim to mount instead (the chart then creates none). SQLite WAL needs local or block storage: it is not safe on network filesystems (NFS, SMB, some CSI drivers). |
+| sqlite.persistence.size | string | `"1Gi"` | Size of the ReadWriteOnce PersistentVolumeClaim the chart creates. `helm uninstall` keeps that claim and a reinstall with the same release name and namespace adopts it; `kubectl delete pvc <fullname>-sqlite` discards the system DB. |
+| sqlite.persistence.storageClass | string | `""` | Its storage class; empty means the cluster default. SQLite WAL needs local or block storage: it is not safe on network filesystems (NFS, SMB, some CSI drivers). |
 | startupProbe | object | `{"enabled":false,"failureThreshold":30,"httpGet":{"path":"/livez","port":"admin"},"periodSeconds":2}` | Startup probe; off by default (the admin listener answers before walle connects). |
 | suspend | bool | `false` | Scale every Deployment to 0 replicas (the upgrade procedure for pending migrations). |
 | terminationGracePeriodSeconds | int | `shutdownTimeoutSeconds + 15` | The pods' grace period in seconds. Must be at least `shutdownTimeoutSeconds + 10`. |

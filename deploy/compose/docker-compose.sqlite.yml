@@ -1,0 +1,14 @@
+# Single-container mode: walle keeps its system DB in a SQLite file on the named volume walle-data,
+# so it needs no Postgres of its own; the postgres service stays only as the demo source.
+#   docker compose -f docker-compose.yml -f docker-compose.sqlite.yml up -d --wait
+# One walle process per file: a second `walle run` on the same volume is refused (data-file lock
+# walle.db.lock). SQLite WAL needs local or block storage, not a network filesystem (NFS, SMB).
+services:
+  walle:
+    environment:
+      WALLE_SYSTEM_DB: sqlite:///var/lib/walle/walle.db
+    volumes:
+      - walle-data:/var/lib/walle
+
+volumes:
+  walle-data:

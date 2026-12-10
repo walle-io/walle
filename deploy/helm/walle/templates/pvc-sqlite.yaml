@@ -1,0 +1,25 @@
+{{- include "walle.sqliteChecks" . }}
+{{- if and .Values.sqlite.enabled (not .Values.sqlite.persistence.existingClaim) }}
+# The system DB of single-container mode: a SQLite file on this ReadWriteOnce volume, mounted at
+# {{ include "walle.sqliteDir" . }} in the single pod. SQLite WAL needs local or block storage, not a
+# network filesystem (NFS, SMB, some CSI drivers). helm uninstall keeps it (the system DB holds the
+# DLQ and log entries the source's slot has already moved past); a reinstall with the same release
+# name and namespace adopts it, and `kubectl delete pvc` discards the system DB.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "walle.sqliteClaim" . }}
+  labels:
+    {{- include "walle.labels" (dict "root" . "component" "single") | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- with .Values.sqlite.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.sqlite.persistence.size | quote }}
+{{- end }}

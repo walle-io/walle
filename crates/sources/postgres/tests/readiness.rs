@@ -14,7 +14,7 @@ use walle_core::health::ReadyFlag;
 use walle_core::log::{LogNamespaces, WriterLease};
 use walle_core::source::{Source, SourceError};
 use walle_log_sql::{PgLog, PgSchemaRegistry};
-use walle_source_postgres::{PostgresSource, PostgresSourceConfig};
+use walle_source_postgres::{PostgresSource, PostgresSourceConfig, StateStoreConfig};
 use walle_testkit::pg::PgContainer;
 
 const PARTITIONS: u32 = 4;
@@ -91,7 +91,7 @@ async fn start_holding(pg: &PgContainer, hold_xid: bool, hold_slot: Option<Durat
             source_id: SourceId::from("src"),
             connection_url: src.clone(),
             publication: "pub".into(),
-            system_db_url: sys,
+            state_store: StateStoreConfig::Postgres(sys),
             pipeline_id: "src".into(),
             batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
             max_in_flight: PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,

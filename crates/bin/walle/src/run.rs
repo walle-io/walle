@@ -11,7 +11,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum as _;
 
-use sqlx::postgres::{PgPool, PgPoolOptions};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -29,19 +28,15 @@ use walle_core::control::{ControlError, PauseGate};
 use walle_core::emit::{AppendGate, Emitter, LogEmitter};
 use walle_core::health::Readiness;
 use walle_core::instances::{InstanceError, InstanceRegistry, STALE_AFTER};
-use walle_core::log::{
-    ConsumerGroup, ConsumerLease, LogError, LogNamespaces, LogStore, WriterLease,
-};
+use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore, WriterLease};
 use walle_core::migrations::MigrationError;
 use walle_core::parking::{ParkError, ParkingStore};
 use walle_core::retention::LogRetention;
 use walle_core::schema::{SchemaError, SchemaRegistry};
 use walle_core::sink::{DeliveryGuarantee, Sink, SinkError, SinkRegistry, TransactionalSink};
 use walle_core::source::{Source, SourceError};
-use walle_log_sql::{
-    ControlWatcher, PgAudit, PgBackfills, PgControls, PgInstances, PgLeases, PgLog, PgLogPools,
-    PgParking, PgSchemaRegistry, PgSessions,
-};
+use walle_log_sql::PgLeases;
+use walle_log_sqlite::DataFileLock;
 use walle_source_postgres::{
     InitialSnapshot, MemoryBackpressure, PostgresSource, PostgresSourceConfig, RetentionBacklog,
     SlotStatsHandle, TakeoverPolicy,
@@ -53,12 +48,13 @@ use walle_transform::Transform;
 use walle_worker::{Assignment, FailurePolicy, PartitionStatus, Worker, WorkerConfig, WorkerError};
 
 use crate::cli::Role;
-use crate::config::{Config, Interpolated, PipelineConfig, SourceConfig};
+use crate::config::{Config, Interpolated, PipelineConfig, SourceConfig, SystemBackend};
 use crate::heartbeat::ClusterProbe;
 use crate::janitor::{JanitorReport, JanitorSettings};
 use crate::reader_ha::{ReaderState, ReaderSupervisor, busy_limit, leased_emitter};
 use crate::registry::sink_registry;
 use crate::sampler::{self, SamplerContext, SlotSamplerContext, SlotTarget};
+use crate::system::{ControlsHandle, PoolRole, Purpose, SessionStores, SystemDb, lazy_pool};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
@@ -111,6 +107,9 @@ pub enum RunError {
     Config(String),
     #[error("{0}")]
     Migrations(MigrationError),
+    /// Opening a SQLite system DB (single-container mode).
+    #[error("{0}")]
+    Sqlite(#[from] walle_log_sqlite::SqliteError),
     /// Another error whose message quoted an interpolated value, with the value masked.
     #[error("{0}")]
     Masked(String),
@@ -140,13 +139,18 @@ impl RunError {
 /// config has a `telemetry` section, and the slot sampler whenever readers run. The caller shuts
 /// `telemetry` down after this returns.
 ///
+/// Every store is in the system DB `config.system_db` names ([`SystemDb`]): Postgres, or a SQLite
+/// file (single-container mode). On SQLite the process takes the file's data-file lock (S6)
+/// before it touches the file (so before the migrations) and holds it until this returns: a
+/// second process on the same file is refused.
+///
 /// Once the system DB is prepared, the process writes its heartbeat to `walle.instances` (with
 /// its readiness, `telemetry`'s counter totals, its readers' slot stats and the pause state its
 /// workers observe) until it stops, whatever its roles.
 ///
 /// Workers pause while their pipeline is paused in `walle.pipeline_controls` (D19): one
-/// [`ControlWatcher`] per process, polling every [`CONTROL_POLL`] besides its `LISTEN`, gives
-/// each worker its pipeline's gate.
+/// controls watcher per process, polling every [`CONTROL_POLL`] (besides its `LISTEN` on
+/// Postgres), gives each worker its pipeline's gate.
 ///
 /// Every reader (`reader:<source id>`) and worker (`worker:<pipeline id>`) is registered in
 /// `readiness` before it starts, and reports into it.
@@ -252,7 +256,6 @@ async fn run_unmasked(
     if roles.contains(&Role::Api) && config.api.is_none() {
         tracing::info!("no api section in the config: the api listener is off");
     }
-    let run_readers = roles.contains(&Role::Reader);
     let run_workers = roles.contains(&Role::Worker);
     // The catalog is built before touching the network, so bad config fails fast; the rest of
     // the API state needs the system DB.
@@ -285,13 +288,60 @@ async fn run_unmasked(
     )
     .map_err(RunError::Config)?;
 
+    // SQLite: one process per data file (S6), checked before the file is touched and held for
+    // the whole run. Declared before every store, so it is dropped after them.
+    let _data_file_lock = match config.system_backend() {
+        SystemBackend::Sqlite(url) => Some(DataFileLock::acquire(&url)?),
+        SystemBackend::Postgres => None,
+    };
     // Refuse a system DB this binary must not run on, and apply or verify its migrations.
     crate::migrate::prepare(&config).await?;
+    // Every store comes from here. Postgres: lazy pools by role, so a role this process does not
+    // run opens nothing.
+    let system = SystemDb::connect(&config, Purpose::Run).await?;
+    let result = run_on(
+        &config,
+        &system,
+        roles,
+        api,
+        api_catalog,
+        sinks,
+        instance,
+        shutdown,
+        telemetry,
+        readiness,
+        hooks,
+    )
+    .await;
+    // SQLite: close the file before the lock is released, so the next process finds it at rest.
+    if system.is_sqlite() {
+        system.close().await;
+    }
+    result
+}
+
+/// [`run_unmasked`] once the system DB is prepared: every role on `system`.
+#[allow(clippy::too_many_arguments)]
+async fn run_on(
+    config: &Config,
+    system: &SystemDb,
+    roles: BTreeSet<Role>,
+    api: Option<ApiBound>,
+    api_catalog: Option<walle_api::catalog::Catalog>,
+    sinks: Vec<(&PipelineConfig, PipelineSink, Arc<Transform>)>,
+    instance: walle_core::instances::Instance,
+    shutdown: CancellationToken,
+    telemetry: &Telemetry,
+    readiness: &Readiness,
+    hooks: RunHooks,
+) -> Result<(), RunError> {
+    let run_readers = roles.contains(&Role::Reader);
+    let run_workers = roles.contains(&Role::Worker);
     // Refuse to run beside a process in the other cluster mode, and register this one in the
     // same transaction so two processes starting together cannot both pass.
     if run_readers || run_workers {
         let ours = config.cluster_mode();
-        let registry = PgInstances::from_pool(lazy_pool(&config, 1, "cluster mode guard")?).await?;
+        let registry = system.mode_guard().await?;
         let admitted = admit_mode(
             ours,
             || async {
@@ -317,13 +367,13 @@ async fn run_unmasked(
         }
     }
     let api_state = match api_catalog {
-        Some(catalog) => Some(api_state(&config, &instance, telemetry, catalog).await?),
+        Some(catalog) => Some(api_state(config, system, &instance, telemetry, catalog).await?),
         None => None,
     };
     // The API lists instances on its own pool; without it, the heartbeat gets one connection.
     let instances: Arc<dyn InstanceRegistry> = match &api_state {
         Some((state, _)) => Arc::clone(&state.instances),
-        None => Arc::new(PgInstances::from_pool(lazy_pool(&config, 1, "heartbeat")?).await?),
+        None => system.instances(PoolRole::Heartbeat).await?,
     };
     let slots = SlotStatsHandle::new();
     let heartbeat = |paused: crate::heartbeat::PausedReader,
@@ -348,7 +398,7 @@ async fn run_unmasked(
     if !run_readers && !run_workers {
         let server = api
             .zip(api_state)
-            .map(|(bound, state)| serve_api(&config, bound, state, shutdown.clone()));
+            .map(|(bound, state)| serve_api(config, bound, state, shutdown.clone()));
         let heartbeat = heartbeat(None, None, None, shutdown.clone());
         readiness.set_started();
         shutdown.cancelled().await;
@@ -357,56 +407,34 @@ async fn run_unmasked(
         return Ok(());
     }
 
-    // Readers and workers get pools of their own, sized from the config. Lazy pools open
-    // connections on first use, so a process running one role never opens the other's.
-    let partitions = config.log.partitions;
-    let reader_pool = lazy_pool(
-        &config,
-        config.system_db_pool.reader_size(partitions),
-        "readers",
-    )?;
-    let worker_pool = lazy_pool(
-        &config,
-        config.system_db_pool.worker_size(partitions),
-        "workers",
-    )?;
-    let pg_log = PgLog::with_pools(
-        &config.system_db,
-        partitions,
-        PgLogPools {
-            append: reader_pool.clone(),
-            read: worker_pool.clone(),
-        },
-    )
-    .await?;
+    // Readers and workers get pools of their own on Postgres, sized from the config. Lazy pools
+    // open connections on first use, so a process running one role never opens the other's.
+    // SQLite: readers and workers share the file's one log, writer and reader pool (S5).
+    let meter = telemetry.meter();
+    let log_metrics = LogMetrics::new(&meter);
+    let process_log = system.process_log(Arc::new(log_metrics.clone())).await?;
     let parking: Option<Arc<dyn ParkingStore>> = if run_workers {
-        Some(Arc::new(PgParking::from_pool(worker_pool.clone()).await?))
+        Some(system.parking(PoolRole::Worker).await?)
     } else {
         None
     };
     // Readers register schemas on the append pool; workers resolve them on the worker pool.
     let reader_schemas: Option<Arc<dyn SchemaRegistry>> = if run_readers {
-        Some(Arc::new(
-            PgSchemaRegistry::from_pool(reader_pool.clone()).await?,
-        ))
+        Some(system.schemas(PoolRole::Reader).await?)
     } else {
         None
     };
     // Every reader runs its source's backfills; their state lives in the same system DB.
     let backfills: Option<Arc<dyn BackfillStore>> = if run_readers {
-        Some(Arc::new(PgBackfills::from_pool(reader_pool.clone()).await?))
+        Some(system.backfills(PoolRole::Reader).await?)
     } else {
         None
     };
     let worker_schemas: Option<Arc<dyn SchemaRegistry>> = if run_workers {
-        Some(Arc::new(
-            PgSchemaRegistry::from_pool(worker_pool.clone()).await?,
-        ))
+        Some(system.schemas(PoolRole::Worker).await?)
     } else {
         None
     };
-    let meter = telemetry.meter();
-    let log_metrics = LogMetrics::new(&meter);
     let source_metrics = SourceMetrics::new(&meter);
     let worker_metrics = WorkerMetrics::new(&meter);
     // Distributed mode only: single mode registers no cluster instruments at all.
@@ -414,14 +442,13 @@ async fn run_unmasked(
         ClusterMode::Single => None,
         ClusterMode::Distributed => Some(ClusterMetrics::new(&meter)),
     };
-    let pg_log = Arc::new(pg_log.with_observer(Arc::new(log_metrics.clone())));
     // One log view per configured source (decision N13): a source's reader appends to its view,
     // and the workers of each pipeline read their source's. Each view is metered and wrapped by
     // the log layer.
     let mut logs: BTreeMap<String, Arc<dyn LogStore>> = BTreeMap::new();
     for source in &config.sources {
         let id = SourceId(source.id.clone());
-        let view = pg_log.open(&id).await?;
+        let view = process_log.namespaces.open(&id).await?;
         let log: Arc<dyn LogStore> =
             Arc::new(MeteredLog::new(view, &source.id, log_metrics.clone()));
         let log = match &hooks.log_layer {
@@ -444,21 +471,24 @@ async fn run_unmasked(
     let epoch = match config.cluster_mode() {
         ClusterMode::Single => {
             // On the pool of a role this process runs, so no other role's pool opens a connection.
-            let pool = if run_readers {
-                &reader_pool
+            let role = if run_readers {
+                PoolRole::Reader
             } else {
-                &worker_pool
+                PoolRole::Worker
             };
-            single_epoch(unix_millis(), walle_log_sql::max_recorded_epoch(pool)).await?
+            single_epoch(unix_millis(), system.max_recorded_epoch(role)).await?
         }
         ClusterMode::Distributed => unix_millis(),
     };
     let stop = shutdown.child_token();
     // Watched only where workers run; the API reads and writes the rows on its own pool.
-    let controls: Option<ControlWatcher> = if run_workers {
+    let controls: Option<ControlsHandle> = if run_workers {
         let pipelines: Vec<String> = config.pipelines.iter().map(|p| p.id.clone()).collect();
-        let store = PgControls::from_pool(lazy_pool(&config, 1, "pipeline controls")?).await?;
-        Some(store.watch(&pipelines, CONTROL_POLL, stop.clone()).await?)
+        Some(
+            system
+                .watch_controls(&pipelines, CONTROL_POLL, stop.clone())
+                .await?,
+        )
     } else {
         None
     };
@@ -470,7 +500,7 @@ async fn run_unmasked(
         ClusterMode::Single => None,
         ClusterMode::Distributed => Some(
             start_cluster(
-                &config,
+                config,
                 MemberId(instance.id),
                 run_readers,
                 run_workers,
@@ -508,7 +538,7 @@ async fn run_unmasked(
     };
     // Workers record their skips to a `discard: old` floor (D9, D10) in the store the janitor
     // raises floors in.
-    let retention: Arc<dyn LogRetention> = pg_log.clone();
+    let retention: Arc<dyn LogRetention> = Arc::clone(&process_log.retention);
     // `distributed`: the janitor stops after the coordinator left, so the order of a stop is
     // readers and workers, then the coordinator, then the janitor.
     let janitor_stop = match &cluster {
@@ -516,9 +546,9 @@ async fn run_unmasked(
         None => stop.clone(),
     };
     let (janitor, janitor_report) = crate::janitor::spawn(
-        pg_log,
-        JanitorSettings::from_config(&config, Arc::clone(&instances), sources),
-        crate::janitor::limits(&config),
+        process_log.retention,
+        JanitorSettings::from_config(config, Arc::clone(&instances), sources),
+        crate::janitor::limits(config),
         block_tx,
         log_metrics.clone(),
         janitor_stop.clone(),
@@ -538,7 +568,7 @@ async fn run_unmasked(
                     source_id: SourceId(id.clone()),
                     connection_url: source.connection.clone(),
                     publication: source.publication.clone(),
-                    system_db_url: config.system_db.clone(),
+                    state_store: system.state_store(),
                     pipeline_id: id.clone(),
                     batch_max_fill_ms: u64::try_from(source.batch_max_fill.as_millis())
                         .unwrap_or(u64::MAX),
@@ -558,11 +588,11 @@ async fn run_unmasked(
                 append_gate.for_source(&SourceId(id.clone())),
                 Some(Arc::new(RetentionBacklog::new(
                     Arc::clone(&retention),
-                    crate::janitor::limits(&config),
+                    crate::janitor::limits(config),
                     config.pipeline_sources(),
                 ))),
             )
-            .with_initial_snapshots(initial_snapshots(&config, &source.id))
+            .with_initial_snapshots(initial_snapshots(config, &source.id))
             .with_readiness(flag.clone());
             slot_targets.push(SlotTarget {
                 source: id.clone(),
@@ -681,7 +711,7 @@ async fn run_unmasked(
 
     let api_server = api
         .zip(api_state)
-        .map(|(bound, state)| serve_api(&config, bound, state, stop.clone()));
+        .map(|(bound, state)| serve_api(config, bound, state, stop.clone()));
 
     // Every reader and worker flag is registered: probes may now report on them.
     readiness.set_started();
@@ -702,7 +732,7 @@ async fn run_unmasked(
         .map(|(metrics, cluster)| ClusterSampler {
             metrics,
             handle: cluster.handle.clone(),
-            scopes: cluster_scopes(&config, run_readers, run_workers)
+            scopes: cluster_scopes(config, run_readers, run_workers)
                 .into_iter()
                 .map(|spec| spec.scope)
                 .collect(),
@@ -758,72 +788,57 @@ const JANITOR: &str = "log janitor";
 /// a missed NOTIFY still shows in the status within 5 s, the read and the heartbeat included.
 pub const CONTROL_POLL: Duration = Duration::from_secs(4);
 
-/// A lazy pool of at most `size` connections to the system DB, for `purpose` (named in its
-/// error).
-fn lazy_pool(config: &Config, size: u32, purpose: &'static str) -> Result<PgPool, RunError> {
-    PgPoolOptions::new()
-        .max_connections(size)
-        .connect_lazy(&config.system_db)
-        .map_err(|source| RunError::SystemDbPool { purpose, source })
-}
-
 /// Longest the API listener's stop waits for in-flight requests: the server's own bound, so plain
 /// HTTP and TLS stop within the same time.
 const API_STOP_TIMEOUT: Duration = walle_api::server::STOP_TIMEOUT;
 
 /// What the API serves: `catalog` (the redacted one of `config`) and this process, `instance`.
 /// Its audit log, the instance registry, the log (read for lag), the parking store and, with
-/// `api.session`, the browser sessions (`walle.sessions`) are in the system DB, on a lazy pool of
-/// `system_db_pool.api` connections (default `log.partitions + 4`: one tail reader per
-/// partition of each source being tailed, besides the heartbeat, the sampler and audit writes).
+/// `api.session`, the browser sessions (`walle.sessions`) are in the system DB. On Postgres they
+/// are on a lazy pool of `system_db_pool.api` connections (default `log.partitions + 4`: one tail
+/// reader per partition of each source being tailed, besides the heartbeat, the sampler and
+/// audit writes); on SQLite, on the file's writer and reader pool.
 ///
 /// The session store is returned too, for [`serve_api`]'s deletion task.
 async fn api_state(
     config: &Config,
+    system: &SystemDb,
     instance: &walle_core::instances::Instance,
     telemetry: &Telemetry,
     catalog: walle_api::catalog::Catalog,
-) -> Result<(ApiState, Option<PgSessions>), RunError> {
-    let size = config.system_db_pool.api_size(config.log.partitions);
-    let pool = lazy_pool(config, size, "api")?;
+) -> Result<(ApiState, Option<SessionStores>), RunError> {
     let api = config.api.clone().unwrap_or_default();
-    // The table comes from migration 0014; the store's own `migrate()` is never called.
-    let sessions = api.session.as_ref().map(|_| PgSessions::new(pool.clone()));
-    let pg_log = Arc::new(
-        PgLog::with_pools(
-            &config.system_db,
-            config.log.partitions,
-            PgLogPools {
-                append: pool.clone(),
-                read: pool.clone(),
-            },
-        )
-        .await?,
-    );
+    // The table comes from the migrations; the store's own `migrate()` is never called.
+    let sessions = system.session_stores();
+    let log_namespaces = system.log_namespaces(PoolRole::Api).await?;
+    let retention = system.retention(PoolRole::Api).await?;
     // Read straight from the tables (the API may run without a coordinator): only a
-    // `distributed` config has a cluster view.
-    let cluster: Option<Arc<dyn walle_api::cluster::ClusterSource>> = (config.cluster_mode()
-        == walle_core::cluster::ClusterMode::Distributed)
-        .then(|| Arc::new(PoolClusterView(pool.clone())) as _);
+    // `distributed` config has a cluster view, and only on Postgres.
+    let cluster: Option<Arc<dyn walle_api::cluster::ClusterSource>> = match system
+        .pg_pool(PoolRole::Api)
+    {
+        Some(pool) if config.cluster_mode() == walle_core::cluster::ClusterMode::Distributed => {
+            Some(Arc::new(PoolClusterView(pool?)) as _)
+        }
+        _ => None,
+    };
     // Each source's view (its namespace): a pipeline's lag and a source's tail read their own.
     let mut logs = std::collections::BTreeMap::new();
     for source in &config.sources {
         let id = SourceId(source.id.clone());
-        logs.insert(id.clone(), pg_log.open(&id).await?);
+        logs.insert(id.clone(), log_namespaces.open(&id).await?);
     }
     let stores = Stores {
         cluster,
-        audit: Arc::new(PgAudit::from_pool(pool.clone()).await?),
-        instances: Arc::new(PgInstances::from_pool(pool.clone()).await?),
-        retention: pg_log,
+        audit: system.audit(PoolRole::Api).await?,
+        instances: system.instances(PoolRole::Api).await?,
+        retention,
         logs,
-        backfills: Arc::new(PgBackfills::from_pool(pool.clone()).await?),
-        controls: Arc::new(PgControls::from_pool(pool.clone()).await?),
-        schemas: Arc::new(PgSchemaRegistry::from_pool(pool.clone()).await?),
-        parking: Arc::new(PgParking::from_pool(pool).await?),
-        sessions: sessions
-            .clone()
-            .map(|store| Arc::new(store) as Arc<dyn tower_sessions::SessionStore>),
+        backfills: system.backfills(PoolRole::Api).await?,
+        controls: system.controls_store(PoolRole::Api).await?,
+        schemas: system.schemas(PoolRole::Api).await?,
+        parking: system.parking(PoolRole::Api).await?,
+        sessions: sessions.as_ref().map(SessionStores::store),
     };
     let state = ApiState::new(
         &api,
@@ -864,19 +879,14 @@ struct ApiRunning {
 fn serve_api(
     config: &Config,
     bound: ApiBound,
-    (state, sessions): (ApiState, Option<PgSessions>),
+    (state, sessions): (ApiState, Option<SessionStores>),
     stop: CancellationToken,
 ) -> ApiRunning {
     tracing::info!(addr = %bound.addr(), "api listener up");
     let retention = config.api.clone().unwrap_or_default().audit.retention;
     let pruner = walle_api::audit::spawn_pruner(state.audit.clone(), retention, stop.clone());
-    let sessions = sessions.map(|store| {
-        walle_api::session::spawn_deletion(
-            store,
-            walle_api::session::DELETE_EXPIRED_EVERY,
-            stop.clone(),
-        )
-    });
+    let sessions = sessions
+        .map(|store| store.spawn_deletion(walle_api::session::DELETE_EXPIRED_EVERY, stop.clone()));
     let sampler = Arc::clone(&state.status).spawn_sampler(stop);
     ApiRunning {
         server: walle_api::server::serve(bound, state),
@@ -2442,5 +2452,241 @@ shutdown_timeout: 30s
         tokio::time::timeout(Duration::from_secs(2), alive.recv())
             .await
             .expect("the coordinator stops");
+    }
+
+    /// A `walle run` on a SQLite system DB in `dir`, with no sources or pipelines (no Docker),
+    /// listening for the API on a free loopback port.
+    fn sqlite_run_config(dir: &std::path::Path) -> Config {
+        let yaml = format!(
+            "system_db: \"sqlite://{}\"\nlog: {{ partitions: 2 }}\napi: {{ listen: \"127.0.0.1:0\" }}\n\
+             sources: []\npipelines: []\n",
+            dir.join("walle.db").display()
+        );
+        Config::parse_with_env(&yaml, |_| None).unwrap()
+    }
+
+    /// S6: the data-file lock is taken before the file is touched (before `migrate::prepare`),
+    /// so a second process never creates or migrates it.
+    #[tokio::test]
+    async fn sqlite_run_refuses_a_held_lock_before_touching_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = sqlite_run_config(dir.path());
+        let url = walle_log_sqlite::SqliteUrl::parse(&config.system_db).unwrap();
+        let held = walle_log_sqlite::DataFileLock::acquire(&url).unwrap();
+        let telemetry = Telemetry::start(None).await.unwrap();
+        let roles = BTreeSet::from([Role::Reader, Role::Worker]);
+        let error = run(
+            config,
+            roles,
+            None,
+            CancellationToken::new(),
+            &telemetry,
+            &Readiness::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        let db = url.path.display();
+        assert_eq!(
+            error,
+            format!("another walle process is running on {db} (lock {db}.lock)")
+        );
+        assert!(!url.path.exists(), "the refused run created the file");
+        drop(held);
+    }
+
+    /// The bytes of `path` and whether its `-wal` and `-shm` files exist.
+    fn sqlite_on_disk(path: &std::path::Path) -> (Vec<u8>, bool, bool) {
+        let with = |suffix: &str| {
+            let mut p = path.as_os_str().to_owned();
+            p.push(suffix);
+            std::path::PathBuf::from(p).exists()
+        };
+        (std::fs::read(path).unwrap(), with("-wal"), with("-shm"))
+    }
+
+    /// `run` with every role on `config`, to its error.
+    async fn run_error(config: Config) -> String {
+        let telemetry = Telemetry::start(None).await.unwrap();
+        let roles = BTreeSet::from([Role::Reader, Role::Worker, Role::Api]);
+        let error = run(
+            config,
+            roles,
+            None,
+            CancellationToken::new(),
+            &telemetry,
+            &Readiness::new(),
+        )
+        .await
+        .expect_err("the run is refused")
+        .to_string();
+        telemetry.shutdown().await;
+        error
+    }
+
+    /// Review Focus 5 end to end: another application's SQLite file as `system_db` (auto
+    /// migrations) is refused with the `Foreign` message, and left as it was: still a
+    /// rollback-journal database, no `-wal` or `-shm`, the same bytes.
+    #[tokio::test]
+    async fn sqlite_run_refuses_a_foreign_file_and_writes_nothing() {
+        use sqlx::Connection as _;
+        let dir = tempfile::tempdir().unwrap();
+        let config = sqlite_run_config(dir.path());
+        let url = walle_log_sqlite::SqliteUrl::parse(&config.system_db).unwrap();
+        let mut conn = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&url.path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        sqlx::query("CREATE TABLE notes (body TEXT); INSERT INTO notes VALUES ('keep me')")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        let before = sqlite_on_disk(&url.path);
+        assert!(
+            !before.1 && !before.2,
+            "a rollback-journal file has no -wal or -shm"
+        );
+
+        let error = run_error(config).await;
+        assert!(
+            error.contains(&format!(
+                "{} is not a walle system DB: it holds tables but no walle migrations; point \
+                 system_db at a new file (or the right one)",
+                url.path.display()
+            )),
+            "{error}"
+        );
+        assert_eq!(sqlite_on_disk(&url.path), before, "the file changed");
+        let mut conn = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&url.path)
+                .read_only(true),
+        )
+        .await
+        .unwrap();
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(mode, "delete");
+        conn.close().await.unwrap();
+    }
+
+    /// Review Focus 5 end to end: a `system_db` file that is not SQLite at all is refused with
+    /// the hint, and left as it was.
+    #[tokio::test]
+    async fn sqlite_run_refuses_a_non_sqlite_file_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = sqlite_run_config(dir.path());
+        let url = walle_log_sqlite::SqliteUrl::parse(&config.system_db).unwrap();
+        std::fs::write(
+            &url.path,
+            b"these bytes are not a SQLite database\n".repeat(200),
+        )
+        .unwrap();
+        let before = sqlite_on_disk(&url.path);
+
+        let error = run_error(config).await;
+        assert!(
+            error.contains(&format!(
+                "{} is not a SQLite database (or it is damaged); point system_db at a new file \
+                 (or the right one)",
+                url.path.display()
+            )),
+            "{error}"
+        );
+        assert_eq!(sqlite_on_disk(&url.path), before, "the file changed");
+    }
+
+    /// Every role runs on the SQLite file: the run creates and migrates it, registers through
+    /// the cluster-mode guard, serves the API and heartbeats; it holds the data-file lock until
+    /// it returns, and a clean stop removes its instance row.
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "a test-only guard on a current-thread runtime; only a sync spawn waits on it"
+    )]
+    async fn sqlite_run_holds_the_lock_until_it_returns() {
+        // From before the run takes the lock until after the re-acquire below: no child process
+        // holds a copy of the run's lock descriptor (crate::test_spawn).
+        let reacquiring = crate::test_spawn::reacquiring();
+        let dir = tempfile::tempdir().unwrap();
+        let config = sqlite_run_config(dir.path());
+        let url = walle_log_sqlite::SqliteUrl::parse(&config.system_db).unwrap();
+        let bound = walle_api::server::bind(config.api.as_ref().unwrap().listen)
+            .await
+            .unwrap();
+        let instances_url = format!("http://{}/api/v1/instances", bound.addr());
+        let telemetry = Telemetry::start(None).await.unwrap();
+        let shutdown = CancellationToken::new();
+        let readiness = Readiness::new();
+        let running = {
+            let (config, shutdown, readiness) =
+                (config.clone(), shutdown.clone(), readiness.clone());
+            tokio::spawn(async move {
+                let roles = BTreeSet::from([Role::Reader, Role::Worker, Role::Api]);
+                run(config, roles, Some(bound), shutdown, &telemetry, &readiness).await
+            })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let listed = loop {
+            assert!(
+                !running.is_finished(),
+                "run returned early: {:?}",
+                running.await
+            );
+            if !readiness.report().starting
+                && let Ok(response) = reqwest::get(&instances_url).await
+            {
+                let listed: serde_json::Value = response.json().await.unwrap();
+                if listed.as_array().is_some_and(|a| !a.is_empty()) {
+                    break listed;
+                }
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no heartbeat");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+        assert_eq!(
+            listed[0]["roles"],
+            serde_json::json!(["api", "reader", "worker"]),
+            "{listed}"
+        );
+        assert!(url.path.is_file());
+        let error = walle_log_sqlite::DataFileLock::acquire(&url)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("another walle process is running on"),
+            "{error}"
+        );
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(10), running)
+            .await
+            .expect("run stops")
+            .unwrap()
+            .unwrap();
+        let _lock = walle_log_sqlite::DataFileLock::acquire(&url).expect("released on return");
+        drop(reacquiring);
+        let system = crate::system::SystemDb::connect(&config, crate::system::Purpose::Cli)
+            .await
+            .unwrap();
+        let instances = system
+            .instances(crate::system::PoolRole::Api)
+            .await
+            .unwrap()
+            .list()
+            .await
+            .unwrap();
+        assert!(
+            instances.instances.is_empty(),
+            "a clean stop removes the row"
+        );
+        system.close().await;
     }
 }

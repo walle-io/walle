@@ -93,6 +93,27 @@ See [Scaling out](/walle/concepts/scaling/).
   process, `SIGSTOP`, is tested), a source primary failover (failover slots), and scale-out
   throughput on a quiet host: a measurement was started and deferred.
 
+## Single-container mode
+
+See [Single-container mode](/walle/deployment/single-container/).
+
+- **One process per SQLite file.** Distributed mode, `walle cluster` and roles split across
+  processes need a Postgres system DB. A second `walle run` on the same file is refused.
+- **Local or block storage only.** SQLite's WAL mode is not safe on network filesystems (NFS, SMB,
+  CSI drivers that are network filesystems underneath).
+- **No data migration between backends.** Moving to Postgres means a new, empty system DB; the
+  source's slot carries over when you keep it and the source `id`.
+- **Online backups trail the slot.** A copy taken while walle runs can miss changes the slot has
+  already released; stop walle for a backup you intend to restore.
+- **A backup is restorable only until walle runs again.** Once any walle has run on the source
+  after the backup, the slot has moved past it: restoring loses or skips the changes since. Roll
+  forward instead (see
+  [Restoring](/walle/deployment/single-container/#restoring)).
+- **A new system DB takes `initial_snapshot` again.** Moving to Postgres starts an empty system
+  DB, so a source or pipeline with `initial_snapshot: true` copies every published table again.
+- **The durability settings are fixed.** There is no option to trade `synchronous = FULL` for
+  speed.
+
 ## The internal log
 
 See [Internal log](/walle/concepts/internal-log/).

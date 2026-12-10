@@ -6,10 +6,11 @@ Open-source, built in Rust on top of [supabase/etl](https://github.com/supabase/
 Postgres → durable internal log → workers → sinks. With `cluster.mode: distributed`, readers fail
 over and workers scale out (see [Scaling out](https://walle-io.github.io/walle/concepts/scaling/)).
 
-walle streams every change of a Postgres publication into a durable log in its own Postgres
-database, then delivers it to stdout, a webhook, Kafka or NATS JetStream, with per-key order,
-retries, a dead-letter queue, backfills, a management API and a web UI. Nothing runs next to it
-but Postgres.
+walle streams every change of a Postgres publication into a durable log in its system DB, then
+delivers it to stdout, a webhook, Kafka or NATS JetStream, with per-key order,
+retries, a dead-letter queue, backfills, a management API and a web UI. The system DB is a
+Postgres database, or in single-container mode one local SQLite file, so walle can run as one
+container next to your source with no database of its own.
 
 In distributed mode, a receiver that needs exact per-key order rejects stale deliveries by `walle-epoch` or `offset` (see [Delivery](https://walle-io.github.io/walle/concepts/delivery/#per-key-order-and-stale-deliveries)).
 
@@ -32,6 +33,11 @@ docker compose down -v
 The [quickstart](https://walle-io.github.io/walle/getting-started/quickstart/) also opens the web
 UI on <http://localhost:8464>.
 
+To keep the system DB in a SQLite file instead (single-container mode,
+`system_db: sqlite:///var/lib/walle/walle.db`), add the override:
+`docker compose -f docker-compose.yml -f docker-compose.sqlite.yml up -d --wait`. See
+[Single-container mode](https://walle-io.github.io/walle/deployment/single-container/).
+
 ## Install
 
 - Image: `docker pull ghcr.io/walle-io/walle:edge` (newest `main`) or `:0.1.0-alpha.N` (a release).
@@ -47,7 +53,8 @@ UI on <http://localhost:8464>.
   [concepts](https://walle-io.github.io/walle/concepts/architecture/)
 - [Sources](https://walle-io.github.io/walle/sources/postgres/) and
   [sinks](https://walle-io.github.io/walle/sinks/webhook/)
-- [Deployment](https://walle-io.github.io/walle/deployment/docker/) (Docker, Compose, Kubernetes, Helm)
+- [Deployment](https://walle-io.github.io/walle/deployment/docker/) (Docker, Compose, Kubernetes, Helm,
+  [single-container mode](https://walle-io.github.io/walle/deployment/single-container/))
   and [operations](https://walle-io.github.io/walle/operations/monitoring/) (monitoring, API, web
   UI, OIDC, backfills, upgrades)
 - Reference: [configuration](https://walle-io.github.io/walle/reference/configuration/),

@@ -9,4 +9,8 @@ This page is generated from the comments in the chart's `values.yaml` by helm-do
 (`just helm-docs`); CI fails when it is out of date. For how the values fit together, see
 [Helm](/walle/deployment/helm/).
 
+`sqlite.enabled` is single-container mode: single mode with the system DB in a SQLite file on a
+ReadWriteOnce PersistentVolumeClaim, so walle needs no Postgres of its own. The volume must be local
+or block storage: SQLite WAL is not safe on network filesystems (NFS, SMB, some CSI drivers).
+
 {{ template "chart.valuesSection" . }}

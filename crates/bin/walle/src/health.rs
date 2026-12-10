@@ -220,7 +220,9 @@ mod tests {
     #[test]
     fn probe_ignores_proxy_env() {
         // Re-runs `proxy_child` in a process whose proxy variables point at a dead port, so the
-        // test needs no mutation of this process's environment.
+        // test needs no mutation of this process's environment. The child inherits this
+        // process's descriptors until its exec: no lock drop-then-reacquire runs meanwhile.
+        let spawning = crate::test_spawn::spawning();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["health::tests::proxy_child", "--exact"])
             .env("WALLE_PROXY_CHILD", "1")
@@ -230,6 +232,7 @@ mod tests {
             .env("all_proxy", "http://127.0.0.1:1")
             .output()
             .unwrap();
+        drop(spawning);
         assert!(
             output.status.success(),
             "{}",

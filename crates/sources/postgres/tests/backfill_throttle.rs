@@ -18,7 +18,9 @@ use walle_core::source::{Source, SourceError};
 use walle_core::{Change, SourceId};
 use walle_log_sql::{PgBackfills, PgLog, PgSchemaRegistry};
 use walle_source_postgres::backfill_testing::{SignalRequest, connect, read_signals};
-use walle_source_postgres::{BackfillConfig, PostgresSource, PostgresSourceConfig, ThrottleConfig};
+use walle_source_postgres::{
+    BackfillConfig, PostgresSource, PostgresSourceConfig, StateStoreConfig, ThrottleConfig,
+};
 use walle_testkit::pg::PgContainer;
 
 async fn exec(url: &str, sql: &str) {
@@ -125,7 +127,7 @@ async fn reader(ddl: &str, config: BackfillConfig) -> Reader {
             source_id: SourceId::from("src"),
             connection_url: src.clone(),
             publication: "pub".into(),
-            system_db_url: sys.clone(),
+            state_store: StateStoreConfig::Postgres(sys.clone()),
             pipeline_id: "src".into(),
             batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
             max_in_flight: PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,

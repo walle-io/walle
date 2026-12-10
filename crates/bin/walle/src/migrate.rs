@@ -1,5 +1,10 @@
 //! System DB migrations: walle's set and etl's state-store set, the startup gate
 //! (`system_db_migrations`) and `walle migrate`.
+//!
+//! A SQLite system DB (S7) has one set, `walle` (etl's state lives in walle's own tables of the
+//! same file), and no other process may run on the file while it is migrated: `walle migrate`
+//! takes the data-file lock (S6) when something is pending (E4), and `walle run` holds it before
+//! [`prepare`].
 
 use std::io::Write;
 use std::time::Duration;
@@ -7,8 +12,9 @@ use std::time::Duration;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use walle_core::instances::STALE_AFTER;
 use walle_core::migrations::{MigrationError, MigrationStatus};
+use walle_log_sqlite::{DataFileLock, OpenOptions, SqliteDb, SqliteUrl};
 
-use crate::config::{Config, SystemDbMigrations};
+use crate::config::{Config, SystemBackend, SystemDbMigrations};
 use crate::run::RunError;
 
 /// How long an apply waits for a migration lock another process holds.
@@ -19,8 +25,13 @@ const MIGRATION_LOCK_WAIT: Duration = Duration::from_secs(120);
 /// decision N5): an older worker would sit at the frozen shared end of its partitions.
 const REQUIRE_STOPPED: &[i64] = &[17];
 
-/// Both sets' status in the system DB at `url`: walle's, then etl's. Read-only.
+/// Both sets' status in the system DB at `url`: walle's, then etl's; for a `sqlite:` URL the one
+/// set, walle's (a missing file has every migration pending). Read-only.
 pub async fn status_all(url: &str) -> Result<Vec<MigrationStatus>, MigrationError> {
+    if SqliteUrl::is_sqlite(url) {
+        let url = SqliteUrl::parse(url).map_err(|e| MigrationError::Backend(e.to_string()))?;
+        return Ok(vec![walle_log_sqlite::migrations::status_at(&url).await?]);
+    }
     Ok(vec![
         walle_log_sql::migrations::status(url).await?,
         walle_source_postgres::etl_store::status(url).await?,
@@ -74,6 +85,22 @@ async fn apply_all_waiting(
     Ok(applied)
 }
 
+/// Apply walle's SQLite set to the file at `url`, creating it (and its directory) when missing;
+/// returns the status afterwards. The caller holds the [`DataFileLock`].
+async fn apply_sqlite(url: &SqliteUrl) -> Result<Vec<MigrationStatus>, MigrationError> {
+    let options = OpenOptions {
+        create: true,
+        readers: 1,
+    };
+    let db = SqliteDb::open(url, options)
+        .await
+        .map_err(|e| MigrationError::Backend(e.to_string()))?;
+    let applied = walle_log_sqlite::migrations::apply(&db).await;
+    db.writer().close().await;
+    db.reader().close().await;
+    Ok(vec![applied?])
+}
+
 /// How long the guard of [`REQUIRE_STOPPED`] migrations waits for live instances to stop before
 /// refusing: the stale window, so a process killed just before this one started (whose row a
 /// graceful stop would have removed) goes stale meanwhile, as `admit_mode` waits for the mode
@@ -111,12 +138,20 @@ async fn prepare_with(
             pending_list(&statuses, true)
         ))),
         SystemDbMigrations::Auto => {
-            require_stopped_for(&config.system_db, &statuses, guard_wait, guard_poll)
-                .await
-                .map_err(RunError::Migrations)?;
-            apply_all(&config.system_db)
-                .await
-                .map_err(RunError::Migrations)?;
+            match config.system_backend() {
+                SystemBackend::Postgres => {
+                    require_stopped_for(&config.system_db, &statuses, guard_wait, guard_poll)
+                        .await
+                        .map_err(RunError::Migrations)?;
+                    apply_all(&config.system_db)
+                        .await
+                        .map_err(RunError::Migrations)?;
+                }
+                // `walle run` holds the data-file lock: no other process is on the file.
+                SystemBackend::Sqlite(url) => {
+                    apply_sqlite(&url).await.map_err(RunError::Migrations)?;
+                }
+            }
             tracing::info!(
                 applied = %pending_list(&statuses, true),
                 "applied system DB migrations"
@@ -158,6 +193,15 @@ pub async fn require_current(config: &Config) -> Result<(), RunError> {
 /// dry run: already). With `require_stopped`, pending migrations and a live walle instance (a
 /// heartbeat within [`STALE_AFTER`]) apply nothing and fail with
 /// [`MigrationError::LiveInstances`].
+///
+/// On a SQLite system DB (decision E4) the status is read first, read-only (a missing file
+/// counts as pending and is not created). With nothing pending the command prints "up to date"
+/// and succeeds without taking the data-file lock, as on Postgres, so it works beside a running
+/// process. With migrations pending it takes the lock (S6) and reads the status again under it
+/// (a process that held it may have just applied them) before applying; while another walle
+/// process holds the lock it fails, whatever `require_stopped` says (a SQLite file cannot be
+/// migrated beside a live process; `--require-stopped` on Postgres refuses the same case). A dry
+/// run only reads.
 pub async fn run_migrate(
     config: &Config,
     dry_run: bool,
@@ -165,16 +209,33 @@ pub async fn run_migrate(
     require_stopped: bool,
     out: &mut dyn Write,
 ) -> Result<bool, MigrationError> {
-    let before = status_all(&config.system_db).await?;
+    let pending = |statuses: &[MigrationStatus]| statuses.iter().any(|s| !s.pending.is_empty());
+    let mut before = status_all(&config.system_db).await?;
     for status in &before {
         status.guard()?;
     }
-    if require_stopped && !dry_run && before.iter().any(|s| !s.pending.is_empty()) {
+    let backend = config.system_backend();
+    // Held until the apply is done.
+    let _lock = match (&backend, dry_run) {
+        (SystemBackend::Sqlite(url), false) if pending(&before) => {
+            let lock =
+                DataFileLock::acquire(url).map_err(|e| MigrationError::Backend(e.to_string()))?;
+            before = status_all(&config.system_db).await?;
+            for status in &before {
+                status.guard()?;
+            }
+            Some(lock)
+        }
+        _ => None,
+    };
+    if require_stopped && !dry_run && backend == SystemBackend::Postgres && pending(&before) {
         require_no_live_instances(&config.system_db).await?;
     }
-    let after = match dry_run {
-        true => before.clone(),
-        false => apply_all(&config.system_db).await?,
+    let after = match (dry_run, &backend) {
+        (true, _) => before.clone(),
+        (false, SystemBackend::Postgres) => apply_all(&config.system_db).await?,
+        (false, SystemBackend::Sqlite(_)) if !pending(&before) => before.clone(),
+        (false, SystemBackend::Sqlite(url)) => apply_sqlite(url).await?,
     };
     let print = |out: &mut dyn Write| -> std::io::Result<()> {
         if json {
@@ -360,6 +421,349 @@ mod tests {
             "walle 0014 next, walle 0015 after, etl 20261201000000 store change"
         );
         assert_eq!(pending_list(&statuses[..1], false), "0014 next, 0015 after");
+    }
+
+    /// A config whose system DB is `walle.db` in `dir`, with `system_db_migrations: mode`.
+    fn sqlite_config(dir: &std::path::Path, mode: &str) -> Config {
+        let yaml = format!(
+            "system_db: \"sqlite://{}\"\nsystem_db_migrations: {mode}\n",
+            dir.join("walle.db").display()
+        );
+        Config::parse_with_env(&yaml, |_| None).expect("valid config")
+    }
+
+    #[tokio::test]
+    async fn sqlite_migrate_applies_and_reports_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = sqlite_config(dir.path(), "verify");
+        let file = dir.path().join("walle.db");
+
+        // A missing file: one set, every migration pending; the checks create nothing.
+        let before = status_all(&config.system_db).await.unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].set, "walle");
+        assert_eq!(before[0].applied, 0);
+        assert!(!before[0].pending.is_empty());
+        let error = require_current(&config).await.unwrap_err().to_string();
+        assert!(error.contains("pending migrations"), "{error}");
+        let error = prepare(&config).await.unwrap_err().to_string();
+        assert!(error.contains("system_db_migrations: auto"), "{error}");
+        let mut out = Vec::new();
+        assert!(
+            !run_migrate(&config, true, false, false, &mut out)
+                .await
+                .unwrap()
+        );
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .starts_with("walle: 0 applied, ")
+        );
+        assert!(!file.exists());
+
+        // Applied (`--require-stopped` is satisfied by the data-file lock).
+        let mut out = Vec::new();
+        assert!(
+            run_migrate(&config, false, false, true, &mut out)
+                .await
+                .unwrap()
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("walle: applied 0001 "), "{text}");
+        assert!(file.is_file());
+        let after = status_all(&config.system_db).await.unwrap();
+        assert_eq!(after.len(), 1);
+        assert!(after[0].is_current(), "{after:?}");
+        require_current(&config).await.unwrap();
+        prepare(&config).await.unwrap();
+
+        // Again: up to date.
+        let mut out = Vec::new();
+        assert!(
+            run_migrate(&config, false, true, false, &mut out)
+                .await
+                .unwrap()
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(json[0]["set"], "walle");
+        assert_eq!(json[0]["pending"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn sqlite_prepare_auto_creates_and_migrates() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = sqlite_config(&dir.path().join("sub dir"), "auto");
+        prepare(&config).await.unwrap();
+        let after = status_all(&config.system_db).await.unwrap();
+        assert!(after[0].is_current(), "{after:?}");
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "a test-only guard on a current-thread runtime; only a sync spawn waits on it"
+    )]
+    async fn sqlite_migrate_refuses_while_locked() {
+        // From before the lock is first taken until `run_migrate` takes it again after the
+        // drop: no child process holds a copy of the descriptor (crate::test_spawn).
+        let reacquiring = crate::test_spawn::reacquiring();
+        let dir = tempfile::tempdir().unwrap();
+        let config = sqlite_config(dir.path(), "auto");
+        let url = walle_log_sqlite::SqliteUrl::parse(&config.system_db).unwrap();
+        let held = walle_log_sqlite::DataFileLock::acquire(&url).unwrap();
+
+        let mut out = Vec::new();
+        let error = run_migrate(&config, false, false, false, &mut out)
+            .await
+            .unwrap_err()
+            .to_string();
+        let db = url.path.display();
+        assert!(
+            error.contains(&format!(
+                "another walle process is running on {db} (lock {db}.lock)"
+            )),
+            "{error}"
+        );
+        assert!(!url.path.exists());
+        // A dry run only reads: it works beside the lock.
+        let mut out = Vec::new();
+        assert!(
+            !run_migrate(&config, true, false, false, &mut out)
+                .await
+                .unwrap()
+        );
+
+        drop(held);
+        let mut out = Vec::new();
+        assert!(
+            run_migrate(&config, false, false, false, &mut out)
+                .await
+                .unwrap()
+        );
+        drop(reacquiring);
+    }
+
+    /// E4: a migrate with nothing pending reads only, so it works beside a running process (an
+    /// always-run migrate step in compose, a Helm hook or CI), as on Postgres.
+    #[tokio::test]
+    async fn sqlite_noop_migrate_beside_a_held_lock_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = sqlite_config(dir.path(), "auto");
+        prepare(&config).await.unwrap();
+        let url = walle_log_sqlite::SqliteUrl::parse(&config.system_db).unwrap();
+        let held = walle_log_sqlite::DataFileLock::acquire(&url).unwrap();
+
+        for require_stopped in [false, true] {
+            let mut out = Vec::new();
+            assert!(
+                run_migrate(&config, false, false, require_stopped, &mut out)
+                    .await
+                    .unwrap(),
+                "require_stopped: {require_stopped}"
+            );
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.starts_with("walle: up to date ("), "{text}");
+        }
+        let mut out = Vec::new();
+        assert!(
+            run_migrate(&config, false, true, false, &mut out)
+                .await
+                .unwrap()
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(json[0]["pending"], serde_json::json!([]));
+        drop(held);
+    }
+
+    /// E4: with migrations pending, the lock is taken before applying, so a live process refuses
+    /// the migrate (whatever `--require-stopped` says) and nothing is applied.
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "a test-only guard on a current-thread runtime; only a sync spawn waits on it"
+    )]
+    async fn sqlite_migrate_with_pending_refuses_while_locked() {
+        // From before the lock is first taken until `run_migrate` takes it again after the
+        // drop: no child process holds a copy of the descriptor (crate::test_spawn).
+        let reacquiring = crate::test_spawn::reacquiring();
+        let dir = tempfile::tempdir().unwrap();
+        let config = sqlite_config(dir.path(), "auto");
+        let url = walle_log_sqlite::SqliteUrl::parse(&config.system_db).unwrap();
+        // A file whose first migration only is applied: the rest is pending.
+        {
+            let db = SqliteDb::open(
+                &url,
+                OpenOptions {
+                    create: true,
+                    readers: 1,
+                },
+            )
+            .await
+            .unwrap();
+            let mut first = sqlx::migrate!("../../log-sqlite/migrations");
+            first.migrations = first.migrations[..1].to_vec().into();
+            first.run(db.writer()).await.unwrap();
+            db.writer().close().await;
+            db.reader().close().await;
+        }
+        let before = status_all(&config.system_db).await.unwrap();
+        assert_eq!(before[0].applied, 1, "{before:?}");
+        assert!(!before[0].pending.is_empty(), "{before:?}");
+
+        let held = walle_log_sqlite::DataFileLock::acquire(&url).unwrap();
+        let db = url.path.display();
+        for require_stopped in [false, true] {
+            let mut out = Vec::new();
+            let error = run_migrate(&config, false, false, require_stopped, &mut out)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!(
+                    "another walle process is running on {db} (lock {db}.lock)"
+                )),
+                "{error}"
+            );
+            assert!(
+                out.is_empty(),
+                "printed {:?}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+        let after = status_all(&config.system_db).await.unwrap();
+        assert_eq!(after[0].applied, 1, "applied beside the lock: {after:?}");
+
+        drop(held);
+        let mut out = Vec::new();
+        assert!(
+            run_migrate(&config, false, false, true, &mut out)
+                .await
+                .unwrap()
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("walle: applied 0002 "), "{text}");
+        drop(reacquiring);
+    }
+
+    /// What a refused start must leave unchanged: the file's bytes, and whether `-wal` and
+    /// `-shm` exist.
+    #[derive(Debug, PartialEq)]
+    struct OnDisk {
+        bytes: Vec<u8>,
+        wal: bool,
+        shm: bool,
+    }
+
+    fn on_disk(path: &std::path::Path) -> OnDisk {
+        let with = |suffix: &str| {
+            let mut p = path.as_os_str().to_owned();
+            p.push(suffix);
+            std::path::PathBuf::from(p).exists()
+        };
+        OnDisk {
+            bytes: std::fs::read(path).unwrap(),
+            wal: with("-wal"),
+            shm: with("-shm"),
+        }
+    }
+
+    /// The migration versions and schema objects of the SQLite file at `path`, read over a
+    /// read-only connection.
+    async fn file_state(path: &std::path::Path) -> (Vec<i64>, Vec<(String, String)>) {
+        use sqlx::Connection as _;
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true);
+        let mut conn = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        let versions = sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        let objects = sqlx::query_as("SELECT type, name FROM sqlite_master ORDER BY type, name")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        (versions, objects)
+    }
+
+    /// Review Focus 5 on the startup and CLI gates: a file a newer walle migrated (a version this
+    /// binary does not know) is refused by `prepare` (`auto` and `verify`) and `require_current`
+    /// with `NewerThanBinary`, before any store is built, and nothing is written to it.
+    #[tokio::test]
+    async fn sqlite_prepare_refuses_newer_file_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = sqlite_config(dir.path(), "auto");
+        let file = dir.path().join("walle.db");
+        prepare(&config).await.unwrap();
+        {
+            use sqlx::Connection as _;
+            let mut conn = sqlx::SqliteConnection::connect(&config.system_db)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations (version, description, success, checksum, \
+                 execution_time) VALUES (9999, 'from the future', 1, x'00', 0)",
+            )
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            conn.close().await.unwrap();
+        }
+        let state = file_state(&file).await;
+        assert_eq!(state.0.last(), Some(&9999), "{state:?}");
+        let disk = on_disk(&file);
+
+        let expected = MigrationError::NewerThanBinary {
+            set: "walle",
+            versions: vec![9999],
+        }
+        .to_string();
+        for mode in ["auto", "verify"] {
+            match prepare(&sqlite_config(dir.path(), mode)).await {
+                Err(RunError::Migrations(error @ MigrationError::NewerThanBinary { .. })) => {
+                    assert_eq!(error.to_string(), expected, "{mode}");
+                }
+                other => panic!("{mode}: prepare did not refuse: {other:?}"),
+            }
+        }
+        match require_current(&config).await {
+            Err(RunError::Migrations(error @ MigrationError::NewerThanBinary { .. })) => {
+                assert_eq!(error.to_string(), expected);
+            }
+            other => panic!("require_current did not refuse: {other:?}"),
+        }
+        assert_eq!(file_state(&file).await, state, "the schema changed");
+        assert_eq!(on_disk(&file), disk, "the file changed");
+    }
+
+    /// Review Focus 5 with a file that is not SQLite at all: `prepare` and `require_current`
+    /// refuse it with the hint, and the file is left as it was.
+    #[tokio::test]
+    async fn sqlite_prepare_refuses_a_non_sqlite_file_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = sqlite_config(dir.path(), "auto");
+        let file = dir.path().join("walle.db");
+        std::fs::write(
+            &file,
+            b"these bytes are not a SQLite database\n".repeat(200),
+        )
+        .unwrap();
+        let disk = on_disk(&file);
+        let expected = format!(
+            "{} is not a SQLite database (or it is damaged); point system_db at a new file (or \
+             the right one)",
+            file.display()
+        );
+        for error in [
+            prepare(&config).await.unwrap_err().to_string(),
+            require_current(&config).await.unwrap_err().to_string(),
+        ] {
+            assert!(error.contains(&expected), "{error}");
+        }
+        assert_eq!(on_disk(&file), disk, "the file changed");
     }
 }
 

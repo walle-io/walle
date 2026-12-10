@@ -15,7 +15,9 @@ use walle_core::emit::LogEmitter;
 use walle_core::log::{LogNamespaces, WriterLease};
 use walle_core::source::{Source, SourceError};
 use walle_log_sql::{PgBackfills, PgLog, PgSchemaRegistry};
-use walle_source_postgres::{BackfillConfig, PostgresSource, PostgresSourceConfig};
+use walle_source_postgres::{
+    BackfillConfig, PostgresSource, PostgresSourceConfig, StateStoreConfig,
+};
 use walle_testkit::pg::PgContainer;
 
 const ROWS: i64 = 100;
@@ -96,7 +98,7 @@ async fn idle_reader(chunk_size: u32, wal_sender_timeout: Option<&str>) -> IdleR
             source_id: SourceId::from("src"),
             connection_url: src.clone(),
             publication: "pub".into(),
-            system_db_url: sys,
+            state_store: StateStoreConfig::Postgres(sys),
             pipeline_id: "src".into(),
             batch_max_fill_ms: PostgresSourceConfig::DEFAULT_BATCH_MAX_FILL_MS,
             max_in_flight: PostgresSourceConfig::DEFAULT_MAX_IN_FLIGHT,

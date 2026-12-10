@@ -3015,3 +3015,99 @@ with queue depth (a 1,000-message FIFO test takes about 28 s: emulator cost, not
   and `WALLE_CONFIG_FILE=walle.sqs.yaml --profile aws` each reach `smoke: ok`: the insert reached the stream (`XRANGE`) and
   the FIFO queue (`aws sqs receive-message` against moto, with the `walle-*` attributes); `down -v` left nothing. The
   commented SNS variant in `walle.sqs.yaml` was not run.
+
+## Single-container mode (plan 14)
+
+Plan: `docs/superpowers/plans/2026-12-12-single-container.md` (Tasks 1 to 11); rulings S1 to S13 and the execution record
+(E1 to E8, deferred minors) are in `2026-12-12-single-container-decisions.md`; briefs, reports and the ledger are in
+`.superpowers/sdd/2026-12-12-single-container/`. User-facing: the site page `deployment/single-container.md`, the generated
+configuration reference (`system_db`), the Helm values reference (`sqlite.*`, helm-docs), `deployment/compose.md` and
+`getting-started/quickstart.md` (the SQLite override), `deployment/helm.md`, `operations/migrations.md`, `limitations.md`
+(Single-container mode) and the README. Branch `claude/plan-14-single-container-6c89bd`; nothing was pushed, tagged or
+released; the version stays `0.1.0-alpha.N`.
+
+**What it is.** `system_db: sqlite:///var/lib/walle/walle.db` (or `sqlite://rel.db`, `sqlite:rel.db`) keeps the whole system
+DB in one local SQLite file: log, offsets, floors, discards, parking/DLQ, schemas, backfills, audit, instances, controls,
+sessions and etl's state. The only Postgres is the source, and walle writes nothing to it but its slot. `postgres://` keeps
+selecting Postgres, which is unchanged (`walle-log-sql` was not touched).
+
+**Rulings (short; the decisions file has ruling, why and alternatives).**
+- S1 SQLite only, through sqlx's `sqlite-bundled` (never the full `sqlite` feature); WAL, `synchronous = FULL`,
+  `fullfsync`/`checkpoint_fullfsync` ON, `foreign_keys` ON, `busy_timeout` 5 s, `auto_vacuum = INCREMENTAL`. S13: not
+  configurable. Rejected: fjall plus SQLite (no atomic commit across two engines), a custom segment log, rusqlite.
+- S2 a sibling crate behind the existing `walle_core` traits, proved by the same `walle-testkit` conformance suites; no
+  shared SQL layer. One composition point in the binary (`system.rs`).
+- S3 the backend is chosen by the `system_db` scheme; query parameters and `sqlite::memory:` are refused; the file and its
+  directory are created on the first `run`/`migrate` (`verify`: a missing file is an error).
+- S4 feature matrix: everything above the traits works (all sinks, `exactly_once`, backfills, DLQ, retention and janitor,
+  namespaces, controls, API/UI/OIDC sessions, metrics, the operator CLI). Refused: `cluster.mode: distributed`,
+  `walle cluster`, a second `walle run` on the file. `system_db_pool` is ignored with one warning.
+- S5 one writer connection (`BEGIN IMMEDIATE` for every write), a reader pool of `min(partitions + 4, 32)`; wakeups by an
+  in-process `watch` signalled after commit plus the existing poll fallback (so CLI writes are seen); try-locks always
+  succeed inside one process.
+- S6 an OS file lock on `<db>.lock` held by `walle run` for its life (released by the OS on any exit, `kill -9` included);
+  operator commands do not take it. E4 amends it for `walle migrate`.
+- S7 an independent SQLite migration set from `0001`. S8 etl's state store as walle's own `SqliteStateStore`. S9 sessions
+  as `SqliteSessions` (not `tower-sessions-sqlx-store`). S10 no data migration between backends. S11 packaging (image
+  directory, compose override, Helm `sqlite` block). S12 tests on both backends, no benchmarks.
+- Execution: E1 Helm asserts one replica and `Recreate`, storage warnings, bounded CLI pick-up, steady-state disk test.
+  E2/E3 the etl cache reload reads on the single writer connection, and `WRITER_CONNECTIONS = 1` is enforced at build
+  time. E4 `walle migrate` takes the lock only when something is pending (a no-op migrate works beside `walle run`; a
+  pending one is refused while `run` holds the lock, whatever `--require-stopped` says). E5 the e2e set runs on both
+  backends. E6 image size and `SQLITE_TMPDIR`. E7 the Helm PVC carries `helm.sh/resource-policy: keep`. E8 the docs'
+  exact refusal strings and the `exactly_once` step of moving to Postgres.
+
+**File layout.**
+- `crates/log-sqlite` (`walle-log-sqlite`): `url.rs` (`SqliteUrl`), `db.rs` (`SqliteDb`: the writer and reader pools, fixed
+  pragmas, foreign-file refusal, `WRITER_CONNECTIONS`), `lock.rs` (`DataFileLock`), `migrations.rs` (status, apply, the
+  newer-database guard; `apply_up_to` is `#[doc(hidden)]` for tests), `log.rs` and `namespace.rs` (`SqliteLog`),
+  `retention.rs` (trim in chunks of at most 256 batches or 16 MiB, `vacuum` = `PRAGMA incremental_vacuum` then
+  `wal_checkpoint(TRUNCATE)`, `physical_bytes` = pages plus `-wal`), `parking.rs`, `backfills.rs`, `audit.rs`,
+  `instances.rs`, `controls.rs`, `schemas.rs`, `sessions.rs`.
+- Migrations `crates/log-sqlite/migrations/`: `0001_meta` (`walle_meta`), `0002_log` (heads, batches, starts, writer epochs
+  and positions, consumer offsets, floors, namespaces, legacy), `0003_stores` (audit, instances, controls, schemas),
+  `0004_retention` (orphans, discards), `0005_parking_backfills` (parked, discarded, redelivery, backfills, ranges,
+  initial snapshots, throttle), `0006_parked_heads` (the index that makes `due` read only key heads),
+  `0007_sessions_etl` (sessions and etl's three tables).
+- `crates/sources/postgres/src/sqlite_store.rs` (`SqliteStateStore`; `StateStoreConfig { Postgres | Sqlite }`).
+- `crates/bin/walle/src/system.rs` (`SystemDb`, `Purpose::{Run, Cli}`: every store for the configured backend as
+  `Arc<dyn …>`); `config.rs` (`SystemBackend`, the distributed refusal, the pool warning); `migrate.rs` (E4);
+  `cluster_cmd.rs` (refuses SQLite); `run.rs` (lock before migrations).
+- Tests: `crates/log-sqlite/tests/conformance.rs` (every applicable conformance suite on temporary files, plus SQLite-only
+  checks such as `append_survives_reopen`, `wakeup_falls_back_to_polling`, `steady_retention_keeps_the_file_bounded`) and
+  `tests/sessions.rs`, all in `just ci`; `crates/bin/walle/tests/e2e.rs` (16 tests parametrized with a `_sqlite` twin);
+  `crates/bin/walle/tests/single_container.rs` (`kill_9_mid_batch_loses_nothing_and_keeps_order`,
+  `kill_9_with_exactly_once_kafka_delivers_each_change_once`, `second_run_on_the_same_file_is_refused`,
+  `noop_migrate_beside_a_running_process_succeeds`, `migrate_with_pending_beside_a_lock_holder_is_refused`,
+  `distributed_with_sqlite_refuses_to_start`, `cli_writes_beside_a_running_process`, `api_ui_and_oidc_sessions_on_sqlite`,
+  `backfill_on_sqlite_completes_in_order`, `sqlite_run_delivers_insert_update_delete_in_order`); shared helpers in
+  `tests/common/`.
+- Packaging: `Dockerfile` (`/var/lib/walle` owned by 65532, `SQLITE_TMPDIR`), `deploy/compose/docker-compose.sqlite.yml`
+  and a SQLite pass in `smoke.sh` (restart, `kill -s KILL` mid-burst), Helm `sqlite.*`, `templates/pvc-sqlite.yaml`,
+  helm-unittest cases, `ci/sqlite-values.yaml` and the kind e2e's `e2e/sqlite-values.yaml`; `licenses/C-LIBRARIES.md`
+  (SQLite, public domain).
+
+**Feature matrix.**
+
+| Feature | Postgres system DB | SQLite system DB |
+| --- | --- | --- |
+| Reader, workers, every sink, `exactly_once` | yes | yes |
+| Filters, routes, transforms | yes | yes |
+| Backfills, initial snapshots, DLQ and parking | yes | yes |
+| Retention, backlog limits, janitor, namespaces | yes (`VACUUM`) | yes (incremental vacuum and WAL checkpoint) |
+| Pipeline controls, API, UI, tail, audit, OIDC sessions | yes | yes |
+| Operator CLI (`log`, `dlq`, `backfill`, `schemas`, `describe`, `check`, `migrate`) | yes | yes, beside the running process |
+| `cluster.mode: distributed`, `walle cluster` | yes | refused |
+| Roles split across processes | yes | refused (one `walle run` per file) |
+| `system_db_pool` | used | ignored, one warning |
+| `walle migrate --require-stopped` | heartbeat check | the lock: a pending migrate is always refused while `run` holds it |
+| Helm `migrations.strategy` | `auto`, `hook`, `initContainer` | `auto` only |
+
+**Measured locally (measurements, not claims).** `docker build` on linux/arm64 (Docker Desktop on macOS, 2026-12-10): the
+image is 97,967,353 bytes (98 MB), under the 120 MB gate; the binary in it is 56,776,960 bytes (E6). The compose smoke's
+SQLite pass and the kind e2e with `sqlite-values.yaml` (kill -9 of the walle process, `Recreate` rollout) passed locally.
+No throughput or latency was measured for SQLite, and the docs make no performance claim.
+
+**Open items** (the controller finalizes this list in the final review).
+- `lock::tests::lock_is_released_on_drop` (`crates/log-sqlite/src/lock.rs`) is flaky; to be fixed in the final wave.
+- Deferred minors from the task reviews, listed in the decisions file under "Deferred minors"; triaged in the final review.

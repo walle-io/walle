@@ -4,7 +4,8 @@ the chart-owned keys are merged in: admin.enabled and admin.listen (probes, moni
 (the grace period), cluster.mode (from `mode`, distributed only), api.listen (the Service port, only
 when `api` is set) and telemetry.prometheus (only when a monitor is enabled). A user value for one of
 them is accepted only when it equals the chart's; otherwise the render fails and names the value to
-set. toYaml goes through JSON, so integers up to 2^53 keep their digits.
+set. With sqlite.enabled, system_db defaults to ${WALLE_SYSTEM_DB} and may only name it or the file.
+toYaml goes through JSON, so integers up to 2^53 keep their digits.
 */}}
 
 {{/* "true" when the config has an `api` block (the API Service and api.listen follow it), else "". */}}
@@ -27,6 +28,15 @@ set. toYaml goes through JSON, so integers up to 2^53 keep their digits.
 {{- end }}
 {{- else if $v.config }}
 {{- $cfg = deepCopy $v.config }}
+{{- end }}
+{{- /* With sqlite.enabled the chart sets WALLE_SYSTEM_DB to the volume's file, and system_db reads it. */}}
+{{- if $v.sqlite.enabled }}
+{{- $sqliteDb := "${WALLE_SYSTEM_DB}" }}
+{{- if not (get $cfg "system_db") }}
+{{- $_ := set $cfg "system_db" $sqliteDb }}
+{{- else if not (has (toString (get $cfg "system_db")) (list $sqliteDb (include "walle.sqliteUrl" .))) }}
+{{- fail (printf "config.system_db (%v) conflicts with sqlite.enabled, which keeps the system DB in %s; remove it or set it to ${WALLE_SYSTEM_DB}" (get $cfg "system_db") (include "walle.sqliteUrl" .)) }}
+{{- end }}
 {{- end }}
 {{- if not (get $cfg "system_db") }}
 {{- fail "config.system_db is required (for example system_db: ${WALLE_SYSTEM_DB}, with WALLE_SYSTEM_DB from secrets)" }}

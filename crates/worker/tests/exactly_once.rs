@@ -404,6 +404,80 @@ async fn eos_walle_commit_ahead_of_sink_stops() {
     assert_eq!(walle(log.as_ref()).await, Some(Offset(6)));
 }
 
+/// A sink offset past the log's end was stored against another log (a fresh or restored system
+/// DB): the partition refuses before delivering or committing anything.
+#[tokio::test]
+async fn eos_sink_ahead_of_log_end_refuses() {
+    let log = Arc::new(MemoryLog::new(1));
+    fill(log.as_ref(), &[1, 2, 3]).await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.set_committed(0, Some(commit(7, 4)));
+    let (_shutdown, handle) = spawn(eos_worker(
+        log.clone(),
+        Arc::new(MemoryParking::new()),
+        sink.clone(),
+        config(),
+    ));
+    let error = stopped_with(handle).await;
+    match &error {
+        WorkerError::SinkAheadOfLog {
+            pipeline,
+            partition,
+            sink,
+            walle,
+            end,
+        } => {
+            assert_eq!(
+                (pipeline.as_str(), *partition, *sink, *walle, *end),
+                (PIPELINE, 0, 7, 0, 3)
+            );
+        }
+        other => panic!("expected SinkAheadOfLog, got {other:?}"),
+    }
+    assert_eq!(
+        error.to_string(),
+        "pipeline p, partition 0: the sink has committed offset 7 but walle's log ends at 3 \
+         (walle has committed 0): the sink's position belongs to another log (a new or restored \
+         system DB), and resuming at it would skip entries; nothing was delivered. Give the \
+         pipeline a new sink position (Kafka: new `transactions.group_prefix` and \
+         `transactions.transactional_id_prefix`; NATS: a new `transactions.offsets_prefix`), \
+         then restart"
+    );
+    assert!(sink.writes().is_empty(), "nothing was delivered");
+    assert_eq!(
+        sink.committed(0),
+        Some(commit(7, 4)),
+        "the sink is untouched"
+    );
+    // The group joined at the log start and nothing moved it: no entry was skipped.
+    assert_eq!(walle(log.as_ref()).await.unwrap_or(Offset(0)), Offset(0));
+}
+
+/// A sink offset ahead of walle's but within the log (here exactly at its end) is a crash after
+/// the sink's commit: the worker catches up as before.
+#[tokio::test]
+async fn eos_sink_at_log_end_ahead_of_walle_catches_up() {
+    let log = Arc::new(MemoryLog::new(1));
+    fill(log.as_ref(), &[1, 2, 3, 4]).await;
+    walle_commit(log.as_ref(), 1).await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.set_committed(0, Some(commit(4, 2)));
+    let (shutdown, handle) = spawn(eos_worker(
+        log.clone(),
+        Arc::new(MemoryParking::new()),
+        sink.clone(),
+        config(),
+    ));
+    wait_until("walle caught up", Duration::from_secs(3), async || {
+        walle(log.as_ref()).await == Some(Offset(4))
+    })
+    .await;
+    fill(log.as_ref(), &[5, 6]).await;
+    wait_committed(log.as_ref(), &sink, 6).await;
+    stop(shutdown, handle).await;
+    assert_eq!(visible_lsns(&sink), vec![4, 5]);
+}
+
 /// Collects formatted `tracing` output.
 #[derive(Clone, Default)]
 struct Logs(Arc<Mutex<Vec<u8>>>);

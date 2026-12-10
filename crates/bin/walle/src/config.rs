@@ -20,6 +20,8 @@ use walle_transform::{
 };
 use walle_worker::{Discard, Exhausted, FailurePolicy, ParkLimits, RetryPolicy};
 
+use walle_log_sqlite::SqliteUrl;
+
 use crate::redact::redact_url;
 use crate::registry::default_sink_registry;
 
@@ -28,7 +30,14 @@ use crate::registry::default_sink_registry;
 #[derive(Clone, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// walle's own Postgres (a connection URL): etl state and the log.
+    /// walle's system DB: the log, etl state, parking, schemas, backfills, audit, instances,
+    /// controls and sessions. Either a Postgres connection URL (`postgres://` or
+    /// `postgresql://`), or `sqlite:` and a file path for single-container mode: one local file,
+    /// created with its directory at the first `walle run` or `walle migrate`.
+    /// `sqlite:///var/lib/walle/walle.db` is absolute; `sqlite://walle.db` and `sqlite:walle.db`
+    /// are relative to the working directory. A SQLite system DB takes no query parameters, refuses
+    /// `sqlite::memory:` (not durable) and `cluster.mode: distributed`, and admits one `walle run`
+    /// at a time (a lock on `<file>.lock`).
     pub system_db: String,
     /// The internal log: partitions, retention and default backlog limits.
     #[serde(default)]
@@ -76,6 +85,23 @@ pub struct Config {
     #[serde(skip)]
     literal_keys: Arc<LiteralKeys>,
 }
+
+/// Where the system DB lives, from the scheme of `system_db` (S3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SystemBackend {
+    /// `postgres://` or `postgresql://`.
+    Postgres,
+    /// `sqlite:`: one local file (single-container mode).
+    Sqlite(SqliteUrl),
+}
+
+/// The refusal of `cluster.mode: distributed` on a SQLite system DB (S4).
+pub const DISTRIBUTED_NEEDS_POSTGRES: &str = "cluster.mode: distributed needs a postgres:// \
+     system_db (single-container mode stores the system DB in SQLite)";
+
+/// The startup warning for `system_db_pool` on a SQLite system DB (S4).
+const SQLITE_IGNORES_POOL: &str = "system_db_pool is ignored with a sqlite: system_db (one writer \
+     connection and a fixed reader pool)";
 
 /// `cluster`: single or distributed mode and the lease timings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
@@ -1510,6 +1536,23 @@ impl Config {
         }
     }
 
+    /// The system DB's backend, from the scheme of `system_db`.
+    pub fn system_backend(&self) -> SystemBackend {
+        match SqliteUrl::parse(&self.system_db) {
+            Ok(url) => SystemBackend::Sqlite(url),
+            // A `sqlite:` URL that does not parse never passes validation.
+            Err(_) => SystemBackend::Postgres,
+        }
+    }
+
+    /// The startup warning for settings a SQLite system DB ignores (`system_db_pool`); `None`
+    /// for Postgres or when none is set.
+    pub fn ignored_sqlite_settings(&self) -> Option<&'static str> {
+        (matches!(self.system_backend(), SystemBackend::Sqlite(_))
+            && self.system_db_pool != SystemDbPoolConfig::default())
+        .then_some(SQLITE_IGNORES_POOL)
+    }
+
     /// The mode this config runs in; `single` when `cluster` is omitted.
     pub fn cluster_mode(&self) -> ClusterMode {
         self.cluster.map_or(ClusterMode::Single, |c| c.mode)
@@ -1524,6 +1567,14 @@ impl Config {
         let invalid = |msg: String| Err(ConfigError::Invalid(msg));
         if let Some(why) = self.cluster.and_then(|c| c.validate().err()) {
             return invalid(why);
+        }
+        if SqliteUrl::is_sqlite(&self.system_db) {
+            if let Err(why) = SqliteUrl::parse(&self.system_db) {
+                return invalid(why.to_string());
+            }
+            if self.cluster_mode() == ClusterMode::Distributed {
+                return invalid(DISTRIBUTED_NEEDS_POSTGRES.into());
+            }
         }
         if self.log.partitions == 0 {
             return invalid("log.partitions must be greater than 0".into());
@@ -3931,5 +3982,77 @@ pipelines:
         let yaml = MINIMAL.to_owned() + &block;
         let config = parse(&yaml).unwrap();
         assert_eq!(config.log.partitions, 16);
+    }
+
+    /// `MINIMAL` with `system_db` replaced by `url`.
+    fn with_system_db(url: &str) -> String {
+        MINIMAL.replace(
+            "system_db: postgres://sys",
+            &format!("system_db: \"{url}\""),
+        )
+    }
+
+    #[test]
+    fn sqlite_system_db_selects_sqlite_backend() {
+        for (url, path) in [
+            (
+                "sqlite:///var/lib/walle/walle.db",
+                "/var/lib/walle/walle.db",
+            ),
+            ("sqlite://data/walle.db", "data/walle.db"),
+            ("sqlite:walle.db", "walle.db"),
+        ] {
+            let config = parse(&with_system_db(url)).unwrap();
+            assert_eq!(
+                config.system_backend(),
+                SystemBackend::Sqlite(walle_log_sqlite::SqliteUrl { path: path.into() }),
+                "{url}"
+            );
+        }
+        for url in ["postgres://sys", "postgresql://u@h/db"] {
+            let config = parse(&with_system_db(url)).unwrap();
+            assert_eq!(config.system_backend(), SystemBackend::Postgres, "{url}");
+        }
+    }
+
+    #[test]
+    fn distributed_with_sqlite_is_refused() {
+        let yaml =
+            with_system_db("sqlite:///var/lib/walle/walle.db") + "cluster: { mode: distributed }\n";
+        let err = parse(&yaml).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Invalid(msg) if msg == "cluster.mode: distributed needs a postgres:// system_db (single-container mode stores the system DB in SQLite)"),
+            "{err}"
+        );
+        // Single mode is fine.
+        parse(&(with_system_db("sqlite:///w.db") + "cluster: { mode: single }\n")).unwrap();
+    }
+
+    #[test]
+    fn sqlite_memory_is_refused() {
+        for url in ["sqlite::memory:", "sqlite://:memory:"] {
+            let err = parse(&with_system_db(url)).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Invalid(msg) if msg == "system_db: sqlite::memory: is not durable; give a file path"),
+                "{url}: {err}"
+            );
+        }
+        let err = parse(&with_system_db("sqlite:///w.db?mode=rwc")).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Invalid(msg) if msg == "system_db: sqlite URLs take no query parameters"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn system_db_pool_with_sqlite_is_accepted() {
+        let yaml = with_system_db("sqlite:///w.db") + "system_db_pool: { reader: 7, worker: 9 }\n";
+        let config = parse(&yaml).unwrap();
+        assert!(matches!(config.system_backend(), SystemBackend::Sqlite(_)));
+        assert!(config.ignored_sqlite_settings().is_some());
+        let config = parse(&with_system_db("sqlite:///w.db")).unwrap();
+        assert!(config.ignored_sqlite_settings().is_none());
+        let config = parse(&(MINIMAL.to_owned() + "system_db_pool: { reader: 7 }\n")).unwrap();
+        assert!(config.ignored_sqlite_settings().is_none());
     }
 }

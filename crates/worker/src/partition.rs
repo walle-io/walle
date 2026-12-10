@@ -102,7 +102,7 @@ use crate::{SinkHandle, StartGate, WorkerConfig, WorkerError};
 
 /// Longest an idle (or held-back) partition sleeps before checking the log and the parked store
 /// again; also bounds how late an operator's change to the parked store is noticed.
-const IDLE_WAIT: Duration = Duration::from_secs(1);
+pub const IDLE_WAIT: Duration = Duration::from_secs(1);
 /// `expire_dead` runs at most this often (measured on the worker clock).
 const EXPIRY_INTERVAL_MICROS: i64 = 30_000_000;
 /// The "parked store full" warning is logged at most this often.

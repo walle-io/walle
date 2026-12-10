@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Brings the compose example up, sends one change through it, checks the operator commands and a
-# clean stop, then removes everything. Extra arguments are compose global flags, for example
+# clean stop, then removes everything. Run without arguments, it then does the same with the system
+# DB in SQLite (docker-compose.sqlite.yml), adding a restart and a kill -9 during a burst of
+# inserts. Extra arguments are compose global flags (and skip the SQLite pass), for example
 #   smoke.sh -f docker-compose.yml -f docker-compose.separate-db.yml
 #   WALLE_CONFIG_FILE=walle.kafka.yaml smoke.sh --profile kafka
 #   WALLE_CONFIG_FILE=walle.nats.yaml smoke.sh --profile nats
@@ -16,7 +18,8 @@ if printf '%s\n' "$@" | grep -qx oidc; then
   export WALLE_CONFIG_FILE="${WALLE_CONFIG_FILE:-walle.oidc.yaml}"
 fi
 dc() { docker compose "$@"; }
-trap 'dc "$@" down -v >/dev/null 2>&1 || true' EXIT
+sq() { docker compose -f docker-compose.yml -f docker-compose.sqlite.yml "$@"; }
+trap 'dc "$@" down -v >/dev/null 2>&1 || true; sq down -v >/dev/null 2>&1 || true' EXIT
 
 dc "$@" up -d --wait --wait-timeout 120
 curl -fsS 127.0.0.1:9464/readyz >/dev/null
@@ -117,4 +120,79 @@ grep -q "up to date" <<<"$out"
 dc "$@" stop -t 30 walle
 code=$(dc "$@" ps -a --format json walle | grep -o '"ExitCode":[0-9]*' | head -1 | cut -d: -f2)
 [ "$code" = 0 ] || { echo "smoke: walle exited with ${code:-unknown}" >&2; exit 1; }
+[ "$#" -eq 0 ] || { echo "smoke: ok"; exit 0; }
+
+# The SQLite pass: the same stack with docker-compose.sqlite.yml, so walle's system DB is the file
+# /var/lib/walle/walle.db on the volume walle-data (Linux, so SQLite's fsync is a real one).
+dc down -v >/dev/null 2>&1
+echo "smoke: sqlite pass"
+sq up -d --wait --wait-timeout 120
+
+# Waits up to $2 seconds for the receiver to log the insert of every order in $1 (a list of ids).
+wait_orders() {
+  local deadline=$((SECONDS + $2)) logs missing
+  while :; do
+    logs=$(sq logs receiver 2>/dev/null || true)
+    missing=
+    for id in $1; do
+      grep -qF "\"after\":{\"id\":{\"t\":\"int\",\"v\":$id}" <<<"$logs" || missing="$missing $id"
+    done
+    [ -n "$missing" ] || return 0
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "smoke: webhook never received order(s)$missing" >&2; sq logs walle >&2; exit 1
+    fi
+    sleep 1
+  done
+}
+insert() {
+  sq exec -T postgres psql -U postgres -d app -v ON_ERROR_STOP=1 -qc "insert into public.orders values ($1, 'new', 9.5)"
+}
+
+insert 1
+wait_orders 1 30
+echo "smoke: sqlite: webhook received order 1"
+
+out=$(sq exec -T walle walle log status)
+echo "$out"
+# Proof that the system DB is the SQLite file: the cluster commands refuse it by name.
+if out=$(sq exec -T walle walle cluster status 2>&1); then
+  echo "smoke: walle cluster status succeeded, so the system DB is not SQLite: $out" >&2; exit 1
+fi
+grep -qF "this one is SQLite (" <<<"$out" \
+  || { echo "smoke: walle cluster status did not name the SQLite system DB: $out" >&2; exit 1; }
+echo "smoke: sqlite: log status ok, system DB is SQLite"
+
+sq restart walle
+insert 2
+wait_orders 2 60
+echo "smoke: sqlite: order 2 arrived after a restart"
+
+# kill -9 while a burst of single-row transactions runs: after the restart every acked insert arrives.
+burst=$(seq 1000 1299)
+sq exec -T postgres psql -U postgres -d app -v ON_ERROR_STOP=1 -qc \
+  "do \$\$ begin for i in 1000..1299 loop insert into public.orders values (i, 'new', 9.5); commit; perform pg_sleep(0.01); end loop; end \$\$" &
+burst_pid=$!
+sleep 1
+sq kill -s KILL walle
+echo "smoke: sqlite: walle killed with SIGKILL mid-burst"
+sq up -d --wait --wait-timeout 120 walle
+wait "$burst_pid" || { echo "smoke: the insert burst failed" >&2; exit 1; }
+wait_orders "$burst" 90
+echo "smoke: sqlite: all 300 orders of the burst arrived after kill -9"
+
+# Beside the running process: a no-op migrate exits 0 without the data-file lock, and a second
+# walle process (the image's default command, walle run) on the same file is refused.
+out=$(sq run --rm -T walle migrate)
+echo "$out"
+grep -q "up to date" <<<"$out"
+if out=$(timeout 60 docker compose -f docker-compose.yml -f docker-compose.sqlite.yml run --rm -T walle 2>&1); then
+  echo "smoke: a second walle run on the same file was not refused: $out" >&2; exit 1
+fi
+grep -qF "another walle process is running on /var/lib/walle/walle.db (lock /var/lib/walle/walle.db.lock)" <<<"$out" \
+  || { echo "smoke: the second walle run failed without the lock message: $out" >&2; exit 1; }
+echo "smoke: sqlite: no-op migrate ok, second walle run refused"
+
+sq stop -t 30 walle
+code=$(sq ps -a --format json walle | grep -o '"ExitCode":[0-9]*' | head -1 | cut -d: -f2)
+[ "$code" = 0 ] || { echo "smoke: sqlite: walle exited with ${code:-unknown}" >&2; exit 1; }
 echo "smoke: ok"

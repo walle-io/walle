@@ -10,6 +10,8 @@ mod replay_test;
 mod seed;
 mod slot_stats;
 mod source;
+mod sqlite_store;
+mod state_store;
 mod store;
 mod union;
 
@@ -21,6 +23,7 @@ pub use slot_stats::{SlotStats, SlotStatsHandle, slot_stats};
 pub use source::{
     InitialSnapshot, MemoryBackpressure, PostgresSource, PostgresSourceConfig, TakeoverPolicy,
 };
+pub use state_store::StateStoreConfig;
 
 /// The name of the apply-worker replication slot etl creates for the pipeline `pipeline_id` (a
 /// source id), as [`PostgresSource::slot_name`] reports it.

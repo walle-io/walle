@@ -1,0 +1,35 @@
+[package]
+name = "walle-log-sqlite"
+description = "SQLite-backed walle system DB (single-container mode)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+serde_json.workspace = true
+# `sqlite-bundled` only: not `sqlite`, which adds load-extension, unlock-notify and deserialize (S1).
+sqlx = { workspace = true, features = ["sqlite-bundled"] }
+thiserror.workspace = true
+tokio.workspace = true
+# `SqliteSessions` (S9): tower-sessions' store trait, and the record encoding `PgSessions` uses.
+# Not tower-sessions-sqlx-store's `sqlite` feature, which enables sqlx's full `sqlite` (S1).
+tower-sessions-core.workspace = true
+rmp-serde.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid = { workspace = true, features = ["std"] }
+walle-core.workspace = true
+
+[dev-dependencies]
+# `cookie::time`: session expiry dates in tests/sessions.rs.
+cookie.workspace = true
+futures.workspace = true
+tempfile.workspace = true
+walle-testkit.workspace = true
+
+[lints]
+workspace = true

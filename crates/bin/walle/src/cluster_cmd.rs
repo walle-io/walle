@@ -15,7 +15,7 @@ use walle_core::cluster::{ClusterMode, ClusterView, LeaseError, LeaseName, Membe
 use walle_core::instances::{InstanceError, InstanceListing, InstanceRegistry, is_stale};
 use walle_log_sql::{PgInstances, cluster_view};
 
-use crate::config::Config;
+use crate::config::{Config, SystemBackend};
 
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct ClusterArgs {
@@ -36,6 +36,9 @@ pub enum ClusterAction {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClusterCmdError {
+    /// Leases and membership live in Postgres only (S4).
+    #[error("walle cluster needs a Postgres system DB; this one is SQLite ({})", .0.display())]
+    Sqlite(std::path::PathBuf),
     #[error("system DB: {0}")]
     Connect(#[from] sqlx::Error),
     #[error("instance registry: {0}")]
@@ -113,6 +116,7 @@ pub async fn connect_and_run_cluster(
     action: ClusterAction,
     out: &mut dyn Write,
 ) -> Result<(), ClusterCmdError> {
+    refuse_sqlite(config)?;
     let ClusterAction::Status { json } = action;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
@@ -129,6 +133,15 @@ pub async fn connect_and_run_cluster(
         write!(out, "{}", render(&status))?;
     }
     Ok(())
+}
+
+/// Refuse a SQLite system DB: it has no cluster (`main` checks this before the migration gate,
+/// so the operator sees this rather than a migration error).
+pub fn refuse_sqlite(config: &Config) -> Result<(), ClusterCmdError> {
+    match config.system_backend() {
+        SystemBackend::Sqlite(url) => Err(ClusterCmdError::Sqlite(url.path)),
+        SystemBackend::Postgres => Ok(()),
+    }
 }
 
 /// The status of the cluster from the instance registry's `listing` and the cluster tables'
@@ -392,6 +405,25 @@ mod tests {
 
     const S: i64 = 1_000_000;
     const NOW: i64 = 1_000_000 * S;
+
+    #[tokio::test]
+    async fn cluster_refuses_sqlite() {
+        let config =
+            Config::parse_with_env("system_db: sqlite:///var/lib/walle/walle.db\n", |_| None)
+                .unwrap();
+        let expected = "walle cluster needs a Postgres system DB; this one is SQLite \
+                        (/var/lib/walle/walle.db)";
+        assert_eq!(refuse_sqlite(&config).unwrap_err().to_string(), expected);
+        let mut out = Vec::new();
+        let error =
+            connect_and_run_cluster(&config, ClusterAction::Status { json: false }, &mut out)
+                .await
+                .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert!(out.is_empty());
+        let postgres = Config::parse_with_env("system_db: postgres://u@h/db\n", |_| None).unwrap();
+        refuse_sqlite(&postgres).unwrap();
+    }
     const TTL: Duration = Duration::from_secs(10);
 
     fn id(n: u128) -> MemberId {

@@ -9,8 +9,8 @@ Names, labels and shared lookups. Every template in this chart uses only functio
 
 {{/*
 The full name prefix of every resource: fullnameOverride, else the release name when it already
-contains the chart name, else "<release>-<chart>". The role suffixes (-reader, -worker, -api,
--migrate, -metrics) are at most 8 characters, so it is cut at 55.
+contains the chart name, else "<release>-<chart>". The suffixes (-reader, -worker, -api,
+-migrate, -metrics, -sqlite) are at most 8 characters, so it is cut at 55.
 */}}
 {{- define "walle.fullname" -}}
 {{- if .Values.fullnameOverride }}
@@ -76,6 +76,38 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service }}
 {{- "hook" }}
 {{- else }}
 {{- "auto" }}
+{{- end }}
+{{- end }}
+
+{{/*
+Single-container mode (sqlite.enabled): the system DB in a SQLite file on a ReadWriteOnce volume.
+Only one process may open the file (walle run holds its data-file lock), so it needs the single
+Deployment (one replica, Recreate), and walle run applies the migrations itself under that lock: a
+hook Job or an init container would need the volume, and the lock, beside the running pod.
+*/}}
+
+{{/* The data directory the volume is mounted at, and the system DB URL in it. */}}
+{{- define "walle.sqliteDir" -}}
+/var/lib/walle
+{{- end }}
+{{- define "walle.sqliteUrl" -}}
+{{- printf "sqlite://%s/walle.db" (include "walle.sqliteDir" .) }}
+{{- end }}
+
+{{/* The claim mounted at the data directory: sqlite.persistence.existingClaim, else the chart's. */}}
+{{- define "walle.sqliteClaim" -}}
+{{- .Values.sqlite.persistence.existingClaim | default (printf "%s-sqlite" (include "walle.fullname" .)) }}
+{{- end }}
+
+{{/* Fails the render when sqlite.enabled is combined with what it cannot run under. Renders nothing. */}}
+{{- define "walle.sqliteChecks" -}}
+{{- if .Values.sqlite.enabled }}
+{{- if ne .Values.mode "single" }}
+{{- fail "sqlite.enabled needs mode: single" }}
+{{- end }}
+{{- if ne (include "walle.migrationsStrategy" .) "auto" }}
+{{- fail "sqlite.enabled needs migrations.strategy auto (walle run migrates the SQLite file under its lock)" }}
+{{- end }}
 {{- end }}
 {{- end }}
 

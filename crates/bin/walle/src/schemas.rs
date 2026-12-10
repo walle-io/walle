@@ -5,11 +5,11 @@
 
 use std::io::Write;
 
+use crate::config::Config;
+use crate::run::RunError;
+use crate::system::{PoolRole, Purpose, SystemDb};
 use walle_core::SourceId;
 use walle_core::schema::{SchemaError, SchemaRegistry};
-use walle_log_sql::PgSchemaRegistry;
-
-use crate::config::Config;
 
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct SchemasArgs {
@@ -43,6 +43,8 @@ pub enum SchemasError {
     InvalidTable(String),
     #[error(transparent)]
     Registry(#[from] SchemaError),
+    #[error(transparent)]
+    System(#[from] RunError),
     #[error("cannot write output: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -53,9 +55,12 @@ pub async fn connect_and_run_schemas(
     action: SchemasAction,
     out: &mut dyn Write,
 ) -> Result<(), SchemasError> {
-    let registry = PgSchemaRegistry::connect(&config.system_db).await?;
+    let registry = SystemDb::connect(config, Purpose::Cli)
+        .await?
+        .schemas(PoolRole::Api)
+        .await?;
     let sources: Vec<String> = config.sources.iter().map(|s| s.id.clone()).collect();
-    run_schemas(&registry, &sources, action, out).await
+    run_schemas(registry.as_ref(), &sources, action, out).await
 }
 
 /// Run `action` against `registry`; `sources` are the configured source ids.

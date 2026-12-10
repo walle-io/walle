@@ -8,6 +8,7 @@ those bundled by the crates pinned in `Cargo.lock`.
 | --- | --- | --- | --- |
 | librdkafka | 2.16.0 | BSD-2-Clause | `rdkafka-sys` 4.11.0+2.16.0 |
 | OpenSSL | 3.6.3 | Apache-2.0 | `openssl-src` 300.6.1+3.6.3 |
+| SQLite | 3.54.1 | Public domain | `libsqlite3-sys` 0.40.0 |
 | zlib | 1.4 | Zlib | `libz-sys` 1.1.33 |
 | zstd | 1.6.0 | BSD-3-Clause | `zstd-sys` 2.2.0+zstd.1.6.0 |
 
@@ -848,6 +849,17 @@ nanopb, tinycthread); their notices are in its `LICENSES.txt`, reproduced here:
           of your accepting any such warranty or additional liability.
     
        END OF TERMS AND CONDITIONS
+
+## SQLite (public domain)
+
+SQLite is in the public domain (https://sqlite.org/copyright.html). The notice in its source:
+
+    The author disclaims copyright to this source code.  In place of
+    a legal notice, here is a blessing:
+    
+       May you do good and not evil.
+       May you find forgiveness for yourself and forgive others.
+       May you share freely, never taking more than you give.
 
 ## zlib (Zlib)
 

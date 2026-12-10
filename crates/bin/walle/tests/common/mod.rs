@@ -298,6 +298,28 @@ impl Writers {
     /// writers, each updating its own `keys` keys to the next version every `pause` (one
     /// statement, so one transaction, per round).
     pub async fn start_with(src: &str, writers: i64, keys: i64, pause: Duration) -> Writers {
+        Writers::start_inner(src, writers, keys, None, pause).await
+    }
+
+    /// [`Writers::start_with`], each writer stopping by itself after `rounds` rounds; collect
+    /// them with [`Writers::finish`].
+    pub async fn start_rounds(
+        src: &str,
+        writers: i64,
+        keys: i64,
+        rounds: i64,
+        pause: Duration,
+    ) -> Writers {
+        Writers::start_inner(src, writers, keys, Some(rounds), pause).await
+    }
+
+    async fn start_inner(
+        src: &str,
+        writers: i64,
+        keys: i64,
+        rounds: Option<i64>,
+        pause: Duration,
+    ) -> Writers {
         exec(
             src,
             &format!(
@@ -315,7 +337,7 @@ impl Writers {
                     let mut written: BTreeSet<(i64, i64)> = (lo..=hi).map(|id| (id, 0)).collect();
                     let mut conn = PgConnection::connect(&src).await.expect("connect src");
                     let mut round = 0;
-                    while !stop.load(Ordering::SeqCst) {
+                    while !stop.load(Ordering::SeqCst) && rounds.is_none_or(|r| round < r) {
                         round += 1;
                         sqlx::query("update items set v = $1 where id between $2 and $3")
                             .bind(round)
@@ -337,11 +359,128 @@ impl Writers {
     /// Stops the writers; every `(key, version)` they wrote.
     pub async fn stop(self) -> BTreeSet<(i64, i64)> {
         self.stop.store(true, Ordering::SeqCst);
+        self.finish().await
+    }
+
+    /// Waits for the writers of [`Writers::start_rounds`] to finish their rounds; every `(key,
+    /// version)` they wrote.
+    pub async fn finish(self) -> BTreeSet<(i64, i64)> {
         let mut all = BTreeSet::new();
         for task in self.tasks {
             all.extend(task.await.expect("writer"));
         }
         all
+    }
+}
+
+/// The table of the backfill tests. Writers only ever run `version = version + 1`, so per key the
+/// version orders the row's states, and a row read by a chunk carries the version of the last
+/// transaction its snapshot saw.
+pub const VERSIONED_DDL: &str = "create table versioned(id int primary key, version int not null); \
+     create publication e2e_pub for table versioned;";
+pub const VERSIONED: &str = "versioned";
+
+/// `VERSIONED_DDL` plus rows `1..=rows`, all at version 0. They exist before walle starts, so
+/// only a backfill can deliver them.
+pub fn versioned_ddl(rows: i64) -> String {
+    format!("{VERSIONED_DDL} insert into versioned select g, 0 from generate_series(1, {rows}) g;")
+}
+
+/// The source's rows of `versioned`, `id → version`.
+pub async fn source_versions(src: &str) -> HashMap<i64, i64> {
+    let mut conn = PgConnection::connect(src).await.expect("connect src");
+    let rows: Vec<(i32, i32)> = sqlx::query_as("select id, version from versioned")
+        .fetch_all(&mut conn)
+        .await
+        .expect("read versioned");
+    rows.into_iter()
+        .map(|(id, v)| (i64::from(id), i64::from(v)))
+        .collect()
+}
+
+/// The last delivered version of every key of `versioned`, after dropping duplicates (`None`
+/// for a delete).
+pub fn delivered_versions(changes: &[Change]) -> HashMap<i64, Option<i64>> {
+    distinct(changes)
+        .into_iter()
+        .filter(|c| c.table == VERSIONED)
+        .map(|c| {
+            let version = c.after.as_ref().map(|row| match row.0.as_slice() {
+                [_, Value::Int(v)] => *v,
+                other => panic!("unexpected row {other:?}"),
+            });
+            (int_key(c), version)
+        })
+        .collect()
+}
+
+/// Writers each running single-row transactions `version = version + 1` on random keys of
+/// `1..=keys` of `versioned` until stopped.
+pub struct VersionedWriters {
+    stop: Arc<AtomicBool>,
+    tasks: Vec<JoinHandle<u64>>,
+}
+
+impl VersionedWriters {
+    pub fn spawn(src: &str, writers: u64, keys: i64) -> VersionedWriters {
+        let stop = Arc::new(AtomicBool::new(false));
+        let tasks = (0..writers)
+            .map(|n| {
+                let (src, stop) = (src.to_owned(), Arc::clone(&stop));
+                tokio::spawn(async move {
+                    let mut conn = PgConnection::connect(&src).await.expect("connect writer");
+                    // xorshift64*, seeded per writer: random enough, no dependency.
+                    let mut state = 0x9E37_79B9_7F4A_7C15_u64 ^ (n + 1).wrapping_mul(0xA24B_AED4);
+                    let mut updates = 0;
+                    while !stop.load(Ordering::SeqCst) {
+                        state ^= state >> 12;
+                        state ^= state << 25;
+                        state ^= state >> 27;
+                        let r = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+                        let key = i64::try_from(r % u64::try_from(keys).unwrap()).unwrap() + 1;
+                        sqlx::query("update versioned set version = version + 1 where id = $1")
+                            .bind(i32::try_from(key).unwrap())
+                            .execute(&mut conn)
+                            .await
+                            .expect("writer update");
+                        updates += 1;
+                    }
+                    updates
+                })
+            })
+            .collect();
+        VersionedWriters { stop, tasks }
+    }
+
+    /// Stop every writer; the number of committed updates.
+    pub async fn stop(self) -> u64 {
+        self.stop.store(true, Ordering::SeqCst);
+        let mut total = 0;
+        for task in self.tasks {
+            total += task.await.expect("writer task");
+        }
+        total
+    }
+}
+
+/// Wait until no replication slot of the source DB at `src` is in use (a killed reader's
+/// walsender lingers until Postgres notices the closed connection).
+pub async fn wait_for_inactive_slot(src: &str) {
+    let deadline = Instant::now() + WAIT;
+    let mut conn = PgConnection::connect(src).await.expect("connect");
+    loop {
+        let active: i64 = sqlx::query_scalar(
+            "select count(*) from pg_replication_slots \
+             where database = current_database() and active",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .expect("query slots");
+        if active == 0 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "replication slot still active");
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -736,6 +875,55 @@ pub async fn read_log_entries(sys: &mut PgConnection) -> Vec<(u32, u64, Change)>
                 .zip(start..)
                 .map(move |(c, o)| (p, o, c))
         })
+        .collect()
+}
+
+/// Every change in the log of `config`'s system DB, of either backend, with its logical partition
+/// and offset, read through the log traits as an operator command opens them: namespace by
+/// namespace and partition by partition, in offset order (as [`read_log_entries`]). The shared
+/// range's own entries, if any, show under every view: these tests' logs have none. Reads from
+/// offset 0, so retention must not have trimmed the log.
+pub async fn read_log_entries_of(config: &walle::config::Config) -> Vec<(u32, u64, Change)> {
+    use walle::system::{PoolRole, Purpose, SystemDb};
+    use walle_core::log::{Offset, SHARED_NAMESPACE};
+    let db = SystemDb::connect(config, Purpose::Cli)
+        .await
+        .expect("open the system DB");
+    let log = db
+        .log_namespaces(PoolRole::Api)
+        .await
+        .expect("open the log");
+    let mut entries = Vec::new();
+    for namespace in log.namespaces().await.expect("list namespaces") {
+        if namespace.id == SHARED_NAMESPACE {
+            continue;
+        }
+        let view = log
+            .open(&walle_core::SourceId::from(namespace.id.as_str()))
+            .await
+            .expect("open the namespace");
+        for p in 0..view.partitions() {
+            let end = view.end(p).await.expect("read the log end");
+            let mut from = Offset(0);
+            while from < end {
+                let batch = view.read(p, from, 10_000).await.expect("read the log");
+                let Some(last) = batch.last() else { break };
+                from = Offset(last.offset.0 + 1);
+                entries.extend(batch.into_iter().map(|e| (p, e.offset.0, e.change)));
+            }
+        }
+    }
+    db.close().await;
+    entries
+}
+
+/// Every change in the log of `config`'s system DB, of either backend, partition by partition
+/// in offset order (as [`read_log`]); see [`read_log_entries_of`].
+pub async fn read_log_of(config: &walle::config::Config) -> Vec<Change> {
+    read_log_entries_of(config)
+        .await
+        .into_iter()
+        .map(|(_, _, change)| change)
         .collect()
 }
 

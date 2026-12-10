@@ -18,6 +18,8 @@
 # then open http://localhost:8464 (the browser must resolve dex.localhost to loopback, as
 # browsers do).
 # Separate system DB: docker compose -f docker-compose.yml -f docker-compose.separate-db.yml up -d --wait
+# System DB in SQLite (single container, no Postgres of walle's own):
+#   docker compose -f docker-compose.yml -f docker-compose.sqlite.yml up -d --wait
 # Variables the config files interpolate; shared by walle and the optional migrate one-shot.
 x-walle-env: &walle-env
   WALLE_SYSTEM_DB: postgres://walle:walle@postgres:5432/walle

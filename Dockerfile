@@ -44,6 +44,8 @@ RUN rustup-init -y --no-modify-path --profile minimal --default-toolchain ${RUST
 RUN --mount=type=cache,id=cargo-registry-wolfi-${TARGETARCH},target=/root/.cargo/registry \
     --mount=type=cache,id=cargo-git-wolfi-${TARGETARCH},target=/root/.cargo/git \
     cargo install --locked cargo-about@${CARGO_ABOUT_VERSION} --features cli
+# The empty data directory of single-container mode, copied into the runtime image (it has no shell).
+RUN mkdir -p /out/var-lib-walle
 WORKDIR /src
 COPY . .
 COPY --from=ui /ui/dist ui/dist
@@ -94,8 +96,15 @@ COPY LICENSE /usr/share/doc/walle/LICENSE
 COPY --from=build /out/THIRD-PARTY-LICENSES.html /usr/share/doc/walle/THIRD-PARTY-LICENSES.html
 COPY --from=ui /ui/dist/THIRD-PARTY-LICENSES.txt /usr/share/doc/walle/THIRD-PARTY-LICENSES-UI.txt
 COPY licenses/C-LIBRARIES.md /usr/share/doc/walle/licenses/C-LIBRARIES.md
+# Single-container mode keeps the system DB in a SQLite file under /var/lib/walle
+# (`system_db: sqlite:///var/lib/walle/walle.db`). The directory is owned by the runtime user, so a
+# volume mounted there is writable: Docker copies this ownership into a new named volume.
+COPY --from=build --chown=65532:65532 /out/var-lib-walle /var/lib/walle
 # `--config` reads WALLE_CONFIG, so `walle health` and the operator commands find the mounted file too.
-ENV WALLE_CONFIG=/etc/walle/walle.yaml
+# SQLITE_TMPDIR points SQLite's temporary files (statement journals that spill, large sorts) at the
+# data directory: the root filesystem is read-only in the compose example and the Helm chart.
+ENV WALLE_CONFIG=/etc/walle/walle.yaml \
+    SQLITE_TMPDIR=/var/lib/walle
 USER 65532
 # 9464 is the admin listener, 8464 the management API (when the config has an `api` section).
 EXPOSE 9464 8464

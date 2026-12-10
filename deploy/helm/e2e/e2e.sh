@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end test of the chart on kind: single mode with the migration hook Job on install, an
-# in-place upgrade to distributed mode (the hook again), a reader failover and a config roll, each proven by a row inserted at
+# in-place upgrade to distributed mode (the hook again), a reader failover and a config roll, then a
+# fresh install in single-container mode (sqlite-values.yaml: the system DB in SQLite on a
+# PersistentVolumeClaim) with a kill -9 and a Recreate restart, each proven by a row inserted at
 # the source arriving at the webhook receiver. Exits 0 only when every assertion passed.
 #
 # Needs kind, kubectl, helm, jq, docker and timeout on PATH, and the image WALLE_IMAGE (default walle:dev, from
@@ -195,6 +197,61 @@ done <<<"$before"
 insert_order 4
 wait_for_order 4 90
 phase_done config-roll
+
+# 6. Single-container mode, a fresh install: the Postgres-backed release is removed and the source's
+# replication slots with it (the new system DB knows none of them), then sqlite-values.yaml keeps the
+# system DB in a SQLite file on the chart's ReadWriteOnce PVC, migrated by walle run under its lock.
+helm uninstall walle --wait --timeout 3m
+deadline=$((SECONDS + 60))
+until n=$(timeout 15 kubectl exec deploy/postgres -- psql -U postgres -tA \
+    -c "select count(*) from pg_replication_slots where active" 2>/dev/null) && [ "$n" = 0 ]; do
+  [ "$SECONDS" -lt "$deadline" ] || fail "replication slots still active 60s after the uninstall"
+  sleep 1
+done
+kubectl exec deploy/postgres -- psql -U postgres -tA -v ON_ERROR_STOP=1 \
+  -c "select pg_drop_replication_slot(slot_name) from pg_replication_slots" >/dev/null
+helm install walle "$CHART" -f sqlite-values.yaml "${image_args[@]}" --wait --timeout 5m
+[ "$(kubectl get pvc walle-sqlite -o jsonpath='{.status.phase}')" = Bound ] \
+  || fail "the PVC walle-sqlite is not Bound: $(kubectl get pvc walle-sqlite -o wide)"
+[ "$(kubectl get deploy walle -o jsonpath='{.spec.replicas} {.spec.strategy.type}')" = "1 Recreate" ] \
+  || fail "the single Deployment is not one replica with Recreate"
+deadline=$((SECONDS + 60))
+while n=$(timeout 15 kubectl exec deploy/postgres -- psql -U postgres -tA \
+    -c "select count(*) from pg_replication_slots where active" 2>/dev/null || true)
+  [ "${n:-0}" -lt 1 ]; do
+  [ "$SECONDS" -lt "$deadline" ] || fail "no active replication slot 60s after the sqlite install"
+  sleep 1
+done
+insert_order 5
+wait_for_order 5 60
+status=$(timeout 15 kubectl exec deploy/walle -- walle log status) || fail "walle log status failed: $status"
+log "walle log status on the SQLite system DB: ok"
+# kill -9 of the walle process: the container restarts in the same pod, on the same volume, and
+# takes the data-file lock again (the kernel released it with the process).
+pod=$(kubectl get pods -l app.kubernetes.io/instance=walle,app.kubernetes.io/component=single -o jsonpath='{.items[0].metadata.name}')
+node="$CLUSTER-control-plane"
+sandbox=$(docker exec "$node" crictl pods -q --name "^$pod\$" --namespace default --state ready)
+container=$(docker exec "$node" crictl ps -q --name '^walle$' --pod "$sandbox")
+pid=$(docker exec "$node" crictl inspect --output go-template --template '{{.info.pid}}' "$container")
+[ -n "$pid" ] || fail "no walle process found for $pod"
+log "SIGKILL to walle in $pod (pid $pid on the node)"
+docker exec "$node" kill -9 "$pid" || fail "could not kill pid $pid of $pod"
+insert_order 6
+# The pod's status reports the restart a moment after the container is running again.
+deadline=$((SECONDS + 60))
+until restarts=$(kubectl get pod "$pod" -o jsonpath='{.status.containerStatuses[0].restartCount}') \
+  && [ "${restarts:-0}" -ge 1 ]; do
+  [ "$SECONDS" -lt "$deadline" ] || fail "the walle container of $pod did not restart within 60s of the kill (restartCount ${restarts:-none})"
+  sleep 1
+done
+log "the walle container restarted ($restarts)"
+wait_for_order 6 120
+# A rollout replaces the pod with Recreate: the old pod is gone before the new one mounts the volume.
+kubectl rollout restart deploy/walle >/dev/null
+kubectl rollout status deploy/walle --timeout=180s
+insert_order 7
+wait_for_order 7 90
+phase_done sqlite
 
 echo "e2e: every assertion passed"
 printf '  %s\n' "${timings[@]}"

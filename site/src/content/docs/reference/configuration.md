@@ -15,7 +15,7 @@ walle reads one YAML file (`walle.yaml`); any string value may reference an envi
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `system_db` | string | required | walle's own Postgres (a connection URL): etl state and the log. |
+| `system_db` | string | required | walle's system DB: the log, etl state, parking, schemas, backfills, audit, instances, controls and sessions. Either a Postgres connection URL (`postgres://` or `postgresql://`), or `sqlite:` and a file path for single-container mode: one local file, created with its directory at the first `walle run` or `walle migrate`. `sqlite:///var/lib/walle/walle.db` is absolute; `sqlite://walle.db` and `sqlite:walle.db` are relative to the working directory. A SQLite system DB takes no query parameters, refuses `sqlite::memory:` (not durable) and `cluster.mode: distributed`, and admits one `walle run` at a time (a lock on `<file>.lock`). |
 
 ## `log`
 

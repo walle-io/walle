@@ -30,6 +30,7 @@ use walle::dlq::{DlqAction, DlqCommand, connect_and_run_dlq};
 use walle::migrate::{run_migrate, status_all};
 use walle::run::{RunError, RunHooks, run_with_hooks};
 use walle::schemas::{SchemasAction, connect_and_run_schemas};
+use walle::system::{PoolRole, Purpose, SystemDb};
 use walle_api::server::ApiBound;
 use walle_core::backfill::{Backfill, BackfillState, BackfillStore};
 use walle_core::emit::{AppendGate, BlockMap, Blocked};
@@ -37,11 +38,13 @@ use walle_core::health::Readiness;
 use walle_core::parking::{
     ErrorInfo, ErrorKind, Parked, ParkedFilter, ParkedStatus, ParkingStore, Tombstone,
 };
-use walle_core::retention::LimitKind;
+use walle_core::retention::{LimitKind, LogRetention, LogUsage};
 use walle_core::schema::SchemaRegistry;
 use walle_core::sink::ErrorClass;
 use walle_core::{Change, Op, Row, SourceId, Value};
-use walle_log_sql::{PgBackfills, PgParking, PgSchemaRegistry};
+// The sink modules' harnesses open the parking store directly.
+#[cfg(any(feature = "kafka", feature = "nats", feature = "sqs", feature = "sns"))]
+use walle_log_sql::PgParking;
 use walle_telemetry::testing::{MetricsCapture, Snapshot};
 use walle_telemetry::{MetricsEncoder, Telemetry};
 use walle_testkit::pg::PgContainer;
@@ -56,9 +59,20 @@ const SOURCE_DB: &str = "src";
 /// Pipeline id in every harness config.
 const PIPELINE: &str = "hook";
 
+/// The system DB backend of a [`Harness`]: a database `sys` in the container, or a SQLite file
+/// in a temporary directory (single-container mode).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TestSystem {
+    #[default]
+    Postgres,
+    Sqlite,
+}
+
 /// Receiver behaviour and pipeline settings of a [`Harness`].
 #[derive(Default)]
 struct Setup {
+    /// The system DB backend; Postgres by default.
+    system: TestSystem,
     /// Answer 503 to everything for this long after the first request.
     outage: Option<Duration>,
     verdict: Option<Verdict>,
@@ -94,11 +108,16 @@ struct Setup {
 /// Fast retries, so parked changes are redelivered within a test's time budget.
 const FAST_RETRY: &str = "{ retry: { initial: 10ms, max: 200ms } }";
 
-/// A Postgres container (source DB and system DB), a receiver and a config wiring them.
+/// A Postgres container (source DB, and system DB unless it is SQLite), a receiver and a config
+/// wiring them.
 struct Harness {
     _pg: PgContainer,
     src: String,
+    /// The system DB URL: `postgres://…/sys` or `sqlite://<file>` ([`Harness::sys_url`]).
     sys: String,
+    system: TestSystem,
+    /// The SQLite system DB's directory, removed with the harness.
+    _dir: Option<tempfile::TempDir>,
     config: Config,
     /// The config text `config` was parsed from, for the binary tests.
     yaml: String,
@@ -125,10 +144,33 @@ impl Harness {
         .await
     }
 
+    /// [`Harness::new`] on `system`.
+    async fn new_on(ddl: &str, outage: Option<Duration>, system: TestSystem) -> Harness {
+        Harness::with(
+            ddl,
+            Setup {
+                outage,
+                system,
+                ..Setup::default()
+            },
+        )
+        .await
+    }
+
     async fn with(ddl: &str, setup: Setup) -> Harness {
         let pg = PgContainer::start_with(setup.pg_settings).await;
         pg.create_db(SOURCE_DB).await;
-        pg.create_db("sys").await;
+        let (sys, dir) = match setup.system {
+            TestSystem::Postgres => {
+                pg.create_db("sys").await;
+                (pg.url("sys"), None)
+            }
+            TestSystem::Sqlite => {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let sys = format!("sqlite://{}", dir.path().join("walle.db").display());
+                (sys, Some(dir))
+            }
+        };
         let src = pg.url(SOURCE_DB);
         exec(&src, ddl).await;
         let src2 = if setup.second_source {
@@ -206,7 +248,6 @@ pipelines:
             } else {
                 String::new()
             },
-            sys = pg.url("sys"),
             url = server.uri(),
             timeout = setup
                 .webhook_timeout_ms
@@ -228,10 +269,21 @@ pipelines:
             },
         );
         let config = Config::parse_with_env(&yaml, |_| None).expect("valid config");
+        if setup.system == TestSystem::Sqlite {
+            // The file exists before the test opens a store on it (`walle migrate`); `run`
+            // then finds nothing pending.
+            let mut out = Vec::new();
+            let current = run_migrate(&config, false, false, false, &mut out)
+                .await
+                .expect("walle migrate");
+            assert!(current, "{}", String::from_utf8_lossy(&out));
+        }
         Harness {
             yaml,
             url: server.uri(),
-            sys: pg.url("sys"),
+            sys,
+            system: setup.system,
+            _dir: dir,
             _pg: pg,
             src,
             src2,
@@ -307,9 +359,45 @@ impl Harness {
         (running, base)
     }
 
+    /// The system DB URL, of either backend.
+    fn sys_url(&self) -> &str {
+        &self.sys
+    }
+
+    /// The system DB as an operator command opens it, on either backend.
+    async fn system_db(&self) -> SystemDb {
+        SystemDb::connect(&self.config, Purpose::Cli)
+            .await
+            .expect("open the system DB")
+    }
+
+    /// Delete etl's replication checkpoints in the system DB (`run` must be stopped): the next
+    /// reader resumes from the slot alone.
+    async fn drop_etl_checkpoint(&self) {
+        match self.system {
+            TestSystem::Postgres => {
+                exec(self.sys_url(), "delete from etl.replication_progress").await
+            }
+            TestSystem::Sqlite => {
+                let db = self.system_db().await;
+                let SystemDb::Sqlite { db, .. } = &db else {
+                    unreachable!("a SQLite harness")
+                };
+                sqlx::query("DELETE FROM etl_replication_checkpoint")
+                    .execute(db.writer())
+                    .await
+                    .expect("drop etl checkpoint");
+                db.writer().close().await;
+                db.reader().close().await;
+            }
+        }
+    }
+
     /// The pipeline's parking store in the system DB, as `walle dlq` opens it.
-    async fn parking(&self) -> PgParking {
-        PgParking::connect(&self.sys)
+    async fn parking(&self) -> Arc<dyn ParkingStore> {
+        self.system_db()
+            .await
+            .parking(PoolRole::Api)
             .await
             .expect("connect parking store")
     }
@@ -354,28 +442,8 @@ async fn wait_for_active_slot(src: &str, running: &Running) {
     }
 }
 
-/// Wait until no replication slot of the source DB at `src` is in use (a killed reader's
-/// walsender lingers until Postgres notices the closed connection).
-async fn wait_for_inactive_slot(src: &str) {
-    let deadline = Instant::now() + WAIT;
-    let mut conn = PgConnection::connect(src).await.expect("connect");
-    loop {
-        let active: i64 = sqlx::query_scalar(
-            "select count(*) from pg_replication_slots where database = 'src' and active",
-        )
-        .fetch_one(&mut conn)
-        .await
-        .expect("query slots");
-        if active == 0 {
-            return;
-        }
-        assert!(Instant::now() < deadline, "replication slot still active");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 /// Every parked entry of the pipeline, in id order.
-async fn parked(store: &PgParking) -> Vec<Parked> {
+async fn parked(store: &dyn ParkingStore) -> Vec<Parked> {
     let filter = ParkedFilter {
         status: None,
         partition: None,
@@ -386,7 +454,7 @@ async fn parked(store: &PgParking) -> Vec<Parked> {
 }
 
 /// Every tombstone of the pipeline, oldest first.
-async fn tombstones(store: &PgParking) -> Vec<Tombstone> {
+async fn tombstones(store: &dyn ParkingStore) -> Vec<Tombstone> {
     let mut stones = store
         .tombstones(PIPELINE, 10_000)
         .await
@@ -499,12 +567,23 @@ impl Running {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_insert_update_delete_in_order() {
+    e2e_insert_update_delete_in_order_on(TestSystem::Postgres).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_insert_update_delete_in_order_sqlite() {
+    e2e_insert_update_delete_in_order_on(TestSystem::Sqlite).await;
+}
+
+async fn e2e_insert_update_delete_in_order_on(system: TestSystem) {
     const KEYS: i64 = 50;
     const ROUNDS: i64 = 20;
-    let h = Harness::new(
+    let h = Harness::new_on(
         "create table items(id int primary key, v int not null); \
          create publication e2e_pub for table items;",
         None,
+        system,
     )
     .await;
     let mut running = h.start().await;
@@ -527,13 +606,18 @@ async fn e2e_insert_update_delete_in_order() {
 
     // The heartbeat reports the delivered total and the reader's active slot, without a
     // telemetry section (D14, D15).
-    let mut sys = PgConnection::connect(&h.sys).await.expect("connect");
+    let instances = h
+        .system_db()
+        .await
+        .instances(PoolRole::Api)
+        .await
+        .expect("open the instance registry");
     let report: serde_json::Value = poll(&mut running, "the heartbeat totals", async || {
-        let report: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT report FROM walle.instances")
-                .fetch_optional(&mut sys)
-                .await
-                .expect("read instances");
+        let listing = instances.list().await.expect("read instances");
+        let report = listing
+            .instances
+            .first()
+            .map(|i| serde_json::to_value(&i.report).expect("a report"));
         report.filter(|r| {
             r["totals"]["pipelines"][PIPELINE]["delivered"].as_u64() >= Some(total as u64)
                 && r["slots"][0]["active"] == true
@@ -547,10 +631,12 @@ async fn e2e_insert_update_delete_in_order() {
         "{report}"
     );
     running.stop().await;
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM walle.instances")
-        .fetch_one(&mut sys)
+    let rows = instances
+        .list()
         .await
-        .expect("count instances");
+        .expect("count instances")
+        .instances
+        .len();
     assert_eq!(rows, 0, "a clean stop removes the row");
 
     let changes = h.received.snapshot();
@@ -695,12 +781,23 @@ async fn e2e_auto_migrates_on_start() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_hard_kill_restart_loses_nothing_and_keeps_order() {
+    e2e_hard_kill_restart_loses_nothing_and_keeps_order_on(TestSystem::Postgres).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_hard_kill_restart_loses_nothing_and_keeps_order_sqlite() {
+    e2e_hard_kill_restart_loses_nothing_and_keeps_order_on(TestSystem::Sqlite).await;
+}
+
+async fn e2e_hard_kill_restart_loses_nothing_and_keeps_order_on(system: TestSystem) {
     const KEYS: i64 = 200;
     const ROUNDS: i64 = 15;
-    let h = Harness::new(
+    let h = Harness::new_on(
         "create table events(id int primary key, v int not null); \
          create publication e2e_pub for table events;",
         None,
+        system,
     )
     .await;
     let mut running = h.start().await;
@@ -887,12 +984,23 @@ async fn e2e_postgres_edge_values() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_webhook_outage_recovers() {
+    e2e_webhook_outage_recovers_on(TestSystem::Postgres).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_webhook_outage_recovers_sqlite() {
+    e2e_webhook_outage_recovers_on(TestSystem::Sqlite).await;
+}
+
+async fn e2e_webhook_outage_recovers_on(system: TestSystem) {
     const KEYS: i64 = 100;
     const ROUNDS: i64 = 4;
-    let h = Harness::new(
+    let h = Harness::new_on(
         "create table items(id int primary key, v int not null); \
          create publication e2e_pub for table items;",
         Some(Duration::from_secs(2)),
+        system,
     )
     .await;
     let mut running = h.start().await;
@@ -922,15 +1030,17 @@ async fn e2e_webhook_outage_recovers() {
 }
 
 /// The system DB's schema registry; one per test.
-async fn registry(h: &Harness) -> PgSchemaRegistry {
-    PgSchemaRegistry::connect(&h.sys)
+async fn registry(h: &Harness) -> Arc<dyn SchemaRegistry> {
+    h.system_db()
+        .await
+        .schemas(PoolRole::Api)
         .await
         .expect("connect schema registry")
 }
 
 /// The column names of the schema version `change` was stamped with, resolved through the
 /// registry in the system DB (the decoded rows are positional).
-async fn column_names(registry: &PgSchemaRegistry, change: &Change) -> Vec<String> {
+async fn column_names(registry: &dyn SchemaRegistry, change: &Change) -> Vec<String> {
     let schema = registry
         .get(
             &change.source_id,
@@ -1002,7 +1112,7 @@ async fn assert_versions(
     for change in rows {
         let id = int_key(change);
         let want = if id <= 50 { old } else { new };
-        assert_eq!(column_names(&registry, change).await, want, "row {id}");
+        assert_eq!(column_names(&*registry, change).await, want, "row {id}");
         assert_eq!(
             h.received.names_of(change),
             want,
@@ -1066,7 +1176,17 @@ async fn e2e_rename_column_with_unacked_changes_survives_restart() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_live_add_column_restarts_reader_in_process() {
-    let h = Harness::new(ITEMS_DDL, None).await;
+    e2e_live_add_column_restarts_reader_in_process_on(TestSystem::Postgres).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_live_add_column_restarts_reader_in_process_sqlite() {
+    e2e_live_add_column_restarts_reader_in_process_on(TestSystem::Sqlite).await;
+}
+
+async fn e2e_live_add_column_restarts_reader_in_process_on(system: TestSystem) {
+    let h = Harness::new_on(ITEMS_DDL, None, system).await;
     let mut running = h.start().await;
     exec(
         &h.src,
@@ -1108,7 +1228,7 @@ async fn e2e_live_add_column_restarts_reader_in_process() {
             names.push("extra");
         }
         assert_eq!(change.after, Some(Row(want)), "row {id}");
-        assert_eq!(column_names(&registry, change).await, names, "row {id}");
+        assert_eq!(column_names(&*registry, change).await, names, "row {id}");
     }
 }
 
@@ -1179,7 +1299,7 @@ async fn e2e_drop_and_readd_column_is_refused_until_forgotten() {
         ]))
     );
     assert_eq!(
-        column_names(&registry(&h).await, &row).await,
+        column_names(&*registry(&h).await, &row).await,
         ["id", "a", "b"]
     );
 }
@@ -1553,6 +1673,16 @@ async fn e2e_reader_blocked_for_three_minutes_resumes_without_loss() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_failing_key_does_not_block_others() {
+    e2e_failing_key_does_not_block_others_on(TestSystem::Postgres).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_failing_key_does_not_block_others_sqlite() {
+    e2e_failing_key_does_not_block_others_on(TestSystem::Sqlite).await;
+}
+
+async fn e2e_failing_key_does_not_block_others_on(system: TestSystem) {
     const KEYS: i64 = 50;
     const ROUNDS: i64 = 9;
     const FAILING: i64 = 7;
@@ -1560,6 +1690,7 @@ async fn e2e_failing_key_does_not_block_others() {
     let h = Harness::with(
         ITEMS_DDL,
         Setup {
+            system,
             verdict: Some(reject_key(FAILING, 500, &failing)),
             on_failure: Some(FAST_RETRY),
             ..Setup::default()
@@ -1578,7 +1709,7 @@ async fn e2e_failing_key_does_not_block_others() {
     })
     .await;
     let entries = poll(&mut running, "key 7 parked", async || {
-        let entries = parked(&store).await;
+        let entries = parked(&*store).await;
         (entries.len() == per_key).then_some(entries)
     })
     .await;
@@ -1611,7 +1742,7 @@ async fn e2e_failing_key_does_not_block_others() {
     h.wait_until(&mut running, "every change", |c| distinct(c).len() >= total)
         .await;
     poll(&mut running, "an empty parked store", async || {
-        parked(&store).await.is_empty().then_some(())
+        parked(&*store).await.is_empty().then_some(())
     })
     .await;
     running.stop().await;
@@ -1620,12 +1751,22 @@ async fn e2e_failing_key_does_not_block_others() {
     assert_eq!(distinct(&changes).len(), total, "unexpected extra changes");
     assert_per_key_order(&changes);
     assert_histories(&changes, KEYS, ROUNDS);
-    assert!(tombstones(&store).await.is_empty());
+    assert!(tombstones(&*store).await.is_empty());
 }
 
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_fatal_goes_to_dlq_and_operator_retry_delivers() {
+    e2e_fatal_goes_to_dlq_and_operator_retry_delivers_on(TestSystem::Postgres).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_fatal_goes_to_dlq_and_operator_retry_delivers_sqlite() {
+    e2e_fatal_goes_to_dlq_and_operator_retry_delivers_on(TestSystem::Sqlite).await;
+}
+
+async fn e2e_fatal_goes_to_dlq_and_operator_retry_delivers_on(system: TestSystem) {
     const KEYS: i64 = 20;
     const ROUNDS: i64 = 4;
     const FAILING: i64 = 3;
@@ -1633,6 +1774,7 @@ async fn e2e_fatal_goes_to_dlq_and_operator_retry_delivers() {
     let h = Harness::with(
         ITEMS_DDL,
         Setup {
+            system,
             verdict: Some(reject_key(FAILING, 400, &failing)),
             on_failure: Some(FAST_RETRY),
             ..Setup::default()
@@ -1652,7 +1794,7 @@ async fn e2e_fatal_goes_to_dlq_and_operator_retry_delivers() {
     // A 400 is fatal: the head goes dead and, under `exhausted: block`, holds the key's later
     // changes behind it.
     let entries = poll(&mut running, "key 3 parked", async || {
-        let entries = parked(&store).await;
+        let entries = parked(&*store).await;
         (entries.len() == per_key).then_some(entries)
     })
     .await;
@@ -1680,7 +1822,7 @@ async fn e2e_fatal_goes_to_dlq_and_operator_retry_delivers() {
     failing.store(false, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
-        parked(&store).await,
+        parked(&*store).await,
         entries,
         "parked entries changed without the operator"
     );
@@ -1699,7 +1841,7 @@ async fn e2e_fatal_goes_to_dlq_and_operator_retry_delivers() {
     h.wait_until(&mut running, "every change", |c| distinct(c).len() >= total)
         .await;
     poll(&mut running, "an empty parked store", async || {
-        parked(&store).await.is_empty().then_some(())
+        parked(&*store).await.is_empty().then_some(())
     })
     .await;
     running.stop().await;
@@ -1708,18 +1850,29 @@ async fn e2e_fatal_goes_to_dlq_and_operator_retry_delivers() {
     assert_eq!(distinct(&changes).len(), total, "unexpected extra changes");
     assert_per_key_order(&changes);
     assert_histories(&changes, KEYS, ROUNDS);
-    assert!(tombstones(&store).await.is_empty());
+    assert!(tombstones(&*store).await.is_empty());
 }
 
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_reader_replay_does_not_duplicate_log() {
+    e2e_reader_replay_does_not_duplicate_log_on(TestSystem::Postgres).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_reader_replay_does_not_duplicate_log_sqlite() {
+    e2e_reader_replay_does_not_duplicate_log_on(TestSystem::Sqlite).await;
+}
+
+async fn e2e_reader_replay_does_not_duplicate_log_on(system: TestSystem) {
     const KEYS: i64 = 200;
     const ROUNDS: i64 = 12;
-    let mut h = Harness::new(
+    let mut h = Harness::new_on(
         "create table events(id int primary key, v int not null); \
          create publication e2e_pub for table events;",
         None,
+        system,
     )
     .await;
     // The test reads the whole log at the end: the janitor must not trim delivered entries.
@@ -1754,15 +1907,10 @@ async fn e2e_reader_replay_does_not_duplicate_log() {
     });
 
     // Hard kill as soon as a few transactions are in the log, while the writer is still going.
-    let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
-    let threshold = 3 * KEYS;
+    let threshold = usize::try_from(3 * KEYS).unwrap();
+    let config = h.config.clone();
     poll(&mut running, "the first appends", async || {
-        let logged: i64 = sqlx::query_scalar(
-            "select coalesce(sum(end_offset - start_offset), 0)::bigint from walle.log_batches",
-        )
-        .fetch_one(&mut sys)
-        .await
-        .expect("count log");
+        let logged = read_log_entries_of(&config).await.len();
         (logged >= threshold).then_some(())
     })
     .await;
@@ -1789,10 +1937,7 @@ async fn e2e_reader_replay_does_not_duplicate_log() {
             .await
             .unwrap_or_else(|e| panic!("rewind slot: {sql}: {e}"));
     }
-    sqlx::query("delete from etl.replication_progress")
-        .execute(&mut sys)
-        .await
-        .expect("drop etl checkpoint");
+    h.drop_etl_checkpoint().await;
 
     // Precondition: logged transactions are not confirmed to the slot, so the restarted reader
     // is sent changes the log already holds.
@@ -1803,7 +1948,7 @@ async fn e2e_reader_replay_does_not_duplicate_log() {
     .fetch_one(&mut src)
     .await
     .expect("read slot");
-    let last_logged = read_log(&mut sys)
+    let last_logged = read_log_of(&h.config)
         .await
         .iter()
         .map(|c| c.position.as_postgres().expect("postgres position").0)
@@ -1828,7 +1973,7 @@ async fn e2e_reader_replay_does_not_duplicate_log() {
 
     // The log itself, across every partition, holds each change exactly once (and, read in
     // partition order, each key's changes in order).
-    let logged = read_log(&mut sys).await;
+    let logged = read_log_of(&h.config).await;
     let keys: HashSet<[u8; 16]> = logged.iter().map(Change::idempotency_key).collect();
     assert_eq!(
         logged.len(),
@@ -1882,8 +2027,8 @@ async fn e2e_discard_old_tombstones() {
             &mut running,
             &format!("change {n} accounted for"),
             async || {
-                let entries = parked(&store).await;
-                let accounted = entries.len() + tombstones(&store).await.len();
+                let entries = parked(&*store).await;
+                let accounted = entries.len() + tombstones(&*store).await.len();
                 let newest_parked = entries.iter().any(|e| int_value(&e.change) == newest);
                 (newest_parked && accounted == n).then_some(())
             },
@@ -1891,8 +2036,8 @@ async fn e2e_discard_old_tombstones() {
         .await;
     }
 
-    let entries = parked(&store).await;
-    let stones = tombstones(&store).await;
+    let entries = parked(&*store).await;
+    let stones = tombstones(&*store).await;
     assert_eq!(entries.len(), LIMIT, "{entries:?}");
     assert_eq!(stones.len(), CHANGES - LIMIT, "{stones:?}");
     // The newest five are parked, in order; the oldest five were purged.
@@ -1930,6 +2075,16 @@ async fn e2e_discard_old_tombstones() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_at_most_once_never_redelivers() {
+    e2e_at_most_once_never_redelivers_on(TestSystem::Postgres).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_at_most_once_never_redelivers_sqlite() {
+    e2e_at_most_once_never_redelivers_on(TestSystem::Sqlite).await;
+}
+
+async fn e2e_at_most_once_never_redelivers_on(system: TestSystem) {
     let rejected = Arc::new(AtomicBool::new(false));
     let verdict: Verdict = {
         let rejected = Arc::clone(&rejected);
@@ -1939,6 +2094,7 @@ async fn e2e_at_most_once_never_redelivers() {
     let h = Harness::with(
         ITEMS_DDL,
         Setup {
+            system,
             verdict: Some(verdict),
             delivery: Some("at_most_once"),
             on_failure: Some(FAST_RETRY),
@@ -1951,7 +2107,7 @@ async fn e2e_at_most_once_never_redelivers() {
 
     exec(&h.src, "insert into items values (1, 0)").await;
     let stones = poll(&mut running, "the failed change's tombstone", async || {
-        let stones = tombstones(&store).await;
+        let stones = tombstones(&*store).await;
         (!stones.is_empty()).then_some(stones)
     })
     .await;
@@ -1987,8 +2143,8 @@ async fn e2e_at_most_once_never_redelivers() {
         .count();
     assert_eq!(attempts, 1, "key 1 was sent {attempts} times");
     assert!(!ids_seen(&h.received.snapshot()).contains(&1));
-    assert!(parked(&store).await.is_empty(), "at_most_once parked");
-    assert_eq!(tombstones(&store).await.len(), 1);
+    assert!(parked(&*store).await.is_empty(), "at_most_once parked");
+    assert_eq!(tombstones(&*store).await.len(), 1);
 }
 
 /// The sample value of the first line of `body` that starts with `prefix` and holds every
@@ -2112,12 +2268,23 @@ async fn slot_positions(src: &mut PgConnection) -> (i64, i64) {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_pause_resume_delivers_backlog_once() {
+    e2e_pause_resume_delivers_backlog_once_on(TestSystem::Postgres).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_pause_resume_delivers_backlog_once_sqlite() {
+    e2e_pause_resume_delivers_backlog_once_on(TestSystem::Sqlite).await;
+}
+
+async fn e2e_pause_resume_delivers_backlog_once_on(system: TestSystem) {
     const WARNING: &str = "while paused the backlog grows by the source's change rate; at 10 GiB \
                            (backlog.max_bytes) its source stops reading and the WAL is retained on \
                            it (discard: block)";
     let h = Harness::with(
         ITEMS_DDL,
         Setup {
+            system,
             api: true,
             ..Setup::default()
         },
@@ -2250,23 +2417,54 @@ async fn resume_pipeline(api: &str, pipeline: &str) {
 }
 
 /// [`PIPELINE`]'s discards of `kind`: `(partition, from, to, entries)`, in record order.
-async fn log_discards(sys: &str, kind: &str) -> Vec<(u32, u64, u64, u64)> {
-    let mut conn = PgConnection::connect(sys).await.expect("connect sys");
-    let rows: Vec<(i32, i64, i64, i64)> = sqlx::query_as(
-        "select partition, from_offset, to_offset, entries from walle.log_discards \
-         where pipeline = $1 and kind = $2 order by seq",
-    )
-    .bind(PIPELINE)
-    .bind(kind)
-    .fetch_all(&mut conn)
-    .await
-    .expect("read discards");
-    rows.into_iter()
-        .map(|(p, from, to, n)| {
-            let u = |v: i64| u64::try_from(v).unwrap();
-            (u32::try_from(p).unwrap(), u(from), u(to), u(n))
+async fn log_discards(retention: &dyn LogRetention, kind: &str) -> Vec<(u32, u64, u64, u64)> {
+    retention
+        .discards(PIPELINE, None, u32::MAX)
+        .await
+        .expect("read discards")
+        .into_iter()
+        .filter(|(_, d)| d.kind.as_str() == kind)
+        .map(|(_, d)| (d.partition, d.from.0, d.to.0, d.entries))
+        .collect()
+}
+
+/// For each partition [`PIPELINE`] has committed in: its namespace's log start there and the
+/// pipeline's floor, if any.
+async fn starts_and_floors(retention: &dyn LogRetention) -> Vec<(u64, Option<u64>)> {
+    let usage = retention.usage().await.expect("read log usage");
+    usage
+        .groups
+        .iter()
+        .filter(|g| g.group == PIPELINE)
+        .filter_map(|g| {
+            let start = usage
+                .partitions
+                .iter()
+                .find(|p| Some(&p.namespace) == g.namespace.as_ref() && p.partition == g.partition)?
+                .start;
+            Some((start.0, g.floor.map(|f| f.0)))
         })
         .collect()
+}
+
+/// [`PIPELINE`]'s committed offset in logical partition `p` (0 if none).
+fn committed_of(usage: &LogUsage, p: u32) -> u64 {
+    usage
+        .groups
+        .iter()
+        .find(|g| g.group == PIPELINE && g.partition == p)
+        .map_or(0, |g| g.committed.0)
+}
+
+/// The end of logical partition `p` of the (one) source's namespace.
+fn end_of(usage: &LogUsage, p: u32) -> u64 {
+    usage
+        .partitions
+        .iter()
+        .find(|u| u.namespace != walle_core::log::SHARED_NAMESPACE && u.partition == p)
+        .expect("the source's partition")
+        .end
+        .0
 }
 
 /// D9, D10: a paused pipeline with `discard: old` over `max_messages: 500` loses its oldest
@@ -2276,10 +2474,21 @@ async fn log_discards(sys: &str, kind: &str) -> Vec<(u32, u64, u64, u64)> {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_discard_old_records_and_delivers_the_rest() {
+    e2e_discard_old_records_and_delivers_the_rest_on(TestSystem::Postgres).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_discard_old_records_and_delivers_the_rest_sqlite() {
+    e2e_discard_old_records_and_delivers_the_rest_on(TestSystem::Sqlite).await;
+}
+
+async fn e2e_discard_old_records_and_delivers_the_rest_on(system: TestSystem) {
     const ROWS: usize = 3_000;
     let h = Harness::with(
         ITEMS_DDL,
         Setup {
+            system,
             api: true,
             // Trims wait 30 s, so the whole log can be read before the floors' trims run.
             log: Some("partitions: 4, retention: { keep: 30s }"),
@@ -2297,33 +2506,27 @@ async fn e2e_discard_old_records_and_delivers_the_rest() {
         &format!("insert into items select g, 0 from generate_series(1, {ROWS}) g"),
     )
     .await;
-    let mut sys = PgConnection::connect(&h.sys).await.expect("connect sys");
+    let config = h.config.clone();
     let logged = poll(&mut running, "the whole log", async || {
-        let entries = read_log_entries(&mut sys).await;
+        let entries = read_log_entries_of(&config).await;
         (entries.len() == ROWS).then_some(entries)
     })
     .await;
 
     // The janitor raises the paused pipeline's floors and, after `keep`, trims up to them.
-    let sys_url = h.sys.clone();
+    let retention = h
+        .system_db()
+        .await
+        .retention(PoolRole::Api)
+        .await
+        .expect("open the log retention");
     poll_for(
         &mut running,
         "trims up to the floors",
         Duration::from_secs(180),
         async || {
-            let mut conn = PgConnection::connect(&sys_url).await.expect("connect sys");
-            // The pipeline's partitions: the log starts of its namespace's physical partitions.
-            let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
-                "select s.start_offset, f.floor_offset from walle.consumer_offsets o \
-                 join walle.log_namespaces n on n.namespace = o.namespace \
-                 join walle.log_starts s on s.partition = n.base + o.partition \
-                 left join walle.log_floors f on f.partition = o.partition and f.grp = o.grp \
-                 where o.grp = $1",
-            )
-            .bind(PIPELINE)
-            .fetch_all(&mut conn)
-            .await
-            .expect("read starts and floors");
+            // The pipeline's partitions: the log starts of its namespace's partitions.
+            let rows = starts_and_floors(retention.as_ref()).await;
             let raised = rows.iter().any(|(_, floor)| floor.is_some());
             let trimmed = rows
                 .iter()
@@ -2332,14 +2535,18 @@ async fn e2e_discard_old_records_and_delivers_the_rest() {
         },
     )
     .await;
-    assert!(!log_discards(&h.sys, "floor_raised").await.is_empty());
+    assert!(
+        !log_discards(retention.as_ref(), "floor_raised")
+            .await
+            .is_empty()
+    );
     assert!(h.received.snapshot().is_empty(), "delivered while paused");
 
     resume_pipeline(&api, PIPELINE).await;
-    let sys_url = h.sys.clone();
     poll(&mut running, "the paused pipeline caught up", async || {
+        let usage = retention.usage().await.expect("read log usage");
         for p in 0..4 {
-            if walle_committed(&sys_url, p).await != log_end(&sys_url, p).await {
+            if committed_of(&usage, p) != end_of(&usage, p) {
                 return None;
             }
         }
@@ -2379,7 +2586,7 @@ async fn e2e_discard_old_records_and_delivers_the_rest() {
         delivered_at.len(),
         "a change delivered twice"
     );
-    let skipped_ranges = log_discards(&h.sys, "skipped").await;
+    let skipped_ranges = log_discards(retention.as_ref(), "skipped").await;
     assert!(!skipped_ranges.is_empty(), "nothing was skipped");
     let mut skipped = HashSet::new();
     for (p, from, to, entries) in &skipped_ranges {
@@ -2552,7 +2759,7 @@ async fn backfill_waits_while_blocked_and_completes_in_order() {
     }
 
     resume_pipeline(&api, PIPELINE).await;
-    wait_completed(&mut running, &store, &id, Duration::from_secs(180)).await;
+    wait_completed(&mut running, &*store, &id, Duration::from_secs(180)).await;
     let final_rows = h
         .wait_converged(&mut running, Duration::from_secs(120))
         .await;
@@ -2600,10 +2807,21 @@ async fn next_tail_change(
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_tail_streams_transformed_changes() {
+    e2e_tail_streams_transformed_changes_on(TestSystem::Postgres).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_tail_streams_transformed_changes_sqlite() {
+    e2e_tail_streams_transformed_changes_on(TestSystem::Sqlite).await;
+}
+
+async fn e2e_tail_streams_transformed_changes_on(system: TestSystem) {
     let (token, hash) = walle_api::auth::tokens::generate("e2e").expect("a token");
     let h = Harness::with(
         ITEMS_DDL,
         Setup {
+            system,
             api: true,
             api_auth: Some(format!(
                 "{{ methods: [tokens], tokens: [{{ id: e2e, hash: \"{hash}\", role: viewer, \
@@ -2672,10 +2890,23 @@ async fn e2e_tail_streams_transformed_changes() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_admin_endpoints() {
+    e2e_admin_endpoints_on(TestSystem::Postgres).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_admin_endpoints_sqlite() {
+    e2e_admin_endpoints_on(TestSystem::Sqlite).await;
+}
+
+async fn e2e_admin_endpoints_on(system: TestSystem) {
     let h = Harness::with(
         "create table items(id int primary key, v int not null); \
          create publication e2e_pub for table items;",
-        Setup::default(),
+        Setup {
+            system,
+            ..Setup::default()
+        },
     )
     .await;
     let running = Running::start(h.config.clone()).await;
@@ -2780,19 +3011,6 @@ async fn e2e_telemetry_endpoint_down_does_not_affect_delivery() {
 // Backfills: the ordering argument of the backfill design, end to end against real Postgres.
 // ---------------------------------------------------------------------------------------------
 
-/// The table of the backfill tests. Writers only ever run `version = version + 1`, so per key the
-/// version orders the row's states, and a row read by a chunk carries the version of the last
-/// transaction its snapshot saw.
-const VERSIONED_DDL: &str = "create table versioned(id int primary key, version int not null); \
-     create publication e2e_pub for table versioned;";
-const VERSIONED: &str = "versioned";
-
-/// `VERSIONED_DDL` plus rows `1..=rows`, all at version 0. They exist before walle starts, so
-/// only a backfill can deliver them.
-fn versioned_ddl(rows: i64) -> String {
-    format!("{VERSIONED_DDL} insert into versioned select g, 0 from generate_series(1, {rows}) g;")
-}
-
 /// The `version` of a change on `versioned` (`None` for a delete).
 fn version_of(change: &Change) -> Option<i64> {
     int_value(change)
@@ -2812,27 +3030,6 @@ fn assert_versioned_order(changes: &[Change], final_rows: &HashMap<i64, i64>) {
     );
 }
 
-/// The source's rows of `versioned`, `id → version`.
-async fn source_versions(src: &str) -> HashMap<i64, i64> {
-    let mut conn = PgConnection::connect(src).await.expect("connect src");
-    let rows: Vec<(i32, i32)> = sqlx::query_as("select id, version from versioned")
-        .fetch_all(&mut conn)
-        .await
-        .expect("read versioned");
-    rows.into_iter()
-        .map(|(id, v)| (i64::from(id), i64::from(v)))
-        .collect()
-}
-
-/// The last delivered version of every key of `versioned`, after dropping duplicates.
-fn delivered_versions(changes: &[Change]) -> HashMap<i64, Option<i64>> {
-    distinct(changes)
-        .into_iter()
-        .filter(|c| c.table == VERSIONED)
-        .map(|c| (int_key(c), version_of(c)))
-        .collect()
-}
-
 /// Keys of the `Read` rows (first deliveries) of `table`.
 fn read_keys(changes: &[Change], table: &str) -> Vec<i64> {
     distinct(changes)
@@ -2843,8 +3040,10 @@ fn read_keys(changes: &[Change], table: &str) -> Vec<i64> {
 }
 
 impl Harness {
-    async fn backfills(&self) -> PgBackfills {
-        PgBackfills::connect(&self.sys)
+    async fn backfills(&self) -> Arc<dyn BackfillStore> {
+        self.system_db()
+            .await
+            .backfills(PoolRole::Api)
             .await
             .expect("connect backfill store")
     }
@@ -2854,7 +3053,7 @@ impl Harness {
         let store = self.backfills().await;
         let mut out = Vec::new();
         run_backfill(
-            &store,
+            &*store,
             &walle::backfill::source_infos(&self.config),
             BackfillAction::Start {
                 source: "e2e".into(),
@@ -2905,7 +3104,7 @@ impl Harness {
 /// Poll until backfill `id` is Completed (failing if it fails or is cancelled).
 async fn wait_completed(
     running: &mut Running,
-    store: &PgBackfills,
+    store: &dyn BackfillStore,
     id: &str,
     timeout: Duration,
 ) -> Backfill {
@@ -2928,62 +3127,13 @@ async fn wait_completed(
 }
 
 /// Poll until backfill `id` has at least `chunks` durable chunks.
-async fn wait_chunks(running: &mut Running, store: &PgBackfills, id: &str, chunks: u64) {
+async fn wait_chunks(running: &mut Running, store: &dyn BackfillStore, id: &str, chunks: u64) {
     poll(running, &format!("{chunks} chunks of {id}"), async || {
         let b = store.get(id).await.expect("get backfill").expect("exists");
         assert_ne!(b.state, BackfillState::Failed, "{:?}", b.error);
         (b.chunks >= chunks).then_some(())
     })
     .await;
-}
-
-/// Writers each running single-row transactions `version = version + 1` on random keys of
-/// `1..=keys` until stopped.
-struct Writers {
-    stop: Arc<AtomicBool>,
-    tasks: Vec<JoinHandle<u64>>,
-}
-
-impl Writers {
-    fn spawn(src: &str, writers: u64, keys: i64) -> Writers {
-        let stop = Arc::new(AtomicBool::new(false));
-        let tasks = (0..writers)
-            .map(|n| {
-                let (src, stop) = (src.to_owned(), Arc::clone(&stop));
-                tokio::spawn(async move {
-                    let mut conn = PgConnection::connect(&src).await.expect("connect writer");
-                    // xorshift64*, seeded per writer: random enough, no dependency.
-                    let mut state = 0x9E37_79B9_7F4A_7C15_u64 ^ (n + 1).wrapping_mul(0xA24B_AED4);
-                    let mut updates = 0;
-                    while !stop.load(Ordering::SeqCst) {
-                        state ^= state >> 12;
-                        state ^= state << 25;
-                        state ^= state >> 27;
-                        let r = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
-                        let key = i64::try_from(r % u64::try_from(keys).unwrap()).unwrap() + 1;
-                        sqlx::query("update versioned set version = version + 1 where id = $1")
-                            .bind(i32::try_from(key).unwrap())
-                            .execute(&mut conn)
-                            .await
-                            .expect("writer update");
-                        updates += 1;
-                    }
-                    updates
-                })
-            })
-            .collect();
-        Writers { stop, tasks }
-    }
-
-    /// Stop every writer; the number of committed updates.
-    async fn stop(self) -> u64 {
-        self.stop.store(true, Ordering::SeqCst);
-        let mut total = 0;
-        for task in self.tasks {
-            total += task.await.expect("writer task");
-        }
-        total
-    }
 }
 
 /// `walle.backfill.chunks` for `outcome` (and `reason`, when given).
@@ -3065,10 +3215,21 @@ async fn append_fault_hits(sys: &str) -> i64 {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_backfill_under_concurrent_writes_keeps_per_key_order() {
+    e2e_backfill_under_concurrent_writes_keeps_per_key_order_on(TestSystem::Postgres).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_backfill_under_concurrent_writes_keeps_per_key_order_sqlite() {
+    e2e_backfill_under_concurrent_writes_keeps_per_key_order_on(TestSystem::Sqlite).await;
+}
+
+async fn e2e_backfill_under_concurrent_writes_keeps_per_key_order_on(system: TestSystem) {
     const ROWS: i64 = 20_000;
     let h = Harness::with(
         &versioned_ddl(ROWS),
         Setup {
+            system,
             source_extra: Some("backfill: { chunk_size: 500 }"),
             ..Setup::default()
         },
@@ -3077,10 +3238,10 @@ async fn e2e_backfill_under_concurrent_writes_keeps_per_key_order() {
     let store = h.backfills().await;
     let (mut running, capture) = h.start_captured().await;
 
-    let writers = Writers::spawn(&h.src, 4, ROWS);
+    let writers = VersionedWriters::spawn(&h.src, 4, ROWS);
     let id = h.start_backfill(VERSIONED, None).await;
     let started = Instant::now();
-    let backfill = wait_completed(&mut running, &store, &id, Duration::from_secs(180)).await;
+    let backfill = wait_completed(&mut running, &*store, &id, Duration::from_secs(180)).await;
     let backfill_took = started.elapsed();
     let updates = writers.stop().await;
     let final_rows = h
@@ -3147,7 +3308,7 @@ async fn open_transaction_across_chunk(commit: bool) {
     let store = h.backfills().await;
     let (mut running, capture) = h.start_captured().await;
     let other = h.start_backfill("other", None).await;
-    wait_chunks(&mut running, &store, &other, 1).await;
+    wait_chunks(&mut running, &*store, &other, 1).await;
 
     let mut open = PgConnection::connect(&h.src).await.expect("connect");
     sqlx::raw_sql(AssertSqlSafe(format!(
@@ -3157,14 +3318,14 @@ async fn open_transaction_across_chunk(commit: bool) {
     .await
     .expect("open transaction");
     let id = h.start_backfill(VERSIONED, None).await;
-    wait_chunks(&mut running, &store, &id, 1).await;
+    wait_chunks(&mut running, &*store, &id, 1).await;
     let end = if commit { "commit" } else { "rollback" };
     sqlx::raw_sql(AssertSqlSafe(end.to_owned()))
         .execute(&mut open)
         .await
         .expect("end transaction");
     for id in [&other, &id] {
-        wait_completed(&mut running, &store, id, Duration::from_secs(120)).await;
+        wait_completed(&mut running, &*store, id, Duration::from_secs(120)).await;
     }
     let final_rows = h
         .wait_converged(&mut running, Duration::from_secs(60))
@@ -3227,7 +3388,7 @@ async fn e2e_sync_rep_lingering_commit_is_not_reordered() {
     let store = h.backfills().await;
     let (mut running, capture) = h.start_captured().await;
     let other = h.start_backfill("other", None).await;
-    wait_chunks(&mut running, &store, &other, 1).await;
+    wait_chunks(&mut running, &*store, &other, 1).await;
 
     // Commits locally, then waits for a standby that never comes: its commit is flushed and
     // streamed while it is still in progress for every snapshot.
@@ -3270,7 +3431,7 @@ async fn e2e_sync_rep_lingering_commit_is_not_reordered() {
     lingering.await.expect("lingering transaction");
 
     for id in [&other, &versioned] {
-        wait_completed(&mut running, &store, id, Duration::from_secs(120)).await;
+        wait_completed(&mut running, &*store, id, Duration::from_secs(120)).await;
     }
     let final_rows = h
         .wait_converged(&mut running, Duration::from_secs(60))
@@ -3289,10 +3450,21 @@ async fn e2e_sync_rep_lingering_commit_is_not_reordered() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_reader_crash_mid_backfill_resumes_in_order() {
+    e2e_reader_crash_mid_backfill_resumes_in_order_on(TestSystem::Postgres).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_reader_crash_mid_backfill_resumes_in_order_sqlite() {
+    e2e_reader_crash_mid_backfill_resumes_in_order_on(TestSystem::Sqlite).await;
+}
+
+async fn e2e_reader_crash_mid_backfill_resumes_in_order_on(system: TestSystem) {
     const ROWS: i64 = 10_000;
     let h = Harness::with(
         &versioned_ddl(ROWS),
         Setup {
+            system,
             source_extra: Some("backfill: { chunk_size: 500, max_rows_per_second: 2000 }"),
             ..Setup::default()
         },
@@ -3300,9 +3472,9 @@ async fn e2e_reader_crash_mid_backfill_resumes_in_order() {
     .await;
     let store = h.backfills().await;
     let mut running = h.start().await;
-    let writers = Writers::spawn(&h.src, 4, ROWS);
+    let writers = VersionedWriters::spawn(&h.src, 4, ROWS);
     let id = h.start_backfill(VERSIONED, None).await;
-    wait_chunks(&mut running, &store, &id, 2).await;
+    wait_chunks(&mut running, &*store, &id, 2).await;
 
     // Hard kill: drop `run` mid-backfill, without shutdown or drain; the writers keep going.
     running.task.abort();
@@ -3316,7 +3488,7 @@ async fn e2e_reader_crash_mid_backfill_resumes_in_order() {
     h.wait_for_inactive_slot().await;
     tokio::time::sleep(Duration::from_millis(5)).await;
     let mut running = h.start().await;
-    let backfill = wait_completed(&mut running, &store, &id, Duration::from_secs(180)).await;
+    let backfill = wait_completed(&mut running, &*store, &id, Duration::from_secs(180)).await;
     let updates = writers.stop().await;
     let final_rows = h
         .wait_converged(&mut running, Duration::from_secs(120))
@@ -3347,9 +3519,9 @@ async fn e2e_backfill_crash_mid_chunk_no_reorder() {
     // The first chunk append on partition 0 fails; the chunk's appends on the other partitions
     // may land (a durable prefix per partition), and the stream's emitter is poisoned with it.
     arm_append_fault(&h.sys, "backfill:e2e", Some(0), 1, 0).await;
-    let writers = Writers::spawn(&h.src, 4, ROWS);
+    let writers = VersionedWriters::spawn(&h.src, 4, ROWS);
     let id = h.start_backfill(VERSIONED, None).await;
-    let backfill = wait_completed(&mut running, &store, &id, Duration::from_secs(180)).await;
+    let backfill = wait_completed(&mut running, &*store, &id, Duration::from_secs(180)).await;
     let updates = writers.stop().await;
     let final_rows = h
         .wait_converged(&mut running, Duration::from_secs(120))
@@ -3394,7 +3566,7 @@ async fn e2e_visible_change_append_failure_while_chunk_pending_no_reorder() {
     // sleeps; it must start after the manager's history floor, or every chunk would abandon
     // itself (`history_gap`) instead of waiting.
     let other = h.start_backfill("other", None).await;
-    wait_chunks(&mut running, &store, &other, 1).await;
+    wait_chunks(&mut running, &*store, &other, 1).await;
 
     // The stream's next append sleeps, then fails.
     arm_append_fault(&h.sys, "reader:e2e", None, 1, 4_000).await;
@@ -3453,7 +3625,7 @@ async fn e2e_visible_change_append_failure_while_chunk_pending_no_reorder() {
     // etl replays X and Y after its retry delay (10 s); the destination's recover pauses the
     // reconciler and rolls the frontier back before it resets the emitter.
     for id in [&other, &id] {
-        wait_completed(&mut running, &store, id, Duration::from_secs(120)).await;
+        wait_completed(&mut running, &*store, id, Duration::from_secs(120)).await;
     }
     let final_rows = h
         .wait_converged(&mut running, Duration::from_secs(60))
@@ -3506,7 +3678,7 @@ async fn e2e_backfill_on_idle_source_completes() {
     let (mut running, capture) = h.start_captured().await;
     let started = Instant::now();
     let id = h.start_backfill(VERSIONED, None).await;
-    let backfill = wait_completed(&mut running, &store, &id, Duration::from_secs(120)).await;
+    let backfill = wait_completed(&mut running, &*store, &id, Duration::from_secs(120)).await;
     let took = started.elapsed();
     let final_rows = h
         .wait_converged(&mut running, Duration::from_secs(30))
@@ -3539,10 +3711,21 @@ async fn e2e_backfill_on_idle_source_completes() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_initial_snapshot_per_pipeline() {
+    e2e_initial_snapshot_per_pipeline_on(TestSystem::Postgres).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_initial_snapshot_per_pipeline_sqlite() {
+    e2e_initial_snapshot_per_pipeline_on(TestSystem::Sqlite).await;
+}
+
+async fn e2e_initial_snapshot_per_pipeline_on(system: TestSystem) {
     const ROWS: i64 = 100;
     let h = Harness::with(
         &versioned_ddl(ROWS),
         Setup {
+            system,
             pipeline_extra: Some("    initial_snapshot: true"),
             second_pipeline: Some(""),
             ..Setup::default()
@@ -3567,7 +3750,7 @@ async fn e2e_initial_snapshot_per_pipeline() {
     })
     .await;
     assert_eq!(backfill.pipelines, Some(vec![PIPELINE.to_owned()]));
-    wait_completed(&mut running, &store, &backfill.id, Duration::from_secs(60)).await;
+    wait_completed(&mut running, &*store, &backfill.id, Duration::from_secs(60)).await;
     let final_rows = h.wait_converged(&mut running, WAIT).await;
     let live = |c: &[Change]| {
         distinct(c)
@@ -3618,7 +3801,7 @@ async fn e2e_initial_snapshot_with_writes_from_before_the_first_start() {
     )
     .await;
     let store = h.backfills().await;
-    let writers = Writers::spawn(&h.src, 4, ROWS);
+    let writers = VersionedWriters::spawn(&h.src, 4, ROWS);
     tokio::time::sleep(Duration::from_millis(500)).await;
     // Not `h.start()`, which waits for the slot: the manager may start before etl created it.
     let mut running = Running::start(h.config.clone()).await;
@@ -3632,7 +3815,7 @@ async fn e2e_initial_snapshot_with_writes_from_before_the_first_start() {
     })
     .await;
     let backfill =
-        wait_completed(&mut running, &store, &initial.id, Duration::from_secs(180)).await;
+        wait_completed(&mut running, &*store, &initial.id, Duration::from_secs(180)).await;
     let updates = writers.stop().await;
     let final_rows = h
         .wait_converged(&mut running, Duration::from_secs(120))
@@ -3660,7 +3843,7 @@ async fn e2e_filtered_backfill_emits_only_matching_rows() {
     let store = h.backfills().await;
     let mut running = h.start().await;
     let id = h.start_backfill(VERSIONED, Some("id % 3 = 0")).await;
-    let backfill = wait_completed(&mut running, &store, &id, Duration::from_secs(60)).await;
+    let backfill = wait_completed(&mut running, &*store, &id, Duration::from_secs(60)).await;
     let matching: Vec<i64> = (1..=ROWS).filter(|id| id % 3 == 0).collect();
     let received = Arc::clone(&h.received);
     poll(&mut running, "every matching row", async || {
@@ -3735,9 +3918,9 @@ async fn e2e_source_db_untouched_by_backfill() {
             .next()
     })
     .await;
-    wait_completed(&mut running, &store, &initial.id, Duration::from_secs(60)).await;
+    wait_completed(&mut running, &*store, &initial.id, Duration::from_secs(60)).await;
     let filtered = h.start_backfill(VERSIONED, Some("id > 1000")).await;
-    wait_completed(&mut running, &store, &filtered, Duration::from_secs(60)).await;
+    wait_completed(&mut running, &*store, &filtered, Duration::from_secs(60)).await;
     running.stop().await;
     let after = catalog(&h.src).await;
 
@@ -3922,7 +4105,7 @@ async fn e2e_filter_error_dead_goes_to_dlq() {
     )
     .await;
     let entries = poll(&mut running, "the failed delete parked", async || {
-        let entries = parked(&store).await;
+        let entries = parked(&*store).await;
         (!entries.is_empty()).then_some(entries)
     })
     .await;
@@ -3965,7 +4148,7 @@ async fn e2e_filter_error_dead_goes_to_dlq() {
     let kept = distinct(&changes);
     assert_eq!(kept.len(), 1, "unexpected changes delivered");
     assert_eq!((int_key(kept[0]), kept[0].op), (1, Op::Insert));
-    assert!(tombstones(&store).await.is_empty());
+    assert!(tombstones(&*store).await.is_empty());
 }
 
 #[tokio::test]
@@ -4002,10 +4185,10 @@ async fn e2e_filter_error_skip_tombstones() {
 
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert_eq!(listed[0]["reason"], "transform_skipped");
-    let stones = tombstones(&store).await;
+    let stones = tombstones(&*store).await;
     assert_eq!(stones.len(), 1, "{stones:?}");
     assert_eq!(stones[0].reason, "transform_skipped");
-    assert!(parked(&store).await.is_empty(), "skip parked a change");
+    assert!(parked(&*store).await.is_empty(), "skip parked a change");
     let changes = h.received.snapshot();
     let mut kept: Vec<(i64, Op)> = distinct(&changes)
         .iter()
@@ -4034,7 +4217,7 @@ async fn e2e_backfill_rows_pass_through_filter() {
     let store = h.backfills().await;
     let mut running = h.start().await;
     let id = h.start_backfill("nums", None).await;
-    wait_completed(&mut running, &store, &id, Duration::from_secs(60)).await;
+    wait_completed(&mut running, &*store, &id, Duration::from_secs(60)).await;
     // A streamed insert is not a `read`: filtered.
     exec(&h.src, "insert into nums values (11, 11)").await;
     wait_log_lag_zero(&mut running, &h.sys, u64::try_from(ROWS).unwrap() + 1).await;
@@ -5829,7 +6012,17 @@ pipelines:
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn e2e_sigterm_exits_cleanly() {
-    let h = Harness::new(ITEMS_DDL, None).await;
+    e2e_sigterm_exits_cleanly_on(TestSystem::Postgres).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_sigterm_exits_cleanly_sqlite() {
+    e2e_sigterm_exits_cleanly_on(TestSystem::Sqlite).await;
+}
+
+async fn e2e_sigterm_exits_cleanly_on(system: TestSystem) {
+    let h = Harness::new_on(ITEMS_DDL, None, system).await;
     let mut walle = Proc::spawn(&h.yaml, "25s");
     walle.wait_ready("e2e").await;
     exec(
