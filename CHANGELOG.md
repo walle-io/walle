@@ -31,6 +31,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Bug fixes
 
+- **deps:** Bump ecdsa to 0.17.1 (0.17.0 was yanked) (af63e47)
 - **e2e:** Two flaky e2e tests that could miss their scenario (a95a425)
 - **site:** Wide-screen landing page and one Reference bar (29cab4c)
 - **testkit:** Run test Kafka brokers on the JVM image (c6a7639)
@@ -46,6 +47,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after plan 14 (2f33881)
 - Regenerate the changelog after the e2e test fixes (5f782a0)
 - Regenerate the changelog after the wide landing page (79eebc9)
 - Regenerate the changelog after the wide-screen landing page (04a5b35)
