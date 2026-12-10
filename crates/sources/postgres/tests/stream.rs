@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
 use sqlx::{Connection, PgConnection};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use walle_core::emit::{EmitFuture, Emitter, LogEmitter};
 use walle_core::log::{
@@ -479,17 +479,22 @@ async fn slot_stats_absent_slot_is_none() {
     assert_eq!(stats, None);
 }
 
-/// A log that fails its `fail_at`-th append (counting from 0) once, with a backend error. The
-/// failing append is held until another batch is dispatched (or 5s pass), and records how many
-/// batches were in flight when it failed.
+/// A log that fails one append once, with a backend error: the first non-empty append that starts
+/// while more than one dispatched batch is unresolved, once `warmup` non-empty appends landed. So
+/// the failure hits the pipelined path by construction, not by timing, and with pipelining off
+/// nothing is injected. Every non-empty append first waits for `open`, so the test can build a
+/// replication backlog before anything lands.
 struct FlakyLog {
     inner: Arc<dyn LogStore>,
-    calls: AtomicUsize,
-    fail_at: usize,
+    warmup: usize,
+    landed: AtomicUsize,
     failed: AtomicBool,
     /// Batches dispatched and not yet resolved, kept by [`Depth`].
     in_flight: Arc<AtomicUsize>,
     depth_at_failure: AtomicUsize,
+    /// `in_flight` as each non-empty append started.
+    depths: Mutex<Vec<usize>>,
+    open: watch::Receiver<bool>,
 }
 
 /// Counts the batches dispatched through it that have not resolved yet.
@@ -554,17 +559,30 @@ impl LogStore for FlakyLog {
         partition: u32,
         batch: Vec<Change>,
     ) -> Result<OffsetRange, LogError> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == self.fail_at {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while self.in_flight.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            self.depth_at_failure
-                .store(self.in_flight.load(Ordering::SeqCst), Ordering::SeqCst);
-            self.failed.store(true, Ordering::SeqCst);
+        // Fences (empty appends) pass straight through.
+        if batch.is_empty() {
+            return self.inner.append(lease, partition, batch).await;
+        }
+        self.open
+            .clone()
+            .wait_for(|open| *open)
+            .await
+            .map(drop)
+            .expect("the test holds the gate");
+        let depth = self.in_flight.load(Ordering::SeqCst);
+        self.depths.lock().unwrap().push(depth);
+        if depth > 1
+            && self.landed.load(Ordering::SeqCst) >= self.warmup
+            && !self.failed.swap(true, Ordering::SeqCst)
+        {
+            self.depth_at_failure.store(depth, Ordering::SeqCst);
             return Err(LogError::Backend("injected append failure".into()));
         }
-        self.inner.append(lease, partition, batch).await
+        let appended = self.inner.append(lease, partition, batch).await;
+        if appended.is_ok() {
+            self.landed.fetch_add(1, Ordering::SeqCst);
+        }
+        appended
     }
 
     async fn read(
@@ -701,13 +719,17 @@ async fn pipelined_emit_survives_injected_append_failure() {
         .await
         .expect("open the source's log view");
     let in_flight = Arc::new(AtomicUsize::new(0));
+    let (open, gate) = watch::channel(false);
     let flaky = Arc::new(FlakyLog {
         inner: log.clone(),
-        calls: AtomicUsize::new(0),
-        fail_at: 12,
+        // Two batches' worth (one append per partition each), so the failure lands mid-stream.
+        warmup: 2 * PARTITIONS as usize,
+        landed: AtomicUsize::new(0),
         failed: AtomicBool::new(false),
         in_flight: in_flight.clone(),
         depth_at_failure: AtomicUsize::new(0),
+        depths: Mutex::default(),
+        open: gate,
     });
     let emitter = Arc::new(Depth {
         inner: LogEmitter::new(
@@ -777,7 +799,10 @@ async fn pipelined_emit_survives_injected_append_failure() {
     });
 
     // 50 insert transactions, then 10 updating every row, so each key has an insert then an
-    // update.
+    // update. Nothing lands until all are committed: when the reader keeps up with the writer, etl
+    // follows each write with an empty `RequireDurable` barrier, which waits for that write to be
+    // durable before etl dispatches another, so only one batch is ever in flight. A backlog lets
+    // the writes pipeline.
     let mut conn = PgConnection::connect(&src).await.expect("connect");
     let mut commit = async |sql: &'static str, from: i64, to: i64, op: Op| {
         sqlx::query(sql)
@@ -811,6 +836,7 @@ async fn pipelined_emit_survives_injected_append_failure() {
         )
         .await;
     }
+    open.send(true).expect("open the gate");
 
     let deadline = Instant::now() + Duration::from_secs(120);
     let entries = loop {
@@ -831,14 +857,16 @@ async fn pipelined_emit_survives_injected_append_failure() {
     done.cancel();
     let samples = monitor.await.expect("monitor");
     assert!(samples > 0);
+    let depths = flaky.depths.lock().unwrap().clone();
     assert!(
         flaky.failed.load(Ordering::SeqCst),
-        "the failure was not injected"
+        "the failure was not injected; batches in flight at each append: {depths:?}"
     );
     let depth = flaky.depth_at_failure.load(Ordering::SeqCst);
     assert!(
         depth > 1,
-        "the append failed with {depth} batch(es) in flight"
+        "the append failed with {depth} batch(es) in flight; batches in flight at each append: \
+         {depths:?}"
     );
 
     // Exactly once, and per key the insert precedes the update in its partition.
