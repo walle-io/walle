@@ -31,6 +31,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Bug fixes
 
+- **sqlite:** Open an existing system DB without a write (67d7636)
 - **deps:** Bump ecdsa to 0.17.1 (0.17.0 was yanked) (af63e47)
 - **e2e:** Two flaky e2e tests that could miss their scenario (a95a425)
 - **site:** Wide-screen landing page and one Reference bar (29cab4c)
@@ -47,6 +48,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after the ecdsa bump (8a16bf6)
 - Regenerate the changelog after plan 14 (2f33881)
 - Regenerate the changelog after the e2e test fixes (5f782a0)
 - Regenerate the changelog after the wide landing page (79eebc9)
