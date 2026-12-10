@@ -6,6 +6,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Features
 
+- **single:** Single-container mode on SQLite (plan 14) (312d7e7)
 - **sinks:** SQS, SNS and Redis Streams sinks (plan 13a) (889afe2)
 - **backfill:** Backfills part 2, part B (plan 4c) (7f32dd5)
 - **backfill:** Backfills part 2, part A (plan 4b) (f726b10)
@@ -45,6 +46,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after the e2e test fixes (5f782a0)
 - Regenerate the changelog after the wide landing page (79eebc9)
 - Regenerate the changelog after the wide-screen landing page (04a5b35)
 - Regenerate the changelog after the site redesign (84d32a5)
