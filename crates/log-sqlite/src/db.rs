@@ -108,23 +108,33 @@ impl SqliteDb {
         // Refuse another application's database before the writer's pragmas change its header
         // (journal_mode = WAL is persistent and creates -wal/-shm).
         let non_empty = std::fs::metadata(&path).is_ok_and(|m| m.len() > 0);
-        let foreign = match is_foreign_at(&path).await {
-            _ if !non_empty => false,
-            Ok(foreign) => foreign,
+        let contents = match probe_at(&path).await {
+            _ if !non_empty => Contents::default(),
+            Ok(contents) => contents,
             Err(e) if not_a_database(&e) => return Err(SqliteError::NotSqlite(path)),
             Err(e) => return Err(open_err(e)),
         };
-        if foreign {
+        if contents.is_foreign() {
             return Err(SqliteError::Foreign(path));
         }
         let options = connect_options(&path).create_if_missing(opts.create);
+        // `auto_vacuum` only before the first table: from then on SQLite keeps the mode in the
+        // file's header (and cannot change it there without a VACUUM), while on a database that
+        // holds tables the pragma is a write transaction. Sent on every connection, it made every
+        // operator command (`walle backfill status`, ...) take the write lock and commit beside a
+        // running process, starving that process's single writer (E11).
+        let writer_options = if contents.tables == 0 {
+            options.clone().auto_vacuum(SqliteAutoVacuum::Incremental)
+        } else {
+            options.clone()
+        };
         // The writer connects first: it creates the file and switches it to WAL before any reader
         // connects. Both bounds are `WRITER_CONNECTIONS`; the minimum keeps the one connection open
-        // (`connect_with` opens it eagerly either way, after the foreign-file probe above).
+        // (`connect_with` opens it eagerly either way, after the probe above).
         let writer = SqlitePoolOptions::new()
             .max_connections(WRITER_CONNECTIONS)
             .min_connections(WRITER_CONNECTIONS)
-            .connect_with(options.clone())
+            .connect_with(writer_options)
             .await
             .map_err(open_err)?;
         let reader = SqlitePoolOptions::new()
@@ -158,14 +168,30 @@ impl SqliteDb {
     }
 }
 
-/// `path` holds tables and no `_sqlx_migrations`: another application's database. Reads over a
-/// `read_only` connection with no pragmas that write, so the file is left as it was.
-async fn is_foreign_at(path: &Path) -> Result<bool, sqlx::Error> {
+/// What a database holds, as [`SqliteDb::open`] needs it before its first write.
+#[derive(Clone, Copy, Debug, Default)]
+struct Contents {
+    /// Tables other than SQLite's own.
+    tables: i64,
+    /// Whether `_sqlx_migrations` is one of them.
+    migrations: bool,
+}
+
+impl Contents {
+    /// Tables and no `_sqlx_migrations`: another application's database.
+    fn is_foreign(self) -> bool {
+        self.tables > 0 && !self.migrations
+    }
+}
+
+/// What the database at `path` holds. Reads over a `read_only` connection with no pragmas that
+/// write, so the file is left as it was.
+async fn probe_at(path: &Path) -> Result<Contents, sqlx::Error> {
     let options = SqliteConnectOptions::new().filename(path).read_only(true);
     let mut conn = SqliteConnection::connect_with(&options).await?;
-    let foreign = is_foreign(&mut conn).await;
+    let contents = contents(&mut conn).await;
     conn.close().await?;
-    foreign
+    contents
 }
 
 /// `error` says the file is not a SQLite database (`SQLITE_NOTADB`, 26) or is damaged
@@ -180,25 +206,32 @@ pub(crate) fn not_a_database(error: &sqlx::Error) -> bool {
 
 /// The database holds tables and no `_sqlx_migrations`: another application's database.
 pub(crate) async fn is_foreign(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
+    Ok(contents(conn).await?.is_foreign())
+}
+
+async fn contents(conn: &mut SqliteConnection) -> Result<Contents, sqlx::Error> {
     let (tables, migrations): (i64, i64) = sqlx::query_as(
         "SELECT count(*), coalesce(sum(name = '_sqlx_migrations'), 0) FROM sqlite_master \
          WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
     )
     .fetch_one(conn)
     .await?;
-    Ok(tables > 0 && migrations == 0)
+    Ok(Contents {
+        tables,
+        migrations: migrations > 0,
+    })
 }
 
 /// SQLite's busy timeout on every connection (S1): how long a write waits for another
 /// connection's write lock before it fails with "database is locked".
 pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The fixed connection settings (S1, S13); not configurable. `auto_vacuum` is sent before
-/// `journal_mode` (sqlx orders them), so it takes effect on a new file before its first table.
+/// The fixed connection settings (S1, S13); not configurable. [`SqliteDb::open`] adds
+/// `auto_vacuum` to the writer of a database with no tables yet; sqlx sends it before
+/// `journal_mode`, so it takes effect before the first table.
 fn connect_options(path: &Path) -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .filename(path)
-        .auto_vacuum(SqliteAutoVacuum::Incremental)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Full)
         .foreign_keys(true)
@@ -275,18 +308,27 @@ mod tests {
             assert_eq!(pragma(pool, "journal_mode").await, "wal");
             assert_eq!(pragma(pool, "synchronous").await, "2");
             assert_eq!(pragma(pool, "foreign_keys").await, "1");
-            assert_eq!(pragma(pool, "auto_vacuum").await, "2");
             assert_eq!(pragma(pool, "busy_timeout").await, "5000");
             assert_eq!(pragma(pool, "fullfsync").await, "1");
             assert_eq!(pragma(pool, "checkpoint_fullfsync").await, "1");
         }
-        // On a fresh, empty file `auto_vacuum` reports the pending value, not the header's. Once
-        // the tables exist, a connection that sets no pragmas reads the header: incremental
+        // On a fresh, empty file `auto_vacuum` reports a connection's pending value, not the
+        // header's: the writer's, which sets it before the first table.
+        assert_eq!(pragma(db.writer(), "auto_vacuum").await, "2");
+        // Once the tables exist, a connection that sets no pragmas reads the header: incremental
         // auto-vacuum took effect before the first table (sqlx sends it before journal_mode),
-        // which the vacuum depends on (S1).
+        // which the vacuum depends on (S1). Reopened, both pools read it from the header too.
         crate::migrations::apply(&db).await.unwrap();
         db.writer().close().await;
         db.reader().close().await;
+        let reopened = SqliteDb::open(&url_in(dir.path(), "walle.db"), CREATE)
+            .await
+            .unwrap();
+        for pool in [reopened.writer(), reopened.reader()] {
+            assert_eq!(pragma(pool, "auto_vacuum").await, "2");
+        }
+        reopened.writer().close().await;
+        reopened.reader().close().await;
         let plain = SqliteConnectOptions::new().filename(dir.path().join("walle.db"));
         let mut conn = SqliteConnection::connect_with(&plain).await.unwrap();
         let auto_vacuum: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
@@ -298,6 +340,58 @@ mod tests {
             "the database header has incremental auto-vacuum"
         );
         conn.close().await.unwrap();
+    }
+
+    /// Opening an existing system DB writes nothing: it opens at once while another connection
+    /// (a running `walle run`) holds the write lock, and that connection sees no commit. Before
+    /// E11 every connection sent `auto_vacuum`, a write transaction on a database with tables, so
+    /// each operator command queued for the write lock (failing after the busy timeout).
+    #[tokio::test]
+    async fn opening_an_existing_file_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = url_in(dir.path(), "walle.db");
+        let running = SqliteDb::open(&url, CREATE).await.unwrap();
+        crate::migrations::apply(&running).await.unwrap();
+        let mut held = running.writer().acquire().await.unwrap();
+        async fn data_version(conn: &mut SqliteConnection) -> i64 {
+            sqlx::query_scalar("PRAGMA data_version")
+                .fetch_one(conn)
+                .await
+                .unwrap()
+        }
+        let before = data_version(&mut held).await;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+
+        let opened = tokio::time::timeout(
+            Duration::from_secs(2),
+            SqliteDb::open(
+                &url,
+                OpenOptions {
+                    create: false,
+                    readers: 2,
+                },
+            ),
+        )
+        .await
+        .expect("opening waited for the write lock")
+        .unwrap();
+        let tables: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master")
+            .fetch_one(opened.reader())
+            .await
+            .unwrap();
+        assert!(tables > 0);
+        opened.writer().close().await;
+        opened.reader().close().await;
+
+        sqlx::query("ROLLBACK").execute(&mut *held).await.unwrap();
+        assert_eq!(
+            data_version(&mut held).await,
+            before,
+            "another connection committed while opening"
+        );
     }
 
     /// A file that is not SQLite at all gets a hint that names the fix, whether or not `create`

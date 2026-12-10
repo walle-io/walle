@@ -3238,7 +3238,7 @@ async fn e2e_backfill_under_concurrent_writes_keeps_per_key_order_on(system: Tes
     let store = h.backfills().await;
     let (mut running, capture) = h.start_captured().await;
 
-    let writers = VersionedWriters::spawn(&h.src, 4, ROWS);
+    let writers = VersionedWriters::spawn_paced(&h.src, 4, ROWS);
     let id = h.start_backfill(VERSIONED, None).await;
     let started = Instant::now();
     let backfill = wait_completed(&mut running, &*store, &id, Duration::from_secs(180)).await;

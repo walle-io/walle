@@ -730,10 +730,18 @@ async fn dlq_list(config: &std::path::Path) -> Vec<serde_json::Value> {
 
 /// The state `walle backfill status` reports for `id`.
 async fn backfill_state(config: &std::path::Path, id: &str) -> String {
+    backfill_status(config, id).await["state"]
+        .as_str()
+        .expect("a state")
+        .to_owned()
+}
+
+/// `walle backfill status <id> --json`: the backfill's state, progress (rows, chunks, ranges,
+/// follow-ups), last error and its source's throttle.
+async fn backfill_status(config: &std::path::Path, id: &str) -> serde_json::Value {
     let status = walle_cli(config, &["backfill", "status", id, "--json"]).await;
     assert_eq!(status.code, Some(0), "{}", status.text());
-    let value: serde_json::Value = serde_json::from_str(&status.stdout).expect("status --json");
-    value["state"].as_str().expect("a state").to_owned()
+    serde_json::from_str(&status.stdout).expect("status --json")
 }
 
 /// Neither output of an operator command mentions SQLite's busy error.
@@ -1035,7 +1043,7 @@ pipelines:
     let mut walle = start_walle(&yaml, &src).await;
     let cli = walle.config_path.clone();
 
-    let writers = VersionedWriters::spawn(&src, 4, ROWS);
+    let writers = VersionedWriters::spawn_paced(&src, 4, ROWS);
     let start = walle_cli(
         &cli,
         &[
@@ -1051,20 +1059,30 @@ pipelines:
     assert_eq!(start.code, Some(0), "{}", start.text());
     assert_not_busy(&start);
     let id = start.stdout.split('\t').next().expect("an id").to_owned();
-    let deadline = Instant::now() + Duration::from_secs(180);
-    loop {
-        let state = backfill_state(&cli, &id).await;
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(180);
+    let backfill = loop {
+        let status = backfill_status(&cli, &id).await;
+        let state = status["state"].as_str().expect("a state");
         assert!(
-            !matches!(state.as_str(), "failed" | "cancelled"),
-            "backfill {id} ended {state}"
+            !matches!(state, "failed" | "cancelled"),
+            "backfill {id} ended {state}: {status:#}"
         );
         if state == "completed" {
-            break;
+            break status;
         }
         assert!(walle.running(), "walle exited: {}", walle.output());
-        assert!(Instant::now() < deadline, "backfill {id} not completed");
+        if Instant::now() >= deadline {
+            panic!(
+                "backfill {id} not completed after {:?}; walle's slot is {} WAL bytes behind; \
+                 status: {status:#}",
+                started.elapsed(),
+                common::source_slot_lag(&src).await
+            );
+        }
         tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    };
+    let backfill_took = started.elapsed();
     let updates = writers.stop().await;
 
     let final_rows = source_versions(&src).await;
@@ -1096,7 +1114,18 @@ pipelines:
         },
         &final_rows,
     );
-    eprintln!("backfill on SQLite: {updates} concurrent updates");
+    let (rows, evicted) = (
+        backfill["rows"].as_i64().expect("rows"),
+        backfill["evicted"].as_i64().expect("evicted"),
+    );
+    eprintln!(
+        "backfill on SQLite: {updates} concurrent updates, completed in {backfill_took:?}, \
+         {} chunks, {rows} rows, {evicted} evicted",
+        backfill["chunks"]
+    );
+    // The writers overlapped the backfill: some chunk row was evicted by a newer change.
+    assert!(evicted > 0, "no chunk row was evicted ({updates} updates)");
+    assert_eq!(rows + evicted, ROWS);
 }
 
 // ---- The exactly_once resume guard (E8): a sink offset ahead of a fresh log is refused ----

@@ -421,8 +421,29 @@ pub struct VersionedWriters {
     tasks: Vec<JoinHandle<u64>>,
 }
 
+/// How far (WAL bytes) walle's slot may fall behind before [`VersionedWriters::spawn_paced`]
+/// writers wait for it: well under a second of the stream on any host.
+pub const PACED_MAX_SLOT_LAG: i64 = 1024 * 1024;
+
+/// How many updates a paced writer commits between two looks at the slot lag.
+const PACE_EVERY: u64 = 64;
+
 impl VersionedWriters {
+    /// Writers at the source's full speed, whatever walle keeps up with.
     pub fn spawn(src: &str, writers: u64, keys: i64) -> VersionedWriters {
+        Self::spawn_with(src, writers, keys, None)
+    }
+
+    /// Writers that wait while walle's slot is more than [`PACED_MAX_SLOT_LAG`] behind the
+    /// source's WAL, so the load never outruns what the host lets walle ingest. A test that keeps
+    /// them running until a backfill completes needs this: each chunk is dispatched only once the
+    /// stream reaches its insert LSN, so with a stream that falls ever further behind the
+    /// backfill slows to a halt and never completes (E11).
+    pub fn spawn_paced(src: &str, writers: u64, keys: i64) -> VersionedWriters {
+        Self::spawn_with(src, writers, keys, Some(PACED_MAX_SLOT_LAG))
+    }
+
+    fn spawn_with(src: &str, writers: u64, keys: i64, max_lag: Option<i64>) -> VersionedWriters {
         let stop = Arc::new(AtomicBool::new(false));
         let tasks = (0..writers)
             .map(|n| {
@@ -433,6 +454,11 @@ impl VersionedWriters {
                     let mut state = 0x9E37_79B9_7F4A_7C15_u64 ^ (n + 1).wrapping_mul(0xA24B_AED4);
                     let mut updates = 0;
                     while !stop.load(Ordering::SeqCst) {
+                        if let Some(max) = max_lag.filter(|_| updates % PACE_EVERY == 0) {
+                            while !stop.load(Ordering::SeqCst) && slot_lag(&mut conn).await > max {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                        }
                         state ^= state >> 12;
                         state ^= state << 25;
                         state ^= state >> 27;
@@ -461,6 +487,24 @@ impl VersionedWriters {
         }
         total
     }
+}
+
+/// How many WAL bytes the furthest-behind logical slot of `conn`'s database has yet to confirm;
+/// 0 with no slot (or none confirmed yet).
+async fn slot_lag(conn: &mut PgConnection) -> i64 {
+    sqlx::query_scalar(
+        "select coalesce(max(pg_current_wal_lsn() - confirmed_flush_lsn), 0)::int8 \
+         from pg_replication_slots where database = current_database()",
+    )
+    .fetch_one(conn)
+    .await
+    .expect("read the slot lag")
+}
+
+/// [`slot_lag`] of the source DB at `src`.
+pub async fn source_slot_lag(src: &str) -> i64 {
+    let mut conn = PgConnection::connect(src).await.expect("connect");
+    slot_lag(&mut conn).await
 }
 
 /// Wait until no replication slot of the source DB at `src` is in use (a killed reader's
