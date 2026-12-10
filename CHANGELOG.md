@@ -6,6 +6,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Features
 
+- **eos:** Log identity in exactly-once sink commits (plan 15) (6532e41)
 - **single:** Single-container mode on SQLite (plan 14) (312d7e7)
 - **sinks:** SQS, SNS and Redis Streams sinks (plan 13a) (889afe2)
 - **backfill:** Backfills part 2, part B (plan 4c) (7f32dd5)
@@ -48,6 +49,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after the SQLite open fix (3f3722d)
 - Regenerate the changelog after the ecdsa bump (8a16bf6)
 - Regenerate the changelog after plan 14 (2f33881)
 - Regenerate the changelog after the e2e test fixes (5f782a0)
