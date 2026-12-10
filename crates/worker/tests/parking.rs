@@ -643,6 +643,13 @@ impl LogStore for FencedOnceLog {
         self.inner.partitions()
     }
 
+    async fn identity(
+        &self,
+        group: &walle_core::log::ConsumerGroup,
+    ) -> Result<walle_core::log::LogIdentity, walle_core::log::LogError> {
+        self.inner.identity(group).await
+    }
+
     async fn shared_end(
         &self,
         partition: u32,
@@ -2204,6 +2211,13 @@ struct ReadFailOnceLog {
 impl LogStore for ReadFailOnceLog {
     fn partitions(&self) -> u32 {
         self.inner.partitions()
+    }
+
+    async fn identity(
+        &self,
+        group: &walle_core::log::ConsumerGroup,
+    ) -> Result<walle_core::log::LogIdentity, walle_core::log::LogError> {
+        self.inner.identity(group).await
     }
 
     async fn shared_end(

@@ -5,7 +5,7 @@
 //! because `make` returns a new one every time.
 
 use walle_core::Change;
-use walle_core::log::Offset;
+use walle_core::log::{LogId, Offset};
 use walle_core::sink::{SinkCommit, TransactionalSink, TxnOutcome};
 
 use crate::change;
@@ -18,6 +18,7 @@ fn commit(next: u64, seq: u64) -> SinkCommit {
         next: Offset(next),
         seq,
         epoch: EPOCH,
+        log: None,
     }
 }
 
@@ -47,6 +48,7 @@ pub async fn write_then_reopen_reports_commit<S: TransactionalSink>(
         next: Offset(2),
         seq: 2,
         epoch: EPOCH + 1,
+        log: None,
     };
     assert_eq!(session.write(&[], later).await, TxnOutcome::Committed);
     let (_session, committed) = sink.open(0).await.expect("reopen");
@@ -132,6 +134,37 @@ pub async fn rejected_write_is_invisible<S: TransactionalSink>(
     );
 }
 
+/// The walle log identity a commit carries comes back from a reopen, and a commit without one
+/// reopens without one.
+pub async fn log_identity_round_trips<S: TransactionalSink>(make: &impl AsyncFn() -> S) {
+    let sink = make().await;
+    let a = LogId::from_u128(0x0190_a0b0_c0d0_7e0f_8a1b_2c3d_4e5f_6a7b);
+    let (mut session, _) = sink.open(0).await.expect("open");
+    let with_log = SinkCommit {
+        log: Some(a),
+        ..commit(1, 1)
+    };
+    assert_eq!(
+        session.write(&[change("src", 1, 1)], with_log).await,
+        TxnOutcome::Committed
+    );
+    let (mut session, committed) = sink.open(0).await.expect("reopen");
+    assert_eq!(committed, Some(with_log), "the identity round-trips");
+    assert_eq!(committed.and_then(|c| c.log), Some(a));
+    let without_log = commit(2, 2);
+    assert_eq!(
+        session.write(&[change("src", 2, 2)], without_log).await,
+        TxnOutcome::Committed
+    );
+    let (_session, committed) = sink.open(0).await.expect("reopen");
+    assert_eq!(committed, Some(without_log));
+    assert_eq!(
+        committed.and_then(|c| c.log),
+        None,
+        "no identity stays none"
+    );
+}
+
 /// Runs every check. `bad` is a change the sink rejects when written; `None` skips the rejection
 /// check for sinks that cannot be made to reject.
 pub async fn run_all<S: TransactionalSink>(
@@ -146,4 +179,5 @@ pub async fn run_all<S: TransactionalSink>(
     if let Some(bad) = bad {
         rejected_write_is_invisible(&make, &visible, bad).await;
     }
+    log_identity_round_trips(&make).await;
 }

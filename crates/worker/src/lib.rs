@@ -50,7 +50,7 @@ use tokio_util::sync::CancellationToken;
 use walle_core::SourceId;
 use walle_core::control::PauseGate;
 use walle_core::health::ReadyFlag;
-use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore};
+use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogId, LogStore};
 use walle_core::parking::{ParkError, ParkingStore};
 use walle_core::retention::LogRetention;
 use walle_core::schema::SchemaRegistry;
@@ -149,12 +149,9 @@ pub enum WorkerError {
     /// exactly_once: the sink's committed offset (`sink`) is past the end of walle's log for the
     /// partition, so it was stored against another log: a new system DB (a move to another
     /// backend) or one restored from a backup. Resuming at it would skip the entries the new log
-    /// writes below it, so the partition refuses before it delivers or commits anything. There is
-    /// no override: the remedy is a new sink position.
-    ///
-    /// Residual risk: if the new log has already grown past `sink` before the worker starts,
-    /// the check passes and `[walle, sink)` is skipped. Only a log identity recorded in the
-    /// sink's commit would close that; it is not built yet.
+    /// writes below it, so the partition refuses before it delivers anything or moves walle's
+    /// committed offset (a group with no offset first joins at the log start, which skips
+    /// nothing). There is no override: the remedy is a new sink position.
     #[error(
         "pipeline {pipeline}, partition {partition}: the sink has committed offset {sink} but \
          walle's log ends at {end} (walle has committed {walle}): the sink's position belongs to \
@@ -169,6 +166,50 @@ pub enum WorkerError {
         sink: u64,
         walle: u64,
         end: u64,
+    },
+    /// exactly_once: the sink's committed offset (`sink`) carries the identity of another walle
+    /// log (`sink_log`) than this system DB's (`walle_log`): a new, moved or replaced system DB.
+    /// Checked before divergence and the log's end (decision L6), since it explains both.
+    /// Resuming would skip or misattribute entries, so the partition refuses before it delivers
+    /// anything or moves walle's committed offset (a group with no offset first joins at the log
+    /// start, which skips nothing). There is no override: the remedy is a new sink position.
+    #[error(
+        "pipeline {pipeline}, partition {partition}: the sink's committed position (offset \
+         {sink}) belongs to walle log {sink_log}, but this system DB's log is {walle_log} (a \
+         new, moved or replaced system DB); resuming at it would skip or misattribute entries; \
+         nothing was delivered. Give the pipeline a new sink position (Kafka: new \
+         `transactions.group_prefix` and `transactions.transactional_id_prefix`; NATS: a new \
+         `transactions.offsets_prefix`), then restart"
+    )]
+    SinkLogMismatch {
+        pipeline: String,
+        partition: u32,
+        sink: u64,
+        sink_log: LogId,
+        walle_log: LogId,
+    },
+    /// exactly_once: the sink's committed offset (`sink`) carries no log identity (written
+    /// before walle recorded them), and this log (`walle_log`) did not hold the pipeline's
+    /// consumer group when it gained its identity (decision L3): a new or replaced system DB.
+    /// Checked after divergence and the log's end (an unidentified offset past the end is
+    /// [`WorkerError::SinkAheadOfLog`]). Resuming could skip entries, so the partition refuses
+    /// before it delivers anything or moves walle's committed offset (a group with no offset first
+    /// joins at the log start, which skips nothing). There is no override: the remedy is a new
+    /// sink position.
+    #[error(
+        "pipeline {pipeline}, partition {partition}: the sink's committed position (offset \
+         {sink}) was written before walle recorded log identities, and walle log {walle_log} \
+         did not hold this pipeline's offsets when it gained its identity (a new or replaced \
+         system DB); resuming at it could skip entries; nothing was delivered. Give the \
+         pipeline a new sink position (Kafka: new `transactions.group_prefix` and \
+         `transactions.transactional_id_prefix`; NATS: a new `transactions.offsets_prefix`), \
+         then restart"
+    )]
+    SinkPositionUnidentified {
+        pipeline: String,
+        partition: u32,
+        sink: u64,
+        walle_log: LogId,
     },
     /// exactly_once: a newer session of the sink owns the partition.
     #[error("partition {partition}: fenced by a newer sink session: {message}")]

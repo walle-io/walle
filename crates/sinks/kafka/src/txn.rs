@@ -1,8 +1,10 @@
 //! The exactly_once sink: one transactional producer per walle partition. Every transaction also
 //! commits the partition's next walle offset (*K*) and transaction sequence (*S*) with
 //! `send_offsets_to_transaction`, as consumer group `{group_prefix}{pipeline}-{partition}` on
-//! partition 0 of the (empty) offsets topic, with metadata `walle:2:<S>:<epoch>` (the writer's
-//! lease epoch; `walle:1:<S>`, written before epochs were recorded, still reads). Kafka records
+//! partition 0 of the (empty) offsets topic, with metadata `walle:3:<S>:<epoch>:<log id>` (the writer's
+//! lease epoch and the walle log's identity, hyphenated lowercase). `walle:2:<S>:<epoch>` (written
+//! before identities were recorded, and by a commit without one) and `walle:1:<S>` (before epochs
+//! were recorded) still read, as a commit with no identity. Kafka records
 //! that offset atomically with the transaction's records, so a `read_committed` consumer sees a
 //! batch exactly when its commit is recorded.
 //!
@@ -21,7 +23,7 @@ use rdkafka::producer::Producer as _;
 use rdkafka::{Offset as KafkaOffset, TopicPartitionList};
 use tokio::sync::OnceCell;
 use walle_core::Change;
-use walle_core::log::Offset;
+use walle_core::log::{LogId, Offset};
 use walle_core::sink::{
     Delivery, ErrorClass, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
 };
@@ -44,8 +46,11 @@ const RECOVERY_STRATEGY: (&str, &str) = ("metadata.recovery.strategy", "none");
 const STUCK_GRACE: Duration = Duration::from_secs(5);
 const STUCK: &str = "kafka transactional call did not return within its timeout; leaving it behind";
 
-/// The commit metadata walle writes: `walle:2:<seq>:<epoch>`.
-const METADATA_PREFIX: &str = "walle:2:";
+/// The commit metadata walle writes: `walle:3:<seq>:<epoch>:<log id>`.
+const METADATA_PREFIX_V3: &str = "walle:3:";
+/// The earlier commit metadata, `walle:2:<seq>:<epoch>`: read with no log identity. Written only
+/// for a commit that has none.
+const METADATA_PREFIX_V2: &str = "walle:2:";
 /// The earlier commit metadata, `walle:1:<seq>`: read with epoch `0` (unknown).
 const METADATA_PREFIX_V1: &str = "walle:1:";
 
@@ -355,8 +360,9 @@ fn fetch_error(group: &str, e: &KafkaError) -> SinkError {
 }
 
 /// The commit walle recorded for `group`, `None` if nothing is committed. Metadata
-/// `walle:2:<seq>:<epoch>` carries the writer's lease epoch; `walle:1:<seq>` reads as epoch `0`
-/// (unknown).
+/// `walle:3:<seq>:<epoch>:<log id>` carries the writer's lease epoch and the log identity;
+/// `walle:2:<seq>:<epoch>` reads with no identity; `walle:1:<seq>` reads as epoch `0` (unknown) and
+/// no identity.
 fn parse_committed(
     group: &str,
     offset: KafkaOffset,
@@ -366,20 +372,33 @@ fn parse_committed(
         return Ok(None);
     }
     let number = |s: &str| s.parse::<u64>().ok();
-    let written = if let Some(rest) = metadata.strip_prefix(METADATA_PREFIX) {
+    let written = if let Some(rest) = metadata.strip_prefix(METADATA_PREFIX_V3) {
+        let mut parts = rest.splitn(3, ':');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(seq), Some(epoch), Some(id)) => (|| {
+                Some((
+                    number(seq)?,
+                    number(epoch)?,
+                    Some(id.parse::<LogId>().ok()?),
+                ))
+            })(),
+            _ => None,
+        }
+    } else if let Some(rest) = metadata.strip_prefix(METADATA_PREFIX_V2) {
         rest.split_once(':')
-            .and_then(|(seq, epoch)| Some((number(seq)?, number(epoch)?)))
+            .and_then(|(seq, epoch)| Some((number(seq)?, number(epoch)?, None)))
     } else {
         metadata
             .strip_prefix(METADATA_PREFIX_V1)
             .and_then(number)
-            .map(|seq| (seq, 0))
+            .map(|seq| (seq, 0, None))
     };
     match (offset, written) {
-        (KafkaOffset::Offset(next), Some((seq, epoch))) if next >= 0 => Ok(Some(SinkCommit {
+        (KafkaOffset::Offset(next), Some((seq, epoch, log))) if next >= 0 => Ok(Some(SinkCommit {
             next: Offset(next.unsigned_abs()),
             seq,
             epoch,
+            log,
         })),
         _ => Err(SinkError::fatal(format!(
             "consumer group {group:?} holds offsets walle did not write (metadata {metadata:?}); \
@@ -483,18 +502,28 @@ fn txn_error(e: &KafkaError) -> TxnError {
     }
 }
 
-/// The offsets one transaction commits: `next` (*K*) with metadata `walle:2:<seq>:<epoch>` on
-/// partition 0 of `topic`.
+/// The metadata of a commit: `walle:3:<seq>:<epoch>:<log id>`, or `walle:2:<seq>:<epoch>` when the
+/// commit has no log identity (the worker always has one; the old format keeps a bare commit
+/// unambiguous and lets tests seed pre-upgrade positions).
+fn metadata_for_commit(commit: &SinkCommit) -> String {
+    let (seq, epoch) = (commit.seq, commit.epoch);
+    match commit.log {
+        Some(log) => format!("{METADATA_PREFIX_V3}{seq}:{epoch}:{log}"),
+        None => format!("{METADATA_PREFIX_V2}{seq}:{epoch}"),
+    }
+}
+
+/// The offsets one transaction commits: `next` (*K*) with the commit's metadata (see
+/// [`metadata_for_commit`]) on partition 0 of `topic`.
 fn commit_offsets(
     topic: &str,
     next: i64,
-    seq: u64,
-    epoch: u64,
+    commit: &SinkCommit,
 ) -> Result<TopicPartitionList, KafkaError> {
     let mut offsets = TopicPartitionList::new();
     let mut entry = offsets.add_partition(topic, 0);
     entry.set_offset(KafkaOffset::Offset(next))?;
-    entry.set_metadata(format!("{METADATA_PREFIX}{seq}:{epoch}"));
+    entry.set_metadata(metadata_for_commit(commit));
     Ok(offsets)
 }
 
@@ -668,7 +697,7 @@ impl KafkaSession {
             };
         }
 
-        let offsets = match commit_offsets(&self.offsets_topic, next, commit.seq, commit.epoch) {
+        let offsets = match commit_offsets(&self.offsets_topic, next, &commit) {
             Ok(offsets) => offsets,
             Err(e) => {
                 let error = SinkError::fatal(format!("kafka commit offsets: {e}"));
@@ -810,6 +839,7 @@ mod tests {
                 next: Offset(9),
                 seq: 2,
                 epoch: 1_700_000_000_123,
+                log: None
             }))
         );
         // The earlier format: the epoch is unknown.
@@ -819,6 +849,7 @@ mod tests {
                 next: Offset(9),
                 seq: 2,
                 epoch: 0,
+                log: None
             }))
         );
         for (offset, metadata) in [
@@ -831,6 +862,7 @@ mod tests {
             (KafkaOffset::Offset(5), "walle:2:1:-7"),
             (KafkaOffset::Offset(5), "walle:1:1:7"),
             (KafkaOffset::Offset(5), "walle:3:1:7"),
+            (KafkaOffset::Offset(5), "walle:4:1:7:x"),
             (KafkaOffset::Offset(5), "walle:1:-1"),
             (KafkaOffset::Offset(5), "walle:1:"),
             (KafkaOffset::Beginning, "walle:1:1"),
@@ -846,6 +878,73 @@ mod tests {
                 )
             );
         }
+    }
+
+    const ID: &str = "0190a0b0-c0d0-7e0f-8a1b-2c3d4e5f6a7b";
+
+    fn log_id() -> LogId {
+        ID.parse().expect("a valid id")
+    }
+
+    #[test]
+    fn parses_v3_with_identity() {
+        assert_eq!(
+            parse_committed("g", KafkaOffset::Offset(9), &format!("walle:3:2:77:{ID}")),
+            Ok(Some(SinkCommit {
+                next: Offset(9),
+                seq: 2,
+                epoch: 77,
+                log: Some(log_id()),
+            }))
+        );
+    }
+
+    #[test]
+    fn parses_v2_and_v1_without_identity() {
+        for (metadata, epoch) in [("walle:2:2:77", 77), ("walle:1:2", 0)] {
+            let c = parse_committed("g", KafkaOffset::Offset(9), metadata)
+                .unwrap()
+                .unwrap();
+            assert_eq!((c.seq, c.epoch, c.log), (2, epoch, None), "{metadata}");
+        }
+    }
+
+    #[test]
+    fn v3_with_bad_identity_is_fatal() {
+        let short = &ID[..35];
+        let simple = ID.replace('-', "");
+        assert_eq!(simple.len(), 32);
+        for id in ["", "xyz", short, simple.as_str()] {
+            let err = parse_committed("g", KafkaOffset::Offset(5), &format!("walle:3:1:2:{id}"))
+                .unwrap_err();
+            assert_eq!(err.class, ErrorClass::Fatal, "id {id:?}");
+            assert!(
+                err.message.contains("holds offsets walle did not write"),
+                "id {id:?}: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn v3_with_extra_field_is_fatal() {
+        let err = parse_committed("g", KafkaOffset::Offset(5), &format!("walle:3:1:2:{ID}:x"))
+            .unwrap_err();
+        assert_eq!(err.class, ErrorClass::Fatal);
+        assert!(err.message.contains("holds offsets walle did not write"));
+    }
+
+    #[test]
+    fn metadata_for_commit_writes_v3_or_v2() {
+        let mut c = SinkCommit {
+            next: Offset(9),
+            seq: 2,
+            epoch: 77,
+            log: Some(log_id()),
+        };
+        assert_eq!(metadata_for_commit(&c), format!("walle:3:2:77:{ID}"));
+        c.log = None;
+        assert_eq!(metadata_for_commit(&c), "walle:2:2:77");
     }
 
     #[test]

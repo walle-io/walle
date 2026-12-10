@@ -1162,6 +1162,7 @@ async fn seed_sink_offset(kind: &str, config: &Config) {
         next: Offset(SEEDED),
         seq: 1,
         epoch: 1,
+        log: None,
     };
     match session.write(&[], commit).await {
         TxnOutcome::Committed => {}

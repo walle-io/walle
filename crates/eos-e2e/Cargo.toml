@@ -1,0 +1,27 @@
+[package]
+name = "walle-eos-e2e"
+description = "Docker end-to-end tests of walle's exactly_once delivery across system DBs and sinks"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+# The upgrade scenario writes the rows an older walle left behind (Postgres and SQLite).
+sqlx.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+walle-core.workspace = true
+walle-log-sql = { workspace = true, features = ["testing"] }
+walle-log-sqlite.workspace = true
+walle-sink-kafka = { workspace = true, features = ["testing"] }
+walle-sink-nats = { workspace = true, features = ["testing"] }
+walle-testkit = { workspace = true, features = ["pg", "kafka", "nats"] }
+walle-worker.workspace = true
+
+[lints]
+workspace = true

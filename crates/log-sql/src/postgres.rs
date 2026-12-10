@@ -252,7 +252,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use walle_core::log::{
-    AppendObserver, LogError, Offset, ReplayWarnings, SHARED_NAMESPACE, WriterLease,
+    AppendObserver, LogError, LogId, Offset, ReplayWarnings, SHARED_NAMESPACE, WriterLease,
 };
 use walle_core::migrations::MigrationError;
 use walle_core::parking::OwnerFence;
@@ -337,6 +337,8 @@ pub(crate) struct Inner {
     /// it.
     pending: Arc<(Mutex<BTreeSet<u32>>, Notify)>,
     pub(crate) replay_warnings: ReplayWarnings,
+    /// The log's durable identity (migration 0020), read once: it never changes.
+    pub(crate) log_id: LogId,
     /// Writer → the highest epoch this `PgLog` has recorded in `writer_epochs` (by a bump).
     /// Only an optimisation: appends check the stored epoch themselves.
     confirmed: Mutex<HashMap<String, u64>>,
@@ -420,7 +422,7 @@ impl PgLog {
 
         let mut conn = PgConnection::connect(url).await.map_err(backend)?;
         migrate(&mut conn, None).await.map_err(backend)?;
-        init_meta(&mut conn, count).await?;
+        let log_id = init_meta(&mut conn, count).await?;
         conn.close().await.map_err(backend)?;
 
         // Listen before returning so no append made after `connect` goes unnoticed.
@@ -453,6 +455,7 @@ impl PgLog {
                 notifier,
                 pending,
                 replay_warnings: ReplayWarnings::default(),
+                log_id,
                 confirmed: Mutex::new(HashMap::new()),
             }),
             observer: None,
@@ -697,8 +700,8 @@ fn is_lock_timeout(e: &sqlx::Error) -> bool {
 }
 
 /// Record the partition count and create the shared range's head rows, or check them against an
-/// existing log.
-async fn init_meta(conn: &mut PgConnection, partitions: i32) -> Result<(), LogError> {
+/// existing log. Returns the log's identity (migration 0020 or `log_meta`'s default made it).
+async fn init_meta(conn: &mut PgConnection, partitions: i32) -> Result<LogId, LogError> {
     let mut tx = conn.begin().await.map_err(backend)?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(INIT_LOCK_KEY)
@@ -763,7 +766,14 @@ async fn init_meta(conn: &mut PgConnection, partitions: i32) -> Result<(), LogEr
                 .map_err(backend)?;
         }
     }
-    tx.commit().await.map_err(backend)
+    // Under the initialization lock, after the row exists.
+    let id: String = sqlx::query_scalar("SELECT log_id::text FROM walle.log_meta")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+    tx.commit().await.map_err(backend)?;
+    id.parse::<LogId>()
+        .map_err(|e| LogError::Backend(format!("walle.log_meta.log_id: {e}").into()))
 }
 
 /// The `log_heads_frozen` trigger of migration 0017 for a log of `partitions` partitions: a

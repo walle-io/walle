@@ -6406,6 +6406,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "walle-eos-e2e"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "walle-core",
+ "walle-log-sql",
+ "walle-log-sqlite",
+ "walle-sink-kafka",
+ "walle-sink-nats",
+ "walle-testkit",
+ "walle-worker",
+]
+
+[[package]]
 name = "walle-log-sql"
 version = "0.0.1"
 dependencies = [

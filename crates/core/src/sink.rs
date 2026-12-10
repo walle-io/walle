@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::Change;
-use crate::log::Offset;
+use crate::log::{LogId, Offset};
 
 #[path = "waves.rs"]
 pub mod waves;
@@ -194,6 +194,12 @@ pub struct SinkCommit {
     /// recorded epochs). It identifies which worker's transaction took `seq`; it is not part of
     /// the position (*K*/*S*), so reconciling compares only `next` and `seq`.
     pub epoch: u64,
+    /// The walle log the position belongs to (decision L5). `None`: written before sinks
+    /// recorded it. Like `epoch` it is not part of the position, so [`same_position`] ignores
+    /// it.
+    ///
+    /// [`same_position`]: SinkCommit::same_position
+    pub log: Option<LogId>,
 }
 
 impl SinkCommit {
@@ -618,6 +624,7 @@ mod tests {
             next: Offset(1),
             seq: 1,
             epoch: 1,
+            log: None,
         };
         assert_eq!(session.write(&[], commit).await, TxnOutcome::Committed);
     }
@@ -725,6 +732,7 @@ mod tests {
             next: Offset(12),
             seq: 4,
             epoch: 7,
+            log: None,
         };
         let delivery = Delivery {
             pipeline: "p",
@@ -825,6 +833,7 @@ mod tests {
             next: Offset(5),
             seq: 2,
             epoch: 7,
+            log: None,
         };
         let b = a;
         assert_eq!(a, b);

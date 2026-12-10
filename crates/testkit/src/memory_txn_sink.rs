@@ -261,6 +261,7 @@ mod tests {
             next: Offset(next),
             seq,
             epoch: 1,
+            log: None,
         }
     }
 

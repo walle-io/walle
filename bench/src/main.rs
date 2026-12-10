@@ -553,6 +553,13 @@ impl LogStore for TimedLog {
         self.inner.partitions()
     }
 
+    async fn identity(
+        &self,
+        group: &walle_core::log::ConsumerGroup,
+    ) -> Result<walle_core::log::LogIdentity, LogError> {
+        self.inner.identity(group).await
+    }
+
     async fn shared_end(
         &self,
         partition: u32,

@@ -3111,3 +3111,4 @@ No throughput or latency was measured for SQLite, and the docs make no performan
 **Open items** (the controller finalizes this list in the final review).
 - `lock::tests::lock_is_released_on_drop` (`crates/log-sqlite/src/lock.rs`) is flaky; to be fixed in the final wave.
 - Deferred minors from the task reviews, listed in the decisions file under "Deferred minors"; triaged in the final review.
+- Restore fingerprint (plan 15, L8): a restored backup keeps the log identity, so identity cannot tell it from the original; a fingerprint of the entry at K - 1 in the sink commit is a follow-up (`docs/superpowers/plans/2026-12-13-log-identity-decisions.md`).

@@ -5,6 +5,9 @@
 //!   `{offsets_prefix}.x.p`, as JSON: `{"v":1,"kind":"commit","next":K,"seq":S,"epoch":E}`. The
 //!   last message on that subject is the partition's commit. A session's `open` writes a `fence`
 //!   marker that copies the last commit (or holds none), so the position reads the same after it.
+//!   A commit that carries a walle log identity is written as `"v":2` with `"log":"<uuid>"` added
+//!   (the fence copies it too); a commit without one stays `"v":1`. A reader accepts both, and
+//!   rejects a v1 marker with a `log` or a v2 marker without a valid one.
 //! - **Fencing.** Every marker carries `Nats-Expected-Last-Subject-Sequence: L`, where *L* is the
 //!   stream sequence of the last marker this session wrote or saw. A newer `open` moves the
 //!   subject's last sequence past *L*, so the older session's next commit fails with 10071
@@ -32,7 +35,7 @@ use bytes::Bytes;
 use opentelemetry::metrics::Meter;
 use serde::{Deserialize, Serialize};
 use walle_core::Change;
-use walle_core::log::Offset;
+use walle_core::log::{LogId, Offset};
 use walle_core::sink::{
     Delivery, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
 };
@@ -96,7 +99,10 @@ pub(crate) struct OffsetMarker {
     pub commit: Option<SinkCommit>,
 }
 
-/// The marker's JSON form: `{"v":1,"kind":"commit"|"fence","next":u64?,"seq":u64?,"epoch":u64?}`.
+/// The marker's JSON form:
+/// `{"v":1|2,"kind":"commit"|"fence","next":u64?,"seq":u64?,"epoch":u64?,"log":"<uuid>"?}`.
+/// Version 2 is a version 1 marker plus the walle log identity (`log`); a marker whose commit has
+/// no identity is still written as version 1.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MarkerJson {
@@ -108,16 +114,28 @@ struct MarkerJson {
     seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log: Option<String>,
 }
 
 impl OffsetMarker {
+    /// The marker an `open` writes: a copy of the last commit (its `log` too), or none.
+    pub(crate) fn fence(committed: Option<SinkCommit>) -> OffsetMarker {
+        OffsetMarker {
+            kind: MarkerKind::Fence,
+            commit: committed,
+        }
+    }
+
     pub(crate) fn to_json(self) -> Vec<u8> {
+        let log = self.commit.and_then(|c| c.log);
         let json = MarkerJson {
-            v: 1,
+            v: if log.is_some() { 2 } else { 1 },
             kind: self.kind,
             next: self.commit.map(|c| c.next.0),
             seq: self.commit.map(|c| c.seq),
             epoch: self.commit.map(|c| c.epoch),
+            log: log.map(|l| l.to_string()),
         };
         serde_json::to_vec(&json).expect("a marker serializes")
     }
@@ -125,18 +143,29 @@ impl OffsetMarker {
     /// Parse a marker. `Err` holds the reason.
     pub(crate) fn parse(payload: &[u8]) -> Result<OffsetMarker, String> {
         let json: MarkerJson = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
-        if json.v != 1 {
-            return Err(format!("unknown marker version {}", json.v));
-        }
+        let log = match (json.v, &json.log) {
+            (1, None) => None,
+            (1, Some(_)) => return Err("a version 1 marker must not carry a log".into()),
+            (2, None) => return Err("a version 2 marker needs a log".into()),
+            (2, Some(log)) => Some(
+                log.parse::<LogId>()
+                    .map_err(|e| format!("bad marker log {log:?}: {e}"))?,
+            ),
+            (v, _) => return Err(format!("unknown marker version {v}")),
+        };
         let commit = match (json.next, json.seq, json.epoch) {
             (Some(next), Some(seq), Some(epoch)) => Some(SinkCommit {
                 next: Offset(next),
                 seq,
                 epoch,
+                log,
             }),
             (None, None, None) => None,
             _ => return Err("next, seq and epoch must be set together".into()),
         };
+        if log.is_some() && commit.is_none() {
+            return Err("a log without a position".into());
+        }
         if json.kind == MarkerKind::Commit && commit.is_none() {
             return Err("a commit marker without a position".into());
         }
@@ -284,11 +313,7 @@ impl NatsTransactionalSink {
         };
 
         // Fence: move the marker subject past every earlier session's `L`.
-        let fence = OffsetMarker {
-            kind: MarkerKind::Fence,
-            commit: committed,
-        };
-        let msg = marker_msg(&subject, last_seq, fence);
+        let msg = marker_msg(&subject, last_seq, OffsetMarker::fence(committed));
         let ack = publish_atomic(&connected.client, vec![msg], self.timeout)
             .await
             .map_err(|e| fence_error(&self.pipeline, partition, &subject, e))?;
@@ -653,6 +678,7 @@ mod tests {
             next: Offset(42),
             seq: 7,
             epoch: 1_700_000_000_123,
+            log: None,
         };
         for marker in [
             OffsetMarker {
@@ -704,6 +730,94 @@ mod tests {
                 String::from_utf8_lossy(foreign)
             );
         }
+    }
+
+    const LOG_A: &str = "0190a0b0-c0d0-7e0f-8a1b-2c3d4e5f6a7b";
+
+    fn commit_with(log: Option<LogId>) -> SinkCommit {
+        SinkCommit {
+            next: Offset(42),
+            seq: 7,
+            epoch: 1_700_000_000_123,
+            log,
+        }
+    }
+
+    fn log_a() -> LogId {
+        LOG_A.parse().unwrap()
+    }
+
+    #[test]
+    fn marker_v2_round_trips_identity() {
+        let marker = OffsetMarker {
+            kind: MarkerKind::Commit,
+            commit: Some(commit_with(Some(log_a()))),
+        };
+        assert_eq!(
+            String::from_utf8(marker.to_json()).unwrap(),
+            format!(
+                r#"{{"v":2,"kind":"commit","next":42,"seq":7,"epoch":1700000000123,"log":"{LOG_A}"}}"#
+            )
+        );
+        assert_eq!(OffsetMarker::parse(&marker.to_json()), Ok(marker));
+    }
+
+    #[test]
+    fn marker_v1_reads_without_identity() {
+        let parsed = OffsetMarker::parse(
+            br#"{"v":1,"kind":"commit","next":42,"seq":7,"epoch":1700000000123}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.commit, Some(commit_with(None)));
+    }
+
+    #[test]
+    fn marker_v2_without_log_is_rejected() {
+        let err = OffsetMarker::parse(
+            br#"{"v":2,"kind":"commit","next":42,"seq":7,"epoch":1700000000123}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("log"), "{err}");
+    }
+
+    #[test]
+    fn marker_v2_with_bad_log_is_rejected() {
+        for bad in [
+            "not-a-uuid",
+            "0190A0B0C0D07E0F8A1B2C3D4E5F6A7B",
+            "{0190a0b0-c0d0-7e0f-8a1b-2c3d4e5f6a7b}",
+        ] {
+            let payload =
+                format!(r#"{{"v":2,"kind":"commit","next":42,"seq":7,"epoch":1,"log":"{bad}"}}"#);
+            assert!(OffsetMarker::parse(payload.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn marker_v1_with_log_is_rejected() {
+        let payload =
+            format!(r#"{{"v":1,"kind":"commit","next":42,"seq":7,"epoch":1,"log":"{LOG_A}"}}"#);
+        assert!(OffsetMarker::parse(payload.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn marker_v2_log_without_position_is_rejected() {
+        let payload = format!(r#"{{"v":2,"kind":"fence","log":"{LOG_A}"}}"#);
+        assert!(OffsetMarker::parse(payload.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn fence_copies_identity() {
+        let commit = commit_with(Some(log_a()));
+        let fence = OffsetMarker::fence(Some(commit));
+        assert_eq!(fence.kind, MarkerKind::Fence);
+        let json = String::from_utf8(fence.to_json()).unwrap();
+        assert!(json.contains(&format!(r#""log":"{LOG_A}""#)), "{json}");
+        assert_eq!(
+            OffsetMarker::parse(json.as_bytes()).unwrap().commit,
+            Some(commit)
+        );
+        assert_eq!(OffsetMarker::fence(None).commit, None);
     }
 
     #[test]

@@ -43,6 +43,13 @@ impl LogStore for GatedLog {
         self.inner.partitions()
     }
 
+    async fn identity(
+        &self,
+        group: &walle_core::log::ConsumerGroup,
+    ) -> Result<walle_core::log::LogIdentity, walle_core::log::LogError> {
+        self.inner.identity(group).await
+    }
+
     async fn shared_end(
         &self,
         partition: u32,

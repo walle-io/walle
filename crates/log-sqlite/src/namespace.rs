@@ -9,7 +9,8 @@ use sqlx::{Sqlite, SqliteConnection, Transaction};
 use tokio::time::Instant;
 use walle_core::log::{
     AppendObserver, AppendPhase, ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError,
-    LogNamespaces, LogStore, Namespace, Offset, OffsetRange, SHARED_NAMESPACE, WriterLease,
+    LogIdentity, LogNamespaces, LogStore, Namespace, Offset, OffsetRange, SHARED_NAMESPACE,
+    WriterLease,
 };
 use walle_core::retention::LimitKind;
 use walle_core::{Change, SourceId};
@@ -400,6 +401,19 @@ async fn fence(
 impl LogStore for SqliteNamespace {
     fn partitions(&self) -> u32 {
         self.inner.partitions
+    }
+
+    async fn identity(&self, group: &ConsumerGroup) -> Result<LogIdentity, LogError> {
+        let accepts_legacy: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM log_identity_legacy WHERE grp = ?1)")
+                .bind(&group.0)
+                .fetch_one(self.inner.db.reader())
+                .await
+                .map_err(backend)?;
+        Ok(LogIdentity {
+            id: self.inner.log_id,
+            accepts_legacy,
+        })
     }
 
     async fn shared_end(&self, partition: u32) -> Result<Offset, LogError> {

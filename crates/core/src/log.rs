@@ -1,11 +1,14 @@
 //! The durable internal log between readers/backfillers and workers.
 
 use std::collections::HashMap;
+use std::fmt;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::retention::LimitKind;
 use crate::{Change, SourceId};
@@ -97,6 +100,53 @@ pub struct ConsumerLease {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ConsumerGroup(pub String);
+
+/// The identity of a walle log: a UUID created with the system DB, the same for every namespace
+/// and every view of it (decision L1). An `exactly_once` sink records it in its commits, so a
+/// resume against a different log is detected.
+///
+/// Displayed as the hyphenated lowercase form; [`FromStr`] accepts only that form (36 characters,
+/// either case).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LogId(pub Uuid);
+
+impl LogId {
+    /// The id with these 128 bits.
+    pub const fn from_u128(v: u128) -> Self {
+        Self(Uuid::from_u128(v))
+    }
+}
+
+impl fmt::Display for LogId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.hyphenated())
+    }
+}
+
+impl FromStr for LogId {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // `Uuid::parse_str` also takes the simple, braced and URN forms; only the hyphenated one
+        // has 36 characters.
+        if s.len() != 36 {
+            return Err(format!("log id {s:?} is not a hyphenated UUID"));
+        }
+        Uuid::parse_str(s)
+            .map(Self)
+            .map_err(|e| format!("log id {s:?} is not a UUID: {e}"))
+    }
+}
+
+/// What a log tells a consumer group about itself (see [`LogStore::identity`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogIdentity {
+    pub id: LogId,
+    /// Whether a sink position written before logs had identities (one with no [`LogId`]) is
+    /// this log's for the group: the group already had offsets here when the log gained its
+    /// identity (decision L3).
+    pub accepts_legacy: bool,
+}
 
 /// A `discard: old` floor of one group in one partition (see [`LogStore::floor`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,6 +398,15 @@ pub trait LogStore: Send + Sync {
         partition: u32,
     ) -> Result<Offset, LogError>;
 
+    /// The identity of this log, and whether `group`'s unidentified sink positions are its own.
+    ///
+    /// L1: one identity per system DB, the same for every namespace and view, constant for the
+    /// life of the DB. L3: `accepts_legacy` is true only for a group that already had a
+    /// consumer row when the log gained its identity; a log created with one (or a group first
+    /// seen later) never accepts an unidentified position. No default: a wrapper must delegate
+    /// it, or the check that depends on it silently sees another log's identity.
+    async fn identity(&self, group: &ConsumerGroup) -> Result<LogIdentity, LogError>;
+
     /// The floor retention's `discard: old` raised for `group` in `partition`: the group's
     /// entries below it may be deleted although it has not committed past them, with the limit
     /// that raised it last. `None` until one is raised.
@@ -405,6 +464,29 @@ mod tests {
 
     use super::*;
     use crate::Position;
+
+    #[test]
+    fn log_id_round_trips() {
+        let text = "0193c1a2-7b4e-4c1d-9f00-1234567890ab";
+        let id: LogId = text.parse().expect("hyphenated form parses");
+        assert_eq!(id.to_string(), text);
+        let upper: LogId = text.to_uppercase().parse().expect("uppercase parses");
+        assert_eq!(upper, id);
+        assert_eq!(upper.to_string(), text);
+    }
+
+    #[test]
+    fn log_id_rejects_non_hyphenated() {
+        for bad in [
+            "0193c1a27b4e4c1d9f001234567890ab",
+            "",
+            "not-a-uuid",
+            "{0193c1a2-7b4e-4c1d-9f00-1234567890ab}",
+            "urn:uuid:0193c1a2-7b4e-4c1d-9f00-1234567890ab",
+        ] {
+            assert!(bad.parse::<LogId>().is_err(), "{bad:?} must be rejected");
+        }
+    }
 
     #[test]
     fn replay_warnings_are_rate_limited_per_writer_and_partition() {

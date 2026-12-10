@@ -319,6 +319,7 @@ fn commit(next: u64, seq: u64) -> SinkCommit {
         next: Offset(next),
         seq,
         epoch: EPOCH,
+        log: None,
     }
 }
 

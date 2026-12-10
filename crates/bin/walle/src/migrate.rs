@@ -22,8 +22,13 @@ const MIGRATION_LOCK_WAIT: Duration = Duration::from_secs(120);
 
 /// walle's migrations that `system_db_migrations: auto` applies only while no other walle
 /// process runs (the `--require-stopped` check, made automatic for them). 0017 (log namespaces,
-/// decision N5): an older worker would sit at the frozen shared end of its partitions.
-const REQUIRE_STOPPED: &[i64] = &[17];
+/// decision N5): an older worker would sit at the frozen shared end of its partitions. 0020 (log
+/// identity): an older worker still running would commit a group's first offsets after the
+/// migration's snapshot of legacy groups, so a new process refuses that group's unidentified
+/// sink position with `SinkPositionUnidentified`; and it would read the new processes' `walle:3`
+/// Kafka metadata or version 2 NATS markers as foreign and advise a new sink position, which
+/// redelivers. Each needs its section in [`MigrationError::RequiresStopped`]'s message.
+const REQUIRE_STOPPED: &[i64] = &[17, 20];
 
 /// Both sets' status in the system DB at `url`: walle's, then etl's; for a `sqlite:` URL the one
 /// set, walle's (a missing file has every migration pending). Read-only.
@@ -1009,7 +1014,7 @@ mod postgres {
     }
 
     /// A system DB as walle left it before 0017 (an empty shared log), with walle's status: 0017
-    /// and the later 0018 and 0019 pending.
+    /// and the later 0018, 0019 and 0020 pending.
     async fn before_namespaces(url: &str) -> MigrationStatus {
         walle_log_sql::testing::seed_shared_range(url, 4, &[])
             .await
@@ -1019,8 +1024,8 @@ mod postgres {
             .expect("status");
         assert_eq!(
             status.pending.iter().map(|m| m.version).collect::<Vec<_>>(),
-            vec![17, 18, 19],
-            "0017, 0018 and 0019 pending"
+            vec![17, 18, 19, 20],
+            "0017, 0018, 0019 and 0020 pending"
         );
         status
     }
@@ -1060,7 +1065,7 @@ mod postgres {
                 && message.contains("may be from a process that stopped")
                 && message.contains("stop every walle process")
                 && message.contains("suspend=true")
-                && message.contains("operations/upgrades"),
+                && message.contains("operations/upgrades/#log-namespaces-migration-0017"),
             "{message}"
         );
         let status = walle_log_sql::migrations::status(&url)
@@ -1068,8 +1073,8 @@ mod postgres {
             .expect("status");
         assert_eq!(
             status.pending.len(),
-            3,
-            "applied despite the refusal (0017, 0018 and 0019 pending)"
+            4,
+            "applied despite the refusal (0017, 0018, 0019 and 0020 pending)"
         );
         assert!(
             etl_pending(&url).await > 0,
@@ -1081,6 +1086,70 @@ mod postgres {
             error
                 .to_string()
                 .starts_with("system DB has pending migrations: walle 0017")
+        );
+    }
+
+    /// Under `auto`, 0020 (log identity) is not applied while another instance heartbeats: an
+    /// older worker would commit first offsets after the migration's snapshot of legacy groups,
+    /// and read the new commits' identities as foreign. A system DB at 0019 with a live instance
+    /// is refused, naming 0020 and its section.
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn auto_refuses_0020_with_a_live_instance() {
+        let pg = PgContainer::start().await;
+        let url = fresh_db(&pg).await;
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+        walle_log_sql::testing::migrate_up_to(&pool, 19)
+            .await
+            .expect("migrate up to 0019");
+        pool.close().await;
+        let status = walle_log_sql::migrations::status(&url)
+            .await
+            .expect("status");
+        assert_eq!(
+            status.pending.iter().map(|m| m.version).collect::<Vec<_>>(),
+            vec![20],
+            "only 0020 pending"
+        );
+        insert_instance(&url, "old-pod", 0).await;
+        let started = std::time::Instant::now();
+        let error = prepare_with(
+            &config(&url, "auto"),
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "refused without waiting"
+        );
+        let RunError::Migrations(error @ MigrationError::RequiresStopped { version: 20, .. }) =
+            error
+        else {
+            panic!("prepare did not refuse 0020: {error:?}");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("migration 0020")
+                && message.contains("(old-pod)")
+                && message.contains("stop every walle process")
+                && message.contains(
+                    "operations/upgrades/#log-identity-in-exactly_once-commits-migrations-0020-and-0008"
+                ),
+            "{message}"
+        );
+        let status = walle_log_sql::migrations::status(&url)
+            .await
+            .expect("status");
+        assert_eq!(
+            status.pending.iter().map(|m| m.version).collect::<Vec<_>>(),
+            vec![20],
+            "applied despite the refusal"
+        );
+        assert!(
+            etl_pending(&url).await > 0,
+            "etl's set applied despite the refusal"
         );
     }
 
@@ -1175,8 +1244,8 @@ mod postgres {
         );
     }
 
-    /// Only 0017 needs the stop: another pending migration is applied with an instance alive,
-    /// as before.
+    /// Only the migrations of [`REQUIRE_STOPPED`] (0017, 0020) need the stop: another pending
+    /// migration is applied with an instance alive, as before.
     #[tokio::test]
     #[ignore = "needs Docker"]
     async fn auto_applies_other_migrations_with_a_live_instance() {

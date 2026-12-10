@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use tokio::sync::{Mutex, MutexGuard, Notify};
 use walle_core::audit::{AuditEvent, AuditResult};
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogNamespaces, LogStore, Namespace,
-    Offset, OffsetRange, ReplayWarnings, SHARED_NAMESPACE, WriterLease,
+    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogId, LogIdentity, LogNamespaces,
+    LogStore, Namespace, Offset, OffsetRange, ReplayWarnings, SHARED_NAMESPACE, WriterLease,
 };
 use walle_core::parking::OwnerFence;
 use walle_core::retention::{
@@ -38,6 +39,10 @@ struct Inner {
     partitions: u32,
     state: Mutex<State>,
     replay_warnings: ReplayWarnings,
+    /// The log's identity, shared by every view (decision L1).
+    id: LogId,
+    /// The groups whose unidentified sink positions the log accepts; `None`: every group.
+    legacy_groups: Option<BTreeSet<String>>,
 }
 
 /// The view of one namespace of a [`MemoryLog`].
@@ -232,6 +237,17 @@ fn now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
 }
 
+/// A log id unique within the process: a counter mixed with the clock.
+fn fresh_log_id() -> LogId {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    // The counter in the low bits keeps ids of one process distinct whatever the clock does.
+    LogId::from_u128((nanos << 64) | u128::from(n))
+}
+
 impl MemoryLog {
     /// The namespace a `MemoryLog` used as a `LogStore` reads and writes.
     pub const DEFAULT_NAMESPACE: &str = "test";
@@ -289,8 +305,23 @@ impl MemoryLog {
                 partitions,
                 state: Mutex::new(state),
                 replay_warnings: ReplayWarnings::default(),
+                id: fresh_log_id(),
+                legacy_groups: None,
             }),
         }
+    }
+
+    /// This log with identity `id`, accepting unidentified sink positions only for the groups in
+    /// `legacy_groups` (`None`: for every group, as `new` does).
+    ///
+    /// # Panics
+    /// If a view of the log is already open.
+    #[must_use]
+    pub fn with_identity(mut self, id: LogId, legacy_groups: Option<BTreeSet<String>>) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("with_identity before any view is opened");
+        inner.id = id;
+        inner.legacy_groups = legacy_groups;
+        self
     }
 
     fn default_view(&self) -> MemoryView {
@@ -603,6 +634,17 @@ impl LogStore for MemoryView {
         self.inner.partitions
     }
 
+    async fn identity(&self, group: &ConsumerGroup) -> Result<LogIdentity, LogError> {
+        Ok(LogIdentity {
+            id: self.inner.id,
+            accepts_legacy: self
+                .inner
+                .legacy_groups
+                .as_ref()
+                .is_none_or(|groups| groups.contains(&group.0)),
+        })
+    }
+
     async fn shared_end(&self, partition: u32) -> Result<Offset, LogError> {
         let p = self.inner.check(partition)?;
         Ok(Offset(self.inner.state.lock().await.data[&p].end))
@@ -822,6 +864,10 @@ impl LogStore for MemoryView {
 impl LogStore for MemoryLog {
     fn partitions(&self) -> u32 {
         self.inner.partitions
+    }
+
+    async fn identity(&self, group: &ConsumerGroup) -> Result<LogIdentity, LogError> {
+        self.default_view().identity(group).await
     }
 
     async fn shared_end(&self, partition: u32) -> Result<Offset, LogError> {
@@ -1257,6 +1303,56 @@ mod tests {
             table: table.into(),
             ..change("s", lsn, 1)
         }
+    }
+
+    #[tokio::test]
+    async fn memory_log_identity_defaults_to_legacy() {
+        let log = MemoryLog::new(1);
+        let a = log.identity(&ConsumerGroup("a".into())).await.unwrap();
+        let b = log.identity(&ConsumerGroup("b".into())).await.unwrap();
+        assert_eq!(a.id, b.id);
+        assert!(a.accepts_legacy && b.accepts_legacy);
+        let view = log.open(&SourceId("ns".into())).await.unwrap();
+        assert_eq!(view.identity(&ConsumerGroup("a".into())).await.unwrap(), a);
+        // Two logs are two identities.
+        let other = MemoryLog::new(1);
+        let other = other.identity(&ConsumerGroup("a".into())).await.unwrap();
+        assert_ne!(other.id, a.id);
+    }
+
+    #[tokio::test]
+    async fn memory_log_with_identity_limits_legacy_groups() {
+        let id: LogId = "0193c1a2-7b4e-4c1d-9f00-1234567890ab".parse().unwrap();
+        let log = MemoryLog::new(1).with_identity(id, Some(BTreeSet::from(["old".to_owned()])));
+        let old = log.identity(&ConsumerGroup("old".into())).await.unwrap();
+        let new = log.identity(&ConsumerGroup("new".into())).await.unwrap();
+        assert_eq!(
+            old,
+            LogIdentity {
+                id,
+                accepts_legacy: true
+            }
+        );
+        assert_eq!(
+            new,
+            LogIdentity {
+                id,
+                accepts_legacy: false
+            }
+        );
+        let view = log.open(&SourceId("ns".into())).await.unwrap();
+        assert_eq!(
+            view.identity(&ConsumerGroup("new".into())).await.unwrap(),
+            new
+        );
+        assert_eq!(
+            view.identity(&ConsumerGroup("old".into())).await.unwrap(),
+            old
+        );
+
+        let all = MemoryLog::new(1).with_identity(id, None);
+        let any = all.identity(&ConsumerGroup("x".into())).await.unwrap();
+        assert!(any.accepts_legacy);
     }
 
     #[test]

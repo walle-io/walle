@@ -1,7 +1,8 @@
 //! Test support (cargo feature `testing`, off by default): logs as an older walle wrote them, and
 //! test hooks no production path calls.
 
-use sqlx::{Connection, PgConnection};
+use sqlx::migrate::MigrateError;
+use sqlx::{Connection, PgConnection, PgPool};
 use walle_core::Change;
 use walle_core::log::{LogError, Offset};
 
@@ -147,5 +148,22 @@ pub async fn trim_shared_unchecked(
     .execute(log.read_pool())
     .await
     .map_err(backend)?;
+    Ok(())
+}
+
+/// Apply walle's migrations with a version up to and including `version` only, as an older binary
+/// would have left the system DB, with the `search_path` [`PgLog::connect`] uses (schema `walle`).
+/// A later [`PgLog::connect`] applies the rest.
+pub async fn migrate_up_to(pool: &PgPool, version: i64) -> Result<(), MigrateError> {
+    // Detached: the migration changes the connection's settings, so it must not return to `pool`.
+    let mut conn = pool.acquire().await?.detach();
+    sqlx::raw_sql(
+        "SET client_min_messages = warning; CREATE SCHEMA IF NOT EXISTS walle; \
+         SET search_path = walle",
+    )
+    .execute(&mut conn)
+    .await?;
+    migrator().run_to(version, &mut conn).await?;
+    conn.close().await?;
     Ok(())
 }

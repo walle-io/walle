@@ -462,6 +462,7 @@ async fn static_exactly_once_log_and_redelivery_paths_pass_the_context() {
             next: Offset(1),
             seq: 0,
             epoch: STATIC_EPOCH,
+            log: None,
         }),
     );
     let (shutdown, handle) = spawn(eos_worker(

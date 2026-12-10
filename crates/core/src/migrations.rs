@@ -81,15 +81,28 @@ pub enum MigrationError {
     )]
     LiveInstances { count: usize, hostnames: String },
     /// `system_db_migrations: auto` met a pending migration that must not be applied while
-    /// another walle process runs (0017, log namespaces, decision N5), and such a process
-    /// heartbeated recently, for as long as the stale window (30 s) that was waited. The message
-    /// points to the site's section on 0017; a migration added to the guard's list needs its own.
+    /// another walle process runs (0017, log namespaces, decision N5; 0020, log identity), and
+    /// such a process heartbeated recently, for as long as the stale window (30 s) that was
+    /// waited. The message points to the site's section on the migration ([`upgrade_doc`]); a
+    /// migration added to the guard's list needs its own.
     #[error(
-        "system DB migration {version:04} must not be applied while other walle processes run, and some heartbeated within the last 30 s ({hostnames}); they are running, or the heartbeats may be from a process that stopped without a clean shutdown within the last 30 s; stop every walle process (Helm: --set suspend=true), back up the system DB, then start this version (see operations/upgrades/#log-namespaces-migration-0017)"
+        "system DB migration {version:04} must not be applied while other walle processes run, and some heartbeated within the last 30 s ({hostnames}); they are running, or the heartbeats may be from a process that stopped without a clean shutdown within the last 30 s; stop every walle process (Helm: --set suspend=true), back up the system DB, then start this version (see {doc})",
+        doc = upgrade_doc(*.version)
     )]
     RequiresStopped { version: i64, hostnames: String },
     #[error("system DB: {0}")]
     Backend(String),
+}
+
+/// The site's section on upgrading across walle migration `version`, for the migrations
+/// `system_db_migrations: auto` applies only while no other walle process runs; any other
+/// version gets the general upgrade procedure.
+fn upgrade_doc(version: i64) -> &'static str {
+    match version {
+        17 => "operations/upgrades/#log-namespaces-migration-0017",
+        20 => "operations/upgrades/#log-identity-in-exactly_once-commits-migrations-0020-and-0008",
+        _ => "operations/migrations/#upgrading-to-a-new-version",
+    }
 }
 
 /// Compare the `known` migrations of `set` (version, description, checksum; `None` = the

@@ -24,9 +24,10 @@
 //! Two outcomes keep the lease and restart the partition (a fresh task state: it claims, and
 //! under `exactly_once` reopens and reconciles, again) within the same guard:
 //!
-//! - **Halted**: an error retrying cannot fix (`SinkDiverged`, `SinkAheadOfLog`, `LogTruncated`,
-//!   `Fatal`, `SinkOpen`, any other non-transient log or parking error), or a panic of the
-//!   partition's run (`Panicked`). The partition is reported halted
+//! - **Halted**: an error retrying cannot fix (`SinkDiverged`, `SinkAheadOfLog`,
+//!   `SinkLogMismatch`, `SinkPositionUnidentified`, `LogTruncated`, `Fatal`, `SinkOpen`, any
+//!   other non-transient log or parking error), or a panic of the partition's run
+//!   (`Panicked`). The partition is reported halted
 //!   ([`Worker::partition_status`], WARN on every halt) and restarts after a backoff of 30 s
 //!   doubling to 5 min; a restarted run that lasts 30 s clears the report and the backoff. A
 //!   member therefore never exits because of one partition, and a halted partition that moves

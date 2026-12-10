@@ -4,7 +4,7 @@
 //! Every test uses one partition; keys are plain integers and the lsn of a change equals its
 //! offset.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,14 +13,14 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset, OffsetRange,
+    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogId, LogStore, Offset, OffsetRange,
     WriterLease,
 };
 use walle_core::parking::{
     Blocking, ErrorInfo, ErrorKind, NewParked, OwnerFence, ParkError, Parked, ParkedFilter,
     ParkedId, ParkedStats, ParkedStatus, ParkedUsage, ParkingStore, PendingRedelivery, Tombstone,
 };
-use walle_core::retention::LogRetention as _;
+use walle_core::retention::{FloorRaise, LimitKind, LogRetention as _};
 use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
 use walle_core::sink::{
     DeliveryGuarantee, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
@@ -52,11 +52,25 @@ fn commit(next: u64, seq: u64) -> SinkCommit {
         next: Offset(next),
         seq,
         epoch: EPOCH,
+        log: None,
     }
 }
 
 /// The lease epoch of `lease()`.
 const EPOCH: u64 = 1;
+
+/// `commit(next, seq)` stamped with `log`, as the worker stamps every commit it writes.
+fn commit_in(log: LogId, next: u64, seq: u64) -> SinkCommit {
+    SinkCommit {
+        log: Some(log),
+        ..commit(next, seq)
+    }
+}
+
+/// The identity of `log`.
+async fn identity_of(log: &dyn LogStore) -> LogId {
+    log.identity(&group()).await.unwrap().id
+}
 
 /// Appends changes of `source` with `keys` (in order) to partition 0, with lsn == offset.
 async fn fill_from(log: &dyn LogStore, source: &str, keys: &[i64]) {
@@ -344,7 +358,10 @@ async fn eos_fresh_start_at_zero() {
     stop(shutdown, handle).await;
 
     let first = &probe.writes()[0];
-    assert_eq!(first.commit, commit(3, 1));
+    assert_eq!(
+        first.commit,
+        commit_in(identity_of(log.as_ref()).await, 3, 1)
+    );
     assert_eq!(first.lsns, vec![0, 1, 2]);
 }
 
@@ -371,7 +388,10 @@ async fn eos_walle_commit_behind_sink_catches_up() {
         Some(Offset(6)),
         "W reached K before any write"
     );
-    assert_eq!(writes[0].commit, commit(10, 4));
+    assert_eq!(
+        writes[0].commit,
+        commit_in(identity_of(log.as_ref()).await, 10, 4)
+    );
     assert_eq!(visible_lsns(&sink), vec![6, 7, 8, 9]);
 }
 
@@ -527,7 +547,10 @@ async fn eos_missing_sink_offsets_falls_back_to_walle() {
     stop(shutdown, handle).await;
 
     assert_eq!(visible_lsns(&sink), vec![4, 5, 6, 7, 8, 9]);
-    assert_eq!(probe.writes()[0].commit, commit(10, 1));
+    assert_eq!(
+        probe.writes()[0].commit,
+        commit_in(identity_of(log.as_ref()).await, 10, 1)
+    );
     let text = logs.text();
     assert!(text.contains("WARN"), "{text}");
     assert!(
@@ -585,7 +608,10 @@ async fn eos_fresh_pipeline_joins_at_log_start() {
 
     assert_eq!(visible_lsns(&sink), vec![5, 6, 7, 8, 9]);
     assert_eq!(probe.writes()[0].walle, Some(Offset(5)));
-    assert_eq!(probe.writes()[0].commit, commit(10, 1));
+    assert_eq!(
+        probe.writes()[0].commit,
+        commit_in(identity_of(log.as_ref()).await, 10, 1)
+    );
     let text = logs.text();
     assert!(!text.contains("no committed offsets"), "{text}");
 }
@@ -719,7 +745,10 @@ async fn unknown_commit_resolves(script: TxnScript) {
     stop(shutdown, handle).await;
     assert_eq!(visible_lsns(&sink), (0..10).collect::<Vec<_>>());
     assert_eq!(sink.opens(0), 2);
-    assert_eq!(sink.committed(0), Some(commit(10, 1)));
+    assert_eq!(
+        sink.committed(0),
+        Some(commit_in(identity_of(log.as_ref()).await, 10, 1))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -786,7 +815,7 @@ async fn eos_retryable_sink_error_blocks_partition_without_parking() {
     assert_eq!(writes.len(), 3);
     for w in &writes {
         assert_eq!(w.lsns, vec![0, 1, 2, 3, 4]);
-        assert_eq!(w.commit, commit(5, 1));
+        assert_eq!(w.commit, commit_in(identity_of(log.as_ref()).await, 5, 1));
     }
 }
 
@@ -964,7 +993,10 @@ async fn eos_all_blocked_batch_is_offset_only() {
     let offsets: Vec<u64> = parked(&parking).await.iter().map(|e| e.1).collect();
     assert_eq!(offsets, vec![0, 1, 2, 3, 4, 5]);
     assert!(sink.visible(0).is_empty());
-    assert_eq!(sink.committed(0), Some(commit(6, 2)));
+    assert_eq!(
+        sink.committed(0),
+        Some(commit_in(identity_of(log.as_ref()).await, 6, 2))
+    );
     assert!(probe.writes()[0].lsns.is_empty());
 }
 
@@ -978,6 +1010,13 @@ struct FlakyLog {
 impl LogStore for FlakyLog {
     fn partitions(&self) -> u32 {
         self.inner.partitions()
+    }
+
+    async fn identity(
+        &self,
+        group: &walle_core::log::ConsumerGroup,
+    ) -> Result<walle_core::log::LogIdentity, walle_core::log::LogError> {
+        self.inner.identity(group).await
     }
 
     async fn shared_end(
@@ -1571,6 +1610,7 @@ async fn wait_drained(parking: &MemoryParking) {
 async fn redelivery_across_crash(
     script: TxnScript,
 ) -> (
+    Arc<MemoryLog>,
     Arc<MemoryParking>,
     Arc<MemoryTxnSink>,
     Arc<ParkingProbe>,
@@ -1600,7 +1640,11 @@ async fn redelivery_across_crash(
     .await;
     crash(handle).await;
     assert_eq!(txn.writes()[0].lsns, vec![0]);
-    assert_eq!(txn.writes()[0].commit, commit(1, 1), "K unchanged, S moves");
+    assert_eq!(
+        txn.writes()[0].commit,
+        commit_in(identity_of(log.as_ref()).await, 1, 1),
+        "K unchanged, S moves"
+    );
     assert_eq!(pending(&parking).await.map(|p| p.seq), Some(1));
 
     let (shutdown, handle) = spawn(eos_worker(
@@ -1612,12 +1656,12 @@ async fn redelivery_across_crash(
     wait_drained(&parking).await;
     stop(shutdown, handle).await;
     assert_eq!(walle(log.as_ref()).await, Some(Offset(1)));
-    (parking, sink, probe, id)
+    (log, parking, sink, probe, id)
 }
 
 #[tokio::test]
 async fn eos_parked_redelivery_exactly_once_across_crash_committed() {
-    let (parking, sink, probe, id) = redelivery_across_crash(TxnScript::CommitThenHang).await;
+    let (_log, parking, sink, probe, id) = redelivery_across_crash(TxnScript::CommitThenHang).await;
     assert_eq!(visible_lsns(&sink), vec![0]);
     assert!(all_parked(&parking).await.is_empty());
     assert_eq!(pending(&parking).await, None);
@@ -1632,10 +1676,13 @@ async fn eos_parked_redelivery_exactly_once_across_crash_committed() {
 
 #[tokio::test]
 async fn eos_parked_redelivery_exactly_once_across_crash_not_committed() {
-    let (parking, sink, probe, id) = redelivery_across_crash(TxnScript::Hang).await;
+    let (log, parking, sink, probe, id) = redelivery_across_crash(TxnScript::Hang).await;
     assert_eq!(visible_lsns(&sink), vec![0]);
     assert_eq!(pending(&parking).await, None);
-    assert_eq!(sink.committed(0), Some(commit(1, 1)));
+    assert_eq!(
+        sink.committed(0),
+        Some(commit_in(identity_of(log.as_ref()).await, 1, 1))
+    );
     // The restart abandons the record at open, then redelivers.
     assert_eq!(
         probe.calls(),
@@ -1687,7 +1734,10 @@ async fn eos_parked_redelivery_rejected_marks_dead_and_retries_rest() {
     assert_eq!(dead.error_info.kind, ErrorKind::Fatal);
     assert_eq!(visible_lsns(&sink), vec![2]);
     assert_eq!(pending(&parking).await, None);
-    assert_eq!(sink.committed(0), Some(commit(3, 2)));
+    assert_eq!(
+        sink.committed(0),
+        Some(commit_in(identity_of(log.as_ref()).await, 3, 2))
+    );
     assert_eq!(
         probe.calls(),
         vec![
@@ -1730,7 +1780,10 @@ async fn eos_parked_redelivery_rejected_under_skip_keeps_later_changes_of_the_ke
         parked(&parking).await,
         vec![(group_key(1), 0, ParkedStatus::Dead)]
     );
-    assert_eq!(sink.committed(0), Some(commit(3, 2)));
+    assert_eq!(
+        sink.committed(0),
+        Some(commit_in(identity_of(log.as_ref()).await, 3, 2))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1752,7 +1805,10 @@ async fn eos_parked_redelivery_retry_backs_off_without_charging() {
     stop(shutdown, handle).await;
 
     assert_eq!(visible_lsns(&sink), vec![0]);
-    assert_eq!(sink.committed(0), Some(commit(1, 2)));
+    assert_eq!(
+        sink.committed(0),
+        Some(commit_in(identity_of(log.as_ref()).await, 1, 2))
+    );
     assert_eq!(sink.writes().get("retry"), Some(&1));
     // No `failed` update: the attempts were never charged, nor the entry made dead.
     assert_eq!(
@@ -1785,7 +1841,10 @@ async fn redelivery_unknown_resolves(script: TxnScript) -> Vec<Call> {
     wait_drained(&parking).await;
     stop(shutdown, handle).await;
     assert_eq!(visible_lsns(&sink), vec![0]);
-    assert_eq!(sink.committed(0), Some(commit(1, 2)));
+    assert_eq!(
+        sink.committed(0),
+        Some(commit_in(identity_of(log.as_ref()).await, 1, 2))
+    );
     assert_eq!(sink.opens(0), 2);
     probe.calls()
 }
@@ -1872,7 +1931,10 @@ async fn eos_retry_path_ignores_entries_at_or_after_sink_offset() {
     )
     .await;
     // lsn 1 is parked behind the head, at an offset >= K = 1: its transaction never committed.
-    assert_eq!(txn.writes()[0].commit, commit(4, 2));
+    assert_eq!(
+        txn.writes()[0].commit,
+        commit_in(identity_of(log.as_ref()).await, 4, 2)
+    );
     assert_eq!(
         parked(&parking).await,
         vec![
@@ -2114,7 +2176,10 @@ async fn eos_unknown_redelivery_then_shutdown_during_reopen_writes_nothing_more(
     let (shutdown, handle) = spawn(worker);
     // The log path commits past lsn 0 (blocked: offset-only).
     wait_committed(log.as_ref(), &sink, 1).await;
-    assert_eq!(sink.committed(0), Some(commit(1, 1)));
+    assert_eq!(
+        sink.committed(0),
+        Some(commit_in(identity_of(log.as_ref()).await, 1, 1))
+    );
 
     sink.fail_opens(usize::MAX, SinkError::retryable("broker down"));
     now.store(100, Ordering::SeqCst);
@@ -2131,7 +2196,10 @@ async fn eos_unknown_redelivery_then_shutdown_during_reopen_writes_nothing_more(
 
     assert_eq!(txn.writes().len(), 2, "{:?}", txn.writes());
     assert!(sink.visible(0).is_empty());
-    assert_eq!(sink.committed(0), Some(commit(1, 1)));
+    assert_eq!(
+        sink.committed(0),
+        Some(commit_in(identity_of(log.as_ref()).await, 1, 1))
+    );
     assert_eq!(pending(&parking).await.map(|p| p.seq), Some(2));
     assert_eq!(all_parked(&parking).await.len(), 1);
 }
@@ -2159,6 +2227,7 @@ fn commit_by(next: u64, seq: u64, epoch: u64) -> SinkCommit {
         next: Offset(next),
         seq,
         epoch,
+        log: None,
     }
 }
 
@@ -2246,7 +2315,13 @@ async fn eos_zombie_redelivery_row_is_not_finished() {
     let (shutdown, handle) = spawn(o.worker(EPOCH + 1, o.parking.clone()));
     fill(o.log.as_ref(), &[2]).await;
     wait_committed(o.log.as_ref(), &o.sink, 2).await;
-    assert_eq!(o.sink.committed(0), Some(commit_by(2, 1, EPOCH + 1)));
+    assert_eq!(
+        o.sink.committed(0),
+        Some(SinkCommit {
+            log: Some(identity_of(o.log.as_ref()).await),
+            ..commit_by(2, 1, EPOCH + 1)
+        })
+    );
     o.zombie_redelivers().await;
     stop(shutdown, handle).await;
     assert_eq!(
@@ -2274,7 +2349,13 @@ async fn eos_zombie_redelivery_row_is_not_finished() {
         vec![1, 0],
         "x delivered exactly once"
     );
-    assert_eq!(o.sink.committed(0), Some(commit_by(2, 2, EPOCH + 2)));
+    assert_eq!(
+        o.sink.committed(0),
+        Some(SinkCommit {
+            log: Some(identity_of(o.log.as_ref()).await),
+            ..commit_by(2, 2, EPOCH + 2)
+        })
+    );
     assert_eq!(
         probe.calls(),
         vec![Call::Abandon(1), Call::Begin(2, vec![o.x]), Call::Finish(2)]
@@ -2292,7 +2373,13 @@ async fn eos_zombie_row_with_ahead_sequence_is_abandoned() {
     wait_committed(o.log.as_ref(), &o.sink, 2).await;
     fill(o.log.as_ref(), &[3]).await;
     wait_committed(o.log.as_ref(), &o.sink, 3).await;
-    assert_eq!(o.sink.committed(0), Some(commit_by(3, 2, EPOCH + 1)));
+    assert_eq!(
+        o.sink.committed(0),
+        Some(SinkCommit {
+            log: Some(identity_of(o.log.as_ref()).await),
+            ..commit_by(3, 2, EPOCH + 1)
+        })
+    );
     o.zombie_redelivers().await;
     stop(shutdown, handle).await;
 
@@ -2305,7 +2392,13 @@ async fn eos_zombie_row_with_ahead_sequence_is_abandoned() {
         vec![1, 2, 0],
         "x delivered exactly once"
     );
-    assert_eq!(o.sink.committed(0), Some(commit_by(3, 3, EPOCH + 2)));
+    assert_eq!(
+        o.sink.committed(0),
+        Some(SinkCommit {
+            log: Some(identity_of(o.log.as_ref()).await),
+            ..commit_by(3, 3, EPOCH + 2)
+        })
+    );
 }
 
 /// The zombie's record appears while N runs (after N's open settled): N's next redelivery finds
@@ -2326,7 +2419,13 @@ async fn eos_foreign_pending_row_in_run_phase_is_abandoned() {
     stop(shutdown, handle).await;
 
     assert_eq!(visible_lsns(&o.sink), vec![1, 0, 2]);
-    assert_eq!(o.sink.committed(0), Some(commit_by(3, 3, EPOCH + 1)));
+    assert_eq!(
+        o.sink.committed(0),
+        Some(SinkCommit {
+            log: Some(identity_of(o.log.as_ref()).await),
+            ..commit_by(3, 3, EPOCH + 1)
+        })
+    );
     assert_eq!(
         probe.calls(),
         vec![
@@ -2447,7 +2546,13 @@ async fn eos_lease_is_checked_before_parking() {
     }
     let ids: Vec<ParkedId> = all_parked(&o.parking).await.iter().map(|e| e.id).collect();
     assert_eq!(ids, vec![o.x], "nothing parked behind x");
-    assert_eq!(o.sink.committed(0), Some(commit_by(2, 1, EPOCH + 1)));
+    assert_eq!(
+        o.sink.committed(0),
+        Some(SinkCommit {
+            log: Some(identity_of(o.log.as_ref()).await),
+            ..commit_by(2, 1, EPOCH + 1)
+        })
+    );
 }
 
 /// A redelivery whose outcome is unknown, where the reopened sink reports this worker's own
@@ -2666,7 +2771,10 @@ async fn eos_filtered_batch_is_offset_only_transaction() {
     stop(shutdown, handle).await;
 
     assert!(sink.visible(0).is_empty(), "the sink saw no changes");
-    assert_eq!(sink.committed(0), Some(commit(4, 1)));
+    assert_eq!(
+        sink.committed(0),
+        Some(commit_in(identity_of(log.as_ref()).await, 4, 1))
+    );
     assert_eq!(walle(log.as_ref()).await, Some(Offset(4)));
     let writes = probe.writes();
     assert_eq!(writes.len(), 1);
@@ -2706,7 +2814,10 @@ async fn eos_partially_filtered_batch_carries_only_kept() {
     let writes = probe.writes();
     assert_eq!(writes.len(), 1, "one transaction for the batch");
     assert_eq!(writes[0].lsns, vec![0, 2, 3, 5]);
-    assert_eq!(writes[0].commit, commit(6, 1));
+    assert_eq!(
+        writes[0].commit,
+        commit_in(identity_of(log.as_ref()).await, 6, 1)
+    );
     assert!(all_parked(&parking).await.is_empty());
     let snapshot = capture.collect().await;
     assert_eq!(filtered(&snapshot, "filter"), Some(2.0));
@@ -2765,7 +2876,10 @@ async fn eos_eval_error_dead_parked_before_transaction() {
     stop(shutdown, handle).await;
 
     assert_eq!(visible_lsns(&sink), vec![2, 4, 0]);
-    assert_eq!(sink.committed(0), Some(commit(5, 2)));
+    assert_eq!(
+        sink.committed(0),
+        Some(commit_in(identity_of(log.as_ref()).await, 5, 2))
+    );
     assert_eq!(parked(&parking).await, expected, "nothing parked twice");
     let dead = &all_parked(&parking).await[0];
     assert_eq!(dead.attempts, 0);
@@ -2933,7 +3047,11 @@ async fn eos_redelivery_record_covers_only_delivered() {
         left,
         vec![(1, ParkedStatus::Dead, 2), (2, ParkedStatus::Retrying, 1)]
     );
-    assert_eq!(sink.committed(0), Some(commit(4, 1)), "S moves, K does not");
+    assert_eq!(
+        sink.committed(0),
+        Some(commit_in(identity_of(log.as_ref()).await, 4, 1)),
+        "S moves, K does not"
+    );
     let snapshot = capture.collect().await;
     assert_eq!(filtered(&snapshot, "filter"), Some(1.0));
     assert_eq!(transform_errors(&snapshot, "filter", "dead"), Some(1.0));
@@ -3216,6 +3334,7 @@ async fn eos_pending_redelivery_settled_by_new_owner() {
                 next: Offset(2),
                 seq: 1,
                 epoch: 5,
+                log: None,
             }),
         );
         let entry = NewParked {
@@ -3284,4 +3403,383 @@ async fn eos_pending_redelivery_settled_by_new_owner() {
         a.stop().await;
         b.stop().await;
     }
+}
+
+// Log identity (decisions L3, L6, L7): the start refuses a sink position of another walle log.
+
+/// This test's walle log.
+const LOG_A: LogId = LogId::from_u128(0xa);
+/// Another walle log.
+const LOG_B: LogId = LogId::from_u128(0xb);
+
+/// A log with identity `LOG_A`. `legacy`: the groups it held when it gained its identity
+/// (`None`: every group, as `MemoryLog::new`).
+fn log_a(legacy: Option<&[&str]>) -> Arc<MemoryLog> {
+    let groups = legacy.map(|g| g.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<_>>());
+    Arc::new(MemoryLog::new(1).with_identity(LOG_A, groups))
+}
+
+/// The remedy every refusal of a sink position ends with (E8).
+const REMEDY: &str = "Give the pipeline a new sink position (Kafka: new \
+                      `transactions.group_prefix` and `transactions.transactional_id_prefix`; \
+                      NATS: a new `transactions.offsets_prefix`), then restart";
+
+/// A sink *K* inside the log (here `W < K < end`, which would otherwise catch up) written by
+/// another walle log is refused before anything is delivered or committed.
+#[tokio::test]
+async fn eos_sink_from_another_log_refuses_even_inside_the_log() {
+    let log = log_a(None);
+    fill(log.as_ref(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).await;
+    walle_commit(log.as_ref(), 2).await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.set_committed(0, Some(commit_in(LOG_B, 5, 3)));
+    let probe = Probe::new(sink.clone(), log.clone());
+    let (_shutdown, handle) = spawn(eos_worker(
+        log.clone(),
+        Arc::new(MemoryParking::new()),
+        probe.clone(),
+        config(),
+    ));
+    let error = stopped_with(handle).await;
+    match &error {
+        WorkerError::SinkLogMismatch {
+            pipeline,
+            partition,
+            sink,
+            sink_log,
+            walle_log,
+        } => assert_eq!(
+            (pipeline.as_str(), *partition, *sink, *sink_log, *walle_log),
+            (PIPELINE, 0, 5, LOG_B, LOG_A)
+        ),
+        other => panic!("expected SinkLogMismatch, got {other:?}"),
+    }
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "pipeline p, partition 0: the sink's committed position (offset 5) belongs to walle \
+             log 00000000-0000-0000-0000-00000000000b, but this system DB's log is \
+             00000000-0000-0000-0000-00000000000a (a new, moved or replaced system DB); \
+             resuming at it would skip or misattribute entries; nothing was delivered. {REMEDY}"
+        )
+    );
+    assert!(probe.writes().is_empty(), "nothing was delivered");
+    assert_eq!(sink.committed(0), Some(commit_in(LOG_B, 5, 3)));
+    assert_eq!(
+        walle(log.as_ref()).await,
+        Some(Offset(2)),
+        "nothing committed"
+    );
+}
+
+/// L6, step 1: a mismatched identity explains a divergence, so it is reported first.
+#[tokio::test]
+async fn eos_identity_mismatch_is_reported_before_divergence() {
+    let log = log_a(None);
+    fill(log.as_ref(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).await;
+    walle_commit(log.as_ref(), 6).await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.set_committed(0, Some(commit_in(LOG_B, 2, 1)));
+    let (_shutdown, handle) = spawn(eos_worker(
+        log.clone(),
+        Arc::new(MemoryParking::new()),
+        sink.clone(),
+        config(),
+    ));
+    match stopped_with(handle).await {
+        WorkerError::SinkLogMismatch {
+            sink: 2,
+            sink_log: LOG_B,
+            walle_log: LOG_A,
+            ..
+        } => {}
+        other => panic!("expected SinkLogMismatch, got {other:?}"),
+    }
+    assert!(sink.writes().is_empty());
+    assert_eq!(walle(log.as_ref()).await, Some(Offset(6)));
+}
+
+/// L3: an unidentified *K* of a group the log held when it gained its identity is this log's:
+/// the worker resumes at it, and its first transaction stamps the identity.
+#[tokio::test]
+async fn eos_unidentified_position_on_a_legacy_group_resumes_and_stamps() {
+    let log = log_a(Some(&["g"]));
+    fill(log.as_ref(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.set_committed(0, Some(commit(5, 2)));
+    let probe = Probe::new(sink.clone(), log.clone());
+    let (shutdown, handle) = spawn(eos_worker(
+        log.clone(),
+        Arc::new(MemoryParking::new()),
+        probe.clone(),
+        config(),
+    ));
+    wait_committed(log.as_ref(), &sink, 10).await;
+    stop(shutdown, handle).await;
+
+    assert_eq!(visible_lsns(&sink), vec![5, 6, 7, 8, 9]);
+    assert_eq!(probe.writes()[0].commit, commit_in(LOG_A, 10, 3));
+    assert_eq!(sink.committed(0), Some(commit_in(LOG_A, 10, 3)));
+}
+
+/// L3: an unidentified *K* of a group the log did not hold when it gained its identity may be
+/// another log's: refused before anything is delivered or committed.
+#[tokio::test]
+async fn eos_unidentified_position_on_a_new_group_refuses() {
+    let log = log_a(Some(&[]));
+    fill(log.as_ref(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).await;
+    walle_commit(log.as_ref(), 2).await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.set_committed(0, Some(commit(5, 2)));
+    let probe = Probe::new(sink.clone(), log.clone());
+    let (_shutdown, handle) = spawn(eos_worker(
+        log.clone(),
+        Arc::new(MemoryParking::new()),
+        probe.clone(),
+        config(),
+    ));
+    let error = stopped_with(handle).await;
+    match &error {
+        WorkerError::SinkPositionUnidentified {
+            pipeline,
+            partition,
+            sink,
+            walle_log,
+        } => assert_eq!(
+            (pipeline.as_str(), *partition, *sink, *walle_log),
+            (PIPELINE, 0, 5, LOG_A)
+        ),
+        other => panic!("expected SinkPositionUnidentified, got {other:?}"),
+    }
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "pipeline p, partition 0: the sink's committed position (offset 5) was written \
+             before walle recorded log identities, and walle log \
+             00000000-0000-0000-0000-00000000000a did not hold this pipeline's offsets when it \
+             gained its identity (a new or replaced system DB); resuming at it could skip \
+             entries; nothing was delivered. {REMEDY}"
+        )
+    );
+    assert!(probe.writes().is_empty(), "nothing was delivered");
+    assert_eq!(sink.committed(0), Some(commit(5, 2)));
+    assert_eq!(
+        walle(log.as_ref()).await,
+        Some(Offset(2)),
+        "nothing committed"
+    );
+}
+
+/// L6, step 3 before step 4: an unidentified *K* past the log's end gets E8's error.
+#[tokio::test]
+async fn eos_unidentified_position_past_the_end_still_reports_sink_ahead() {
+    let log = log_a(Some(&[]));
+    fill(log.as_ref(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.set_committed(0, Some(commit(100, 2)));
+    let (_shutdown, handle) = spawn(eos_worker(
+        log.clone(),
+        Arc::new(MemoryParking::new()),
+        sink.clone(),
+        config(),
+    ));
+    match stopped_with(handle).await {
+        WorkerError::SinkAheadOfLog {
+            sink: 100, end: 10, ..
+        } => {}
+        other => panic!("expected SinkAheadOfLog, got {other:?}"),
+    }
+    assert!(sink.writes().is_empty());
+}
+
+/// A restart resumes at the position its own log stamped, on a group the log did not hold when
+/// it gained its identity: every entry is delivered once.
+#[tokio::test]
+async fn eos_restart_with_the_same_identity_resumes() {
+    let log = log_a(Some(&[]));
+    fill(log.as_ref(), &[1, 2, 3]).await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    let (shutdown, handle) = spawn(eos_worker(
+        log.clone(),
+        Arc::new(MemoryParking::new()),
+        sink.clone(),
+        config(),
+    ));
+    wait_committed(log.as_ref(), &sink, 3).await;
+    stop(shutdown, handle).await;
+    assert_eq!(sink.committed(0).and_then(|c| c.log), Some(LOG_A));
+
+    fill(log.as_ref(), &[4, 5]).await;
+    let (shutdown, handle) = spawn(eos_worker(
+        log.clone(),
+        Arc::new(MemoryParking::new()),
+        sink.clone(),
+        config(),
+    ));
+    wait_committed(log.as_ref(), &sink, 5).await;
+    stop(shutdown, handle).await;
+    assert_eq!(visible_lsns(&sink), vec![0, 1, 2, 3, 4]);
+    assert_eq!(sink.committed(0).and_then(|c| c.log), Some(LOG_A));
+}
+
+/// Review Focus 4: one run starts with no sink commit, skips a trimmed range (`discard: old`),
+/// delivers a batch with a rejected change (parked dead, its key's next change parked behind
+/// it) and redelivers both after an operator retry. Every commit the sink is handed carries the
+/// log's identity.
+#[tokio::test]
+async fn eos_every_commit_carries_the_log_identity() {
+    let log = log_a(None);
+    fill(log.as_ref(), &[1, 2, 3, 4, 5]).await;
+    walle_commit(log.as_ref(), 0).await;
+    log.raise_floors(
+        "g",
+        &[FloorRaise {
+            group: "g".into(),
+            partition: 0,
+            to: Offset(5),
+            reason: LimitKind::Messages,
+        }],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let trimmed = log
+        .trim(log.default_physical(0).await, Duration::ZERO, 100, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(trimmed.start, Offset(5));
+    fill(log.as_ref(), &[1, 1, 1]).await;
+    let parking = Arc::new(MemoryParking::new());
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.reject_if(|c| lsn_of(c) == 6);
+    let probe = Probe::new(sink.clone(), log.clone());
+    let worker = eos_worker(
+        log.clone(),
+        parking.clone(),
+        probe.clone(),
+        with_exhausted(Exhausted::Block),
+    )
+    .with_retention(log.clone());
+    let (shutdown, handle) = spawn(worker);
+    wait_committed(log.as_ref(), &sink, 8).await;
+    assert_eq!(
+        parked(&parking).await,
+        vec![
+            (group_key(1), 6, ParkedStatus::Dead),
+            (group_key(1), 7, ParkedStatus::Retrying),
+        ]
+    );
+    sink.reject_if(|_| false);
+    let id = id_at(&parking, 6).await;
+    assert_eq!(
+        parking.retry_now(PIPELINE, Some(&[id]), 0).await.unwrap(),
+        1
+    );
+    wait_drained(&parking).await;
+    stop(shutdown, handle).await;
+
+    assert_eq!(visible_lsns(&sink), vec![5, 6, 7]);
+    let writes = probe.writes();
+    let shapes: Vec<(Vec<u64>, u64)> = writes
+        .iter()
+        .map(|w| (w.lsns.clone(), w.commit.next.0))
+        .collect();
+    assert_eq!(shapes[0], (vec![], 5), "the skip comes first: {shapes:?}");
+    assert!(
+        shapes.contains(&(vec![5, 7], 8)) || shapes.contains(&(vec![5], 8)),
+        "the log batch: {shapes:?}"
+    );
+    assert_eq!(
+        shapes.last(),
+        Some(&(vec![6, 7], 8)),
+        "the redelivery: {shapes:?}"
+    );
+    for write in &writes {
+        assert_eq!(write.commit.log, Some(LOG_A), "{write:?}");
+    }
+    assert_eq!(sink.committed(0).and_then(|c| c.log), Some(LOG_A));
+}
+
+/// Reports every committed state without its log identity, as a sink would that lost it.
+struct ForgetfulSink {
+    inner: Arc<MemoryTxnSink>,
+}
+
+#[async_trait]
+impl TransactionalSink for ForgetfulSink {
+    fn kind(&self) -> &'static str {
+        self.inner.kind()
+    }
+
+    async fn open(
+        &self,
+        partition: u32,
+    ) -> Result<(Box<dyn SinkSession>, Option<SinkCommit>), SinkError> {
+        let (session, committed) = self.inner.open(partition).await?;
+        Ok((session, committed.map(|c| SinkCommit { log: None, ..c })))
+    }
+}
+
+/// Review Focus 3: a reopen after an `Unknown` outcome compares the position and epoch only.
+/// The reopen reports this worker's commit without its identity; it still counts as committed,
+/// and the run goes on with no duplicate and no error.
+#[tokio::test(start_paused = true)]
+async fn eos_unknown_outcome_reopen_keeps_running() {
+    let log = log_a(None);
+    fill(log.as_ref(), &[1, 2, 3, 4, 5]).await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.script([TxnScript::UnknownCommitted]);
+    let forgetful = Arc::new(ForgetfulSink {
+        inner: sink.clone(),
+    });
+    let (shutdown, handle) = spawn(eos_worker(
+        log.clone(),
+        Arc::new(MemoryParking::new()),
+        forgetful,
+        config(),
+    ));
+    wait_committed(log.as_ref(), &sink, 5).await;
+    assert_eq!(sink.opens(0), 2, "reopened once");
+    fill(log.as_ref(), &[6, 7]).await;
+    wait_committed(log.as_ref(), &sink, 7).await;
+    assert!(!handle.is_finished(), "the run goes on");
+    stop(shutdown, handle).await;
+
+    assert_eq!(visible_lsns(&sink), vec![0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(sink.writes().get("committed"), Some(&2));
+    assert_eq!(sink.committed(0), Some(commit_in(LOG_A, 7, 2)));
+}
+
+/// L6, step 4 with `K == W`: an unidentified *K* on a group the log did not hold when it gained
+/// its identity is refused even though it matches walle's offset.
+#[tokio::test]
+async fn eos_unidentified_position_at_walle_on_a_new_group_refuses() {
+    let log = log_a(Some(&[]));
+    fill(log.as_ref(), &[1, 2, 3, 4, 5]).await;
+    walle_commit(log.as_ref(), 2).await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.set_committed(0, Some(commit(2, 1)));
+    let probe = Probe::new(sink.clone(), log.clone());
+    let (_shutdown, handle) = spawn(eos_worker(
+        log.clone(),
+        Arc::new(MemoryParking::new()),
+        probe.clone(),
+        config(),
+    ));
+    match stopped_with(handle).await {
+        WorkerError::SinkPositionUnidentified {
+            sink: 2,
+            walle_log: LOG_A,
+            ..
+        } => {}
+        other => panic!("expected SinkPositionUnidentified, got {other:?}"),
+    }
+    assert!(probe.writes().is_empty(), "nothing was delivered");
+    assert_eq!(sink.committed(0), Some(commit(2, 1)));
+    assert_eq!(
+        walle(log.as_ref()).await,
+        Some(Offset(2)),
+        "nothing committed"
+    );
 }

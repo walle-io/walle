@@ -407,7 +407,9 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::log::{ConsumerGroup, ConsumerLease, Floor, LogEntry, Offset, OffsetRange};
+    use crate::log::{
+        ConsumerGroup, ConsumerLease, Floor, LogEntry, LogId, LogIdentity, Offset, OffsetRange,
+    };
     use crate::{Op, Origin, Position, Row, Value};
 
     /// The map blocking source `src` (the emitter tests' source) for `blocked`.
@@ -490,6 +492,13 @@ mod tests {
     impl LogStore for TestLog {
         fn partitions(&self) -> u32 {
             self.partitions
+        }
+
+        async fn identity(&self, _: &ConsumerGroup) -> Result<LogIdentity, LogError> {
+            Ok(LogIdentity {
+                id: LogId::from_u128(1),
+                accepts_legacy: true,
+            })
         }
 
         async fn shared_end(&self, _: u32) -> Result<Offset, LogError> {

@@ -220,26 +220,36 @@ What to do instead:
 
 ### A sink offset ahead of the log
 
-An `exactly_once` sink stores its position as an offset of walle's log. When a partition starts
-and the sink's offset _K_ is past the end of the log, the position was stored against another log:
-a new system DB (after a move to another backend) or one restored from a backup. Resuming at _K_
-would skip the entries the new log writes below it, so walle refuses, on SQLite and Postgres alike,
-before it delivers or commits anything. With `cluster.mode: single`, `walle run` stops with the
-error below; in distributed mode the partition halts and is retried with backoff, logging the
-error each time, until the sink is given a new position:
+An `exactly_once` sink stores its position as an offset of walle's log. When it moves to another
+system DB (after a move to another backend, or a new or replaced one), resuming at the sink's
+offset _K_ would skip or misattribute the entries the new log writes below it, so walle refuses,
+on SQLite and Postgres alike, before it delivers anything or moves walle's committed offset. With
+`cluster.mode: single`, `walle run` stops with the error; in distributed mode the partition halts
+and is retried with backoff, logging the error each time, until the sink is given a new position.
+Which error depends on the position:
 
-```text
-worker for pipeline {pipeline}: pipeline {pipeline}, partition {p}: the sink has committed offset {K} but walle's log ends at {end} (walle has committed {W}): the sink's position belongs to another log (a new or restored system DB), and resuming at it would skip entries; nothing was delivered. Give the pipeline a new sink position (Kafka: new `transactions.group_prefix` and `transactions.transactional_id_prefix`; NATS: a new `transactions.offsets_prefix`), then restart
-```
+- **A position this version stamped against another system DB** stops with `SinkLogMismatch`,
+  whether _K_ is past the new log's end or not. Every `exactly_once` commit carries the identity of
+  the walle log it was written against (see
+  [Log identity](/walle/concepts/exactly-once/#log-identity)), and this check comes first. The
+  message starts `the sink's committed position (offset {K}) belongs to walle log …`.
+- **A position with no identity** (written before walle recorded log identities) past the new
+  log's end stops with `SinkAheadOfLog`, as does a position past the end of a log restored from a
+  backup that is shorter than the sink's offset:
 
-The fix is a new sink position: change the Kafka sink's `transactions.group_prefix` and
-`transactions.transactional_id_prefix`, or the NATS sink's `transactions.offsets_prefix`, then
-start walle again. There is no setting that skips the check.
+  ```text
+  worker for pipeline {pipeline}: pipeline {pipeline}, partition {p}: the sink has committed offset {K} but walle's log ends at {end} (walle has committed {W}): the sink's position belongs to another log (a new or restored system DB), and resuming at it would skip entries; nothing was delivered. Give the pipeline a new sink position (Kafka: new `transactions.group_prefix` and `transactions.transactional_id_prefix`; NATS: a new `transactions.offsets_prefix`), then restart
+  ```
 
-The check only sees a sink offset beyond the log's end. If the new log has already grown past _K_
-before the pipeline starts (for example, its worker was stopped while the reader ran), the check
-passes and the entries between walle's offset and _K_ are skipped. Give `exactly_once` pipelines a
-new sink position before their first start on a new or restored system DB.
+- **A position with no identity inside the log**, for a group the log did not hold when it gained
+  its identity at the upgrade, stops with `SinkPositionUnidentified`.
+
+The fix is the same for all three: a new sink position. Change the Kafka sink's
+`transactions.group_prefix` and `transactions.transactional_id_prefix`, or the NATS sink's
+`transactions.offsets_prefix`, then start walle again. There is no setting that skips the checks.
+
+The identity cannot catch a restore from backup: the restored file has the original's identity.
+For that case, see [Restoring](#restoring).
 
 ## Compose
 
@@ -359,9 +369,10 @@ audit log and sessions.
 5. For `exactly_once` pipelines, give the sink a new position. The sink stores its offset as a log
    offset, and the new log starts again at 0. Change the Kafka sink's
    `transactions.group_prefix` and `transactions.transactional_id_prefix`, or the NATS sink's
-   `transactions.offsets_prefix`. If you skip this step, the partition refuses to start with the
-   fatal error `the sink has committed offset {K} but walle's log ends at {end} …` (see
-   [A sink offset ahead of the log](#a-sink-offset-ahead-of-the-log)), but only while the new log
-   is still shorter than the sink's offset, so do not rely on it.
+   `transactions.offsets_prefix`. If you skip this step, the partition refuses to start and
+   nothing is delivered: with `SinkLogMismatch` for a position stamped with the old log's
+   identity; for a position written before walle recorded log identities, with `SinkAheadOfLog`
+   if it is past the new log's end, otherwise with `SinkPositionUnidentified` (see
+   [A sink offset ahead of the log](#a-sink-offset-ahead-of-the-log)).
 6. Start the new walle. Add `cluster: { mode: distributed }` when you want to scale out (see
    [Scaling out](/walle/concepts/scaling/)).

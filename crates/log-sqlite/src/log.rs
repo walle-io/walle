@@ -45,7 +45,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use walle_core::log::{AppendObserver, LogError, Offset, ReplayWarnings, SHARED_NAMESPACE};
+use walle_core::log::{AppendObserver, LogError, LogId, Offset, ReplayWarnings, SHARED_NAMESPACE};
 use walle_core::{Change, Position};
 
 use crate::db::SqliteDb;
@@ -73,6 +73,8 @@ pub(crate) struct Inner {
     /// Logical partitions per namespace.
     pub(crate) partitions: u32,
     pub(crate) replay_warnings: ReplayWarnings,
+    /// The log's durable identity (migration 0008), read once: it never changes.
+    pub(crate) log_id: LogId,
 }
 
 impl SqliteLog {
@@ -89,11 +91,13 @@ impl SqliteLog {
         let count = i32::try_from(partitions)
             .map_err(|_| LogError::Backend(format!("too many partitions: {partitions}").into()))?;
         init_meta(&db, i64::from(count)).await?;
+        let log_id = read_log_id(&db).await?;
         Ok(SqliteLog {
             inner: Arc::new(Inner {
                 db,
                 partitions,
                 replay_warnings: ReplayWarnings::default(),
+                log_id,
             }),
             observer: None,
         })
@@ -184,6 +188,25 @@ async fn init_meta(db: &SqliteDb, partitions: i64) -> Result<(), LogError> {
     .await
     .map_err(backend)?;
     tx.commit().await.map_err(backend)
+}
+
+/// The log's identity, through the reader pool (migration 0008 wrote it; opening writes nothing).
+async fn read_log_id(db: &SqliteDb) -> Result<LogId, LogError> {
+    let stored: Option<String> = sqlx::query_scalar("SELECT log_id FROM walle_meta WHERE id = 1")
+        .fetch_one(db.reader())
+        .await
+        .map_err(backend)?;
+    stored
+        .and_then(|id| id.parse::<LogId>().ok())
+        .ok_or_else(|| {
+            LogError::Backend(
+                format!(
+                    "system DB {}: walle_meta.log_id is missing or not a UUID; the file is damaged",
+                    db.path().display()
+                )
+                .into(),
+            )
+        })
 }
 
 fn check_count(existing: i64, partitions: i64) -> Result<(), LogError> {

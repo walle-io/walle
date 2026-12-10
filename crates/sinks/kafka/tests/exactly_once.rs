@@ -52,6 +52,7 @@ fn commit(next: u64, seq: u64) -> SinkCommit {
         next: Offset(next),
         seq,
         epoch: EPOCH,
+        log: None,
     }
 }
 
@@ -174,7 +175,7 @@ async fn eos_conformance() {
             .map(decode)
             .collect()
     };
-    walle_testkit::txn_sink_conformance::run_all(make, Some(too_large(3, 3)), visible).await;
+    walle_testkit::txn_sink_conformance::run_all(&make, Some(too_large(3, 3)), visible).await;
 }
 
 #[tokio::test]

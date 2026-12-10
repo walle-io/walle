@@ -56,6 +56,40 @@ offset key in one hash slot; it is not built. On these sinks, dedup at the consu
 
 Records carry the same `walle-idempotency-key` header as under `at_least_once`.
 
+## Log identity
+
+Every system DB has a log identity: a random UUID created with the log (by the migration for an
+existing log) and never changed. It is the same for every namespace of that system DB, because
+offsets are unique within one system DB. Each `exactly_once` commit carries it next to the
+position: on Kafka in the commit metadata (`walle:3:<S>:<epoch>:<log id>`), on NATS in a version 2
+offset marker (`log`). A restored backup has the identity of the DB it was taken from.
+
+On start, before it delivers anything or moves walle's committed offset, the worker compares the
+identity in the sink's position with the log's. (A group with no committed offset first joins at
+the log start, as on every start; that skips nothing.) If they differ, the partition stops with `SinkLogMismatch`, because the
+position belongs to another log (a new, moved or replaced system DB):
+
+```text
+pipeline {pipeline}, partition {partition}: the sink's committed position (offset {sink}) belongs to walle log {sink_log}, but this system DB's log is {walle_log} (a new, moved or replaced system DB); resuming at it would skip or misattribute entries; nothing was delivered. Give the pipeline a new sink position (Kafka: new `transactions.group_prefix` and `transactions.transactional_id_prefix`; NATS: a new `transactions.offsets_prefix`), then restart
+```
+
+This check comes before the divergence and log-end checks, since a mismatch explains both. A
+position written before walle recorded identities has none. It is accepted only if the pipeline's
+consumer group already had offsets in this log when the log gained its identity (the upgrade
+case), and the next commit stamps it. Otherwise, once the divergence and log-end checks have
+passed (an unidentified position past the log's end stops with `SinkAheadOfLog`, see
+[A sink offset ahead of the log](/walle/deployment/single-container/#a-sink-offset-ahead-of-the-log)),
+the partition stops with `SinkPositionUnidentified`:
+
+```text
+pipeline {pipeline}, partition {partition}: the sink's committed position (offset {sink}) was written before walle recorded log identities, and walle log {walle_log} did not hold this pipeline's offsets when it gained its identity (a new or replaced system DB); resuming at it could skip entries; nothing was delivered. Give the pipeline a new sink position (Kafka: new `transactions.group_prefix` and `transactions.transactional_id_prefix`; NATS: a new `transactions.offsets_prefix`), then restart
+```
+
+Neither error has an override: the remedy is a new sink position, as in
+[Moving to Postgres later](/walle/deployment/single-container/#moving-to-postgres-later). A
+restore from backup is not detected by identity; see
+[Restoring](/walle/deployment/single-container/#restoring).
+
 ## Sink outages block the partition
 
 Under `exactly_once` a failed transaction is never parked per key: the partition stops and

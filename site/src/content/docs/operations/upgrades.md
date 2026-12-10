@@ -98,7 +98,8 @@ system DB after the stop.
   finds 0017 pending and another walle process that heartbeated within the last 30 s waits up to
   30 s for it to go away (a process killed just before, whose row a clean stop would have removed,
   goes stale meanwhile), then refuses to start with exit code 1 and an error naming the hosts and
-  this section. Other migrations do not have this guard. A binary from before 0017 that is still
+  this section. Only this migration and
+  [0020](#log-identity-in-exactly_once-commits-migrations-0020-and-0008) have this guard. A binary from before 0017 that is still
   running cannot append once the migration is in (a trigger refuses its writes to the frozen
   range); its source position is not acknowledged, so the new version replays it. The migration
   locks the log heads first, so an append of that binary already in progress when it starts is
@@ -221,3 +222,32 @@ identity) and only logged a warning. It now creates a backfill for every publish
 unusable one ends `failed` with the reason in `walle backfill status`, the API and the UI. After
 upgrading, a source that starts a new initial snapshot shows those tables as failed backfills
 instead of silently leaving them out. Snapshots already taken are not repeated.
+
+## Log identity in `exactly_once` commits (migrations 0020 and 0008)
+
+The Postgres migration `0020_log_identity` and the SQLite migration `0008_log_identity` give the
+system DB a log identity and record which consumer groups already have offsets in it (see
+[Log identity](/walle/concepts/exactly-once/#log-identity)). Follow the stop-everything procedure
+under [System DB migrations](/walle/operations/migrations/#upgrading-to-a-new-version). On
+Postgres with `system_db_migrations: auto`, walle guards 0020 as it guards
+[0017](#log-namespaces-migration-0017): a starting process that finds it pending while another walle
+process heartbeated within the last 30 s waits up to 30 s, then refuses to start with exit code 1
+and an error naming the hosts and this section. An older process still running would commit a
+group's first offsets after the migration recorded which groups existed, so the new version would
+refuse that group's sink position with `SinkPositionUnidentified`, and it would read the new
+version's commits (`walle:3` Kafka metadata, version 2 NATS markers) as foreign and advise a new
+sink position, which redelivers.
+
+- **`exactly_once` pipelines keep running.** A sink position written before the upgrade has no
+  identity. For a group that existed in this system DB at the upgrade, walle accepts it, and the
+  next transaction of the partition stamps it. Nothing is redelivered and no config changes.
+- **A position that did not come from this system DB is refused.** If it has no identity and the
+  group was not in this system DB at the upgrade, the partition stops with
+  `SinkPositionUnidentified`; if it carries another log's identity, with `SinkLogMismatch`.
+- **A group whose offsets were deleted before the upgrade is not recorded.** If the janitor or
+  [`walle log forget-group`](/walle/reference/cli/#walle-log-forget-group) removed a group's
+  offsets before the upgrade and its pipeline is added back with its old sink position, the
+  partition stops with `SinkPositionUnidentified`; give it a new sink position as the message says.
+- **No downgrade across the migration.** As with any migration, an older walle refuses a system DB
+  that this version migrated (see
+  [Rollback](/walle/operations/migrations/#rollback)).
