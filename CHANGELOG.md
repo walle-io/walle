@@ -49,6 +49,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after plan 15 (a1af952)
 - Regenerate the changelog after the SQLite open fix (3f3722d)
 - Regenerate the changelog after the ecdsa bump (8a16bf6)
 - Regenerate the changelog after plan 14 (2f33881)
@@ -87,6 +88,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Other
 
+- test(postgres): inject the pipelined append failure by depth, not timing (891b163)
 - test(kafka): count enqueued records instead of librdkafka's outq length (5468809)
 - test(namespaces): start only once the readers stream, not on an active slot (b9cb652)
 - chore(deps): update pin-project-lite 0.2.18 -> 0.2.19 (0.2.18 was yanked) (22a8d1d)
