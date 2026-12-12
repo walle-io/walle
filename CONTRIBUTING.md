@@ -9,7 +9,7 @@ The user documentation is at <https://walle-io.github.io/walle/>. The design log
 
 ## Tools
 
-- Rust from `rust-toolchain.toml` (MSRV 1.95, edition 2024) and [just](https://github.com/casey/just).
+- Rust from `rust-toolchain.toml` (MSRV 1.100, edition 2024) and [just](https://github.com/casey/just).
 - Docker, for the integration tests, the image, the workflow linter, the link check, the secret
   scan and the changelog.
 - [bun](https://bun.sh) for the web UI (`ui/`) and the docs site (`site/`). The version is the

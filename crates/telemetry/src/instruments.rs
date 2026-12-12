@@ -320,7 +320,8 @@ impl AppendObserver for LogMetrics {
 /// Worker side. Attributes: `pipeline` on all; `phase` on `phase_duration`; `sink` on delivery
 /// metrics and `transactions`; `outcome` on `deliveries`, `retries` and `transactions`; `path`
 /// (`log` | `retry`) on `transactions`; `status` on parked metrics; `reason` on `tombstones` and `filtered`;
-/// `stage` and `action` (`dead` | `skip`) on `transform_errors`.
+/// `stage` and `action` (`dead` | `skip`) on `transform_errors`; `function` (a column rule's
+/// name) on `transform_duration` and `transform_outputs`.
 #[derive(Clone, Debug)]
 pub struct WorkerMetrics {
     pub read_latency: Histogram<f64>,
@@ -339,6 +340,10 @@ pub struct WorkerMetrics {
     pub filtered: Counter<u64>,
     /// Transform failures, by `stage` and `action`.
     pub transform_errors: Counter<u64>,
+    /// Time spent in one column rule's step per batch, by `function`.
+    pub transform_duration: Histogram<f64>,
+    /// Changes one column rule produced, by `function`.
+    pub transform_outputs: Counter<u64>,
     pub discard_block_stalls: Counter<u64>,
     pub partitions_stalled: UpDownCounter<i64>,
     /// Log entries a worker skipped to its group's `discard: old` floor, by `pipeline` and
@@ -385,6 +390,16 @@ impl WorkerMetrics {
                 meter,
                 "walle.transform.errors",
                 "Transform failures by stage and action",
+            ),
+            transform_duration: seconds(
+                meter,
+                "walle.transform.duration",
+                "Time in one column rule per batch, by function",
+            ),
+            transform_outputs: counter(
+                meter,
+                "walle.transform.outputs",
+                "Changes a column rule produced, by function",
             ),
             discard_block_stalls: counter(
                 meter,

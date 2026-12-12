@@ -4,10 +4,15 @@ mod cel;
 mod columns;
 mod config;
 mod glob;
+mod shape;
 
-pub use config::{ColumnRule, CompileError, OnTransformError, TableSelection, TransformConfig};
+pub use config::{
+    CastType, ColumnRule, CompileError, ExplodeSpec, HashSpec, MaskSpec, OnTransformError, Secret,
+    TableSelection, TransformConfig,
+};
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use glob::Glob;
 use walle_core::{Change, Op, RouteField};
@@ -18,6 +23,10 @@ pub enum FilterReason {
     Table,
     Op,
     Filter,
+    /// A column rule's `drop_if` was true.
+    DropIf,
+    /// A column rule's `explode` returned an empty list.
+    ExplodeEmpty,
 }
 
 impl FilterReason {
@@ -26,6 +35,8 @@ impl FilterReason {
             Self::Table => "table",
             Self::Op => "op",
             Self::Filter => "filter",
+            Self::DropIf => "drop_if",
+            Self::ExplodeEmpty => "explode_empty",
         }
     }
 }
@@ -36,6 +47,8 @@ pub enum Stage {
     Filter,
     Route,
     Columns,
+    /// A `compute`, `drop_if` or `explode` expression of a column rule.
+    Compute,
 }
 
 impl Stage {
@@ -44,6 +57,7 @@ impl Stage {
             Self::Filter => "filter",
             Self::Route => "route",
             Self::Columns => "columns",
+            Self::Compute => "compute",
         }
     }
 }
@@ -56,46 +70,218 @@ pub struct TransformError {
     pub message: String,
 }
 
+/// The changes one input change becomes, in order, each with its `output_index` (0, 1, ...).
+/// `One` is the common case and allocates nothing; `Many` holds two or more.
+// `One` is the hot path and holds the change by value; boxing it would cost an allocation.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outputs {
+    One(Change),
+    Many(Vec<Change>),
+}
+
+impl Outputs {
+    /// `changes`, at least one, with `output_index` set to each one's position; `One` when there
+    /// is exactly one.
+    pub(crate) fn indexed(mut changes: Vec<Change>) -> Outputs {
+        for (i, change) in changes.iter_mut().enumerate() {
+            change.output_index = u32::try_from(i).expect("fewer than 2^32 outputs");
+        }
+        if changes.len() == 1 {
+            Outputs::One(changes.pop().expect("one change"))
+        } else {
+            assert!(!changes.is_empty(), "at least one output");
+            Outputs::Many(changes)
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    /// Always false: there is at least one output.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    pub fn as_slice(&self) -> &[Change] {
+        match self {
+            Self::One(change) => std::slice::from_ref(change),
+            Self::Many(changes) => changes,
+        }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [Change] {
+        match self {
+            Self::One(change) => std::slice::from_mut(change),
+            Self::Many(changes) => changes,
+        }
+    }
+}
+
+impl IntoIterator for Outputs {
+    type Item = Change;
+    type IntoIter = IntoIter;
+
+    fn into_iter(self) -> IntoIter {
+        IntoIter(match self {
+            Self::One(change) => Iter::One(Some(change)),
+            Self::Many(changes) => Iter::Many(changes.into_iter()),
+        })
+    }
+}
+
+/// The outputs of an [`Outputs`], in order.
+#[derive(Debug)]
+pub struct IntoIter(Iter);
+
+// As `Outputs`: no allocation for one output.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+enum Iter {
+    One(Option<Change>),
+    Many(std::vec::IntoIter<Change>),
+}
+
+impl Iterator for IntoIter {
+    type Item = Change;
+
+    fn next(&mut self) -> Option<Change> {
+        match &mut self.0 {
+            Iter::One(change) => change.take(),
+            Iter::Many(changes) => changes.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = match &self.0 {
+            Iter::One(change) => usize::from(change.is_some()),
+            Iter::Many(changes) => changes.len(),
+        };
+        (n, Some(n))
+    }
+}
+
+impl ExactSizeIterator for IntoIter {}
+
 /// What the transform decided for one change.
 // `Deliver` is the hot path and moves the change by value; boxing it would cost an allocation.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
-    Deliver(Change),
+    Deliver(Outputs),
     Filtered(FilterReason),
     Failed(TransformError),
 }
 
-/// Per-partition transform state: the projection cache and the WARN-once memory. Single-threaded
-/// (`&mut self`); the shared, immutable [`Transform`] sits behind an `Arc`.
+/// Per-partition transform state: the projection cache, the WARN-once memory and the per-rule
+/// stats. Single-threaded (`&mut self`); the shared, immutable [`Transform`] sits behind an `Arc`.
 pub struct Runner {
     transform: Arc<Transform>,
     columns: columns::Cache,
+    /// By column rule index.
+    stats: Vec<columns::RuleStats>,
 }
 
 impl Runner {
     /// Applies the transform to `change`, whose schema is resolved (or `None`). Order: table and
-    /// op selection, then filter, route (both with source names, R2), then column projection.
+    /// op selection; the filter (on the change as read, R2); the matching column rule's steps,
+    /// ending with `drop_if` and `explode`; then the route. Route expressions read the change as
+    /// read (R2) and the output as `out`.
+    ///
+    /// A route that never reads `out` is the same for every output, so it is evaluated once, on
+    /// the change as read, before the column rule, and every output shares it. A change failing
+    /// both that route and its column rule then fails with stage `route`, as before `out`
+    /// existed. A route reading `out` is evaluated per output, after the column rule: there the
+    /// column rule's error comes first.
     pub fn apply(&mut self, change: Change) -> Verdict {
         if let Err(reason) = self.transform.selects(&change) {
             return Verdict::Filtered(reason);
         }
-        let mut change = change;
-        if let Some(cel) = &self.transform.cel {
-            match cel.apply(&change) {
-                Ok(cel::Outcome::Filtered) => return Verdict::Filtered(FilterReason::Filter),
-                Ok(cel::Outcome::Deliver(route)) => {
-                    if let Some(route) = route {
-                        change.route = Some(Arc::new(route));
-                    }
-                }
+        let cel = self.transform.cel.as_ref();
+        if let Some(cel) = cel {
+            match cel.filter(&change) {
+                Ok(true) => {}
+                Ok(false) => return Verdict::Filtered(FilterReason::Filter),
                 Err(err) => return Verdict::Failed(err),
             }
         }
-        match self.columns.apply(&self.transform.columns, change) {
-            Ok(change) => Verdict::Deliver(change),
-            Err(err) => Verdict::Failed(err),
+        let route = cel.filter(|c| c.has_route());
+        let per_output = route.filter(|c| c.route_reads_out());
+        // An `out`-free route reads only the change as read: evaluated here, it needs no copy.
+        let shared = match route.filter(|_| per_output.is_none()) {
+            Some(cel) => match cel.route(&change, &change) {
+                Ok(route) => route.map(Arc::new),
+                Err(err) => return Verdict::Failed(err),
+            },
+            None => None,
+        };
+        let route_reads_rows = per_output.is_some_and(cel::Cel::route_reads_rows);
+        let shaped = match self.columns.apply(
+            &self.transform.columns,
+            change,
+            route_reads_rows,
+            &mut self.stats,
+        ) {
+            Ok(shaped) => shaped,
+            Err(err) => return Verdict::Failed(err),
+        };
+        // The change as read: kept only when a later expression reads a row the rule reshaped.
+        // Otherwise the output itself shows those expressions what they read.
+        let as_read = shaped.as_read;
+        let mut outputs = match shaped.rule {
+            None => Outputs::One(shaped.change),
+            Some(matched) => {
+                let finished = matched.rule.finish(as_read.as_ref(), shaped.change);
+                let produced = match &finished {
+                    Ok(Ok(outputs)) => outputs.len(),
+                    _ => 0,
+                };
+                self.stats[matched.index].record(matched.started, produced);
+                match finished {
+                    Ok(Ok(outputs)) => outputs,
+                    Ok(Err(reason)) => return Verdict::Filtered(reason),
+                    Err(err) => return Verdict::Failed(err),
+                }
+            }
+        };
+        if let Some(route) = shared {
+            for out in outputs.as_mut_slice() {
+                out.route = Some(Arc::clone(&route));
+            }
+        } else if let Some(cel) = per_output {
+            for out in outputs.as_mut_slice() {
+                let read = as_read.as_ref().unwrap_or(out);
+                match cel.route(read, out) {
+                    Ok(Some(route)) => out.route = Some(Arc::new(route)),
+                    Ok(None) => {}
+                    Err(err) => return Verdict::Failed(err),
+                }
+            }
         }
+        Verdict::Deliver(outputs)
+    }
+
+    /// Per column rule that ran since the last take: its label (`name`, else `columns[<i>]`),
+    /// the time spent in its step (compute, shaping, projection, `drop_if`, `explode`), and the
+    /// outputs it produced. Resets them. Allocates nothing when no rule ran.
+    ///
+    /// The time is `None` for a rule with only include, exclude and rename: its step is not
+    /// timed, and reads no clock (R14).
+    pub fn take_rule_stats(&mut self) -> Vec<(Arc<str>, Option<Duration>, u64)> {
+        self.stats
+            .iter_mut()
+            .zip(&self.transform.columns)
+            .filter(|(stats, _)| stats.runs > 0)
+            .map(|(stats, rule)| {
+                let stats = std::mem::take(stats);
+                (
+                    Arc::clone(&rule.label),
+                    rule.timed.then_some(stats.elapsed),
+                    stats.outputs,
+                )
+            })
+            .collect()
     }
 }
 
@@ -190,11 +376,12 @@ impl Transform {
         Runner {
             transform: Arc::clone(self),
             columns: columns::Cache::default(),
+            stats: vec![columns::RuleStats::default(); self.columns.len()],
         }
     }
 
-    /// Whether a route expression reads anything but `source`, `schema`, `table` and `key`: such
-    /// routes can differ between the changes of one key (R8).
+    /// Whether a route expression reads anything but `source`, `schema`, `table` and `key`, or
+    /// reads `out`: such routes can differ between the changes of one key (R8).
     pub fn route_may_split_keys(&self) -> bool {
         self.cel
             .as_ref()
@@ -239,6 +426,7 @@ mod tests {
 
     fn change(ns: &str, table: &str, op: Op) -> Change {
         Change {
+            output_index: 0,
             source_id: SourceId::from("src"),
             namespace: ns.into(),
             table: table.into(),
@@ -368,6 +556,28 @@ mod tests {
         let err = Transform::compile(&tables(Some(&[]), &[]), &[]).unwrap_err();
         assert_eq!(err.field, "tables.include");
         assert_eq!(err.message, "matches nothing; omit the field to select all");
+    }
+
+    #[test]
+    fn outputs_are_indexed_in_order() {
+        let one = Outputs::indexed(vec![change("p", "a", Op::Insert)]);
+        assert!(matches!(one, Outputs::One(_)));
+        assert_eq!(one.len(), 1);
+        assert!(!one.is_empty());
+        let mut many = Outputs::indexed(vec![
+            change("p", "a", Op::Insert),
+            change("p", "b", Op::Insert),
+            change("p", "c", Op::Insert),
+        ]);
+        assert_eq!(many.len(), 3);
+        many.as_mut_slice()[1].op = Op::Update;
+        assert_eq!(many.as_slice()[1].op, Op::Update);
+        let iter = many.into_iter();
+        assert_eq!(iter.len(), 3);
+        let got: Vec<_> = iter.map(|c| (c.table, c.output_index)).collect();
+        assert_eq!(got, [("a".into(), 0), ("b".into(), 1), ("c".into(), 2)]);
+        let got: Vec<_> = one.into_iter().map(|c| c.output_index).collect();
+        assert_eq!(got, [0]);
     }
 
     #[test]

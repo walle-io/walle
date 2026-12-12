@@ -1,8 +1,12 @@
-//! CEL filter and route expressions (R1, R2).
+//! CEL filter and route expressions (R1, R2), and the expressions of column rules.
 //!
 //! One [`Env`] per transform; per change, one [`Context`] over a [`Resolver`] that converts each
 //! variable from the change only when the expression reads it, at most once per evaluation, and
 //! borrows text from the change instead of copying it.
+//!
+//! The variables are the change as read (R2). `drop_if`, `explode` and `route` also read `out`:
+//! the output as it will be delivered, a map with the same keys as the variables, holding only
+//! the keys the expressions select (`out.after`) unless one reads `out` as a whole.
 //!
 //! Load-time checks stand in for a type checker (R1): syntax, every variable is declared (or bound
 //! by a macro), every function is registered or an operator. Result types are checked at
@@ -46,6 +50,18 @@ const VARIABLES: [&str; 11] = [
 /// `table` and `key`. A route built only from these keeps a key on one target.
 const KEY_STABLE_VARIABLES: [usize; 4] = [1, 2, 3, 4];
 
+/// Indexes into [`VARIABLES`] that a column rule can change: `key`, `before`, `after` and
+/// `changed`. The others read the same from the change as read and from its outputs.
+const ROW_VARIABLES: [usize; 4] = [4, 5, 6, 7];
+
+/// The output as it will be delivered; only in `drop_if`, `explode` and `route`.
+const OUT: &str = "out";
+
+const OUT_ONLY: &str = "`out` is only available in drop_if, explode and route";
+
+/// Which of [`VARIABLES`] an expression reads, or selects from `out`.
+type Reads = [bool; VARIABLES.len()];
+
 /// Operators and internal calls the parser and macros produce; not looked up in the `Env`.
 const OPERATORS: [&str; 22] = [
     operators::CONDITIONAL,
@@ -76,7 +92,26 @@ const OPERATORS: [&str; 22] = [
 struct Expression {
     program: Program,
     /// Which of [`VARIABLES`] it reads.
-    reads: [bool; VARIABLES.len()],
+    reads: Reads,
+    /// The keys of `out` it reads; `None` when it never reads `out`.
+    out: Option<Reads>,
+}
+
+impl Expression {
+    /// Whether it reads `key`, `before`, `after` or `changed` of the change as read.
+    fn reads_rows(&self) -> bool {
+        ROW_VARIABLES.iter().any(|&i| self.reads[i])
+    }
+}
+
+/// The union of the `out` keys `exprs` read; `None` when none reads `out`.
+fn out_union<'e>(exprs: impl IntoIterator<Item = &'e Expression>) -> Option<Reads> {
+    exprs.into_iter().filter_map(|e| e.out).reduce(|mut a, b| {
+        for (a, b) in a.iter_mut().zip(b) {
+            *a |= b;
+        }
+        a
+    })
 }
 
 struct RouteExpr {
@@ -90,6 +125,8 @@ pub(crate) struct Cel {
     env: Arc<Env>,
     filter: Option<Expression>,
     route: Vec<RouteExpr>,
+    /// The keys of `out` the route expressions read.
+    route_out: Option<Reads>,
 }
 
 /// Names the expressions, never their compiled programs: a program's literals can hold a value
@@ -105,15 +142,7 @@ impl std::fmt::Debug for Cel {
     }
 }
 
-/// What the expressions decided for one change.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Outcome {
-    Filtered,
-    /// `None`: no route field was set.
-    Deliver(Option<Route>),
-}
-
-fn env() -> Env {
+pub(crate) fn env() -> Env {
     let mut env = Env::stdlib();
     for ext in [
         ::cel::extensions::strings,
@@ -161,7 +190,7 @@ impl Cel {
         }
         let env = env();
         let filter = filter
-            .map(|src| compile_one(&env, "filter", src))
+            .map(|src| compile_one(&env, "filter", src, false))
             .transpose()?;
         let route = route
             .iter()
@@ -170,51 +199,80 @@ impl Cel {
                 Ok(RouteExpr {
                     name: name.clone(),
                     kind: field.kind,
-                    expr: compile_one(&env, &format!("route.{name}"), src)?,
+                    expr: compile_one(&env, &format!("route.{name}"), src, true)?,
                 })
             })
-            .collect::<Result<_, CompileError>>()?;
+            .collect::<Result<Vec<_>, CompileError>>()?;
+        let route_out = out_union(route.iter().map(|r| &r.expr));
         Ok(Some(Cel {
             env: Arc::new(env),
             filter,
             route,
+            route_out,
         }))
     }
 
-    /// Whether a route expression reads any variable other than `source`, `schema`, `table` and
-    /// `key`.
+    /// Whether a route expression reads `out`, or any variable other than `source`, `schema`,
+    /// `table` and `key`.
     pub(crate) fn route_may_split_keys(&self) -> bool {
         self.route.iter().any(|r| {
-            r.expr
-                .reads
-                .iter()
-                .enumerate()
-                .any(|(i, &read)| read && !KEY_STABLE_VARIABLES.contains(&i))
+            r.expr.out.is_some()
+                || r.expr
+                    .reads
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &read)| read && !KEY_STABLE_VARIABLES.contains(&i))
         })
     }
 
-    /// Evaluates the filter, then the route expressions, on `change` as read (R2).
-    pub(crate) fn apply(&self, change: &Change) -> Result<Outcome, TransformError> {
+    pub(crate) fn has_route(&self) -> bool {
+        !self.route.is_empty()
+    }
+
+    /// Whether a route expression reads a row of the change as read (`key`, `before`, `after`
+    /// or `changed`), which a column rule may reshape.
+    pub(crate) fn route_reads_rows(&self) -> bool {
+        self.route.iter().any(|r| r.expr.reads_rows())
+    }
+
+    /// Whether a route expression reads `out`. When none does, the route is the same for every
+    /// output of one change, and is evaluated once, on the change as read, before shaping.
+    pub(crate) fn route_reads_out(&self) -> bool {
+        self.route_out.is_some()
+    }
+
+    /// Evaluates the filter on `change` as read (R2): `true` keeps it.
+    pub(crate) fn filter(&self, change: &Change) -> Result<bool, TransformError> {
+        let Some(filter) = &self.filter else {
+            return Ok(true);
+        };
         let resolver = Resolver::new(change);
         let mut ctx = Context::with_env(Arc::clone(&self.env));
         ctx.set_variable_resolver(&resolver);
-        if let Some(filter) = &self.filter {
-            let fail = |message| TransformError {
-                stage: Stage::Filter,
-                message,
-            };
-            match filter.program.execute(&ctx) {
-                Ok(::cel::Value::Bool(true)) => {}
-                Ok(::cel::Value::Bool(false)) => return Ok(Outcome::Filtered),
-                Ok(other) => {
-                    return Err(fail(format!(
-                        "filter returned {}, not bool",
-                        type_name(&other)
-                    )));
-                }
-                Err(err) => return Err(fail(eval_message(&self.env, &err))),
-            }
+        let fail = |message| TransformError {
+            stage: Stage::Filter,
+            message,
+        };
+        match filter.program.execute(&ctx) {
+            Ok(::cel::Value::Bool(keep)) => Ok(keep),
+            Ok(other) => Err(fail(format!(
+                "filter returned {}, not bool",
+                type_name(&other)
+            ))),
+            Err(err) => Err(fail(eval_message(&self.env, &err))),
         }
+    }
+
+    /// Evaluates the route expressions for one output: the variables are the change as read
+    /// (`read`, R2), `out` is `output`. `None`: no route field was set.
+    pub(crate) fn route(
+        &self,
+        read: &Change,
+        output: &Change,
+    ) -> Result<Option<Route>, TransformError> {
+        let resolver = Resolver::with_out(read, output, self.route_out);
+        let mut ctx = Context::with_env(Arc::clone(&self.env));
+        ctx.set_variable_resolver(&resolver);
         let mut fields = BTreeMap::new();
         for r in &self.route {
             let fail = |message| TransformError {
@@ -247,10 +305,161 @@ impl Cel {
             };
             fields.insert(name.clone(), value);
         }
-        Ok(Outcome::Deliver(
-            (!fields.is_empty()).then_some(Route(fields)),
-        ))
+        Ok((!fields.is_empty()).then_some(Route(fields)))
     }
+}
+
+/// A compiled `compute` expression: any result type is allowed. No `Debug` of the program: its
+/// literals can hold an interpolated value.
+pub(crate) struct ValueExpr {
+    env: Arc<Env>,
+    expr: Expression,
+}
+
+impl std::fmt::Debug for ValueExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ValueExpr(<compiled>)")
+    }
+}
+
+impl Cel {
+    /// Compiles `src` as a value expression for the config path `field`; `out` is readable only
+    /// with `allow_out`.
+    pub(crate) fn compile_value(
+        env: &Arc<Env>,
+        field: &str,
+        src: &str,
+        allow_out: bool,
+    ) -> Result<ValueExpr, CompileError> {
+        Ok(ValueExpr {
+            env: Arc::clone(env),
+            expr: compile_one(env, field, src, allow_out)?,
+        })
+    }
+}
+
+impl ValueExpr {
+    /// Whether it reads a row of the change as read: see [`Cel::route_reads_rows`].
+    pub(crate) fn reads_rows(&self) -> bool {
+        self.expr.reads_rows()
+    }
+
+    /// Evaluates it with the variables of `read` (R2) and `output` as `out`. The error is
+    /// `cel: …`, naming no value.
+    fn execute(&self, read: &Change, output: &Change) -> Result<::cel::Value, String> {
+        let resolver = Resolver::with_out(read, output, self.expr.out);
+        let mut ctx = Context::with_env(Arc::clone(&self.env));
+        ctx.set_variable_resolver(&resolver);
+        self.expr
+            .program
+            .execute(&ctx)
+            .map_err(|err| eval_message(&self.env, &err))
+    }
+
+    /// `drop_if`: whether the change is dropped.
+    pub(crate) fn drop_if(&self, read: &Change, output: &Change) -> Result<bool, String> {
+        match self.execute(read, output) {
+            Ok(::cel::Value::Bool(drop)) => Ok(drop),
+            Ok(other) => Err(format!("drop_if returned {}, not bool", type_name(&other))),
+            Err(message) => Err(format!("drop_if: {message}")),
+        }
+    }
+
+    /// `explode`: the elements, in list order, as column values.
+    pub(crate) fn explode(&self, read: &Change, output: &Change) -> Result<Vec<Value>, String> {
+        match self.execute(read, output) {
+            Ok(::cel::Value::List(items)) => items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    to_value(item).map_err(|why| format!("explode: element {i}: {why}"))
+                })
+                .collect(),
+            Ok(other) => Err(format!("explode returned {}, not list", type_name(&other))),
+            Err(message) => Err(format!("explode: {message}")),
+        }
+    }
+}
+
+/// Evaluates every `(name, expression)` on `change` as read (R2), in order. The error names the
+/// column and the problem, never a value.
+pub(crate) fn eval_values(
+    exprs: &[(String, ValueExpr)],
+    change: &Change,
+) -> Result<Vec<Value>, String> {
+    let resolver = Resolver::new(change);
+    exprs
+        .iter()
+        .map(|(name, e)| {
+            let mut ctx = Context::with_env(Arc::clone(&e.env));
+            ctx.set_variable_resolver(&resolver);
+            let value = e
+                .expr
+                .program
+                .execute(&ctx)
+                .map_err(|err| format!("{name}: {}", eval_message(&e.env, &err)))?;
+            to_value(&value).map_err(|why| format!("{name}: {why}"))
+        })
+        .collect()
+}
+
+/// A CEL result as a column value: bool, int, double and string as themselves, a uint as an int
+/// (an error above `i64::MAX`), bytes, null, a timestamp as a timestamp with time zone, a list or
+/// map as JSON.
+fn to_value(value: &::cel::Value) -> Result<Value, String> {
+    use ::cel::Value as C;
+    Ok(match value {
+        C::Null => Value::Null,
+        C::Bool(b) => Value::Bool(*b),
+        C::Int(i) => Value::Int(*i),
+        C::UInt(u) => {
+            Value::Int(i64::try_from(*u).map_err(|_| "uint result does not fit an int".to_owned())?)
+        }
+        C::Float(f) => Value::Float(*f),
+        C::String(s) => Value::Text(s.to_string()),
+        C::Bytes(b) => Value::Bytes(b.to_vec().into()),
+        C::Timestamp(t) => Value::TimestampTz(t.timestamp_micros()),
+        C::List(_) | C::Map(_) => Value::Json(to_json(value)?),
+        other => return Err(format!("{} result is not a column value", type_name(other))),
+    })
+}
+
+fn to_json(value: &::cel::Value) -> Result<serde_json::Value, String> {
+    use ::cel::Value as C;
+    use serde_json::Value as J;
+    Ok(match value {
+        C::Null => J::Null,
+        C::Bool(b) => J::Bool(*b),
+        C::Int(i) => J::from(*i),
+        C::UInt(u) => J::from(*u),
+        C::Float(f) => J::Number(
+            serde_json::Number::from_f64(*f)
+                .ok_or_else(|| "a non-finite double cannot be JSON".to_owned())?,
+        ),
+        C::String(s) => J::String(s.to_string()),
+        C::Bytes(b) => J::String(walle_core::payload::hex(b)),
+        C::Timestamp(t) => J::String(t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
+        C::List(items) => J::Array(items.iter().map(to_json).collect::<Result<_, _>>()?),
+        C::Map(map) => {
+            // Sorted, so the JSON never depends on hash order.
+            let mut entries = map
+                .map
+                .iter()
+                .map(|(k, v)| {
+                    let key = match k {
+                        Key::String(s) => s.to_string(),
+                        Key::Int(i) => i.to_string(),
+                        Key::Uint(u) => u.to_string(),
+                        Key::Bool(b) => b.to_string(),
+                    };
+                    Ok((key, to_json(v)?))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            J::Object(entries.into_iter().collect())
+        }
+        other => return Err(format!("a {} cannot be JSON", type_name(other))),
+    })
 }
 
 fn string_map(
@@ -426,7 +635,12 @@ fn known_type(name: &str) -> &'static str {
     }
 }
 
-fn compile_one(env: &Env, field: &str, src: &str) -> Result<Expression, CompileError> {
+fn compile_one(
+    env: &Env,
+    field: &str,
+    src: &str,
+    allow_out: bool,
+) -> Result<Expression, CompileError> {
     let err = |message| CompileError {
         field: field.to_owned(),
         message,
@@ -442,22 +656,35 @@ fn compile_one(env: &Env, field: &str, src: &str) -> Result<Expression, CompileE
             err(format!("`{src}`: {e}"))
         }
     })?;
-    let reads = check(env, &program).map_err(err)?;
-    Ok(Expression { program, reads })
+    let (reads, out) = check(env, &program, allow_out).map_err(err)?;
+    Ok(Expression {
+        program,
+        reads,
+        out,
+    })
 }
 
 /// R1: every variable is declared, a macro-bound name, a type name or the namespace of a
 /// registered function (`math` in `math.abs(x)`); every function is registered or an operator.
-fn check(env: &Env, program: &Program) -> Result<[bool; VARIABLES.len()], String> {
+/// `out` is declared only with `allow_out`. Returns what it reads, and which keys of `out`.
+fn check(env: &Env, program: &Program, allow_out: bool) -> Result<(Reads, Option<Reads>), String> {
     let mut calls = Calls::default();
     walk(env, program.expression(), &mut calls);
     let references = program.references();
     let mut variables = references.variables();
     variables.sort_unstable();
     let mut reads = [false; VARIABLES.len()];
+    let mut out = None;
     for name in variables {
         if let Some(i) = VARIABLES.iter().position(|v| *v == name) {
             reads[i] = true;
+        } else if name == OUT {
+            if !allow_out {
+                return Err(OUT_ONLY.to_owned());
+            }
+            let mut keys = [false; VARIABLES.len()];
+            out_keys(program.expression(), &mut keys);
+            out = Some(keys);
         } else if !calls.namespaces.contains(name) && env.types().find_type(name).is_none() {
             if let Some(function) = calls.unresolved.get(name) {
                 return Err(format!("unknown function {function}"));
@@ -473,7 +700,69 @@ fn check(env: &Env, program: &Program) -> Result<[bool; VARIABLES.len()], String
             return Err(format!("unknown function {name}"));
         }
     }
-    Ok(reads)
+    Ok((reads, out))
+}
+
+/// Marks in `keys` the keys of `out` that `expr` selects (`out.after`, `has(out.after)`); every
+/// key when it reads `out` any other way (`out['after']`, `out` itself). A macro's own variable
+/// named `out` is counted too, which only builds more of `out` than needed.
+fn out_keys(expr: &IdedExpr, keys: &mut Reads) {
+    match &expr.expr {
+        Expr::Select(select) => match &select.operand.expr {
+            Expr::Ident(name) if name == OUT => {
+                if let Some(i) = VARIABLES.iter().position(|v| *v == select.field) {
+                    keys[i] = true;
+                }
+            }
+            _ => out_keys(&select.operand, keys),
+        },
+        Expr::Ident(name) if name == OUT => *keys = [true; VARIABLES.len()],
+        Expr::Call(call) => {
+            if let Some(target) = &call.target {
+                out_keys(target, keys);
+            }
+            for arg in &call.args {
+                out_keys(arg, keys);
+            }
+        }
+        Expr::Comprehension(c) => {
+            for e in [
+                &c.iter_range,
+                &c.accu_init,
+                &c.loop_cond,
+                &c.loop_step,
+                &c.result,
+            ] {
+                out_keys(e, keys);
+            }
+        }
+        Expr::List(list) => {
+            for e in &list.elements {
+                out_keys(e, keys);
+            }
+        }
+        Expr::Map(map) => {
+            for entry in &map.entries {
+                out_keys_entry(&entry.expr, keys);
+            }
+        }
+        Expr::Struct(s) => {
+            for entry in &s.entries {
+                out_keys_entry(&entry.expr, keys);
+            }
+        }
+        Expr::Unspecified | Expr::Ident(_) | Expr::Literal(_) => {}
+    }
+}
+
+fn out_keys_entry(entry: &EntryExpr, keys: &mut Reads) {
+    match entry {
+        EntryExpr::StructField(field) => out_keys(&field.value, keys),
+        EntryExpr::MapEntry(entry) => {
+            out_keys(&entry.key, keys);
+            out_keys(&entry.value, keys);
+        }
+    }
 }
 
 /// The segments of the qualified name `expr` spells (`a.b.c`), root first.
@@ -570,10 +859,14 @@ fn walk_entry<'e>(env: &Env, entry: &'e EntryExpr, calls: &mut Calls<'e>) {
     }
 }
 
-/// The variables of one change, each built on first lookup and kept for the evaluation.
+/// The variables of one change, each built on first lookup and kept for the evaluation, and
+/// `out`, when there is an output.
 struct Resolver<'a> {
     change: &'a Change,
     cache: [OnceLock<Box<dyn Val + 'a>>; VARIABLES.len()],
+    /// The output and which keys of `out` to build.
+    out: Option<(&'a Change, Reads)>,
+    out_cache: OnceLock<Box<dyn Val + 'a>>,
 }
 
 impl<'a> Resolver<'a> {
@@ -581,7 +874,30 @@ impl<'a> Resolver<'a> {
         Resolver {
             change,
             cache: Default::default(),
+            out: None,
+            out_cache: OnceLock::new(),
         }
+    }
+
+    /// `change` as read, and `output` as `out` with the `keys` an expression reads (none:
+    /// `out` is never read).
+    fn with_out(change: &'a Change, output: &'a Change, keys: Option<Reads>) -> Self {
+        Resolver {
+            out: keys.map(|keys| (output, keys)),
+            ..Resolver::new(change)
+        }
+    }
+
+    /// `out`: a map of the output's variables, with the delivered column names.
+    fn build_out(output: &'a Change, keys: Reads) -> Box<dyn Val + 'a> {
+        let variables = Resolver::new(output);
+        let map: std::collections::HashMap<_, _> = VARIABLES
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| keys[i])
+            .map(|(i, name)| (CelMapKey::from(*name), variables.build(i)))
+            .collect();
+        Box::new(CelMap::from(map))
     }
 
     /// Column names, when the schema is known (R7: version 0 means unknown).
@@ -682,6 +998,13 @@ impl<'a> Resolver<'a> {
 
 impl VariableResolver for Resolver<'_> {
     fn resolve<'b>(&'b self, variable: &str) -> Option<CowVal<'b, 'b>> {
+        if variable == OUT {
+            let (output, keys) = self.out?;
+            let value = self
+                .out_cache
+                .get_or_init(|| Resolver::build_out(output, keys));
+            return Some(CowVal::Borrowed(value.as_ref()));
+        }
         let index = VARIABLES.iter().position(|v| *v == variable)?;
         let value = self.cache[index].get_or_init(|| self.build(index));
         Some(CowVal::Borrowed(value.as_ref()))
@@ -830,7 +1153,7 @@ fn json(j: &serde_json::Value) -> Box<dyn Val + '_> {
 }
 
 /// `HH:MM:SS.ffffff+hh:mm`.
-fn time_tz(micros: i64, offset_secs: i32) -> String {
+pub(crate) fn time_tz(micros: i64, offset_secs: i32) -> String {
     let (secs, frac) = (micros.div_euclid(1_000_000), micros.rem_euclid(1_000_000));
     let sign = if offset_secs < 0 { '-' } else { '+' };
     let off = offset_secs.unsigned_abs();
@@ -845,7 +1168,7 @@ fn time_tz(micros: i64, offset_secs: i32) -> String {
 }
 
 /// Hyphenated lowercase hex.
-fn uuid(u: &[u8; 16]) -> String {
+pub(crate) fn uuid(u: &[u8; 16]) -> String {
     let hex = walle_core::payload::hex(u);
     format!(
         "{}-{}-{}-{}-{}",
@@ -879,8 +1202,8 @@ mod tests {
 
     use super::{env, eval_message, to_cel};
     use crate::{
-        ColumnRule, CompileError, FilterReason, Stage, Transform, TransformConfig, TransformError,
-        Verdict,
+        ColumnRule, CompileError, ExplodeSpec, FilterReason, MaskSpec, Outputs, Stage, Transform,
+        TransformConfig, TransformError, Verdict,
     };
 
     const KAFKA: &[RouteField] = &[
@@ -935,6 +1258,7 @@ mod tests {
     /// public.users(id key, status, email, age, tags) at version 1.
     fn users(op: Op, after: Option<Row>) -> Change {
         Change {
+            output_index: 0,
             source_id: SourceId::from("src"),
             namespace: "public".into(),
             table: "users".into(),
@@ -983,7 +1307,7 @@ mod tests {
 
     fn delivered(v: Verdict) -> Change {
         match v {
-            Verdict::Deliver(c) => c,
+            Verdict::Deliver(Outputs::One(c)) => c,
             other => panic!("expected Deliver, got {other:?}"),
         }
     }
@@ -1427,6 +1751,7 @@ mod tests {
                 include: None,
                 exclude: vec!["status".into()],
                 rename: [("email".to_string(), "email_address".to_string())].into(),
+                ..Default::default()
             }],
             route: [(
                 "topic".to_string(),
@@ -1706,5 +2031,635 @@ mod tests {
         assert!(debug.contains("headers"), "{debug}");
         let pretty = format!("{transform:#?}");
         assert!(!pretty.contains("SECRET"), "{pretty}");
+    }
+
+    /// public.orders(id key, total, email, items) at version 1.
+    fn orders_schema() -> Arc<TableSchema> {
+        let col = |name: &str, key: Option<u16>| Column {
+            name: name.into(),
+            type_name: "text".into(),
+            nullable: key.is_none(),
+            key_ordinal: key,
+            source: json!({}),
+        };
+        Arc::new(TableSchema {
+            source_id: SourceId::from("src"),
+            namespace: "public".into(),
+            table: "orders".into(),
+            version: 1,
+            columns: vec![
+                col("id", Some(1)),
+                col("total", None),
+                col("email", None),
+                col("items", None),
+            ],
+            first_position: Position::from_bytes(Bytes::from_static(b"\x01")),
+            last_position: Position::from_bytes(Bytes::from_static(b"\x01")),
+        })
+    }
+
+    fn order_row(total: i64, items: serde_json::Value) -> Row {
+        Row(vec![
+            Value::Int(7),
+            Value::Int(total),
+            Value::Text("a@example.com".into()),
+            Value::Json(items),
+        ])
+    }
+
+    fn order(op: Op, after: Option<Row>) -> Change {
+        Change {
+            table: "orders".into(),
+            key: Row(vec![Value::Int(7)]),
+            before: (op != Op::Insert).then(|| order_row(1, json!([]))),
+            after,
+            changed_cols: None,
+            schema: Some(orders_schema()),
+            ..users(op, None)
+        }
+    }
+
+    fn order_insert(total: i64, items: serde_json::Value) -> Change {
+        order(Op::Insert, Some(order_row(total, items)))
+    }
+
+    fn with_rule(rule: ColumnRule, route: &[(&str, &str)]) -> Result<Transform, CompileError> {
+        let cfg = TransformConfig {
+            columns: vec![ColumnRule {
+                tables: vec!["public.orders".into()],
+                ..rule
+            }],
+            route: route
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        Transform::compile(&cfg, KAFKA)
+    }
+
+    fn explode(expr: &str, column: &str) -> Option<ExplodeSpec> {
+        Some(ExplodeSpec {
+            expr: expr.into(),
+            r#as: column.into(),
+        })
+    }
+
+    fn all_outputs(v: Verdict) -> Vec<Change> {
+        match v {
+            Verdict::Deliver(outputs) => outputs.into_iter().collect(),
+            other => panic!("expected Deliver, got {other:?}"),
+        }
+    }
+
+    fn column_names(c: &Change) -> Vec<&str> {
+        let schema = c.schema.as_ref().expect("schema");
+        schema.columns.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    #[test]
+    fn drop_if_sees_out() {
+        let rule = ColumnRule {
+            compute: [("big".to_owned(), "after.total > 100".to_owned())].into(),
+            drop_if: Some("!out.after.big".into()),
+            ..Default::default()
+        };
+        let t = Arc::new(with_rule(rule, &[]).unwrap());
+        assert_eq!(
+            t.runner().apply(order_insert(50, json!([]))),
+            Verdict::Filtered(FilterReason::DropIf)
+        );
+        let out = delivered(t.runner().apply(order_insert(150, json!([]))));
+        assert_eq!(
+            out.after.as_ref().unwrap().0.last(),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(out.output_index, 0);
+        assert_eq!(FilterReason::DropIf.as_str(), "drop_if");
+        assert_eq!(FilterReason::ExplodeEmpty.as_str(), "explode_empty");
+
+        // drop_if also reads the change as read (R2), and must return a bool.
+        let rule = ColumnRule {
+            exclude: vec!["total".into()],
+            drop_if: Some("after.total < 100".into()),
+            ..Default::default()
+        };
+        let t = Arc::new(with_rule(rule, &[]).unwrap());
+        assert_eq!(
+            t.runner().apply(order_insert(50, json!([]))),
+            Verdict::Filtered(FilterReason::DropIf)
+        );
+        assert_eq!(
+            column_names(&delivered(t.runner().apply(order_insert(150, json!([]))))),
+            ["id", "email", "items"]
+        );
+        let rule = ColumnRule {
+            drop_if: Some("out.after.total".into()),
+            ..Default::default()
+        };
+        let err = failed(run(
+            with_rule(rule, &[]).unwrap(),
+            order_insert(1, json!([])),
+        ));
+        assert_eq!(err.stage, Stage::Compute);
+        assert_eq!(err.message, "drop_if returned int, not bool");
+        let rule = ColumnRule {
+            drop_if: Some("out.after.nope".into()),
+            ..Default::default()
+        };
+        let err = failed(run(
+            with_rule(rule, &[]).unwrap(),
+            order_insert(1, json!([])),
+        ));
+        assert_eq!(err.stage, Stage::Compute);
+        assert_eq!(err.message, "drop_if: cel: no such key");
+    }
+
+    #[test]
+    fn route_reads_out_and_keeps_r2() {
+        let rule = || ColumnRule {
+            rename: [("email".to_owned(), "mail".to_owned())].into(),
+            ..Default::default()
+        };
+        let topic = |expr: &str| {
+            run(
+                with_rule(rule(), &[("topic", expr)]).unwrap(),
+                order_insert(1, json!([])),
+            )
+        };
+        assert_eq!(
+            delivered(topic("after.email")).route.unwrap().text("topic"),
+            Some("a@example.com")
+        );
+        assert_eq!(
+            delivered(topic("out.after.mail"))
+                .route
+                .unwrap()
+                .text("topic"),
+            Some("a@example.com")
+        );
+        let err = failed(topic("out.after.email"));
+        assert_eq!(err.stage, Stage::Route);
+        assert_eq!(err.message, "topic: cel: no such key");
+        // `out` read as a whole holds every key.
+        assert_eq!(
+            delivered(topic("out['after'].mail + string(size(out))"))
+                .route
+                .unwrap()
+                .text("topic"),
+            Some("a@example.com11")
+        );
+        // The other variables of `out` are the output's.
+        let out = delivered(topic(
+            "out.op + '.' + out.schema + '.' + out.table + '.' + string(out.key.id) + '.' \
+             + out.source + '.' + string(out.schema_version) + '.' + out.origin.kind \
+             + '.' + string(out.txn == null) + '.' + string(out.changed == null) + '.' \
+             + string(out.before == null)",
+        ));
+        assert_eq!(
+            out.route.unwrap().text("topic"),
+            Some("insert.public.orders.7.src.1.stream.true.true.true")
+        );
+        // Without a rule, `out` is the change as read.
+        let t = route(&[("topic", "out.after.email + after.email")]).unwrap();
+        assert_eq!(
+            delivered(run(t, insert("x"))).route.unwrap().text("topic"),
+            Some("a@example.coma@example.com")
+        );
+        assert!(
+            route(&[("topic", "out.table")])
+                .unwrap()
+                .route_may_split_keys()
+        );
+    }
+
+    #[test]
+    fn explode_fans_out_in_order() {
+        let rule = ColumnRule {
+            explode: explode("after.items", "item"),
+            ..Default::default()
+        };
+        let t = with_rule(rule, &[("topic", "'t-' + out.after.item.sku")]).unwrap();
+        let input = order_insert(5, json!([{"sku": "a"}, {"sku": "b"}, {"sku": "c"}]));
+        let verdict = run(t, input.clone());
+        let Verdict::Deliver(outputs) = &verdict else {
+            panic!("expected Deliver, got {verdict:?}");
+        };
+        assert_eq!(outputs.len(), 3);
+        assert!(matches!(outputs, Outputs::Many(_)));
+        let outputs = all_outputs(verdict);
+        for (i, (out, sku)) in outputs.iter().zip(["a", "b", "c"]).enumerate() {
+            assert_eq!(out.output_index, u32::try_from(i).unwrap());
+            let after = &out.after.as_ref().unwrap().0;
+            assert_eq!(after[..4], input.after.as_ref().unwrap().0[..]);
+            assert_eq!(after[4], Value::Json(json!({"sku": sku})));
+            assert_eq!(after.len(), 5);
+            assert_eq!(column_names(out), ["id", "total", "email", "items", "item"]);
+            assert_eq!(out.key, input.key);
+            assert_eq!(out.group_key(), input.group_key());
+            assert_eq!(out.before, input.before);
+            assert_eq!(out.position, input.position);
+            assert_eq!(
+                out.route.as_deref().unwrap().text("topic"),
+                Some(format!("t-{sku}").as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn explode_edge_cases() {
+        let rule = |expr: &str, column: &str| ColumnRule {
+            explode: explode(expr, column),
+            ..Default::default()
+        };
+        // A delete has no `after`: one output, not fanned out.
+        let t = with_rule(rule("after.items", "item"), &[]).unwrap();
+        let verdict = run(t, order(Op::Delete, None));
+        let Verdict::Deliver(Outputs::One(out)) = verdict else {
+            panic!("expected one output, got {verdict:?}");
+        };
+        assert_eq!(out.output_index, 0);
+        assert_eq!(out.after, None);
+        assert_eq!(out.before.as_ref().unwrap().0.len(), 4);
+
+        // Not a list.
+        let t = with_rule(rule("after.total", "item"), &[]).unwrap();
+        let err = failed(run(t, order_insert(5, json!([]))));
+        assert_eq!(err.stage, Stage::Compute);
+        assert_eq!(err.message, "explode returned int, not list");
+        let t = with_rule(rule("after.nope", "item"), &[]).unwrap();
+        let err = failed(run(t, order_insert(5, json!([]))));
+        assert_eq!(err.stage, Stage::Compute);
+        assert_eq!(err.message, "explode: cel: no such key");
+
+        // An empty list filters the change.
+        let t = with_rule(rule("after.items", "item"), &[]).unwrap();
+        assert_eq!(
+            run(t, order_insert(5, json!([]))),
+            Verdict::Filtered(FilterReason::ExplodeEmpty)
+        );
+
+        // One element: one output, index 0.
+        let t = with_rule(rule("out.after.items", "item"), &[]).unwrap();
+        let verdict = run(t, order_insert(5, json!([3])));
+        let Verdict::Deliver(Outputs::One(out)) = verdict else {
+            panic!("expected one output, got {verdict:?}");
+        };
+        assert_eq!(out.output_index, 0);
+        assert_eq!(out.after.unwrap().0[4], Value::Int(3));
+
+        // `as` colliding with a computed, static or renamed column is a compile error ...
+        for collides in [
+            ColumnRule {
+                compute: [("item".to_owned(), "1".to_owned())].into(),
+                ..rule("after.items", "item")
+            },
+            ColumnRule {
+                set: [("item".to_owned(), json!(1))].into(),
+                ..rule("after.items", "item")
+            },
+            ColumnRule {
+                rename: [("email".to_owned(), "item".to_owned())].into(),
+                ..rule("after.items", "item")
+            },
+        ] {
+            let err = with_rule(collides, &[]).unwrap_err();
+            assert_eq!(err.field, "columns[0].explode.as");
+            assert!(
+                err.message.contains("\"item\" is already a column"),
+                "{}",
+                err.message
+            );
+        }
+        // ... and with a column of the table, a column error.
+        let t = with_rule(rule("after.items", "total"), &[]).unwrap();
+        let err = failed(run(t, order_insert(5, json!([1, 2]))));
+        assert_eq!(err.stage, Stage::Columns);
+        assert_eq!(err.message, "total is already a column of the table");
+        let err = with_rule(rule("after.items", ""), &[]).unwrap_err();
+        assert_eq!(err.field, "columns[0].explode.as");
+    }
+
+    #[test]
+    fn filter_cannot_read_out() {
+        let err = filter("out.op == 'insert'").unwrap_err();
+        assert_eq!(err.field, "filter");
+        assert_eq!(
+            err.message,
+            "`out` is only available in drop_if, explode and route"
+        );
+        let rule = ColumnRule {
+            compute: [("x".to_owned(), "out.after.total".to_owned())].into(),
+            ..Default::default()
+        };
+        let err = with_rule(rule, &[]).unwrap_err();
+        assert_eq!(err.field, "columns[0].compute.x");
+        assert_eq!(
+            err.message,
+            "`out` is only available in drop_if, explode and route"
+        );
+        // A macro's own variable named `out` is not the output.
+        assert!(passes("after.tags.exists(out, out == 'a')", insert("x")));
+    }
+
+    /// The change as read is kept for the expressions only when one reads a row the rule
+    /// reshapes; either way they see the right values.
+    #[test]
+    fn as_read_change_is_seen_through_every_path() {
+        let rule = ColumnRule {
+            exclude: vec!["email".into()],
+            explode: explode("after.items", "item"),
+            drop_if: Some("has(out.after.email) || !has(after.email)".into()),
+            ..Default::default()
+        };
+        let t = with_rule(
+            rule,
+            &[("topic", "after.email + '/' + string(out.after.item)")],
+        )
+        .unwrap();
+        let outputs = all_outputs(run(t, order_insert(5, json!([1, 2]))));
+        let topics: Vec<_> = outputs
+            .iter()
+            .map(|o| {
+                o.route
+                    .as_deref()
+                    .unwrap()
+                    .text("topic")
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(topics, ["a@example.com/1", "a@example.com/2"]);
+        assert_eq!(column_names(&outputs[0]), ["id", "total", "items", "item"]);
+    }
+
+    /// How many changes as read `f` cloned (on this thread).
+    fn clones_during(f: impl FnOnce()) -> usize {
+        let before = crate::columns::as_read_clones();
+        f();
+        crate::columns::as_read_clones() - before
+    }
+
+    /// An order whose `email` is `u<i>@example.com`.
+    fn order_numbered(i: i64) -> Change {
+        let mut change = order_insert(i, json!([]));
+        change.after.as_mut().unwrap().0[2] = Value::Text(format!("u{i}@example.com"));
+        change
+    }
+
+    fn topic(change: &Change) -> &str {
+        change.route.as_deref().unwrap().text("topic").unwrap()
+    }
+
+    #[test]
+    fn no_clone_for_column_rule_with_plain_route() {
+        let rule = ColumnRule {
+            exclude: vec!["total".into()],
+            rename: [("email".to_owned(), "mail".to_owned())].into(),
+            ..Default::default()
+        };
+        let t = Arc::new(with_rule(rule, &[("topic", "after.email")]).unwrap());
+        let mut runner = t.runner();
+        let clones = clones_during(|| {
+            for i in 0..1000 {
+                let out = delivered(runner.apply(order_numbered(i)));
+                // The value as read, under its source name (R2).
+                assert_eq!(topic(&out), format!("u{i}@example.com"));
+                assert_eq!(column_names(&out), ["id", "mail", "items"]);
+            }
+        });
+        assert_eq!(clones, 0);
+    }
+
+    #[test]
+    fn no_clone_for_identity_and_route_only() {
+        let t = Arc::new(route(&[("topic", "after.email")]).unwrap());
+        let mut runner = t.runner();
+        let clones = clones_during(|| {
+            for i in 0..1000 {
+                let out = delivered(runner.apply(order_numbered(i)));
+                assert_eq!(topic(&out), format!("u{i}@example.com"));
+            }
+        });
+        assert_eq!(clones, 0);
+    }
+
+    #[test]
+    fn clone_only_when_needed() {
+        let count = |rule: ColumnRule, route: &[(&str, &str)]| {
+            let t = Arc::new(with_rule(rule, route).unwrap());
+            let mut runner = t.runner();
+            clones_during(|| {
+                for i in 0..10 {
+                    assert!(matches!(
+                        runner.apply(order_numbered(i)),
+                        Verdict::Deliver(_)
+                    ));
+                }
+            })
+        };
+        let exclude = || ColumnRule {
+            exclude: vec!["total".into()],
+            ..Default::default()
+        };
+        // A route reading `out` and a row of the change as read.
+        assert_eq!(
+            count(
+                exclude(),
+                &[("topic", "out.after.email + string(after.total)")]
+            ),
+            10
+        );
+        // A drop_if reading an excluded column.
+        let rule = ColumnRule {
+            drop_if: Some("after.total < 0".into()),
+            ..exclude()
+        };
+        assert_eq!(count(rule, &[]), 10);
+        // Only `out` read after shaping: the output stands in for the change as read.
+        let rule = ColumnRule {
+            drop_if: Some("out.after.id < 0".into()),
+            ..exclude()
+        };
+        assert_eq!(count(rule, &[("topic", "out.after.email")]), 0);
+        // A route reading `out` and only key-stable variables.
+        assert_eq!(count(exclude(), &[("topic", "out.after.email + table")]), 0);
+    }
+
+    #[test]
+    fn route_shared_across_explode_outputs() {
+        let rule = ColumnRule {
+            exclude: vec!["email".into()],
+            explode: explode("out.after.items", "item"),
+            ..Default::default()
+        };
+        let t = Arc::new(with_rule(rule, &[("topic", "after.email")]).unwrap());
+        let mut outputs = Vec::new();
+        let clones = clones_during(|| {
+            outputs = all_outputs(t.runner().apply(order_insert(5, json!([1, 2, 3]))));
+        });
+        assert_eq!(clones, 0);
+        assert_eq!(outputs.len(), 3);
+        let first = outputs[0].route.as_ref().unwrap();
+        assert_eq!(first.text("topic"), Some("a@example.com"));
+        for out in &outputs {
+            assert!(Arc::ptr_eq(first, out.route.as_ref().unwrap()));
+        }
+    }
+
+    #[test]
+    fn route_before_shaping_errors_and_filters() {
+        // A pre-shaping route fails first; an `out` route after the columns fail.
+        let mut unknown = order_insert(5, json!([]));
+        unknown.schema = None;
+        unknown.schema_version = 0;
+        let rule = || ColumnRule {
+            exclude: vec!["total".into()],
+            ..Default::default()
+        };
+        let err = failed(run(
+            with_rule(rule(), &[("topic", "after.nope")]).unwrap(),
+            unknown.clone(),
+        ));
+        assert_eq!(err.stage, Stage::Route);
+        assert_eq!(err.message, "topic: cel: no such key");
+        let err = failed(run(
+            with_rule(rule(), &[("topic", "out.after.nope")]).unwrap(),
+            unknown,
+        ));
+        assert_eq!(err.stage, Stage::Columns);
+        // drop_if and an empty explode still filter after a pre-shaping route.
+        let rule = ColumnRule {
+            drop_if: Some("out.after.total > 1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            run(
+                with_rule(rule, &[("topic", "after.email")]).unwrap(),
+                order_insert(5, json!([]))
+            ),
+            Verdict::Filtered(FilterReason::DropIf)
+        );
+        let rule = ColumnRule {
+            explode: explode("out.after.items", "item"),
+            ..Default::default()
+        };
+        assert_eq!(
+            run(
+                with_rule(rule, &[("topic", "after.email")]).unwrap(),
+                order_insert(5, json!([]))
+            ),
+            Verdict::Filtered(FilterReason::ExplodeEmpty)
+        );
+    }
+
+    /// An `out`-free route is evaluated on the change as read, before the rule masks it: it
+    /// sees the clear value, and the output carries the masked one.
+    #[test]
+    fn out_free_route_sees_unmasked_value() {
+        let rule = ColumnRule {
+            mask: [(
+                "email".to_owned(),
+                MaskSpec {
+                    keep_first: 0,
+                    keep_last: 4,
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let out = delivered(run(
+            with_rule(rule, &[("topic", "after.email")]).unwrap(),
+            order_insert(1, json!([])),
+        ));
+        assert_eq!(topic(&out), "a@example.com");
+        assert_eq!(
+            out.after.as_ref().unwrap().0[2],
+            Value::Text("****.com".into())
+        );
+    }
+
+    /// Per-rule stats: labelled by `name`, else `columns[<i>]`; outputs counted after the
+    /// fan-out; only rules that ran; reset by each take.
+    #[test]
+    fn rule_stats_count_outputs_and_reset() {
+        let cfg = TransformConfig {
+            columns: vec![
+                ColumnRule {
+                    tables: vec!["public.users".into()],
+                    name: Some("pii".into()),
+                    exclude: vec!["age".into()],
+                    ..Default::default()
+                },
+                ColumnRule {
+                    tables: vec!["public.orders".into()],
+                    explode: explode("after.items", "item"),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let t = Arc::new(Transform::compile(&cfg, KAFKA).unwrap());
+        let mut runner = t.runner();
+        assert!(runner.take_rule_stats().is_empty());
+        for _ in 0..2 {
+            assert_eq!(
+                all_outputs(runner.apply(order_insert(5, json!([1, 2, 3])))).len(),
+                3
+            );
+        }
+        delivered(runner.apply(insert("x")));
+        let counts = |stats: Vec<(Arc<str>, Option<std::time::Duration>, u64)>| {
+            stats
+                .into_iter()
+                .map(|(name, _, outputs)| (name.to_string(), outputs))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            counts(runner.take_rule_stats()),
+            [("pii".to_owned(), 1), ("columns[1]".to_owned(), 6)]
+        );
+        assert!(runner.take_rule_stats().is_empty(), "reset by the take");
+        // A rule that filters (explode_empty) ran, with no output.
+        assert_eq!(
+            runner.apply(order_insert(5, json!([]))),
+            Verdict::Filtered(FilterReason::ExplodeEmpty)
+        );
+        assert_eq!(
+            counts(runner.take_rule_stats()),
+            [("columns[1]".to_owned(), 0)]
+        );
+
+        // A matched rule with a step beyond the projection is timed; `pii` (exclude only) is not
+        // (R14).
+        let timers = crate::columns::rule_timers();
+        runner.apply(order_insert(5, json!([1])));
+        assert_eq!(
+            crate::columns::rule_timers() - timers,
+            1,
+            "a matched rule is timed"
+        );
+
+        // No rule matches, or no rule at all: nothing ran, and no clock was read.
+        let cfg = TransformConfig {
+            columns: vec![cfg.columns[1].clone()],
+            ..Default::default()
+        };
+        let mut unmatched = Arc::new(Transform::compile(&cfg, KAFKA).unwrap()).runner();
+        let mut no_rules = Arc::new(route(&[("topic", "table")]).unwrap()).runner();
+        let timers = crate::columns::rule_timers();
+        for _ in 0..10 {
+            delivered(unmatched.apply(insert("x")));
+            delivered(no_rules.apply(order_insert(5, json!([1, 2]))));
+        }
+        assert_eq!(crate::columns::rule_timers(), timers);
+        assert!(unmatched.take_rule_stats().is_empty());
+        assert!(no_rules.take_rule_stats().is_empty());
+        assert!(
+            Arc::new(Transform::identity())
+                .runner()
+                .take_rule_stats()
+                .is_empty()
+        );
     }
 }

@@ -459,6 +459,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn produce_orders_by_group_key_not_record_key() {
+        use std::sync::Arc;
+        use walle_core::{Route, RouteValue};
+        let producer = offline_producer();
+        let template = TopicTemplate::parse("cdc").unwrap();
+        // One source key, two different route keys: still one key to walle.
+        let mut batch = vec![change("main", 1, 1), change("main", 2, 1)];
+        for (c, k) in batch.iter_mut().zip(["a", "b"]) {
+            c.route = Some(Arc::new(Route(
+                [("key".to_owned(), RouteValue::Text(k.into()))].into(),
+            )));
+        }
+        let outcome = produce_all(
+            &producer,
+            &template,
+            &batch,
+            None,
+            Duration::from_secs(1),
+            None,
+            KeyOrder::StopAndWait,
+        )
+        .await;
+        // The first fails (no broker); the second waited for it and is held, never enqueued.
+        assert_eq!(producer.enqueued(), 1);
+        assert!(outcome[0].is_err());
+        assert_eq!(outcome[1], Err(SinkError::retryable(EARLIER_KEY_FAILED)));
+    }
+
+    #[tokio::test]
     async fn pipelined_enqueues_every_change_at_once() {
         let (outcome, attempts) = produce_attempts(KeyOrder::Pipelined).await;
         assert_eq!(attempts, 3);

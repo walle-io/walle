@@ -293,6 +293,7 @@ fn base_change(
 ) -> Change {
     let name = schema.name();
     Change {
+        output_index: 0,
         source_id: ctx.source_id.clone(),
         namespace: name.schema.clone(),
         table: name.name.clone(),

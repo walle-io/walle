@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use bytes::Bytes;
-use walle_core::payload::{ChangeV1, hex};
+use walle_core::payload::{ChangeV1, HEADER_OUTPUT_INDEX, hex};
 pub use walle_core::payload::{
     HEADER_BACKFILL_ID, HEADER_IDEMPOTENCY_KEY, HEADER_OP, HEADER_ORIGIN, HEADER_PAYLOAD_VERSION,
     HEADER_SCHEMA_VERSION, HEADER_SOURCE, HEADER_TRACEPARENT,
@@ -169,9 +169,11 @@ fn op_name(op: Op) -> &'static str {
     }
 }
 
-/// Map `c` to a record: topic from `template`, key = group key, value = payload v1 object, and
+/// Map `c` to a record: topic from `template`, key = the route's `key` when set (re-keying: its
+/// UTF-8 bytes; an empty one is `Fatal`) else the group key, value = payload v1 object, and
 /// the walle headers (the fencing headers `walle-pipeline`, `walle-partition` and `walle-epoch`
-/// and the payload's `offset` when `fencing` is given, then `traceparent` when given, then the
+/// and the payload's `offset` when `fencing` is given, then `walle-output-index` when above 0,
+/// then `traceparent` when given, then the
 /// route's headers). Without `fencing` the record is exactly what it was before fencing: no
 /// fencing headers and no `offset`.
 pub(crate) fn encode(
@@ -184,6 +186,13 @@ pub(crate) fn encode(
         Some(t) if valid_topic_name(t) => t.to_owned(),
         Some(t) => return Err(illegal_topic(t)),
         None => template.render(c)?.into_owned(),
+    };
+    // Only the record key changes; walle's own per-key order and failure logic keep using
+    // `group_key()` (T3). An empty route key is an error, not a zero-length key (R15).
+    let key = match c.route.as_deref().and_then(|r| r.text("key")) {
+        Some("") => return Err(fatal("route key is empty")),
+        Some(k) => Bytes::copy_from_slice(k.as_bytes()),
+        None => c.group_key(),
     };
     let value = serde_json::to_vec(&ChangeV1::with_offset(c, fencing.and_then(|f| f.offset)))
         .map_err(|e| fatal(format!("cannot encode change as payload v1: {e}")))?;
@@ -219,6 +228,12 @@ pub(crate) fn encode(
             headers.push((Cow::Borrowed(name), value.into_bytes()));
         }
     }
+    if c.output_index > 0 {
+        headers.push((
+            Cow::Borrowed(HEADER_OUTPUT_INDEX),
+            c.output_index.to_string().into_bytes(),
+        ));
+    }
     if let Some(tp) = traceparent {
         headers.push((Cow::Borrowed(HEADER_TRACEPARENT), tp.as_bytes().to_vec()));
     }
@@ -234,7 +249,7 @@ pub(crate) fn encode(
 
     Ok(Encoded {
         topic,
-        key: c.group_key(),
+        key,
         value,
         headers,
     })
@@ -320,6 +335,22 @@ mod tests {
         let t = TopicTemplate::parse("cdc").unwrap();
         let c = change("main", 1, 7);
         assert_eq!(encode(&t, &c, None, None).unwrap().key, c.group_key());
+    }
+
+    #[test]
+    fn record_key_from_route() {
+        let t = TopicTemplate::parse("cdc").unwrap();
+        let c = routed(&[("key", RouteValue::Text("customer-42".into()))]);
+        assert_eq!(encode(&t, &c, None, None).unwrap().key, &b"customer-42"[..]);
+        // The group key is unchanged by the route: walle's own order keeps using it.
+        assert_ne!(c.group_key(), &b"customer-42"[..]);
+        // A route without a key keeps the group key.
+        let c = routed(&[("topic", RouteValue::Text("r6.a".into()))]);
+        assert_eq!(encode(&t, &c, None, None).unwrap().key, c.group_key());
+        // An empty route key is that message's Fatal error, not a zero-length key (R15).
+        let c = routed(&[("key", RouteValue::Text(String::new()))]);
+        let err = encode(&t, &c, None, None).err().expect("empty key fails");
+        assert_eq!(fatal_msg(err), "route key is empty");
     }
 
     #[test]
@@ -502,6 +533,36 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&e.value).unwrap();
         assert!(v.get("offset").is_none());
         assert_eq!(e.headers.len(), plain.headers.len() + 3);
+    }
+
+    #[test]
+    fn output_index_header_only_when_fanned() {
+        use walle_core::payload::HEADER_OUTPUT_INDEX;
+        let t = TopicTemplate::parse("cdc").unwrap();
+        let mut c = change("main", 1, 7);
+        let f = Fencing {
+            pipeline: "hooks",
+            partition: 3,
+            epoch: 9,
+            offset: Some(41),
+        };
+        c.output_index = 0;
+        let plain = encode(&t, &c, None, Some(f)).unwrap();
+        assert!(plain.headers.iter().all(|(k, _)| k != HEADER_OUTPUT_INDEX));
+        assert_eq!(plain.headers.len(), 9);
+
+        c.output_index = 3;
+        let e = encode(&t, &c, None, Some(f)).unwrap();
+        // The idempotency key covers the index; everything else is as unfanned, plus the header
+        // after the fencing headers.
+        let mut expect = plain.headers.clone();
+        expect[0] = h(HEADER_IDEMPOTENCY_KEY, &hex(&c.idempotency_key()));
+        expect.push(h(HEADER_OUTPUT_INDEX, "3"));
+        assert_eq!(e.headers, expect);
+        assert_eq!(HEADER_OUTPUT_INDEX, "walle-output-index");
+        // Unfenced: after the walle headers.
+        let e = encode(&t, &c, None, None).unwrap();
+        assert_eq!(e.headers.last().unwrap(), &h(HEADER_OUTPUT_INDEX, "3"));
     }
 
     #[test]

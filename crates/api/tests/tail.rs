@@ -23,7 +23,7 @@ use walle_core::log::{LogStore as _, WriterLease};
 use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
 use walle_core::{Change, Op, Origin, Position, Row, SourceId, Value};
 use walle_testkit::{MemoryLog, MemorySchemaRegistry};
-use walle_transform::{ColumnRule, Transform, TransformConfig};
+use walle_transform::{ColumnRule, ExplodeSpec, Transform, TransformConfig};
 
 /// Viewer without `data:read`.
 const VIEWER: &str = "viewer";
@@ -94,6 +94,23 @@ fn paid_without_secret() -> Transform {
             include: None,
             exclude: vec!["secret".into()],
             rename: BTreeMap::new(),
+            ..Default::default()
+        }],
+        ..TransformConfig::default()
+    };
+    Transform::compile(&config, &[]).unwrap()
+}
+
+/// `lines`: each `public.items` row fanned out to two outputs, `line` `a` and `b`.
+fn two_lines() -> Transform {
+    let config = TransformConfig {
+        columns: vec![ColumnRule {
+            tables: vec!["public.items".into()],
+            explode: Some(ExplodeSpec {
+                expr: "['a', 'b']".into(),
+                r#as: "line".into(),
+            }),
+            ..Default::default()
         }],
         ..TransformConfig::default()
     };
@@ -106,6 +123,7 @@ fn catalog() -> Catalog {
         vec![
             pipeline("orders", "main", paid_without_secret()),
             pipeline("plain", "main", Transform::identity()),
+            pipeline("lines", "main", two_lines()),
         ],
         b"{}",
     )
@@ -225,6 +243,7 @@ fn change(lsn: u64, table: &str, op: Op, id: i64, status: &str) -> Change {
         row.push(Value::Text(format!("secret-{id}")));
     }
     Change {
+        output_index: 0,
         source_id: SourceId::from("main"),
         namespace: "public".into(),
         table: table.into(),
@@ -472,6 +491,45 @@ async fn tail_applies_pipeline_filter_and_columns() {
     }
     // Offset 0 is the change from before the stream; 2 is the draft.
     assert_eq!(seen, [("0-1".to_owned(), 1), ("0-3".to_owned(), 3)]);
+    tail.server.stop().await;
+}
+
+#[tokio::test]
+async fn tail_shows_every_output_of_a_fan_out() {
+    let mut tail = start("{}").await;
+    let mut stream = tail.open("/api/v1/pipelines/lines/tail?limit=5").await;
+    tail.append(vec![
+        order("items", Op::Insert, 1, "paid"),
+        order("orders", Op::Insert, 2, "paid"),
+        order("items", Op::Insert, 3, "paid"),
+    ])
+    .await;
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        let event = stream.change().await;
+        let change = event.json();
+        seen.push((
+            event.id.unwrap(),
+            change["after"]["id"]["v"].as_i64().unwrap(),
+            change["output_index"].as_u64(),
+            change["after"]["line"]["v"].as_str().map(str::to_owned),
+        ));
+    }
+    // An `orders` row is not fanned out. The outputs of one entry share its id; `output_index`
+    // (only above 0) tells them apart.
+    let line = |l: &str| Some(l.to_owned());
+    assert_eq!(
+        seen,
+        [
+            ("0-0".to_owned(), 1, None, line("a")),
+            ("0-0".to_owned(), 1, Some(1), line("b")),
+            ("0-1".to_owned(), 2, None, None),
+            ("0-2".to_owned(), 3, None, line("a")),
+            ("0-2".to_owned(), 3, Some(1), line("b")),
+        ]
+    );
+    let end = stream.next().await.expect("an end event");
+    assert_eq!(end.json(), serde_json::json!({ "reason": "limit" }));
     tail.server.stop().await;
 }
 

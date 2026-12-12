@@ -6,7 +6,8 @@ use async_nats::{HeaderMap, HeaderName, HeaderValue};
 use bytes::Bytes;
 use walle_core::payload::{
     ChangeV1, HEADER_BACKFILL_ID, HEADER_IDEMPOTENCY_KEY, HEADER_OP, HEADER_ORIGIN,
-    HEADER_PAYLOAD_VERSION, HEADER_SCHEMA_VERSION, HEADER_SOURCE, HEADER_TRACEPARENT, hex,
+    HEADER_OUTPUT_INDEX, HEADER_PAYLOAD_VERSION, HEADER_SCHEMA_VERSION, HEADER_SOURCE,
+    HEADER_TRACEPARENT, hex,
 };
 use walle_core::sink::{Fencing, SinkError};
 use walle_core::{Change, Op, Origin};
@@ -145,6 +146,13 @@ pub(crate) fn encode(
         for (name, value) in f.headers() {
             add(&mut headers, name, value)?;
         }
+    }
+    if c.output_index > 0 {
+        add(
+            &mut headers,
+            HEADER_OUTPUT_INDEX,
+            c.output_index.to_string(),
+        )?;
     }
     if opts.msg_id {
         headers.insert(NATS_MESSAGE_ID, idempotency_key.as_str());
@@ -367,6 +375,30 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&e.payload).unwrap();
         assert!(v.get("offset").is_none());
         assert_eq!(header(&e, "walle-epoch"), Some("9"));
+    }
+
+    #[test]
+    fn output_index_header_only_when_fanned() {
+        let mut c = change("main", 1, 7);
+        let opts = EncodeOptions {
+            fencing: Some(Fencing {
+                pipeline: "hooks",
+                partition: 3,
+                epoch: 9,
+                offset: Some(41),
+            }),
+            ..OPTS
+        };
+        c.output_index = 0;
+        let plain = encode(&template(), &c, None, opts).unwrap();
+        assert_eq!(header(&plain, "walle-output-index"), None);
+        c.output_index = 3;
+        let e = encode(&template(), &c, None, opts).unwrap();
+        assert_eq!(header(&e, "walle-output-index"), Some("3"));
+        assert_eq!(e.headers.len(), plain.headers.len() + 1);
+        // Unfenced messages carry it too.
+        let e = encode(&template(), &c, None, OPTS).unwrap();
+        assert_eq!(header(&e, "walle-output-index"), Some("3"));
     }
 
     #[test]

@@ -69,6 +69,13 @@
 //!   record and the transaction cover only the entries left to deliver; with none left, neither
 //!   is written. The pending-redelivery protocol itself is unchanged. Under the identity
 //!   transform neither path calls the runner or clones anything extra.
+//! - **Fan-out** (T6). A change's outputs fill consecutive slots of the transaction, each with
+//!   the change's offset, and are one unit: the sink rejecting any of them parks the change dead
+//!   once, as read, and drops all its outputs from the rewrite. A transaction holds at most
+//!   `max_batch` outputs (R10): the log path takes changes in order while their outputs fit, and
+//!   *K* moves past those only; the retry path leaves the first entry that does not fit, and
+//!   everything after it, due for the next tick. A change with more than `max_batch` outputs
+//!   fails (stage `compute`), handled per `on_transform_error`.
 //! - **Leased partitions** (D5). The start claims the partition ([`LogStore::claim`]) before
 //!   the session open, so a stale owner's log commits and owner-fenced parking writes (redelivery
 //!   records included) are refused in the system DB before this owner opens the sink; *W* is the
@@ -137,8 +144,9 @@ enum Settling {
     Run,
 }
 
-/// A parked entry being redelivered, with its change resolved for the sink.
-type Redelivery = (Parked, Change);
+/// A parked entry being redelivered, with its outputs (one, or more when the transform fans it
+/// out), resolved and transformed for the sink.
+type Redelivery = (Parked, Vec<Change>);
 
 /// An opened session and the sink's committed state for the partition.
 type Opened = (Box<dyn SinkSession>, Option<SinkCommit>);
@@ -673,7 +681,7 @@ impl PartitionWorker {
                 .into_iter()
                 .map(|run| {
                     run.into_iter()
-                        .map(|e| (e, resolved.next().expect("one change per entry")))
+                        .map(|e| (e, vec![resolved.next().expect("one change per entry")]))
                         .collect()
                 })
                 .collect();
@@ -690,8 +698,18 @@ impl PartitionWorker {
         loop {
             let first_offset = runs[0][0].0.log_offset;
             let ids: Vec<ParkedId> = runs.iter().flatten().map(|(e, _)| e.id).collect();
-            let changes: Vec<Change> = runs.iter().flatten().map(|(_, c)| c.clone()).collect();
-            let offsets: Vec<Offset> = runs.iter().flatten().map(|(e, _)| e.log_offset).collect();
+            let entries = ids.len();
+            // Each entry's outputs in its slot, with the entry's log offset.
+            let changes: Vec<Change> = runs
+                .iter()
+                .flatten()
+                .flat_map(|(_, outputs)| outputs.iter().cloned())
+                .collect();
+            let offsets: Vec<Offset> = runs
+                .iter()
+                .flatten()
+                .flat_map(|(e, outputs)| std::iter::repeat_n(e.log_offset, outputs.len()))
+                .collect();
             let commit = SinkCommit {
                 next: k,
                 seq: self.eos().committed.seq + 1,
@@ -707,12 +725,12 @@ impl PartitionWorker {
             match outcome {
                 TxnOutcome::Committed => {
                     self.recorder.transaction("retry", "committed");
-                    self.redelivered(&changes, commit).await?;
+                    self.redelivered(&changes, entries, commit).await?;
                     return Ok(true);
                 }
                 TxnOutcome::Retry(error) => {
                     self.recorder.transaction("retry", "retry");
-                    self.retry_failed(&changes, &error);
+                    self.retry_failed(&changes, entries, &error);
                     self.abandon(commit.seq).await?;
                     return Err(Interrupt::Transient(format!(
                         "sink transaction of a parked redelivery: {error}"
@@ -723,10 +741,15 @@ impl PartitionWorker {
                     self.abandon(commit.seq).await?;
                     rejections += 1;
                     let rejected = self.rejected_indexes(rejected, changes.len(), first_offset)?;
+                    let input_of =
+                        inputs_of(runs.iter().flatten().map(|(_, outputs)| outputs.len()));
+                    let rejected = rejected_inputs(&input_of, rejected);
                     self.record(&changes, |i| {
-                        rejected.get(&i).map_or(Outcome::Retryable, Outcome::failed)
+                        rejected
+                            .get(&input_of[i])
+                            .map_or(Outcome::Retryable, Outcome::failed)
                     });
-                    for i in 0..changes.len() {
+                    for i in 0..entries {
                         self.recorder
                             .retry(rejected.get(&i).map_or(Outcome::Retryable, Outcome::failed));
                     }
@@ -749,7 +772,7 @@ impl PartitionWorker {
                 }
                 TxnOutcome::Fenced(message) => {
                     self.record(&changes, |_| Outcome::Fatal);
-                    self.retry_outcome(changes.len(), Outcome::Fatal);
+                    self.retry_outcome(entries, Outcome::Fatal);
                     self.recorder.transaction("retry", "fenced");
                     // A fenced transaction never commits: drop this worker's record so the newer
                     // worker does not find it in its way. Best effort: it settles it otherwise.
@@ -790,21 +813,21 @@ impl PartitionWorker {
                     );
                     return match self.resolve_unknown(commit).await {
                         Ok(Some(true)) => {
-                            self.redelivered(&changes, commit).await?;
+                            self.redelivered(&changes, entries, commit).await?;
                             Ok(true)
                         }
                         Ok(Some(false)) => {
                             // Not committed: the runs are still due, retried at the next tick.
-                            self.retry_failed(&changes, &error);
+                            self.retry_failed(&changes, entries, &error);
                             self.abandon(commit.seq).await?;
                             Ok(true)
                         }
                         Ok(None) => {
-                            self.retry_failed(&changes, &error);
+                            self.retry_failed(&changes, entries, &error);
                             Ok(false)
                         }
                         Err(e) => {
-                            self.retry_failed(&changes, &error);
+                            self.retry_failed(&changes, entries, &error);
                             Err(e)
                         }
                     };
@@ -816,9 +839,10 @@ impl PartitionWorker {
     /// R4 on the retry path: run the transform on the due `runs` (`resolved`: their changes,
     /// resolved, in order) and settle, before any pending record is written, every entry it keeps
     /// from the sink: filtered and skipped entries are removed, a failed one under `dead` is
-    /// marked dead and stops its run (the rest of the run is untouched this tick). Returns the
-    /// runs left to redeliver, each entry with its transformed change, and whether any entry was
-    /// settled.
+    /// marked dead and stops its run (the rest of the run is untouched this tick). R10: the
+    /// entries to redeliver hold at most `max_batch` outputs in all; from the first entry whose
+    /// outputs do not fit, nothing more is taken this tick (it stays parked, due). Returns the
+    /// runs left to redeliver, each entry with its outputs, and whether any entry was settled.
     async fn eos_transform_retry(
         &mut self,
         runs: Vec<Vec<Parked>>,
@@ -834,6 +858,7 @@ impl PartitionWorker {
         let mut filtered = FilteredCount::default();
         let mut progressed = false;
         let mut kept_runs = Vec::new();
+        let (mut budget, mut full) = (self.config.max_batch, false);
         for run in runs {
             // Taken per run up front, so a run that stops early cannot shift the next run's.
             let run_plans: Vec<Plan> = plans.by_ref().take(run.len()).collect();
@@ -841,8 +866,13 @@ impl PartitionWorker {
             for (entry, plan) in run.into_iter().zip(run_plans) {
                 match plan {
                     Plan::Hold => break,
-                    Plan::Send => {
-                        kept.push((entry, sent.next().expect("one change per sent entry")))
+                    Plan::Send { outputs } if outputs as usize > budget => {
+                        full = true;
+                        break;
+                    }
+                    Plan::Send { outputs } => {
+                        budget -= outputs as usize;
+                        kept.push((entry, sent.by_ref().take(outputs as usize).collect()));
                     }
                     plan => {
                         progressed = true;
@@ -858,21 +888,26 @@ impl PartitionWorker {
             if !kept.is_empty() {
                 kept_runs.push(kept);
             }
+            if full {
+                break;
+            }
         }
         filtered.record(&self.recorder);
         Ok((kept_runs, progressed))
     }
 
-    /// The redelivery transaction `commit` committed: move *S*, then finish the record (deleting
-    /// its entries). *S* moves first, so a failed finish is settled as committed later.
+    /// The redelivery transaction `commit` of `entries` parked entries (their outputs:
+    /// `changes`) committed: move *S*, then finish the record (deleting its entries). *S* moves
+    /// first, so a failed finish is settled as committed later.
     async fn redelivered(
         &mut self,
         changes: &[Change],
+        entries: usize,
         commit: SinkCommit,
     ) -> Result<(), Interrupt> {
         self.eos().committed = commit;
         self.record(changes, |_| Outcome::Ok);
-        self.retry_outcome(changes.len(), Outcome::Ok);
+        self.retry_outcome(entries, Outcome::Ok);
         self.parking
             .finish_redelivery(
                 &self.config.pipeline,
@@ -902,10 +937,11 @@ impl PartitionWorker {
         Ok(())
     }
 
-    /// Record a failed redelivery write of `changes` (deliveries and retries).
-    fn retry_failed(&self, changes: &[Change], error: &SinkError) {
+    /// Record a failed redelivery write of `entries` parked entries (deliveries of their
+    /// outputs, `changes`, and one retry each).
+    fn retry_failed(&self, changes: &[Change], entries: usize, error: &SinkError) {
         self.record(changes, |_| Outcome::failed(error));
-        self.retry_outcome(changes.len(), Outcome::failed(error));
+        self.retry_outcome(entries, Outcome::failed(error));
     }
 
     fn retry_outcome(&self, n: usize, outcome: Outcome) {
@@ -914,9 +950,9 @@ impl PartitionWorker {
         }
     }
 
-    /// Mark each rejected entry (by batch index) `Dead`, one more attempt charged, and return the
-    /// runs left to redeliver: under `DeadBlocks` each key's run is cut at its rejected entry,
-    /// under `DeadSkips` only the rejected entries leave it.
+    /// Mark each rejected entry (by index among the entries of `runs`) `Dead`, one more attempt
+    /// charged, and return the runs left to redeliver: under `DeadBlocks` each key's run is cut
+    /// at its rejected entry, under `DeadSkips` only the rejected entries leave it.
     async fn mark_rejected_dead(
         &mut self,
         runs: Vec<Vec<Redelivery>>,
@@ -1095,10 +1131,23 @@ impl PartitionWorker {
             return Ok(if retried { Step::Busy } else { Step::Idle });
         };
         let end = Offset(last.offset.0 + 1);
-        let wanted = self.wanted(entries);
+        let mut deselected = Vec::new();
+        let mut wanted = self.select(entries, |offset, reason| deselected.push((offset, reason)));
 
         let blocked = self.blocked(&wanted, may_be_parked).await?;
-        let prepared = self.prepare(&wanted, &blocked, true).await?;
+        // R10: one transaction holds at most `max_batch` outputs. From the first change to send
+        // whose outputs do not fit, the batch is left to the next write, which reads it again
+        // from *K*; table and op deselections are counted only below that cut.
+        let prepared = self
+            .prepare(&wanted, &blocked, true, Some(self.config.max_batch))
+            .await?;
+        let end = wanted.get(prepared.plans.len()).map_or(end, |w| w.offset);
+        wanted.truncate(prepared.plans.len());
+        let mut filtered = FilteredCount::default();
+        for (_, reason) in deselected.into_iter().filter(|(offset, _)| *offset < end) {
+            filtered.add(reason);
+        }
+        filtered.record(&self.recorder);
         // In log order: a blocked key's change (in the store, or behind a dead change earlier in
         // the batch) is parked as read behind its head; `Failed` is parked dead as read or
         // tombstoned. Only `Send` changes (`send` holds them as read, for parking) reach the
@@ -1111,7 +1160,7 @@ impl PartitionWorker {
         let mut filtered = FilteredCount::default();
         for (w, plan) in wanted.into_iter().zip(prepared.plans) {
             match plan {
-                Plan::Send => send.push(w),
+                Plan::Send { outputs } => send.push((w, outputs)),
                 Plan::Hold => park.push(self.behind(w)),
                 Plan::Filtered(reason) => filtered.add(reason),
                 Plan::Failed(error) => {
@@ -1180,11 +1229,13 @@ impl PartitionWorker {
         self.eos_write(Vec::new(), Vec::new(), commit, from).await
     }
 
-    /// Write `changes` (resolved; `send` holds them as read, for parking) with `commit` until the
-    /// transaction commits, handling every other outcome as the protocol says.
+    /// Write `changes` (resolved and transformed; `send` holds each change as read, for parking,
+    /// with its number of outputs: its consecutive slots in `changes`) with `commit` until the
+    /// transaction commits, handling every other outcome as the protocol says. The outputs of
+    /// one change are one unit (T6): a rejection of any of them rejects the change.
     async fn eos_write(
         &mut self,
-        mut send: Vec<Wanted>,
+        mut send: Vec<(Wanted, u32)>,
         mut changes: Vec<Change>,
         commit: SinkCommit,
         from: &mut Offset,
@@ -1196,7 +1247,10 @@ impl PartitionWorker {
         loop {
             // `send` and `changes` stay aligned (a rejection splits both), so these are the log
             // offsets of `changes`.
-            let offsets: Vec<Offset> = send.iter().map(|w| w.offset).collect();
+            let offsets: Vec<Offset> = send
+                .iter()
+                .flat_map(|(w, outputs)| std::iter::repeat_n(w.offset, *outputs as usize))
+                .collect();
             let started = Instant::now();
             let outcome = self.write_txn(&changes, &offsets, commit).await?;
             self.recorder.phase("deliver", started.elapsed());
@@ -1219,8 +1273,12 @@ impl PartitionWorker {
                     self.recorder.transaction("log", "rejected");
                     rejections += 1;
                     let rejected = self.rejected_indexes(rejected, changes.len(), first_offset)?;
+                    let input_of = inputs_of(send.iter().map(|(_, outputs)| *outputs as usize));
+                    let rejected = rejected_inputs(&input_of, rejected);
                     self.record(&changes, |i| {
-                        rejected.get(&i).map_or(Outcome::Retryable, Outcome::failed)
+                        rejected
+                            .get(&input_of[i])
+                            .map_or(Outcome::Retryable, Outcome::failed)
                     });
                     if rejections >= max_rejections {
                         return Err(Interrupt::Stop(WorkerError::Fatal {
@@ -1234,7 +1292,8 @@ impl PartitionWorker {
                             ),
                         }));
                     }
-                    let (park, kept) = self.split_rejected(send, changes, rejected);
+                    let park;
+                    (park, send, changes) = self.split_rejected(send, changes, rejected);
                     if !park.is_empty() {
                         let started = Instant::now();
                         if !self.make_room(&park).await? {
@@ -1244,7 +1303,6 @@ impl PartitionWorker {
                         self.park(park).await?;
                         self.recorder.phase("park", started.elapsed());
                     }
-                    (send, changes) = kept.into_iter().unzip();
                     continue;
                 }
                 TxnOutcome::Fenced(message) => {
@@ -1357,20 +1415,23 @@ impl PartitionWorker {
         Ok(rejected.into_iter().collect())
     }
 
-    /// Split a rejected batch into the entries to park (each rejected change `Dead`, and under
-    /// `DeadBlocks` the later changes of its key behind it) and the `(send, changes)` pairs to
-    /// write again.
+    /// Split a rejected batch (`rejected`: by index in `send`) into the entries to park (each
+    /// rejected change `Dead`, once, as read, and under `DeadBlocks` the later changes of its key
+    /// behind it) and the `send` and `changes` to write again, still aligned.
     fn split_rejected(
         &self,
-        send: Vec<Wanted>,
+        send: Vec<(Wanted, u32)>,
         changes: Vec<Change>,
         mut rejected: HashMap<usize, SinkError>,
-    ) -> (Vec<NewParked>, Vec<(Wanted, Change)>) {
+    ) -> (Vec<NewParked>, Vec<(Wanted, u32)>, Vec<Change>) {
         let mut park = Vec::new();
-        let mut kept = Vec::new();
+        let (mut kept, mut kept_changes) = (Vec::new(), Vec::new());
         let mut dead_keys = HashSet::new();
-        for (i, (w, change)) in send.into_iter().zip(changes).enumerate() {
+        let mut changes = changes.into_iter();
+        for (i, (w, outputs)) in send.into_iter().enumerate() {
+            let slot = changes.by_ref().take(outputs as usize);
             if let Some(error) = rejected.remove(&i) {
+                slot.for_each(drop);
                 tracing::warn!(
                     partition = self.partition,
                     offset = w.offset.0,
@@ -1392,12 +1453,14 @@ impl PartitionWorker {
                     last_error: Some(error.message),
                 });
             } else if dead_keys.contains(&w.key) {
+                slot.for_each(drop);
                 park.push(self.behind(w));
             } else {
-                kept.push((w, change));
+                kept_changes.extend(slot);
+                kept.push((w, outputs));
             }
         }
-        (park, kept)
+        (park, kept, kept_changes)
     }
 
     /// The transaction `commit` committed: move *K*/*S* and `from` there, then commit *W*.
@@ -1417,4 +1480,29 @@ impl PartitionWorker {
         self.recorder.phase("commit", started.elapsed());
         Ok(Step::Busy)
     }
+}
+
+/// The index of each output's change, from each change's number of `outputs`, in order (a
+/// change's outputs are consecutive).
+fn inputs_of(outputs: impl Iterator<Item = usize>) -> Vec<usize> {
+    outputs
+        .enumerate()
+        .flat_map(|(input, n)| std::iter::repeat_n(input, n))
+        .collect()
+}
+
+/// T6: the rejected changes, by index, from the `rejected` outputs (`input_of`: each output's
+/// change). A rejection of any output rejects its change, with the error of its first rejected
+/// output.
+fn rejected_inputs(
+    input_of: &[usize],
+    rejected: HashMap<usize, SinkError>,
+) -> HashMap<usize, SinkError> {
+    let mut outputs: Vec<(usize, SinkError)> = rejected.into_iter().collect();
+    outputs.sort_unstable_by_key(|(output, _)| *output);
+    let mut inputs = HashMap::new();
+    for (output, error) in outputs {
+        inputs.entry(input_of[output]).or_insert(error);
+    }
+    inputs
 }

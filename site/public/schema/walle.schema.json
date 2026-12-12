@@ -493,6 +493,41 @@
       ],
       "description": "`\"h1:9092,h2:9092\"` or `[\"h1:9092\", \"h2:9092\"]`."
     },
+    "CastType": {
+      "description": "The type `cast` converts a column to.",
+      "oneOf": [
+        {
+          "const": "text",
+          "description": "The value's canonical text.",
+          "type": "string"
+        },
+        {
+          "const": "int",
+          "description": "A 64-bit integer, from a number, a numeric text, or a boolean (0 or 1).",
+          "type": "string"
+        },
+        {
+          "const": "float",
+          "description": "A 64-bit float, from a number or a numeric text.",
+          "type": "string"
+        },
+        {
+          "const": "decimal",
+          "description": "An exact decimal, from a number or a numeric text.",
+          "type": "string"
+        },
+        {
+          "const": "bool",
+          "description": "A boolean, from `true` or `false` text, or the integers 0 and 1.",
+          "type": "string"
+        },
+        {
+          "const": "json",
+          "description": "A JSON value holding the value: text becomes a JSON string, it is not parsed.",
+          "type": "string"
+        }
+      ]
+    },
     "ClusterConfig": {
       "additionalProperties": false,
       "description": "`cluster`: single or distributed mode and the lease timings.",
@@ -537,8 +572,31 @@
     },
     "ColumnRule": {
       "additionalProperties": false,
-      "description": "One rule of `pipelines[].columns`: a column projection for the tables it matches.",
+      "description": "One rule of `pipelines[].columns`: shapes and projects the columns of the tables it matches.\n\nInside one rule the steps run in this order: `compute`, then `cast`, `mask` and `hash` (all\nthree read the source column names), then `include`, `exclude` and `rename`, then the\n`compute` and `set` columns are appended to `after` (the include, exclude and rename steps\nnever touch them), and last `drop_if` and `explode`.",
       "properties": {
+        "cast": {
+          "additionalProperties": {
+            "$ref": "#/$defs/CastType"
+          },
+          "description": "Column name to the type its value is converted to. Applied to `key`, `before` and `after`.\nA value that cannot be converted fails the change as `on_transform_error` says. A null\nstays null. A column is listed in only one of `cast`, `mask` and `hash`.",
+          "type": "object"
+        },
+        "compute": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "New columns, by name, each a CEL expression. The expression reads the change as it was\nread from the source, with source column names, like `filter` and `route`; any result\ntype is allowed (a list or map becomes JSON). A computed column is appended to `after`\nonly, after the source columns, and is not renamed, included or excluded. Its name must\nnot be a column of the table.",
+          "type": "object"
+        },
+        "drop_if": {
+          "default": null,
+          "description": "A CEL expression returning a boolean; when it is true the change is filtered out. It runs\nafter the rule's other steps. Like `filter` it reads the change as read, with source\ncolumn names; the variable `out` is the change as it will be delivered (renamed, shaped,\ncomputed and static columns).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "exclude": {
           "default": [],
           "description": "These columns are dropped; not together with `include`. Key columns always stay.",
@@ -546,6 +604,28 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "explode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExplodeSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Fans the change out: one change per element of a list, each element in a new column of\n`after`. Runs after `drop_if`. A change without an `after` (a delete) is not fanned out."
+        },
+        "hash": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HashSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Replaces the values of the listed columns with a keyed hash: the lowercase hex\nHMAC-SHA256 of the value's canonical text (the raw bytes for a bytes value). The same\nvalue and key always give the same hash, so hashed columns can still be joined on. Applied\nto `key`, `before` and `after`. A null stays null. A column is listed in only one of\n`cast`, `mask` and `hash`."
         },
         "include": {
           "default": null,
@@ -558,12 +638,33 @@
             "null"
           ]
         },
+        "mask": {
+          "additionalProperties": {
+            "$ref": "#/$defs/MaskSpec"
+          },
+          "description": "Column name to how much of its text is kept; the rest becomes `****`. Applied to `key`,\n`before` and `after`. The result is always text, and a null stays null. A column is listed\nin only one of `cast`, `mask` and `hash`.",
+          "type": "object"
+        },
+        "name": {
+          "default": null,
+          "description": "The rule's name in metrics. Default: `columns[<index>]`, its position in the list.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "rename": {
           "additionalProperties": {
             "type": "string"
           },
           "default": {},
           "description": "Column name to the name it is delivered under.",
+          "type": "object"
+        },
+        "set": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "New columns with a fixed value, by name: a string, number, boolean or null. Appended to\n`after` only, after the computed columns. Use `${NAME}` to take a value from the\nenvironment. A name must not be a column of the table or computed.",
           "type": "object"
         },
         "tables": {
@@ -642,6 +743,47 @@
           "type": "string"
         }
       ]
+    },
+    "ExplodeSpec": {
+      "additionalProperties": false,
+      "description": "`explode`: the list to fan out over, and the column each element goes in.",
+      "properties": {
+        "as": {
+          "description": "The column of `after` each element is put in, appended last. Its name must not be a\ncolumn of the table, or a computed, static or renamed one.",
+          "type": "string"
+        },
+        "expr": {
+          "description": "A CEL expression returning a list, read like `drop_if` (`out` is available). Each element\nbecomes one change, in list order; an empty list filters the change out\n(`explode_empty`). Any other result fails the change as `on_transform_error` says.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "expr",
+        "as"
+      ],
+      "type": "object"
+    },
+    "HashSpec": {
+      "additionalProperties": false,
+      "description": "The columns `hash` replaces, and the key.",
+      "properties": {
+        "columns": {
+          "description": "Columns to hash.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "key": {
+          "$ref": "#/$defs/Secret",
+          "description": "The HMAC key: at least 16 bytes, normally `${NAME}` taken from the environment. It is\nnever shown: `walle describe`, the API and error messages print `<redacted>`."
+        }
+      },
+      "required": [
+        "columns",
+        "key"
+      ],
+      "type": "object"
     },
     "KafkaConfig": {
       "additionalProperties": false,
@@ -907,6 +1049,29 @@
         "retention": {
           "$ref": "#/$defs/RetentionConfig",
           "description": "How the janitor trims the log."
+        }
+      },
+      "type": "object"
+    },
+    "MaskSpec": {
+      "additionalProperties": false,
+      "description": "How much of a masked column's text stays visible.",
+      "properties": {
+        "keep_first": {
+          "default": 0,
+          "description": "Characters kept at the start.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "keep_last": {
+          "default": 0,
+          "description": "Characters kept at the end. Masking `5551234567` with `keep_last: 4` gives `****4567`.\nA text no longer than `keep_first + keep_last` becomes just `****`, so the length of a\nhidden value never shows.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "type": "object"
@@ -1655,6 +1820,10 @@
         "scram_sha_256",
         "scram_sha_512"
       ],
+      "type": "string"
+    },
+    "Secret": {
+      "description": "A secret string: its `Debug` and `Serialize` print `<redacted>`.",
       "type": "string"
     },
     "Security": {

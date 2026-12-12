@@ -980,6 +980,7 @@ mod tests {
 
     fn change(table: &str, key: i64, xid: Option<u64>, op: Op) -> Change {
         Change {
+            output_index: 0,
             source_id: SourceId::from("src"),
             namespace: "public".into(),
             table: table.into(),

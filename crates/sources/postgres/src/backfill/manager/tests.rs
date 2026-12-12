@@ -255,6 +255,7 @@ fn schema() -> ReplicatedTableSchema {
 
 fn stream_change(key: i64, xid: u32) -> Change {
     Change {
+        output_index: 0,
         source_id: SourceId::from(SOURCE),
         namespace: "public".into(),
         table: "t".into(),

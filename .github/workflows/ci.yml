@@ -233,10 +233,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install MSRV toolchain
-        run: rustup toolchain install 1.95 --profile minimal
+        run: rustup toolchain install 1.100 --profile minimal
       - uses: Swatinem/rust-cache@v2
       - name: check
-        run: cargo +1.95 check --workspace --locked
+        run: cargo +1.100 check --workspace --locked
 
   # The --ignored suite, split in two groups per Postgres version. In one job it reached 39–45 min
   # by plan 13a (the walle binary's e2e and chaos tests alone vary 9–20 min between runs). Each

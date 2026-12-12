@@ -237,7 +237,7 @@ impl Stream {
         let deadline = tokio::time::sleep(self.max_duration);
         tokio::pin!(deadline);
         let (mut sent, mut dropped) = (0usize, 0u64);
-        let close = loop {
+        let close = 'stream: loop {
             let received = tokio::select! {
                 biased;
                 () = self.shutdown.cancelled() => break Close::Shutdown,
@@ -245,12 +245,12 @@ impl Stream {
                 () = &mut deadline => break Close::MaxDuration,
                 received = self.receiver.recv() => received,
             };
-            let (event, is_change) = match received.as_deref() {
+            let (events, is_change) = match received.as_deref() {
                 // Retention trimmed `n` entries before the hub read them: shown like a lag.
                 Ok(&TailItem::Gap { dropped: n, .. }) => {
                     dropped += n;
                     (
-                        json_event("lagged", serde_json::json!({ "dropped": n })),
+                        vec![json_event("lagged", serde_json::json!({ "dropped": n }))],
                         false,
                     )
                 }
@@ -264,26 +264,38 @@ impl Stream {
                         () = &mut deadline => break Close::MaxDuration,
                         change = self.view.apply(entry) => change,
                     };
-                    let Some(change) = change else { continue };
+                    let Some(outputs) = change else { continue };
+                    // Every output of a fan-out, in order, under the entry's id.
                     let id = format!("{}-{}", entry.partition, entry.entry.offset.0);
-                    match Event::default()
-                        .event("change")
-                        .id(id)
-                        .json_data(ChangeV1::new(&change))
-                    {
-                        Ok(event) => (event, true),
-                        Err(error) => {
-                            tracing::warn!(pipeline = %self.pipeline, %error, "tail cannot encode a change");
-                            continue;
-                        }
-                    }
+                    let events = outputs
+                        .as_slice()
+                        .iter()
+                        .filter_map(|change| {
+                            match Event::default()
+                                .event("change")
+                                .id(&id)
+                                .json_data(ChangeV1::new(change))
+                            {
+                                Ok(event) => Some(event),
+                                Err(error) => {
+                                    tracing::warn!(
+                                        pipeline = %self.pipeline,
+                                        %error,
+                                        "tail cannot encode a change"
+                                    );
+                                    None
+                                }
+                            }
+                        })
+                        .collect();
+                    (events, true)
                 }
                 // `n` counts log entries of every source, before the view: an upper bound on
                 // this pipeline's changes.
                 Err(&broadcast::error::RecvError::Lagged(n)) => {
                     dropped += n;
                     (
-                        json_event("lagged", serde_json::json!({ "dropped": n })),
+                        vec![json_event("lagged", serde_json::json!({ "dropped": n }))],
                         false,
                     )
                 }
@@ -291,19 +303,21 @@ impl Stream {
                 // end the stream as at shutdown.
                 Err(broadcast::error::RecvError::Closed) => break Close::Shutdown,
             };
-            let queued = tokio::select! {
-                biased;
-                () = self.shutdown.cancelled() => Err(Close::Shutdown),
-                () = &mut deadline => Err(Close::MaxDuration),
-                queued = self.events.send(Ok(event)) => queued.map_err(|_| Close::ClientGone),
-            };
-            if let Err(close) = queued {
-                break close;
-            }
-            if is_change {
-                sent += 1;
-                if self.limit.is_some_and(|limit| sent >= limit) {
-                    break Close::Limit;
+            for event in events {
+                let queued = tokio::select! {
+                    biased;
+                    () = self.shutdown.cancelled() => Err(Close::Shutdown),
+                    () = &mut deadline => Err(Close::MaxDuration),
+                    queued = self.events.send(Ok(event)) => queued.map_err(|_| Close::ClientGone),
+                };
+                if let Err(close) = queued {
+                    break 'stream close;
+                }
+                if is_change {
+                    sent += 1;
+                    if self.limit.is_some_and(|limit| sent >= limit) {
+                        break 'stream Close::Limit;
+                    }
                 }
             }
         };

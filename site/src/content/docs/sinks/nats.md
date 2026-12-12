@@ -93,8 +93,9 @@ partition's lease before it publishes each message. Messages already in async-na
 before the loss, or resent by async-nats after a reconnect, can still be stored after the new owner has stored
 newer messages of the same keys. Such a message is a duplicate, never a loss. Consumers that need
 exact per-key order keep the highest `walle-epoch` per (`walle-pipeline`, `walle-partition`) and
-ignore a message with a lower one, or apply a change only if its `offset` is greater than the last
-one applied for its (`walle-pipeline`, source, namespace, table, key). See
+ignore a message with a lower one, or apply a change only if its `(offset, output_index)` is
+greater than the last one applied for its (`walle-pipeline`, source, namespace, table, key),
+compared lexicographically, an absent `output_index` being 0. See
 [Per-key order and stale deliveries](/walle/concepts/delivery/#per-key-order-and-stale-deliveries).
 `exactly_once` is not affected: the marker fences the old session.
 

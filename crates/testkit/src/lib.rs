@@ -75,6 +75,7 @@ use walle_core::{Change, Op, Origin, Position, Row, SourceId, Value};
 /// A minimal insert change for `source` at Postgres position `(lsn, 0)` with integer key `key`.
 pub fn change(source: &str, lsn: u64, key: i64) -> Change {
     Change {
+        output_index: 0,
         source_id: SourceId::from(source),
         namespace: "public".into(),
         table: "t".into(),

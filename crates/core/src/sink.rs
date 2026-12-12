@@ -105,6 +105,11 @@ impl DeliveryFence for crate::cluster::LeaseGuard {
 /// migration 0017). A receiver can reject a delivery whose epoch is
 /// below the highest it has seen for the (pipeline, partition), or apply a change only when its
 /// offset is above the last one applied for its (pipeline, source, namespace, table, key).
+///
+/// One input change can fan out to several output changes that share an offset. They differ in
+/// `output_index` (the payload's `output_index` and the `walle-output-index` header, present only
+/// above 0), so a fenced receiver orders by `(offset, output_index)` lexicographically, where an
+/// absent `output_index` is 0.
 #[derive(Clone, Copy)]
 pub struct Delivery<'a> {
     /// The id of the pipeline delivering.
@@ -686,6 +691,7 @@ mod tests {
 
     fn sample_change(lsn: u64) -> Change {
         Change {
+            output_index: 0,
             source_id: crate::SourceId::from("s"),
             namespace: "public".into(),
             table: "t".into(),

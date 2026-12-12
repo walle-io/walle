@@ -321,6 +321,10 @@ impl SinkFactory for KafkaSinkFactory {
                 name: "headers",
                 kind: RouteKind::Map,
             },
+            RouteField {
+                name: "key",
+                kind: RouteKind::Text,
+            },
         ]
     }
 

@@ -1,6 +1,7 @@
 //! Pipeline transforms in the worker (`at_least_once` and `at_most_once`): table/op selection,
-//! CEL filters and routes, column projection, transform errors and redelivery under a changed
-//! transform. One partition, `MemoryLog` + `MemoryParking`; the lsn of a change equals its offset.
+//! CEL filters and routes, column projection, transform errors, redelivery under a changed
+//! transform, and fan-out (`explode`) delivered as one unit per input. One partition,
+//! `MemoryLog` + `MemoryParking`; the lsn of a change equals its offset.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,13 +13,17 @@ use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogStore, Offset, WriterLease};
 use walle_core::parking::{ErrorInfo, Parked, ParkedFilter, ParkedStatus, ParkingStore, Tombstone};
+use walle_core::payload::ChangeV1;
 use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
-use walle_core::sink::{BatchOutcome, DeliveryGuarantee, Sink, SinkError};
+use walle_core::sink::{BatchOutcome, Delivery, DeliveryGuarantee, Sink, SinkError};
 use walle_core::{Change, Op, Position, RouteField, RouteKind, Row, SourceId, Value};
 use walle_telemetry::WorkerMetrics;
 use walle_telemetry::testing::{MetricsCapture, Snapshot};
 use walle_testkit::{MemoryLog, MemoryParking, MemorySchemaRegistry, change};
-use walle_transform::{ColumnRule, OnTransformError, TableSelection, Transform, TransformConfig};
+use walle_transform::{
+    ColumnRule, ExplodeSpec, HashSpec, OnTransformError, Secret, TableSelection, Transform,
+    TransformConfig,
+};
 use walle_worker::{Exhausted, FailurePolicy, RetryPolicy, Worker, WorkerConfig, WorkerError};
 
 const PIPELINE: &str = "p";
@@ -147,12 +152,14 @@ fn config(transform: Arc<Transform>) -> WorkerConfig {
 
 type FailFn = dyn Fn(&Change, usize) -> Option<SinkError> + Send + Sync;
 
-/// Records every delivered change. `fail` decides per message (given how many times that
-/// message was attempted before) whether to fail it; after a failure, later messages of the same
-/// key in the batch fail too (the sink ordering contract).
+/// Records every delivered change, and every message sent with its fencing offset. `fail` decides
+/// per message (given how many times that message, an output of a change, was attempted before)
+/// whether to fail it; after a failure, later messages of the same key in the batch fail too (the
+/// sink ordering contract).
 struct RecordingSink {
     delivered: Mutex<Vec<Change>>,
-    attempts: Mutex<BTreeMap<(i64, u64), usize>>,
+    sent: Mutex<Vec<(Change, u64)>>,
+    attempts: Mutex<BTreeMap<(i64, u64, u32), usize>>,
     calls: AtomicUsize,
     fail: Box<FailFn>,
 }
@@ -163,6 +170,7 @@ impl RecordingSink {
     ) -> Arc<Self> {
         Arc::new(Self {
             delivered: Mutex::default(),
+            sent: Mutex::default(),
             attempts: Mutex::default(),
             calls: AtomicUsize::new(0),
             fail: Box::new(fail),
@@ -196,12 +204,25 @@ impl RecordingSink {
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
+
+    /// Every message sent, delivered or not, with the fencing offset it was sent with.
+    fn sent(&self) -> Vec<(Change, u64)> {
+        self.sent.lock().unwrap().clone()
+    }
 }
 
 #[async_trait]
 impl Sink for RecordingSink {
     fn kind(&self) -> &'static str {
         "recording"
+    }
+
+    async fn deliver_fenced(&self, batch: &[Change], delivery: Delivery<'_>) -> BatchOutcome {
+        self.sent
+            .lock()
+            .unwrap()
+            .extend(batch.iter().cloned().zip(delivery.offsets.iter().copied()));
+        self.deliver(batch).await
     }
 
     async fn deliver(&self, batch: &[Change]) -> BatchOutcome {
@@ -212,7 +233,9 @@ impl Sink for RecordingSink {
             .iter()
             .map(|c| {
                 let key = key_of(c);
-                let n = attempts.entry((key, lsn_of(c))).or_default();
+                let n = attempts
+                    .entry((key, lsn_of(c), c.output_index))
+                    .or_default();
                 *n += 1;
                 if failed_keys.contains(&key) {
                     return Err(SinkError::retryable("earlier message of this key failed"));
@@ -454,6 +477,7 @@ async fn projected_change_reaches_sink_raw_change_is_parked() {
             include: None,
             exclude: vec!["secret".into()],
             rename: BTreeMap::new(),
+            ..Default::default()
         }],
         ..TransformConfig::default()
     });
@@ -508,6 +532,76 @@ async fn projected_change_reaches_sink_raw_change_is_parked() {
         .collect();
     assert_eq!(names, vec!["id", "n"]);
     assert!(all_parked(&parking).await.is_empty());
+}
+
+/// `drop_if` and an empty `explode` filter (counted by reason); one output is delivered as
+/// today; a fan-out to more than one output delivers every output, in order.
+#[tokio::test]
+async fn drop_if_explode_and_fan_out() {
+    let log = Arc::new(MemoryLog::new(1));
+    let parking = Arc::new(MemoryParking::new());
+    let registry = registry().await;
+    append(
+        log.as_ref(),
+        vec![
+            row(0, 1, Some(1)),
+            row(1, 2, Some(2)),
+            row(2, 3, Some(0)),
+            row(3, 4, Some(3)),
+        ],
+    )
+    .await;
+    let sink = RecordingSink::ok();
+    let capture = MetricsCapture::new();
+    let transform = compile(TransformConfig {
+        columns: vec![ColumnRule {
+            tables: vec!["public.t".into()],
+            drop_if: Some("out.after.n == 0".into()),
+            explode: Some(ExplodeSpec {
+                expr: "after.n == 2 ? [1, 2] : after.n == 3 ? [] : [after.n]".into(),
+                r#as: "item".into(),
+            }),
+            ..ColumnRule::default()
+        }],
+        on_transform_error: OnTransformError::Skip,
+        ..TransformConfig::default()
+    });
+    let running = spawn(worker(
+        &log,
+        &parking,
+        &registry,
+        &sink,
+        config(transform),
+        &capture,
+    ));
+    wait_committed(log.as_ref(), 4).await;
+    running.stop().await;
+
+    let delivered = sink.delivered();
+    let summary: Vec<(i64, u32, Value)> = delivered
+        .iter()
+        .map(|c| {
+            (
+                key_of(c),
+                c.output_index,
+                c.after.as_ref().unwrap().0[3].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (1, 0, Value::Int(1)),
+            (2, 0, Value::Int(1)),
+            (2, 1, Value::Int(2)),
+        ]
+    );
+    assert!(tombstones(&parking).await.is_empty());
+    assert!(all_parked(&parking).await.is_empty());
+    let snapshot = capture.collect().await;
+    assert_eq!(transform_errors(&snapshot, "compute", "skip"), None);
+    assert_eq!(filtered(&snapshot, "drop_if"), Some(1.0));
+    assert_eq!(filtered(&snapshot, "explode_empty"), Some(1.0));
 }
 
 /// key 1: n=1, (no n), n=2; key 2: n=1, n=2 — then, in a second batch, key 1 n=3.
@@ -1107,4 +1201,431 @@ async fn identity_transform_records_no_transform_phase() {
     let snapshot = capture.collect().await;
     assert!(phase_samples(&snapshot, "deliver").is_some());
     assert_eq!(phase_samples(&snapshot, "transform"), None);
+}
+
+/// Registers `public.orders (id key, items, secret)` as version 1, next to `public.t`.
+async fn orders_registry() -> Arc<MemorySchemaRegistry> {
+    let registry = registry().await;
+    let column = |name: &str, type_name: &str, key: Option<u16>| Column {
+        name: name.into(),
+        type_name: type_name.into(),
+        nullable: key.is_none(),
+        key_ordinal: key,
+        source: serde_json::Value::Null,
+    };
+    let version = registry
+        .register(NewSchema {
+            source_id: SourceId::from("s"),
+            namespace: "public".into(),
+            table: "orders".into(),
+            columns: vec![
+                column("id", "int8", Some(1)),
+                column("items", "int8[]", None),
+                column("secret", "text", None),
+            ],
+            first_position: Position::postgres(0, 0),
+        })
+        .await
+        .unwrap()
+        .version;
+    assert_eq!(version, 1);
+    registry
+}
+
+/// A `public.orders` insert of `key` whose `after.items` is `items`.
+fn order(lsn: u64, key: i64, items: &[i64]) -> Change {
+    Change {
+        table: "orders".into(),
+        after: Some(Row(vec![
+            Value::Int(key),
+            Value::Array(items.iter().map(|i| Value::Int(*i)).collect()),
+            Value::Text("s3cret".into()),
+        ])),
+        ..change("s", lsn, key)
+    }
+}
+
+/// A (3 items, key 1), B (1 item, key 2), C (2 items, key 1).
+fn fanout_log() -> Vec<Change> {
+    vec![
+        order(0, 1, &[10, 11, 12]),
+        order(1, 2, &[20]),
+        order(2, 1, &[30, 31]),
+    ]
+}
+
+/// One `public.orders` rule exploding `after.items` into `item`, on top of `rule`.
+fn explode_items(rule: ColumnRule) -> Arc<Transform> {
+    compile(TransformConfig {
+        columns: vec![ColumnRule {
+            tables: vec!["public.orders".into()],
+            explode: Some(ExplodeSpec {
+                expr: "after.items".into(),
+                r#as: "item".into(),
+            }),
+            ..rule
+        }],
+        ..TransformConfig::default()
+    })
+}
+
+/// The `item` column an exploded output carries (the last of `after`).
+fn item_of(c: &Change) -> i64 {
+    match c.after.as_ref().unwrap().0.last() {
+        Some(Value::Int(item)) => *item,
+        other => panic!("unexpected item {other:?}"),
+    }
+}
+
+/// `config` whose parked changes wait for `retry_now`.
+fn retry_by_hand(transform: Arc<Transform>) -> WorkerConfig {
+    let mut cfg = config(transform);
+    cfg.failure.retry.initial = Duration::from_secs(3600);
+    cfg.failure.retry.max = Duration::from_secs(3600);
+    cfg
+}
+
+#[tokio::test]
+async fn fanout_delivers_outputs_in_slot() {
+    let log = Arc::new(MemoryLog::new(1));
+    let parking = Arc::new(MemoryParking::new());
+    let registry = orders_registry().await;
+    append(log.as_ref(), fanout_log()).await;
+    let sink = RecordingSink::ok();
+    let capture = MetricsCapture::new();
+    let running = spawn(worker(
+        &log,
+        &parking,
+        &registry,
+        &sink,
+        config(explode_items(ColumnRule::default())),
+        &capture,
+    ));
+    wait_committed(log.as_ref(), 3).await;
+    running.stop().await;
+
+    // (key, lsn, output_index, item, fencing offset), in the order the sink saw them.
+    let sent: Vec<(i64, u64, u32, i64, u64)> = sink
+        .sent()
+        .iter()
+        .map(|(c, offset)| (key_of(c), lsn_of(c), c.output_index, item_of(c), *offset))
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (1, 0, 0, 10, 0),
+            (1, 0, 1, 11, 0),
+            (1, 0, 2, 12, 0),
+            (2, 1, 0, 20, 1),
+            (1, 2, 0, 30, 2),
+            (1, 2, 1, 31, 2),
+        ]
+    );
+    assert_eq!(sink.delivered().len(), 6);
+    assert_eq!(sink.calls(), 1);
+    assert!(all_parked(&parking).await.is_empty());
+}
+
+/// Runs the fan-out log under `transform` with A1 failing (retryable) on its first attempt, checks
+/// what is parked, redelivers, and returns the sink once nothing is parked.
+async fn park_and_redeliver_a(transform: Arc<Transform>) -> Arc<RecordingSink> {
+    let log = Arc::new(MemoryLog::new(1));
+    let parking = Arc::new(MemoryParking::new());
+    let registry = orders_registry().await;
+    append(log.as_ref(), fanout_log()).await;
+    let sink = RecordingSink::new(|c, n| {
+        (lsn_of(c) == 0 && c.output_index == 1 && n == 0).then(|| SinkError::retryable("A1 failed"))
+    });
+    let capture = MetricsCapture::new();
+    let running = spawn(worker(
+        &log,
+        &parking,
+        &registry,
+        &sink,
+        retry_by_hand(transform),
+        &capture,
+    ));
+    wait_committed(log.as_ref(), 3).await;
+
+    // A is parked once, as read, at its offset; C (same key) is held behind it; B is delivered.
+    let parked = all_parked(&parking).await;
+    let summary: Vec<(Bytes, u64, ParkedStatus, u32)> = parked
+        .iter()
+        .map(|e| (e.group_key.clone(), e.log_offset.0, e.status, e.attempts))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (order(0, 1, &[]).group_key(), 0, ParkedStatus::Retrying, 1),
+            (order(0, 1, &[]).group_key(), 2, ParkedStatus::Retrying, 0),
+        ]
+    );
+    assert_eq!(
+        parked[0].change,
+        order(0, 1, &[10, 11, 12]),
+        "parked as read"
+    );
+    assert_eq!(parked[0].last_error.as_deref(), Some("A1 failed"));
+    assert_eq!(sink.lsns_of(2), vec![1]);
+    assert!(sink.lsns_of(1).iter().all(|lsn| *lsn == 0), "C is held");
+
+    let ids: Vec<_> = parked.iter().map(|e| e.id).collect();
+    parking
+        .retry_now(PIPELINE, Some(&ids), now_micros())
+        .await
+        .unwrap();
+    wait_until("redelivered", async || {
+        all_parked(&parking).await.is_empty()
+    })
+    .await;
+    running.stop().await;
+    sink
+}
+
+#[tokio::test]
+async fn fanout_partial_failure_parks_input_once() {
+    let sink = park_and_redeliver_a(explode_items(ColumnRule::default())).await;
+
+    // A's first attempt and its redelivery: all three outputs each time, same keys and offset.
+    let a: Vec<(u32, [u8; 16], u64)> = sink
+        .sent()
+        .iter()
+        .filter(|(c, _)| lsn_of(c) == 0)
+        .map(|(c, offset)| (c.output_index, c.idempotency_key(), *offset))
+        .collect();
+    assert_eq!(a.len(), 6, "{a:?}");
+    assert_eq!(a[..3], a[3..]);
+    assert_eq!(
+        a[..3].iter().map(|(i, _, o)| (*i, *o)).collect::<Vec<_>>(),
+        vec![(0, 0), (1, 0), (2, 0)]
+    );
+    // Key 1 in order: A0 (first attempt), then A0 A1 A2 and C0 C1 at redelivery.
+    let key_1: Vec<(u64, u32)> = sink
+        .delivered()
+        .iter()
+        .filter(|c| key_of(c) == 1)
+        .map(|c| (lsn_of(c), c.output_index))
+        .collect();
+    assert_eq!(key_1, vec![(0, 0), (0, 0), (0, 1), (0, 2), (2, 0), (2, 1)]);
+}
+
+#[tokio::test]
+async fn fanout_redelivery_is_byte_identical() {
+    let mut compute = BTreeMap::new();
+    compute.insert("total".to_owned(), "size(after.items)".to_owned());
+    let sink = park_and_redeliver_a(explode_items(ColumnRule {
+        hash: Some(HashSpec {
+            columns: vec!["secret".into()],
+            key: Secret::new("a-key-of-at-least-16-bytes"),
+        }),
+        compute,
+        ..ColumnRule::default()
+    }))
+    .await;
+
+    let a: Vec<Vec<u8>> = sink
+        .sent()
+        .iter()
+        .filter(|(c, _)| lsn_of(c) == 0)
+        .map(|(c, offset)| serde_json::to_vec(&ChangeV1::with_offset(c, Some(*offset))).unwrap())
+        .collect();
+    assert_eq!(a.len(), 6);
+    assert_eq!(a[..3], a[3..], "redelivered byte for byte");
+    let first: serde_json::Value = serde_json::from_slice(&a[0]).unwrap();
+    assert_ne!(first["after"]["secret"]["v"], "s3cret", "{first}");
+    assert_eq!(first["after"]["total"]["v"], 3, "{first}");
+}
+
+/// A fanned-out parked A whose A1 fails again on redelivery is parked again with one more
+/// attempt charged; C, held behind it on the same key, stays untouched.
+#[tokio::test]
+async fn fanout_redelivery_failure_reparks_input() {
+    let log = Arc::new(MemoryLog::new(1));
+    let parking = Arc::new(MemoryParking::new());
+    let registry = orders_registry().await;
+    append(log.as_ref(), fanout_log()).await;
+    let sink = RecordingSink::new(|c, _| {
+        (lsn_of(c) == 0 && c.output_index == 1).then(|| SinkError::retryable("A1 failed"))
+    });
+    let capture = MetricsCapture::new();
+    // The redelivery is due 250ms after the first failure; the next one 500ms after that, long
+    // enough to look at the store in between.
+    let mut cfg = config(explode_items(ColumnRule::default()));
+    cfg.failure.retry.initial = Duration::from_millis(250);
+    cfg.failure.retry.max = Duration::from_secs(3600);
+    let running = spawn(worker(&log, &parking, &registry, &sink, cfg, &capture));
+    wait_committed(log.as_ref(), 3).await;
+    let before = all_parked(&parking).await;
+    assert_eq!(
+        before
+            .iter()
+            .map(|e| (e.log_offset.0, e.attempts))
+            .collect::<Vec<_>>(),
+        vec![(0, 1), (2, 0)]
+    );
+
+    wait_until("A redelivered and parked again", async || {
+        all_parked(&parking).await[0].attempts >= 2
+    })
+    .await;
+    running.stop().await;
+
+    let after = all_parked(&parking).await;
+    assert_eq!(after.len(), 2);
+    let a = &after[0];
+    assert_eq!(
+        (a.log_offset.0, a.status, a.attempts),
+        (0, ParkedStatus::Retrying, 2)
+    );
+    assert_eq!(a.last_error.as_deref(), Some("A1 failed"));
+    assert_eq!(a.change, order(0, 1, &[10, 11, 12]), "parked as read");
+    assert_eq!(after[1], before[1], "C untouched");
+    // Key 1 as sent, twice: A's three outputs then C's (C's fail behind A1, so C is neither
+    // delivered nor charged).
+    let sent: Vec<(u64, u32)> = sink
+        .sent()
+        .iter()
+        .filter(|(c, _)| key_of(c) == 1)
+        .map(|(c, _)| (lsn_of(c), c.output_index))
+        .collect();
+    let once = [(0, 0), (0, 1), (0, 2), (2, 0), (2, 1)];
+    assert_eq!(sent, [once, once].concat());
+    assert_eq!(
+        sink.delivered_keys(),
+        vec![(1, 0), (2, 1), (1, 0)],
+        "A0 at each attempt (one idempotency key), and B"
+    );
+}
+
+#[tokio::test]
+async fn fanout_at_most_once_failure_tombstones_input() {
+    let log = Arc::new(MemoryLog::new(1));
+    let parking = Arc::new(MemoryParking::new());
+    let registry = orders_registry().await;
+    append(log.as_ref(), fanout_log()).await;
+    // A2 fails; C0 and C1 (same key, later in the batch) fail behind it.
+    let sink = RecordingSink::new(|c, _| {
+        (lsn_of(c) == 0 && c.output_index == 2).then(|| SinkError::retryable("A2 failed"))
+    });
+    let capture = MetricsCapture::new();
+    let cfg = WorkerConfig {
+        delivery: DeliveryGuarantee::AtMostOnce,
+        ..config(explode_items(ColumnRule::default()))
+    };
+    let running = spawn(worker(&log, &parking, &registry, &sink, cfg, &capture));
+    wait_committed(log.as_ref(), 3).await;
+    wait_until("tombstoned", async || {
+        !tombstones(&parking).await.is_empty()
+    })
+    .await;
+    running.stop().await;
+
+    let mut stones: Vec<(u64, String)> = tombstones(&parking)
+        .await
+        .into_iter()
+        .map(|s| (s.log_offset.0, s.reason))
+        .collect();
+    stones.sort();
+    assert_eq!(
+        stones,
+        vec![
+            (0, "at_most_once_failed".to_owned()),
+            (2, "at_most_once_failed".to_owned()),
+        ],
+        "one tombstone per input"
+    );
+    assert!(all_parked(&parking).await.is_empty());
+    let snapshot = capture.collect().await;
+    assert_eq!(
+        snapshot.counter("walle.tombstones", &[P, ("reason", "at_most_once_failed")]),
+        Some(2.0)
+    );
+}
+
+#[tokio::test]
+async fn explode_empty_counts_filtered() {
+    let log = Arc::new(MemoryLog::new(1));
+    let parking = Arc::new(MemoryParking::new());
+    let registry = orders_registry().await;
+    append(log.as_ref(), vec![order(0, 1, &[]), order(1, 2, &[20])]).await;
+    let sink = RecordingSink::ok();
+    let capture = MetricsCapture::new();
+    let running = spawn(worker(
+        &log,
+        &parking,
+        &registry,
+        &sink,
+        config(explode_items(ColumnRule::default())),
+        &capture,
+    ));
+    wait_committed(log.as_ref(), 2).await;
+    running.stop().await;
+
+    assert_eq!(sink.delivered_keys(), vec![(2, 1)]);
+    assert!(all_parked(&parking).await.is_empty());
+    let snapshot = capture.collect().await;
+    assert_eq!(filtered(&snapshot, "explode_empty"), Some(1.0));
+}
+
+/// `walle.transform.duration` samples and `walle.transform.outputs` of the rule `function`.
+fn rule_metrics(snapshot: &Snapshot, function: &str) -> (Option<u64>, Option<f64>) {
+    let attributes = [P, ("function", function)];
+    (
+        snapshot.histogram_count("walle.transform.duration", &attributes),
+        snapshot.counter("walle.transform.outputs", &attributes),
+    )
+}
+
+/// Runs the fan-out log (3 inputs, 6 outputs) and three `public.t` rows under `transform`, and
+/// returns the metrics once all is committed.
+async fn run_for_rule_metrics(transform: Arc<Transform>) -> Snapshot {
+    let log = Arc::new(MemoryLog::new(1));
+    let parking = Arc::new(MemoryParking::new());
+    let registry = orders_registry().await;
+    let mut changes = fanout_log();
+    changes.extend((3..6).map(|i| row(i, 9, Some(1))));
+    append(log.as_ref(), changes).await;
+    let sink = RecordingSink::ok();
+    let capture = MetricsCapture::new();
+    let running = spawn(worker(
+        &log,
+        &parking,
+        &registry,
+        &sink,
+        config(transform),
+        &capture,
+    ));
+    wait_committed(log.as_ref(), 6).await;
+    running.stop().await;
+    capture.collect().await
+}
+
+/// Per-rule metrics on the log path: one sample per batch and the outputs the rule produced,
+/// labelled by the rule's name. A pipeline without column rules, or whose rule matches no
+/// change, records none.
+#[tokio::test]
+async fn rule_metrics_only_for_rules_that_ran() {
+    let named = ColumnRule {
+        name: Some("items".into()),
+        ..ColumnRule::default()
+    };
+    let snapshot = run_for_rule_metrics(explode_items(named)).await;
+    assert_eq!(rule_metrics(&snapshot, "items"), (Some(1), Some(6.0)));
+    assert_eq!(rule_metrics(&snapshot, "columns[0]"), (None, None));
+
+    let snapshot = run_for_rule_metrics(compile(filter("true"))).await;
+    assert!(phase_samples(&snapshot, "transform").is_some());
+    assert_eq!(rule_metrics(&snapshot, "columns[0]"), (None, None));
+
+    let unmatched = compile(TransformConfig {
+        columns: vec![ColumnRule {
+            tables: vec!["public.none".into()],
+            exclude: vec!["secret".into()],
+            ..ColumnRule::default()
+        }],
+        ..TransformConfig::default()
+    });
+    let snapshot = run_for_rule_metrics(unmatched).await;
+    assert!(phase_samples(&snapshot, "transform").is_some());
+    assert_eq!(rule_metrics(&snapshot, "columns[0]"), (None, None));
 }

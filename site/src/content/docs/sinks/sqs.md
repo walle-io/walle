@@ -110,7 +110,8 @@ before every request, and again before each in-sink retry. A request already on 
 lease was lost can still be accepted after the new owner has sent newer messages of the same
 keys. That is a duplicate, never a loss. Consumers that need exact per-key order on a standard
 queue keep the highest `walle-epoch` per (`walle-pipeline`, `walle-partition`), or apply a change
-only if its `offset` is greater than the last applied for the key. See
+only if its `(offset, output_index)` is greater than the last applied for the key, compared
+lexicographically, an absent `output_index` being 0. See
 [Per-key order and stale deliveries](/walle/concepts/delivery/#per-key-order-and-stale-deliveries).
 
 ## FIFO and standard queues

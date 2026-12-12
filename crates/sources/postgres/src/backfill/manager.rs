@@ -2311,6 +2311,7 @@ impl RangeRun {
         rows.into_iter()
             .map(|cells| {
                 let change = Change {
+                    output_index: 0,
                     source_id: self.ctx.parts.source_id.clone(),
                     namespace: b.namespace.clone(),
                     table: b.table.clone(),

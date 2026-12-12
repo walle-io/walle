@@ -6,7 +6,8 @@ use std::borrow::Cow;
 use bytes::Bytes;
 use walle_core::payload::{
     ChangeV1, HEADER_BACKFILL_ID, HEADER_IDEMPOTENCY_KEY, HEADER_OP, HEADER_ORIGIN,
-    HEADER_PAYLOAD_VERSION, HEADER_SCHEMA_VERSION, HEADER_SOURCE, HEADER_TRACEPARENT, hex,
+    HEADER_OUTPUT_INDEX, HEADER_PAYLOAD_VERSION, HEADER_SCHEMA_VERSION, HEADER_SOURCE,
+    HEADER_TRACEPARENT, hex,
 };
 use walle_core::sink::{Fencing, SinkError};
 use walle_core::template::NameTemplate;
@@ -42,7 +43,7 @@ fn text(name: &'static str, value: impl Into<Bytes>) -> (Cow<'static, str>, Byte
 
 /// Map `c` to an entry: the stream from `route.stream` or `template`, then the fields `payload`,
 /// the Kafka header set, the fencing fields (and the payload's `offset`) when `fencing` is given,
-/// `traceparent` when given, and the route's `fields`. Without `fencing` the entry has no
+/// `walle-output-index` when above 0, `traceparent` when given, and the route's `fields`. Without `fencing` the entry has no
 /// fencing fields and no `offset`.
 ///
 /// `Fatal` (for this change only): a stream key that is empty or over 1024 bytes, a route field
@@ -92,6 +93,12 @@ pub(crate) fn encode(
         for (name, value) in f.headers() {
             fields.push(text(name, value.into_bytes()));
         }
+    }
+    if c.output_index > 0 {
+        fields.push(text(
+            HEADER_OUTPUT_INDEX,
+            c.output_index.to_string().into_bytes(),
+        ));
     }
     if let Some(tp) = traceparent {
         fields.push(text(HEADER_TRACEPARENT, tp.as_bytes().to_vec()));
@@ -244,6 +251,25 @@ mod tests {
                 f(HEADER_PAYLOAD_VERSION, "1"),
             ]
         );
+
+        // A fanned-out output (index above 0) adds `walle-output-index` after the fencing fields,
+        // as Kafka does; an unfanned one adds nothing.
+        let mut c = change("main", 1, 7);
+        let fencing = Fencing {
+            pipeline: "hooks",
+            partition: 3,
+            epoch: 9,
+            offset: Some(5),
+        };
+        let plain = encode(&tpl("walle"), &c, Some(fencing), None).unwrap();
+        assert!(plain.fields.iter().all(|(k, _)| k != HEADER_OUTPUT_INDEX));
+        c.output_index = 3;
+        let e = encode(&tpl("walle"), &c, Some(fencing), None).unwrap();
+        let mut expect = plain.fields.clone();
+        expect[1] = f(HEADER_IDEMPOTENCY_KEY, &hex(&c.idempotency_key()));
+        expect.push(f(HEADER_OUTPUT_INDEX, "3"));
+        assert_eq!(e.fields[1..], expect[1..]);
+        assert_eq!(HEADER_OUTPUT_INDEX, "walle-output-index");
 
         // Fenced, then traceparent, then route fields.
         let c = routed(&[("fields", fields_route(&[("tenant", "acme")]))]);

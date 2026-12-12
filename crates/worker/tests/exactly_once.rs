@@ -25,13 +25,13 @@ use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
 use walle_core::sink::{
     DeliveryGuarantee, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
 };
-use walle_core::{Change, Position, RouteField, RouteKind, Row, SourceId, Value};
+use walle_core::{Change, Position, RouteField, RouteKind, Row, SourceId, Txn, Value};
 use walle_telemetry::WorkerMetrics;
 use walle_telemetry::testing::{MetricsCapture, Snapshot};
 use walle_testkit::{
     MemoryLog, MemoryParking, MemorySchemaRegistry, MemoryTxnSink, TxnScript, change,
 };
-use walle_transform::{ColumnRule, OnTransformError, Transform, TransformConfig};
+use walle_transform::{ColumnRule, ExplodeSpec, OnTransformError, Transform, TransformConfig};
 use walle_worker::{
     Assignment, Exhausted, FailurePolicy, RetryPolicy, Worker, WorkerConfig, WorkerError,
 };
@@ -3005,6 +3005,7 @@ async fn eos_redelivery_record_covers_only_delivered() {
             include: None,
             exclude: vec!["secret".into()],
             rename: BTreeMap::new(),
+            ..Default::default()
         }],
         ..filter("after.n > 0")
     });
@@ -3112,6 +3113,7 @@ async fn eos_projected_record_shape() {
             include: None,
             exclude: vec!["secret".into()],
             rename: BTreeMap::new(),
+            ..Default::default()
         }],
         route: [(
             "topic".to_owned(),
@@ -3781,5 +3783,590 @@ async fn eos_unidentified_position_at_walle_on_a_new_group_refuses() {
         walle(log.as_ref()).await,
         Some(Offset(2)),
         "nothing committed"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fan-out under exactly_once (T6): the outputs of one input are one unit, in its slot, and a
+// transaction holds at most `max_batch` outputs.
+
+/// Registers `public.orders (id key, items, secret)` as version 1, next to `public.t`.
+async fn orders_registry() -> Arc<MemorySchemaRegistry> {
+    let registry = registry().await;
+    let column = |name: &str, type_name: &str, key: Option<u16>| Column {
+        name: name.into(),
+        type_name: type_name.into(),
+        nullable: key.is_none(),
+        key_ordinal: key,
+        source: serde_json::Value::Null,
+    };
+    let version = registry
+        .register(NewSchema {
+            source_id: SourceId::from("s"),
+            namespace: "public".into(),
+            table: "orders".into(),
+            columns: vec![
+                column("id", "int8", Some(1)),
+                column("items", "int8[]", None),
+                column("secret", "text", None),
+            ],
+            first_position: Position::postgres(0, 0),
+        })
+        .await
+        .unwrap()
+        .version;
+    assert_eq!(version, 1);
+    registry
+}
+
+/// A `public.orders` insert of `key` whose `after.items` is `items`.
+fn order(lsn: u64, key: i64, items: &[i64]) -> Change {
+    Change {
+        table: "orders".into(),
+        after: Some(Row(vec![
+            Value::Int(key),
+            Value::Array(items.iter().map(|i| Value::Int(*i)).collect()),
+            Value::Text("s3cret".into()),
+        ])),
+        ..change("s", lsn, key)
+    }
+}
+
+/// `config()` exploding `after.items` of `public.orders` into `item`, with `max_batch`.
+fn exploding(max_batch: usize) -> WorkerConfig {
+    let transform = compile(TransformConfig {
+        columns: vec![ColumnRule {
+            tables: vec!["public.orders".into()],
+            explode: Some(ExplodeSpec {
+                expr: "after.items".into(),
+                r#as: "item".into(),
+            }),
+            ..ColumnRule::default()
+        }],
+        ..TransformConfig::default()
+    });
+    WorkerConfig {
+        max_batch,
+        ..transformed(transform)
+    }
+}
+
+/// An exactly_once worker with `orders_registry()`'s schemas and metrics into `capture`.
+async fn fanout_worker(
+    log: Arc<dyn LogStore>,
+    parking: Arc<dyn ParkingStore>,
+    sink: Arc<dyn TransactionalSink>,
+    config: WorkerConfig,
+    capture: &MetricsCapture,
+) -> Worker {
+    Worker::exactly_once(log, parking, orders_registry().await, sink, config)
+        .with_metrics(WorkerMetrics::new(&capture.meter()))
+}
+
+/// The `item` column an exploded output carries (the last of `after`).
+fn item_of(c: &Change) -> i64 {
+    match c.after.as_ref().unwrap().0.last() {
+        Some(Value::Int(item)) => *item,
+        other => panic!("unexpected item {other:?}"),
+    }
+}
+
+/// `(lsn, output_index, item)` of each change.
+fn slots(changes: &[Change]) -> Vec<Slot> {
+    changes
+        .iter()
+        .map(|c| (lsn_of(c), c.output_index, item_of(c)))
+        .collect()
+}
+
+/// `(lsn, output_index, item)` of one output.
+type Slot = (u64, u32, i64);
+
+/// One `write_fenced` call: its commit's `next` and `seq`, the slots it carried and the fencing
+/// offset of each.
+type Written = (u64, u64, Vec<Slot>, Vec<u64>);
+
+/// Every `write_fenced` call, in order.
+fn txns(sink: &MemoryTxnSink) -> Vec<Written> {
+    sink.deliveries()
+        .into_iter()
+        .map(|(commit, d)| (commit.next.0, commit.seq, slots(&d.changes), d.offsets))
+        .collect()
+}
+
+/// Review focus 1: the sink rejects A1 of A0 A1 A2 B0. A is parked dead once, as read (R2), and
+/// the rewrite carries B0 alone: no sibling of A reaches the sink.
+#[tokio::test]
+async fn eos_rejected_output_rejects_siblings() {
+    let log = Arc::new(MemoryLog::new(1));
+    append(
+        log.as_ref(),
+        vec![order(0, 1, &[10, 11, 12]), order(1, 2, &[20])],
+    )
+    .await;
+    let parking = Arc::new(MemoryParking::new());
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.reject_if(|c| lsn_of(c) == 0 && c.output_index == 1);
+    let capture = MetricsCapture::new();
+    let mut cfg = exploding(WorkerConfig::DEFAULT_MAX_BATCH);
+    cfg.failure.exhausted = Exhausted::Block;
+    let (shutdown, handle) =
+        spawn(fanout_worker(log.clone(), parking.clone(), sink.clone(), cfg, &capture).await);
+    wait_committed(log.as_ref(), &sink, 2).await;
+    stop(shutdown, handle).await;
+
+    let a = order(0, 1, &[]).group_key();
+    assert_eq!(parked(&parking).await, vec![(a, 0, ParkedStatus::Dead)]);
+    let entry = &all_parked(&parking).await[0];
+    assert_eq!(entry.attempts, 1);
+    assert_eq!(entry.last_error.as_deref(), Some("rejected by the sink"));
+    assert_eq!(entry.change, order(0, 1, &[10, 11, 12]), "parked as read");
+    let log_id = identity_of(log.as_ref()).await;
+    assert_eq!(
+        txns(&sink),
+        vec![
+            (
+                2,
+                1,
+                vec![(0, 0, 10), (0, 1, 11), (0, 2, 12), (1, 0, 20)],
+                vec![0, 0, 0, 1]
+            ),
+            (2, 1, vec![(1, 0, 20)], vec![1]),
+        ]
+    );
+    assert_eq!(slots(&sink.visible(0)), vec![(1, 0, 20)]);
+    assert_eq!(sink.committed(0), Some(commit_in(log_id, 2, 1)));
+    let snapshot = capture.collect().await;
+    assert_eq!(
+        snapshot.counter(
+            "walle.parked",
+            &[("pipeline", PIPELINE), ("status", "dead")]
+        ),
+        Some(1.0)
+    );
+}
+
+/// A0 A1 A2 B0 commit in one transaction whose offset is past B; a restart redelivers nothing.
+#[tokio::test]
+async fn eos_fanout_commit_offset_past_input() {
+    let log = Arc::new(MemoryLog::new(1));
+    append(
+        log.as_ref(),
+        vec![order(0, 1, &[10, 11, 12]), order(1, 2, &[20])],
+    )
+    .await;
+    let parking = Arc::new(MemoryParking::new());
+    let sink = Arc::new(MemoryTxnSink::new());
+    let capture = MetricsCapture::new();
+    let cfg = || exploding(WorkerConfig::DEFAULT_MAX_BATCH);
+    let (shutdown, handle) =
+        spawn(fanout_worker(log.clone(), parking.clone(), sink.clone(), cfg(), &capture).await);
+    wait_committed(log.as_ref(), &sink, 2).await;
+    stop(shutdown, handle).await;
+    let log_id = identity_of(log.as_ref()).await;
+    assert_eq!(sink.committed(0), Some(commit_in(log_id, 2, 1)));
+    assert_eq!(
+        txns(&sink),
+        vec![(
+            2,
+            1,
+            vec![(0, 0, 10), (0, 1, 11), (0, 2, 12), (1, 0, 20)],
+            vec![0, 0, 0, 1]
+        )]
+    );
+
+    let (shutdown, handle) =
+        spawn(fanout_worker(log.clone(), parking.clone(), sink.clone(), cfg(), &capture).await);
+    wait_until("the restart opened", Duration::from_secs(2), async || {
+        sink.opens(0) == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stop(shutdown, handle).await;
+    assert_eq!(txns(&sink).len(), 1, "nothing redelivered");
+    assert_eq!(sink.visible(0).len(), 4);
+    assert_eq!(sink.committed(0), Some(commit_in(log_id, 2, 1)));
+    assert!(all_parked(&parking).await.is_empty());
+}
+
+/// A parked A redelivered on the retry path is written as A0 A1 A2 in one transaction that moves
+/// *S* only.
+#[tokio::test]
+async fn eos_retry_path_fanout() {
+    let log = Arc::new(MemoryLog::new(1));
+    append(log.as_ref(), vec![order(0, 1, &[10, 11, 12])]).await;
+    walle_commit(log.as_ref(), 1).await;
+    let parking = Arc::new(MemoryParking::new());
+    park_due_change(&parking, order(0, 1, &[10, 11, 12]), 1).await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.set_committed(0, Some(commit(1, 0)));
+    let capture = MetricsCapture::new();
+    let (shutdown, handle) = spawn(
+        fanout_worker(
+            log.clone(),
+            parking.clone(),
+            sink.clone(),
+            exploding(WorkerConfig::DEFAULT_MAX_BATCH),
+            &capture,
+        )
+        .await,
+    );
+    wait_drained(&parking).await;
+    stop(shutdown, handle).await;
+
+    assert_eq!(
+        txns(&sink),
+        vec![(
+            1,
+            1,
+            vec![(0, 0, 10), (0, 1, 11), (0, 2, 12)],
+            vec![0, 0, 0]
+        )]
+    );
+    assert_eq!(slots(&sink.visible(0)).len(), 3);
+    let snapshot = capture.collect().await;
+    assert_eq!(
+        snapshot.counter(
+            "walle.retries",
+            &[("pipeline", PIPELINE), ("outcome", "ok")]
+        ),
+        Some(1.0),
+        "one retry per parked input"
+    );
+}
+
+/// R10: a transaction carries at most `max_batch` outputs. Inputs are taken in order while their
+/// outputs fit; *K* moves past those only, and the rest goes in the next transaction.
+#[tokio::test]
+async fn eos_fanout_transaction_capped_at_max_batch() {
+    let log = Arc::new(MemoryLog::new(1));
+    // With a commit timestamp, so read and delivery latencies are sampled.
+    let timed = |c: Change| Change {
+        txn: Some(Txn {
+            id: 1,
+            commit_ts: 1,
+            seq: 0,
+            last: true,
+        }),
+        ..c
+    };
+    append(
+        log.as_ref(),
+        vec![
+            timed(order(0, 1, &[10, 11, 12])),
+            timed(order(1, 2, &[20, 21])),
+            timed(order(2, 3, &[30])),
+        ],
+    )
+    .await;
+    let parking = Arc::new(MemoryParking::new());
+    let sink = Arc::new(MemoryTxnSink::new());
+    let capture = MetricsCapture::new();
+    let (shutdown, handle) = spawn(
+        fanout_worker(
+            log.clone(),
+            parking.clone(),
+            sink.clone(),
+            exploding(4),
+            &capture,
+        )
+        .await,
+    );
+    wait_committed(log.as_ref(), &sink, 3).await;
+    stop(shutdown, handle).await;
+
+    assert_eq!(
+        txns(&sink),
+        vec![
+            (
+                1,
+                1,
+                vec![(0, 0, 10), (0, 1, 11), (0, 2, 12)],
+                vec![0, 0, 0]
+            ),
+            (
+                3,
+                2,
+                vec![(1, 0, 20), (1, 1, 21), (2, 0, 30)],
+                vec![1, 1, 2]
+            ),
+        ]
+    );
+    let snapshot = capture.collect().await;
+    assert_eq!(
+        snapshot.histogram_count("walle.worker.read.latency", &[("pipeline", PIPELINE)]),
+        Some(3),
+        "each input read once, its tail not again"
+    );
+    let sink_attrs = [("pipeline", PIPELINE), ("sink", "memory_txn")];
+    assert_eq!(
+        snapshot.histogram_count("walle.delivery.latency", &sink_attrs),
+        Some(3),
+        "one delivery latency per input"
+    );
+    assert_eq!(
+        snapshot.counter(
+            "walle.deliveries",
+            &[
+                ("pipeline", PIPELINE),
+                ("sink", "memory_txn"),
+                ("outcome", "ok")
+            ]
+        ),
+        Some(6.0),
+        "deliveries count messages"
+    );
+}
+
+/// R10: an input whose own outputs exceed `max_batch` fails (stage `compute`) and is handled per
+/// `on_transform_error`; the rest of the batch is delivered.
+#[tokio::test]
+async fn eos_fanout_over_max_batch_fails() {
+    let log = Arc::new(MemoryLog::new(1));
+    append(
+        log.as_ref(),
+        vec![order(0, 1, &[10, 11, 12]), order(1, 2, &[20])],
+    )
+    .await;
+    let parking = Arc::new(MemoryParking::new());
+    let sink = Arc::new(MemoryTxnSink::new());
+    let capture = MetricsCapture::new();
+    let (shutdown, handle) = spawn(
+        fanout_worker(
+            log.clone(),
+            parking.clone(),
+            sink.clone(),
+            exploding(2),
+            &capture,
+        )
+        .await,
+    );
+    wait_committed(log.as_ref(), &sink, 2).await;
+    stop(shutdown, handle).await;
+
+    let a = order(0, 1, &[]).group_key();
+    assert_eq!(parked(&parking).await, vec![(a, 0, ParkedStatus::Dead)]);
+    let entry = &all_parked(&parking).await[0];
+    assert_eq!(
+        entry.last_error.as_deref(),
+        Some("compute: fan-out of 3 outputs exceeds max_batch 2")
+    );
+    assert_eq!(entry.error_info, ErrorInfo::transform());
+    assert_eq!(slots(&sink.visible(0)), vec![(1, 0, 20)]);
+    let snapshot = capture.collect().await;
+    assert_eq!(transform_errors(&snapshot, "compute", "dead"), Some(1.0));
+}
+
+/// R10 on the retry path: due A (3 outputs) and B (2 outputs) under `max_batch: 4` are
+/// redelivered in two transactions, A then B.
+#[tokio::test]
+async fn eos_retry_path_fanout_capped_at_max_batch() {
+    let log = Arc::new(MemoryLog::new(1));
+    let changes = vec![order(0, 1, &[10, 11, 12]), order(1, 2, &[20, 21])];
+    append(log.as_ref(), changes.clone()).await;
+    walle_commit(log.as_ref(), 2).await;
+    let parking = Arc::new(MemoryParking::new());
+    for c in changes {
+        park_due_change(&parking, c, 1).await;
+    }
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.set_committed(0, Some(commit(2, 0)));
+    let capture = MetricsCapture::new();
+    let (shutdown, handle) = spawn(
+        fanout_worker(
+            log.clone(),
+            parking.clone(),
+            sink.clone(),
+            exploding(4),
+            &capture,
+        )
+        .await,
+    );
+    wait_drained(&parking).await;
+    stop(shutdown, handle).await;
+
+    assert_eq!(
+        txns(&sink),
+        vec![
+            (
+                2,
+                1,
+                vec![(0, 0, 10), (0, 1, 11), (0, 2, 12)],
+                vec![0, 0, 0]
+            ),
+            (2, 2, vec![(1, 0, 20), (1, 1, 21)], vec![1, 1]),
+        ]
+    );
+}
+
+/// `walle.transform.outputs` of the exploding rule (`columns[0]`).
+fn rule_outputs(snapshot: &Snapshot) -> Option<f64> {
+    snapshot.counter(
+        "walle.transform.outputs",
+        &[("pipeline", PIPELINE), ("function", "columns[0]")],
+    )
+}
+
+/// R10 transforms lazily: each write transforms its inputs in order and stops at the first whose
+/// outputs do not fit, so the tail past the cut is not transformed until the write that takes it.
+/// Four inputs of 3 outputs under `max_batch: 4` take four writes, each transforming its input
+/// and, at most, the next one (the cut): 7 inputs transformed, 21 outputs, never the whole tail
+/// (eagerly, 4 + 3 + 2 + 1 inputs: 30 outputs).
+#[tokio::test]
+async fn eos_fanout_transform_stops_at_the_cut() {
+    let log = Arc::new(MemoryLog::new(1));
+    append(
+        log.as_ref(),
+        (0..4)
+            .map(|i| order(i, i as i64 + 1, &[10, 11, 12]))
+            .collect(),
+    )
+    .await;
+    let parking = Arc::new(MemoryParking::new());
+    let sink = Arc::new(MemoryTxnSink::new());
+    let capture = MetricsCapture::new();
+    let (shutdown, handle) = spawn(
+        fanout_worker(
+            log.clone(),
+            parking.clone(),
+            sink.clone(),
+            exploding(4),
+            &capture,
+        )
+        .await,
+    );
+    wait_committed(log.as_ref(), &sink, 4).await;
+    stop(shutdown, handle).await;
+
+    let written: Vec<(u64, usize)> = txns(&sink)
+        .into_iter()
+        .map(|(next, _, slots, _)| (next, slots.len()))
+        .collect();
+    assert_eq!(written, vec![(1, 3), (2, 3), (3, 3), (4, 3)]);
+    let snapshot = capture.collect().await;
+    assert_eq!(rule_outputs(&snapshot), Some(21.0));
+    assert_eq!(
+        snapshot.histogram_count(
+            "walle.transform.duration",
+            &[("pipeline", PIPELINE), ("function", "columns[0]")]
+        ),
+        Some(4),
+        "one sample per batch"
+    );
+}
+
+/// A (key 1, 3 outputs), B (key 2), then A' (key 1) in one batch; the sink rejects A1.
+async fn rejected_fanout(exhausted: Exhausted) -> (Arc<MemoryParking>, Arc<MemoryTxnSink>) {
+    let log = Arc::new(MemoryLog::new(1));
+    append(
+        log.as_ref(),
+        vec![
+            order(0, 1, &[10, 11, 12]),
+            order(1, 2, &[20]),
+            order(2, 1, &[30]),
+        ],
+    )
+    .await;
+    let parking = Arc::new(MemoryParking::new());
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.reject_if(|c| lsn_of(c) == 0 && c.output_index == 1);
+    let capture = MetricsCapture::new();
+    let mut cfg = exploding(WorkerConfig::DEFAULT_MAX_BATCH);
+    cfg.failure.exhausted = exhausted;
+    let (shutdown, handle) =
+        spawn(fanout_worker(log.clone(), parking.clone(), sink.clone(), cfg, &capture).await);
+    wait_committed(log.as_ref(), &sink, 3).await;
+    stop(shutdown, handle).await;
+    let entry = &all_parked(&parking).await[0];
+    assert_eq!(entry.log_offset, Offset(0));
+    assert_eq!(entry.status, ParkedStatus::Dead);
+    assert_eq!(entry.attempts, 1, "A is marked dead once");
+    assert_eq!(entry.change, order(0, 1, &[10, 11, 12]), "parked as read");
+    (parking, sink)
+}
+
+/// Under `exhausted: skip` a later change of A's key in the same batch is delivered.
+#[tokio::test]
+async fn eos_rejected_fanout_dead_skips() {
+    let (parking, sink) = rejected_fanout(Exhausted::Skip).await;
+    let a = order(0, 1, &[]).group_key();
+    assert_eq!(parked(&parking).await, vec![(a, 0, ParkedStatus::Dead)]);
+    assert_eq!(slots(&sink.visible(0)), vec![(1, 0, 20), (2, 0, 30)]);
+}
+
+/// Under `exhausted: block` a later change of A's key is parked behind A, not delivered.
+#[tokio::test]
+async fn eos_rejected_fanout_blocks_follower() {
+    let (parking, sink) = rejected_fanout(Exhausted::Block).await;
+    let a = order(0, 1, &[]).group_key();
+    assert_eq!(
+        parked(&parking).await,
+        vec![
+            (a.clone(), 0, ParkedStatus::Dead),
+            (a, 2, ParkedStatus::Retrying),
+        ]
+    );
+    assert_eq!(slots(&sink.visible(0)), vec![(1, 0, 20)]);
+}
+
+/// A parked, fanned-out A redelivered on the retry path, with A2 rejected: A is marked dead once,
+/// `walle.retries` counts one entry, and no output of A is committed.
+#[tokio::test]
+async fn eos_retry_path_fanout_rejected() {
+    let log = Arc::new(MemoryLog::new(1));
+    append(log.as_ref(), vec![order(0, 1, &[10, 11, 12])]).await;
+    walle_commit(log.as_ref(), 1).await;
+    let parking = Arc::new(MemoryParking::new());
+    park_due_change(&parking, order(0, 1, &[10, 11, 12]), 1).await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.set_committed(0, Some(commit(1, 0)));
+    sink.reject_if(|c| lsn_of(c) == 0 && c.output_index == 2);
+    let capture = MetricsCapture::new();
+    let (shutdown, handle) = spawn(
+        fanout_worker(
+            log.clone(),
+            parking.clone(),
+            sink.clone(),
+            exploding(WorkerConfig::DEFAULT_MAX_BATCH),
+            &capture,
+        )
+        .await,
+    );
+    wait_until("A marked dead", Duration::from_secs(3), async || {
+        all_parked(&parking)
+            .await
+            .first()
+            .is_some_and(|e| e.status == ParkedStatus::Dead)
+            && pending(&parking).await.is_none()
+    })
+    .await;
+    stop(shutdown, handle).await;
+
+    let a = order(0, 1, &[]).group_key();
+    assert_eq!(parked(&parking).await, vec![(a, 0, ParkedStatus::Dead)]);
+    let entry = &all_parked(&parking).await[0];
+    assert_eq!(entry.attempts, 2, "one attempt charged");
+    assert_eq!(entry.last_error.as_deref(), Some("rejected by the sink"));
+    let written = txns(&sink);
+    assert_eq!(
+        written[0].2,
+        vec![(0, 0, 10), (0, 1, 11), (0, 2, 12)],
+        "A's outputs in one transaction"
+    );
+    assert!(sink.visible(0).is_empty(), "no output of A committed");
+    let snapshot = capture.collect().await;
+    let retries = |outcome| {
+        snapshot.counter(
+            "walle.retries",
+            &[("pipeline", PIPELINE), ("outcome", outcome)],
+        )
+    };
+    assert_eq!(retries("fatal"), Some(1.0), "one retry per parked input");
+    assert_eq!(retries("ok"), None);
+    assert_eq!(retries("retryable"), None);
+    assert_eq!(
+        rule_outputs(&snapshot),
+        Some(3.0),
+        "retry path records rules"
     );
 }

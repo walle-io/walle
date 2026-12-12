@@ -8,7 +8,8 @@ over and workers scale out (see [Scaling out](https://walle-io.github.io/walle/c
 
 walle streams every change of a Postgres publication into a durable log in its system DB, then
 delivers it to stdout, a webhook, Kafka or NATS JetStream, with per-key order,
-retries, a dead-letter queue, backfills, a management API and a web UI. The system DB is a
+retries, a dead-letter queue, backfills, a management API and a web UI. Built-in transforms
+(computed columns, cast, mask, hash, drop and fan out) reshape changes on the way. The system DB is a
 Postgres database, or in single-container mode one local SQLite file, so walle can run as one
 container next to your source with no database of its own.
 

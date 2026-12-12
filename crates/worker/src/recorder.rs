@@ -70,9 +70,14 @@ const PHASES: [&str; 10] = [
 ];
 
 /// The `reason` attribute of `walle.filtered`, in [`FilterReason`] order.
-const FILTER_REASONS: [FilterReason; 3] =
-    [FilterReason::Table, FilterReason::Op, FilterReason::Filter];
-const STAGES: [Stage; 3] = [Stage::Filter, Stage::Route, Stage::Columns];
+const FILTER_REASONS: [FilterReason; 5] = [
+    FilterReason::Table,
+    FilterReason::Op,
+    FilterReason::Filter,
+    FilterReason::DropIf,
+    FilterReason::ExplodeEmpty,
+];
+const STAGES: [Stage; 4] = [Stage::Filter, Stage::Route, Stage::Columns, Stage::Compute];
 const TRANSFORM_ACTIONS: [OnTransformError; 2] = [OnTransformError::Dead, OnTransformError::Skip];
 
 /// The `path` and `outcome` attributes of `walle.transactions`.
@@ -92,8 +97,8 @@ pub(crate) struct Recorder {
     retries: [[KeyValue; 2]; 3],
     parked: [[KeyValue; 2]; 2],
     tombstones: [[KeyValue; 2]; 5],
-    filtered: [[KeyValue; 2]; 3],
-    transform_errors: [[[KeyValue; 3]; 2]; 3],
+    filtered: [[KeyValue; 2]; FILTER_REASONS.len()],
+    transform_errors: [[[KeyValue; 3]; 2]; 4],
     discarded: [[KeyValue; 2]; 3],
 }
 
@@ -145,10 +150,10 @@ impl Recorder {
     }
 
     /// Time since each change's source commit, for changes that carry a timestamp.
-    fn latencies<'a>(changes: &'a [Change]) -> impl Iterator<Item = f64> + 'a {
+    fn latencies<'a>(changes: impl IntoIterator<Item = &'a Change>) -> impl Iterator<Item = f64> {
         let now = unix_micros();
         changes
-            .iter()
+            .into_iter()
             .filter_map(|c| c.txn.as_ref())
             .map(move |txn| now.saturating_sub(txn.commit_ts) as f64 / 1e6)
     }
@@ -162,9 +167,10 @@ impl Recorder {
         }
     }
 
-    /// `changes` were read from the log and resolved.
+    /// `changes` were read from the log and resolved: one sample per change read, so a
+    /// fanned-out change's later outputs (`output_index` above 0) add none.
     pub(crate) fn read(&self, changes: &[Change]) {
-        for latency in Self::latencies(changes) {
+        for latency in Self::latencies(changes.iter().filter(|c| c.output_index == 0)) {
             self.metrics.read_latency.record(latency, &self.pipeline);
         }
     }
@@ -174,8 +180,9 @@ impl Recorder {
         self.metrics.delivery_duration.record(seconds, &self.sink);
     }
 
-    /// The outcome of each of `changes` (`None`: never sent, not a delivery). Acknowledged
-    /// changes also record their delivery latency.
+    /// The outcome of each of `changes` (`None`: never sent, not a delivery), counted per
+    /// message. Acknowledged changes also record their delivery latency, once per change read
+    /// (as [`Self::read`]): a fanned-out change's later outputs (`output_index` above 0) add none.
     pub(crate) fn deliveries(
         &self,
         changes: &[Change],
@@ -186,7 +193,7 @@ impl Recorder {
         for (change, outcome) in changes.iter().zip(outcomes) {
             let Some(outcome) = outcome else { continue };
             counts[outcome as usize] += 1;
-            if let (Outcome::Ok, Some(txn)) = (outcome, &change.txn) {
+            if let (Outcome::Ok, Some(txn), 0) = (outcome, &change.txn, change.output_index) {
                 let latency = now.saturating_sub(txn.commit_ts) as f64 / 1e6;
                 self.metrics.delivery_latency.record(latency, &self.sink);
             }
@@ -249,6 +256,23 @@ impl Recorder {
             .add(1, &self.transform_errors[stage as usize][action as usize]);
     }
 
+    /// The column rule labelled `function` spent `elapsed` in one batch and produced `outputs`:
+    /// one `walle.transform.duration` sample (none for an untimed, projection-only rule), and
+    /// `outputs` added to `walle.transform.outputs`.
+    /// Called once per rule per batch, so the attributes are built here.
+    pub(crate) fn transform_rule(&self, function: &str, elapsed: Option<Duration>, outputs: u64) {
+        let attributes = [
+            self.pipeline[0].clone(),
+            KeyValue::new("function", function.to_owned()),
+        ];
+        if let Some(elapsed) = elapsed {
+            self.metrics
+                .transform_duration
+                .record(elapsed.as_secs_f64(), &attributes);
+        }
+        self.metrics.transform_outputs.add(outputs, &attributes);
+    }
+
     /// Exhaustive, so a new limit cannot be added without a slot in [`LIMITS`].
     const fn limit_index(limit: LimitKind) -> usize {
         match limit {
@@ -302,8 +326,16 @@ mod tests {
         recorder.filtered(FilterReason::Op, 1);
         recorder.filtered(FilterReason::Filter, 2);
         recorder.filtered(FilterReason::Filter, 0);
+        recorder.filtered(FilterReason::DropIf, 4);
+        recorder.filtered(FilterReason::ExplodeEmpty, 5);
         let snapshot = capture.collect().await;
-        for (reason, n) in [("table", 3.0), ("op", 1.0), ("filter", 2.0)] {
+        for (reason, n) in [
+            ("table", 3.0),
+            ("op", 1.0),
+            ("filter", 2.0),
+            ("drop_if", 4.0),
+            ("explode_empty", 5.0),
+        ] {
             assert_eq!(
                 snapshot.counter("walle.filtered", &[("pipeline", "p"), ("reason", reason)]),
                 Some(n)
@@ -319,11 +351,13 @@ mod tests {
         recorder.transform_error(Stage::Route, OnTransformError::Skip);
         recorder.transform_error(Stage::Route, OnTransformError::Skip);
         recorder.transform_error(Stage::Columns, OnTransformError::Dead);
+        recorder.transform_error(Stage::Compute, OnTransformError::Skip);
         let snapshot = capture.collect().await;
         for (stage, action, n) in [
             ("filter", "dead", 1.0),
             ("route", "skip", 2.0),
             ("columns", "dead", 1.0),
+            ("compute", "skip", 1.0),
         ] {
             assert_eq!(
                 snapshot.counter(
@@ -333,6 +367,39 @@ mod tests {
                 Some(n)
             );
         }
+    }
+
+    /// A fanned-out change samples its delivery latency once (as `read` samples it once), while
+    /// `walle.deliveries` counts every message.
+    #[tokio::test]
+    async fn delivery_latency_once_per_change() {
+        let capture = MetricsCapture::new();
+        let recorder = recorder(&capture);
+        let output = |index: u32| Change {
+            txn: Some(walle_core::Txn {
+                id: 1,
+                commit_ts: 1,
+                seq: 0,
+                last: true,
+            }),
+            output_index: index,
+            ..walle_testkit::change("s", 0, 1)
+        };
+        let outputs = [output(0), output(1), output(2)];
+        recorder.deliveries(&outputs, std::iter::repeat_n(Some(Outcome::Ok), 3));
+        let snapshot = capture.collect().await;
+        let sink = [("pipeline", "p"), ("sink", "s")];
+        assert_eq!(
+            snapshot.histogram_count("walle.delivery.latency", &sink),
+            Some(1)
+        );
+        assert_eq!(
+            snapshot.counter(
+                "walle.deliveries",
+                &[("pipeline", "p"), ("sink", "s"), ("outcome", "ok")]
+            ),
+            Some(3.0)
+        );
     }
 
     #[tokio::test]
@@ -355,6 +422,86 @@ mod tests {
                 &[("pipeline", "p"), ("phase", "transform")]
             ),
             Some(1)
+        );
+    }
+
+    /// Per-rule metrics, from a runner's stats: one histogram sample per rule per batch, and the
+    /// outputs summed; an unnamed rule is labelled by its index.
+    #[tokio::test]
+    async fn transform_rule_metrics() {
+        use std::sync::Arc;
+        use walle_core::schema::{Column, TableSchema};
+        use walle_transform::{ColumnRule, ExplodeSpec, Transform, TransformConfig};
+
+        let capture = MetricsCapture::new();
+        let recorder = recorder(&capture);
+        let rule = |table: &str| ColumnRule {
+            tables: vec![format!("public.{table}")],
+            explode: Some(ExplodeSpec {
+                expr: "[1, 2]".into(),
+                r#as: "n".into(),
+            }),
+            ..ColumnRule::default()
+        };
+        let config = TransformConfig {
+            columns: vec![
+                ColumnRule {
+                    name: Some("pii".into()),
+                    ..rule("t")
+                },
+                rule("u"),
+            ],
+            ..TransformConfig::default()
+        };
+        let transform = Arc::new(Transform::compile(&config, &[]).unwrap());
+        let mut runner = transform.runner();
+        let change = |table: &str| {
+            let schema = TableSchema {
+                source_id: "s".into(),
+                namespace: "public".into(),
+                table: table.into(),
+                version: 1,
+                columns: vec![Column {
+                    name: "id".into(),
+                    type_name: "int8".into(),
+                    nullable: false,
+                    key_ordinal: Some(1),
+                    source: serde_json::Value::Null,
+                }],
+                first_position: walle_core::Position::postgres(0, 0),
+                last_position: walle_core::Position::postgres(0, 0),
+            };
+            Change {
+                table: table.into(),
+                schema: Some(Arc::new(schema)),
+                ..walle_testkit::change("s", 0, 1)
+            }
+        };
+        let mut batch = |tables: &[&str]| {
+            for table in tables {
+                runner.apply(change(table));
+            }
+            for (function, elapsed, outputs) in runner.take_rule_stats() {
+                recorder.transform_rule(&function, elapsed, outputs);
+            }
+        };
+        batch(&["t", "t"]);
+        batch(&["t", "u"]);
+        let snapshot = capture.collect().await;
+        let pii = [("pipeline", "p"), ("function", "pii")];
+        assert_eq!(
+            snapshot.histogram_count("walle.transform.duration", &pii),
+            Some(2)
+        );
+        assert_eq!(snapshot.counter("walle.transform.outputs", &pii), Some(6.0));
+        let unnamed = [("pipeline", "p"), ("function", "columns[1]")];
+        assert_eq!(
+            snapshot.histogram_count("walle.transform.duration", &unnamed),
+            Some(1)
+        );
+        assert_eq!(
+            snapshot.counter("walle.transform.outputs", &unnamed),
+            Some(2.0)
         );
     }
 }

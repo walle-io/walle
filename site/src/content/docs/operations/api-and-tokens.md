@@ -330,7 +330,9 @@ curl -N -H "authorization: Bearer $TOKEN" \
   'http://walle:8464/api/v1/pipelines/users-to-hook/tail?table=public.users&limit=100'
 ```
 
-- `event: change` has `id: <partition>-<offset>` and the change as `data`.
+- `event: change` has `id: <partition>-<offset>` and the change as `data`. A change the pipeline
+  fans out (`explode`) gives one event per output, in order, all with the same `id`; the
+  `output_index` in `data` tells them apart.
 - `event: lagged` (`{"dropped": n}`) says the client fell behind, or retention trimmed entries
   before the tail read them, and changes were lost. `dropped`
   counts log entries before the pipeline's source and transform are applied, so it is an upper

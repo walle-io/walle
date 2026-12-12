@@ -118,12 +118,19 @@ pub struct Change {
     /// transform. Never stored in the log or in parked rows.
     #[serde(skip)]
     pub route: Option<Arc<crate::Route>>,
+    /// Which output of its input change this is, set by the worker's transform: 0 for an
+    /// unfanned change and for the first output of a fanned one. Never stored in the log or in
+    /// parked rows. Part of the idempotency key, the payload and the headers only above 0.
+    #[serde(skip)]
+    pub output_index: u32,
 }
 
 impl Change {
     /// blake3 over the length-prefixed (`u32` LE) source id, namespace, table and position, first
     /// 16 bytes: identical for redeliveries of one change, distinct for the per-table changes of
-    /// one position (multi-table truncate), and unambiguous for any field contents.
+    /// one position (multi-table truncate), and unambiguous for any field contents. A change with
+    /// `output_index` above 0 also hashes it (as a 4-byte LE length-prefixed field after the
+    /// position), so the outputs of one input change get distinct keys.
     pub fn idempotency_key(&self) -> [u8; 16] {
         let mut hasher = blake3::Hasher::new();
         for field in [
@@ -135,6 +142,13 @@ impl Change {
             let len = u32::try_from(field.len()).expect("field longer than u32::MAX bytes");
             hasher.update(&len.to_le_bytes());
             hasher.update(field);
+        }
+        // A fanned-out output (index above 0) hashes its index too, as a fifth field; index 0 is
+        // the unfanned key, byte for byte.
+        if self.output_index > 0 {
+            let index = self.output_index.to_le_bytes();
+            hasher.update(&4u32.to_le_bytes());
+            hasher.update(&index);
         }
         let mut out = [0u8; 16];
         out.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
@@ -157,6 +171,7 @@ mod tests {
 
     fn change(source: &str, position: Position) -> Change {
         Change {
+            output_index: 0,
             source_id: SourceId::from(source),
             namespace: "public".into(),
             table: "users".into(),
@@ -237,6 +252,46 @@ mod tests {
         let key = change("src1", Position::postgres(1, 0)).idempotency_key();
         let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, "3be738d67db0037a66d822c3ef322f4e");
+    }
+
+    #[test]
+    fn idempotency_key_ignores_output_index_zero() {
+        let mut c = change("src1", Position::postgres(1, 0));
+        c.output_index = 0;
+        let hex: String = c
+            .idempotency_key()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(hex, "3be738d67db0037a66d822c3ef322f4e");
+    }
+
+    #[test]
+    fn idempotency_key_differs_by_output_index() {
+        let p = Position::postgres(5, 5);
+        let zero = change("s", p.clone());
+        let mut one = change("s", p.clone());
+        one.output_index = 1;
+        let mut two = change("s", p);
+        two.output_index = 2;
+        let keys = [
+            zero.idempotency_key(),
+            one.idempotency_key(),
+            two.idempotency_key(),
+        ];
+        assert_ne!(keys[0], keys[1]);
+        assert_ne!(keys[0], keys[2]);
+        assert_ne!(keys[1], keys[2]);
+    }
+
+    #[test]
+    fn output_index_is_not_serialized() {
+        let mut c = change("src1", Position::postgres(10, 2));
+        c.output_index = 5;
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("output_index"), "{json}");
+        let back: Change = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.output_index, 0);
     }
 
     #[test]

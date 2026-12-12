@@ -663,6 +663,7 @@ mod kafka {
     fn seeded(source: &str, lsn: u64, key: i64, v: i64) -> walle_core::Change {
         use walle_core::{Op, Origin, Position, Row, SourceId, Value};
         walle_core::Change {
+            output_index: 0,
             source_id: SourceId::from(source),
             namespace: "public".into(),
             table: "items".into(),

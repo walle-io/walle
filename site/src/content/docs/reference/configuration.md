@@ -145,10 +145,36 @@ Column projection: the first rule whose tables match a change applies.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `pipelines[].columns[].cast` | map of string |  | Column name to the type its value is converted to. Applied to `key`, `before` and `after`. A value that cannot be converted fails the change as `on_transform_error` says. A null stays null. A column is listed in only one of `cast`, `mask` and `hash`. |
+| `pipelines[].columns[].compute` | map of string | `{}` | New columns, by name, each a CEL expression. The expression reads the change as it was read from the source, with source column names, like `filter` and `route`; any result type is allowed (a list or map becomes JSON). A computed column is appended to `after` only, after the source columns, and is not renamed, included or excluded. Its name must not be a column of the table. |
+| `pipelines[].columns[].drop_if` | string or null | `null` | A CEL expression returning a boolean; when it is true the change is filtered out. It runs after the rule's other steps. Like `filter` it reads the change as read, with source column names; the variable `out` is the change as it will be delivered (renamed, shaped, computed and static columns). |
 | `pipelines[].columns[].exclude` | array of string | `[]` | These columns are dropped; not together with `include`. Key columns always stay. |
+| `pipelines[].columns[].explode` | object or null |  | Fans the change out: one change per element of a list, each element in a new column of `after`. Runs after `drop_if`. A change without an `after` (a delete) is not fanned out. |
+| `pipelines[].columns[].hash` | object or null |  | Replaces the values of the listed columns with a keyed hash: the lowercase hex HMAC-SHA256 of the value's canonical text (the raw bytes for a bytes value). The same value and key always give the same hash, so hashed columns can still be joined on. Applied to `key`, `before` and `after`. A null stays null. A column is listed in only one of `cast`, `mask` and `hash`. |
 | `pipelines[].columns[].include` | array of string or null | `null` | Only these columns are kept; not together with `exclude`. Key columns always stay. |
+| `pipelines[].columns[].mask` | map of object |  | Column name to how much of its text is kept; the rest becomes `****`. Applied to `key`, `before` and `after`. The result is always text, and a null stays null. A column is listed in only one of `cast`, `mask` and `hash`. |
+| `pipelines[].columns[].name` | string or null | `null` | The rule's name in metrics. Default: `columns[<index>]`, its position in the list. |
 | `pipelines[].columns[].rename` | map of string | `{}` | Column name to the name it is delivered under. |
+| `pipelines[].columns[].set` | object | `{}` | New columns with a fixed value, by name: a string, number, boolean or null. Appended to `after` only, after the computed columns. Use `${NAME}` to take a value from the environment. A name must not be a column of the table or computed. |
 | `pipelines[].columns[].tables` | array of string | required | Schema-qualified globs of the tables this rule applies to. |
+
+### `pipelines[].columns[].explode`
+
+Fans the change out: one change per element of a list, each element in a new column of `after`. Runs after `drop_if`. A change without an `after` (a delete) is not fanned out.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].columns[].explode.as` | string | required | The column of `after` each element is put in, appended last. Its name must not be a column of the table, or a computed, static or renamed one. |
+| `pipelines[].columns[].explode.expr` | string | required | A CEL expression returning a list, read like `drop_if` (`out` is available). Each element becomes one change, in list order; an empty list filters the change out (`explode_empty`). Any other result fails the change as `on_transform_error` says. |
+
+### `pipelines[].columns[].hash`
+
+Replaces the values of the listed columns with a keyed hash: the lowercase hex HMAC-SHA256 of the value's canonical text (the raw bytes for a bytes value). The same value and key always give the same hash, so hashed columns can still be joined on. Applied to `key`, `before` and `after`. A null stays null. A column is listed in only one of `cast`, `mask` and `hash`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].columns[].hash.columns` | array of string | required | Columns to hash. |
+| `pipelines[].columns[].hash.key` | string | required | The HMAC key: at least 16 bytes, normally `${NAME}` taken from the environment. It is never shown: `walle describe`, the API and error messages print `<redacted>`. |
 
 ### `pipelines[].on_failure`
 

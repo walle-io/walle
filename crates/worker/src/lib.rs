@@ -30,6 +30,18 @@
 //! tombstones it `transform_skipped`. Both are counted in `walle.transform.errors` and logged at
 //! WARN, at most once a minute per partition. The identity transform (no transform fields set)
 //! is short-circuited: no runner call, no extra clone, no `transform` phase sample.
+//!
+//! **Fan-out** (T1, T6). The transform may turn one change into several outputs (`explode`),
+//! numbered by `output_index` from 0. They are delivered in the change's slot, in order, each with
+//! the change's group key and log offset (so `Delivery::offsets` repeats the offset per output),
+//! and they are one unit: the change's outcome is that of its first output that was not
+//! delivered, in output order. Under `at_least_once` a failed output parks the change once, as
+//! read, and redelivery runs the transform again and sends every output again; outputs the sink
+//! already took are deduplicated by their idempotency keys, which include `output_index` (T2).
+//! Under `at_most_once` the change is tombstoned once, however many of its outputs failed. Under
+//! `exactly_once` (R10) each transaction holds at most `max_batch` outputs, cut at input
+//! boundaries, and one input whose fan-out exceeds `max_batch` outputs fails under
+//! `on_transform_error`.
 
 mod assignment;
 mod partition;

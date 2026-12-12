@@ -229,7 +229,8 @@ fn describe_pipeline(config: &Config, pipeline: &PipelineConfig) -> PipelineDesc
         columns: pipeline
             .columns
             .iter()
-            .map(|rule| {
+            .zip(pipeline.shown_columns())
+            .map(|(rule, shown)| {
                 let mut parts = Vec::new();
                 if let Some(include) = &rule.include {
                     parts.push(format!("include {}", include.join(", ")));
@@ -244,6 +245,34 @@ fn describe_pipeline(config: &Config, pipeline: &PipelineConfig) -> PipelineDesc
                         .map(|(from, to)| format!("{from}->{to}"))
                         .collect();
                     parts.push(format!("rename {}", renames.join(", ")));
+                }
+                // Expressions and `set` values as written; a hash key never.
+                for (name, expr) in &shown.compute {
+                    parts.push(format!("compute {name}={expr}"));
+                }
+                for (name, to) in &rule.cast {
+                    parts.push(format!("cast {name} to {}", to.as_str()));
+                }
+                for (name, spec) in &rule.mask {
+                    parts.push(format!(
+                        "mask {name} (keep first {}, last {})",
+                        spec.keep_first, spec.keep_last
+                    ));
+                }
+                if let Some(hash) = &rule.hash {
+                    parts.push(format!("hash {} (key <redacted>)", hash.columns.join(", ")));
+                }
+                for (name, value) in &shown.set {
+                    let value = value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_owned);
+                    parts.push(format!("set {name}={value}"));
+                }
+                if let Some(expr) = &shown.drop_if {
+                    parts.push(format!("drop_if {expr}"));
+                }
+                if let (Some(expr), Some(spec)) = (&shown.explode, &rule.explode) {
+                    parts.push(format!("explode {expr} as {}", spec.r#as));
                 }
                 if parts.is_empty() {
                     parts.push("unchanged".into());
@@ -776,6 +805,81 @@ pipelines:
         );
     }
 
+    const BUILTINS_YAML: &str = "\
+system_db: postgres://u@db:5432/walle
+sources:
+  - { id: s, kind: postgres, connection: 'postgres://r@src:5432/app', publication: p }
+pipelines:
+  - id: p1
+    source: s
+    sink: { kind: webhook, config: { url: 'http://x' } }
+    columns:
+      - tables: [public.t]
+        compute: { c: \"after.x + '${SECRET_X}'\" }
+        hash: { columns: [email], key: \"${SECRET_X}-hash-key-0123\" }
+        set: { label: \"${SECRET_X}\" }
+        drop_if: \"after.x == '${SECRET_X}'\"
+        explode: { expr: \"after.l + ['${SECRET_X}']\", as: e }
+";
+
+    /// `walle describe` (text and JSON) and the catalog show `hash.key` as `<redacted>`, always:
+    /// no part of the key.
+    #[tokio::test]
+    async fn hash_key_redacted() {
+        let config = load_interpolated(BUILTINS_YAML);
+        let built = catalog(&config).unwrap();
+        let served = serde_json::to_string(&built.pipelines[0].description).unwrap();
+        for out in [
+            text(&config, false).await,
+            text(&config, true).await,
+            served,
+        ] {
+            assert!(!out.contains("hash-key"), "{out}");
+            assert!(!out.contains(SECRET_VALUE), "{out}");
+            assert!(out.contains("<redacted>"), "{out}");
+        }
+        // A key that is not interpolated is hidden, too.
+        let literal = BUILTINS_YAML.replace("${SECRET_X}-hash-key-0123", "literal-key-0123456789");
+        let config = load_interpolated(&literal);
+        let out = text(&config, true).await;
+        assert!(!out.contains("literal-key"), "{out}");
+        assert!(out.contains("<redacted>"), "{out}");
+    }
+
+    /// `compute`, `set`, `drop_if` and `explode` are shown as written: `${SECRET_X}` intact, in
+    /// `walle describe`, the catalog and a compile error.
+    #[tokio::test]
+    async fn compute_shown_as_written() {
+        let config = load_interpolated(BUILTINS_YAML);
+        let built = catalog(&config).unwrap();
+        let served = serde_json::to_string(&built.pipelines[0].description).unwrap();
+        for out in [
+            text(&config, false).await,
+            text(&config, true).await,
+            served,
+        ] {
+            assert!(!out.contains(SECRET_VALUE), "{out}");
+            assert!(out.contains("c=after.x + '${SECRET_X}'"), "{out}");
+            assert!(out.contains("label=${SECRET_X}"), "{out}");
+            assert!(out.contains("drop_if after.x == '${SECRET_X}'"), "{out}");
+            assert!(out.contains("explode after.l + ['${SECRET_X}']"), "{out}");
+        }
+        // A compile error (here after the rule's text changed) never quotes the value.
+        let mut config = load_interpolated(BUILTINS_YAML);
+        let broken = format!("after.x == '{SECRET_VALUE}' &&");
+        config.pipelines[0].columns[0]
+            .compute
+            .insert("c".into(), broken.clone());
+        config.pipelines[0].written.as_mut().unwrap().columns[0]
+            .compute
+            .insert("c".into(), broken);
+        let Err(err) = catalog(&config) else {
+            panic!("expected a compile error");
+        };
+        assert!(!err.contains(SECRET_VALUE), "{err}");
+        assert!(err.contains("columns[0].compute.c"), "{err}");
+    }
+
     /// The worker's transform is compiled from the interpolated text: the change carries the
     /// real header value.
     #[test]
@@ -787,7 +891,7 @@ pipelines:
                 .unwrap(),
         );
         let out = match transform.runner().apply(walle_testkit::change("s", 1, 1)) {
-            walle_transform::Verdict::Deliver(change) => change,
+            walle_transform::Verdict::Deliver(walle_transform::Outputs::One(change)) => change,
             other => panic!("{other:?}"),
         };
         let route = &out.route.as_deref().expect("routed").0;

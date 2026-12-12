@@ -109,6 +109,7 @@ mod tests {
         assert_eq!(p.to_string(), "bf/1:2");
 
         let change = |position| crate::Change {
+            output_index: 0,
             source_id: crate::SourceId::from("src"),
             namespace: "public".into(),
             table: "t".into(),

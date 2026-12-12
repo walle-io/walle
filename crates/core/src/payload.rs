@@ -34,6 +34,10 @@ pub const HEADER_PARTITION: &str = "walle-partition";
 /// comparable.
 pub const HEADER_EPOCH: &str = "walle-epoch";
 pub const HEADER_TRACEPARENT: &str = "traceparent";
+/// Which output of one input change a message is: set only for a fanned-out change (index above
+/// 0). A fenced receiver orders by `(offset, output_index)` lexicographically, an absent header
+/// being 0.
+pub const HEADER_OUTPUT_INDEX: &str = "walle-output-index";
 
 /// Name of the column at zero-based `index` when no schema names it.
 pub fn positional_name(index: usize) -> String {
@@ -53,7 +57,8 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// A change as payload v1, with its log `offset` in the partition when the sink has one.
 /// `offset` is serialized (after `position`) only when present, so a change without one has the
-/// same bytes as before the field existed.
+/// same bytes as before the field existed. Likewise `output_index` (after `offset`, or after
+/// `position` without one) only when the change's is above 0.
 #[derive(Debug, Clone, Copy)]
 pub struct ChangeV1<'a> {
     pub change: &'a Change,
@@ -133,7 +138,9 @@ impl Serialize for ChangeV1<'_> {
                 .collect()
         });
 
-        let mut map = s.serialize_map(Some(14 + usize::from(self.offset.is_some())))?;
+        let mut map = s.serialize_map(Some(
+            14 + usize::from(self.offset.is_some()) + usize::from(c.output_index > 0),
+        ))?;
         map.serialize_entry("idempotency_key", &hex(&c.idempotency_key()))?;
         map.serialize_entry("source_id", &c.source_id)?;
         map.serialize_entry("namespace", &c.namespace)?;
@@ -166,6 +173,9 @@ impl Serialize for ChangeV1<'_> {
         if let Some(offset) = self.offset {
             map.serialize_entry("offset", &offset)?;
         }
+        if c.output_index > 0 {
+            map.serialize_entry("output_index", &c.output_index)?;
+        }
         map.serialize_entry("txn", &c.txn)?;
         map.serialize_entry("origin", &c.origin)?;
         map.serialize_entry("message", &c.message)?;
@@ -193,6 +203,7 @@ mod tests {
 
     fn update() -> Change {
         Change {
+            output_index: 0,
             source_id: SourceId::from("main"),
             namespace: "public".into(),
             table: "users".into(),
@@ -284,6 +295,35 @@ mod tests {
             serde_json::to_string(&ChangeV1::with_offset(&c, Some(42))).unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn payload_v1_output_index_only_when_fanned() {
+        let mut c = with_schema(update());
+        let plain = serde_json::to_string(&ChangeV1::new(&c)).unwrap();
+        assert!(!plain.contains("output_index"), "{plain}");
+        c.output_index = 0;
+        assert_eq!(serde_json::to_string(&ChangeV1::new(&c)).unwrap(), plain);
+
+        c.output_index = 2;
+        let idem = hex(&c.idempotency_key());
+        let pos = serde_json::to_value(&c.position).unwrap();
+        let pos = pos.as_str().unwrap();
+        // Without an offset: right after `position`.
+        let fanned = serde_json::to_string(&ChangeV1::new(&c)).unwrap();
+        assert!(
+            fanned.contains(&format!(r#""position":"{pos}","output_index":2,"txn""#)),
+            "{fanned}"
+        );
+        // With an offset: right after `offset`.
+        let fanned = serde_json::to_string(&ChangeV1::with_offset(&c, Some(42))).unwrap();
+        assert!(
+            fanned.contains(&format!(
+                r#""position":"{pos}","offset":42,"output_index":2,"txn""#
+            )),
+            "{fanned}"
+        );
+        assert!(fanned.starts_with(&format!(r#"{{"idempotency_key":"{idem}""#)));
     }
 
     #[test]

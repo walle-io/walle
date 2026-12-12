@@ -26,8 +26,8 @@ use tokio::sync::broadcast;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use walle_core::log::{LogEntry, LogError, LogStore, Offset};
-use walle_core::{Change, Op, SourceId};
-use walle_transform::{Runner, Transform, Verdict};
+use walle_core::{Op, SourceId};
+use walle_transform::{Outputs, Runner, Transform, Verdict};
 use walle_worker::SchemaCache;
 
 /// Most entries read from the log per call; a hub whose `buffer` is smaller reads `buffer`.
@@ -401,10 +401,11 @@ impl PipelineView {
         }
     }
 
-    /// The change the pipeline's sink would receive for `entry`, or `None` when the pipeline
-    /// does not deliver it or the stream's filters leave it out. A schema the registry cannot
-    /// give, or a transform error, skips the entry (logged at most once a minute per pipeline).
-    pub async fn apply(&mut self, entry: &TailEntry) -> Option<Change> {
+    /// The changes the pipeline's sink would receive for `entry`: one, or every output of a
+    /// fan-out in order. `None` when the pipeline does not deliver it or the stream's filters
+    /// leave it out. A schema the registry cannot give, or a transform error, skips the entry
+    /// (logged at most once a minute per pipeline).
+    pub async fn apply(&mut self, entry: &TailEntry) -> Option<Outputs> {
         let change = &entry.entry.change;
         // What the worker skips before resolving: other sources, backfill rows for other
         // pipelines, and the table and op selection.
@@ -443,7 +444,7 @@ impl PipelineView {
             return None;
         }
         match self.runner.apply(change) {
-            Verdict::Deliver(change) => Some(change),
+            Verdict::Deliver(outputs) => Some(outputs),
             Verdict::Filtered(_) => None,
             Verdict::Failed(error) => {
                 if self
@@ -469,6 +470,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use async_trait::async_trait;
+    use walle_core::Change;
     use walle_core::log::{ConsumerGroup, ConsumerLease, Floor, OffsetRange, WriterLease};
     use walle_core::schema::{NewSchema, Registered, SchemaError, SchemaRegistry, TableSchema};
     use walle_testkit::{MemoryLog, MemorySchemaRegistry};
@@ -973,6 +975,9 @@ mod tests {
             .apply(&entry(2, walle_testkit::change("main", 2, 2)))
             .await
             .expect("the next change is shown");
+        let [fine] = fine.as_slice() else {
+            panic!("one output: {fine:?}")
+        };
         assert_eq!(fine.table, "t");
         assert!(fine.schema.is_some(), "resolved");
     }

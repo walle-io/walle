@@ -60,8 +60,9 @@ See [Scaling out](/walle/concepts/scaling/).
   is complete, and checks the lease before each Kafka or NATS produce and each SQS, SNS or Redis request; it cannot recall bytes
   already handed to the HTTP stack or the client's buffers. A receiver that must keep exact
   per-key order rejects stale deliveries by `walle-epoch` per (`walle-pipeline`,
-  `walle-partition`), or applies a change only if its `offset` is greater than the last one
-  applied for its (`walle-pipeline`, source, namespace, table, key) (see
+  `walle-partition`), or applies a change only if its `(offset, output_index)` is greater than
+  the last one applied for its (`walle-pipeline`, source, namespace, table, key), compared
+  lexicographically, an absent `output_index` being 0 (see
   [Per-key order and stale deliveries](/walle/concepts/delivery/#per-key-order-and-stale-deliveries)).
   Single mode and `exactly_once` are not affected by this case.
 - **Failover costs up to a `lease_ttl` after a crash** (`lease_ttl + renew_interval`, 12 s with the

@@ -67,7 +67,9 @@ change written before schemas were recorded (`schema_version` 0) is still delive
 positional names `"1"`, `"2"`, ... and a warning logged once per table.
 
 `offset` is the change's position in the log of its partition. It is there on every delivery from a
-worker (the normal case), and it is the key for "apply only if greater" at the receiver, see
+worker (the normal case). With `output_index` it is the key for "apply only if greater" at the
+receiver: apply a change only if its `(offset, output_index)` is greater, compared
+lexicographically, an absent `output_index` being 0, see
 [Per-key order and stale deliveries](/walle/concepts/delivery/#per-key-order-and-stale-deliveries).
 It is an additive field of payload v1. Payload v1 grows only by adding fields: a consumer must
 ignore fields it does not know.

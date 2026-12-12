@@ -12,7 +12,8 @@
 //!
 //! **Transform.** `wanted` drops the changes the table/op selection deselects. On the log path,
 //! [`PartitionWorker::prepare`] resolves every wanted change and runs the transform, giving each
-//! a [`Plan`] before delivery; only `Send` changes (transformed) go to the sink. Then, in log
+//! a [`Plan`] before delivery; only `Send` changes (transformed, a fanned-out change's outputs
+//! in its slot) go to the sink, and a change's outcome is its first failed output's. Then, in log
 //! order with the blocked set: `Filtered` is dropped and counted, even for a blocked key; a
 //! blocked key's change is parked as read behind its head whatever its verdict (the transform
 //! re-runs at redelivery); `Failed` is parked dead as read (`dead`, which blocks the key under
@@ -23,7 +24,7 @@
 //! and leaves the rest of its run untouched this tick, and only `Deliver` entries are sent.
 //! Under `at_most_once` verdicts are taken and transform failures tombstoned before the commit
 //! (a crash in between duplicates a tombstone, never loses one); sink failures are tombstoned
-//! after delivery.
+//! after delivery, once per change.
 //!
 //! **Retention** (D5, D9). A partition starts where [`LogStore::join`] puts it: the committed
 //! offset, or the log start for a group that has none. A log read at `x` that is `Truncated`
@@ -93,7 +94,9 @@ use walle_core::sink::{
     AlwaysValid, BatchOutcome, Delivery, DeliveryFence, DeliveryGuarantee, ErrorClass, SinkError,
 };
 use walle_telemetry::trace::deliver_span;
-use walle_transform::{FilterReason, OnTransformError, Runner, TransformError, Verdict};
+use walle_transform::{
+    FilterReason, OnTransformError, Outputs, Runner, Stage, TransformError, Verdict,
+};
 
 use crate::policy::{Clock, Discard, INFRA_RETRY, Jitter, backoff, micros};
 use crate::recorder::{Outcome, Reason, Recorder};
@@ -234,8 +237,12 @@ struct Wanted {
 
 /// What happens to one change, decided from its transform verdict before delivery.
 enum Plan {
-    /// Sent to the sink; its resolved, transformed change is in [`Prepared::changes`].
-    Send,
+    /// Sent to the sink: its `outputs` (one, or more when the transform fans it out) are
+    /// consecutive slots of [`Prepared::changes`] (or [`Retried::changes`]), in output order,
+    /// each with the change's group key and log offset. They are one unit (T6): the change's
+    /// outcome is its first failed output's, and a failure parks (or tombstones) the change once,
+    /// as read, so redelivery sends all of its outputs again.
+    Send { outputs: u32 },
     /// Not sent: its key is blocked (in the parked store, or by an earlier change of the same
     /// batch). Parked as read behind its key's head; the transform re-runs at redelivery.
     Hold,
@@ -246,7 +253,8 @@ enum Plan {
 }
 
 /// A batch of wanted changes, resolved and transformed: one [`Plan`] per change in log order, and
-/// the changes to send (in log order, with their group keys and log offsets).
+/// the changes to send (in log order, a fanned-out change's outputs in its slot, each with the
+/// change's group key and log offset).
 struct Prepared {
     plans: Vec<Plan>,
     changes: Vec<Change>,
@@ -255,7 +263,8 @@ struct Prepared {
 }
 
 /// The retry path's plan of its due entries, one [`Plan`] per entry in order, and the changes to
-/// send (transformed, in order, with their group keys and log offsets).
+/// send (transformed, in order, a fanned-out entry's outputs in its slot, each with the entry's
+/// group key and log offset).
 struct Retried {
     plans: Vec<Plan>,
     changes: Vec<Change>,
@@ -268,8 +277,13 @@ struct Retried {
 struct FilteredCount([u64; FILTER_REASONS.len()]);
 
 /// Every [`FilterReason`], at its [`FilteredCount::index`].
-const FILTER_REASONS: [FilterReason; 3] =
-    [FilterReason::Table, FilterReason::Op, FilterReason::Filter];
+const FILTER_REASONS: [FilterReason; 5] = [
+    FilterReason::Table,
+    FilterReason::Op,
+    FilterReason::Filter,
+    FilterReason::DropIf,
+    FilterReason::ExplodeEmpty,
+];
 
 impl FilteredCount {
     /// Exhaustive, so a new reason cannot be added without a slot here.
@@ -278,6 +292,8 @@ impl FilteredCount {
             FilterReason::Table => 0,
             FilterReason::Op => 1,
             FilterReason::Filter => 2,
+            FilterReason::DropIf => 3,
+            FilterReason::ExplodeEmpty => 4,
         }
     }
 
@@ -662,10 +678,16 @@ impl PartitionWorker {
         for run in &runs {
             let run_plans: Vec<Plan> = match plans.as_mut() {
                 Some(plans) => plans.by_ref().take(run.len()).collect(),
-                None => run.iter().map(|_| Plan::Send).collect(),
+                None => run.iter().map(|_| Plan::Send { outputs: 1 }).collect(),
             };
             // Taken per run up front: a run that stops early must not shift the next run's.
-            let sent = run_plans.iter().filter(|p| matches!(p, Plan::Send)).count();
+            let sent: usize = run_plans
+                .iter()
+                .map(|p| match p {
+                    Plan::Send { outputs } => *outputs as usize,
+                    _ => 0,
+                })
+                .sum();
             let mut attempts = outcome
                 .by_ref()
                 .take(sent)
@@ -675,45 +697,47 @@ impl PartitionWorker {
                 let (written, stop) = match plan {
                     // After a dead entry of this run: untouched this tick.
                     Plan::Hold => break,
-                    Plan::Send => match attempts.next().expect("one attempt per sent entry") {
-                        // Never sent: the entry stays exactly as it was, and so does the rest of
-                        // its run (like a failure, it stops the run).
-                        Attempt::NotAttempted => break,
-                        Attempt::Delivered => {
-                            progressed = true;
-                            self.recorder.retry(Outcome::Ok);
-                            let fence = self.fence()?;
-                            (self.parking.delivered(entry.id, Some(&fence)).await, false)
-                        }
-                        Attempt::Failed(error) => {
-                            self.recorder.retry(Outcome::failed(&error));
-                            let attempts = entry.attempts.saturating_add(1);
-                            let (status, next) = self.after_failure(&error, attempts, now);
-                            tracing::debug!(
-                                partition = self.partition,
-                                offset = entry.log_offset.0,
-                                attempts,
-                                ?status,
-                                %error,
-                                "redelivery failed"
-                            );
-                            let fence = self.fence()?;
-                            let written = self
-                                .parking
-                                .failed(
-                                    entry.id,
-                                    status,
+                    Plan::Send { outputs } => {
+                        match unit(attempts.by_ref().take(outputs as usize)) {
+                            // Never sent: the entry stays exactly as it was, and so does the
+                            // rest of its run (like a failure, it stops the run).
+                            Attempt::NotAttempted => break,
+                            Attempt::Delivered => {
+                                progressed = true;
+                                self.recorder.retry(Outcome::Ok);
+                                let fence = self.fence()?;
+                                (self.parking.delivered(entry.id, Some(&fence)).await, false)
+                            }
+                            Attempt::Failed(error) => {
+                                self.recorder.retry(Outcome::failed(&error));
+                                let attempts = entry.attempts.saturating_add(1);
+                                let (status, next) = self.after_failure(&error, attempts, now);
+                                tracing::debug!(
+                                    partition = self.partition,
+                                    offset = entry.log_offset.0,
                                     attempts,
-                                    next,
-                                    error.message.clone(),
-                                    ErrorInfo::sink(&error),
-                                    now,
-                                    Some(&fence),
-                                )
-                                .await;
-                            (written, true)
+                                    ?status,
+                                    %error,
+                                    "redelivery failed"
+                                );
+                                let fence = self.fence()?;
+                                let written = self
+                                    .parking
+                                    .failed(
+                                        entry.id,
+                                        status,
+                                        attempts,
+                                        next,
+                                        error.message.clone(),
+                                        ErrorInfo::sink(&error),
+                                        now,
+                                        Some(&fence),
+                                    )
+                                    .await;
+                                (written, true)
+                            }
                         }
-                    },
+                    }
                     plan => {
                         progressed = true;
                         self.retry_unsent(entry, plan, now, &mut filtered).await?
@@ -752,12 +776,14 @@ impl PartitionWorker {
                         stopped = dead;
                         Plan::Failed(error)
                     }
-                    Verdict::Deliver(change) => {
-                        send.push(change);
-                        keys.push(entry.group_key.clone());
-                        offsets.push(entry.log_offset);
-                        Plan::Send
-                    }
+                    Verdict::Deliver(outputs) => Plan::Send {
+                        outputs: slot(
+                            outputs,
+                            &entry.group_key,
+                            entry.log_offset,
+                            (&mut send, &mut keys, &mut offsets),
+                        ),
+                    },
                 });
             }
         }
@@ -806,7 +832,9 @@ impl PartitionWorker {
                     (written, true)
                 }
             },
-            Plan::Send | Plan::Hold => unreachable!("sent and held entries are not settled here"),
+            Plan::Send { .. } | Plan::Hold => {
+                unreachable!("sent and held entries are not settled here")
+            }
         })
     }
 
@@ -888,15 +916,15 @@ impl PartitionWorker {
         let mut skipped = Vec::new();
         if !wanted.is_empty() {
             let mut blocked = self.blocked(&wanted, may_be_parked).await?;
-            let prepared = self.prepare(&wanted, &blocked, true).await?;
-            let mut outcome: HashMap<Offset, Attempt> = HashMap::new();
+            let prepared = self.prepare(&wanted, &blocked, true, None).await?;
+            let mut outcome = HashMap::new();
             if !prepared.offsets.is_empty() {
                 let started = Instant::now();
                 let results = self
                     .deliver(&prepared.changes, &prepared.keys, &prepared.offsets)
                     .await?;
                 self.recorder.phase("deliver", started.elapsed());
-                outcome.extend(prepared.offsets.iter().copied().zip(results));
+                outcome = per_change(&prepared.offsets, results);
             }
 
             // In log order: a change of a blocked key is parked (as read) behind its key's head;
@@ -937,7 +965,7 @@ impl PartitionWorker {
                         }
                         continue;
                     }
-                    Plan::Send => {}
+                    Plan::Send { .. } => {}
                 }
                 let error = match outcome.remove(&w.offset) {
                     Some(Attempt::Failed(error)) => error,
@@ -1049,7 +1077,7 @@ impl PartitionWorker {
         let read_end = Offset(last.offset.0 + 1);
         let wanted = self.wanted(entries);
         // Resolved and transformed before the commit: an error after it would lose the batch.
-        let prepared = self.prepare(&wanted, &HashSet::new(), false).await?;
+        let prepared = self.prepare(&wanted, &HashSet::new(), false, None).await?;
 
         // Transform failures are known now: tombstoned before the commit, so a crash in between
         // writes them again rather than losing them.
@@ -1073,7 +1101,7 @@ impl PartitionWorker {
                         now,
                     )),
                 },
-                Plan::Send | Plan::Hold => {}
+                Plan::Send { .. } | Plan::Hold => {}
             }
         }
         filtered.record(&self.recorder);
@@ -1112,12 +1140,15 @@ impl PartitionWorker {
         let outcome = self.call_sink(&changes, &offsets).await?;
         self.recorder.phase("deliver", started.elapsed());
         let now = (self.clock)();
+        // One tombstone per change, however many of its outputs failed (they are consecutive).
         let stones = |failed: &mut dyn Iterator<Item = (&Offset, &Bytes)>| -> Vec<Tombstone> {
-            failed
+            let mut stones: Vec<Tombstone> = failed
                 .map(|(offset, key)| {
                     self.tombstone(*offset, key.clone(), REASON_AT_MOST_ONCE_FAILED, now)
                 })
-                .collect()
+                .collect();
+            stones.dedup_by_key(|stone| stone.log_offset);
+            stones
         };
         if outcome.len() != changes.len() {
             // Which changes were delivered is unknown: record them all as possibly lost.
@@ -1351,10 +1382,22 @@ impl PartitionWorker {
     /// keeps. The rest are committed past with the batch; the deselected ones are counted in
     /// `walle.filtered`.
     fn wanted(&self, entries: Vec<walle_core::log::LogEntry>) -> Vec<Wanted> {
+        let mut filtered = FilteredCount::default();
+        let wanted = self.select(entries, |_, reason| filtered.add(reason));
+        filtered.record(&self.recorder);
+        wanted
+    }
+
+    /// [`Self::wanted`], leaving the count of the deselected changes to the caller: `deselected`
+    /// gets the log offset and reason of each.
+    fn select(
+        &self,
+        entries: Vec<walle_core::log::LogEntry>,
+        mut deselected: impl FnMut(Offset, FilterReason),
+    ) -> Vec<Wanted> {
         let transform = &self.config.transform;
         let selecting = !transform.is_identity();
-        let mut filtered = FilteredCount::default();
-        let wanted = entries
+        entries
             .into_iter()
             .filter(|e| {
                 self.config
@@ -1371,7 +1414,7 @@ impl PartitionWorker {
                 }) else {
                     return true;
                 };
-                filtered.add(reason);
+                deselected(e.offset, reason);
                 false
             })
             .map(|e| Wanted {
@@ -1379,9 +1422,7 @@ impl PartitionWorker {
                 key: e.change.group_key(),
                 change: e.change,
             })
-            .collect();
-        filtered.record(&self.recorder);
-        wanted
+            .collect()
     }
 
     /// Resolve the schemas of `wanted` (their changes as read) and run the transform: one
@@ -1390,6 +1431,12 @@ impl PartitionWorker {
     /// `on_transform_error: dead` under `exhausted: block`, a failed change also holds its key's
     /// later changes in the batch, since it will be parked dead as the key's head.
     ///
+    /// With a `budget` (outputs), it stops before the first change to send whose outputs would
+    /// bring the changes to send past it: the plans then cover only a prefix of `wanted`, and only
+    /// that prefix is recorded as read. The first change to send always fits when no change
+    /// has more outputs than the budget. The transform runs change by change, so past that prefix
+    /// it ran only on the change that marks the cut; the next write transforms the rest.
+    ///
     /// Under the identity transform only the changes to send are cloned and resolved, and the
     /// runner is not called.
     async fn prepare(
@@ -1397,6 +1444,7 @@ impl PartitionWorker {
         wanted: &[Wanted],
         blocked: &HashSet<Bytes>,
         parks: bool,
+        budget: Option<usize>,
     ) -> Result<Prepared, Interrupt> {
         let mut plans = Vec::with_capacity(wanted.len());
         let (mut keys, mut offsets) = (Vec::new(), Vec::new());
@@ -1407,7 +1455,10 @@ impl PartitionWorker {
                     plans.push(Plan::Hold);
                     continue;
                 }
-                plans.push(Plan::Send);
+                if budget.is_some_and(|budget| changes.len() >= budget) {
+                    break;
+                }
+                plans.push(Plan::Send { outputs: 1 });
                 changes.push(w.change.clone());
                 keys.push(w.key.clone());
                 offsets.push(w.offset);
@@ -1424,14 +1475,14 @@ impl PartitionWorker {
 
         let mut resolved: Vec<Change> = wanted.iter().map(|w| w.change.clone()).collect();
         self.resolve(&mut resolved).await?;
-        let verdicts = self.transform(resolved);
+        let started = Instant::now();
         let dead_blocks = parks
             && self.config.transform.on_transform_error() == OnTransformError::Dead
             && self.blocking == Blocking::DeadBlocks;
         let mut held: HashSet<&Bytes> = HashSet::new();
         let mut changes = Vec::new();
-        for (w, verdict) in wanted.iter().zip(verdicts) {
-            plans.push(match verdict {
+        for (w, change) in wanted.iter().zip(resolved) {
+            plans.push(match self.transform_one(change) {
                 Verdict::Filtered(reason) => Plan::Filtered(reason),
                 _ if blocked.contains(&w.key) || held.contains(&w.key) => Plan::Hold,
                 Verdict::Failed(error) => {
@@ -1440,14 +1491,22 @@ impl PartitionWorker {
                     }
                     Plan::Failed(error)
                 }
-                Verdict::Deliver(change) => {
-                    changes.push(change);
-                    keys.push(w.key.clone());
-                    offsets.push(w.offset);
-                    Plan::Send
+                Verdict::Deliver(outputs)
+                    if budget.is_some_and(|budget| changes.len() + outputs.len() > budget) =>
+                {
+                    break;
                 }
+                Verdict::Deliver(outputs) => Plan::Send {
+                    outputs: slot(
+                        outputs,
+                        &w.key,
+                        w.offset,
+                        (&mut changes, &mut keys, &mut offsets),
+                    ),
+                },
             });
         }
+        self.transformed(started);
         self.recorder.read(&changes);
         Ok(Prepared {
             plans,
@@ -1474,10 +1533,41 @@ impl PartitionWorker {
         let started = Instant::now();
         let verdicts = changes
             .into_iter()
-            .map(|change| self.runner.apply(change))
+            .map(|change| self.transform_one(change))
             .collect();
-        self.recorder.phase("transform", started.elapsed());
+        self.transformed(started);
         verdicts
+    }
+
+    /// Run the transform on one resolved change. Under `exactly_once` a change fanned out to
+    /// more than `max_batch` outputs fails (stage `compute`): one sink transaction holds at most
+    /// `max_batch`.
+    fn transform_one(&mut self, change: Change) -> Verdict {
+        let max_batch = self.config.max_batch;
+        match self.runner.apply(change) {
+            Verdict::Deliver(outputs)
+                if self.config.delivery == DeliveryGuarantee::ExactlyOnce
+                    && outputs.len() > max_batch =>
+            {
+                Verdict::Failed(TransformError {
+                    stage: Stage::Compute,
+                    message: format!(
+                        "fan-out of {} outputs exceeds max_batch {max_batch}",
+                        outputs.len()
+                    ),
+                })
+            }
+            verdict => verdict,
+        }
+    }
+
+    /// A batch's transform, begun at `started`, is done: record the `transform` phase and, once
+    /// per column rule that ran, its time and outputs.
+    fn transformed(&mut self, started: Instant) {
+        self.recorder.phase("transform", started.elapsed());
+        for (function, elapsed, outputs) in self.runner.take_rule_stats() {
+            self.recorder.transform_rule(&function, elapsed, outputs);
+        }
     }
 
     /// The transform failed on the change at `offset`: count it (`walle.transform.errors`), log
@@ -2050,6 +2140,44 @@ impl PartitionWorker {
             }
         }
     }
+}
+
+/// Put a change's `outputs` in its slot: appended to `changes`, each with the change's group
+/// `key` and log `offset`. Returns how many there are.
+fn slot(
+    outputs: Outputs,
+    key: &Bytes,
+    offset: Offset,
+    (changes, keys, offsets): (&mut Vec<Change>, &mut Vec<Bytes>, &mut Vec<Offset>),
+) -> u32 {
+    let before = changes.len();
+    changes.extend(outputs);
+    let n = changes.len() - before;
+    keys.extend(std::iter::repeat_n(key, n).cloned());
+    offsets.extend(std::iter::repeat_n(offset, n));
+    u32::try_from(n).expect("fewer than 2^32 outputs")
+}
+
+/// The attempt of a change from its outputs' (T6, one unit): the attempt of its first output
+/// that was not delivered, in output order, whether `Failed` or `NotAttempted` (never sent), else
+/// `Delivered`. Consumes every output's attempt.
+fn unit(outputs: impl Iterator<Item = Attempt>) -> Attempt {
+    outputs.fold(Attempt::Delivered, |first, output| match first {
+        Attempt::Delivered => output,
+        first => first,
+    })
+}
+
+/// The attempt of each sent change, by log offset, from the attempts of its outputs (`offsets`:
+/// one per output, a change's outputs consecutive).
+fn per_change(offsets: &[Offset], attempts: Vec<Attempt>) -> HashMap<Offset, Attempt> {
+    let mut by_change = HashMap::new();
+    let mut attempts = attempts.into_iter().peekable();
+    for run in offsets.chunk_by(|a, b| a == b) {
+        by_change.insert(run[0], unit(attempts.by_ref().take(run.len())));
+    }
+    debug_assert!(attempts.peek().is_none(), "one attempt per output");
+    by_change
 }
 
 /// The fence of a sink call: `guard` (leased), or always valid without one (static).

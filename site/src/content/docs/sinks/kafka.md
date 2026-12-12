@@ -35,26 +35,28 @@ batch.
 - **Value**: the change object (JSON), the same object the stdout sink prints and the
   [webhook sink](/walle/sinks/webhook/#payload) sends as an element of `changes`. A delete is an
   ordinary record with `op: delete`, not a null-value tombstone.
-- **Key**: the change's walle group key: source, namespace, table and primary key in walle's
-  canonical, versioned binary encoding. Treat it as opaque bytes. Equal walle keys give equal
-  Kafka keys, so every change of a row lands in one Kafka partition. The default partitioner
-  `murmur2_random` is the Java client's, so other producers keyed by the same bytes pick the same
-  partition.
+- **Key**: the change's walle group key (unless the route sets `key`): source, namespace, table
+  and primary key in walle's canonical, versioned binary encoding. Treat it as opaque bytes.
+  Equal walle keys give equal Kafka keys, so every change of a row lands in one Kafka partition.
+  The default partitioner `murmur2_random` is the Java client's, so other producers keyed by the
+  same bytes pick the same partition. An empty route `key` is a Fatal error for that record, not
+  a zero-length key.
 - **Headers** on every record:
 
-| header                  | value                                                                                      |
-| ----------------------- | ------------------------------------------------------------------------------------------ |
-| `walle-idempotency-key` | 32 lowercase hex characters, the change's `idempotency_key`; identical on every redelivery |
-| `walle-schema-version`  | the change's `schema_version`, in decimal                                                  |
-| `walle-op`              | the change's `op` (`insert`, `update`, `delete`, `truncate`, `message`, `read`)            |
-| `walle-origin`          | `stream` or `backfill`                                                                     |
-| `walle-backfill-id`     | the backfill's id; only on backfill rows                                                   |
-| `walle-source`          | the source id                                                                              |
-| `walle-payload-version` | `1`; the version of the value's shape                                                      |
-| `walle-pipeline`        | the id of the pipeline delivering                                                          |
-| `walle-partition`       | the log partition the record comes from                                                    |
-| `walle-epoch`           | the delivering owner's lease epoch; it only rises per partition of the pipeline            |
-| `traceparent`           | W3C trace context; only when the delivery is traced                                        |
+| header                  | value                                                                                                    |
+| ----------------------- | -------------------------------------------------------------------------------------------------------- |
+| `walle-idempotency-key` | 32 lowercase hex characters, the change's `idempotency_key`; identical on every redelivery               |
+| `walle-schema-version`  | the change's `schema_version`, in decimal                                                                |
+| `walle-op`              | the change's `op` (`insert`, `update`, `delete`, `truncate`, `message`, `read`)                          |
+| `walle-origin`          | `stream` or `backfill`                                                                                   |
+| `walle-backfill-id`     | the backfill's id; only on backfill rows                                                                 |
+| `walle-source`          | the source id                                                                                            |
+| `walle-payload-version` | `1`; the version of the value's shape                                                                    |
+| `walle-pipeline`        | the id of the pipeline delivering                                                                        |
+| `walle-partition`       | the log partition the record comes from                                                                  |
+| `walle-output-index`    | the output's index within a fan-out; only when above 0 (see [Fan-out](/walle/concepts/routing/#fan-out)) |
+| `walle-epoch`           | the delivering owner's lease epoch; it only rises per partition of the pipeline                          |
+| `traceparent`           | W3C trace context; only when the delivery is traced                                                      |
 
 The value has an `offset` field: the change's position in the log of its partition (see the
 [webhook payload](/walle/sinks/webhook/#payload)). `exactly_once` records have the same headers
@@ -66,13 +68,15 @@ librdkafka nothing more. Records already in librdkafka's buffers before the loss
 flushed after the worker resumes, after the new owner has produced newer records of the same keys.
 Such a record is a duplicate, never a loss. Consumers that need exact per-key order keep the
 highest `walle-epoch` per (`walle-pipeline`, `walle-partition`) and ignore a record with a lower
-one, or apply a change only if its `offset` is greater than the last one applied for its
-(`walle-pipeline`, source, namespace, table, key). See
+one, or apply a change only if its `(offset, output_index)` is greater than the last one applied
+for its (`walle-pipeline`, source, namespace, table, key), compared lexicographically, an absent
+`output_index` being 0. See
 [Per-key order and stale deliveries](/walle/concepts/delivery/#per-key-order-and-stale-deliveries).
 `exactly_once` is not affected.
 
 A pipeline's `route` can replace the topic per record and add headers (see
-[Filtering and routing](/walle/concepts/routing/#route)); the record key cannot be routed.
+[Filtering and routing](/walle/concepts/routing/#route)); the `key` route field sets the record
+key (see [Re-keying](/walle/concepts/routing/#re-keying)).
 
 ## Topics
 

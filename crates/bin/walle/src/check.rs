@@ -18,7 +18,7 @@ use crate::config::{Config, SystemBackend, SystemDbMigrations};
 use crate::migrate::{pending_list, status_all};
 use crate::redact::passwords;
 use crate::registry::default_sink_registry;
-use crate::run::{ROUTE_SPLITS_KEYS, build_sink, build_transform};
+use crate::run::{ROUTE_REKEYS, ROUTE_SPLITS_KEYS, build_sink, build_transform};
 use crate::system::{PoolRole, Purpose, SystemDb};
 
 const SYSTEM_DB: &str = "system_db";
@@ -142,6 +142,14 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
                 Severity::Fail,
                 scrub_leaves(e.to_string(), &leaves),
             )),
+        }
+        if pipeline.rekeys() {
+            findings.push(Finding::new(
+                &subject,
+                "transform",
+                Severity::Warn,
+                ROUTE_REKEYS,
+            ));
         }
         // Never print the sink's config: only its kind and delivery.
         findings.push(match build_sink(&registry, pipeline) {

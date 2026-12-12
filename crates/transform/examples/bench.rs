@@ -63,6 +63,7 @@ fn change() -> Change {
         last_position: Position::from_bytes(Bytes::from_static(b"\x01")),
     });
     Change {
+        output_index: 0,
         source_id: SourceId::from("main"),
         namespace: "public".into(),
         table: "users".into(),
@@ -99,6 +100,7 @@ fn columns_rule() -> Vec<ColumnRule> {
         include: None,
         exclude: vec!["score".into()],
         rename: [("email".to_string(), "email_address".to_string())].into(),
+        ..Default::default()
     }]
 }
 

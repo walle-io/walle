@@ -39,10 +39,11 @@ pipelines:
       config: { brokers: "localhost:9092", topic: "cdc.{table}" }
 ```
 
-Order of evaluation per change: `tables`, `ops`, `filter`, `route`, `columns`. `filter` and
+Order of evaluation per change: `tables`, `ops`, `filter`, then `columns` and `route`. `filter` and
 `route` see the change as read from the source (every column, source names); `columns` shapes only
-what the sink receives. Filtering decisions are made per change, so an expression runs once for
-every change that reaches it.
+what the sink receives. `route` can also read `out`, the change as delivered (see
+[Transforms](#transforms)). Filtering decisions are made per change, so an expression runs once for
+every change that reaches it. See [Route errors](#route-errors) for which error comes first.
 
 ## Tables and ops
 
@@ -136,6 +137,7 @@ that returns `null` leaves its field unset (the sink's default applies).
 | --------- | ------------------ | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `kafka`   | `topic`            | string                   | replaces the `topic` template for this record; an illegal name is a fatal delivery error                                                                                                                                                                     |
 | `kafka`   | `headers`          | map of string to string  | added to the record; a name starting with `walle-` or equal to `traceparent` is rejected                                                                                                                                                                     |
+| `kafka`   | `key`              | string                   | replaces the record key with these bytes; an empty one is a Fatal error for that record (see [Re-keying](#re-keying))                                                                                                                                        |
 | `nats`    | `subject`          | string                   | replaces the `subject` template for this message (see [Subjects and keys](/walle/sinks/nats/#subjects-and-keys))                                                                                                                                             |
 | `nats`    | `headers`          | map of string to string  | added to the message (see [Message](/walle/sinks/nats/#message) for the rules)                                                                                                                                                                               |
 | `sqs`     | `queue_url`        | string                   | replaces the configured `queue_url` for this message; a malformed URL, or one in another region than the sink's client, is a fatal delivery error (see [Target and routing](/walle/sinks/sqs/#target-and-routing))                                           |
@@ -150,7 +152,7 @@ that returns `null` leaves its field unset (the sink's default applies).
 | `webhook` | `headers`          | map of string to string  | merged over the configured headers (a route header replaces a configured one of the same name); a name starting with `walle-`, `idempotency-key`, `traceparent`, `content-type`, `content-length`, `transfer-encoding`, `host` and `connection` are rejected |
 | `stdout`  | none               |                          |                                                                                                                                                                                                                                                              |
 
-The Kafka record key stays walle's group key, and the webhook always POSTs; neither can be routed.
+Without a `key` route, the Kafka record key stays walle's group key. The webhook always POSTs and cannot be routed beyond its path.
 A webhook batch whose changes route differently is split into consecutive runs of equal route,
 posted in order. A failed run fails the whole batch (the sink takes a batch all or nothing), so
 earlier runs of that batch may be delivered again on retry.
@@ -165,10 +167,153 @@ and `key` (so `op`, `origin`, `txn`, `schema_version`, `before`, `after` and `ch
 an insert and a delete of one key can route differently). Only a route built from `source`,
 `schema`, `table` and `key` keeps one key on one target.
 
+## Transforms
+
+A `columns` rule can also compute, convert, hide, hash, add, drop and fan out. These are fields of
+the rule, next to `include`, `exclude` and `rename`. They are built in, run per change, and need
+no code. Each rule can have a `name`, which labels its [metrics](#metrics); the default is
+`columns[<index>]`.
+
+```yaml
+columns:
+  - tables: [ public.orders ]
+    name: orders
+    compute: # new columns, from CEL expressions on the change as read
+      total: "after.price * double(after.qty)"
+    cast: { qty: int } # text, int, float, decimal, bool or json
+    mask: { card_number: { keep_last: 4 } } # 5551234567 becomes ****4567
+    hash: # lowercase hex HMAC-SHA256; the same value and key give the same hash
+      columns: [ email ]
+      key: ${HASH_KEY} # at least 16 bytes
+    set: { source_system: billing } # a fixed value; ${NAME} reads the environment
+    drop_if: "out.after.status == 'test'" # true drops the change
+    explode: # one change per list element
+      expr: "after.lines"
+      as: line
+```
+
+- `compute` adds a column to `after`. The expression reads the change as read, like `filter`, and
+  may return any type; a list or map becomes JSON.
+- `cast` converts a column to `text`, `int`, `float`, `decimal`, `bool` or `json`. A value that
+  cannot be converted fails the change. A null stays null.
+- `mask` keeps `keep_first` characters at the start and `keep_last` at the end, and replaces the
+  rest with `****`. The result is text. A short value becomes just `****`. A `mask` on a key
+  column fails the change: it would merge distinct keys. Use `hash` there (see
+  [Re-keying](#re-keying)).
+- `hash` replaces the listed columns with a keyed hash. The key is shown as `<redacted>` by
+  `walle describe`, the API and errors, always.
+- `set` adds a column with a fixed value: a string, number, boolean or null.
+- `drop_if` is a CEL expression returning a bool. When it is true, the change is filtered out
+  (reason `drop_if`).
+- `explode` is a CEL expression returning a list. Each element goes in the column named by `as`,
+  and each becomes one output change. An empty list filters the change out (reason
+  `explode_empty`). A change with no `after` (a delete) is not fanned out.
+
+Each column is shaped by only one of `cast`, `mask` and `hash`. `mask`, `hash` and `cast` are
+applied to `key`, `before` and `after`, so shaping a key column changes the record key (see
+[Re-keying](#re-keying)).
+
+### The `out` variable
+
+`drop_if`, `explode` and `route` can read `out`: the change as it will be delivered, with
+renamed, masked, cast, computed and static columns. `out` has the same fields as the other
+variables (`op`, `key`, `before`, `after` and so on). `after`, `before` and `key` keep meaning the
+change as read, with source names: a `route` or `drop_if` written before these fields existed
+means what it did.
+
+```yaml
+columns:
+  - tables: [ public.users ]
+    rename: { email: contact }
+    drop_if: "out.after.contact.endsWith('@test.example')"
+route:
+  headers: "{'tier': string(out.after.tier)}"
+```
+
+### Order inside a rule
+
+1. `compute`, on the change as read.
+2. `cast`, `mask` and `hash`, on the source-named columns.
+3. `include`, `exclude` and `rename`.
+4. The computed and `set` columns are appended to `after` only. `include`, `exclude` and `rename`
+   never touch them, so an `include` list does not drop a computed column.
+5. `drop_if`, then `explode`, on the shaped change.
+
+`route` then runs per output. `drop_if` and `explode` run after the rule's shaping, so `out` has
+the shaped columns.
+
+A computed or `set` name that is already a column of the table fails the change. `mask` or `hash`
+naming a column the table lacks also fails the change, so a typo never delivers the real column.
+`cast` on a missing column logs a WARN and leaves the change as is.
+
+### Route errors
+
+A `route` that does not read `out` is evaluated after `filter` and before the column rule, on the
+change as read. Its errors come before `columns`, `compute`, `drop_if` and `explode` errors, and
+before `drop_if` and `explode` filtering. So a `drop_if` cannot guard it: a route that fails on a
+change fails it even if `drop_if` would drop it. A `filter` can guard it, because `filter` runs
+first: a change `filter` rejects never reaches the route. A route that reads `out` runs after the
+rule, and the rule's errors come first.
+
+### Fan-out
+
+`explode` turns one input into several outputs.
+
+- The outputs of one input are delivered together, in order, in the input's place in the log, so
+  per-key order holds.
+- Each output after the first carries `output_index` (0-based): the payload field `output_index`
+  and the `walle-output-index` header or field. They are present only when the index is above 0, so
+  a change that is not fanned out looks exactly as before. Each output has its own idempotency key.
+- A receiver that needs exact order and applies a change only when it is newer must compare
+  `(offset, output_index)`, not `offset` alone (see
+  [Delivery](/walle/concepts/delivery/#per-key-order-and-stale-deliveries)).
+- An input's outputs succeed or fail as one unit. Under `at_least_once`, if one fails, walle parks
+  the input and redelivers all of its outputs; the ones that were delivered carry the same
+  idempotency keys. Under `exactly_once`, a rejection of one output rejects all of them.
+- Under `exactly_once`, one input may have at most `max_batch` outputs. More than that fails the
+  input under `on_transform_error`. Transactions are cut at input boundaries, never inside a
+  fan-out. Outside `exactly_once`, one input's fan-out size is not capped.
+- `walle tail` shows every output of a fan-out under the entry's one event id, and its `limit`
+  counts outputs.
+
+### Re-keying
+
+The Kafka `key` route field sets the record key. Partitioning still follows the source key, so two
+source keys that share a new key can be on different partitions, and their order is not
+guaranteed. walle logs a WARN at load for each pipeline whose route sets `key`. walle's own
+ordering and failure handling keep using the source key.
+
+Shaping a key column also changes the delivered `key`, and with it the Kafka record key:
+
+- `hash` keeps distinct keys distinct, and is allowed.
+- `cast` can give two source keys one new key (`07` and `7` both cast to the `int` 7). walle logs
+  a WARN once per table and schema version: partitioning still follows the source key, so the
+  order across source keys that share a new key is not guaranteed.
+- `mask` would merge distinct keys, so it fails the change (stage `columns`) with
+  `mask on key column <name> would merge distinct keys; use hash`.
+
+### Determinism
+
+Transforms must be deterministic: the same input must give the same outputs. walle runs them again
+whenever a change is redelivered (see [Config changes](#config-changes)). The built-ins are
+deterministic. The `hash` key must stay stable: if it changes, so do the hashes.
+
+### Metrics
+
+Each rule records `walle.transform.duration` (histogram, seconds) and `walle.transform.outputs`
+(counter) with the labels `pipeline` and `function`, which is the rule's `name` or `columns[i]`.
+`walle.transform.duration` covers rules with a transform step (`compute`, `cast`, `mask`, `hash`,
+`set`, `drop_if` or `explode`); a rule with only `include`, `exclude` and `rename` is not timed.
+`walle.transform.outputs` counts what the rule produced, not what was delivered. A change that a
+later step or the sink drops is still counted, and an `exactly_once` tick that stalls and is
+redone counts its batch again. Errors count in `walle.transform.errors`; see
+[Monitoring](/walle/operations/monitoring/#metrics).
+
 ## Errors
 
 A filter or route expression that errors, a non-bool filter result, a bad route value, or a
-column rule that cannot be applied is a transform error for that change. It is counted in
+column rule that cannot be applied (stage `columns`, or `compute` for `compute`, `drop_if` and
+`explode` expressions) is a transform error for that change. It is counted in
 `walle.transform.errors`, logged as a WARN (at most one per minute per partition, with the number
 suppressed) and handled by
 [`on_transform_error`](/walle/reference/configuration/#pipelines):

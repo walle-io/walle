@@ -120,6 +120,7 @@ pub fn decode_element(element: Element) -> Result<Decoded, String> {
         })
         .transpose()?;
     let change = Change {
+        output_index: 0,
         source_id: element.source_id,
         namespace: element.namespace,
         table: element.table,

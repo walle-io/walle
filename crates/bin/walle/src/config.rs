@@ -1008,6 +1008,125 @@ pub struct PipelineConfig {
 pub struct Written {
     pub filter: Option<String>,
     pub route: BTreeMap<String, String>,
+    /// One entry per `columns[]` rule.
+    pub columns: Vec<WrittenColumn>,
+}
+
+/// The `compute`, `set`, `drop_if` and `explode` of one column rule, as written. A `hash.key`
+/// has no entry: it is shown as `<redacted>` always.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WrittenColumn {
+    pub compute: BTreeMap<String, String>,
+    pub set: BTreeMap<String, serde_json::Value>,
+    pub drop_if: Option<String>,
+    /// The `explode.expr` text.
+    pub explode: Option<String>,
+}
+
+impl WrittenColumn {
+    fn of_rule(rule: &ColumnRule) -> Self {
+        Self {
+            compute: rule.compute.clone(),
+            set: rule.set.clone(),
+            drop_if: rule.drop_if.clone(),
+            explode: rule.explode.as_ref().map(|e| e.expr.clone()),
+        }
+    }
+
+    fn of_tree(rule: &serde_json::Value) -> Self {
+        let text = |v: &serde_json::Value| v.as_str().map(str::to_owned);
+        let object = |name: &str| rule.get(name).and_then(|v| v.as_object());
+        Self {
+            compute: object("compute")
+                .into_iter()
+                .flatten()
+                .filter_map(|(name, src)| Some((name.clone(), text(src)?)))
+                .collect(),
+            set: object("set")
+                .into_iter()
+                .flatten()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+            drop_if: rule.get("drop_if").and_then(text),
+            explode: rule
+                .get("explode")
+                .and_then(|e| e.get("expr"))
+                .and_then(text),
+        }
+    }
+}
+
+/// A column rule's expression field, by its config path (`columns[i].compute.NAME`,
+/// `columns[i].drop_if`, `columns[i].explode.expr`).
+enum ColumnField {
+    Compute(String),
+    DropIf,
+    Explode,
+}
+
+impl ColumnField {
+    fn parse(path: &str) -> Option<(usize, Self)> {
+        let rest = path.strip_prefix("columns[")?;
+        let (index, rest) = rest.split_once(']')?;
+        let field = match rest.strip_prefix('.')? {
+            "drop_if" => Self::DropIf,
+            "explode" | "explode.expr" => Self::Explode,
+            other => Self::Compute(other.strip_prefix("compute.")?.to_owned()),
+        };
+        Some((index.parse().ok()?, field))
+    }
+
+    fn of<'a>(&self, column: &'a WrittenColumn) -> Option<&'a str> {
+        match self {
+            Self::Compute(name) => column.compute.get(name).map(String::as_str),
+            Self::DropIf => column.drop_if.as_deref(),
+            Self::Explode => column.explode.as_deref(),
+        }
+    }
+
+    fn of_rule<'a>(&self, rule: &'a ColumnRule) -> Option<&'a str> {
+        match self {
+            Self::Compute(name) => rule.compute.get(name).map(String::as_str),
+            Self::DropIf => rule.drop_if.as_deref(),
+            Self::Explode => rule.explode.as_ref().map(|e| e.expr.as_str()),
+        }
+    }
+
+    /// A one-rule transform holding only `text` in this field, as written.
+    fn single(&self, text: &str, used: &ColumnRule) -> TransformConfig {
+        let mut rule = ColumnRule {
+            tables: vec!["a.b".to_owned()],
+            ..ColumnRule::default()
+        };
+        match self {
+            Self::Compute(name) => {
+                rule.compute.insert(name.clone(), text.to_owned());
+            }
+            Self::DropIf => rule.drop_if = Some(text.to_owned()),
+            Self::Explode => {
+                rule.explode = Some(walle_transform::ExplodeSpec {
+                    expr: text.to_owned(),
+                    r#as: used
+                        .explode
+                        .as_ref()
+                        .map_or_else(String::new, |e| e.r#as.clone()),
+                });
+            }
+        }
+        TransformConfig {
+            columns: vec![rule],
+            ..TransformConfig::default()
+        }
+    }
+
+    /// This field's path in a one-rule transform.
+    fn path(&self) -> String {
+        match self {
+            Self::Compute(name) => format!("columns[0].compute.{name}"),
+            Self::DropIf => "columns[0].drop_if".to_owned(),
+            Self::Explode => "columns[0].explode.expr".to_owned(),
+        }
+    }
 }
 
 impl Written {
@@ -1031,6 +1150,13 @@ impl Written {
                     .flatten()
                     .filter_map(|(name, src)| Some((name.clone(), src.as_str()?.to_owned())))
                     .collect(),
+                columns: pipeline
+                    .get("columns")
+                    .and_then(|c| c.as_array())
+                    .into_iter()
+                    .flatten()
+                    .map(WrittenColumn::of_tree)
+                    .collect(),
             })
             .collect()
     }
@@ -1053,6 +1179,14 @@ impl PipelineConfig {
         }
     }
 
+    /// The column rules' expressions as shown: as written, `${NAME}` references intact.
+    pub fn shown_columns(&self) -> Vec<WrittenColumn> {
+        match &self.written {
+            Some(written) => written.columns.clone(),
+            None => self.columns.iter().map(WrittenColumn::of_rule).collect(),
+        }
+    }
+
     /// The message of `error` that is safe to show. When the failing expression had a
     /// `${NAME}` interpolated, the compiler's message can quote the value (the whole text, or a
     /// token of it), so the message is that of compiling the expression as written instead or,
@@ -1062,19 +1196,31 @@ impl PipelineConfig {
             return error.message.clone();
         };
         let mut single = TransformConfig::default();
+        let mut field = error.field.as_str().to_owned();
         let (used, shown) = match error.field.strip_prefix("route.") {
             Some(name) => {
-                let shown = written.route.get(name);
+                let shown = written.route.get(name).map(String::as_str);
                 if let Some(shown) = shown {
-                    single.route.insert(name.to_owned(), shown.clone());
+                    single.route.insert(name.to_owned(), shown.to_owned());
                 }
-                (self.route.get(name), shown)
+                (self.route.get(name).map(String::as_str), shown)
             }
             None if error.field == "filter" => {
                 single.filter = written.filter.clone();
-                (self.filter.as_ref(), written.filter.as_ref())
+                (self.filter.as_deref(), written.filter.as_deref())
             }
-            None => return error.message.clone(),
+            None => match ColumnField::parse(&error.field) {
+                Some((i, column)) => {
+                    let rule = self.columns.get(i);
+                    let shown = written.columns.get(i).and_then(|c| column.of(c));
+                    if let (Some(rule), Some(shown)) = (rule, shown) {
+                        single = column.single(shown, rule);
+                        field = column.path();
+                    }
+                    (rule.and_then(|r| column.of_rule(r)), shown)
+                }
+                None => return error.message.clone(),
+            },
         };
         let (Some(used), Some(shown)) = (used, shown) else {
             return error.message.clone();
@@ -1083,7 +1229,7 @@ impl PipelineConfig {
             return error.message.clone();
         }
         match Transform::compile(&single, route_fields) {
-            Err(as_written) if as_written.field == error.field => as_written.message,
+            Err(as_written) if as_written.field == field => as_written.message,
             _ => {
                 let names = std::cell::RefCell::new(Vec::new());
                 let _ = interpolate(shown, &|name: &str| {
@@ -1111,6 +1257,11 @@ impl PipelineConfig {
         }
     }
 
+    /// Whether the route sets the sink's record key (`key`, Kafka only): re-keying (T3).
+    pub fn rekeys(&self) -> bool {
+        self.route.contains_key("key")
+    }
+
     /// Compile the transform against the route fields `registry` declares for the sink kind (a
     /// kind it does not know declares none). An error on an expression always quotes it, as
     /// written: never an interpolated value.
@@ -1123,7 +1274,15 @@ impl PipelineConfig {
                     self.shown_route().get(name).map(String::as_str)
                 }
                 Some(_) => None,
-                None => self.shown_filter().filter(|_| error.field == "filter"),
+                None => match ColumnField::parse(&error.field) {
+                    Some((i, column)) => self
+                        .written
+                        .as_ref()
+                        .and_then(|w| w.columns.get(i))
+                        .and_then(|c| column.of(c))
+                        .or_else(|| self.columns.get(i).and_then(|r| column.of_rule(r))),
+                    None => self.shown_filter().filter(|_| error.field == "filter"),
+                },
             };
             if let Some(src) = expression {
                 let quoted = format!("`{src}`");
@@ -3505,6 +3664,147 @@ pipelines:
         assert_eq!(transform.columns[0].rename["email"], "email_address");
         assert!(transform.route.is_empty());
         assert_eq!(transform.on_transform_error, OnTransformError::Skip);
+    }
+
+    #[cfg(feature = "kafka")]
+    const BUILTINS: &str = "    columns:
+      - tables: [public.orders]
+        name: orders-shape
+        compute: { total: \"after.price * after.qty\" }
+        cast: { qty: int }
+        mask: { card: { keep_last: 4 } }
+        hash: { columns: [email], key: \"${HASH_KEY}\" }
+        set: { source_system: billing, version: 2 }
+        drop_if: \"after.test == true\"
+        explode: { expr: \"after.lines\", as: line }
+    route: { key: \"string(after.customer_id)\" }
+";
+
+    #[cfg(feature = "kafka")]
+    fn kafka_builtins(env: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
+        let yaml = with_pipeline_fields(BUILTINS).replace(
+            "sink: { kind: stdout }",
+            "sink: { kind: kafka, config: { brokers: 'k:9092', topic: cdc } }",
+        );
+        Config::parse_with_env(&yaml, env)
+    }
+
+    #[test]
+    #[cfg(feature = "kafka")]
+    fn parses_builtins() {
+        use walle_transform::{CastType, ExplodeSpec, MaskSpec};
+        let config =
+            kafka_builtins(|name| (name == "HASH_KEY").then(|| "0123456789abcdef-key".to_owned()))
+                .unwrap();
+        let transform = config.pipelines[0].transform_config();
+        let rule = &transform.columns[0];
+        assert_eq!(rule.name.as_deref(), Some("orders-shape"));
+        assert_eq!(rule.compute["total"], "after.price * after.qty");
+        assert_eq!(rule.cast["qty"], CastType::Int);
+        assert_eq!(
+            rule.mask["card"],
+            MaskSpec {
+                keep_first: 0,
+                keep_last: 4
+            }
+        );
+        let hash = rule.hash.as_ref().unwrap();
+        assert_eq!(hash.columns, vec!["email".to_owned()]);
+        assert_eq!(hash.key.expose(), "0123456789abcdef-key");
+        assert_eq!(rule.set["source_system"], serde_json::json!("billing"));
+        assert_eq!(rule.set["version"], serde_json::json!(2));
+        assert_eq!(rule.drop_if.as_deref(), Some("after.test == true"));
+        assert_eq!(
+            rule.explode,
+            Some(ExplodeSpec {
+                expr: "after.lines".to_owned(),
+                r#as: "line".to_owned()
+            })
+        );
+        assert_eq!(transform.route["key"], "string(after.customer_id)");
+        assert!(config.pipelines[0].rekeys());
+        // Compiles, too.
+        config.pipelines[0]
+            .compile_transform(&default_sink_registry())
+            .unwrap();
+    }
+
+    /// The interpolated hash key must be set: an unset `${HASH_KEY}` stops startup.
+    #[test]
+    #[cfg(feature = "kafka")]
+    fn builtins_need_the_hash_key_set() {
+        let err = kafka_builtins(no_env).unwrap_err().to_string();
+        assert!(err.contains("HASH_KEY"), "{err}");
+    }
+
+    /// Compile errors of `compute`, `drop_if` and `explode` quote the expression as written,
+    /// never an interpolated value, even when the value is what breaks it.
+    #[test]
+    fn column_compile_errors_never_quote_an_interpolated_value() {
+        for (rule, field, values) in [
+            (
+                "compute: { c: \"after.x == '${TOKEN}' &&\" }",
+                "columns[0].compute.c",
+                &["tok-secret-1"][..],
+            ),
+            // The value itself breaks the expression.
+            (
+                "compute: { c: \"after.x == '${TOKEN}'\" }",
+                "columns[0].compute.c",
+                &["tok'secret-1"][..],
+            ),
+            (
+                "drop_if: \"${TOKEN} == 1\"",
+                "columns[0].drop_if",
+                &["nope_secret_1"][..],
+            ),
+            (
+                "explode: { expr: \"after.l + '${TOKEN}' +\", as: e }",
+                "columns[0].explode.expr",
+                &["tok-secret-1"][..],
+            ),
+        ] {
+            for value in values {
+                let yaml = with_pipeline_fields(&format!(
+                    "    columns: [{{ tables: [public.t], {rule} }}]\n"
+                ));
+                let err = Config::parse_with_env(&yaml, |name| {
+                    (name == "TOKEN").then(|| (*value).to_owned())
+                })
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    err.starts_with(&format!("invalid config: pipeline p1: {field}: ")),
+                    "{err}"
+                );
+                assert!(err.contains("${TOKEN}"), "{err}");
+                assert!(!err.contains("secret"), "{err}");
+            }
+        }
+    }
+
+    /// `PipelineConfig`'s `Debug` includes `columns`: names only.
+    #[test]
+    fn pipeline_debug_never_prints_column_expressions() {
+        let yaml = with_pipeline_fields(
+            "    columns:
+      - tables: [public.t]
+        compute: { c: \"'${TOKEN}'\" }
+        set: { s: \"${TOKEN}\" }
+        drop_if: \"after.x == '${TOKEN}'\"
+        hash: { columns: [h], key: \"${TOKEN}-0123456789abcdef\" }
+",
+        );
+        let config = Config::parse_with_env(&yaml, |name| {
+            (name == "TOKEN").then(|| "tok-SECRET-1".to_owned())
+        })
+        .unwrap();
+        let shown = format!("{:?}", config.pipelines[0]);
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert!(
+            shown.contains("\"c\"") && shown.contains("\"s\""),
+            "{shown}"
+        );
     }
 
     #[test]

@@ -937,6 +937,11 @@ pub(crate) enum PipelineSink {
 pub(crate) const ROUTE_SPLITS_KEYS: &str = "route depends on row values: changes of one key can go \
      to different targets, and their order across targets is not kept";
 
+/// Why a `key` route is worth a warning (T3): the sink's record key changes, the partitioning
+/// does not.
+pub(crate) const ROUTE_REKEYS: &str = "route re-keys records: partitioning still follows the \
+     source key, so the order across source keys that share a new key is not guaranteed";
+
 /// Compile `pipeline`'s transform (validated config compiles; this repeats it for the worker).
 /// Warns once when its route reads row values (R8).
 pub(crate) fn build_transform(
@@ -952,6 +957,10 @@ pub(crate) fn build_transform(
     })?;
     if transform.route_may_split_keys() {
         tracing::warn!(pipeline = %pipeline.id, "{ROUTE_SPLITS_KEYS}");
+    }
+    // Even a `key` that reads only `key` warns: the new key can merge source keys (T3).
+    if pipeline.rekeys() {
+        tracing::warn!(pipeline = %pipeline.id, "{ROUTE_REKEYS}");
     }
     Ok(Arc::new(transform))
 }
@@ -1784,6 +1793,62 @@ sources:
                 .unwrap()
                 .route_may_split_keys()
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("buf").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Captured {
+            self.clone()
+        }
+    }
+
+    /// The log text `build_transform` emits for `p`.
+    fn warnings_of(p: &PipelineConfig) -> String {
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(captured.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            build_transform(&default_sink_registry(), p).unwrap();
+        });
+        String::from_utf8(captured.0.lock().expect("buf").clone()).expect("utf8")
+    }
+
+    #[test]
+    fn rekey_warns() {
+        let mut p = pipeline(
+            "kafka",
+            serde_json::json!({ "brokers": "localhost:9092", "topic": "cdc" }),
+            DeliveryGuarantee::AtLeastOnce,
+        );
+        assert!(!warnings_of(&p).contains("re-keys records"));
+        p.route
+            .insert("key".into(), "string(after.customer_id)".into());
+        let out = warnings_of(&p);
+        assert_eq!(out.matches("re-keys records").count(), 1, "{out}");
+        assert!(
+            out.contains("order across source keys that share a new key is not guaranteed"),
+            "{out}"
+        );
+        // It warns even when the expression reads only `key` (T3).
+        p.route.insert("key".into(), "string(key.id)".into());
+        let out = warnings_of(&p);
+        assert_eq!(out.matches("re-keys records").count(), 1, "{out}");
+        assert!(!out.contains("route depends on row values"), "{out}");
     }
 
     fn pipeline(

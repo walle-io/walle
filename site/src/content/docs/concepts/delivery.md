@@ -150,22 +150,27 @@ epochs of different pipelines (or partitions) are unrelated. Use one of these:
   `walle-partition`). Reject a delivery whose epoch is lower, with HTTP 409 for a webhook. This
   drops every stale delivery. Keyed by partition alone, it would reject genuine deliveries of a
   second pipeline posting to the same receiver.
-- **Apply by offset.** Keep, per (`walle-pipeline`, key), the `offset` of the last change applied,
-  where the key is the change's `source_id`, `namespace`, `table` and primary `key`. Apply a change
-  only if its `offset` is greater. The offset is the change's position in its source's stream of
-  that partition (from payload v1). Every pipeline of a source sees the same offset for a change,
-  other sources number their streams independently, and entries written before migration `0017`
-  share one numbering across sources (see
-  [the shared range](/walle/concepts/internal-log/#the-shared-range)), so the offset alone is not
-  unique to a key. It never goes down for a key, across that upgrade too. This also makes ordinary
-  `at_least_once` replays harmless.
+- **Apply by offset and output index.** Keep, per (`walle-pipeline`, key), the
+  `(offset, output_index)` of the last change applied, where the key is the change's `source_id`,
+  `namespace`, `table` and primary `key`. Apply a change only if its `(offset, output_index)` is
+  greater, compared lexicographically, an absent `output_index` being 0. The outputs of one
+  [fanned-out](/walle/concepts/routing/#fan-out) change share its offset and differ only in
+  `output_index`: compared by `offset` alone, every output after the first would be dropped. The
+  offset is the change's position in its source's stream of that partition (from payload v1).
+  Every pipeline of a source sees the same offset for a change, other sources number their
+  streams independently, and entries written before migration `0017` share one numbering across
+  sources (see [the shared range](/walle/concepts/internal-log/#the-shared-range)), so the offset
+  alone is not unique to a key. It never goes down for a key, across that upgrade too. This also
+  makes ordinary `at_least_once` replays harmless.
 
-| sink        | pipeline                        | partition                        | epoch                        | offset                                |
-| ----------- | ------------------------------- | -------------------------------- | ---------------------------- | ------------------------------------- |
-| webhook     | `walle-pipeline` request header | `walle-partition` request header | `walle-epoch` request header | `offset` of each element of `changes` |
-| Kafka, NATS | `walle-pipeline` record header  | `walle-partition` record header  | `walle-epoch` record header  | `offset` in the value                 |
-| SQS, SNS    | `walle-pipeline` attribute      | `walle-partition` attribute      | `walle-epoch` attribute      | `offset` in the body                  |
-| Redis       | `walle-pipeline` entry field    | `walle-partition` entry field    | `walle-epoch` entry field    | `offset` in the `payload` field       |
+| sink        | pipeline                        | partition                        | epoch                        | offset                                | output index                                                              |
+| ----------- | ------------------------------- | -------------------------------- | ---------------------------- | ------------------------------------- | ------------------------------------------------------------------------- |
+| webhook     | `walle-pipeline` request header | `walle-partition` request header | `walle-epoch` request header | `offset` of each element of `changes` | `output_index` of each element of `changes`                               |
+| Kafka, NATS | `walle-pipeline` record header  | `walle-partition` record header  | `walle-epoch` record header  | `offset` in the value                 | `output_index` in the value, and the `walle-output-index` header          |
+| SQS, SNS    | `walle-pipeline` attribute      | `walle-partition` attribute      | `walle-epoch` attribute      | `offset` in the body                  | `output_index` in the body                                                |
+| Redis       | `walle-pipeline` entry field    | `walle-partition` entry field    | `walle-epoch` entry field    | `offset` in the `payload` field       | `output_index` in the `payload` field, and the `walle-output-index` field |
+
+`output_index` and `walle-output-index` are present only when the index is above 0.
 
 A 409 does not hurt walle. The stale owner treats it as a fatal error but cannot park the change,
 because its lease is gone, so nothing changes. The new owner never sees the 409 from a receiver
