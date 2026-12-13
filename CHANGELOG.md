@@ -6,6 +6,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Features
 
+- **transforms:** SQL enrichment (plan 16b) (6f8cf8f)
 - **transforms:** Column built-ins and fan-out (plan 16a) (76b5acc)
 - **eos:** Log identity in exactly-once sink commits (plan 15) (6532e41)
 - **single:** Single-container mode on SQLite (plan 14) (312d7e7)
@@ -50,6 +51,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after plan 16a (313c659)
 - Regenerate the changelog after the pipelined-emit test fix (4053698)
 - Regenerate the changelog after plan 15 (a1af952)
 - Regenerate the changelog after the SQLite open fix (3f3722d)
