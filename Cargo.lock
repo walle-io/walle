@@ -6663,6 +6663,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "walle-core",
 ]
@@ -6675,14 +6676,15 @@ dependencies = [
  "cel",
  "chrono",
  "hmac 0.13.0",
+ "humantime",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "thiserror 2.0.21",
  "tracing",
- "tracing-subscriber",
  "walle-core",
+ "walle-testkit",
 ]
 
 [[package]]
@@ -6708,7 +6710,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "walle-core",
  "walle-telemetry",

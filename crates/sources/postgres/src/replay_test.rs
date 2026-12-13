@@ -300,6 +300,7 @@ async fn replay_after_poison_keeps_chunk_order() {
     let cells = [Cell::I32(id), Cell::I32(v)];
     let change = Change {
         output_index: 0,
+        enriched: None,
         source_id: SourceId::from("src"),
         namespace: "public".into(),
         table: "t".into(),

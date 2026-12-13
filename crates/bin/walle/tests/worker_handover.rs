@@ -664,6 +664,7 @@ mod kafka {
         use walle_core::{Op, Origin, Position, Row, SourceId, Value};
         walle_core::Change {
             output_index: 0,
+            enriched: None,
             source_id: SourceId::from(source),
             namespace: "public".into(),
             table: "items".into(),

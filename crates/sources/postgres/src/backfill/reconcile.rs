@@ -981,6 +981,7 @@ mod tests {
     fn change(table: &str, key: i64, xid: Option<u64>, op: Op) -> Change {
         Change {
             output_index: 0,
+            enriched: None,
             source_id: SourceId::from("src"),
             namespace: "public".into(),
             table: table.into(),
@@ -1850,38 +1851,11 @@ mod tests {
         assert_eq!(r.history_floor(), Some(40));
     }
 
-    /// Log lines written by `tracing` on the current thread.
-    #[derive(Clone, Default)]
-    struct LogBuf(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for LogBuf {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
-        type Writer = LogBuf;
-        fn make_writer(&'a self) -> LogBuf {
-            self.clone()
-        }
-    }
-
     /// At the cap, while a window opened long ago still waits for its snapshot, the WARN blames
     /// the backfill reads in flight and names the table, not a long-running source transaction.
     #[test]
     fn history_warn_names_the_waiting_window() {
-        let log = LogBuf::default();
-        let _guard = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_writer(log.clone())
-                .with_ansi(false)
-                .finish(),
-        );
+        let log = walle_testkit::logs::Capture::start();
         let (fake, r) = setup();
         r.set_history_cap(64);
         r.activate();
@@ -1902,7 +1876,7 @@ mod tests {
             xid += 1;
             stream(&r, &fake, xid, 1, Some(xid));
         }
-        let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+        let text = log.text();
         assert!(text.contains("WARN"), "the cap was hit: {text}");
         assert!(text.contains("reads in flight"), "{text}");
         assert!(text.contains("public.slow"), "{text}");
@@ -1912,15 +1886,7 @@ mod tests {
 
     /// Captures the log lines `f` writes, on this thread.
     fn logs(f: impl FnOnce()) -> String {
-        let log = LogBuf::default();
-        let _guard = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_writer(log.clone())
-                .with_ansi(false)
-                .finish(),
-        );
-        f();
-        String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned()
+        walle_testkit::logs::capture(f)
     }
 
     /// One slow read and no snapshot reported since it opened: nothing newer could prune the

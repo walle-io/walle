@@ -1,6 +1,6 @@
 //! `walle.yaml`: parsing, `${ENV}` interpolation and validation.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,13 +16,14 @@ use walle_core::{Op, RouteField};
 use walle_source_postgres::{BackfillConfig, PostgresSourceConfig, ThrottleConfig};
 use walle_telemetry::TelemetryConfig;
 use walle_transform::{
-    ColumnRule, CompileError, OnTransformError, TableSelection, Transform, TransformConfig,
+    ColumnRule, CompileError, EnrichConfig, OnTransformError, TableSelection, Transform,
+    TransformConfig,
 };
 use walle_worker::{Discard, Exhausted, FailurePolicy, ParkLimits, RetryPolicy};
 
 use walle_log_sqlite::SqliteUrl;
 
-use crate::redact::redact_url;
+use crate::redact::{passwords, redact_url};
 use crate::registry::default_sink_registry;
 
 /// `walle.yaml`.
@@ -987,6 +988,10 @@ pub struct PipelineConfig {
     /// Route field (declared by the sink kind) to CEL expression.
     #[serde(default)]
     pub route: BTreeMap<String, String>,
+    /// SQL enrichments: per batch, one read-only query each, whose rows are attached to the
+    /// changes of the tables it matches under `enriched.<name>`. Omitted: none.
+    #[serde(default)]
+    pub enrich: Vec<EnrichConfig>,
     /// What a filter, route or column error does to the change. Omitted: `dead`.
     #[serde(default)]
     pub on_transform_error: OnTransformError,
@@ -1010,7 +1015,49 @@ pub struct Written {
     pub route: BTreeMap<String, String>,
     /// One entry per `columns[]` rule.
     pub columns: Vec<WrittenColumn>,
+    /// One entry per `enrich[]` entry.
+    pub enrich: Vec<WrittenEnrich>,
 }
+
+/// The `query` and `join_on` of one enrichment, as written. Its `dsn` has no entry: it is shown
+/// as `<redacted>` always.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WrittenEnrich {
+    pub query: Option<String>,
+    pub join_on: Option<String>,
+}
+
+impl WrittenEnrich {
+    fn of_config(enrich: &EnrichConfig) -> Self {
+        Self {
+            query: Some(enrich.query.clone()),
+            join_on: Some(enrich.join_on.clone()),
+        }
+    }
+
+    fn of_tree(enrich: &serde_json::Value) -> Self {
+        let text = |name: &str| enrich.get(name).and_then(|v| v.as_str()).map(str::to_owned);
+        Self {
+            query: text("query"),
+            join_on: text("join_on"),
+        }
+    }
+}
+
+/// The index `i` of an `enrich[i].join_on` config path.
+fn enrich_join_on(path: &str) -> Option<usize> {
+    let rest = path.strip_prefix("enrich[")?;
+    let (index, rest) = rest.split_once(']')?;
+    (rest == ".join_on").then_some(())?;
+    index.parse().ok()
+}
+
+/// What walle itself says of an enrichment query at start: it quotes nothing of the query.
+const OWN_ENRICH_MESSAGES: [&str; 3] = [
+    "the query takes exactly one parameter",
+    "result has no column ",
+    "key holds a NUL character",
+];
 
 /// The `compute`, `set`, `drop_if` and `explode` of one column rule, as written. A `hash.key`
 /// has no entry: it is shown as `<redacted>` always.
@@ -1157,6 +1204,13 @@ impl Written {
                     .flatten()
                     .map(WrittenColumn::of_tree)
                     .collect(),
+                enrich: pipeline
+                    .get("enrich")
+                    .and_then(|e| e.as_array())
+                    .into_iter()
+                    .flatten()
+                    .map(WrittenEnrich::of_tree)
+                    .collect(),
             })
             .collect()
     }
@@ -1187,6 +1241,70 @@ impl PipelineConfig {
         }
     }
 
+    /// The enrichments' `query` and `join_on` as shown: as written, `${NAME}` references intact.
+    pub fn shown_enrich(&self) -> Vec<WrittenEnrich> {
+        match &self.written {
+            Some(written) => written.enrich.clone(),
+            None => self.enrich.iter().map(WrittenEnrich::of_config).collect(),
+        }
+    }
+
+    /// The message of a start error of enrichment `index` (preparing its query, or reaching its
+    /// database) that is safe to show. Its `dsn` (whole, its password and its host) is
+    /// `<redacted>` and interpolated values are masked. When its `query` has a `${NAME}`
+    /// interpolated, a database message quoting any word of that value is not shown: Postgres
+    /// quotes tokens of the query (`syntax error at or near "..."`), which can be part of the
+    /// value, so a message naming the references is shown instead.
+    pub fn shown_enrich_error(&self, index: usize, message: &str) -> String {
+        let mut shown = message.to_owned();
+        if let Some(dsn) = self.enrich.get(index).and_then(|e| e.dsn.as_ref()) {
+            let dsn = dsn.expose();
+            let mut parts = vec![dsn.to_owned()];
+            parts.extend(passwords(dsn));
+            if let Ok(url) = url::Url::parse(dsn) {
+                parts.extend(url.host_str().map(str::to_owned));
+            }
+            parts.retain(|p| !p.is_empty());
+            parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
+            for part in parts {
+                shown = shown.replace(&part, "<redacted>");
+            }
+        }
+        let used = self.enrich.get(index).map(|e| e.query.as_str());
+        let written = self.shown_enrich().get(index).and_then(|e| e.query.clone());
+        if let (Some(used), Some(written)) = (used, written)
+            && used != written
+            && !OWN_ENRICH_MESSAGES.iter().any(|own| shown.starts_with(own))
+        {
+            let names = std::cell::RefCell::new(Vec::new());
+            let _ = interpolate(&written, &|name: &str| {
+                names.borrow_mut().push(name.to_owned());
+                Some(String::new())
+            });
+            let names = names.into_inner();
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            let in_message: BTreeSet<&str> = shown.split(|c: char| !word(c)).collect();
+            // A word under 4 characters is too common to mean the value (`1`, `at`, `id`); the
+            // mask below still hides a short value that is a whole token.
+            let quotes_a_value = self
+                .interpolated
+                .0
+                .iter()
+                .filter(|(name, _)| names.contains(name))
+                .flat_map(|(_, value)| value.split(|c: char| !word(c)))
+                .any(|w| w.chars().count() >= 4 && in_message.contains(w));
+            if quotes_a_value {
+                let references: Vec<String> = names.iter().map(|n| format!("${{{n}}}")).collect();
+                return format!(
+                    "the database's message is not shown: it could quote the value of {}, \
+                     interpolated into the query",
+                    references.join(", ")
+                );
+            }
+        }
+        self.interpolated.mask(shown)
+    }
+
     /// The message of `error` that is safe to show. When the failing expression had a
     /// `${NAME}` interpolated, the compiler's message can quote the value (the whole text, or a
     /// token of it), so the message is that of compiling the expression as written instead or,
@@ -1209,8 +1327,11 @@ impl PipelineConfig {
                 single.filter = written.filter.clone();
                 (self.filter.as_deref(), written.filter.as_deref())
             }
-            None => match ColumnField::parse(&error.field) {
-                Some((i, column)) => {
+            None => match (
+                ColumnField::parse(&error.field),
+                enrich_join_on(&error.field),
+            ) {
+                (Some((i, column)), _) => {
                     let rule = self.columns.get(i);
                     let shown = written.columns.get(i).and_then(|c| column.of(c));
                     if let (Some(rule), Some(shown)) = (rule, shown) {
@@ -1219,7 +1340,19 @@ impl PipelineConfig {
                     }
                     (rule.and_then(|r| column.of_rule(r)), shown)
                 }
-                None => return error.message.clone(),
+                (None, Some(i)) => {
+                    let used = self.enrich.get(i);
+                    let shown = written.enrich.get(i).and_then(|e| e.join_on.as_deref());
+                    if let (Some(used), Some(shown)) = (used, shown) {
+                        single.enrich = vec![EnrichConfig {
+                            join_on: shown.to_owned(),
+                            ..used.clone()
+                        }];
+                        field = "enrich[0].join_on".to_owned();
+                    }
+                    (used.map(|e| e.join_on.as_str()), shown)
+                }
+                (None, None) => return error.message.clone(),
             },
         };
         let (Some(used), Some(shown)) = (used, shown) else {
@@ -1253,6 +1386,7 @@ impl PipelineConfig {
             filter: self.filter.clone(),
             columns: self.columns.clone(),
             route: self.route.clone(),
+            enrich: self.enrich.clone(),
             on_transform_error: self.on_transform_error,
         }
     }
@@ -1274,14 +1408,23 @@ impl PipelineConfig {
                     self.shown_route().get(name).map(String::as_str)
                 }
                 Some(_) => None,
-                None => match ColumnField::parse(&error.field) {
-                    Some((i, column)) => self
+                None => match (
+                    ColumnField::parse(&error.field),
+                    enrich_join_on(&error.field),
+                ) {
+                    (Some((i, column)), _) => self
                         .written
                         .as_ref()
                         .and_then(|w| w.columns.get(i))
                         .and_then(|c| column.of(c))
                         .or_else(|| self.columns.get(i).and_then(|r| column.of_rule(r))),
-                    None => self.shown_filter().filter(|_| error.field == "filter"),
+                    (None, Some(i)) => self
+                        .written
+                        .as_ref()
+                        .and_then(|w| w.enrich.get(i))
+                        .and_then(|e| e.join_on.as_deref())
+                        .or_else(|| self.enrich.get(i).map(|e| e.join_on.as_str())),
+                    (None, None) => self.shown_filter().filter(|_| error.field == "filter"),
                 },
             };
             if let Some(src) = expression {
@@ -1855,9 +1998,25 @@ impl Config {
             if let Err(why) = pipeline.compile_transform(registry) {
                 return invalid(format!("pipeline {}: {why}", pipeline.id));
             }
+            // Never quoted: a `dsn` holds a password.
+            for (j, enrich) in pipeline.enrich.iter().enumerate() {
+                let dsn = enrich.dsn.as_ref().map(|d| d.expose());
+                if dsn.is_some_and(|d| !is_postgres_url(d)) {
+                    return invalid(format!(
+                        "pipeline {}: enrich[{j}].dsn: must be a postgres:// or postgresql:// URL",
+                        pipeline.id
+                    ));
+                }
+            }
         }
         Ok(())
     }
+}
+
+/// Whether `url` is a `postgres://` or `postgresql://` URL.
+fn is_postgres_url(url: &str) -> bool {
+    (url.starts_with("postgres://") || url.starts_with("postgresql://"))
+        && url::Url::parse(url).is_ok()
 }
 
 fn interpolate_tree(
@@ -1935,6 +2094,7 @@ impl std::fmt::Debug for PipelineConfig {
             .field("filter", &self.shown_filter())
             .field("columns", &self.columns)
             .field("route", self.shown_route())
+            .field("enrich", &self.enrich)
             .field("on_transform_error", &self.on_transform_error)
             .finish_non_exhaustive()
     }
@@ -3805,6 +3965,196 @@ pipelines:
             shown.contains("\"c\"") && shown.contains("\"s\""),
             "{shown}"
         );
+    }
+
+    const ENRICH: &str = "    enrich:
+      - name: customer
+        tables: [public.orders, \"sales.*\"]
+        query: \"SELECT id, name, plan FROM customers WHERE id = ANY($1::int8[])\"
+        key: id
+        join_on: \"after != null ? after.customer_id : (before != null ? before.customer_id : null)\"
+        required: true
+        dsn: \"postgres://reader:${DB_PASS}@replica.internal:5432/app\"
+        timeout: 2s
+        max_connections: 8
+";
+
+    fn db_pass(name: &str) -> Option<String> {
+        (name == "DB_PASS").then(|| "pass-for-tests".to_owned())
+    }
+
+    /// Every `enrich` field parses; `dsn` is interpolated, and never shown by `Debug`.
+    #[test]
+    fn parses_enrich() {
+        let config = Config::parse_with_env(&with_pipeline_fields(ENRICH), db_pass).unwrap();
+        let pipeline = &config.pipelines[0];
+        let transform = pipeline.transform_config();
+        assert_eq!(transform.enrich, pipeline.enrich);
+        let [enrich] = &pipeline.enrich[..] else {
+            panic!("{:?}", pipeline.enrich);
+        };
+        assert_eq!(enrich.name, "customer");
+        assert_eq!(enrich.tables, ["public.orders", "sales.*"]);
+        assert_eq!(
+            enrich.query,
+            "SELECT id, name, plan FROM customers WHERE id = ANY($1::int8[])"
+        );
+        assert_eq!(enrich.key, "id");
+        assert_eq!(
+            enrich.join_on,
+            "after != null ? after.customer_id : (before != null ? before.customer_id : null)"
+        );
+        assert!(enrich.required);
+        assert_eq!(
+            enrich.dsn.as_ref().map(|d| d.expose()),
+            Some("postgres://reader:pass-for-tests@replica.internal:5432/app")
+        );
+        assert_eq!(enrich.timeout, Duration::from_secs(2));
+        assert_eq!(enrich.max_connections, 8);
+        // As written.
+        assert_eq!(
+            pipeline.shown_enrich(),
+            vec![WrittenEnrich {
+                query: Some(enrich.query.clone()),
+                join_on: Some(enrich.join_on.clone()),
+            }]
+        );
+        pipeline
+            .compile_transform(&default_sink_registry())
+            .unwrap();
+        let shown = format!("{config:?}");
+        assert!(!shown.contains("pass-for-tests"), "{shown}");
+        assert!(!shown.contains("replica.internal"), "{shown}");
+        assert!(shown.contains("customer"), "{shown}");
+        // The defaults.
+        let minimal = "    enrich:
+      - { name: c, tables: [public.o], query: \"SELECT 1 AS id\", key: id, join_on: after.c }
+";
+        let config = parse(&with_pipeline_fields(minimal)).unwrap();
+        let enrich = &config.pipelines[0].enrich[0];
+        assert!(!enrich.required);
+        assert_eq!(enrich.dsn, None);
+        assert_eq!(enrich.timeout, Duration::from_secs(5));
+        assert_eq!(enrich.max_connections, 4);
+    }
+
+    /// A `dsn` must be a Postgres URL; the error never quotes it.
+    #[test]
+    fn enrich_dsn_must_be_a_postgres_url() {
+        for dsn in [
+            "mysql://reader:${DB_PASS}@replica.internal/app",
+            "replica.internal ${DB_PASS}",
+        ] {
+            let yaml = with_pipeline_fields(&ENRICH.replace(
+                "postgres://reader:${DB_PASS}@replica.internal:5432/app",
+                dsn,
+            ));
+            let err = Config::parse_with_env(&yaml, db_pass)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                err,
+                "invalid config: pipeline p1: enrich[0].dsn: must be a postgres:// or \
+                 postgresql:// URL"
+            );
+        }
+        let yaml = with_pipeline_fields(&ENRICH.replace("postgres://", "postgresql://"));
+        Config::parse_with_env(&yaml, db_pass).unwrap();
+    }
+
+    /// An interpolated value in `query` or `join_on` never appears in a compile error or in an
+    /// enrichment's start error, and the `dsn` never does.
+    #[test]
+    fn enrich_errors_shown_as_written() {
+        let env = |name: &str| match name {
+            "TENANT" => Some("tenant secret_word".to_owned()),
+            "DB_PASS" => Some("pass-for-tests".to_owned()),
+            _ => None,
+        };
+        // A compile error of `join_on` quotes it as written.
+        for join_on in [
+            "after.customer_id == '${TENANT}' &&",
+            "after.customer_id + '${TENANT}' +",
+        ] {
+            let yaml = with_pipeline_fields(&ENRICH.replace(
+                "after != null ? after.customer_id : (before != null ? before.customer_id : null)",
+                join_on,
+            ));
+            let err = Config::parse_with_env(&yaml, env).unwrap_err().to_string();
+            assert!(
+                err.starts_with("invalid config: pipeline p1: enrich[0].join_on: "),
+                "{err}"
+            );
+            assert!(err.contains("${TENANT}"), "{err}");
+            assert!(!err.contains("secret_word"), "{err}");
+        }
+        // A start error of an interpolated query: Postgres quotes a token of the value.
+        let yaml = with_pipeline_fields(
+            &ENRICH.replace("WHERE id = ANY", "WHERE tenant = ${TENANT} AND id = ANY"),
+        );
+        let config = Config::parse_with_env(&yaml, env).unwrap();
+        let pipeline = &config.pipelines[0];
+        for message in [
+            "syntax error at or near \"secret_word\"",
+            "column \"tenant secret_word\" does not exist",
+        ] {
+            let shown = pipeline.shown_enrich_error(0, message);
+            assert!(!shown.contains("secret_word"), "{shown}");
+            assert!(shown.contains("${TENANT}"), "{shown}");
+        }
+        // walle's own messages quote nothing of the query, and a message that quotes no word of
+        // the value is shown.
+        let own = "the query takes exactly one parameter, $1; it has 2";
+        assert_eq!(pipeline.shown_enrich_error(0, own), own);
+        let refused = "error communicating with database: Connection refused";
+        assert_eq!(pipeline.shown_enrich_error(0, refused), refused);
+        // The dsn: whole, its password and its host.
+        let shown = pipeline.shown_enrich_error(
+            0,
+            "cannot connect to postgres://reader:pass-for-tests@replica.internal:5432/app \
+             (replica.internal: password pass-for-tests rejected)",
+        );
+        assert!(!shown.contains("pass-for-tests"), "{shown}");
+        assert!(!shown.contains("replica.internal"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+        // A value word under 4 characters does not hide a message (R14); the mask still applies.
+        let short = |name: &str| match name {
+            "TENANT" => Some("1".to_owned()),
+            "DB_PASS" => Some("pass-for-tests".to_owned()),
+            _ => None,
+        };
+        let config = Config::parse_with_env(&yaml, short).unwrap();
+        let shown = config.pipelines[0]
+            .shown_enrich_error(0, "operator does not exist: integer = text (position 1)");
+        assert_eq!(
+            shown,
+            "operator does not exist: integer = text (position ${TENANT})"
+        );
+        // A query with nothing interpolated shows the database's message.
+        let config = Config::parse_with_env(&with_pipeline_fields(ENRICH), env).unwrap();
+        let message = "relation \"customers\" does not exist";
+        assert_eq!(config.pipelines[0].shown_enrich_error(0, message), message);
+    }
+
+    /// Value words are split on Unicode, not only ASCII, letters and digits: a message quoting
+    /// a non-ASCII word of an interpolated value is hidden, with no fragment of it shown.
+    #[test]
+    fn enrich_errors_hide_non_ascii_value_words() {
+        let env = |name: &str| match name {
+            "TENANT" => Some("tenant pässwörd".to_owned()),
+            "DB_PASS" => Some("pass-for-tests".to_owned()),
+            _ => None,
+        };
+        let yaml = with_pipeline_fields(
+            &ENRICH.replace("WHERE id = ANY", "WHERE tenant = ${TENANT} AND id = ANY"),
+        );
+        let config = Config::parse_with_env(&yaml, env).unwrap();
+        let shown =
+            config.pipelines[0].shown_enrich_error(0, "syntax error at or near \"pässwörd\"");
+        for fragment in ["pässwörd", "ssw", "rd\""] {
+            assert!(!shown.contains(fragment), "{shown}");
+        }
+        assert!(shown.contains("${TENANT}"), "{shown}");
     }
 
     #[test]

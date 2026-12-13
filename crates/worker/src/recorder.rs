@@ -4,10 +4,10 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use opentelemetry::KeyValue;
-use walle_core::Change;
 use walle_core::parking::ParkedStatus;
 use walle_core::retention::LimitKind;
 use walle_core::sink::{ErrorClass, SinkError};
+use walle_core::{Change, EnrichErrorKind};
 use walle_telemetry::WorkerMetrics;
 use walle_transform::{FilterReason, OnTransformError, Stage};
 
@@ -77,7 +77,14 @@ const FILTER_REASONS: [FilterReason; 5] = [
     FilterReason::DropIf,
     FilterReason::ExplodeEmpty,
 ];
-const STAGES: [Stage; 4] = [Stage::Filter, Stage::Route, Stage::Columns, Stage::Compute];
+/// The `stage` attribute of `walle.transform.errors`, indexed by `stage as usize`.
+const STAGES: [Stage; 5] = [
+    Stage::Filter,
+    Stage::Route,
+    Stage::Columns,
+    Stage::Compute,
+    Stage::Enrich,
+];
 const TRANSFORM_ACTIONS: [OnTransformError; 2] = [OnTransformError::Dead, OnTransformError::Skip];
 
 /// The `path` and `outcome` attributes of `walle.transactions`.
@@ -98,7 +105,7 @@ pub(crate) struct Recorder {
     parked: [[KeyValue; 2]; 2],
     tombstones: [[KeyValue; 2]; 5],
     filtered: [[KeyValue; 2]; FILTER_REASONS.len()],
-    transform_errors: [[[KeyValue; 3]; 2]; 4],
+    transform_errors: [[[KeyValue; 3]; 2]; STAGES.len()],
     discarded: [[KeyValue; 2]; 3],
 }
 
@@ -273,6 +280,36 @@ impl Recorder {
         self.metrics.transform_outputs.add(outputs, &attributes);
     }
 
+    /// One lookup of the enrichment `name` for `keys` distinct join values took `elapsed` and
+    /// matched `rows` rows, or failed with `error`. Called once per enrichment per batch, so the
+    /// attributes are built here.
+    pub(crate) fn enrich(
+        &self,
+        name: &str,
+        elapsed: Duration,
+        keys: usize,
+        result: Result<usize, EnrichErrorKind>,
+    ) {
+        let attributes = [
+            self.pipeline[0].clone(),
+            KeyValue::new("enrichment", name.to_owned()),
+        ];
+        self.metrics
+            .enrich_duration
+            .record(elapsed.as_secs_f64(), &attributes);
+        self.metrics.enrich_keys.add(keys as u64, &attributes);
+        match result {
+            Ok(rows) => self.metrics.enrich_rows.add(rows as u64, &attributes),
+            Err(kind) => {
+                let [pipeline, enrichment] = attributes;
+                self.metrics.enrich_errors.add(
+                    1,
+                    &[pipeline, enrichment, KeyValue::new("kind", kind.as_str())],
+                );
+            }
+        }
+    }
+
     /// Exhaustive, so a new limit cannot be added without a slot in [`LIMITS`].
     const fn limit_index(limit: LimitKind) -> usize {
         match limit {
@@ -352,12 +389,14 @@ mod tests {
         recorder.transform_error(Stage::Route, OnTransformError::Skip);
         recorder.transform_error(Stage::Columns, OnTransformError::Dead);
         recorder.transform_error(Stage::Compute, OnTransformError::Skip);
+        recorder.transform_error(Stage::Enrich, OnTransformError::Dead);
         let snapshot = capture.collect().await;
         for (stage, action, n) in [
             ("filter", "dead", 1.0),
             ("route", "skip", 2.0),
             ("columns", "dead", 1.0),
             ("compute", "skip", 1.0),
+            ("enrich", "dead", 1.0),
         ] {
             assert_eq!(
                 snapshot.counter(
@@ -367,6 +406,38 @@ mod tests {
                 Some(n)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn enrich_metrics_have_enrichment_and_kind() {
+        let capture = MetricsCapture::new();
+        let recorder = recorder(&capture);
+        recorder.enrich("customer", Duration::from_millis(3), 4, Ok(2));
+        recorder.enrich(
+            "customer",
+            Duration::from_millis(1),
+            1,
+            Err(EnrichErrorKind::Timeout),
+        );
+        let snapshot = capture.collect().await;
+        let at = [("pipeline", "p"), ("enrichment", "customer")];
+        assert_eq!(
+            snapshot.histogram_count("walle.enrich.duration", &at),
+            Some(2)
+        );
+        assert_eq!(snapshot.counter("walle.enrich.keys", &at), Some(5.0));
+        assert_eq!(snapshot.counter("walle.enrich.rows", &at), Some(2.0));
+        assert_eq!(
+            snapshot.counter(
+                "walle.enrich.errors",
+                &[
+                    ("pipeline", "p"),
+                    ("enrichment", "customer"),
+                    ("kind", "timeout")
+                ]
+            ),
+            Some(1.0)
+        );
     }
 
     /// A fanned-out change samples its delivery latency once (as `read` samples it once), while

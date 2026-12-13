@@ -8,6 +8,7 @@ pub mod cluster;
 pub mod config_schema;
 pub mod control;
 pub mod emit;
+pub mod enrich;
 pub mod group_key;
 pub mod health;
 pub mod instances;
@@ -27,6 +28,7 @@ pub mod template;
 pub mod value;
 
 pub use change::{Change, LogicalMessage, Op, Origin, Row, SourceId, Txn};
+pub use enrich::{EnrichError, EnrichErrorKind, Enriched, Enricher};
 pub use partition::partition_for;
 pub use position::Position;
 pub use route::{Route, RouteField, RouteKind, RouteValue};

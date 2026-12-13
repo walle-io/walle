@@ -5,7 +5,7 @@
 //! [`ReaderSupervisor`] (the source runs only while this process leads it) and workers run the
 //! partitions they hold ([`Assignment::Leased`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +17,6 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use walle_api::server::{ApiBound, ApiServer};
 use walle_api::state::{ApiState, InstanceInfo, Stores};
-use walle_core::SourceId;
 use walle_core::audit::AuditError;
 use walle_core::backfill::{BackfillError, BackfillStore};
 use walle_core::cluster::{
@@ -26,7 +25,7 @@ use walle_core::cluster::{
 };
 use walle_core::control::{ControlError, PauseGate};
 use walle_core::emit::{AppendGate, Emitter, LogEmitter};
-use walle_core::health::Readiness;
+use walle_core::health::{Readiness, ReadyFlag};
 use walle_core::instances::{InstanceError, InstanceRegistry, STALE_AFTER};
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogStore, WriterLease};
 use walle_core::migrations::MigrationError;
@@ -35,17 +34,20 @@ use walle_core::retention::LogRetention;
 use walle_core::schema::{SchemaError, SchemaRegistry};
 use walle_core::sink::{DeliveryGuarantee, Sink, SinkError, SinkRegistry, TransactionalSink};
 use walle_core::source::{Source, SourceError};
+use walle_core::{EnrichError, Enricher, SourceId};
 use walle_log_sql::PgLeases;
 use walle_log_sqlite::DataFileLock;
 use walle_source_postgres::{
-    InitialSnapshot, MemoryBackpressure, PostgresSource, PostgresSourceConfig, RetentionBacklog,
-    SlotStatsHandle, TakeoverPolicy,
+    EnrichSpec, EnrichStartError, InitialSnapshot, MemoryBackpressure, PgEnricher, PostgresSource,
+    PostgresSourceConfig, RetentionBacklog, SlotStatsHandle, TakeoverPolicy,
 };
 use walle_telemetry::{
     ClusterMetrics, LogMetrics, MeteredLog, SourceMetrics, Telemetry, WorkerMetrics,
 };
 use walle_transform::Transform;
-use walle_worker::{Assignment, FailurePolicy, PartitionStatus, Worker, WorkerConfig, WorkerError};
+use walle_worker::{
+    Assignment, FailurePolicy, INFRA_RETRY, PartitionStatus, Worker, WorkerConfig, WorkerError,
+};
 
 use crate::cli::Role;
 use crate::config::{Config, Interpolated, PipelineConfig, SourceConfig, SystemBackend};
@@ -266,11 +268,40 @@ async fn run_unmasked(
 
     // Build every sink and transform before touching the network, so bad config fails fast.
     let registry = sink_registry(&telemetry.meter());
-    let mut sinks: Vec<(&PipelineConfig, PipelineSink, Arc<Transform>)> = Vec::new();
+    let mut sinks: Vec<BuiltPipeline<'_>> = Vec::new();
+    let mut enrich_retry = None;
     if run_workers {
+        // One enricher per process: enrichments on one DSN share its pool, whichever pipeline
+        // they belong to. Lazy: it connects at its first prepare.
+        let slots = enrich_slots(&config);
+        let enricher = (!slots.is_empty()).then(|| {
+            Arc::new(PgEnricher::new(
+                slots.iter().map(|s| s.spec.clone()).collect(),
+            ))
+        });
         for pipeline in &config.pipelines {
             let transform = build_transform(&registry, pipeline)?;
-            sinks.push((pipeline, build_sink(&registry, pipeline)?, transform));
+            let pipeline_enricher = enricher
+                .as_ref()
+                .filter(|_| !pipeline.enrich.is_empty())
+                .map(|e| PipelineEnricher::of(pipeline, Arc::clone(e) as Arc<dyn Enricher>));
+            sinks.push((
+                pipeline,
+                build_sink(&registry, pipeline)?,
+                transform,
+                pipeline_enricher,
+            ));
+        }
+        if let Some(enricher) = enricher {
+            enrich_retry = start_enrichment(
+                &config,
+                &slots,
+                enricher,
+                readiness,
+                WorkerMetrics::new(&telemetry.meter()),
+                &shutdown,
+            )
+            .await?;
         }
     }
 
@@ -299,6 +330,9 @@ async fn run_unmasked(
     // Every store comes from here. Postgres: lazy pools by role, so a role this process does not
     // run opens nothing.
     let system = SystemDb::connect(&config, Purpose::Run).await?;
+    // An enrichment whose database was unreachable at start is prepared in the background.
+    let retry_stop = shutdown.child_token();
+    let retry = enrich_retry.map(|retry| tokio::spawn(retry.run(retry_stop.clone())));
     let result = run_on(
         &config,
         &system,
@@ -313,6 +347,10 @@ async fn run_unmasked(
         hooks,
     )
     .await;
+    retry_stop.cancel();
+    if let Some(retry) = retry {
+        let _ = retry.await;
+    }
     // SQLite: close the file before the lock is released, so the next process finds it at rest.
     if system.is_sqlite() {
         system.close().await;
@@ -328,7 +366,7 @@ async fn run_on(
     roles: BTreeSet<Role>,
     api: Option<ApiBound>,
     api_catalog: Option<walle_api::catalog::Catalog>,
-    sinks: Vec<(&PipelineConfig, PipelineSink, Arc<Transform>)>,
+    sinks: Vec<BuiltPipeline<'_>>,
     instance: walle_core::instances::Instance,
     shutdown: CancellationToken,
     telemetry: &Telemetry,
@@ -656,11 +694,12 @@ async fn run_on(
     let mut sampled_pipelines = Vec::new();
     let sampled_parking = parking.clone();
     if let (Some(parking), Some(schemas)) = (parking, &worker_schemas) {
-        for (pipeline, sink, transform) in sinks {
+        for (pipeline, sink, transform, enricher) in sinks {
             let pipeline_id = pipeline.id.clone();
             let log = log_of(&pipeline.source)?;
             // Every namespace has the log's partition count (decision N3).
             let mut config = worker_config(pipeline, transform, log.partitions(), epoch);
+            config.enricher = enricher;
             if let Some(cluster) = &cluster {
                 // `distributed`: the partitions this process holds (D5).
                 config.assignment = Assignment::Leased {
@@ -922,6 +961,365 @@ async fn stop_api(running: Option<ApiRunning>) {
     if let Some(sessions) = sessions {
         sessions.abort();
         let _ = sessions.await;
+    }
+}
+
+/// What a pipeline's worker is built from: its config, sink, transform and, when it has
+/// enrichments, its view of the process's enricher.
+type BuiltPipeline<'a> = (
+    &'a PipelineConfig,
+    PipelineSink,
+    Arc<Transform>,
+    Option<Arc<dyn Enricher>>,
+);
+
+/// One enrichment of the process's shared enricher, and where walle.yaml configures it.
+#[derive(Debug, Clone)]
+pub(crate) struct EnrichSlot {
+    /// Its pipeline's index in `pipelines`.
+    pub pipeline: usize,
+    /// Its index in the pipeline's `enrich`.
+    pub index: usize,
+    /// Named [`scoped_name`], with `dsn` defaulted to the source's connection.
+    pub spec: EnrichSpec,
+}
+
+impl EnrichSlot {
+    /// Its config path, `pipelines[i].enrich[j]`.
+    pub fn path(&self) -> String {
+        format!("pipelines[{}].enrich[{}]", self.pipeline, self.index)
+    }
+}
+
+/// The name of `pipeline`'s enrichment `name` in the process's enricher. Enrichment names are
+/// unique only within a pipeline; as a CEL identifier a name holds no `/`.
+fn scoped_name(pipeline: &str, name: &str) -> String {
+    format!("{pipeline}/{name}")
+}
+
+/// Every enrichment of `config`'s pipelines, for the one enricher a process shares: those on
+/// one DSN share its pool, across pipelines. A `dsn` defaults to the pipeline's source
+/// `connection`.
+pub(crate) fn enrich_slots(config: &Config) -> Vec<EnrichSlot> {
+    let mut slots = Vec::new();
+    for (i, pipeline) in config.pipelines.iter().enumerate() {
+        let connection = config
+            .sources
+            .iter()
+            .find(|s| s.id == pipeline.source)
+            .map(|s| s.connection.as_str())
+            .unwrap_or_default();
+        for (j, enrich) in pipeline.enrich.iter().enumerate() {
+            slots.push(EnrichSlot {
+                pipeline: i,
+                index: j,
+                spec: EnrichSpec {
+                    name: scoped_name(&pipeline.id, &enrich.name),
+                    query: enrich.query.clone(),
+                    key: enrich.key.clone(),
+                    dsn: enrich
+                        .dsn
+                        .as_ref()
+                        .map_or(connection, |d| d.expose())
+                        .to_owned(),
+                    timeout: enrich.timeout,
+                    max_connections: enrich.max_connections,
+                },
+            });
+        }
+    }
+    slots
+}
+
+/// One pipeline's view of the process's enricher: its enrichment names, scoped, and its error
+/// messages made safe to show before the worker sees them (they reach `last_error` and logs).
+struct PipelineEnricher {
+    /// Enrichment name to ([`scoped_name`], its index in the pipeline's `enrich`), built once so
+    /// a lookup allocates nothing.
+    names: HashMap<String, (String, usize)>,
+    /// For [`PipelineConfig::shown_enrich_error`].
+    pipeline: PipelineConfig,
+    inner: Arc<dyn Enricher>,
+}
+
+impl PipelineEnricher {
+    fn of(pipeline: &PipelineConfig, inner: Arc<dyn Enricher>) -> Arc<dyn Enricher> {
+        let names = pipeline
+            .enrich
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.name.clone(), (scoped_name(&pipeline.id, &e.name), i)))
+            .collect();
+        Arc::new(PipelineEnricher {
+            names,
+            pipeline: pipeline.clone(),
+            inner,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Enricher for PipelineEnricher {
+    async fn lookup(
+        &self,
+        name: &str,
+        keys: &[String],
+    ) -> Result<HashMap<String, serde_json::Value>, EnrichError> {
+        // A name the pipeline lacks is not scoped: the inner enricher reports it unknown.
+        let Some((scoped, index)) = self.names.get(name) else {
+            return self.inner.lookup(name, keys).await;
+        };
+        // A query error can quote a token of an interpolated value (a query found invalid only
+        // after the start, say), and a connection error the `dsn`'s host.
+        self.inner.lookup(scoped, keys).await.map_err(|mut e| {
+            e.message = self.pipeline.shown_enrich_error(*index, &e.message);
+            e
+        })
+    }
+}
+
+/// Each enrichment's prepare result, by scoped name.
+pub(crate) type Prepared = Vec<(String, Result<(), EnrichStartError>)>;
+
+/// Prepares every enrichment query, reporting each by name: [`PgEnricher`] in a run, a fake in
+/// tests.
+#[async_trait::async_trait]
+pub(crate) trait PrepareEnrichments: Send + Sync {
+    /// Each entry gets at most `limit`; one that takes longer is `Unreachable`.
+    async fn prepare_each(&self, limit: Duration) -> Prepared;
+}
+
+#[async_trait::async_trait]
+impl PrepareEnrichments for PgEnricher {
+    async fn prepare_each(&self, limit: Duration) -> Prepared {
+        PgEnricher::prepare_each(self, limit).await
+    }
+}
+
+/// The longest the start waits for the enrichment queries to prepare (R12): an entry that takes
+/// longer is unreachable, retried in the background, so an unreachable enrichment database never
+/// holds back the API, the readers or the workers.
+const ENRICH_START_LIMIT: Duration = Duration::from_secs(2);
+/// The longest one background prepare attempt of an entry may take.
+const ENRICH_RETRY_LIMIT: Duration = Duration::from_secs(30);
+
+/// At most one WARN (or ERROR) per enrichment in this long while it stays unprepared: with the
+/// backoff at its ceiling, one per attempt.
+const ENRICH_WARN_EVERY: Duration = INFRA_RETRY.max;
+
+/// One enrichment's state as startup and [`EnrichRetry`] report it.
+struct EnrichState {
+    pipeline: String,
+    name: String,
+    path: String,
+    flag: ReadyFlag,
+    prepared: bool,
+    last_warn: Option<tokio::time::Instant>,
+}
+
+impl EnrichState {
+    fn set(&mut self, prepared: bool, metrics: &WorkerMetrics) {
+        self.prepared = prepared;
+        self.flag.set(prepared);
+        metrics.enrich_ready.record(
+            i64::from(prepared),
+            &[
+                opentelemetry::KeyValue::new("pipeline", self.pipeline.clone()),
+                opentelemetry::KeyValue::new("enrichment", self.name.clone()),
+            ],
+        );
+    }
+
+    /// Whether to log this failed attempt (rate-limited).
+    fn should_warn(&mut self, now: tokio::time::Instant) -> bool {
+        let due = self
+            .last_warn
+            .is_none_or(|at| now.duration_since(at) >= ENRICH_WARN_EVERY);
+        if due {
+            self.last_warn = Some(now);
+        }
+        due
+    }
+}
+
+/// Prepares every enrichment query once at start (R4).
+///
+/// An invalid query stops the start, naming `pipelines[i].enrich[j]`. An unreachable database
+/// does not: the workers start (their lookups fail with `connect`, a retryable failure, until it
+/// is reachable) and the returned [`EnrichRetry`] keeps preparing. Each enrichment is registered
+/// in `readiness` as `enrich:<pipeline>/<name>`, not ready until its query is prepared, and
+/// reported by `walle.enrich.ready`. `None` when every query is prepared.
+///
+/// It waits at most [`ENRICH_START_LIMIT`], and not past `shutdown`: an entry with no result by
+/// then counts as unreachable.
+pub(crate) async fn start_enrichment(
+    config: &Config,
+    slots: &[EnrichSlot],
+    prepare: Arc<dyn PrepareEnrichments>,
+    readiness: &Readiness,
+    metrics: WorkerMetrics,
+    shutdown: &CancellationToken,
+) -> Result<Option<EnrichRetry>, RunError> {
+    // The limit is applied per entry by the enricher and, in case one ignores it, here as well.
+    let bounded = tokio::time::timeout(
+        ENRICH_START_LIMIT + Duration::from_millis(100),
+        prepare.prepare_each(ENRICH_START_LIMIT),
+    );
+    let prepared = tokio::select! {
+        () = shutdown.cancelled() => Vec::new(),
+        result = bounded => result.unwrap_or_default(),
+    };
+    let mut results: HashMap<String, Result<(), EnrichStartError>> = prepared.into_iter().collect();
+    let mut states = BTreeMap::new();
+    let now = tokio::time::Instant::now();
+    for slot in slots {
+        let pipeline = &config.pipelines[slot.pipeline];
+        let name = &pipeline.enrich[slot.index].name;
+        let result = results
+            .remove(&slot.spec.name)
+            .unwrap_or_else(|| {
+                Err(EnrichStartError::Unreachable {
+                    enrichment: slot.spec.name.clone(),
+                    message: format!("no answer within {ENRICH_START_LIMIT:?}"),
+                })
+            })
+            .map_err(|e| (start_message(&e), e));
+        if let Err((message, EnrichStartError::Invalid { .. })) = &result {
+            return Err(RunError::Config(format!(
+                "pipeline {}: {} ({name}): invalid query: {}",
+                pipeline.id,
+                slot.path(),
+                pipeline.shown_enrich_error(slot.index, message)
+            )));
+        }
+        let mut state = EnrichState {
+            pipeline: pipeline.id.clone(),
+            name: name.clone(),
+            path: slot.path(),
+            flag: readiness.register(format!("enrich:{}", slot.spec.name)),
+            prepared: false,
+            last_warn: None,
+        };
+        state.set(result.is_ok(), &metrics);
+        // Cut short by shutdown, the database was never asked: nothing to warn about.
+        if let Err((message, _)) = &result
+            && !shutdown.is_cancelled()
+        {
+            state.should_warn(now);
+            tracing::warn!(
+                pipeline = %state.pipeline,
+                enrichment = %state.name,
+                "{} ({}): cannot reach the enrichment database, retrying: {}",
+                state.path,
+                state.name,
+                pipeline.shown_enrich_error(slot.index, message)
+            );
+        }
+        states.insert(slot.spec.name.clone(), (state, slot.index, slot.pipeline));
+    }
+    if states.values().all(|(state, ..)| state.prepared) {
+        return Ok(None);
+    }
+    let pipelines = config.pipelines.clone();
+    Ok(Some(EnrichRetry {
+        prepare,
+        states,
+        pipelines,
+        metrics,
+    }))
+}
+
+/// The database's message of a start error.
+fn start_message(error: &EnrichStartError) -> String {
+    match error {
+        EnrichStartError::Invalid { message, .. }
+        | EnrichStartError::Unreachable { message, .. } => message.clone(),
+    }
+}
+
+/// Keeps preparing the enrichments whose database was unreachable at start, with the backoff
+/// walle uses for its other connections ([`INFRA_RETRY`]: 100 ms doubling to 30 s), until every
+/// query is prepared.
+pub(crate) struct EnrichRetry {
+    prepare: Arc<dyn PrepareEnrichments>,
+    /// By scoped name: the state, its index in its pipeline's `enrich`, its pipeline's index.
+    states: BTreeMap<String, (EnrichState, usize, usize)>,
+    pipelines: Vec<PipelineConfig>,
+    metrics: WorkerMetrics,
+}
+
+impl EnrichRetry {
+    /// Runs until every query is prepared or `stop` fires.
+    ///
+    /// A failed attempt WARNs (at most once per [`ENRICH_WARN_EVERY`] per enrichment). A query
+    /// found invalid only now (the database was unreachable at start) cannot stop the start any
+    /// more: it is logged as an ERROR, the enrichment stays not ready, its lookups keep failing
+    /// as retryable, and walle keeps trying, so a fixed schema is picked up.
+    pub(crate) async fn run(mut self, stop: CancellationToken) {
+        let mut attempt = 0;
+        while self.states.values().any(|(state, ..)| !state.prepared) {
+            attempt += 1;
+            let unit = f64::from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos(),
+            ) / 1e9;
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(walle_worker::backoff(&INFRA_RETRY, attempt, unit)) => {}
+            }
+            // An attempt in flight (a pool acquire waiting on a silent database) never holds back
+            // the stop.
+            let results = tokio::select! {
+                () = stop.cancelled() => return,
+                results = self.prepare.prepare_each(ENRICH_RETRY_LIMIT) => results,
+            };
+            let now = tokio::time::Instant::now();
+            for (name, result) in results {
+                let Some((state, index, pipeline)) = self.states.get_mut(&name) else {
+                    continue;
+                };
+                if state.prepared {
+                    continue;
+                }
+                let pipeline = &self.pipelines[*pipeline];
+                match result {
+                    Ok(()) => {
+                        state.set(true, &self.metrics);
+                        tracing::info!(
+                            pipeline = %state.pipeline,
+                            enrichment = %state.name,
+                            "{} ({}): enrichment query prepared",
+                            state.path,
+                            state.name
+                        );
+                    }
+                    Err(e) if state.should_warn(now) => {
+                        let message = pipeline.shown_enrich_error(*index, &start_message(&e));
+                        match e {
+                            EnrichStartError::Invalid { .. } => tracing::error!(
+                                pipeline = %state.pipeline,
+                                enrichment = %state.name,
+                                "{} ({}): invalid query; its lookups fail until it is fixed: {}",
+                                state.path,
+                                state.name,
+                                message
+                            ),
+                            EnrichStartError::Unreachable { .. } => tracing::warn!(
+                                pipeline = %state.pipeline,
+                                enrichment = %state.name,
+                                "{} ({}): cannot reach the enrichment database, retrying: {}",
+                                state.path,
+                                state.name,
+                                message
+                            ),
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
     }
 }
 
@@ -1607,6 +2005,7 @@ sources:
             filter: None,
             columns: Vec::new(),
             route: Default::default(),
+            enrich: Vec::new(),
             on_transform_error: Default::default(),
             written: None,
             interpolated: Default::default(),
@@ -1744,6 +2143,392 @@ sources:
         }
     }
 
+    /// Two pipelines on one source, each with an enrichment named `customer`: one enricher for
+    /// the process, specs on one DSN (so one pool), names scoped by pipeline, and each pipeline's
+    /// lookups reach its own enrichment.
+    #[tokio::test]
+    async fn enricher_shared_per_process() {
+        let yaml = "
+system_db: postgres://sys
+sources:
+  - { id: main, kind: postgres, connection: 'postgres://r@src:5432/app', publication: pub }
+pipelines:
+  - id: orders
+    source: main
+    sink: { kind: stdout }
+    enrich:
+      - { name: customer, tables: [public.orders], query: \"SELECT 1 AS id\", key: id, join_on: after.c }
+  - id: invoices
+    source: main
+    sink: { kind: stdout }
+    enrich:
+      - { name: customer, tables: [public.invoices], query: \"SELECT 2 AS id\", key: id, join_on: after.c, max_connections: 2 }
+      - { name: plan, tables: [public.invoices], query: \"SELECT 3 AS id\", key: id, join_on: after.p, dsn: 'postgres://r@replica:5432/app' }
+";
+        let config = Config::parse_with_env(yaml, |_| None).unwrap();
+        let slots = enrich_slots(&config);
+        let shown: Vec<(String, String, &str)> = slots
+            .iter()
+            .map(|s| (s.path(), s.spec.name.clone(), s.spec.dsn.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "pipelines[0].enrich[0]".to_owned(),
+                    "orders/customer".to_owned(),
+                    "postgres://r@src:5432/app"
+                ),
+                (
+                    "pipelines[1].enrich[0]".to_owned(),
+                    "invoices/customer".to_owned(),
+                    "postgres://r@src:5432/app"
+                ),
+                (
+                    "pipelines[1].enrich[1]".to_owned(),
+                    "invoices/plan".to_owned(),
+                    "postgres://r@replica:5432/app"
+                ),
+            ]
+        );
+        let dsns: BTreeSet<&str> = slots.iter().map(|s| s.spec.dsn.as_str()).collect();
+        assert_eq!(dsns.len(), 2, "two pools: the source and the replica");
+        assert_eq!(slots[1].spec.max_connections, 2);
+
+        let inner = Arc::new(Recording::default());
+        let orders = PipelineEnricher::of(&config.pipelines[0], Arc::clone(&inner) as _);
+        let invoices = PipelineEnricher::of(&config.pipelines[1], Arc::clone(&inner) as _);
+        orders.lookup("customer", &[]).await.unwrap();
+        invoices.lookup("customer", &[]).await.unwrap();
+        invoices.lookup("plan", &[]).await.unwrap();
+        assert_eq!(
+            *inner.0.lock().unwrap(),
+            ["orders/customer", "invoices/customer", "invoices/plan"]
+        );
+    }
+
+    /// Records the names it is asked to look up.
+    #[derive(Default)]
+    struct Recording(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl Enricher for Recording {
+        async fn lookup(
+            &self,
+            name: &str,
+            _: &[String],
+        ) -> Result<HashMap<String, serde_json::Value>, EnrichError> {
+            self.0.lock().unwrap().push(name.to_owned());
+            Ok(HashMap::new())
+        }
+    }
+
+    /// Answers each `prepare_each` with the next of `rounds`, then with the last one.
+    struct ScriptedPrepare(std::sync::Mutex<Vec<Prepared>>);
+
+    #[async_trait::async_trait]
+    impl PrepareEnrichments for ScriptedPrepare {
+        async fn prepare_each(&self, _: Duration) -> Prepared {
+            let mut rounds = self.0.lock().unwrap();
+            if rounds.len() > 1 {
+                rounds.remove(0)
+            } else {
+                rounds[0].clone()
+            }
+        }
+    }
+
+    const ENRICHED: &str = "
+system_db: postgres://sys
+sources:
+  - { id: main, kind: postgres, connection: 'postgres://r@src:5432/app', publication: pub }
+pipelines:
+  - id: p1
+    source: main
+    sink: { kind: stdout }
+    enrich:
+      - { name: plan, tables: [public.orders], query: \"SELECT 1 AS id\", key: id, join_on: after.p }
+      - { name: customer, tables: [public.orders], query: \"SELECT id FROM c WHERE id = ANY($1::int8[]) AND t = '${TENANT}'\", key: id, join_on: after.c }
+";
+
+    fn enriched_config() -> Config {
+        Config::parse_with_env(ENRICHED, |name| {
+            (name == "TENANT").then(|| "tenant_word".to_owned())
+        })
+        .unwrap()
+    }
+
+    fn unreachable(name: &str) -> (String, Result<(), EnrichStartError>) {
+        (
+            name.to_owned(),
+            Err(EnrichStartError::Unreachable {
+                enrichment: name.to_owned(),
+                message: "Connection refused".into(),
+            }),
+        )
+    }
+
+    /// An invalid enrichment query stops the start, naming `pipelines[i].enrich[j]`, and the
+    /// error quotes no interpolated value.
+    #[tokio::test]
+    async fn invalid_enrich_query_stops_startup() {
+        let config = enriched_config();
+        let slots = enrich_slots(&config);
+        let prepare = Arc::new(ScriptedPrepare(std::sync::Mutex::new(vec![vec![
+            ("p1/plan".to_owned(), Ok(())),
+            (
+                "p1/customer".to_owned(),
+                Err(EnrichStartError::Invalid {
+                    enrichment: "p1/customer".into(),
+                    message: "syntax error at or near \"tenant_word\"".into(),
+                }),
+            ),
+        ]])));
+        let capture = walle_telemetry::testing::MetricsCapture::new();
+        let Err(err) = start_enrichment(
+            &config,
+            &slots,
+            prepare,
+            &Readiness::new(),
+            WorkerMetrics::new(&capture.meter()),
+            &CancellationToken::new(),
+        )
+        .await
+        else {
+            panic!("an invalid query must stop the start");
+        };
+        let err = err.to_string();
+        assert!(
+            err.starts_with("pipeline p1: pipelines[0].enrich[1] (customer): invalid query: "),
+            "{err}"
+        );
+        assert!(!err.contains("tenant_word"), "{err}");
+        assert!(err.contains("${TENANT}"), "{err}");
+    }
+
+    /// An unreachable enrichment database does not stop the start: the enrichment is not ready
+    /// (in `/readyz` and `walle.enrich.ready`) until a background retry prepares it.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_enrich_db_starts_and_reports_not_ready() {
+        let config = enriched_config();
+        let slots = enrich_slots(&config);
+        let prepare = Arc::new(ScriptedPrepare(std::sync::Mutex::new(vec![
+            vec![("p1/plan".to_owned(), Ok(())), unreachable("p1/customer")],
+            vec![("p1/plan".to_owned(), Ok(())), unreachable("p1/customer")],
+            vec![
+                ("p1/plan".to_owned(), Ok(())),
+                ("p1/customer".to_owned(), Ok(())),
+            ],
+        ])));
+        let capture = walle_telemetry::testing::MetricsCapture::new();
+        let readiness = Readiness::new();
+        let retry = start_enrichment(
+            &config,
+            &slots,
+            Arc::clone(&prepare) as _,
+            &readiness,
+            WorkerMetrics::new(&capture.meter()),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("an unprepared enrichment is retried");
+        readiness.set_started();
+        let report = readiness.report();
+        assert!(!report.ready);
+        let component = |name: &str| {
+            report
+                .components
+                .iter()
+                .find(|c| c.name == name)
+                .map(|c| c.ready)
+        };
+        assert_eq!(component("enrich:p1/customer"), Some(false));
+        assert_eq!(component("enrich:p1/plan"), Some(true));
+        let gauge = |snapshot: &walle_telemetry::testing::Snapshot, name: &str| {
+            snapshot.gauge(
+                "walle.enrich.ready",
+                &[("pipeline", "p1"), ("enrichment", name)],
+            )
+        };
+        let snapshot = capture.collect().await;
+        assert_eq!(gauge(&snapshot, "customer"), Some(0.0));
+        assert_eq!(gauge(&snapshot, "plan"), Some(1.0));
+
+        // The retry prepares it (the second retry succeeds), then ends.
+        let stop = CancellationToken::new();
+        tokio::time::timeout(Duration::from_secs(60), retry.run(stop))
+            .await
+            .expect("the retry ends once every query is prepared");
+        assert!(readiness.report().ready);
+        let snapshot = capture.collect().await;
+        assert_eq!(gauge(&snapshot, "customer"), Some(1.0));
+        assert!(prepare.0.lock().unwrap().len() == 1, "all rounds used");
+    }
+
+    /// Never answers.
+    struct SilentPrepare;
+
+    #[async_trait::async_trait]
+    impl PrepareEnrichments for SilentPrepare {
+        async fn prepare_each(&self, _: Duration) -> Prepared {
+            std::future::pending().await
+        }
+    }
+
+    /// Answers every lookup with a query error that quotes `${TENANT}`'s value.
+    struct QuotingEnricher;
+
+    #[async_trait::async_trait]
+    impl Enricher for QuotingEnricher {
+        async fn lookup(
+            &self,
+            _: &str,
+            _: &[String],
+        ) -> Result<HashMap<String, serde_json::Value>, EnrichError> {
+            Err(EnrichError {
+                kind: walle_core::EnrichErrorKind::Query,
+                message: "syntax error at or near \"tenant_word\"".into(),
+            })
+        }
+    }
+
+    /// R12: a prepare that never returns holds the start for at most the limit (then every
+    /// enrichment is unreachable and retried), and not at all once shutdown has fired.
+    #[tokio::test(start_paused = true)]
+    async fn silent_enrich_db_does_not_hold_the_start() {
+        let config = enriched_config();
+        let slots = enrich_slots(&config);
+        let capture = walle_telemetry::testing::MetricsCapture::new();
+        let readiness = Readiness::new();
+        let started = tokio::time::Instant::now();
+        let retry = start_enrichment(
+            &config,
+            &slots,
+            Arc::new(SilentPrepare),
+            &readiness,
+            WorkerMetrics::new(&capture.meter()),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("unprepared enrichments are retried");
+        assert!(
+            started.elapsed() <= ENRICH_START_LIMIT + Duration::from_millis(100),
+            "{:?}",
+            started.elapsed()
+        );
+        readiness.set_started();
+        assert!(!readiness.report().ready);
+        // The retry's attempt never returns either: the stop still ends it at once.
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(retry.run(stop.clone()));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!task.is_finished());
+        let stopping = tokio::time::Instant::now();
+        stop.cancel();
+        task.await.unwrap();
+        assert_eq!(stopping.elapsed(), Duration::ZERO);
+
+        // Shutdown fired: no wait at all.
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let started = tokio::time::Instant::now();
+        start_enrichment(
+            &config,
+            &slots,
+            Arc::new(SilentPrepare),
+            &Readiness::new(),
+            WorkerMetrics::new(&capture.meter()),
+            &shutdown,
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    /// A start cut short by shutdown leaves every enrichment unprepared, but logs no
+    /// "cannot reach" WARN: the database was never asked. Without shutdown it does WARN.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_during_the_start_logs_no_unreachable_warn() {
+        let config = enriched_config();
+        let slots = enrich_slots(&config);
+        let capture = walle_telemetry::testing::MetricsCapture::new();
+        let start = async |shutdown: &CancellationToken| {
+            let logs = walle_testkit::logs::Capture::start();
+            let retry = start_enrichment(
+                &config,
+                &slots,
+                Arc::new(SilentPrepare),
+                &Readiness::new(),
+                WorkerMetrics::new(&capture.meter()),
+                shutdown,
+            )
+            .await
+            .unwrap();
+            assert!(retry.is_some(), "unprepared enrichments are retried");
+            logs.text()
+        };
+
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let logged = start(&shutdown).await;
+        assert!(
+            !logged.contains("cannot reach the enrichment database"),
+            "{logged}"
+        );
+
+        let logged = start(&CancellationToken::new()).await;
+        assert_eq!(
+            logged
+                .matches("cannot reach the enrichment database")
+                .count(),
+            2,
+            "{logged}"
+        );
+    }
+
+    /// A lookup error quoting a token of a value interpolated into the query never reaches the
+    /// worker (so neither `last_error` nor its WARN).
+    #[tokio::test]
+    async fn lookup_errors_never_quote_an_interpolated_value() {
+        let config = enriched_config();
+        let enricher = PipelineEnricher::of(&config.pipelines[0], Arc::new(QuotingEnricher));
+        let err = enricher.lookup("customer", &[]).await.unwrap_err();
+        assert!(!err.message.contains("tenant_word"), "{}", err.message);
+        assert!(err.message.contains("${TENANT}"), "{}", err.message);
+        assert_eq!(err.kind, walle_core::EnrichErrorKind::Query);
+    }
+
+    /// The retry stops with the process.
+    #[tokio::test(start_paused = true)]
+    async fn enrich_retry_stops_on_stop() {
+        let config = enriched_config();
+        let slots = enrich_slots(&config);
+        let prepare = Arc::new(ScriptedPrepare(std::sync::Mutex::new(vec![vec![
+            unreachable("p1/plan"),
+            unreachable("p1/customer"),
+        ]])));
+        let capture = walle_telemetry::testing::MetricsCapture::new();
+        let retry = start_enrichment(
+            &config,
+            &slots,
+            prepare,
+            &Readiness::new(),
+            WorkerMetrics::new(&capture.meter()),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("retried");
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(retry.run(stop.clone()));
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert!(!task.is_finished());
+        stop.cancel();
+        task.await.unwrap();
+    }
+
     #[test]
     fn transform_compiles_for_the_worker() {
         let registry = default_sink_registry();
@@ -1795,37 +2580,11 @@ sources:
         );
     }
 
-    #[derive(Clone, Default)]
-    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("buf").extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
-        type Writer = Captured;
-        fn make_writer(&'a self) -> Captured {
-            self.clone()
-        }
-    }
-
     /// The log text `build_transform` emits for `p`.
     fn warnings_of(p: &PipelineConfig) -> String {
-        let captured = Captured::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(captured.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        walle_testkit::logs::capture(|| {
             build_transform(&default_sink_registry(), p).unwrap();
-        });
-        String::from_utf8(captured.0.lock().expect("buf").clone()).expect("utf8")
+        })
     }
 
     #[test]
@@ -1872,6 +2631,7 @@ sources:
             filter: None,
             columns: Vec::new(),
             route: Default::default(),
+            enrich: Vec::new(),
             on_transform_error: Default::default(),
             written: None,
             interpolated: Default::default(),

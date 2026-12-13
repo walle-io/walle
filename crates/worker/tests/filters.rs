@@ -731,50 +731,12 @@ async fn eval_error_skip_tombstones_and_counts() {
     );
 }
 
-/// Collects formatted `tracing` output.
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Logs {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Logs {
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
-}
-
-/// The process-wide `tracing` output of this test binary. Global rather than per test
-/// (`set_default`): a thread-local subscriber can miss an event whose callsite another test's
-/// thread registers concurrently.
-fn global_logs() -> Logs {
-    static LOGS: std::sync::OnceLock<Logs> = std::sync::OnceLock::new();
-    LOGS.get_or_init(|| {
-        let logs = Logs::default();
-        let writer = logs.clone();
-        tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .init();
-        logs
-    })
-    .clone()
-}
-
 /// A route that fails at evaluation on a value it holds (as a `${TOKEN}` interpolated into it
 /// at config load would): neither the WARN log nor the parked change's `last_error` quotes it.
 #[tokio::test]
 async fn eval_error_never_logs_or_parks_a_value() {
     const SECRET: &str = "tok-SECRET-123";
-    let logs = global_logs();
+    let logs = walle_testkit::logs::Capture::start();
 
     let log = Arc::new(MemoryLog::new(1));
     let parking = Arc::new(MemoryParking::new());

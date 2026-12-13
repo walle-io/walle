@@ -117,6 +117,7 @@ Which changes of a source reach which sink.
 | --- | --- | --- | --- |
 | `pipelines[].backlog` | object |  | Overrides of `log.backlog` for this pipeline, field by field. |
 | `pipelines[].columns` | array of object |  | Column projection: the first rule whose tables match a change applies. |
+| `pipelines[].enrich` | array of object |  | SQL enrichments: per batch, one read-only query each, whose rows are attached to the changes of the tables it matches under `enriched.<name>`. Omitted: none. |
 | `pipelines[].filter` | string or null | `null` | CEL expression; a change reaches the sink only when it is `true`. Omitted: every change. |
 | `pipelines[].id` | string | required | Unique; also names the pipeline's consumer group of the log. Sent in the `walle-pipeline` header of every delivery, so it must not be empty or contain control characters (CR, LF, tab, NUL, DEL); letters of any script and spaces are fine. |
 | `pipelines[].initial_snapshot` | boolean | `false` | Copy every published table of `source` to this pipeline only, the first time the source starts with this set. Later starts copy nothing. |
@@ -175,6 +176,22 @@ Replaces the values of the listed columns with a keyed hash: the lowercase hex H
 | --- | --- | --- | --- |
 | `pipelines[].columns[].hash.columns` | array of string | required | Columns to hash. |
 | `pipelines[].columns[].hash.key` | string | required | The HMAC key: at least 16 bytes, normally `${NAME}` taken from the environment. It is never shown: `walle describe`, the API and error messages print `<redacted>`. |
+
+### `pipelines[].enrich[]`
+
+SQL enrichments: per batch, one read-only query each, whose rows are attached to the changes of the tables it matches under `enriched.<name>`. Omitted: none.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].enrich[].dsn` | string or null | `null` | Where the query runs. Default: the pipeline's source connection. Never shown. |
+| `pipelines[].enrich[].join_on` | string | required | A CEL expression on the change as read; its value (int, text, uuid, decimal or bool) selects the row. A null value means no lookup. |
+| `pipelines[].enrich[].key` | string | required | The result column whose text is matched against the join value. |
+| `pipelines[].enrich[].max_connections` | integer | `4` | Connections in this enrichment's pool (1 to 64). |
+| `pipelines[].enrich[].name` | string | required | The enrichment's name: the key of its row in `enriched`. Unique in the pipeline and a CEL identifier (`[A-Za-z_][A-Za-z0-9_]*`). |
+| `pipelines[].enrich[].query` | string | required | The SQL query, with the one parameter `$1`. |
+| `pipelines[].enrich[].required` | boolean | `false` | Fail a change that has no matching row, as `on_transform_error` says. Default: false, the enrichment is then `null`. |
+| `pipelines[].enrich[].tables` | array of string | required | Schema-qualified globs of the tables whose changes are enriched; not empty. |
+| `pipelines[].enrich[].timeout` | string | `5s` | Longest a query may run (1ms to 60s). A humantime duration, e.g. `5s`. |
 
 ### `pipelines[].on_failure`
 

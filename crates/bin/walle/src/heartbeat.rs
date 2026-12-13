@@ -526,30 +526,9 @@ mod tests {
         assert!(running.registry.list().await.unwrap().instances.is_empty());
     }
 
-    /// Collects formatted log lines.
-    #[derive(Clone, Default)]
-    struct Lines(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Lines {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn registry_error_is_logged_not_fatal() {
-        let lines = Lines::default();
-        let writer = lines.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let lines = walle_testkit::logs::Capture::start();
 
         let running = start();
         running.registry.fail.store(true, Ordering::SeqCst);
@@ -563,7 +542,7 @@ mod tests {
             !running.task.is_finished(),
             "a failing registry never stops it"
         );
-        let logged = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let logged = lines.text();
         assert!(
             logged.contains("cannot write the instance heartbeat"),
             "{logged}"

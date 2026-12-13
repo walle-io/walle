@@ -1704,6 +1704,7 @@ mod tests {
     fn chunk_row(key: i64) -> ChunkRow {
         let change = Change {
             output_index: 0,
+            enriched: None,
             source_id: SourceId::from("src"),
             namespace: "public".into(),
             table: "t".into(),

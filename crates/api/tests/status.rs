@@ -33,6 +33,7 @@ fn pipeline(id: &str) -> PipelineEntry {
             filter: Some("after.total > 0".into()),
             route: BTreeMap::from([("big".into(), "after.total > 100".into())]),
             columns: vec!["public.orders: exclude card".into()],
+            enrich: Vec::new(),
             on_failure: "retry 1s..10m".into(),
             backlog: "max_bytes 10.0 GiB (default)".into(),
             on_transform_error: "dead".into(),

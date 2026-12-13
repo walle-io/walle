@@ -120,6 +120,12 @@ Kubernetes, a Deployment with `strategy: Recreate` or `maxSurge: 0`, or a Statef
 Switching an existing pipeline to `exactly_once` is safe: the sink has no position yet, so it
 starts at walle's committed offset _W_, which is exact when nothing was in flight.
 
+[Enrichment](/walle/concepts/routing/#enrichment) is the one input that is read again on a retry.
+A lookup reads the database as of delivery time (see
+[Point in time](/walle/concepts/routing/#point-in-time)), so the enriched output can differ
+between a failed attempt and its redelivery, while the idempotency keys stay the same. A
+committed reader still sees each change once, enriched as of the attempt that committed.
+
 ## Cost
 
 Kafka uses one transactional producer, with its own connections to the brokers, per walle

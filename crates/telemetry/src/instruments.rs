@@ -321,7 +321,8 @@ impl AppendObserver for LogMetrics {
 /// metrics and `transactions`; `outcome` on `deliveries`, `retries` and `transactions`; `path`
 /// (`log` | `retry`) on `transactions`; `status` on parked metrics; `reason` on `tombstones` and `filtered`;
 /// `stage` and `action` (`dead` | `skip`) on `transform_errors`; `function` (a column rule's
-/// name) on `transform_duration` and `transform_outputs`.
+/// name) on `transform_duration` and `transform_outputs`; `enrichment` (its name) on the
+/// `enrich_*` metrics, and `kind` (`timeout` | `query` | `connect`) on `enrich_errors`.
 #[derive(Clone, Debug)]
 pub struct WorkerMetrics {
     pub read_latency: Histogram<f64>,
@@ -344,6 +345,17 @@ pub struct WorkerMetrics {
     pub transform_duration: Histogram<f64>,
     /// Changes one column rule produced, by `function`.
     pub transform_outputs: Counter<u64>,
+    /// One enrichment lookup (one per enrichment per batch), by `enrichment`.
+    pub enrich_duration: Histogram<f64>,
+    /// Distinct join values looked up, by `enrichment`.
+    pub enrich_keys: Counter<u64>,
+    /// Rows the lookups matched, by `enrichment`.
+    pub enrich_rows: Counter<u64>,
+    /// Failed lookups, by `enrichment` and `kind`.
+    pub enrich_errors: Counter<u64>,
+    /// 1 while an enrichment's query is prepared, 0 while it is not (its database unreachable at
+    /// start), by `enrichment`.
+    pub enrich_ready: Gauge<i64>,
     pub discard_block_stalls: Counter<u64>,
     pub partitions_stalled: UpDownCounter<i64>,
     /// Log entries a worker skipped to its group's `discard: old` floor, by `pipeline` and
@@ -400,6 +412,31 @@ impl WorkerMetrics {
                 meter,
                 "walle.transform.outputs",
                 "Changes a column rule produced, by function",
+            ),
+            enrich_duration: seconds(
+                meter,
+                "walle.enrich.duration",
+                "One enrichment lookup, by enrichment",
+            ),
+            enrich_keys: counter(
+                meter,
+                "walle.enrich.keys",
+                "Distinct join values looked up, by enrichment",
+            ),
+            enrich_rows: counter(
+                meter,
+                "walle.enrich.rows",
+                "Rows enrichment lookups matched, by enrichment",
+            ),
+            enrich_errors: counter(
+                meter,
+                "walle.enrich.errors",
+                "Failed enrichment lookups, by enrichment and kind",
+            ),
+            enrich_ready: gauge(
+                meter,
+                "walle.enrich.ready",
+                "1 when an enrichment's query is prepared, 0 when not, by enrichment",
             ),
             discard_block_stalls: counter(
                 meter,

@@ -1,6 +1,7 @@
 //! Transform configuration types, as parsed from a pipeline's YAML.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use serde::Deserialize;
 use walle_core::Op;
@@ -207,6 +208,82 @@ impl serde::Serialize for Secret {
     }
 }
 
+/// One entry of `pipelines[].enrich`: a query whose rows are attached to the changes of the
+/// tables it matches, once per batch.
+///
+/// The query takes exactly one parameter, `$1`, a `text[]` of the batch's distinct join values in
+/// their canonical text; cast it as the column needs, e.g. `id = ANY($1::int8[])`. Enrichment is
+/// read-only and adds one query round trip per batch.
+#[derive(Clone, PartialEq, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EnrichConfig {
+    /// The enrichment's name: the key of its row in `enriched`. Unique in the pipeline and a CEL
+    /// identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+    pub name: String,
+    /// Schema-qualified globs of the tables whose changes are enriched; not empty.
+    pub tables: Vec<String>,
+    /// The SQL query, with the one parameter `$1`.
+    pub query: String,
+    /// The result column whose text is matched against the join value.
+    pub key: String,
+    /// A CEL expression on the change as read; its value (int, text, uuid, decimal or bool)
+    /// selects the row. A null value means no lookup.
+    pub join_on: String,
+    /// Fail a change that has no matching row, as `on_transform_error` says. Default: false, the
+    /// enrichment is then `null`.
+    #[serde(default)]
+    pub required: bool,
+    /// Where the query runs. Default: the pipeline's source connection. Never shown.
+    #[serde(default)]
+    pub dsn: Option<Secret>,
+    /// Longest a query may run (1ms to 60s). A humantime duration, e.g. `5s`.
+    #[serde(
+        default = "EnrichConfig::default_timeout",
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
+    pub timeout: Duration,
+    /// Connections in this enrichment's pool (1 to 64).
+    #[serde(default = "EnrichConfig::default_max_connections")]
+    #[schemars(range(min = 1, max = 64))]
+    pub max_connections: u32,
+}
+
+impl EnrichConfig {
+    pub const MIN_TIMEOUT: Duration = Duration::from_millis(1);
+    pub const MAX_TIMEOUT: Duration = Duration::from_secs(60);
+    pub const MAX_CONNECTIONS: u32 = 64;
+
+    pub fn default_timeout() -> Duration {
+        Duration::from_secs(5)
+    }
+
+    pub fn default_max_connections() -> u32 {
+        4
+    }
+}
+
+fn duration<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    humantime::parse_duration(&text).map_err(serde::de::Error::custom)
+}
+
+// `query` and `join_on` can hold `${NAME}`-interpolated secrets and `dsn` is one: names only.
+impl std::fmt::Debug for EnrichConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrichConfig")
+            .field("name", &self.name)
+            .field("tables", &self.tables)
+            .field("key", &self.key)
+            .field("required", &self.required)
+            .field("dsn", &self.dsn)
+            .field("timeout", &self.timeout)
+            .field("max_connections", &self.max_connections)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What a filter, route or column error does to the change.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize, schemars::JsonSchema,
@@ -241,6 +318,8 @@ pub struct TransformConfig {
     /// rules, so a change failing both reports stage `route`. One that reads `out` is evaluated
     /// per output, after the column rules, whose errors (`columns`, `compute`) then come first.
     pub route: BTreeMap<String, String>,
+    /// SQL enrichments, in the order written.
+    pub enrich: Vec<EnrichConfig>,
     pub on_transform_error: OnTransformError,
 }
 

@@ -806,50 +806,18 @@ fn build(index: usize, rule: &Rule, schema: &Arc<TableSchema>) -> Result<Project
 }
 
 #[cfg(test)]
-mod tests {
-    use std::io;
-    use std::sync::{Arc, Mutex};
+pub(crate) mod tests {
+    use std::sync::Arc;
 
     use bytes::Bytes;
     use serde_json::json;
-    use tracing_subscriber::fmt::MakeWriter;
     use walle_core::payload::ChangeV1;
     use walle_core::schema::{Column, TableSchema};
     use walle_core::{Op, Origin, Position, Row, SourceId, Value};
+    use walle_testkit::logs::capture as logged;
 
     use super::*;
     use crate::{CastType, CompileError, MaskSpec, Stage, Transform, TransformConfig, Verdict};
-
-    #[derive(Clone, Default)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-
-    impl io::Write for Capture {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for Capture {
-        type Writer = Capture;
-        fn make_writer(&'a self) -> Capture {
-            self.clone()
-        }
-    }
-
-    /// Runs `f` with a WARN-capturing subscriber; returns what was logged.
-    fn logged(f: impl FnOnce()) -> String {
-        let cap = Capture::default();
-        let sub = tracing_subscriber::fmt()
-            .with_writer(cap.clone())
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::with_default(sub, f);
-        String::from_utf8(cap.0.lock().unwrap().clone()).unwrap()
-    }
 
     fn col(name: &str, key: Option<u16>) -> Column {
         Column {
@@ -881,6 +849,7 @@ mod tests {
     fn users_change(schema: Option<Arc<TableSchema>>) -> Change {
         Change {
             output_index: 0,
+            enriched: None,
             source_id: SourceId::from("src"),
             namespace: "public".into(),
             table: "users".into(),

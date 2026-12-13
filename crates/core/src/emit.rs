@@ -620,6 +620,7 @@ mod tests {
     fn change(lsn: u64, key: i64) -> Change {
         Change {
             output_index: 0,
+            enriched: None,
             source_id: SourceId::from("src"),
             namespace: "public".into(),
             table: "t".into(),

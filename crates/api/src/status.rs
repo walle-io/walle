@@ -837,6 +837,7 @@ mod tests {
                 filter: None,
                 route: BTreeMap::new(),
                 columns: Vec::new(),
+                enrich: Vec::new(),
                 on_failure: "retry".into(),
                 backlog: "max_bytes 10.0 GiB (default)".into(),
                 on_transform_error: "dead".into(),

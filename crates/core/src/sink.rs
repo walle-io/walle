@@ -692,6 +692,7 @@ mod tests {
     fn sample_change(lsn: u64) -> Change {
         Change {
             output_index: 0,
+            enriched: None,
             source_id: crate::SourceId::from("s"),
             namespace: "public".into(),
             table: "t".into(),

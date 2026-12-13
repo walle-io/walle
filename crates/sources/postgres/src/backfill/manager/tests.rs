@@ -256,6 +256,7 @@ fn schema() -> ReplicatedTableSchema {
 fn stream_change(key: i64, xid: u32) -> Change {
     Change {
         output_index: 0,
+        enriched: None,
         source_id: SourceId::from(SOURCE),
         namespace: "public".into(),
         table: "t".into(),
@@ -2062,33 +2063,6 @@ mod followups {
         assert_eq!(followups(&m, "emitted"), None);
     }
 
-    /// Log lines captured on the current thread (the tests run on one).
-    #[derive(Clone, Default)]
-    struct LogBuf(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for LogBuf {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
-        type Writer = LogBuf;
-        fn make_writer(&'a self) -> LogBuf {
-            self.clone()
-        }
-    }
-
-    impl LogBuf {
-        fn text(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-        }
-    }
-
     const GAVE_UP_LOG: &str = "gave up re-reading keys evicted by partial updates after";
 
     /// The give-up is logged and metered only once the store recorded it: a refused `chunk_done`
@@ -2096,13 +2070,7 @@ mod followups {
     /// either.
     #[tokio::test(start_paused = true)]
     async fn gave_up_is_logged_and_metered_only_after_chunk_done_succeeds() {
-        let log = LogBuf::default();
-        let _guard = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_writer(log.clone())
-                .with_ansi(false)
-                .finish(),
-        );
+        let log = walle_testkit::logs::Capture::start();
         let capture = MetricsCapture::new();
         let h = start_with(
             one_pending(),
@@ -2140,13 +2108,7 @@ mod followups {
     /// `data:read`).
     #[tokio::test(start_paused = true)]
     async fn gave_up_key_is_logged_when_recorded() {
-        let log = LogBuf::default();
-        let _guard = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_writer(log.clone())
-                .with_ansi(false)
-                .finish(),
-        );
+        let log = walle_testkit::logs::Capture::start();
         let h = start(
             one_pending(),
             10,

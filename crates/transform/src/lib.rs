@@ -7,8 +7,8 @@ mod glob;
 mod shape;
 
 pub use config::{
-    CastType, ColumnRule, CompileError, ExplodeSpec, HashSpec, MaskSpec, OnTransformError, Secret,
-    TableSelection, TransformConfig,
+    CastType, ColumnRule, CompileError, EnrichConfig, ExplodeSpec, HashSpec, MaskSpec,
+    OnTransformError, Secret, TableSelection, TransformConfig,
 };
 
 use std::sync::Arc;
@@ -49,6 +49,8 @@ pub enum Stage {
     Columns,
     /// A `compute`, `drop_if` or `explode` expression of a column rule.
     Compute,
+    /// An enrichment: its `join_on`, or a `required` row that is missing.
+    Enrich,
 }
 
 impl Stage {
@@ -58,6 +60,7 @@ impl Stage {
             Self::Route => "route",
             Self::Columns => "columns",
             Self::Compute => "compute",
+            Self::Enrich => "enrich",
         }
     }
 }
@@ -194,18 +197,37 @@ impl Runner {
     /// both that route and its column rule then fails with stage `route`, as before `out`
     /// existed. A route reading `out` is evaluated per output, after the column rule: there the
     /// column rule's error comes first.
+    ///
+    /// It is [`Self::select_and_filter`], then [`Self::finish`]; the worker runs enrichment
+    /// between the two (T5).
     pub fn apply(&mut self, change: Change) -> Verdict {
-        if let Err(reason) = self.transform.selects(&change) {
-            return Verdict::Filtered(reason);
+        if let Some(verdict) = self.select_and_filter(&change) {
+            return verdict;
         }
-        let cel = self.transform.cel.as_ref();
-        if let Some(cel) = cel {
-            match cel.filter(&change) {
+        self.finish(change)
+    }
+
+    /// Table and op selection, then the filter, on `change` as read. `Some`: the change is
+    /// filtered out or failed; `None`: it goes on to enrichment and [`Self::finish`].
+    pub fn select_and_filter(&mut self, change: &Change) -> Option<Verdict> {
+        if let Err(reason) = self.transform.selects(change) {
+            return Some(Verdict::Filtered(reason));
+        }
+        if let Some(cel) = &self.transform.cel {
+            match cel.filter(change) {
                 Ok(true) => {}
-                Ok(false) => return Verdict::Filtered(FilterReason::Filter),
-                Err(err) => return Verdict::Failed(err),
+                Ok(false) => return Some(Verdict::Filtered(FilterReason::Filter)),
+                Err(err) => return Some(Verdict::Failed(err)),
             }
         }
+        None
+    }
+
+    /// The rest of [`Self::apply`] on a change [`Self::select_and_filter`] kept, enriched or
+    /// not: the `out`-free route, the column rule (ending with `drop_if` and `explode`), then the
+    /// `out` route.
+    pub fn finish(&mut self, change: Change) -> Verdict {
+        let cel = self.transform.cel.as_ref();
         let route = cel.filter(|c| c.has_route());
         let per_output = route.filter(|c| c.route_reads_out());
         // An `out`-free route reads only the change as read: evaluated here, it needs no copy.
@@ -262,6 +284,37 @@ impl Runner {
         Verdict::Deliver(outputs)
     }
 
+    /// The canonical text of the join value of enrichment `i` (an index into
+    /// [`Transform::enrichments`]) for `change` as read; `None` when it is null or absent (no
+    /// lookup, `null` in `enriched`). A missing key is null too, and WARNs at most once a minute
+    /// per enrichment, naming it and the key. Any other type, or another evaluation error, fails
+    /// the change (stage `enrich`).
+    pub fn join_value(&self, i: usize, change: &Change) -> Result<Option<String>, TransformError> {
+        let enrichment = &self.transform.enrich[i];
+        match enrichment.join_on.join_value(change) {
+            Ok(cel::Join::Value(text)) => Ok(text),
+            Ok(cel::Join::Missing(key)) => {
+                let mut last = enrichment
+                    .missing_warned
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if last.is_none_or(|t| t.elapsed() >= MISSING_KEY_WARNING_INTERVAL) {
+                    *last = Some(std::time::Instant::now());
+                    tracing::warn!(
+                        enrichment = %enrichment.name,
+                        key = %key,
+                        "join_on names a column the change does not have (a typo, or a column missing from this row); joining null"
+                    );
+                }
+                Ok(None)
+            }
+            Err(message) => Err(TransformError {
+                stage: Stage::Enrich,
+                message,
+            }),
+        }
+    }
+
     /// Per column rule that ran since the last take: its label (`name`, else `columns[<i>]`),
     /// the time spent in its step (compute, shaping, projection, `drop_if`, `explode`), and the
     /// outputs it produced. Resets them. Allocates nothing when no rule ran.
@@ -285,6 +338,39 @@ impl Runner {
     }
 }
 
+/// A compiled enrichment of a pipeline: its name, the tables whose changes it enriches and its
+/// `join_on`. The query lives with the [`walle_core::Enricher`].
+#[derive(Debug)]
+pub struct Enrichment {
+    name: String,
+    tables: Vec<Glob>,
+    join_on: cel::JoinExpr,
+    required: bool,
+    /// When a `join_on` last selected a missing key and was warned about (shared by every
+    /// partition of the pipeline).
+    missing_warned: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// A `join_on` selecting a missing key is warned about at most this often per enrichment.
+const MISSING_KEY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
+impl Enrichment {
+    /// The key of its row in `enriched`, and its name in the enricher.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether a change of `namespace.table` is enriched by it.
+    pub fn matches(&self, namespace: &str, table: &str) -> bool {
+        self.tables.iter().any(|g| g.matches(namespace, table))
+    }
+
+    /// Whether a join value without a row fails the change.
+    pub fn required(&self) -> bool {
+        self.required
+    }
+}
+
 /// A compiled pipeline transform.
 #[derive(Debug)]
 pub struct Transform {
@@ -293,6 +379,7 @@ pub struct Transform {
     ops: Option<Vec<Op>>,
     columns: Vec<columns::Rule>,
     cel: Option<cel::Cel>,
+    enrich: Vec<Enrichment>,
     on_transform_error: OnTransformError,
 }
 
@@ -316,6 +403,78 @@ pub(crate) fn compile_globs(patterns: &[String], field: &str) -> Result<Vec<Glob
         .collect()
 }
 
+/// CEL words an enrichment name cannot be: `enriched.<name>` would not parse.
+const CEL_RESERVED: [&str; 4] = ["true", "false", "null", "in"];
+
+/// Checks the static fields of `enrich` and compiles each `join_on`.
+fn compile_enrich(enrich: &[EnrichConfig]) -> Result<Vec<Enrichment>, CompileError> {
+    let mut seen = std::collections::HashSet::new();
+    let mut env: Option<Arc<::cel::Env>> = None;
+    let mut compiled = Vec::with_capacity(enrich.len());
+    for (i, e) in enrich.iter().enumerate() {
+        let err = |field: &str, message: String| CompileError {
+            field: format!("enrich[{i}].{field}"),
+            message,
+        };
+        let mut chars = e.name.chars();
+        let ident = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !ident {
+            return Err(err(
+                "name",
+                format!(
+                    "{:?} is not an identifier: use letters, digits and underscores, not starting with a digit",
+                    e.name
+                ),
+            ));
+        }
+        if CEL_RESERVED.contains(&e.name.as_str()) {
+            return Err(err(
+                "name",
+                format!("{:?} is a reserved word in CEL", e.name),
+            ));
+        }
+        if !seen.insert(e.name.as_str()) {
+            return Err(err(
+                "name",
+                format!("duplicate enrichment name {:?}", e.name),
+            ));
+        }
+        if e.tables.is_empty() {
+            return Err(err("tables", "must list at least one table glob".into()));
+        }
+        let tables = compile_globs(&e.tables, &format!("enrich[{i}].tables"))?;
+        // Not quoted: `query` and `join_on` can hold an interpolated secret.
+        for (field, value) in [
+            ("query", &e.query),
+            ("key", &e.key),
+            ("join_on", &e.join_on),
+        ] {
+            if value.trim().is_empty() {
+                return Err(err(field, "must not be empty".into()));
+            }
+        }
+        if !(EnrichConfig::MIN_TIMEOUT..=EnrichConfig::MAX_TIMEOUT).contains(&e.timeout) {
+            return Err(err("timeout", "must be between 1ms and 60s".into()));
+        }
+        if !(1..=EnrichConfig::MAX_CONNECTIONS).contains(&e.max_connections) {
+            return Err(err("max_connections", "must be between 1 and 64".into()));
+        }
+        let env = env.get_or_insert_with(|| Arc::new(cel::env()));
+        let join_on = cel::Cel::compile_join(env, &format!("enrich[{i}].join_on"), &e.join_on)?;
+        compiled.push(Enrichment {
+            name: e.name.clone(),
+            tables,
+            join_on,
+            required: e.required,
+            missing_warned: std::sync::Mutex::new(None),
+        });
+    }
+    Ok(compiled)
+}
+
 impl Transform {
     pub fn identity() -> Transform {
         Transform {
@@ -324,6 +483,7 @@ impl Transform {
             ops: None,
             columns: Vec::new(),
             cel: None,
+            enrich: Vec::new(),
             on_transform_error: OnTransformError::default(),
         }
     }
@@ -352,12 +512,14 @@ impl Transform {
         let exclude = compile_globs(&config.tables.exclude, "tables.exclude")?;
         let cel = cel::Cel::compile(config.filter.as_deref(), &config.route, route_fields)?;
         let columns = columns::compile(&config.columns)?;
+        let enrich = compile_enrich(&config.enrich)?;
         Ok(Transform {
             include,
             exclude,
             ops: config.ops.clone(),
             columns,
             cel,
+            enrich,
             on_transform_error: config.on_transform_error,
         })
     }
@@ -369,6 +531,13 @@ impl Transform {
             && self.ops.is_none()
             && self.columns.is_empty()
             && self.cel.is_none()
+            && self.enrich.is_empty()
+    }
+
+    /// The pipeline's enrichments, in config order; [`Runner::join_value`] takes an index into
+    /// it.
+    pub fn enrichments(&self) -> &[Enrichment] {
+        &self.enrich
     }
 
     /// A fresh per-partition runner.
@@ -427,6 +596,7 @@ mod tests {
     fn change(ns: &str, table: &str, op: Op) -> Change {
         Change {
             output_index: 0,
+            enriched: None,
             source_id: SourceId::from("src"),
             namespace: ns.into(),
             table: table.into(),
@@ -454,6 +624,100 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    fn enrich(name: &str) -> EnrichConfig {
+        EnrichConfig {
+            name: name.into(),
+            tables: vec!["public.orders".into()],
+            query: "SELECT id FROM customers WHERE id = ANY($1::int8[])".into(),
+            key: "id".into(),
+            join_on: "after.customer_id".into(),
+            required: false,
+            dsn: None,
+            timeout: EnrichConfig::default_timeout(),
+            max_connections: EnrichConfig::default_max_connections(),
+        }
+    }
+
+    fn enrich_err(mut e: EnrichConfig, edit: impl Fn(&mut EnrichConfig)) -> CompileError {
+        edit(&mut e);
+        let config = TransformConfig {
+            enrich: vec![e],
+            ..Default::default()
+        };
+        Transform::compile(&config, &[]).expect_err("compile error")
+    }
+
+    #[test]
+    fn enrich_config_defaults_and_limits() {
+        let parsed: EnrichConfig = serde_json::from_value(serde_json::json!({
+            "name": "customer", "tables": ["public.orders"], "query": "q", "key": "id",
+            "join_on": "after.customer_id"
+        }))
+        .unwrap();
+        assert_eq!(parsed.timeout, Duration::from_secs(5));
+        assert_eq!(parsed.max_connections, 4);
+        assert!(!parsed.required);
+        assert!(parsed.dsn.is_none());
+        let timeout: EnrichConfig = serde_json::from_value(serde_json::json!({
+            "name": "c", "tables": ["a.b"], "query": "q", "key": "id", "join_on": "x",
+            "timeout": "250ms", "dsn": "postgres://u:tok-dsn@h/db"
+        }))
+        .unwrap();
+        assert_eq!(timeout.timeout, Duration::from_millis(250));
+        assert!(!format!("{timeout:?}").contains("tok-dsn"));
+
+        let ok = TransformConfig {
+            enrich: vec![enrich("customer"), enrich("plan_2")],
+            ..Default::default()
+        };
+        Transform::compile(&ok, &[]).unwrap();
+
+        let e = enrich_err(enrich("c"), |e| e.timeout = Duration::ZERO);
+        assert_eq!(e.field, "enrich[0].timeout");
+        let e = enrich_err(enrich("c"), |e| e.timeout = Duration::from_secs(61));
+        assert_eq!(e.field, "enrich[0].timeout");
+        let e = enrich_err(enrich("c"), |e| e.max_connections = 0);
+        assert_eq!(e.field, "enrich[0].max_connections");
+        let e = enrich_err(enrich("c"), |e| e.max_connections = 65);
+        assert_eq!(e.field, "enrich[0].max_connections");
+        let e = enrich_err(enrich("c"), |e| e.tables.clear());
+        assert_eq!(e.field, "enrich[0].tables");
+        let e = enrich_err(enrich("c"), |e| e.tables = vec!["orders".into()]);
+        assert_eq!(e.field, "enrich[0].tables[0]");
+        for bad in ["", "1a", "a-b", "a b"] {
+            let e = enrich_err(enrich("c"), |e| e.name = bad.into());
+            assert_eq!(e.field, "enrich[0].name", "{bad}");
+        }
+        for reserved in ["true", "false", "null", "in"] {
+            let e = enrich_err(enrich("c"), |e| e.name = reserved.into());
+            assert_eq!(e.field, "enrich[0].name", "{reserved}");
+            assert_eq!(e.message, format!("{reserved:?} is a reserved word in CEL"));
+        }
+        let e = enrich_err(enrich("c"), |e| e.query = " ".into());
+        assert_eq!(
+            (e.field.as_str(), e.message.as_str()),
+            ("enrich[0].query", "must not be empty")
+        );
+        let e = enrich_err(enrich("c"), |e| e.key.clear());
+        assert_eq!(
+            (e.field.as_str(), e.message.as_str()),
+            ("enrich[0].key", "must not be empty")
+        );
+        let e = enrich_err(enrich("c"), |e| e.join_on.clear());
+        assert_eq!(
+            (e.field.as_str(), e.message.as_str()),
+            ("enrich[0].join_on", "must not be empty")
+        );
+
+        let dup = TransformConfig {
+            enrich: vec![enrich("customer"), enrich("customer")],
+            ..Default::default()
+        };
+        let e = Transform::compile(&dup, &[]).expect_err("duplicate");
+        assert_eq!(e.field, "enrich[1].name");
+        assert!(e.message.contains("duplicate enrichment name"), "{e}");
     }
 
     #[test]

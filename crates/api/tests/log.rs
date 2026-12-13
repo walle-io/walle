@@ -40,6 +40,7 @@ fn pipeline(id: &str, limits: BacklogLimits) -> PipelineEntry {
             filter: None,
             route: BTreeMap::new(),
             columns: Vec::new(),
+            enrich: Vec::new(),
             on_failure: "retry".into(),
             backlog: String::new(),
             on_transform_error: "dead".into(),

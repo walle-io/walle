@@ -1,9 +1,7 @@
-//! The janitor's WARN logs, captured with a scoped subscriber. Its own test binary with one
-//! test: tracing's per-callsite interest is global, so a capture races other tests that hit the
-//! same callsites on other threads.
+//! The janitor's WARN logs, captured with `walle_testkit::logs`.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -16,21 +14,6 @@ use walle_core::retention::BacklogLimits;
 use walle_telemetry::LogMetrics;
 use walle_telemetry::testing::MetricsCapture;
 use walle_testkit::{MemoryInstances, MemoryLog};
-
-/// Collects formatted log lines.
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Lines {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 
 async fn commit(log: &MemoryLog, group: &str, at: u64) {
     let g = ConsumerGroup(group.into());
@@ -47,13 +30,7 @@ async fn commit(log: &MemoryLog, group: &str, at: u64) {
 /// the same limit blocks, and the block's start and end are logged.
 #[tokio::test]
 async fn orphan_and_block_warnings() {
-    let lines = Lines::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let lines = walle_testkit::logs::Capture::start();
 
     let log = Arc::new(MemoryLog::new(1));
     let writer = WriterLease {
@@ -144,7 +121,7 @@ async fn orphan_and_block_warnings() {
     shutdown.cancel();
     task.await.unwrap();
 
-    let logged = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    let logged = lines.text();
     let orphan: Vec<&str> = logged
         .lines()
         .filter(|l| l.contains("consumer group is orphaned"))

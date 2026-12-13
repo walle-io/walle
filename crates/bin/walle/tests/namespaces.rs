@@ -548,6 +548,7 @@ const SEEDED_VERSIONS: i64 = 10;
 fn seeded(source: &str, lsn: u64, key: i64, v: i64) -> Change {
     Change {
         output_index: 0,
+        enriched: None,
         source_id: SourceId::from(source),
         namespace: "public".into(),
         table: "items".into(),

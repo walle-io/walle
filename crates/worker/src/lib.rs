@@ -59,7 +59,6 @@ use opentelemetry::metrics::noop::NoopMeterProvider;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use walle_core::SourceId;
 use walle_core::control::PauseGate;
 use walle_core::health::ReadyFlag;
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogError, LogId, LogStore};
@@ -67,6 +66,7 @@ use walle_core::parking::{ParkError, ParkingStore};
 use walle_core::retention::LogRetention;
 use walle_core::schema::SchemaRegistry;
 use walle_core::sink::{DeliveryGuarantee, Sink, TransactionalSink};
+use walle_core::{Enricher, SourceId};
 use walle_telemetry::WorkerMetrics;
 use walle_transform::Transform;
 
@@ -84,7 +84,7 @@ use policy::Jitter;
 use recorder::Recorder;
 pub use schemas::SchemaCache;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WorkerConfig {
     /// The pipeline this worker delivers for; scopes its parked changes and tombstones.
     pub pipeline: String,
@@ -107,6 +107,29 @@ pub struct WorkerConfig {
     /// The pipeline's transform: table/op selection, CEL filter and route, column projection.
     /// [`Transform::identity`] (the default) leaves every change untouched at no cost.
     pub transform: Arc<Transform>,
+    /// Answers the lookups of the transform's enrichments, one per enrichment per batch. Only
+    /// consulted when the transform has an enrichment; a pipeline that has one but no enricher
+    /// fails each lookup as a retryable failure (fail closed: never delivered unenriched).
+    pub enricher: Option<Arc<dyn Enricher>>,
+}
+
+/// Every field, the enricher by presence only (it is not `Debug`).
+impl std::fmt::Debug for WorkerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerConfig")
+            .field("pipeline", &self.pipeline)
+            .field("group", &self.group)
+            .field("assignment", &self.assignment)
+            .field("max_batch", &self.max_batch)
+            .field("source", &self.source)
+            .field("delivery", &self.delivery)
+            .field("failure", &self.failure)
+            .field("per_message_outcome", &self.per_message_outcome)
+            .field("sink_kind", &self.sink_kind)
+            .field("transform", &self.transform)
+            .field("enricher", &self.enricher.as_ref().map(|_| "<enricher>"))
+            .finish()
+    }
 }
 
 impl WorkerConfig {
@@ -114,7 +137,7 @@ impl WorkerConfig {
 
     /// All of `partitions` under `lease` ([`Assignment::Static`]), every source,
     /// `at_least_once`, default batch size and failure policy, a sink with per-message outcomes,
-    /// and the identity transform.
+    /// the identity transform and no enricher.
     pub fn new(
         pipeline: impl Into<String>,
         group: ConsumerGroup,
@@ -132,6 +155,7 @@ impl WorkerConfig {
             per_message_outcome: true,
             sink_kind: "unknown".into(),
             transform: Arc::new(Transform::identity()),
+            enricher: None,
         }
     }
 }

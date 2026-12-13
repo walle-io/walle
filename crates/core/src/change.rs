@@ -123,6 +123,10 @@ pub struct Change {
     /// parked rows. Part of the idempotency key, the payload and the headers only above 0.
     #[serde(skip)]
     pub output_index: u32,
+    /// What the pipeline's enrichments attached to this change, set by the worker before the
+    /// transform. Never stored in the log or in parked rows.
+    #[serde(skip)]
+    pub enriched: Option<Arc<crate::Enriched>>,
 }
 
 impl Change {
@@ -172,6 +176,7 @@ mod tests {
     fn change(source: &str, position: Position) -> Change {
         Change {
             output_index: 0,
+            enriched: None,
             source_id: SourceId::from(source),
             namespace: "public".into(),
             table: "users".into(),
@@ -213,6 +218,23 @@ mod tests {
         assert_eq!(json, serde_json::to_string(&plain).unwrap());
         let back: Change = serde_json::from_str(&json).unwrap();
         assert!(back.route.is_none());
+    }
+
+    #[test]
+    fn enriched_is_not_serialized() {
+        let plain = change("pg", Position::from_bytes(Bytes::from_static(b"\x01")));
+        let mut enriched = plain.clone();
+        enriched.enriched = Some(Arc::new(
+            [(
+                "customer".to_owned(),
+                Some(serde_json::json!({"name": "Acme"})),
+            )]
+            .into(),
+        ));
+        let json = serde_json::to_string(&enriched).unwrap();
+        assert_eq!(json, serde_json::to_string(&plain).unwrap());
+        let back: Change = serde_json::from_str(&json).unwrap();
+        assert!(back.enriched.is_none());
     }
 
     #[test]

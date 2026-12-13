@@ -60,7 +60,8 @@ batch.
 
 The value has an `offset` field: the change's position in the log of its partition (see the
 [webhook payload](/walle/sinks/webhook/#payload)). `exactly_once` records have the same headers
-and `offset` as `at_least_once` records.
+and `offset` as `at_least_once` records. A change that a pipeline
+[enriches](/walle/concepts/routing/#enrichment) has an `enriched` field (enrichment name to row).
 
 **Stale records after a takeover.** Under `at_least_once` in distributed mode, walle checks the
 partition's lease before it produces each record. Once a worker has lost its lease, it hands

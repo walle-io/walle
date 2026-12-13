@@ -131,6 +131,10 @@ pub struct PipelineDescription {
     pub route: BTreeMap<String, String>,
     /// One human line per column rule.
     pub columns: Vec<String>,
+    /// The SQL enrichments, as written (`dsn` always `<redacted>`). Left out of the JSON when
+    /// there are none, so the config digest of a pipeline without any does not change.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub enrich: Vec<EnrichDescription>,
     /// One line.
     pub on_failure: String,
     /// The effective backlog limits, one line; an inherited value is marked `(default)`.
@@ -139,4 +143,60 @@ pub struct PipelineDescription {
     pub initial_snapshot: bool,
     /// The published tables of the source this pipeline selects; only with `--connect`.
     pub selected_tables: Option<Vec<String>>,
+}
+
+/// One enrichment of a pipeline: `query` and `join_on` as written (`${NAME}` intact), and never
+/// its `dsn`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EnrichDescription {
+    pub name: String,
+    pub tables: Vec<String>,
+    pub query: String,
+    pub key: String,
+    pub join_on: String,
+    pub required: bool,
+    /// `<redacted>` when the enrichment sets a `dsn`, `source` when it runs on the pipeline's
+    /// source connection.
+    pub dsn: String,
+    /// A humantime duration.
+    pub timeout: String,
+    pub max_connections: u32,
+}
+
+impl EnrichDescription {
+    /// How a `dsn` is shown: never itself.
+    pub fn shown_dsn(dsn: Option<&str>) -> String {
+        match dsn {
+            Some(_) => "<redacted>".to_owned(),
+            None => "source".to_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No part of a `dsn` (its password, its host, its user) is ever shown: `<redacted>` is.
+    #[test]
+    fn enrich_dsn_redacted() {
+        let dsn = "postgres://reader:open-sesame-word@replica.internal:5432/app";
+        let description = EnrichDescription {
+            name: "customer".into(),
+            tables: vec!["public.orders".into()],
+            query: "SELECT id FROM customers WHERE id = ANY($1::int8[])".into(),
+            key: "id".into(),
+            join_on: "after.customer_id".into(),
+            required: false,
+            dsn: EnrichDescription::shown_dsn(Some(dsn)),
+            timeout: "5s".into(),
+            max_connections: 4,
+        };
+        let shown = serde_json::to_string(&description).unwrap();
+        for part in ["open-sesame-word", "replica.internal", "reader", "5432/app"] {
+            assert!(!shown.contains(part), "{part} in {shown}");
+        }
+        assert!(shown.contains("\"dsn\":\"<redacted>\""), "{shown}");
+        assert_eq!(EnrichDescription::shown_dsn(None), "source");
+    }
 }

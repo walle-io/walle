@@ -294,6 +294,7 @@ fn base_change(
     let name = schema.name();
     Change {
         output_index: 0,
+        enriched: None,
         source_id: ctx.source_id.clone(),
         namespace: name.schema.clone(),
         table: name.name.clone(),

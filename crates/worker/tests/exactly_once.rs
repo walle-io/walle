@@ -25,13 +25,19 @@ use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
 use walle_core::sink::{
     DeliveryGuarantee, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
 };
-use walle_core::{Change, Position, RouteField, RouteKind, Row, SourceId, Txn, Value};
+use walle_core::{
+    Change, EnrichError, EnrichErrorKind, Enricher, Position, RouteField, RouteKind, Row, SourceId,
+    Txn, Value,
+};
 use walle_telemetry::WorkerMetrics;
 use walle_telemetry::testing::{MetricsCapture, Snapshot};
 use walle_testkit::{
-    MemoryLog, MemoryParking, MemorySchemaRegistry, MemoryTxnSink, TxnScript, change,
+    MemoryEnricher, MemoryLog, MemoryParking, MemorySchemaRegistry, MemoryTxnSink, TxnScript,
+    change,
 };
-use walle_transform::{ColumnRule, ExplodeSpec, OnTransformError, Transform, TransformConfig};
+use walle_transform::{
+    ColumnRule, EnrichConfig, ExplodeSpec, OnTransformError, Transform, TransformConfig,
+};
 use walle_worker::{
     Assignment, Exhausted, FailurePolicy, RetryPolicy, Worker, WorkerConfig, WorkerError,
 };
@@ -498,39 +504,9 @@ async fn eos_sink_at_log_end_ahead_of_walle_catches_up() {
     assert_eq!(visible_lsns(&sink), vec![4, 5]);
 }
 
-/// Collects formatted `tracing` output.
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Logs {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Logs {
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
-}
-
 #[tokio::test]
 async fn eos_missing_sink_offsets_falls_back_to_walle() {
-    let logs = Logs::default();
-    let writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    // Callsites already registered (by another test thread) cached their interest under the
-    // global default; recompute it so this thread's subscriber sees them.
-    tracing::callsite::rebuild_interest_cache();
+    let logs = walle_testkit::logs::Capture::start();
 
     let log = Arc::new(MemoryLog::new(1));
     fill(log.as_ref(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).await;
@@ -582,17 +558,7 @@ async fn trimmed_log() -> Arc<MemoryLog> {
 /// worker starts there, without the "no committed offsets" warning meant for existing groups.
 #[tokio::test]
 async fn eos_fresh_pipeline_joins_at_log_start() {
-    let logs = Logs::default();
-    let writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    // Callsites already registered (by another test thread) cached their interest under the
-    // global default; recompute it so this thread's subscriber sees them.
-    tracing::callsite::rebuild_interest_cache();
+    let logs = walle_testkit::logs::Capture::start();
 
     let log = trimmed_log().await;
     let sink = Arc::new(MemoryTxnSink::new());
@@ -2035,17 +2001,7 @@ async fn eos_pending_redelivery_with_ahead_sequence_stops() {
 
 #[tokio::test]
 async fn eos_pending_redelivery_without_sink_offsets_warns_and_resends() {
-    let logs = Logs::default();
-    let writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    // Callsites already registered (by another test thread) cached their interest under the
-    // global default; recompute it so this thread's subscriber sees them.
-    tracing::callsite::rebuild_interest_cache();
+    let logs = walle_testkit::logs::Capture::start();
 
     let log = Arc::new(MemoryLog::new(1));
     fill(log.as_ref(), &[1]).await;
@@ -4369,4 +4325,404 @@ async fn eos_retry_path_fanout_rejected() {
         Some(3.0),
         "retry path records rules"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// SQL enrichment under exactly_once: a lookup error makes the write a retry (nothing written,
+// parked or committed; K stays), after the backoff a sink transaction retry waits.
+
+/// The `label` enrichment of `public.t`, joined on `after.n`.
+fn labelled(required: bool) -> TransformConfig {
+    TransformConfig {
+        enrich: vec![EnrichConfig {
+            name: "label".into(),
+            tables: vec!["public.t".into()],
+            query: "SELECT id, label FROM labels WHERE id = ANY($1::int8[])".into(),
+            key: "id".into(),
+            join_on: "after.n".into(),
+            required,
+            dsn: None,
+            timeout: EnrichConfig::default_timeout(),
+            max_connections: EnrichConfig::default_max_connections(),
+        }],
+        ..TransformConfig::default()
+    }
+}
+
+fn lookup_down() -> EnrichError {
+    EnrichError {
+        kind: EnrichErrorKind::Connect,
+        message: "connection refused".into(),
+    }
+}
+
+/// What the sink had when one lookup started.
+#[derive(Debug, Clone)]
+struct Lookup {
+    at: tokio::time::Instant,
+    /// Transactions written so far.
+    writes: usize,
+    committed: Option<SinkCommit>,
+}
+
+/// Wraps a `MemoryEnricher` (labels 1 and 2) and records, at every lookup, the time and what the
+/// sink had (through `txn`).
+struct EnrichProbe {
+    inner: MemoryEnricher,
+    txn: Arc<Probe>,
+    lookups: Mutex<Vec<Lookup>>,
+}
+
+impl EnrichProbe {
+    fn new(txn: Arc<Probe>) -> Arc<Self> {
+        let inner = MemoryEnricher::new();
+        inner.insert("label", "1", serde_json::json!({"id": 1, "label": "one"}));
+        inner.insert("label", "2", serde_json::json!({"id": 2, "label": "two"}));
+        Arc::new(Self {
+            inner,
+            txn,
+            lookups: Mutex::default(),
+        })
+    }
+
+    fn lookups(&self) -> Vec<Lookup> {
+        self.lookups.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Enricher for EnrichProbe {
+    async fn lookup(
+        &self,
+        name: &str,
+        keys: &[String],
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>, EnrichError> {
+        self.lookups.lock().unwrap().push(Lookup {
+            at: tokio::time::Instant::now(),
+            writes: self.txn.writes().len(),
+            committed: self.txn.inner.committed(0),
+        });
+        self.inner.lookup(name, keys).await
+    }
+}
+
+fn enriching(transform: TransformConfig, enricher: &Arc<EnrichProbe>) -> WorkerConfig {
+    WorkerConfig {
+        enricher: Some(Arc::clone(enricher) as _),
+        ..transformed(compile(transform))
+    }
+}
+
+/// The `label` of a change's enrichment, or `None` for a null row.
+fn label_of(c: &Change) -> Option<String> {
+    let enriched = c.enriched.as_ref().expect("the change is enriched");
+    let row = enriched.get("label").expect("an entry for `label`");
+    row.as_ref()
+        .map(|r| r["label"].as_str().unwrap().to_owned())
+}
+
+fn enrich_errors(snapshot: &Snapshot) -> Option<f64> {
+    snapshot.counter(
+        "walle.enrich.errors",
+        &[
+            ("pipeline", PIPELINE),
+            ("enrichment", "label"),
+            ("kind", "connect"),
+        ],
+    )
+}
+
+/// Review focus 2: the first lookup fails and the second works. No transaction is written for
+/// the failed attempt, and the sink's position moves past the batch only after the success.
+#[tokio::test(start_paused = true)]
+async fn eos_enrich_error_retries_without_commit() {
+    let log = Arc::new(MemoryLog::new(1));
+    append(
+        log.as_ref(),
+        vec![row(0, 1, Some(1)), row(1, 2, Some(2)), row(2, 3, Some(9))],
+    )
+    .await;
+    let parking = Arc::new(MemoryParking::new());
+    let sink = Arc::new(MemoryTxnSink::new());
+    let txn = Probe::new(sink.clone(), log.clone());
+    let enricher = EnrichProbe::new(txn.clone());
+    enricher.inner.fail_next(lookup_down());
+    let capture = MetricsCapture::new();
+    let (shutdown, handle) = spawn(
+        transform_worker(
+            log.clone(),
+            parking.clone(),
+            txn.clone(),
+            enriching(labelled(false), &enricher),
+            &capture,
+        )
+        .await,
+    );
+    wait_committed(log.as_ref(), &sink, 3).await;
+    stop(shutdown, handle).await;
+
+    let lookups = enricher.lookups();
+    assert_eq!(lookups.len(), 2, "{lookups:?}");
+    assert_eq!(
+        lookups[1].writes, 0,
+        "no transaction for the failed attempt"
+    );
+    assert_eq!(
+        lookups[1].committed, None,
+        "nothing committed before the success"
+    );
+    let writes = txn.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].lsns, vec![0, 1, 2]);
+    assert_eq!(
+        writes[0].commit,
+        commit_in(identity_of(log.as_ref()).await, 3, 1)
+    );
+    let labels: Vec<_> = sink.visible(0).iter().map(label_of).collect();
+    assert_eq!(labels, vec![Some("one".into()), Some("two".into()), None]);
+    assert!(all_parked(&parking).await.is_empty());
+    assert!(tombstones(&parking).await.is_empty());
+    let snapshot = capture.collect().await;
+    assert_eq!(enrich_errors(&snapshot), Some(1.0));
+}
+
+/// The lookup fails twice, then works. Before the success nothing is written or committed and
+/// K stays; the retries wait the backoff a sink transaction retry waits (E5): the
+/// infrastructure backoff, 100 ms then 200 ms (±15 %), not the pipeline's `failure.retry`
+/// (10 ms then 20 ms here).
+#[tokio::test(start_paused = true)]
+async fn eos_enrich_error_keeps_k_and_writes_nothing() {
+    let log = Arc::new(MemoryLog::new(1));
+    append(log.as_ref(), vec![row(0, 1, Some(1)), row(1, 2, Some(2))]).await;
+    let parking = Arc::new(MemoryParking::new());
+    let sink = Arc::new(MemoryTxnSink::new());
+    let txn = Probe::new(sink.clone(), log.clone());
+    let enricher = EnrichProbe::new(txn.clone());
+    enricher.inner.fail_next(lookup_down());
+    enricher.inner.fail_next(lookup_down());
+    let capture = MetricsCapture::new();
+    let (shutdown, handle) = spawn(
+        transform_worker(
+            log.clone(),
+            parking.clone(),
+            txn.clone(),
+            enriching(labelled(false), &enricher),
+            &capture,
+        )
+        .await,
+    );
+    wait_committed(log.as_ref(), &sink, 2).await;
+    stop(shutdown, handle).await;
+
+    let lookups = enricher.lookups();
+    assert_eq!(lookups.len(), 3, "{lookups:?}");
+    for lookup in &lookups {
+        assert_eq!(lookup.writes, 0, "no transaction before the success");
+        assert_eq!(lookup.committed, None, "K unchanged before the success");
+    }
+    let gaps: Vec<Duration> = lookups.windows(2).map(|w| w[1].at - w[0].at).collect();
+    assert!(
+        gaps[0] >= Duration::from_millis(85) && gaps[0] <= Duration::from_millis(116),
+        "{gaps:?}"
+    );
+    assert!(
+        gaps[1] >= Duration::from_millis(170) && gaps[1] <= Duration::from_millis(231),
+        "backs off: {gaps:?}"
+    );
+    let writes = txn.writes();
+    assert_eq!(writes.len(), 1, "one transaction, after the success");
+    assert_eq!(writes[0].lsns, vec![0, 1]);
+    assert_eq!(
+        writes[0].commit,
+        commit_in(identity_of(log.as_ref()).await, 2, 1)
+    );
+    assert_eq!(walle(log.as_ref()).await, Some(Offset(2)));
+    assert!(all_parked(&parking).await.is_empty());
+    let snapshot = capture.collect().await;
+    assert_eq!(enrich_errors(&snapshot), Some(2.0));
+    assert_eq!(
+        snapshot.counter(
+            "walle.transactions",
+            &[
+                ("pipeline", PIPELINE),
+                ("sink", "memory_txn"),
+                ("path", "log"),
+                ("outcome", "retry")
+            ]
+        ),
+        None,
+        "no sink transaction was tried"
+    );
+}
+
+/// A parked entry redelivered on the retry path is enriched. Its first lookup fails: no
+/// pending record and no transaction until the second works, and no attempt charged.
+#[tokio::test(start_paused = true)]
+async fn eos_retry_path_enriches() {
+    let log = Arc::new(MemoryLog::new(1));
+    append(log.as_ref(), vec![row(0, 7, Some(2))]).await;
+    walle_commit(log.as_ref(), 1).await;
+    let parking = Arc::new(MemoryParking::new());
+    let id = park_due_change(&parking, row(0, 7, Some(2)), 1).await;
+    let probe = ParkingProbe::new(parking.clone());
+    let sink = Arc::new(MemoryTxnSink::new());
+    sink.set_committed(0, Some(commit(1, 0)));
+    let txn = Probe::new(sink.clone(), log.clone());
+    let enricher = EnrichProbe::new(txn.clone());
+    enricher.inner.fail_next(lookup_down());
+    let capture = MetricsCapture::new();
+    let (shutdown, handle) = spawn(
+        transform_worker(
+            log.clone(),
+            probe.clone(),
+            txn.clone(),
+            enriching(labelled(false), &enricher),
+            &capture,
+        )
+        .await,
+    );
+    wait_drained(&parking).await;
+    stop(shutdown, handle).await;
+
+    let lookups = enricher.lookups();
+    assert_eq!(lookups.len(), 2, "{lookups:?}");
+    assert_eq!(
+        lookups[1].writes, 0,
+        "no transaction for the failed attempt"
+    );
+    assert_eq!(
+        probe.calls(),
+        vec![Call::Begin(1, vec![id]), Call::Finish(1)],
+        "no pending record for the failed attempt, no attempt charged"
+    );
+    let visible = sink.visible(0);
+    assert_eq!(visible.iter().map(lsn_of).collect::<Vec<_>>(), vec![0]);
+    assert_eq!(label_of(&visible[0]), Some("two".into()));
+    assert_eq!(
+        sink.committed(0),
+        Some(commit_in(identity_of(log.as_ref()).await, 1, 1))
+    );
+    let snapshot = capture.collect().await;
+    assert_eq!(enrich_errors(&snapshot), Some(1.0));
+    let retries = |outcome| {
+        snapshot.counter(
+            "walle.retries",
+            &[("pipeline", PIPELINE), ("outcome", outcome)],
+        )
+    };
+    assert_eq!(retries("retryable"), Some(1.0));
+    assert_eq!(retries("ok"), Some(1.0));
+}
+
+/// A `required` enrichment with no row for a change parks it dead once (never retried); the
+/// rest of the batch commits.
+#[tokio::test]
+async fn eos_required_missing_dead_parks() {
+    let log = Arc::new(MemoryLog::new(1));
+    append(
+        log.as_ref(),
+        vec![row(0, 1, Some(1)), row(1, 2, Some(9)), row(2, 3, Some(2))],
+    )
+    .await;
+    let parking = Arc::new(MemoryParking::new());
+    let sink = Arc::new(MemoryTxnSink::new());
+    let txn = Probe::new(sink.clone(), log.clone());
+    let enricher = EnrichProbe::new(txn.clone());
+    let capture = MetricsCapture::new();
+    let (shutdown, handle) = spawn(
+        transform_worker(
+            log.clone(),
+            parking.clone(),
+            txn.clone(),
+            enriching(labelled(true), &enricher),
+            &capture,
+        )
+        .await,
+    );
+    wait_committed(log.as_ref(), &sink, 3).await;
+    stop(shutdown, handle).await;
+
+    let visible = sink.visible(0);
+    assert_eq!(visible.iter().map(lsn_of).collect::<Vec<_>>(), vec![0, 2]);
+    let labels: Vec<_> = visible.iter().map(label_of).collect();
+    assert_eq!(labels, vec![Some("one".into()), Some("two".into())]);
+    assert_eq!(txn.writes().len(), 1, "one transaction");
+    assert_eq!(
+        parked(&parking).await,
+        vec![(group_key(2), 1, ParkedStatus::Dead)]
+    );
+    let dead = &all_parked(&parking).await[0];
+    assert_eq!(dead.attempts, 0);
+    assert_eq!(
+        dead.last_error.as_deref(),
+        Some("enrich: enrich label: no row for key 9")
+    );
+    assert_eq!(dead.error_info, ErrorInfo::transform());
+    assert_eq!(dead.change, row(1, 2, Some(9)), "parked as read");
+    assert_eq!(enricher.lookups().len(), 1, "one lookup, never retried");
+    let snapshot = capture.collect().await;
+    assert_eq!(transform_errors(&snapshot, "enrich", "dead"), Some(1.0));
+    assert_eq!(enrich_errors(&snapshot), None);
+}
+
+/// R10 with a lookup failure past the cut: order 1 explodes into 3 outputs, which fill
+/// `max_batch` (3), and only the two `public.t` changes past the cut need the failing lookup. The
+/// prefix commits at once, without the lookup's retry; the rest are looked up again (and
+/// delivered) at the next write, which reads them again from K.
+#[tokio::test(start_paused = true)]
+async fn eos_lookup_failure_past_the_cut_lets_the_prefix_commit() {
+    let log = Arc::new(MemoryLog::new(1));
+    append(
+        log.as_ref(),
+        vec![
+            order(0, 1, &[10, 11, 12]),
+            row(1, 2, Some(1)),
+            row(2, 3, Some(2)),
+        ],
+    )
+    .await;
+    let parking = Arc::new(MemoryParking::new());
+    let sink = Arc::new(MemoryTxnSink::new());
+    let txn = Probe::new(sink.clone(), log.clone());
+    let enricher = EnrichProbe::new(txn.clone());
+    enricher.inner.fail_next(lookup_down());
+    let capture = MetricsCapture::new();
+    let mut config = enriching(
+        TransformConfig {
+            columns: vec![ColumnRule {
+                tables: vec!["public.orders".into()],
+                explode: Some(ExplodeSpec {
+                    expr: "after.items".into(),
+                    r#as: "item".into(),
+                }),
+                ..ColumnRule::default()
+            }],
+            ..labelled(false)
+        },
+        &enricher,
+    );
+    config.max_batch = 3;
+    let (shutdown, handle) =
+        spawn(fanout_worker(log.clone(), parking.clone(), txn.clone(), config, &capture).await);
+    wait_committed(log.as_ref(), &sink, 3).await;
+    stop(shutdown, handle).await;
+
+    let lookups = enricher.lookups();
+    let writes_at: Vec<usize> = lookups.iter().map(|l| l.writes).collect();
+    assert_eq!(
+        writes_at,
+        vec![0, 1],
+        "the prefix is written before the lookup runs again: {lookups:?}"
+    );
+    let writes = txn.writes();
+    let got: Vec<(Vec<u64>, u64)> = writes
+        .iter()
+        .map(|w| (w.lsns.clone(), w.commit.next.0))
+        .collect();
+    assert_eq!(got, vec![(vec![0, 0, 0], 1), (vec![1, 2], 3)]);
+    let labels: Vec<_> = sink.visible(0)[3..].iter().map(label_of).collect();
+    assert_eq!(labels, vec![Some("one".into()), Some("two".into())]);
+    assert!(all_parked(&parking).await.is_empty());
+    let snapshot = capture.collect().await;
+    assert_eq!(enrich_errors(&snapshot), Some(1.0));
 }

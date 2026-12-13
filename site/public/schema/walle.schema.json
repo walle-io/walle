@@ -729,6 +729,73 @@
         }
       ]
     },
+    "EnrichConfig": {
+      "additionalProperties": false,
+      "description": "One entry of `pipelines[].enrich`: a query whose rows are attached to the changes of the\ntables it matches, once per batch.\n\nThe query takes exactly one parameter, `$1`, a `text[]` of the batch's distinct join values in\ntheir canonical text; cast it as the column needs, e.g. `id = ANY($1::int8[])`. Enrichment is\nread-only and adds one query round trip per batch.",
+      "properties": {
+        "dsn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Secret"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Where the query runs. Default: the pipeline's source connection. Never shown."
+        },
+        "join_on": {
+          "description": "A CEL expression on the change as read; its value (int, text, uuid, decimal or bool)\nselects the row. A null value means no lookup.",
+          "type": "string"
+        },
+        "key": {
+          "description": "The result column whose text is matched against the join value.",
+          "type": "string"
+        },
+        "max_connections": {
+          "default": 4,
+          "description": "Connections in this enrichment's pool (1 to 64).",
+          "format": "uint32",
+          "maximum": 64,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "name": {
+          "description": "The enrichment's name: the key of its row in `enriched`. Unique in the pipeline and a CEL\nidentifier (`[A-Za-z_][A-Za-z0-9_]*`).",
+          "type": "string"
+        },
+        "query": {
+          "description": "The SQL query, with the one parameter `$1`.",
+          "type": "string"
+        },
+        "required": {
+          "default": false,
+          "description": "Fail a change that has no matching row, as `on_transform_error` says. Default: false, the\nenrichment is then `null`.",
+          "type": "boolean"
+        },
+        "tables": {
+          "description": "Schema-qualified globs of the tables whose changes are enriched; not empty.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "timeout": {
+          "default": "5s",
+          "description": "Longest a query may run (1ms to 60s). A humantime duration, e.g. `5s`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "tables",
+        "query",
+        "key",
+        "join_on"
+      ],
+      "type": "object"
+    },
     "ExhaustedConfig": {
       "description": "What a dead change means for its key.",
       "oneOf": [
@@ -1452,6 +1519,13 @@
           "description": "Column projection: the first rule whose tables match a change applies.",
           "items": {
             "$ref": "#/$defs/ColumnRule"
+          },
+          "type": "array"
+        },
+        "enrich": {
+          "description": "SQL enrichments: per batch, one read-only query each, whose rows are attached to the\nchanges of the tables it matches under `enriched.<name>`. Omitted: none.",
+          "items": {
+            "$ref": "#/$defs/EnrichConfig"
           },
           "type": "array"
         },

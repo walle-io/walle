@@ -74,6 +74,10 @@ lexicographically, an absent `output_index` being 0, see
 It is an additive field of payload v1. Payload v1 grows only by adding fields: a consumer must
 ignore fields it does not know.
 
+A pipeline with [enrichments](/walle/concepts/routing/#enrichment) adds `enriched`, right after
+`after`, to each change of a table they match: enrichment name to the matched row as a JSON object,
+or `null`. Another change has no `enriched` field.
+
 The [stdout sink](/walle/sinks/stdout/) prints the same change objects, and the
 [Kafka](/walle/sinks/kafka/) and [NATS](/walle/sinks/nats/) sinks send them as record values.
 

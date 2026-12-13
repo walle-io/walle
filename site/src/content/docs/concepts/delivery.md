@@ -43,7 +43,10 @@ pipelines:
 - **`exactly_once`**: needs a sink that supports transactions: the [Kafka](/walle/sinks/kafka/)
   and [NATS](/walle/sinks/nats/) sinks do; `stdout`, `webhook`, [SQS](/walle/sinks/sqs/),
   [SNS](/walle/sinks/sns/) and [Redis](/walle/sinks/redis/) reject it at startup. It works
-  differently from the other two, see [Exactly once](/walle/concepts/exactly-once/).
+  differently from the other two, see [Exactly once](/walle/concepts/exactly-once/). With
+  [enrichment](/walle/concepts/routing/#enrichment), the enriched output can differ between a
+  failed attempt and its redelivery, since each attempt reads the database at that time; the
+  idempotency keys stay the same.
 
 What each sink guarantees:
 
@@ -186,6 +189,6 @@ checked at startup.
 
 ## Transform errors
 
-A change can also fail before it reaches the sink, when a pipeline's filter, route or column rule
-cannot be applied to it. Those are handled by `on_transform_error`, see
+A change can also fail before it reaches the sink, when a pipeline's filter, route, column rule or
+enrichment `join_on` cannot be applied to it, or a `required` enrichment finds no row. Those are handled by `on_transform_error`, see
 [Filtering and routing](/walle/concepts/routing/#errors).

@@ -110,6 +110,7 @@ mod tests {
 
         let change = |position| crate::Change {
             output_index: 0,
+            enriched: None,
             source_id: crate::SourceId::from("src"),
             namespace: "public".into(),
             table: "t".into(),

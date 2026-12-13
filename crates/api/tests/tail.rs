@@ -73,6 +73,7 @@ fn pipeline(id: &str, source: &str, transform: Transform) -> PipelineEntry {
             filter: None,
             route: BTreeMap::new(),
             columns: Vec::new(),
+            enrich: Vec::new(),
             on_failure: "retry 1s..10m".into(),
             backlog: "max_bytes 10.0 GiB (default)".into(),
             on_transform_error: "dead".into(),
@@ -244,6 +245,7 @@ fn change(lsn: u64, table: &str, op: Op, id: i64, status: &str) -> Change {
     }
     Change {
         output_index: 0,
+        enriched: None,
         source_id: SourceId::from("main"),
         namespace: "public".into(),
         table: table.into(),

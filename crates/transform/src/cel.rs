@@ -31,7 +31,7 @@ use walle_core::{Change, Op, Origin, Route, RouteField, RouteKind, RouteValue, V
 use crate::{CompileError, Stage, TransformError};
 
 /// The variables an expression may read, in the order error messages list them.
-const VARIABLES: [&str; 11] = [
+const VARIABLES: [&str; 12] = [
     "op",
     "source",
     // The change's namespace; `namespace` is a reserved word in CEL (R10).
@@ -44,6 +44,8 @@ const VARIABLES: [&str; 11] = [
     "schema_version",
     "txn",
     "origin",
+    // What the change was enriched with (16b): not readable in `filter` or `join_on`.
+    "enriched",
 ];
 
 /// Indexes into [`VARIABLES`] that are the same for every change of one key: `source`, `schema`,
@@ -58,6 +60,11 @@ const ROW_VARIABLES: [usize; 4] = [4, 5, 6, 7];
 const OUT: &str = "out";
 
 const OUT_ONLY: &str = "`out` is only available in drop_if, explode and route";
+
+/// The variable holding a change's enrichment rows (E6).
+const ENRICHED: &str = "enriched";
+
+const ENRICHED_NOT_HERE: &str = "`enriched` is not available in filter or join_on";
 
 /// Which of [`VARIABLES`] an expression reads, or selects from `out`.
 type Reads = [bool; VARIABLES.len()];
@@ -190,7 +197,7 @@ impl Cel {
         }
         let env = env();
         let filter = filter
-            .map(|src| compile_one(&env, "filter", src, false))
+            .map(|src| compile_one(&env, "filter", src, false, false))
             .transpose()?;
         let route = route
             .iter()
@@ -199,7 +206,7 @@ impl Cel {
                 Ok(RouteExpr {
                     name: name.clone(),
                     kind: field.kind,
-                    expr: compile_one(&env, &format!("route.{name}"), src, true)?,
+                    expr: compile_one(&env, &format!("route.{name}"), src, true, true)?,
                 })
             })
             .collect::<Result<Vec<_>, CompileError>>()?;
@@ -333,9 +340,48 @@ impl Cel {
     ) -> Result<ValueExpr, CompileError> {
         Ok(ValueExpr {
             env: Arc::clone(env),
-            expr: compile_one(env, field, src, allow_out)?,
+            expr: compile_one(env, field, src, allow_out, true)?,
         })
     }
+
+    /// Compiles `src` as an enrichment's `join_on` for the config path `field`: it reads the
+    /// change as read, never `out` or `enriched`.
+    pub(crate) fn compile_join(
+        env: &Arc<Env>,
+        field: &str,
+        src: &str,
+    ) -> Result<JoinExpr, CompileError> {
+        let expr = compile_one(env, field, src, false, false)?;
+        // `after.customer_id`, `before.a.b`: a plain select chain from a row.
+        let row_select = qualified_name(expr.program.expression())
+            .is_some_and(|s| s.len() > 1 && matches!(s[0], "before" | "after"));
+        Ok(JoinExpr {
+            value: ValueExpr {
+                env: Arc::clone(env),
+                expr,
+            },
+            row_select,
+        })
+    }
+}
+
+/// A compiled `join_on`. No `Debug` of the program: its literals can hold an interpolated
+/// value.
+#[derive(Debug)]
+pub(crate) struct JoinExpr {
+    value: ValueExpr,
+    /// Whether the whole expression is a plain select chain from `before` or `after`, which
+    /// is absent (null) when that row is null.
+    row_select: bool,
+}
+
+/// What a `join_on` gave for one change.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Join {
+    /// The join value's canonical text; `None` for null, or a select from a null row.
+    Value(Option<String>),
+    /// It selected a key the row lacks (a likely typo): null, named here for the WARN.
+    Missing(String),
 }
 
 impl ValueExpr {
@@ -378,6 +424,50 @@ impl ValueExpr {
             Ok(other) => Err(format!("explode returned {}, not list", type_name(&other))),
             Err(message) => Err(format!("explode: {message}")),
         }
+    }
+}
+
+impl JoinExpr {
+    /// `join_on` on `change` as read, with the variables every expression sees: the join
+    /// value's canonical text (an int or uint in decimal, a string as itself: text, a uuid or a
+    /// decimal; a bool as `true` or `false`), or `None` for null. Absent is null too (T7), in
+    /// exactly two cases: the expression is a plain select chain from a null row
+    /// (`after.customer_id` of a delete), or it selects a missing key ([`Join::Missing`]). Any
+    /// other type is an error, as is any other evaluation error (`has()` on a null row, a null
+    /// select inside a larger expression).
+    pub(crate) fn join_value(&self, change: &Change) -> Result<Join, String> {
+        use ::cel::ExecutionError as E;
+        use ::cel::Value as C;
+        let env = &self.value.env;
+        let resolver = Resolver::new(change);
+        let mut ctx = Context::with_env(Arc::clone(env));
+        ctx.set_variable_resolver(&resolver);
+        let text = match self.value.expr.program.execute(&ctx) {
+            Ok(C::Null) => None,
+            Ok(C::Int(i)) => Some(i.to_string()),
+            Ok(C::UInt(u)) => Some(u.to_string()),
+            Ok(C::String(s)) => Some(s.to_string()),
+            Ok(C::Bool(b)) => Some(b.to_string()),
+            Ok(other) => {
+                return Err(format!(
+                    "join_on returned {}; use int, text, uuid, decimal or bool",
+                    type_name(&other)
+                ));
+            }
+            Err(E::NoSuchKey(key)) => return Ok(Join::Missing(key.to_string())),
+            Err(E::NoSuchOverload(overload))
+                if self.row_select
+                    && overload.function() == "_._"
+                    && overload
+                        .argument_types()
+                        .first()
+                        .is_some_and(|t| known_type(t) == "null") =>
+            {
+                None
+            }
+            Err(err) => return Err(format!("join_on: {}", eval_message(env, &err))),
+        };
+        Ok(Join::Value(text))
     }
 }
 
@@ -640,6 +730,7 @@ fn compile_one(
     field: &str,
     src: &str,
     allow_out: bool,
+    allow_enriched: bool,
 ) -> Result<Expression, CompileError> {
     let err = |message| CompileError {
         field: field.to_owned(),
@@ -656,7 +747,7 @@ fn compile_one(
             err(format!("`{src}`: {e}"))
         }
     })?;
-    let (reads, out) = check(env, &program, allow_out).map_err(err)?;
+    let (reads, out) = check(env, &program, allow_out, allow_enriched).map_err(err)?;
     Ok(Expression {
         program,
         reads,
@@ -666,8 +757,14 @@ fn compile_one(
 
 /// R1: every variable is declared, a macro-bound name, a type name or the namespace of a
 /// registered function (`math` in `math.abs(x)`); every function is registered or an operator.
-/// `out` is declared only with `allow_out`. Returns what it reads, and which keys of `out`.
-fn check(env: &Env, program: &Program, allow_out: bool) -> Result<(Reads, Option<Reads>), String> {
+/// `out` is declared only with `allow_out`, `enriched` only with `allow_enriched`. Returns what
+/// it reads, and which keys of `out`.
+fn check(
+    env: &Env,
+    program: &Program,
+    allow_out: bool,
+    allow_enriched: bool,
+) -> Result<(Reads, Option<Reads>), String> {
     let mut calls = Calls::default();
     walk(env, program.expression(), &mut calls);
     let references = program.references();
@@ -676,6 +773,9 @@ fn check(env: &Env, program: &Program, allow_out: bool) -> Result<(Reads, Option
     let mut reads = [false; VARIABLES.len()];
     let mut out = None;
     for name in variables {
+        if name == ENRICHED && !allow_enriched {
+            return Err(ENRICHED_NOT_HERE.to_owned());
+        }
         if let Some(i) = VARIABLES.iter().position(|v| *v == name) {
             reads[i] = true;
         } else if name == OUT {
@@ -981,6 +1081,22 @@ impl<'a> Resolver<'a> {
                     map(entries)
                 }
             },
+            // No enrichment matched the change's table: an empty map.
+            "enriched" => {
+                let map: std::collections::HashMap<_, _> = c
+                    .enriched
+                    .iter()
+                    .flat_map(|e| e.iter())
+                    .map(|(name, row)| {
+                        let row: Box<dyn Val + 'a> = match row {
+                            Some(row) => json(row),
+                            None => Box::new(CelNull),
+                        };
+                        (CelMapKey::from(name.as_str()), row)
+                    })
+                    .collect();
+                Box::new(CelMap::from(map))
+            }
             "origin" => match &c.origin {
                 Origin::Stream => map([("kind", Box::new(CelString::from("stream")) as _)]),
                 Origin::Backfill { backfill_id, .. } => map([
@@ -1218,7 +1334,7 @@ mod tests {
     ];
 
     const KNOWN: &str = "known: op, source, schema, table, key, before, after, changed, \
-                         schema_version, txn, origin";
+                         schema_version, txn, origin, enriched";
 
     fn users_schema() -> Arc<TableSchema> {
         let col = |name: &str, key: Option<u16>| Column {
@@ -1259,6 +1375,7 @@ mod tests {
     fn users(op: Op, after: Option<Row>) -> Change {
         Change {
             output_index: 0,
+            enriched: None,
             source_id: SourceId::from("src"),
             namespace: "public".into(),
             table: "users".into(),
@@ -2207,7 +2324,8 @@ mod tests {
                 .route
                 .unwrap()
                 .text("topic"),
-            Some("a@example.com11")
+            // Twelve keys: the eleven variables of plan 16a and `enriched`.
+            Some("a@example.com12")
         );
         // The other variables of `out` are the output's.
         let out = delivered(topic(
@@ -2661,5 +2779,216 @@ mod tests {
                 .take_rule_stats()
                 .is_empty()
         );
+    }
+
+    fn enrich_config(join_on: &str) -> crate::EnrichConfig {
+        crate::EnrichConfig {
+            name: "customer".into(),
+            tables: vec!["public.orders".into()],
+            query: "SELECT id, name FROM customers WHERE id = ANY($1::int8[])".into(),
+            key: "id".into(),
+            join_on: join_on.into(),
+            required: false,
+            dsn: None,
+            timeout: crate::EnrichConfig::default_timeout(),
+            max_connections: crate::EnrichConfig::default_max_connections(),
+        }
+    }
+
+    fn enriching(join_on: &str, config: TransformConfig) -> Result<Transform, CompileError> {
+        Transform::compile(
+            &TransformConfig {
+                enrich: vec![enrich_config(join_on)],
+                ..config
+            },
+            KAFKA,
+        )
+    }
+
+    /// `change` with `enriched.customer` set to `row`.
+    fn with_customer(mut change: Change, row: Option<serde_json::Value>) -> Change {
+        change.enriched = Some(Arc::new([("customer".to_owned(), row)].into()));
+        change
+    }
+
+    #[test]
+    fn enriched_is_readable_after_the_filter() {
+        let acme = || with_customer(order_insert(5, json!([])), Some(json!({"name": "Acme"})));
+        // An `out`-free route, evaluated before shaping, reads it from the change as read.
+        let t = enriching(
+            "after.id",
+            TransformConfig {
+                route: [("topic".to_owned(), "enriched.customer.name".to_owned())].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            delivered(run(t, acme())).route.unwrap().text("topic"),
+            Some("Acme")
+        );
+        // compute, drop_if and `out.enriched` in a route.
+        let rule = ColumnRule {
+            compute: [(
+                "who".to_owned(),
+                "enriched.customer == null ? '' : enriched.customer.name".to_owned(),
+            )]
+            .into(),
+            drop_if: Some("enriched.customer == null".into()),
+            ..Default::default()
+        };
+        let t = Arc::new(with_rule(rule, &[("topic", "out.enriched.customer.name")]).unwrap());
+        let out = delivered(t.runner().apply(acme()));
+        assert_eq!(
+            out.after.unwrap().0.last(),
+            Some(&Value::Text("Acme".into()))
+        );
+        assert_eq!(out.route.unwrap().text("topic"), Some("Acme"));
+        let gone = t
+            .runner()
+            .apply(with_customer(order_insert(5, json!([])), None));
+        assert_eq!(gone, Verdict::Filtered(FilterReason::DropIf));
+        // A change no enrichment matched reads an empty map.
+        let t = route(&[("topic", "string(size(enriched))")]).unwrap();
+        assert_eq!(
+            delivered(run(t, insert("x"))).route.unwrap().text("topic"),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn enriched_is_a_compile_error_in_filter_and_join_on() {
+        let not_here = "`enriched` is not available in filter or join_on";
+        let err = filter("enriched.customer != null").unwrap_err();
+        assert_eq!(
+            (err.field.as_str(), err.message.as_str()),
+            ("filter", not_here)
+        );
+        let err = enriching("enriched.customer.id", TransformConfig::default()).unwrap_err();
+        assert_eq!(
+            (err.field.as_str(), err.message.as_str()),
+            ("enrich[0].join_on", not_here)
+        );
+        let err = enriching("out.after.id", TransformConfig::default()).unwrap_err();
+        assert_eq!(err.field, "enrich[0].join_on");
+        assert_eq!(
+            err.message,
+            "`out` is only available in drop_if, explode and route"
+        );
+        let err = enriching("after.id +", TransformConfig::default()).unwrap_err();
+        assert_eq!(err.field, "enrich[0].join_on");
+    }
+
+    #[test]
+    fn join_values_are_canonical_text() {
+        let join = |expr: &str, change: &Change| {
+            let t = Arc::new(enriching(expr, TransformConfig::default()).unwrap());
+            t.runner().join_value(0, change)
+        };
+        let o = order_insert(5, json!([]));
+        assert_eq!(join("after.total", &o), Ok(Some("5".into())));
+        assert_eq!(join("after.email", &o), Ok(Some("a@example.com".into())));
+        assert_eq!(join("true", &o), Ok(Some("true".into())));
+        assert_eq!(join("5u", &o), Ok(Some("5".into())));
+        assert_eq!(join("null", &o), Ok(None));
+        // A uuid and a decimal read as their canonical strings.
+        let mut row = order_row(5, json!([]));
+        row.0[1] = Value::Decimal("1.50".into());
+        row.0[2] = Value::Uuid([0xAB; 16]);
+        let odd = order(Op::Insert, Some(row));
+        assert_eq!(join("after.total", &odd), Ok(Some("1.50".into())));
+        assert_eq!(
+            join("after.email", &odd),
+            Ok(Some("abababab-abab-abab-abab-abababababab".into()))
+        );
+        // Absent: a missing column, a plain select from a row the change lacks.
+        assert_eq!(join("after.nope", &o), Ok(None));
+        let delete = order(Op::Delete, None);
+        assert_eq!(join("after.total", &delete), Ok(None));
+        assert_eq!(
+            join("after != null ? after.total : before.total", &delete),
+            Ok(Some("1".into()))
+        );
+        // `join_on` sees a missing row as null, like every expression: `has()` on it, or a
+        // null select inside a larger expression, fails the change.
+        for expr in [
+            "has(after.total) ? after.total : before.total",
+            "after.total + 1",
+            "string(after.total)",
+        ] {
+            let err = join(expr, &delete).unwrap_err();
+            assert_eq!(err.stage, Stage::Enrich, "{expr}");
+            assert!(err.message.starts_with("join_on: cel: "), "{expr}: {err}");
+        }
+        // Other types and evaluation errors fail the change, stage `enrich`.
+        let err = join("1.5", &o).unwrap_err();
+        assert_eq!(err.stage, Stage::Enrich);
+        assert_eq!(
+            err.message,
+            "join_on returned double; use int, text, uuid, decimal or bool"
+        );
+        assert_eq!(
+            err.to_string(),
+            "enrich: join_on returned double; use int, text, uuid, decimal or bool"
+        );
+        let err = join("after.items", &o).unwrap_err();
+        assert_eq!(
+            err.message,
+            "join_on returned list; use int, text, uuid, decimal or bool"
+        );
+        let err = join("after.total / 0", &o).unwrap_err();
+        assert_eq!(err.message, "join_on: cel: division by zero");
+    }
+
+    #[test]
+    fn apply_is_select_and_filter_then_finish() {
+        let t = Arc::new(
+            enriching(
+                "after.id",
+                TransformConfig {
+                    filter: Some("after.total > 1".into()),
+                    route: [("topic".to_owned(), "table".to_owned())].into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        assert!(!t.is_identity());
+        let mut runner = t.runner();
+        assert_eq!(
+            runner.select_and_filter(&order_insert(1, json!([]))),
+            Some(Verdict::Filtered(FilterReason::Filter))
+        );
+        let kept = order_insert(5, json!([]));
+        assert_eq!(runner.select_and_filter(&kept), None);
+        assert_eq!(runner.finish(kept.clone()), runner.apply(kept));
+        let names: Vec<_> = t.enrichments().iter().map(|e| e.name()).collect();
+        assert_eq!(names, ["customer"]);
+        assert!(t.enrichments()[0].matches("public", "orders"));
+        assert!(!t.enrichments()[0].matches("public", "users"));
+        assert!(!t.enrichments()[0].required());
+        // An enrichment alone is not the identity transform.
+        let only = enriching("after.id", TransformConfig::default()).unwrap();
+        assert!(!only.is_identity());
+    }
+
+    #[test]
+    fn join_on_missing_key_is_null_and_warns_once() {
+        let t = Arc::new(enriching("after.totl", TransformConfig::default()).unwrap());
+        let runner = t.runner();
+        let o = order_insert(5, json!([]));
+        let logs = walle_testkit::logs::capture(|| {
+            for _ in 0..3 {
+                assert_eq!(runner.join_value(0, &o), Ok(None));
+            }
+        });
+        assert_eq!(
+            logs.matches("join_on names a column the change does not have")
+                .count(),
+            1,
+            "{logs}"
+        );
+        assert!(logs.contains("enrichment=customer"), "{logs}");
+        assert!(logs.contains("key=totl"), "{logs}");
     }
 }

@@ -26,6 +26,16 @@
 //! (a crash in between duplicates a tombstone, never loses one); sink failures are tombstoned
 //! after delivery, once per change.
 //!
+//! **Enrichment** (T5, E5). With enrichments, [`PartitionWorker::enrich`] splits the transform
+//! of a batch: the selection and filter of every change, then one lookup per enrichment of the
+//! distinct join values of the kept changes it matches, then the rest of the transform. A failed
+//! lookup is a retryable failure of each change that needed it, never sent ([`Plan::Unsent`]):
+//! parked retrying as read with the key's later changes of the batch behind it, as a sink
+//! failure would be (`at_least_once`, both paths), or tombstoned `transform_failed`
+//! (`at_most_once`). Under `exactly_once` it makes the whole write a retry
+//! ([`Interrupt::Retry`]): nothing is parked, written or committed, *K* stays, and the tick is
+//! redone after the backoff a sink transaction retry waits (E5). Without enrichments none of this runs.
+//!
 //! **Retention** (D5, D9). A partition starts where [`LogStore::join`] puts it: the committed
 //! offset, or the log start for a group that has none. A log read at `x` that is `Truncated`
 //! reads the group's floor `f`: above `x`, the partition records `skipped [x, f)` with the
@@ -80,7 +90,6 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
-use walle_core::Change;
 use walle_core::cluster::LeaseGuard;
 use walle_core::control::PauseGate;
 use walle_core::log::{ConsumerLease, LogError, LogStore, Offset};
@@ -93,6 +102,7 @@ use walle_core::schema::SchemaError;
 use walle_core::sink::{
     AlwaysValid, BatchOutcome, Delivery, DeliveryFence, DeliveryGuarantee, ErrorClass, SinkError,
 };
+use walle_core::{Change, EnrichError, EnrichErrorKind};
 use walle_telemetry::trace::deliver_span;
 use walle_transform::{
     FilterReason, OnTransformError, Outputs, Runner, Stage, TransformError, Verdict,
@@ -152,6 +162,10 @@ enum Step {
 enum Interrupt {
     /// A backend error: back off and start the tick over from the committed offset.
     Transient(String),
+    /// Under `exactly_once`, a retryable delivery failure of the whole write found before
+    /// anything was parked, written or committed (an enrichment lookup failed, E5): back off as
+    /// a sink `TxnOutcome::Retry` does ([`INFRA_RETRY`]), then start the tick over from *K*.
+    Retry(String),
     /// Retrying cannot help: stop the run.
     Stop(WorkerError),
 }
@@ -250,6 +264,44 @@ enum Plan {
     Filtered(FilterReason),
     /// The transform failed: handled per `on_transform_error` ([`PartitionWorker::transform_failed`]).
     Failed(TransformError),
+    /// An enrichment lookup it needed failed (E5): not sent, handled exactly as a sink failure
+    /// with this error (parked retrying as read; tombstoned `transform_failed` under
+    /// `at_most_once`). With `parks`, the key's later changes of the batch are [`Plan::Hold`].
+    Unsent(SinkError),
+}
+
+/// One change between [`Runner::select_and_filter`] and the rest of the transform.
+enum Staged {
+    /// Not looked at yet: [`Runner::apply`] decides it (no enrichment in the pipeline).
+    Apply(Change),
+    /// Kept by the selection and filter, enriched: [`Runner::finish`] decides it.
+    Finish(Change),
+    /// Decided already: filtered, or failed (the filter, a `join_on`, a `required` row).
+    Decided(Verdict),
+    /// An enrichment lookup it needed failed.
+    Unsent(SinkError),
+    /// Kept by the selection and filter, but its key is blocked, so it is held whatever the rest
+    /// of the transform would decide: never joined, so it neither adds keys to a lookup nor
+    /// fails with it.
+    Blocked(Change),
+}
+
+/// The changes of a batch, staged for the rest of the transform, in order. Without enrichment
+/// it wraps the resolved changes as they come: no allocation, no pass over the batch.
+enum Stages {
+    Plain(std::vec::IntoIter<Change>),
+    Enriched(std::vec::IntoIter<Staged>),
+}
+
+impl Iterator for Stages {
+    type Item = Staged;
+
+    fn next(&mut self) -> Option<Staged> {
+        match self {
+            Self::Plain(changes) => changes.next().map(Staged::Apply),
+            Self::Enriched(staged) => staged.next(),
+        }
+    }
 }
 
 /// A batch of wanted changes, resolved and transformed: one [`Plan`] per change in log order, and
@@ -347,6 +399,8 @@ pub(crate) struct PartitionWorker {
     last_limit_warning: Option<Instant>,
     /// Consecutive transient errors, for backoff.
     failures: u32,
+    /// Consecutive [`Interrupt::Retry`] ticks, for backoff.
+    retries: u32,
     /// Consecutive held-back ticks, for backoff.
     stalls: u32,
     recorder: Recorder,
@@ -414,6 +468,7 @@ impl PartitionWorker {
             last_expiry: None,
             last_limit_warning: None,
             failures: 0,
+            retries: 0,
             stalls: 0,
             recorder,
             stalled: false,
@@ -463,25 +518,41 @@ impl PartitionWorker {
                 }
                 Err(e) => Err(e),
             };
-            match result {
-                Ok(()) => self.failures = 0,
+            let delay = match result {
+                Ok(()) => {
+                    self.failures = 0;
+                    self.retries = 0;
+                    continue;
+                }
                 Err(Interrupt::Stop(e)) => return Err(e),
                 Err(Interrupt::Transient(error)) => {
                     tracing::warn!(partition = self.partition, %error, "transient error, retrying");
                     self.failures = self.failures.saturating_add(1);
-                    let delay = self.infra_delay(self.failures);
-                    self.sleep_between_ticks(delay).await;
-                    if exactly_once {
-                        // `from` is the open session's K; walle's offset may be behind it, so a
-                        // reload could move it back and redo committed batches.
-                        continue;
-                    }
-                    // A failed commit may have landed: resume from what the log says.
-                    match self.load_committed().await? {
-                        Some(committed) => from = committed,
-                        None => break,
-                    }
+                    self.infra_delay(self.failures)
                 }
+                Err(Interrupt::Retry(error)) => {
+                    // One WARN per attempt, paced by the backoff, as for a sink retry.
+                    self.retries = self.retries.saturating_add(1);
+                    let delay = self.infra_delay(self.retries);
+                    tracing::warn!(
+                        partition = self.partition,
+                        %error,
+                        retry_in = ?delay,
+                        "batch not written, retrying it"
+                    );
+                    delay
+                }
+            };
+            self.sleep_between_ticks(delay).await;
+            if exactly_once {
+                // `from` is the open session's K; walle's offset may be behind it, so a
+                // reload could move it back and redo committed batches.
+                continue;
+            }
+            // A failed commit may have landed: resume from what the log says.
+            match self.load_committed().await? {
+                Some(committed) => from = committed,
+                None => break,
             }
         }
         Ok(self.stopped())
@@ -662,7 +733,7 @@ impl PartitionWorker {
                 changes,
                 keys,
                 offsets,
-            } = self.plan_retry(&runs, changes);
+            } = self.plan_retry(&runs, changes).await;
             (Some(plans), changes, keys, offsets)
         };
         let mut outcome = if changes.is_empty() {
@@ -709,34 +780,14 @@ impl PartitionWorker {
                                 (self.parking.delivered(entry.id, Some(&fence)).await, false)
                             }
                             Attempt::Failed(error) => {
-                                self.recorder.retry(Outcome::failed(&error));
-                                let attempts = entry.attempts.saturating_add(1);
-                                let (status, next) = self.after_failure(&error, attempts, now);
-                                tracing::debug!(
-                                    partition = self.partition,
-                                    offset = entry.log_offset.0,
-                                    attempts,
-                                    ?status,
-                                    %error,
-                                    "redelivery failed"
-                                );
-                                let fence = self.fence()?;
-                                let written = self
-                                    .parking
-                                    .failed(
-                                        entry.id,
-                                        status,
-                                        attempts,
-                                        next,
-                                        error.message.clone(),
-                                        ErrorInfo::sink(&error),
-                                        now,
-                                        Some(&fence),
-                                    )
-                                    .await;
-                                (written, true)
+                                (self.redelivery_failed(entry, &error, now).await?, true)
                             }
                         }
+                    }
+                    // Its enrichment lookup failed: a failed attempt that never reached the
+                    // sink. Like a failure, it stops the run.
+                    Plan::Unsent(error) => {
+                        (self.redelivery_failed(entry, &error, now).await?, true)
                     }
                     plan => {
                         progressed = true;
@@ -754,29 +805,70 @@ impl PartitionWorker {
         Ok(progressed)
     }
 
+    /// A redelivery attempt of `entry` failed with `error` (at the sink, or its enrichment
+    /// lookup): count it, and mark the entry retrying (or dead) with one more attempt. Fails only
+    /// when the lease guard is invalid (nothing written).
+    async fn redelivery_failed(
+        &mut self,
+        entry: &Parked,
+        error: &SinkError,
+        now: i64,
+    ) -> Result<Result<(), ParkError>, Interrupt> {
+        self.recorder.retry(Outcome::failed(error));
+        let attempts = entry.attempts.saturating_add(1);
+        let (status, next) = self.after_failure(error, attempts, now);
+        tracing::debug!(
+            partition = self.partition,
+            offset = entry.log_offset.0,
+            attempts,
+            ?status,
+            %error,
+            "redelivery failed"
+        );
+        let fence = self.fence()?;
+        Ok(self
+            .parking
+            .failed(
+                entry.id,
+                status,
+                attempts,
+                next,
+                error.message.clone(),
+                ErrorInfo::sink(error),
+                now,
+                Some(&fence),
+            )
+            .await)
+    }
+
     /// Retry path, non-identity transform: the plan of each due entry (`changes`, resolved, one
     /// per entry of `runs` in order) and the transformed changes to send with their group keys
     /// and log offsets.
     /// Per run, in order: a `Failed` entry whose pipeline parks it dead stops the run there (its
     /// later entries are [`Plan::Hold`], untouched this tick), so nothing of the key is sent past
-    /// it.
-    fn plan_retry(&mut self, runs: &[Vec<Parked>], changes: Vec<Change>) -> Retried {
+    /// it; so does an entry whose enrichment lookup failed ([`Plan::Unsent`]).
+    async fn plan_retry(&mut self, runs: &[Vec<Parked>], changes: Vec<Change>) -> Retried {
         let dead = self.config.transform.on_transform_error() == OnTransformError::Dead;
-        let mut verdicts = self.transform(changes).into_iter();
-        let mut plans = Vec::with_capacity(verdicts.len());
+        let started = Instant::now();
+        let mut plans = Vec::with_capacity(changes.len());
+        let mut stages = self.stage(changes, |_| false).await;
         let (mut send, mut keys, mut offsets) = (Vec::new(), Vec::new(), Vec::new());
         for run in runs {
             let mut stopped = false;
             for entry in run {
-                let verdict = verdicts.next().expect("one verdict per due entry");
-                plans.push(match verdict {
+                let staged = stages.next().expect("one change per due entry");
+                plans.push(match self.decide(staged) {
                     _ if stopped => Plan::Hold,
-                    Verdict::Filtered(reason) => Plan::Filtered(reason),
-                    Verdict::Failed(error) => {
+                    Ok(Verdict::Filtered(reason)) => Plan::Filtered(reason),
+                    Ok(Verdict::Failed(error)) => {
                         stopped = dead;
                         Plan::Failed(error)
                     }
-                    Verdict::Deliver(outputs) => Plan::Send {
+                    Err(error) => {
+                        stopped = true;
+                        Plan::Unsent(error)
+                    }
+                    Ok(Verdict::Deliver(outputs)) => Plan::Send {
                         outputs: slot(
                             outputs,
                             &entry.group_key,
@@ -787,6 +879,7 @@ impl PartitionWorker {
                 });
             }
         }
+        self.transformed(started);
         Retried {
             plans,
             changes: send,
@@ -832,8 +925,8 @@ impl PartitionWorker {
                     (written, true)
                 }
             },
-            Plan::Send { .. } | Plan::Hold => {
-                unreachable!("sent and held entries are not settled here")
+            Plan::Send { .. } | Plan::Hold | Plan::Unsent(_) => {
+                unreachable!("sent, held and unsent entries are not settled here")
             }
         })
     }
@@ -963,6 +1056,20 @@ impl PartitionWorker {
                                 now,
                             )),
                         }
+                        continue;
+                    }
+                    // Its enrichment lookup failed: parked as if the sink had failed it.
+                    Plan::Unsent(error) => {
+                        let (status, next) = self.after_failure(&error, 1, now);
+                        blocked.insert(w.key.clone());
+                        park.push(NewParked {
+                            status,
+                            attempts: 1,
+                            next_attempt_at: next,
+                            error_info: ErrorInfo::sink(&error),
+                            last_error: Some(error.message),
+                            ..self.behind(w)
+                        });
                         continue;
                     }
                     Plan::Send { .. } => {}
@@ -1101,6 +1208,13 @@ impl PartitionWorker {
                         now,
                     )),
                 },
+                // R2: an enrichment lookup failure is tombstoned `transform_failed`.
+                Plan::Unsent(_) => failed.push(self.tombstone(
+                    w.offset,
+                    w.key.clone(),
+                    REASON_TRANSFORM_FAILED,
+                    now,
+                )),
                 Plan::Send { .. } | Plan::Hold => {}
             }
         }
@@ -1432,7 +1546,8 @@ impl PartitionWorker {
     /// later changes in the batch, since it will be parked dead as the key's head.
     ///
     /// With a `budget` (outputs), it stops before the first change to send whose outputs would
-    /// bring the changes to send past it: the plans then cover only a prefix of `wanted`, and only
+    /// bring the changes to send past it, or, once the budget is full, before a change whose
+    /// lookup failed: the plans then cover only a prefix of `wanted`, and only
     /// that prefix is recorded as read. The first change to send always fits when no change
     /// has more outputs than the budget. The transform runs change by change, so past that prefix
     /// it ran only on the change that marks the cut; the next write transforms the rest.
@@ -1481,22 +1596,35 @@ impl PartitionWorker {
             && self.blocking == Blocking::DeadBlocks;
         let mut held: HashSet<&Bytes> = HashSet::new();
         let mut changes = Vec::new();
-        for (w, change) in wanted.iter().zip(resolved) {
-            plans.push(match self.transform_one(change) {
-                Verdict::Filtered(reason) => Plan::Filtered(reason),
+        let stages = self
+            .stage(resolved, |i| blocked.contains(&wanted[i].key))
+            .await;
+        for (w, staged) in wanted.iter().zip(stages) {
+            plans.push(match self.decide(staged) {
+                Ok(Verdict::Filtered(reason)) => Plan::Filtered(reason),
                 _ if blocked.contains(&w.key) || held.contains(&w.key) => Plan::Hold,
-                Verdict::Failed(error) => {
+                Ok(Verdict::Failed(error)) => {
                     if dead_blocks {
                         held.insert(&w.key);
                     }
                     Plan::Failed(error)
                 }
-                Verdict::Deliver(outputs)
+                // Past the R10 cut (the budget is full): a failed lookup only this change
+                // needed must not hold back the prefix; the next write looks it up again.
+                Err(_) if budget.is_some_and(|budget| changes.len() >= budget) => break,
+                // Parked retrying as the key's head: its later changes must not pass it.
+                Err(error) => {
+                    if parks {
+                        held.insert(&w.key);
+                    }
+                    Plan::Unsent(error)
+                }
+                Ok(Verdict::Deliver(outputs))
                     if budget.is_some_and(|budget| changes.len() + outputs.len() > budget) =>
                 {
                     break;
                 }
-                Verdict::Deliver(outputs) => Plan::Send {
+                Ok(Verdict::Deliver(outputs)) => Plan::Send {
                     outputs: slot(
                         outputs,
                         &w.key,
@@ -1527,24 +1655,169 @@ impl PartitionWorker {
         Ok(())
     }
 
-    /// Run the transform on resolved `changes` (phase `transform`). Never called under the
-    /// identity transform.
-    fn transform(&mut self, changes: Vec<Change>) -> Vec<Verdict> {
-        let started = Instant::now();
-        let verdicts = changes
-            .into_iter()
-            .map(|change| self.transform_one(change))
-            .collect();
-        self.transformed(started);
-        verdicts
+    /// Stage resolved `changes` for [`Self::decide`]. Without enrichment they are passed on as
+    /// they are, at no cost; with it, [`Self::enrich`] runs the selection, the filter and the
+    /// batch's lookups first (T5). `blocked(i)`: whether change `i`'s key is blocked, so it
+    /// will be held whatever its verdict (see [`Staged::Blocked`]).
+    async fn stage(&mut self, changes: Vec<Change>, blocked: impl Fn(usize) -> bool) -> Stages {
+        if self.config.transform.enrichments().is_empty() {
+            return Stages::Plain(changes.into_iter());
+        }
+        Stages::Enriched(self.enrich(changes, blocked).await.into_iter())
     }
 
-    /// Run the transform on one resolved change. Under `exactly_once` a change fanned out to
-    /// more than `max_batch` outputs fails (stage `compute`): one sink transaction holds at most
+    /// The selection and filter of every change of a batch, then, per enrichment, one lookup of
+    /// the distinct join values (canonical text, in first-seen order) of the kept changes whose
+    /// table it matches, each of which gets its row (or `null`) in `enriched`. An enrichment
+    /// that matches no change, or only null join values, makes no call. A lookup error makes
+    /// every change that needed it (a non-null join value) [`Staged::Unsent`] with a retryable
+    /// error `enrich <name>: <message>`; a `join_on` error or a missing `required` row fails the
+    /// change (stage `enrich`). A change whose key is `blocked` is filtered as usual but never
+    /// joined ([`Staged::Blocked`]).
+    async fn enrich(
+        &mut self,
+        changes: Vec<Change>,
+        blocked: impl Fn(usize) -> bool,
+    ) -> Vec<Staged> {
+        let transform = Arc::clone(&self.config.transform);
+        let mut staged: Vec<Staged> = changes
+            .into_iter()
+            .enumerate()
+            .map(|(i, change)| match self.runner.select_and_filter(&change) {
+                Some(verdict) => Staged::Decided(verdict),
+                None if blocked(i) => Staged::Blocked(change),
+                None => Staged::Finish(change),
+            })
+            .collect();
+        for (i, enrichment) in transform.enrichments().iter().enumerate() {
+            let name = enrichment.name();
+            // The changes it enriches (by index into `staged`) and their join values (by index
+            // into `keys`, the distinct ones in first-seen order).
+            let mut joins: Vec<(usize, Option<usize>)> = Vec::new();
+            let mut keys: Vec<String> = Vec::new();
+            let mut seen: HashMap<String, usize> = HashMap::new();
+            for (j, stage) in staged.iter_mut().enumerate() {
+                let Staged::Finish(change) = stage else {
+                    continue;
+                };
+                if !enrichment.matches(&change.namespace, &change.table) {
+                    continue;
+                }
+                match self.runner.join_value(i, change) {
+                    Ok(value) => {
+                        let key = value.map(|key| match seen.get(&key) {
+                            Some(&k) => k,
+                            None => {
+                                seen.insert(key.clone(), keys.len());
+                                keys.push(key);
+                                keys.len() - 1
+                            }
+                        });
+                        joins.push((j, key));
+                    }
+                    Err(error) => *stage = Staged::Decided(Verdict::Failed(error)),
+                }
+            }
+            if joins.is_empty() {
+                continue;
+            }
+            let rows = if keys.is_empty() {
+                Ok(HashMap::new())
+            } else {
+                self.lookup(name, &keys).await
+            };
+            for (j, value) in joins {
+                let Staged::Finish(change) = &mut staged[j] else {
+                    unreachable!("only kept changes are joined");
+                };
+                let row = match (&rows, &value) {
+                    (_, None) => None,
+                    (Err(error), Some(_)) => {
+                        staged[j] = Staged::Unsent(SinkError::retryable(format!(
+                            "enrich {name}: {}",
+                            error.message
+                        )));
+                        continue;
+                    }
+                    (Ok(rows), Some(k)) => match rows.get(&keys[*k]) {
+                        Some(row) => Some(row.clone()),
+                        None if enrichment.required() => {
+                            staged[j] = Staged::Decided(Verdict::Failed(TransformError {
+                                stage: Stage::Enrich,
+                                message: format!("enrich {name}: no row for key {}", keys[*k]),
+                            }));
+                            continue;
+                        }
+                        None => None,
+                    },
+                };
+                Arc::make_mut(change.enriched.get_or_insert_with(Default::default))
+                    .insert(name.to_owned(), row);
+            }
+        }
+        staged
+    }
+
+    /// One lookup of enrichment `name` for `keys`, timed and counted. A failure is logged; the
+    /// caller fails the changes that needed it.
+    async fn lookup(
+        &self,
+        name: &str,
+        keys: &[String],
+    ) -> Result<HashMap<String, serde_json::Value>, EnrichError> {
+        let started = Instant::now();
+        let result = match &self.config.enricher {
+            Some(enricher) => enricher.lookup(name, keys).await,
+            None => Err(EnrichError {
+                kind: EnrichErrorKind::Connect,
+                message: "no enricher is configured".into(),
+            }),
+        };
+        let counted = match &result {
+            Ok(rows) => Ok(rows.len()),
+            Err(error) => {
+                tracing::warn!(
+                    pipeline = %self.config.pipeline,
+                    partition = self.partition,
+                    enrichment = name,
+                    kind = error.kind.as_str(),
+                    error = %error.message,
+                    "enrichment lookup failed"
+                );
+                Err(error.kind)
+            }
+        };
+        self.recorder
+            .enrich(name, started.elapsed(), keys.len(), counted);
+        result
+    }
+
+    /// The rest of the transform of one staged change: its verdict, or the error of the
+    /// enrichment lookup it needed.
+    fn decide(&mut self, staged: Staged) -> Result<Verdict, SinkError> {
+        Ok(match staged {
+            Staged::Apply(change) => {
+                let verdict = self.runner.apply(change);
+                self.within_max_batch(verdict)
+            }
+            Staged::Finish(change) => {
+                let verdict = self.runner.finish(change);
+                self.within_max_batch(verdict)
+            }
+            Staged::Decided(verdict) => verdict,
+            Staged::Unsent(error) => return Err(error),
+            // Not transformed: the caller holds it for its blocked key (the transform re-runs
+            // at redelivery), so this placeholder verdict is never sent.
+            Staged::Blocked(change) => Verdict::Deliver(Outputs::One(change)),
+        })
+    }
+
+    /// `verdict`, except that under `exactly_once` a change fanned out to more than
+    /// `max_batch` outputs fails (stage `compute`): one sink transaction holds at most
     /// `max_batch`.
-    fn transform_one(&mut self, change: Change) -> Verdict {
+    fn within_max_batch(&self, verdict: Verdict) -> Verdict {
         let max_batch = self.config.max_batch;
-        match self.runner.apply(change) {
+        match verdict {
             Verdict::Deliver(outputs)
                 if self.config.delivery == DeliveryGuarantee::ExactlyOnce
                     && outputs.len() > max_batch =>
@@ -2052,7 +2325,9 @@ impl PartitionWorker {
         }
     }
 
-    /// Backoff after the `attempt`-th consecutive transient infrastructure error.
+    /// Backoff after the `attempt`-th consecutive transient infrastructure error, or the
+    /// `attempt`-th consecutive [`Interrupt::Retry`] (as for a sink transaction retry under
+    /// `exactly_once`).
     fn infra_delay(&mut self, attempt: u32) -> Duration {
         backoff(&INFRA_RETRY, attempt, self.jitter.next_unit())
     }

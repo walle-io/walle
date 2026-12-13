@@ -7,7 +7,7 @@ reliability and consistency first, per-key order and the delivery guarantees hol
 infrastructure, nothing is written to the source DB, maintained libraries, no benchmarks on GitHub runners and no
 performance claims in the docs, reference docs generated from code, every release is `0.1.0-alpha.N`.
 
-Status: **Plan 16a executed (2026-12-12/13); awaiting coordinator verification and merge**
+Status: **Plan 16a merged (76b5acc). Plan 16b executed (2026-12-13); awaiting coordinator verification and merge**
 Clarifications made while writing plan 16a, from reading the code, are marked "(16a)": T3, T5, B1, B3 and K1.
 
 ## Intent
@@ -98,8 +98,8 @@ the whole pipeline down when only one function or table is affected.
 - **T7. Wire placement** (call). Computed and static fields join `after` as extra columns of the derived schema,
   exactly as renamed columns do today (`columns.rs`); they are not added to `before`. Enrichment results go in a new
   optional top-level `enriched` object (`{"<name>": {...} | null}`), an additive field of payload v1 documented as
-  such, and the same field in every sink's encoding. On a delete, `join_on` reads `before` (a key column, or any column
-  under `REPLICA IDENTITY FULL`); a value that is absent yields `null`, with no query.
+  such, and the same field in every sink's encoding. On a delete, `join_on` reads a key column from `key`, or any column
+  from `before` under `REPLICA IDENTITY FULL` (see R15); a value that is absent yields `null`, with no query.
 
 ### Built-ins (plan 16a)
 
@@ -136,6 +136,26 @@ the whole pipeline down when only one function or table is affected.
   tombstoned under `at_most_once`). A redelivered change reads fresh data, so it may carry newer values than
   the first attempt. Enrichment only adds fields: it never filters or fans out by itself, so the output count is
   stable (T4).
+
+- **E2 (16b).** The query takes one parameter, `$1`, bound as `text[]` holding the batch's distinct join values in
+  their canonical text; the user casts it (`id = ANY($1::int8[])`). walle wraps the query as
+  `SELECT (q.<key>)::text, to_jsonb(q) FROM (<query>) AS q`, so the row reaches walle as JSON. A row matches the
+  changes whose join value's canonical text equals the key's text exactly (no normalisation). Join values must be
+  Int, Text, Uuid, Decimal or Bool; any other type fails the change. A null join value means no lookup and `null`.
+  With several rows for one key the first in result order wins.
+- **E3 (16b).** One pool per distinct DSN per process, sized by the largest `max_connections` of the enrichments that
+  share it, with `application_name` `walle_enrich`. Every query runs in `BEGIN READ ONLY` with
+  `SET LOCAL statement_timeout`. **Startup scope (owner):** walle refuses to start only when an enrichment query is
+  invalid: prepare fails on syntax, an unknown table or column, a type error, a parameter count other than 1, or a
+  missing `key` column. An unreachable enrichment database at start is not fatal: walle retries with the same
+  backoff as its other connections and reports it through health/readiness and metrics.
+- **E6 (16b). The `enriched` variable and field.** CEL gets `enriched`, a map of enrichment name to the row (a map)
+  or null, readable in `compute`, `drop_if`, `explode`, every `route` expression and `out.enriched`; it is a compile
+  error in `filter` and `join_on`. Payload v1 gains `enriched` right after `after`, only for a change that has an
+  enrichment map, so every other change keeps its bytes.
+- **E7 (owner). Point-in-time semantics.** Enrichment reads the row as of delivery time, not as of the change's LSN,
+  so a retry or redelivery can see different data. Under `exactly_once` the enriched output can therefore differ
+  between a failed attempt and its redelivery, while the idempotency keys stay the same.
 
 ### Python (plan 16c)
 
@@ -267,3 +287,30 @@ Deferred minors that remain:
 - The "known:" list of unknown-variable errors omits `out`. One compile error message reads "a array value".
 - `transform_rule` allocates a `String` per rule per batch. The exactly-once retry path still transforms eagerly (bounded by `max_batch` inputs). The exactly-4-samples metrics assertion is tick-sensitive.
 - A rule's outputs are counted in `walle.transform.outputs` even when the change then fails R10 or its route. The docs say the counter means "produced by the rule".
+
+## Plan 16b execution record
+
+Controller rulings made while executing plan 16b (2026-12-13):
+
+- **R1.** Task 3 adds `Stage::Enrich` and grows the worker recorder's stage arrays in the same commit.
+- **R2.** A failed lookup under `at_most_once` tombstones with reason `transform_failed` (the constraint), not the sink's `at_most_once_failed`.
+- **R3 (owner).** Point-in-time semantics: enrichment reads the row as of delivery time, not as of the change's LSN, so a retry or redelivery can see different data. Recorded as E7, and stated in the enrichment docs (routing.md, "Point in time") and the exactly-once docs (exactly-once.md: the enriched output can differ between a failed attempt and its redelivery, while the idempotency keys stay the same).
+- **R4 (owner).** Startup scope: only an invalid query (prepare fails on syntax, an unknown table or column, a type error, a parameter count other than 1, a missing `key` column) stops the start. An unreachable enrichment database does not: the workers start, walle retries the prepare with the infra backoff (100 ms to 30 s), and reports it through readiness (`enrich:<pipeline>/<name>`), the `walle.enrich.ready` gauge and a rate-limited WARN; `walle check` warns. A query found invalid only after the start is logged as an ERROR and keeps failing its lookups as retryable (Task 5's call: it never stops a running process).
+- **R5.** A data-modifying CTE cannot sit inside the wrapper's subquery, so Postgres rejects it at prepare and it is `Invalid` at start, stronger than a runtime read-only error.
+- **R6.** `Invalid` is an allow-list: SQLSTATE classes 42 (except 42501), 22 and 0A, plus walle's own parameter-count, key-column and NUL-key checks. Everything else, 42501 included, is `Unreachable` (retried and reported).
+- **R7.** `join_on` uses normal CEL null semantics. (Its documented delete form was corrected by R15.)
+- **R8.** In `join_on`, only a plain select chain on a null row or a missing key gives null (a missing key WARNs once a minute per enrichment); every other error, `has()` on null included, fails the change at stage `enrich`.
+- **R9.** Under `exactly_once` a failed lookup waits the backoff of a sink `TxnOutcome::Retry` (100 ms to 30 s), not `on_failure.retry`.
+- **R10.** The `cast_on_key_column_warns_once` flake was root-caused (tracing's interest cache with per-test subscribers) and fixed with one global capture subscriber.
+- **R12.** The start never blocks on an enrichment database: the first prepare waits at most 2 s per entry (and overall), and not past shutdown; an entry with no answer is unreachable and retried. A background attempt in flight never holds back the stop.
+- **R13.** `walle.enrich.ready` means "query prepared": it stays 1 through a later outage (which shows in `walle.enrich.errors`).
+- **R14.** Hiding a database message that quotes an interpolated value ignores value words under 4 characters; the interpolation mask still hides a short value that is a whole token.
+- **R15.** R8 stays. Under the default `REPLICA IDENTITY` a delete has neither `before` nor `after` (its key columns are only in `key`), so the old documented form `after != null ? after.customer_id : before.customer_id` failed every such delete. The docs recommend a plain `after.customer_id` (a delete gives null: no lookup, no error), `key.<col>` to join on a key column, and, to enrich deletes under `REPLICA IDENTITY FULL`, `after != null ? after.customer_id : (before != null ? before.customer_id : null)`.
+- **R16.** Every lookup (acquire, `BEGIN`, the query and `COMMIT`), and the lazy prepare inside a lookup, is bounded client-side by the pool's acquire timeout + `timeout` + 1 s; past it the lookup fails with `timeout`, and its connection is closed, never returned to the pool. The enrichment pool logs no statements (a slow lookup would WARN with the query's text).
+- **Final fix wave.** Under `exactly_once`, once the R10 budget is full, a change whose lookup failed ends the prefix (like an overflowing `Deliver`), so a failure only changes past the cut needed never holds the prefix back. A start cut short by shutdown logs no "cannot reach" WARN. Hiding a database message splits value words on Unicode letters and digits, not only ASCII. Tests capture logs through one shared helper, `walle_testkit::logs` (R11).
+- **Task 5.** Lookup error messages pass through the shown-as-written sanitiser in the binary's per-pipeline enricher, so `last_error` and the worker's WARN never quote an interpolated value or the `dsn`. One enricher per process; enrichment names are scoped `<pipeline>/<name>` inside it (names are unique only within a pipeline), so enrichments on one DSN share one pool across pipelines. The catalog's pipeline description gains `enrich` (left out when empty, so existing digests do not change); the API's pipeline status does not show enrichments yet.
+
+Deferred minors that remain:
+
+- Pool recovery after a database restart can fail up to `max_connections - 1` lookups (retryable). TLS error text may include the server hostname (as for the source).
+- The `enrich: enrich <name>: ...` repetition in a dead change's `last_error` (the constraint's message under the stage prefix).

@@ -22,9 +22,11 @@ pub mod kafka;
 pub(crate) mod labelled;
 pub mod lease_conformance;
 pub mod log_conformance;
+pub mod logs;
 mod memory_audit;
 mod memory_backfills;
 mod memory_controls;
+mod memory_enricher;
 mod memory_instances;
 mod memory_leases;
 mod memory_log;
@@ -62,6 +64,7 @@ pub use gated_leases::GatedLeases;
 pub use memory_audit::MemoryAudit;
 pub use memory_backfills::MemoryBackfills;
 pub use memory_controls::MemoryControls;
+pub use memory_enricher::MemoryEnricher;
 pub use memory_instances::MemoryInstances;
 pub use memory_leases::MemoryLeases;
 pub use memory_log::MemoryLog;
@@ -76,6 +79,7 @@ use walle_core::{Change, Op, Origin, Position, Row, SourceId, Value};
 pub fn change(source: &str, lsn: u64, key: i64) -> Change {
     Change {
         output_index: 0,
+        enriched: None,
         source_id: SourceId::from(source),
         namespace: "public".into(),
         table: "t".into(),

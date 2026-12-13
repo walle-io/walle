@@ -229,7 +229,7 @@ impl PartitionWorker {
             match self.settle_redelivery(Settling::Open { sink_absent }).await {
                 Ok(()) => return Ok(Some(committed.next)),
                 Err(Interrupt::Stop(e)) => return Err(e),
-                Err(Interrupt::Transient(error)) => {
+                Err(Interrupt::Transient(error) | Interrupt::Retry(error)) => {
                     tracing::warn!(
                         partition = self.partition,
                         %error,
@@ -438,7 +438,7 @@ impl PartitionWorker {
             .await;
         match committed.map_err(Interrupt::from) {
             Ok(()) => Ok(false),
-            Err(Interrupt::Transient(error)) => {
+            Err(Interrupt::Transient(error) | Interrupt::Retry(error)) => {
                 tracing::warn!(
                     partition = self.partition,
                     next = next.0,
@@ -852,7 +852,19 @@ impl PartitionWorker {
             plans,
             changes: sent,
             ..
-        } = self.plan_retry(&runs, resolved);
+        } = self.plan_retry(&runs, resolved).await;
+        // E5: an enrichment lookup failed, so nothing is settled or written: the due entries
+        // stay as they are (no attempt charged, no pending record) and are retried after the
+        // sink retry backoff. Each one that needed the lookup counts in `walle.retries`,
+        // as for a sink retry.
+        if let Some(error) = self.lookup_failed(&plans) {
+            for plan in &plans {
+                if let Plan::Unsent(error) = plan {
+                    self.recorder.retry(Outcome::failed(error));
+                }
+            }
+            return Err(Interrupt::Retry(error));
+        }
         let (mut plans, mut sent) = (plans.into_iter(), sent.into_iter());
         let now = (self.clock)();
         let mut filtered = FilteredCount::default();
@@ -1034,7 +1046,7 @@ impl PartitionWorker {
             // delete parked changes that were never delivered.
             if let Err(error) = self.abandon(commit.seq).await {
                 let error = match error {
-                    Interrupt::Transient(e) => e,
+                    Interrupt::Transient(e) | Interrupt::Retry(e) => e,
                     Interrupt::Stop(e) => e.to_string(),
                 };
                 tracing::warn!(
@@ -1141,6 +1153,13 @@ impl PartitionWorker {
         let prepared = self
             .prepare(&wanted, &blocked, true, Some(self.config.max_batch))
             .await?;
+        // E5: an enrichment lookup failed, so the write is a retry: nothing is parked, written
+        // or committed, K stays, and the tick is redone (lookups included) after the sink retry
+        // backoff. Only changes below the R10 cut have plans; a failed lookup that only
+        // changes past it needed is redone at the next write, which reads them again from K.
+        if let Some(error) = self.lookup_failed(&prepared.plans) {
+            return Err(Interrupt::Retry(error));
+        }
         let end = wanted.get(prepared.plans.len()).map_or(end, |w| w.offset);
         wanted.truncate(prepared.plans.len());
         let mut filtered = FilteredCount::default();
@@ -1163,6 +1182,7 @@ impl PartitionWorker {
                 Plan::Send { outputs } => send.push((w, outputs)),
                 Plan::Hold => park.push(self.behind(w)),
                 Plan::Filtered(reason) => filtered.add(reason),
+                Plan::Unsent(_) => unreachable!("an unsent change retries the tick above"),
                 Plan::Failed(error) => {
                     let offset = w.offset;
                     if skip {
@@ -1505,4 +1525,18 @@ fn rejected_inputs(
         inputs.entry(input_of[output]).or_insert(error);
     }
     inputs
+}
+
+impl PartitionWorker {
+    /// The error of the first change whose enrichment lookup failed, if any. A pipeline without
+    /// enrichment never looks.
+    fn lookup_failed(&self, plans: &[Plan]) -> Option<String> {
+        if self.config.transform.enrichments().is_empty() {
+            return None;
+        }
+        plans.iter().find_map(|plan| match plan {
+            Plan::Unsent(error) => Some(error.message.clone()),
+            _ => None,
+        })
+    }
 }

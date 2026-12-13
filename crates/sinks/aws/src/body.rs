@@ -47,6 +47,7 @@ pub(crate) mod tests {
     pub(crate) fn change(text: &str) -> Change {
         Change {
             output_index: 0,
+            enriched: None,
             source_id: SourceId::from("main"),
             namespace: "public".into(),
             table: "users".into(),

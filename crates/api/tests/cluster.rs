@@ -47,6 +47,7 @@ fn catalog() -> Catalog {
             filter: None,
             route: BTreeMap::new(),
             columns: Vec::new(),
+            enrich: Vec::new(),
             on_failure: "retry".into(),
             backlog: "default".into(),
             on_transform_error: "dead".into(),

@@ -2,8 +2,9 @@
 //! published tables each pipeline selects).
 //!
 //! Nothing printed holds a secret: connection URLs lose their password, a sink's config is
-//! never shown (kind and delivery only), and `filter` and `route` are shown as written, with
-//! their `${NAME}` references uninterpolated. `--connect` reads each source's
+//! never shown (kind and delivery only), `filter`, `route` and an enrichment's `query` and
+//! `join_on` are shown as written, with their `${NAME}` references uninterpolated, and an
+//! enrichment's `dsn` is `<redacted>`. `--connect` reads each source's
 //! `pg_publication_tables` and, from the system DB, `walle.log_namespaces` (each source's
 //! physical partitions), and nothing else; both reads are read-only.
 
@@ -13,7 +14,9 @@ use std::io::Write;
 use serde::Serialize;
 use sqlx::Connection as _;
 use walle_api::catalog::{Catalog, PipelineEntry, SourceEntry};
-pub use walle_api::catalog::{NamespaceDescription, PipelineDescription, SourceDescription};
+pub use walle_api::catalog::{
+    EnrichDescription, NamespaceDescription, PipelineDescription, SourceDescription,
+};
 use walle_core::Op;
 
 use crate::config::{
@@ -278,6 +281,23 @@ fn describe_pipeline(config: &Config, pipeline: &PipelineConfig) -> PipelineDesc
                     parts.push("unchanged".into());
                 }
                 format!("{}: {}", rule.tables.join(", "), parts.join("; "))
+            })
+            .collect(),
+        // `query` and `join_on` as written; a `dsn` never.
+        enrich: pipeline
+            .enrich
+            .iter()
+            .zip(pipeline.shown_enrich())
+            .map(|(enrich, shown)| EnrichDescription {
+                name: enrich.name.clone(),
+                tables: enrich.tables.clone(),
+                query: shown.query.unwrap_or_default(),
+                key: enrich.key.clone(),
+                join_on: shown.join_on.unwrap_or_default(),
+                required: enrich.required,
+                dsn: EnrichDescription::shown_dsn(enrich.dsn.as_ref().map(|d| d.expose())),
+                timeout: humantime::format_duration(enrich.timeout).to_string(),
+                max_connections: enrich.max_connections,
             })
             .collect(),
         on_failure: on_failure_line(&pipeline.on_failure),
@@ -589,6 +609,20 @@ fn render(d: &Description) -> String {
                 line("    ", "-", column);
             }
         }
+        if !p.enrich.is_empty() {
+            line("  ", "enrich", "");
+            for e in &p.enrich {
+                line("    ", "-", &e.name);
+                line("      ", "tables", &list(&e.tables));
+                line("      ", "query", &e.query);
+                line("      ", "key", &e.key);
+                line("      ", "join_on", &e.join_on);
+                line("      ", "required", &e.required.to_string());
+                line("      ", "dsn", &e.dsn);
+                line("      ", "timeout", &e.timeout);
+                line("      ", "max_connections", &e.max_connections.to_string());
+            }
+        }
         line("  ", "on_failure", &p.on_failure);
         line("  ", "backlog", &p.backlog);
         line("  ", "on_transform_error", &p.on_transform_error);
@@ -878,6 +912,73 @@ pipelines:
         };
         assert!(!err.contains(SECRET_VALUE), "{err}");
         assert!(err.contains("columns[0].compute.c"), "{err}");
+    }
+
+    const ENRICH_YAML: &str = "\
+system_db: postgres://u@db:5432/walle
+sources:
+  - { id: s, kind: postgres, connection: 'postgres://r@src:5432/app', publication: p }
+pipelines:
+  - id: p1
+    source: s
+    sink: { kind: webhook, config: { url: 'http://x' } }
+    enrich:
+      - name: customer
+        tables: [public.orders]
+        query: \"SELECT id, name FROM customers WHERE tenant = '${SECRET_X}' AND id = ANY($1::int8[])\"
+        key: id
+        join_on: \"after != null ? after.customer_id : (before != null ? before.customer_id : null)\"
+        dsn: \"postgres://reader:${SECRET_X}@replica.internal:5432/app\"
+      - name: plan
+        tables: [public.orders]
+        query: \"SELECT code FROM plans WHERE code = ANY($1)\"
+        key: code
+        join_on: \"after.plan\"
+";
+
+    /// `walle describe` (text and JSON) and the catalog show an enrichment's `dsn` as
+    /// `<redacted>`: no part of its password or host. `query` is shown as written.
+    #[tokio::test]
+    async fn enrich_dsn_redacted() {
+        let config = load_interpolated(ENRICH_YAML);
+        let built = catalog(&config).unwrap();
+        let served = serde_json::to_string(&built.pipelines[0].description).unwrap();
+        for out in [
+            text(&config, false).await,
+            text(&config, true).await,
+            served,
+        ] {
+            assert!(!out.contains(SECRET_VALUE), "{out}");
+            assert!(!out.contains("replica.internal"), "{out}");
+            assert!(!out.contains("reader"), "{out}");
+            assert!(out.contains("<redacted>"), "{out}");
+            assert!(out.contains("tenant = '${SECRET_X}'"), "{out}");
+            assert!(
+                out.contains("after != null ? after.customer_id : (before != null ? before.customer_id : null)"),
+                "{out}"
+            );
+        }
+        let text = text(&config, false).await;
+        assert!(text.contains("      dsn: <redacted>\n"), "{text}");
+        // The second enrichment runs on the source connection.
+        assert!(text.contains("      dsn: source\n"), "{text}");
+        // A literal dsn is hidden, too.
+        let literal = ENRICH_YAML.replace("${SECRET_X}@", "literal-pass@");
+        let out = text_of(&load_interpolated(&literal)).await;
+        assert!(!out.contains("literal-pass"), "{out}");
+        assert!(!out.contains("replica.internal"), "{out}");
+    }
+
+    /// A pipeline without enrichments has no `enrich` key, so its digest is unchanged.
+    #[tokio::test]
+    async fn no_enrich_key_without_enrichments() {
+        let config = load(SECRET_YAML);
+        let value: serde_json::Value = serde_json::from_str(&text(&config, true).await).unwrap();
+        assert!(value["pipelines"][0].get("enrich").is_none(), "{value}");
+    }
+
+    async fn text_of(config: &Config) -> String {
+        text(config, true).await + &text(config, false).await
     }
 
     /// The worker's transform is compiled from the interpolated text: the change carries the

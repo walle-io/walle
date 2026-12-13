@@ -3,6 +3,7 @@
 pub(crate) mod backfill;
 pub mod convert;
 mod destination;
+mod enrich;
 pub mod etl_store;
 pub mod preflight;
 #[cfg(test)]
@@ -19,6 +20,7 @@ pub use backfill::manager::BackfillConfig;
 /// The most key ranges a backfill splits a table into.
 pub use backfill::manager::MAX_PARALLELISM as MAX_BACKFILL_PARALLELISM;
 pub use backfill::throttle::{GroupLimits, LogBacklog, RetentionBacklog, ThrottleConfig};
+pub use enrich::{EnrichSpec, EnrichStartError, PgEnricher};
 pub use slot_stats::{SlotStats, SlotStatsHandle, slot_stats};
 pub use source::{
     InitialSnapshot, MemoryBackpressure, PostgresSource, PostgresSourceConfig, TakeoverPolicy,

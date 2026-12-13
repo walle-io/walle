@@ -58,7 +58,8 @@ pub fn hex(bytes: &[u8]) -> String {
 /// A change as payload v1, with its log `offset` in the partition when the sink has one.
 /// `offset` is serialized (after `position`) only when present, so a change without one has the
 /// same bytes as before the field existed. Likewise `output_index` (after `offset`, or after
-/// `position` without one) only when the change's is above 0.
+/// `position` without one) only when the change's is above 0. `enriched` (right after `after`)
+/// only when the change has an enrichment map.
 #[derive(Debug, Clone, Copy)]
 pub struct ChangeV1<'a> {
     pub change: &'a Change,
@@ -139,7 +140,9 @@ impl Serialize for ChangeV1<'_> {
         });
 
         let mut map = s.serialize_map(Some(
-            14 + usize::from(self.offset.is_some()) + usize::from(c.output_index > 0),
+            14 + usize::from(self.offset.is_some())
+                + usize::from(c.output_index > 0)
+                + usize::from(c.enriched.is_some()),
         ))?;
         map.serialize_entry("idempotency_key", &hex(&c.idempotency_key()))?;
         map.serialize_entry("source_id", &c.source_id)?;
@@ -168,6 +171,9 @@ impl Serialize for ChangeV1<'_> {
                 row,
             }),
         )?;
+        if let Some(enriched) = &c.enriched {
+            map.serialize_entry("enriched", &**enriched)?;
+        }
         map.serialize_entry("changed", &changed)?;
         map.serialize_entry("position", &c.position)?;
         if let Some(offset) = self.offset {
@@ -204,6 +210,7 @@ mod tests {
     fn update() -> Change {
         Change {
             output_index: 0,
+            enriched: None,
             source_id: SourceId::from("main"),
             namespace: "public".into(),
             table: "users".into(),
@@ -324,6 +331,44 @@ mod tests {
             "{fanned}"
         );
         assert!(fanned.starts_with(&format!(r#"{{"idempotency_key":"{idem}""#)));
+    }
+
+    #[test]
+    fn payload_v1_enriched_only_when_present() {
+        let mut c = with_schema(update());
+        let plain = serde_json::to_string(&ChangeV1::new(&c)).unwrap();
+        assert!(!plain.contains("enriched"), "{plain}");
+        // Without an `enriched` map, the exact golden bytes of plan 16a.
+        let golden = concat!(
+            r#"{"idempotency_key":"IDEM","source_id":"main","namespace":"public","table":"users","#,
+            r#""op":"update","schema_version":2,"key":{"id":{"t":"int","v":1}},"#,
+            r#""before":{"id":{"t":"int","v":1},"name":{"t":"text","v":"old"}},"#,
+            r#""after":{"id":{"t":"int","v":1},"name":{"t":"text","v":"new"}},"#,
+            r#""changed":["name"],"position":"POS","#,
+            r#""txn":{"id":9,"commit_ts":1700000000000000,"seq":0,"last":true},"#,
+            r#""origin":{"kind":"stream"},"message":null}"#
+        )
+        .replace("IDEM", &hex(&c.idempotency_key()))
+        .replace(
+            "POS",
+            serde_json::to_value(&c.position).unwrap().as_str().unwrap(),
+        );
+        assert_eq!(plain, golden);
+
+        c.enriched = Some(Arc::new(
+            [
+                (
+                    "customer".to_owned(),
+                    Some(serde_json::json!({"name": "Acme"})),
+                ),
+                ("plan".to_owned(), None),
+            ]
+            .into(),
+        ));
+        let with = serde_json::to_string(&ChangeV1::new(&c)).unwrap();
+        let after = r#""after":{"id":{"t":"int","v":1},"name":{"t":"text","v":"new"}},"#;
+        let field = r#""enriched":{"customer":{"name":"Acme"},"plan":null},"#;
+        assert_eq!(with, plain.replacen(after, &format!("{after}{field}"), 1));
     }
 
     #[test]

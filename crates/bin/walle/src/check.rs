@@ -13,17 +13,22 @@ use walle_core::retention::{
 };
 use walle_core::sink::SinkCheck;
 use walle_source_postgres::preflight::{SourceTarget, check_source};
+use walle_source_postgres::{EnrichStartError, PgEnricher};
 
 use crate::config::{Config, SystemBackend, SystemDbMigrations};
 use crate::migrate::{pending_list, status_all};
 use crate::redact::passwords;
 use crate::registry::default_sink_registry;
-use crate::run::{ROUTE_REKEYS, ROUTE_SPLITS_KEYS, build_sink, build_transform};
+use crate::run::{ROUTE_REKEYS, ROUTE_SPLITS_KEYS, build_sink, build_transform, enrich_slots};
 use crate::system::{PoolRole, Purpose, SystemDb};
 
 const SYSTEM_DB: &str = "system_db";
 /// Upper bound for one pipeline's sink check (connect and lookups).
 const SINK_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Upper bound for preparing one enrichment query (connect and describes); entries run at once.
+const ENRICH_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Why an enrichment is only a warning when its database cannot be reached: the start retries.
+const ENRICH_UNREACHABLE: &str = "cannot reach the enrichment database";
 /// Upper bound for reading the migration status (connect and queries of both sets).
 const MIGRATIONS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -43,6 +48,13 @@ pub async fn run_check(path: &Path, connect: bool, json: bool, out: &mut dyn Wri
             secrets.extend(passwords(&config.system_db));
             for source in &config.sources {
                 secrets.extend(passwords(&source.connection));
+            }
+            for pipeline in &config.pipelines {
+                for enrich in &pipeline.enrich {
+                    if let Some(dsn) = &enrich.dsn {
+                        secrets.extend(passwords(dsn.expose()));
+                    }
+                }
             }
             findings.push(Finding::new(
                 "config",
@@ -267,8 +279,62 @@ async fn connected_findings(config: &Config) -> Vec<Finding> {
             ));
         }
     }
+    findings.extend(enrich_findings(config).await);
     findings.extend(sink_findings(config).await);
     findings
+}
+
+/// Each enrichment's query, prepared (described, never run) on a read-only session as the start
+/// does: an invalid query fails, an unreachable database only warns (the start does not stop
+/// for it, R4).
+async fn enrich_findings(config: &Config) -> Vec<Finding> {
+    let slots = enrich_slots(config);
+    if slots.is_empty() {
+        return Vec::new();
+    }
+    let enricher = PgEnricher::new(slots.iter().map(|s| s.spec.clone()).collect());
+    // Bounded per entry, so one unreachable DSN never hides another entry's result.
+    let results: std::collections::HashMap<String, Result<(), EnrichStartError>> = enricher
+        .prepare_each(ENRICH_CHECK_TIMEOUT)
+        .await
+        .into_iter()
+        .collect();
+    slots
+        .iter()
+        .map(|slot| {
+            let pipeline = &config.pipelines[slot.pipeline];
+            let name = &pipeline.enrich[slot.index].name;
+            let subject = format!("pipeline {}", pipeline.id);
+            let at = format!("{} ({name})", slot.path());
+            let shown = |message: &str| pipeline.shown_enrich_error(slot.index, message);
+            match results.get(&slot.spec.name) {
+                Some(Ok(())) => Finding::new(
+                    &subject,
+                    "enrich",
+                    Severity::Ok,
+                    format!("{at}: query prepared"),
+                ),
+                Some(Err(EnrichStartError::Invalid { message, .. })) => Finding::new(
+                    &subject,
+                    "enrich",
+                    Severity::Fail,
+                    format!("{at}: invalid query: {}", shown(message)),
+                ),
+                Some(Err(EnrichStartError::Unreachable { message, .. })) => Finding::new(
+                    &subject,
+                    "enrich",
+                    Severity::Warn,
+                    format!("{at}: {ENRICH_UNREACHABLE}: {}", shown(message)),
+                ),
+                None => Finding::new(
+                    &subject,
+                    "enrich",
+                    Severity::Warn,
+                    format!("{at}: {ENRICH_UNREACHABLE}: timed out after {ENRICH_CHECK_TIMEOUT:?}"),
+                ),
+            }
+        })
+        .collect()
 }
 
 /// The `connect` finding of a SQLite system DB: its file, which a missing one is not (the first
@@ -1053,6 +1119,44 @@ sources:
         assert!(out.contains("fail"), "{out}");
         assert!(out.contains("connect"), "{out}");
         assert!(!out.contains("s3cret"), "{out}");
+    }
+
+    /// An enrichment whose database cannot be reached is a warning, not a failure (the start
+    /// does not stop for it, R4), and its `dsn` is never shown.
+    #[tokio::test]
+    async fn unreachable_enrich_db_warns() {
+        let yaml = "
+system_db: postgres://u:pw4321@127.0.0.1:1/walle
+sources:
+  - { id: main, kind: postgres, connection: 'postgres://u:pw4321@127.0.0.1:1/app', publication: pub }
+pipelines:
+  - id: p1
+    source: main
+    sink: { kind: stdout }
+    enrich:
+      - name: customer
+        tables: [public.orders]
+        query: \"SELECT id FROM customers WHERE id = ANY($1::int8[])\"
+        key: id
+        join_on: after.customer_id
+        dsn: 'postgres://reader:enrich-pass@127.0.0.1:1/app'
+";
+        let (_, out) = check_yaml(yaml, true, false).await;
+        let line = out
+            .lines()
+            .find(|l| l.contains("pipeline p1: enrich: "))
+            .unwrap_or_else(|| panic!("no enrich finding: {out}"));
+        assert!(
+            line.starts_with(
+                "warn  pipeline p1: enrich: pipelines[0].enrich[0] (customer): cannot reach the \
+                 enrichment database"
+            ),
+            "{line}"
+        );
+        assert!(!out.contains("enrich-pass"), "{out}");
+        // Offline, nothing connects: no enrich finding.
+        let (_, out) = check_yaml(yaml, false, false).await;
+        assert!(!out.contains("pipeline p1: enrich: "), "{out}");
     }
 
     #[tokio::test]

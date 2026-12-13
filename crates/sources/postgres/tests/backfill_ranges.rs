@@ -214,13 +214,7 @@ async fn duplicate_histogram_bounds_collapse() {
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn never_analyzed_table_gets_one_range() {
-    let log = LogBuf::default();
-    let _guard = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_writer(log.clone())
-            .with_ansi(false)
-            .finish(),
-    );
+    let log = walle_testkit::logs::Capture::start();
     let (_pg, src) = start_pg().await;
     exec(
         &src,
@@ -329,32 +323,5 @@ async fn ranges_are_planned_under_the_pinned_settings() {
             lo.len() == 10 && lo.as_bytes()[4] == b'-',
             "an ISO date: {lo:?}"
         );
-    }
-}
-
-/// Captures a test's log lines.
-#[derive(Clone, Default)]
-struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for LogBuf {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
-    type Writer = LogBuf;
-    fn make_writer(&'a self) -> LogBuf {
-        self.clone()
-    }
-}
-
-impl LogBuf {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
 }
