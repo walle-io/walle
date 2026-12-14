@@ -188,7 +188,7 @@ jobs:
           cp licenses/C-LIBRARIES.md "stage/$name/licenses/"
           tar -C stage -czf "$name.tar.gz" "$name"
           tar -tzf "$name.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.enabled == 'true'
         with:
           name: tarball-${{ matrix.arch }}
@@ -216,7 +216,7 @@ jobs:
           severity-cutoff: high
           fail-build: true
           output-format: sarif
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always() && matrix.enabled == 'true' && steps.scan.outputs.sarif != ''
         with:
           name: grype-report-${{ matrix.arch }}
@@ -247,7 +247,7 @@ jobs:
         run: |
           mkdir -p digests
           touch "digests/${DIGEST#sha256:}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.enabled == 'true' && env.PUBLISH == 'true'
         with:
           name: digests-${{ matrix.arch }}
@@ -313,7 +313,7 @@ jobs:
           severity-cutoff: high
           fail-build: true
           output-format: sarif
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always() && matrix.enabled == 'true' && steps.scan.outputs.sarif != ''
         with:
           name: grype-report-python-${{ matrix.arch }}
@@ -343,7 +343,7 @@ jobs:
         run: |
           mkdir -p digests
           touch "digests/${DIGEST#sha256:}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.enabled == 'true' && env.PUBLISH == 'true'
         with:
           name: python-digests-${{ matrix.arch }}
@@ -388,7 +388,7 @@ jobs:
           tar -C stage -czf "$name.tar.gz" "$name"
           tar -tzf "$name.tar.gz"
           "stage/$name/walle" --version
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: tarball-macos
           path: walle-*.tar.gz
@@ -648,7 +648,7 @@ jobs:
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: cosign sign --yes "$GHCR_CHARTS/walle@$DIGEST"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: chart
           path: walle-*.tgz
