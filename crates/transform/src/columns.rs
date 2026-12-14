@@ -518,12 +518,24 @@ impl Cache {
         versions.entry(change.schema_version).or_insert_with(|| {
             match find_rule(rules, &change.namespace, &change.table) {
                 None => Entry::Pass,
-                Some((index, rule)) => match build(index, rule, schema) {
+                Some((index, rule)) => match build(index, rule, schema, true) {
                     Ok(p) => Entry::Project(p),
                     Err(message) => Entry::Fail(message),
                 },
             }
         })
+    }
+}
+
+/// The schema of the first rule matching `schema`'s table, built as [`Cache::apply`] builds it
+/// for a change (so the two cannot drift), without its WARNs; `schema` when none matches.
+pub(crate) fn project_schema(
+    rules: &[Rule],
+    schema: &Arc<TableSchema>,
+) -> Result<Arc<TableSchema>, String> {
+    match find_rule(rules, &schema.namespace, &schema.table) {
+        None => Ok(Arc::clone(schema)),
+        Some((index, rule)) => build(index, rule, schema, false).map(|p| p.schema),
     }
 }
 
@@ -632,8 +644,19 @@ fn project_row(row: &mut Option<Row>, p: &Projection) {
     }
 }
 
-fn build(index: usize, rule: &Rule, schema: &Arc<TableSchema>) -> Result<Projection, String> {
+/// The projection of `rule` (index `index`) for `schema`; with `warn`, the column names it
+/// cannot find (and a cast key column) are logged as WARNs.
+fn build(
+    index: usize,
+    rule: &Rule,
+    schema: &Arc<TableSchema>,
+    warn: bool,
+) -> Result<Projection, String> {
+    let logs = warn;
     let warn = |column: &str, message: &str| {
+        if !logs {
+            return;
+        }
         tracing::warn!(
             namespace = %schema.namespace,
             table = %schema.table,
@@ -897,6 +920,39 @@ pub(crate) mod tests {
 
     fn v1(c: &Change) -> serde_json::Value {
         serde_json::to_value(ChangeV1::new(c)).unwrap()
+    }
+
+    /// `Transform::project_schema` gives the schema a change of that schema has after the rule
+    /// (the load-time types of Python functions are derived from it), keeping the version; a
+    /// table no rule matches keeps its schema.
+    #[test]
+    fn project_schema_is_the_projected_change_schema() {
+        let cfg = TransformConfig {
+            columns: vec![ColumnRule {
+                exclude: vec!["pw".into()],
+                rename: [("email".to_owned(), "mail".to_owned())].into(),
+                cast: [("id".to_owned(), CastType::Text)].into(),
+                compute: [("doubled".to_owned(), "after.id * 2".to_owned())].into(),
+                ..rule(&["public.users"])
+            }],
+            ..Default::default()
+        };
+        let transform = Arc::new(Transform::compile(&cfg, &[]).unwrap());
+        let projected = transform.project_schema(&users_schema()).unwrap();
+        let out = delivered(transform.runner().apply(users_change(Some(users_schema()))));
+        assert_eq!(projected, *out.schema.as_ref().unwrap());
+        assert_eq!(projected.version, 1);
+        let names: Vec<&str> = projected.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["id", "mail", "doubled"]);
+        assert_eq!(projected.columns[0].type_name, "text");
+        let other = Arc::new(TableSchema {
+            table: "other".into(),
+            ..TableSchema::clone(&users_schema())
+        });
+        assert!(Arc::ptr_eq(
+            &transform.project_schema(&other).unwrap(),
+            &other
+        ));
     }
 
     #[test]

@@ -8,6 +8,10 @@ bench/results*
 **/*.md
 !README.md
 !licenses/*.md
+!python/walle-sdk/README.md
 ui/node_modules
 ui/dist
 site
+python/walle-sdk/.venv
+python/walle-sdk/.pytest_cache
+**/__pycache__

@@ -119,6 +119,7 @@ Which changes of a source reach which sink.
 | `pipelines[].columns` | array of object |  | Column projection: the first rule whose tables match a change applies. |
 | `pipelines[].enrich` | array of object |  | SQL enrichments: per batch, one read-only query each, whose rows are attached to the changes of the tables it matches under `enriched.<name>`. Omitted: none. |
 | `pipelines[].filter` | string or null | `null` | CEL expression; a change reaches the sink only when it is `true`. Omitted: every change. |
+| `pipelines[].functions` | array of object |  | Python functions, run in list order after the built-ins (`columns`) and before the route; each receives the previous one's outputs. Needs the `walle:<version>-python` image (a binary built with the `python` feature). Omitted: none. |
 | `pipelines[].id` | string | required | Unique; also names the pipeline's consumer group of the log. Sent in the `walle-pipeline` header of every delivery, so it must not be empty or contain control characters (CR, LF, tab, NUL, DEL); letters of any script and spaces are fine. |
 | `pipelines[].initial_snapshot` | boolean | `false` | Copy every published table of `source` to this pipeline only, the first time the source starts with this set. Later starts copy nothing. |
 | `pipelines[].on_failure` | object |  | What to do with changes the sink fails to take. Omitted: all defaults. |
@@ -192,6 +193,18 @@ SQL enrichments: per batch, one read-only query each, whose rows are attached to
 | `pipelines[].enrich[].required` | boolean | `false` | Fail a change that has no matching row, as `on_transform_error` says. Default: false, the enrichment is then `null`. |
 | `pipelines[].enrich[].tables` | array of string | required | Schema-qualified globs of the tables whose changes are enriched; not empty. |
 | `pipelines[].enrich[].timeout` | string | `5s` | Longest a query may run (1ms to 60s). A humantime duration, e.g. `5s`. |
+
+### `pipelines[].functions[]`
+
+Python functions, run in list order after the built-ins (`columns`) and before the route; each receives the previous one's outputs. Needs the `walle:<version>-python` image (a binary built with the `python` feature). Omitted: none.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].functions[].function` | string | required | The function's name in the file; also the `function` label of its metrics (`py:<name>`). |
+| `pipelines[].functions[].path` | string | required | The `.py` file, absolute or relative to the working directory. Imported once per process, so one file serves pipelines of one source only. |
+| `pipelines[].functions[].specials` | string | `reject` | A batch function's changes holding a value a frame cannot carry (±infinity, numeric NaN, time 24:00:00): `reject` fails each such change before the call, `allow` passes the cell as a null listed in `_walle_special`. Unused by a per-change function. Values: `reject` (Each change holding one fails before the call, under `on_transform_error`), `allow` (The cell is a null listed in the row's `_walle_special`, restored on return). |
+| `pipelines[].functions[].timeout` | string | `1s` | The longest one call may take, 1ms to 60s; past it walle stops waiting, never uses the late result and fails the call's changes retryably. A humantime duration. |
+| `pipelines[].functions[].undeclared` | string or null |  | A per-change function's row ops (insert, update, delete, read) of its tables that its parameter type does not declare: `pass` delivers them untouched, `drop` filters them. Omitted: the function must declare every row op of its tables, or it fails to load. Values: `pass` (Delivered untouched by the function), `drop` (Filtered out (reason `python`)). |
 
 ### `pipelines[].on_failure`
 
@@ -454,6 +467,14 @@ pipeline, no leases), `distributed` (Processes share the work through leases (on
 the members)). |
 | `cluster.renew_interval` | string | `2s` | How often a holder renews its leases. `renew_interval * 3` must not exceed `lease_ttl`. A humantime duration. |
 | `cluster.safety_margin` | string | `2s` | How long before its lease expires a holder stops acting on it. Must be at least `lease_ttl / 10`, and leave at least two renewals: `lease_ttl - safety_margin >= 2 * renew_interval`. A humantime duration. |
+
+## `python`
+
+Settings of the pipelines' Python `functions` (the `walle:<version>-python` image).
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `python.max_stuck_calls` | integer | `1` | Per pipeline, the most Python calls abandoned past their timeout whose thread has not returned yet. At the cap the pipeline halts (degraded) until one returns. At least 1. |
 
 ## Sinks
 

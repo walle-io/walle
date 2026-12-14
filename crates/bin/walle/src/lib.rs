@@ -15,6 +15,8 @@ pub mod janitor;
 pub mod log_cmd;
 pub mod masking;
 pub mod migrate;
+#[cfg(feature = "python")]
+pub mod python;
 pub mod reader_ha;
 pub mod redact;
 pub mod registry;
@@ -26,3 +28,4 @@ pub mod system;
 #[cfg(test)]
 mod test_spawn;
 pub mod token;
+pub mod types_cmd;

@@ -41,6 +41,7 @@ fn pipeline(id: &str, limits: BacklogLimits) -> PipelineEntry {
             route: BTreeMap::new(),
             columns: Vec::new(),
             enrich: Vec::new(),
+            functions: Vec::new(),
             on_failure: "retry".into(),
             backlog: String::new(),
             on_transform_error: "dead".into(),
@@ -497,6 +498,7 @@ fn reader(
             name: format!("reader:{s}"),
             ready: true,
             role_state: None,
+            degraded: Vec::new(),
         })
         .collect();
     running.report.blocked = Blocked::merge(blocked.values());

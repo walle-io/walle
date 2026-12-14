@@ -29,6 +29,10 @@ sns = ["dep:walle-sink-aws", "walle-sink-aws/sns"]
 redis = ["dep:walle-sink-redis"]
 # The web UI (`ui/dist` embedded; a placeholder page when it is not built).
 ui = ["walle-api/ui"]
+# Python functions (`pipelines[].functions`, plan 16c): the embedded CPython interpreter and ty
+# checker. Never a default: it needs Python 3.15 to build (`PYO3_PYTHON`) and to run (a venv at
+# `WALLE_PYTHON_VENV`); the `walle:<version>-python` image is built with it.
+python = ["walle-python/check", "walle-python/runtime"]
 
 [dependencies]
 async-trait.workspace = true
@@ -46,6 +50,8 @@ schemars.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
+# The content hash of each Python function file in a pipeline's membership digest.
+sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -61,6 +67,9 @@ walle-core.workspace = true
 walle-log-sql.workspace = true
 # The SQLite system DB (single-container mode): `system_db: sqlite:…`.
 walle-log-sqlite.workspace = true
+# The stub generator (`walle types generate`) with default features, so no pyo3; the `python`
+# feature adds the interpreter and the checker.
+walle-python.workspace = true
 walle-sink-aws = { workspace = true, optional = true }
 walle-sink-kafka = { workspace = true, optional = true }
 walle-sink-nats = { workspace = true, optional = true }

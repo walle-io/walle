@@ -620,11 +620,17 @@ impl StatusService {
             PipelineState::Stopped
         } else if paused.requested && all_observed() {
             PipelineState::Paused
-        } else if workers.iter().any(|w| !w.ready) {
+        } else if workers.iter().any(|w| !w.ready || !w.degraded.is_empty()) {
             PipelineState::Degraded
         } else {
             PipelineState::Running
         };
+        let mut degraded_reasons: Vec<String> = Vec::new();
+        for reason in workers.iter().flat_map(|w| &w.degraded) {
+            if !degraded_reasons.contains(reason) {
+                degraded_reasons.push(reason.clone());
+            }
+        }
         PipelineStatus {
             id: d.id.clone(),
             managed_by: ManagedBy::Yaml,
@@ -644,6 +650,7 @@ impl StatusService {
             on_failure: d.on_failure.clone(),
             state,
             workers,
+            degraded_reasons,
             lag: LogLag {
                 changes: 0,
                 partitions: Vec::new(),
@@ -779,6 +786,7 @@ fn components(listing: &InstanceListing, name: &str) -> Vec<ComponentState> {
                     instance: i.id,
                     hostname: i.hostname.clone(),
                     ready: c.ready,
+                    degraded: c.degraded.clone(),
                 })
         })
         .collect()
@@ -838,6 +846,7 @@ mod tests {
                 route: BTreeMap::new(),
                 columns: Vec::new(),
                 enrich: Vec::new(),
+                functions: Vec::new(),
                 on_failure: "retry".into(),
                 backlog: "max_bytes 10.0 GiB (default)".into(),
                 on_transform_error: "dead".into(),
@@ -914,6 +923,7 @@ mod tests {
             name: "worker:orders".into(),
             ready,
             role_state: None,
+            degraded: Vec::new(),
         }];
         i.report.totals.sources = BTreeMap::from([("main".into(), delivered * 2)]);
         i.report.totals.pipelines = BTreeMap::from([(
@@ -1132,6 +1142,41 @@ mod tests {
             .unwrap();
     }
 
+    /// A ready worker that reports degraded reasons (a stuck Python call, a function failing
+    /// its type check) makes the pipeline degraded; its reasons are listed per worker and once
+    /// over the pipeline, and clear with the next heartbeat without them.
+    #[tokio::test]
+    async fn state_degraded_when_a_worker_reports_degraded_reasons() {
+        const STUCK: &str = "python function f is stuck (call abandoned after 1s)";
+        const TYPES: &str = "function f: type check failed: 9:15: error[invalid-typed-dict-key] x";
+        let f = fixture(1);
+        let degraded = |id, reasons: &[&str]| {
+            let mut i = worker(id, 0, 0, true);
+            i.report.readiness.components[0].degraded =
+                reasons.iter().map(|r| (*r).to_owned()).collect();
+            i
+        };
+        f.instances
+            .heartbeat(&degraded(1, &[STUCK, TYPES]))
+            .await
+            .unwrap();
+        f.instances.heartbeat(&degraded(2, &[TYPES])).await.unwrap();
+        let status = f.status.pipeline("orders").await.unwrap();
+        assert_eq!(status.state, PipelineState::Degraded);
+        assert_eq!(status.degraded_reasons, [STUCK, TYPES]);
+        assert_eq!(status.workers[0].degraded, [STUCK, TYPES]);
+        assert_eq!(status.workers[1].degraded, [TYPES]);
+        assert!(status.workers.iter().all(|w| w.ready));
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["degraded_reasons"], serde_json::json!([STUCK, TYPES]));
+
+        f.instances.heartbeat(&degraded(1, &[])).await.unwrap();
+        f.instances.heartbeat(&degraded(2, &[])).await.unwrap();
+        let status = f.status.pipeline("orders").await.unwrap();
+        assert_eq!(status.state, PipelineState::Running);
+        assert!(status.degraded_reasons.is_empty());
+    }
+
     #[tokio::test]
     async fn state_degraded_when_a_worker_not_ready() {
         let f = fixture(1);
@@ -1164,6 +1209,7 @@ mod tests {
             name: "reader:main".into(),
             ready: true,
             role_state: None,
+            degraded: Vec::new(),
         }];
         f.instances.heartbeat(&reader).await.unwrap();
         let status = f.status.pipeline("orders").await.unwrap();

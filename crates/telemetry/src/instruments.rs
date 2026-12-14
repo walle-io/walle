@@ -322,7 +322,9 @@ impl AppendObserver for LogMetrics {
 /// (`log` | `retry`) on `transactions`; `status` on parked metrics; `reason` on `tombstones` and `filtered`;
 /// `stage` and `action` (`dead` | `skip`) on `transform_errors`; `function` (a column rule's
 /// name) on `transform_duration` and `transform_outputs`; `enrichment` (its name) on the
-/// `enrich_*` metrics, and `kind` (`timeout` | `query` | `connect`) on `enrich_errors`.
+/// `enrich_*` metrics, and `kind` (`timeout` | `query` | `connect`) on `enrich_errors`;
+/// `function` (a Python function's name) on `python_timeouts`. A Python function's own time and
+/// outputs are `transform_duration` and `transform_outputs` with `function` = `py:<name>`.
 #[derive(Clone, Debug)]
 pub struct WorkerMetrics {
     pub read_latency: Histogram<f64>,
@@ -356,6 +358,10 @@ pub struct WorkerMetrics {
     /// 1 while an enrichment's query is prepared, 0 while it is not (its database unreachable at
     /// start), by `enrichment`.
     pub enrich_ready: Gauge<i64>,
+    /// Python calls abandoned past their timeout, by `function`.
+    pub python_timeouts: Counter<u64>,
+    /// Abandoned Python calls whose thread has not returned yet (stuck), per pipeline.
+    pub python_stuck_calls: Gauge<i64>,
     pub discard_block_stalls: Counter<u64>,
     pub partitions_stalled: UpDownCounter<i64>,
     /// Log entries a worker skipped to its group's `discard: old` floor, by `pipeline` and
@@ -438,6 +444,16 @@ impl WorkerMetrics {
                 "walle.enrich.ready",
                 "1 when an enrichment's query is prepared, 0 when not, by enrichment",
             ),
+            python_timeouts: counter(
+                meter,
+                "walle.python.timeouts",
+                "Python calls abandoned past their timeout, by function",
+            ),
+            python_stuck_calls: gauge(
+                meter,
+                "walle.python.stuck_calls",
+                "Abandoned Python calls whose thread has not returned yet",
+            ),
             discard_block_stalls: counter(
                 meter,
                 "walle.discard.block.stalls",
@@ -452,6 +468,28 @@ impl WorkerMetrics {
                 .with_unit("{entry}")
                 .with_description("Log entries a pipeline skipped to its discard floor, by reason")
                 .build(),
+        }
+    }
+}
+
+/// A pipeline's Python functions (plan 16c), outside the worker: their load-time and schema
+/// change type checks (P5, P6). Attributes: `pipeline` and `function` (the function's name).
+#[derive(Clone, Debug)]
+pub struct PythonMetrics {
+    /// 1 while a function's types are stale: it failed its type check after a schema change,
+    /// or one of its tables has no schema yet (loaded unchecked); 0 once a check passes.
+    pub typecheck_failed: Gauge<i64>,
+}
+
+impl PythonMetrics {
+    pub fn new(meter: &Meter) -> Self {
+        Self {
+            typecheck_failed: gauge(
+                meter,
+                "walle.transform.typecheck.failed",
+                "1 while a Python function's types are stale: it failed its type check after a schema \
+                 change, or is unchecked (a table of it has no schema yet); 0 once a check passes",
+            ),
         }
     }
 }

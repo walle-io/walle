@@ -15,7 +15,8 @@ use serde::Serialize;
 use sqlx::Connection as _;
 use walle_api::catalog::{Catalog, PipelineEntry, SourceEntry};
 pub use walle_api::catalog::{
-    EnrichDescription, NamespaceDescription, PipelineDescription, SourceDescription,
+    EnrichDescription, FunctionDescription, NamespaceDescription, PipelineDescription,
+    SourceDescription,
 };
 use walle_core::Op;
 
@@ -163,11 +164,36 @@ pub fn digest(config: &Config) -> Result<String, String> {
 
 /// The digest a worker publishes in its `workers:<pipeline>` membership (D5): the blake3 hex
 /// hash of `pipeline`'s description (as `walle describe --json` prints it) and the log's
-/// partition count. Members of one scope whose digests differ run different configs of it.
+/// partition count, and, for a pipeline with Python functions, the SHA-256 of each function
+/// file's contents ([`function_hashes`]), so members running different code of one function
+/// differ. Members of one scope whose digests differ run different configs of it.
 pub fn pipeline_digest(config: &Config, pipeline: &PipelineConfig) -> String {
-    let scoped = (config.log.partitions, describe_pipeline(config, pipeline));
-    let json = serde_json::to_vec(&scoped).expect("a description encodes");
+    let description = describe_pipeline(config, pipeline);
+    let json = match pipeline.functions.is_empty() {
+        // Without functions the digest is what it was before functions existed.
+        true => serde_json::to_vec(&(config.log.partitions, description)),
+        false => serde_json::to_vec(&(
+            config.log.partitions,
+            description,
+            function_hashes(pipeline),
+        )),
+    }
+    .expect("a description encodes");
     walle_api::catalog::digest(&json)
+}
+
+/// Per function of `pipeline`, in order, the SHA-256 hex of its file's contents, or why the
+/// file cannot be read (its load fails then).
+fn function_hashes(pipeline: &PipelineConfig) -> Vec<String> {
+    use sha2::Digest as _;
+    pipeline
+        .functions
+        .iter()
+        .map(|f| match std::fs::read(&f.path) {
+            Ok(bytes) => walle_core::payload::hex(&sha2::Sha256::digest(&bytes)),
+            Err(e) => format!("unreadable: {}", e.kind()),
+        })
+        .collect()
 }
 
 /// The digest a reader publishes in its `readers` membership (D6): the blake3 hex hash of the
@@ -298,6 +324,16 @@ fn describe_pipeline(config: &Config, pipeline: &PipelineConfig) -> PipelineDesc
                 dsn: EnrichDescription::shown_dsn(enrich.dsn.as_ref().map(|d| d.expose())),
                 timeout: humantime::format_duration(enrich.timeout).to_string(),
                 max_connections: enrich.max_connections,
+            })
+            .collect(),
+        functions: pipeline
+            .functions
+            .iter()
+            .map(|f| FunctionDescription {
+                function: f.shown(),
+                timeout: humantime::format_duration(f.timeout).to_string(),
+                undeclared: f.undeclared.map(|u| u.as_str().to_owned()),
+                specials: f.specials.as_str().to_owned(),
             })
             .collect(),
         on_failure: on_failure_line(&pipeline.on_failure),
@@ -621,6 +657,19 @@ fn render(d: &Description) -> String {
                 line("      ", "dsn", &e.dsn);
                 line("      ", "timeout", &e.timeout);
                 line("      ", "max_connections", &e.max_connections.to_string());
+            }
+        }
+        if !p.functions.is_empty() {
+            line("  ", "functions", "");
+            for f in &p.functions {
+                line("    ", "-", &f.function);
+                line("      ", "timeout", &f.timeout);
+                line(
+                    "      ",
+                    "undeclared",
+                    f.undeclared.as_deref().unwrap_or("none"),
+                );
+                line("      ", "specials", &f.specials);
             }
         }
         line("  ", "on_failure", &p.on_failure);
@@ -977,6 +1026,57 @@ pipelines:
         assert!(value["pipelines"][0].get("enrich").is_none(), "{value}");
     }
 
+    /// `walle describe` (text and JSON) and the catalog list a pipeline's Python functions as
+    /// `path:function`, in order. The functions are set after load, so this runs in a build
+    /// without `python` too (whose config load refuses them).
+    #[tokio::test]
+    async fn describe_lists_functions() {
+        use crate::config::{FunctionConfig, SpecialsConfig, UndeclaredConfig};
+        let mut config = load(SECRET_YAML);
+        config.pipelines[0].functions = vec![
+            FunctionConfig {
+                path: "/etc/walle/functions/orders.py".into(),
+                function: "tag_order".into(),
+                timeout: std::time::Duration::from_millis(250),
+                undeclared: Some(UndeclaredConfig::Pass),
+                specials: SpecialsConfig::Reject,
+            },
+            FunctionConfig {
+                path: "totals.py".into(),
+                function: "totals".into(),
+                timeout: std::time::Duration::from_secs(1),
+                undeclared: None,
+                specials: SpecialsConfig::Allow,
+            },
+        ];
+        let text = text(&config, false).await;
+        assert!(
+            text.contains(
+                "  functions: \n    -: /etc/walle/functions/orders.py:tag_order\n      timeout: \
+                 250ms\n      undeclared: pass\n      specials: reject\n    -: totals.py:totals\n      \
+                 timeout: 1s\n      undeclared: none\n      specials: allow\n"
+            ),
+            "{text}"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&self::text(&config, true).await).unwrap();
+        assert_eq!(
+            json["pipelines"][0]["functions"],
+            serde_json::json!([
+                { "function": "/etc/walle/functions/orders.py:tag_order", "timeout": "250ms",
+                  "undeclared": "pass", "specials": "reject" },
+                { "function": "totals.py:totals", "timeout": "1s", "undeclared": null,
+                  "specials": "allow" },
+            ])
+        );
+        let built = catalog(&config).unwrap();
+        assert_eq!(built.pipelines[0].description.functions.len(), 2);
+        // Without functions the key is left out, so the digest does not change.
+        let plain: serde_json::Value =
+            serde_json::from_str(&self::text(&load(SECRET_YAML), true).await).unwrap();
+        assert!(plain["pipelines"][0].get("functions").is_none(), "{plain}");
+    }
+
     async fn text_of(config: &Config) -> String {
         text(config, true).await + &text(config, false).await
     }
@@ -1092,6 +1192,43 @@ pipelines:
     source: main
     sink: { kind: stdout, delivery: at_least_once }
 ";
+
+    /// A pipeline's membership digest covers its function files' contents (SHA-256), not only
+    /// `path:function`: two members whose file differs at one path have different digests, and
+    /// the same contents give the same digest. A pipeline without functions hashes as before.
+    #[test]
+    fn pipeline_digest_hashes_function_files() {
+        use crate::config::{FunctionConfig, SpecialsConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.py");
+        let mut config = load(SECRET_YAML);
+        let plain = pipeline_digest(&config, &config.pipelines[0]);
+        let scoped = (
+            config.log.partitions,
+            describe_pipeline(&config, &config.pipelines[0]),
+        );
+        assert_eq!(
+            plain,
+            walle_api::catalog::digest(&serde_json::to_vec(&scoped).unwrap()),
+            "unchanged without functions"
+        );
+        config.pipelines[0].functions = vec![FunctionConfig {
+            path: path.clone(),
+            function: "tag_order".into(),
+            timeout: std::time::Duration::from_secs(1),
+            undeclared: None,
+            specials: SpecialsConfig::Reject,
+        }];
+        let with = |source: &str| {
+            std::fs::write(&path, source).unwrap();
+            pipeline_digest(&config, &config.pipelines[0])
+        };
+        let a = with("def tag_order(c):\n    return [c]\n");
+        let b = with("def tag_order(c):\n    return []\n");
+        assert_ne!(a, b, "different contents, one path");
+        assert_eq!(a, with("def tag_order(c):\n    return [c]\n"));
+        assert_ne!(a, plain);
+    }
 
     /// A config without `cluster` hashes exactly as it did before the key existed.
     #[test]

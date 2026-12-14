@@ -1,5 +1,6 @@
 //! `walle check`: validate the config, every pipeline's transform and sink, and with `--connect`
-//! look read-only at the system DB (including its migrations) and every source.
+//! look read-only at the system DB (including its migrations) and every source. A binary built
+//! with the `python` feature also loads every pipeline's Python functions as `walle run` does.
 //!
 //! Nothing is created anywhere: the catalog queries behind `--connect` only read.
 
@@ -71,6 +72,10 @@ pub async fn run_check(path: &Path, connect: bool, json: bool, out: &mut dyn Wri
             if connect {
                 findings.extend(connected_findings(&config).await);
             }
+            // The functions load as at start (types, import, dry run): with `--connect` against
+            // the schema registry and the source's catalog.
+            #[cfg(feature = "python")]
+            findings.extend(crate::python::findings(&config, connect).await);
         }
     }
     for finding in &mut findings {

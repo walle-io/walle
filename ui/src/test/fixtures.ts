@@ -63,6 +63,7 @@ export function pipeline(
     on_failure: "retry",
     state,
     workers: [],
+    degraded_reasons: [],
     lag: { changes: 0, partitions: [] },
     parked: {
       retrying: { messages: 0, bytes: 0 },

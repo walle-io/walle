@@ -19,6 +19,7 @@ pub mod partition;
 pub mod payload;
 pub mod position;
 pub mod preflight;
+pub mod python;
 pub mod retention;
 pub mod route;
 pub mod schema;
@@ -31,5 +32,9 @@ pub use change::{Change, LogicalMessage, Op, Origin, Row, SourceId, Txn};
 pub use enrich::{EnrichError, EnrichErrorKind, Enriched, Enricher};
 pub use partition::partition_for;
 pub use position::Position;
+pub use python::{
+    CallKind, Declared, PythonError, PythonFunction, PythonOutput, PythonStep, Specials,
+    Undeclared, batch_groups, same_shape,
+};
 pub use route::{Route, RouteField, RouteKind, RouteValue};
 pub use value::Value;

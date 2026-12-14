@@ -306,6 +306,7 @@ pub const TOP_LEVEL_ORDER: &[&str] = &[
     "system_db_pool",
     "system_db_migrations",
     "cluster",
+    "python",
 ];
 
 /// The root keys in [`TOP_LEVEL_ORDER`], then any others, sorted.

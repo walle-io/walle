@@ -10,7 +10,9 @@ walle streams every change of a Postgres publication into a durable log in its s
 delivers it to stdout, a webhook, Kafka or NATS JetStream, with per-key order,
 retries, a dead-letter queue, backfills, a management API and a web UI. Built-in transforms
 (computed columns, cast, mask, hash, drop and fan out) reshape changes on the way, and SQL
-enrichment attaches rows of other tables to them, read-only, with one query per batch. The system
+enrichment attaches rows of other tables to them, read-only, with one query per batch. Typed
+Python functions, per change or per batch with Polars, run in the `walle:<version>-python` image
+(see [Python functions](https://walle-io.github.io/walle/concepts/python/)). The system
 DB is a Postgres database, or in single-container mode one local SQLite file, so walle can run as
 one container next to your source with no database of its own.
 

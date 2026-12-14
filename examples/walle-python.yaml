@@ -1,0 +1,28 @@
+# walle config with a Python function: run it with the walle:<version>-python image, which has
+# the interpreter, the walle SDK and Polars (WALLE_PYTHON_VENV=/opt/walle/venv). The default
+# image refuses `functions`. Mount this directory at /etc/walle and point --config here:
+#   docker run --rm -v "$PWD/examples:/etc/walle:ro" walle:dev-python \
+#     check --config /etc/walle/walle-python.yaml
+system_db: sqlite:///var/lib/walle/walle.db   # single-container mode; a postgres:// URL works too
+sources:
+  - id: main
+    kind: postgres
+    connection: postgres://replicator:secret@localhost:5433/app
+    publication: walle_pub
+# Optional: per pipeline, the most Python calls abandoned past their timeout (and not returned
+# yet) before the pipeline halts until one returns. Default 1.
+# python:
+#   max_stuck_calls: 1
+pipelines:
+  - id: orders-to-stdout
+    source: main
+    sink: { kind: stdout }
+    tables:
+      include: [public.orders]
+    # Python functions run in list order after `columns` and before `route`.
+    functions:
+      - path: /etc/walle/functions/orders.py   # absolute, or relative to the working directory
+        function: tag_order
+        timeout: 1s                             # 1ms to 60s; past it walle stops waiting
+        # undeclared: pass   # pass | drop: row ops the function's type leaves out (default: fail load)
+        # specials: reject   # reject | allow: ±infinity, NaN and 24:00 in a batch function's frame

@@ -10,7 +10,8 @@ what they carry from other tables (`enrich`), what they look like (`columns`) an
 (`route`). Filters and routes are
 [CEL](https://cel.dev) expressions evaluated per change by the worker, after it reads the log,
 so the log and the source are untouched. With none of these set, a pipeline passes every change
-as is, at no added cost.
+as is, at no added cost. Typed Python functions can transform changes too, after `columns` and
+before `route` (see [Python functions](/walle/concepts/python/)).
 
 The keys are in the configuration reference under
 [`pipelines`](/walle/reference/configuration/#pipelines),

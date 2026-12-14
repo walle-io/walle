@@ -3343,7 +3343,8 @@
         "required": [
           "instance",
           "hostname",
-          "ready"
+          "ready",
+          "degraded"
         ],
         "properties": {
           "instance": {
@@ -3355,6 +3356,13 @@
           },
           "ready": {
             "type": "boolean"
+          },
+          "degraded": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Why it works degraded while it stays ready; empty when it does not."
           }
         }
       },
@@ -4354,6 +4362,7 @@
           "on_failure",
           "state",
           "workers",
+          "degraded_reasons",
           "lag",
           "backlog",
           "parked",
@@ -4421,6 +4430,13 @@
               "$ref": "#/components/schemas/ComponentState"
             },
             "description": "Every non-stale instance's worker of this pipeline."
+          },
+          "degraded_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Why the pipeline works degraded while its workers stay ready, over every worker, each\nreason once: a Python function stuck past its timeout, loaded unchecked (no schema yet)\nor failing its type check after a schema change (with ty's first diagnostic). Empty\notherwise."
           },
           "lag": {
             "$ref": "#/components/schemas/LogLag"

@@ -1,7 +1,10 @@
 name: release
 
-# Alpha releases: binary tarballs (linux amd64/arm64, macOS arm64) and a multi-arch GHCR image.
-# The GitHub release stays a draft and the GHCR package stays private; the owner publishes both.
+# Alpha releases: binary tarballs (linux amd64/arm64, macOS arm64), the multi-arch GHCR image and
+# its -python variant, and the walle-sdk package on PyPI. The GitHub release stays a draft and the
+# GHCR package stays private; the owner publishes both. The PyPI upload (job `pypi`, the only job
+# that publishes there) runs last, only for a tag push, in the `pypi` environment, whose required
+# reviewers are the owner: it waits for the owner's approval there (R33).
 # edge.yml publishes the continuous :edge image with the same build, scan, push-by-digest, merge
 # and sign steps; keep the two files in step.
 on:
@@ -126,6 +129,12 @@ jobs:
             echo "publish=$publish"
             echo "newest_alpha=$newest_alpha"
           } >> "$GITHUB_OUTPUT"
+      # The SDK's version must be the workspace's in PEP 440 form (P12), checked on every run so a
+      # drift fails before any build; `just sdk-check` runs the same script on PRs.
+      - name: Check the SDK's version
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: scripts/sdk-version-check.sh "$VERSION"
 
   linux:
     needs: version
@@ -245,6 +254,102 @@ jobs:
           path: digests/*
           if-no-files-found: error
 
+  # walle:<version>-python (plan 16c, K2): the Dockerfile's `python` target per architecture,
+  # pushed by digest like the image above and merged by image-python.
+  linux-python:
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            emulated: 'false'
+            enabled: 'true'
+          - arch: arm64
+            runner: ${{ vars.WALLE_ARM64_RUNNER == 'emulated' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+            emulated: ${{ vars.WALLE_ARM64_RUNNER == 'emulated' && 'true' || 'false' }}
+            enabled: ${{ (vars.WALLE_ARM64_RUNNER != 'emulated' || github.event_name == 'push') && 'true' || 'false' }}
+    env:
+      PUBLISH: ${{ needs.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+        if: matrix.enabled == 'true'
+      - uses: docker/setup-qemu-action@v4
+        if: matrix.enabled == 'true' && matrix.emulated == 'true'
+      - uses: docker/setup-buildx-action@v4
+        if: matrix.enabled == 'true'
+      - name: Build the image
+        if: matrix.enabled == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: python
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: walle:release-python
+          cache-from: type=gha,scope=release-python-${{ matrix.arch }}
+          cache-to: type=gha,scope=release-python-${{ matrix.arch }},mode=max
+      - name: Smoke
+        if: matrix.enabled == 'true'
+        run: |
+          docker run --rm walle:release-python --version
+          docker run --rm -v "$PWD/examples:/etc/walle:ro" walle:release-python check --config /etc/walle/walle-python.yaml
+          docker image inspect walle:release-python --format '{{.Config.User}} {{.Size}}' \
+            | awk '$1 == "65532" && $2 < 535000000 { ok = 1; print } END { exit !ok }'
+      # Same policy as the default image: fixable High or Critical vulnerabilities stop the release.
+      - name: grype scan
+        id: scan
+        if: matrix.enabled == 'true'
+        uses: anchore/scan-action@v7
+        with:
+          image: walle:release-python
+          only-fixed: true
+          severity-cutoff: high
+          fail-build: true
+          output-format: sarif
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.enabled == 'true' && steps.scan.outputs.sarif != ''
+        with:
+          name: grype-report-python-${{ matrix.arch }}
+          path: ${{ steps.scan.outputs.sarif }}
+      - uses: docker/login-action@v3
+        if: matrix.enabled == 'true' && env.PUBLISH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the image by digest
+        id: push
+        if: matrix.enabled == 'true' && env.PUBLISH == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: python
+          platforms: linux/${{ matrix.arch }}
+          provenance: mode=max
+          sbom: true
+          outputs: type=image,name=${{ env.GHCR_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=release-python-${{ matrix.arch }}
+      - name: Record the digest
+        if: matrix.enabled == 'true' && env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p digests
+          touch "digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v4
+        if: matrix.enabled == 'true' && env.PUBLISH == 'true'
+        with:
+          name: python-digests-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+
   macos:
     needs: version
     runs-on: macos-15
@@ -341,11 +446,53 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: docker buildx imagetools inspect "$GHCR_IMAGE:$VERSION"
 
+  # walle:<version>-python: both architectures' digests merged under one tag.
+  image-python:
+    needs: [version, linux-python]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: digests
+          pattern: python-digests-*
+          merge-multiple: true
+      - name: Require both architectures
+        run: |
+          n=$(find digests -type f | wc -l)
+          if [ "$n" -ne 2 ]; then
+            echo "::error::expected 2 image digests (amd64, arm64), found $n"
+            exit 1
+          fi
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v4
+      - name: Create the multi-arch manifest
+        working-directory: digests
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          # shellcheck disable=SC2046
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.description=$IMAGE_DESCRIPTION With Python functions." \
+            -t "$GHCR_IMAGE:$VERSION-python" \
+            $(printf "$GHCR_IMAGE@sha256:%s " *)
+      - name: Inspect
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: docker buildx imagetools inspect "$GHCR_IMAGE:$VERSION-python"
+
   # Public repositories only, as in edge.yml: GitHub artifact attestations need a public repository
   # on this plan, and keyless signing writes the repository and commit to the public Rekor log.
   # toJSON keeps the gate fail-safe: in expressions a missing `private` (null) == false is true.
   sign:
-    needs: [version, image]
+    needs: [version, image, image-python]
     if: ${{ needs.version.outputs.publish == 'true' && toJSON(github.event.repository.private) == 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -405,6 +552,48 @@ jobs:
       - name: Sign with cosign (keyless)
         env:
           DIGEST: ${{ steps.digest.outputs.digest }}
+        run: cosign sign --yes --recursive "$GHCR_IMAGE@$DIGEST"
+      # walle:<version>-python, the same way (plan 16c, R32).
+      - name: Resolve the -python manifest digest
+        id: digest-python
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          digest=$(docker buildx imagetools inspect "$GHCR_IMAGE:$VERSION-python" --format '{{json .Manifest}}' | jq -r .digest)
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::cannot resolve the digest of $GHCR_IMAGE:$VERSION-python (got '$digest')"
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Attest the -python build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.GHCR_IMAGE }}
+          subject-digest: ${{ steps.digest-python.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Generate the -python SBOM
+        uses: anchore/sbom-action@v0
+        env:
+          SYFT_PLATFORM: linux/amd64
+        with:
+          image: ${{ env.GHCR_IMAGE }}@${{ steps.digest-python.outputs.digest }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: spdx-json
+          output-file: sbom-python.spdx.json
+          upload-release-assets: false
+      - name: Attest the -python SBOM
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.GHCR_IMAGE }}
+          subject-digest: ${{ steps.digest-python.outputs.digest }}
+          sbom-path: sbom-python.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Sign -python with cosign (keyless)
+        env:
+          DIGEST: ${{ steps.digest-python.outputs.digest }}
         run: cosign sign --yes --recursive "$GHCR_IMAGE@$DIGEST"
 
   # The chart goes up after the image: its default image tag is the appVersion, which must exist
@@ -466,7 +655,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [version, linux, macos, image, chart]
+    needs: [version, linux, macos, image, chart, image-python]
     if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -495,3 +684,31 @@ jobs:
           flags=(--draft --generate-notes --target "$GITHUB_SHA")
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
           gh release create "$TAG" "${flags[@]}" walle-*.tar.gz "walle-$VERSION.tgz" SHA256SUMS
+
+  # The SDK on PyPI as walle-sdk (P8, P12): built with uv, published through the trusted
+  # publisher registered for this workflow and the `pypi` environment (no token). An upload cannot
+  # be taken back, so it runs last, after every artifact, the signatures and the draft release,
+  # and only for a release tag push (never a dispatch). The version job checked its version.
+  pypi:
+    needs: [version, linux, linux-python, macos, image, image-python, chart, sign, release]
+    # `sign` is skipped for a private repository; every other job must have succeeded.
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      && needs.version.outputs.publish == 'true' && needs.release.result == 'success'
+      && (needs.sign.result == 'success' || needs.sign.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Build
+        working-directory: python/walle-sdk
+        # The build backend (hatchling) and its dependencies are pinned by hash.
+        run: uv build --python 3.15 --build-constraints build-constraints.txt --require-hashes
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: python/walle-sdk/dist

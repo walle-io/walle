@@ -79,6 +79,9 @@ pub struct Config {
     /// How walle processes sharing this system DB divide the work. Omitted: `mode: single`.
     #[serde(default)]
     pub cluster: Option<ClusterConfig>,
+    /// Settings of the pipelines' Python `functions` (the `walle:<version>-python` image).
+    #[serde(default)]
+    pub python: PythonConfig,
     /// The `${NAME}` values interpolated into this config, masked in its errors.
     #[serde(skip)]
     pub interpolated: Arc<Interpolated>,
@@ -992,6 +995,11 @@ pub struct PipelineConfig {
     /// changes of the tables it matches under `enriched.<name>`. Omitted: none.
     #[serde(default)]
     pub enrich: Vec<EnrichConfig>,
+    /// Python functions, run in list order after the built-ins (`columns`) and before the
+    /// route; each receives the previous one's outputs. Needs the `walle:<version>-python`
+    /// image (a binary built with the `python` feature). Omitted: none.
+    #[serde(default)]
+    pub functions: Vec<FunctionConfig>,
     /// What a filter, route or column error does to the change. Omitted: `dead`.
     #[serde(default)]
     pub on_transform_error: OnTransformError,
@@ -1003,6 +1011,109 @@ pub struct PipelineConfig {
     /// this pipeline's sink or transform can be masked.
     #[serde(skip)]
     pub interpolated: Arc<Interpolated>,
+}
+
+/// One of `pipelines[].functions`: a Python function decorated `@walle.transform` (one change
+/// per call) or `@walle.batch_transform` (a Polars frame per call).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionConfig {
+    /// The `.py` file, absolute or relative to the working directory. Imported once per
+    /// process, so one file serves pipelines of one source only.
+    #[schemars(with = "String")]
+    pub path: PathBuf,
+    /// The function's name in the file; also the `function` label of its metrics (`py:<name>`).
+    pub function: String,
+    /// The longest one call may take, 1ms to 60s; past it walle stops waiting, never uses the
+    /// late result and fails the call's changes retryably. A humantime duration.
+    #[serde(
+        default = "FunctionConfig::default_timeout",
+        deserialize_with = "duration",
+        serialize_with = "walle_core::config_schema::ser_duration"
+    )]
+    #[schemars(with = "String")]
+    pub timeout: Duration,
+    /// A per-change function's row ops (insert, update, delete, read) of its tables that its
+    /// parameter type does not declare: `pass` delivers them untouched, `drop` filters them.
+    /// Omitted: the function must declare every row op of its tables, or it fails to load.
+    #[serde(default)]
+    pub undeclared: Option<UndeclaredConfig>,
+    /// A batch function's changes holding a value a frame cannot carry (±infinity, numeric NaN,
+    /// time 24:00:00): `reject` fails each such change before the call, `allow` passes the cell
+    /// as a null listed in `_walle_special`. Unused by a per-change function.
+    #[serde(default)]
+    pub specials: SpecialsConfig,
+}
+
+impl FunctionConfig {
+    pub const MIN_TIMEOUT: Duration = Duration::from_millis(1);
+    pub const MAX_TIMEOUT: Duration = Duration::from_secs(60);
+
+    fn default_timeout() -> Duration {
+        Duration::from_secs(1)
+    }
+
+    /// `path:function`, as `walle describe` and `walle check` show it.
+    pub fn shown(&self) -> String {
+        format!("{}:{}", self.path.display(), self.function)
+    }
+}
+
+/// `pipelines[].functions[].undeclared`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum UndeclaredConfig {
+    /// Delivered untouched by the function.
+    Pass,
+    /// Filtered out (reason `python`).
+    Drop,
+}
+
+impl UndeclaredConfig {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Drop => "drop",
+        }
+    }
+}
+
+/// `pipelines[].functions[].specials`.
+// Serialize, so the generated reference shows its default.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SpecialsConfig {
+    /// Each change holding one fails before the call, under `on_transform_error`.
+    #[default]
+    Reject,
+    /// The cell is a null listed in the row's `_walle_special`, restored on return.
+    Allow,
+}
+
+impl SpecialsConfig {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reject => "reject",
+            Self::Allow => "allow",
+        }
+    }
+}
+
+/// `python`: settings of the pipelines' Python functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct PythonConfig {
+    /// Per pipeline, the most Python calls abandoned past their timeout whose thread has not
+    /// returned yet. At the cap the pipeline halts (degraded) until one returns. At least 1.
+    pub max_stuck_calls: usize,
+}
+
+impl Default for PythonConfig {
+    fn default() -> Self {
+        Self { max_stuck_calls: 1 }
+    }
 }
 
 /// A pipeline's CEL text as written, before `${NAME}` interpolation. `filter` and `route` are
@@ -2009,6 +2120,64 @@ impl Config {
                 }
             }
         }
+        self.validate_functions()
+    }
+
+    /// `pipelines[].functions` and `python` (plan 16c). Without the `python` feature any
+    /// function fails: this binary cannot run Python.
+    #[cfg(not(feature = "python"))]
+    fn validate_functions(&self) -> Result<(), ConfigError> {
+        match self.pipelines.iter().position(|p| !p.functions.is_empty()) {
+            Some(i) => Err(ConfigError::Invalid(format!(
+                "pipelines[{i}].functions needs the walle python image (walle:{}-python)",
+                env!("CARGO_PKG_VERSION")
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// `pipelines[].functions` and `python` (plan 16c): timeouts in range, a name, and source
+    /// ids whose types modules (`walle_types.<source>`, R30) differ.
+    #[cfg(feature = "python")]
+    fn validate_functions(&self) -> Result<(), ConfigError> {
+        let invalid = |msg: String| Err(ConfigError::Invalid(msg));
+        if self.python.max_stuck_calls == 0 {
+            return invalid("python.max_stuck_calls must be at least 1".into());
+        }
+        let mut python_sources = BTreeSet::new();
+        for (i, pipeline) in self.pipelines.iter().enumerate() {
+            for (j, function) in pipeline.functions.iter().enumerate() {
+                if function.function.is_empty() {
+                    return invalid(format!("pipelines[{i}].functions[{j}].function is empty"));
+                }
+                if !(FunctionConfig::MIN_TIMEOUT..=FunctionConfig::MAX_TIMEOUT)
+                    .contains(&function.timeout)
+                {
+                    return invalid(format!(
+                        "pipelines[{i}].functions[{j}].timeout must be within 1ms and 60s"
+                    ));
+                }
+            }
+            if !pipeline.functions.is_empty() {
+                python_sources.insert(pipeline.source.as_str());
+            }
+        }
+        if python_sources.is_empty() {
+            return Ok(());
+        }
+        // Every source's module, not only those with functions: `walle types generate` writes
+        // them side by side under `walle_types/`.
+        let mut modules: BTreeMap<String, &str> = BTreeMap::new();
+        for source in &self.sources {
+            let module = walle_python::stubs::module_name(&source.id);
+            if let Some(other) = modules.insert(module.clone(), &source.id) {
+                return invalid(format!(
+                    "sources {other:?} and {:?} both get the Python types module {module}; \
+                     rename one",
+                    source.id
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -2058,6 +2227,7 @@ impl std::fmt::Debug for Config {
             .field("system_db_pool", &self.system_db_pool)
             .field("system_db_migrations", &self.system_db_migrations)
             .field("cluster", &self.cluster)
+            .field("python", &self.python)
             .field("interpolated", &self.interpolated)
             .finish()
     }
@@ -2095,6 +2265,7 @@ impl std::fmt::Debug for PipelineConfig {
             .field("columns", &self.columns)
             .field("route", self.shown_route())
             .field("enrich", &self.enrich)
+            .field("functions", &self.functions)
             .field("on_transform_error", &self.on_transform_error)
             .finish_non_exhaustive()
     }
@@ -4060,6 +4231,133 @@ pipelines:
         }
         let yaml = with_pipeline_fields(&ENRICH.replace("postgres://", "postgresql://"));
         Config::parse_with_env(&yaml, db_pass).unwrap();
+    }
+
+    const FUNCTIONS: &str = "    functions:
+      - path: functions/orders.py
+        function: tag_order
+        timeout: 250ms
+        undeclared: drop
+      - { path: /opt/f/totals.py, function: totals, specials: allow }
+";
+
+    /// Every `functions` field parses, with its defaults. Deserialized without validation, so
+    /// it runs in every build (a build without `python` refuses functions at validation).
+    #[test]
+    fn parses_functions() {
+        let tree: serde_json::Value =
+            serde_saphyr::from_str(&with_pipeline_fields(FUNCTIONS)).unwrap();
+        let pipeline: PipelineConfig =
+            serde_json::from_value(tree["pipelines"][0].clone()).unwrap();
+        assert_eq!(
+            pipeline.functions,
+            [
+                FunctionConfig {
+                    path: "functions/orders.py".into(),
+                    function: "tag_order".into(),
+                    timeout: Duration::from_millis(250),
+                    undeclared: Some(UndeclaredConfig::Drop),
+                    specials: SpecialsConfig::Reject,
+                },
+                FunctionConfig {
+                    path: "/opt/f/totals.py".into(),
+                    function: "totals".into(),
+                    timeout: Duration::from_secs(1),
+                    undeclared: None,
+                    specials: SpecialsConfig::Allow,
+                },
+            ]
+        );
+        assert_eq!(
+            pipeline.functions[0].shown(),
+            "functions/orders.py:tag_order"
+        );
+        let bad = with_pipeline_fields(&FUNCTIONS.replace("drop", "keep"));
+        let tree: serde_json::Value = serde_saphyr::from_str(&bad).unwrap();
+        let err = serde_json::from_value::<PipelineConfig>(tree["pipelines"][0].clone())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown variant `keep`"), "{err}");
+        // `python` parses in every build; omitted, one stuck call halts a pipeline.
+        assert_eq!(parse(MINIMAL).unwrap().python.max_stuck_calls, 1);
+        let config = parse(&format!("{MINIMAL}python: {{ max_stuck_calls: 3 }}\n")).unwrap();
+        assert_eq!(config.python.max_stuck_calls, 3);
+    }
+
+    /// A binary built without `python` refuses a pipeline with functions at config load.
+    #[cfg(not(feature = "python"))]
+    #[test]
+    fn functions_need_python_build() {
+        let err = parse(&with_pipeline_fields(FUNCTIONS))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "invalid config: pipelines[0].functions needs the walle python image \
+                 (walle:{}-python)",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        // An empty list is no function.
+        parse(&with_pipeline_fields("    functions: []\n")).unwrap();
+    }
+
+    /// With `python`: functions load (validated), each timeout is within 1ms and 60s, and
+    /// `python.max_stuck_calls` is at least 1.
+    #[cfg(feature = "python")]
+    #[test]
+    fn functions_validated() {
+        let config = parse(&with_pipeline_fields(FUNCTIONS)).unwrap();
+        assert_eq!(config.pipelines[0].functions.len(), 2);
+        for (timeout, ok) in [("0s", false), ("1ms", true), ("60s", true), ("61s", false)] {
+            let yaml = with_pipeline_fields(&FUNCTIONS.replace("250ms", timeout));
+            match parse(&yaml) {
+                Ok(_) => assert!(ok, "{timeout}"),
+                Err(e) => {
+                    assert!(!ok, "{timeout}: {e}");
+                    assert_eq!(
+                        e.to_string(),
+                        "invalid config: pipelines[0].functions[0].timeout must be within 1ms \
+                         and 60s"
+                    );
+                }
+            }
+        }
+        let err = parse(&format!(
+            "{}python: {{ max_stuck_calls: 0 }}\n",
+            with_pipeline_fields(FUNCTIONS)
+        ))
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid config: python.max_stuck_calls must be at least 1"
+        );
+    }
+
+    /// With `python`: two source ids that give one types module (`walle_types.<source>`, R30)
+    /// are refused when a pipeline has functions.
+    #[cfg(feature = "python")]
+    #[test]
+    fn functions_refuse_sources_sharing_a_types_module() {
+        let yaml = "
+system_db: postgres://sys
+sources:
+  - { id: import, kind: postgres, connection: postgres://src, publication: pub }
+  - { id: import_, kind: postgres, connection: postgres://src, publication: pub }
+pipelines:
+  - id: p1
+    source: import
+    sink: { kind: stdout }
+    functions: [{ path: f.py, function: f }]
+";
+        assert_eq!(
+            parse(yaml).unwrap_err().to_string(),
+            "invalid config: sources \"import\" and \"import_\" both get the Python types \
+             module walle_types.import_; rename one"
+        );
+        // Without functions the ids are fine.
+        parse(&yaml.replace("    functions: [{ path: f.py, function: f }]\n", "")).unwrap();
     }
 
     /// An interpolated value in `query` or `join_on` never appears in a compile error or in an

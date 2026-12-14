@@ -229,6 +229,7 @@ impl PartitionWorker {
             match self.settle_redelivery(Settling::Open { sink_absent }).await {
                 Ok(()) => return Ok(Some(committed.next)),
                 Err(Interrupt::Stop(e)) => return Err(e),
+                Err(Interrupt::Halted) => unreachable!("only the Python step halts"),
                 Err(Interrupt::Transient(error) | Interrupt::Retry(error)) => {
                     tracing::warn!(
                         partition = self.partition,
@@ -447,6 +448,7 @@ impl PartitionWorker {
                 );
                 Ok(true)
             }
+            Err(Interrupt::Halted) => unreachable!("only the Python step halts"),
             Err(Interrupt::Stop(e)) => Err(e),
         }
     }
@@ -675,7 +677,7 @@ impl PartitionWorker {
         self.eos_lease_check().await?;
         let mut changes: Vec<Change> = runs.iter().flatten().map(|e| e.change.clone()).collect();
         self.schemas.resolve(&mut changes).await?;
-        let (mut runs, progressed) = if self.config.transform.is_identity() {
+        let (mut runs, progressed) = if self.transforms_nothing() {
             let mut resolved = changes.into_iter();
             let runs = runs
                 .into_iter()
@@ -848,15 +850,23 @@ impl PartitionWorker {
         runs: Vec<Vec<Parked>>,
         resolved: Vec<Change>,
     ) -> Result<(Vec<Vec<Redelivery>>, bool), Interrupt> {
+        let planned = self.plan_retry(&runs, resolved).await;
+        // R34: a retryable Python failure cut the plans (its entry and the rest stay parked) or
+        // made the write a retry; it counts in `walle.retries`, as a failed lookup does.
+        if let Some(error) = self.python_cut.take() {
+            self.recorder.retry(Outcome::failed(&error));
+        }
         let Retried {
             plans,
             changes: sent,
+            stats,
             ..
-        } = self.plan_retry(&runs, resolved).await;
+        } = planned?;
         // E5: an enrichment lookup failed, so nothing is settled or written: the due entries
         // stay as they are (no attempt charged, no pending record) and are retried after the
         // sink retry backoff. Each one that needed the lookup counts in `walle.retries`,
-        // as for a sink retry.
+        // as for a sink retry. (A Python retry cuts the plans instead, R34: the entries past
+        // it are Hold.)
         if let Some(error) = self.lookup_failed(&plans) {
             for plan in &plans {
                 if let Plan::Unsent(error) = plan {
@@ -866,6 +876,7 @@ impl PartitionWorker {
             return Err(Interrupt::Retry(error));
         }
         let (mut plans, mut sent) = (plans.into_iter(), sent.into_iter());
+        let mut stats = stats.into_iter();
         let now = (self.clock)();
         let mut filtered = FilteredCount::default();
         let mut progressed = false;
@@ -874,20 +885,24 @@ impl PartitionWorker {
         for run in runs {
             // Taken per run up front, so a run that stops early cannot shift the next run's.
             let run_plans: Vec<Plan> = plans.by_ref().take(run.len()).collect();
+            let run_stats: Vec<_> = stats.by_ref().take(run.len()).collect();
             let mut kept = Vec::new();
-            for (entry, plan) in run.into_iter().zip(run_plans) {
+            for ((entry, plan), cost) in run.into_iter().zip(run_plans).zip(run_stats) {
                 match plan {
                     Plan::Hold => break,
+                    // Past the R10 cut: it stays parked and due, and the next tick counts it.
                     Plan::Send { outputs } if outputs as usize > budget => {
                         full = true;
                         break;
                     }
                     Plan::Send { outputs } => {
                         budget -= outputs as usize;
+                        self.took(cost);
                         kept.push((entry, sent.by_ref().take(outputs as usize).collect()));
                     }
                     plan => {
                         progressed = true;
+                        self.took(cost);
                         let (written, stop) =
                             self.retry_unsent(&entry, plan, now, &mut filtered).await?;
                         self.entry_written(written)?;
@@ -905,6 +920,7 @@ impl PartitionWorker {
             }
         }
         filtered.record(&self.recorder);
+        self.python_recorded();
         Ok((kept_runs, progressed))
     }
 
@@ -1047,6 +1063,7 @@ impl PartitionWorker {
             if let Err(error) = self.abandon(commit.seq).await {
                 let error = match error {
                     Interrupt::Transient(e) | Interrupt::Retry(e) => e,
+                    Interrupt::Halted => unreachable!("only the Python step halts"),
                     Interrupt::Stop(e) => e.to_string(),
                 };
                 tracing::warn!(
@@ -1153,10 +1170,12 @@ impl PartitionWorker {
         let prepared = self
             .prepare(&wanted, &blocked, true, Some(self.config.max_batch))
             .await?;
-        // E5: an enrichment lookup failed, so the write is a retry: nothing is parked, written
-        // or committed, K stays, and the tick is redone (lookups included) after the sink retry
-        // backoff. Only changes below the R10 cut have plans; a failed lookup that only
-        // changes past it needed is redone at the next write, which reads them again from K.
+        // E5: an enrichment lookup failed, so the write is a retry: nothing is parked, written or
+        // committed, K stays, and the tick is redone (lookups included) after the sink retry
+        // backoff. Only changes below the R10 cut have plans; a failed lookup that only changes
+        // past it needed is redone at the next write, which reads them again from K. A Python
+        // retry never gets here: the Python step cuts the plans before its change (R34), or makes
+        // the write a retry itself when nothing is before it.
         if let Some(error) = self.lookup_failed(&prepared.plans) {
             return Err(Interrupt::Retry(error));
         }
@@ -1528,10 +1547,11 @@ fn rejected_inputs(
 }
 
 impl PartitionWorker {
-    /// The error of the first change whose enrichment lookup failed, if any. A pipeline without
-    /// enrichment never looks.
+    /// The error of the first change whose enrichment lookup failed, if any (a Python retry cuts
+    /// the plans before its change instead, R34). A pipeline with neither enrichment nor Python
+    /// functions never looks.
     fn lookup_failed(&self, plans: &[Plan]) -> Option<String> {
-        if self.config.transform.enrichments().is_empty() {
+        if self.config.transform.enrichments().is_empty() && self.config.python.is_none() {
             return None;
         }
         plans.iter().find_map(|plan| match plan {

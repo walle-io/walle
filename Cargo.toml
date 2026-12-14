@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/testkit", "crates/log-sql", "crates/log-sqlite", "crates/telemetry", "crates/transform", "crates/worker", "crates/sinks/stdout", "crates/sinks/webhook", "crates/sinks/kafka", "crates/sinks/nats", "crates/sinks/aws", "crates/sinks/redis", "crates/sources/postgres", "crates/eos-e2e", "crates/api", "crates/ui", "crates/bin/walle", "bench"]
+members = ["crates/core", "crates/testkit", "crates/log-sql", "crates/log-sqlite", "crates/telemetry", "crates/transform", "crates/python", "crates/worker", "crates/sinks/stdout", "crates/sinks/webhook", "crates/sinks/kafka", "crates/sinks/nats", "crates/sinks/aws", "crates/sinks/redis", "crates/sources/postgres", "crates/eos-e2e", "crates/api", "crates/ui", "crates/bin/walle", "bench"]
 
 [workspace.package]
 version = "0.0.1"
@@ -24,6 +24,7 @@ walle-source-postgres = { path = "crates/sources/postgres" }
 walle-worker = { path = "crates/worker" }
 walle-telemetry = { path = "crates/telemetry" }
 walle-transform = { path = "crates/transform" }
+walle-python = { path = "crates/python" }
 walle-api = { path = "crates/api" }
 walle-ui = { path = "crates/ui" }
 async-trait = "0.1.92"

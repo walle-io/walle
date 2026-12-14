@@ -830,6 +830,46 @@
       ],
       "type": "object"
     },
+    "FunctionConfig": {
+      "additionalProperties": false,
+      "description": "One of `pipelines[].functions`: a Python function decorated `@walle.transform` (one change\nper call) or `@walle.batch_transform` (a Polars frame per call).",
+      "properties": {
+        "function": {
+          "description": "The function's name in the file; also the `function` label of its metrics (`py:<name>`).",
+          "type": "string"
+        },
+        "path": {
+          "description": "The `.py` file, absolute or relative to the working directory. Imported once per\nprocess, so one file serves pipelines of one source only.",
+          "type": "string"
+        },
+        "specials": {
+          "$ref": "#/$defs/SpecialsConfig",
+          "default": "reject",
+          "description": "A batch function's changes holding a value a frame cannot carry (±infinity, numeric NaN,\ntime 24:00:00): `reject` fails each such change before the call, `allow` passes the cell\nas a null listed in `_walle_special`. Unused by a per-change function."
+        },
+        "timeout": {
+          "default": "1s",
+          "description": "The longest one call may take, 1ms to 60s; past it walle stops waiting, never uses the\nlate result and fails the call's changes retryably. A humantime duration.",
+          "type": "string"
+        },
+        "undeclared": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UndeclaredConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A per-change function's row ops (insert, update, delete, read) of its tables that its\nparameter type does not declare: `pass` delivers them untouched, `drop` filters them.\nOmitted: the function must declare every row op of its tables, or it fails to load."
+        }
+      },
+      "required": [
+        "path",
+        "function"
+      ],
+      "type": "object"
+    },
     "HashSpec": {
       "additionalProperties": false,
       "description": "The columns `hash` replaces, and the key.",
@@ -1537,6 +1577,13 @@
             "null"
           ]
         },
+        "functions": {
+          "description": "Python functions, run in list order after the built-ins (`columns`) and before the\nroute; each receives the previous one's outputs. Needs the `walle:<version>-python`\nimage (a binary built with the `python` feature). Omitted: none.",
+          "items": {
+            "$ref": "#/$defs/FunctionConfig"
+          },
+          "type": "array"
+        },
         "id": {
           "description": "Unique; also names the pipeline's consumer group of the log. Sent in the `walle-pipeline`\nheader of every delivery, so it must not be empty or contain control characters (CR, LF,\ntab, NUL, DEL); letters of any script and spaces are fine.",
           "type": "string"
@@ -1632,6 +1679,20 @@
       "required": [
         "trusted_cidrs"
       ],
+      "type": "object"
+    },
+    "PythonConfig": {
+      "additionalProperties": false,
+      "description": "`python`: settings of the pipelines' Python functions.",
+      "properties": {
+        "max_stuck_calls": {
+          "default": 1,
+          "description": "Per pipeline, the most Python calls abandoned past their timeout whose thread has not\nreturned yet. At the cap the pipeline halts (degraded) until one returns. At least 1.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
       "type": "object"
     },
     "RateLimitConfig": {
@@ -2377,6 +2438,21 @@
       ],
       "type": "object"
     },
+    "SpecialsConfig": {
+      "description": "`pipelines[].functions[].specials`.",
+      "oneOf": [
+        {
+          "const": "reject",
+          "description": "Each change holding one fails before the call, under `on_transform_error`.",
+          "type": "string"
+        },
+        {
+          "const": "allow",
+          "description": "The cell is a null listed in the row's `_walle_special`, restored on return.",
+          "type": "string"
+        }
+      ]
+    },
     "SqsConfig": {
       "additionalProperties": false,
       "description": "The `sqs` sink's settings: the queue, the message size limit and the common AWS settings.",
@@ -2759,6 +2835,21 @@
       },
       "type": "object"
     },
+    "UndeclaredConfig": {
+      "description": "`pipelines[].functions[].undeclared`.",
+      "oneOf": [
+        {
+          "const": "pass",
+          "description": "Delivered untouched by the function.",
+          "type": "string"
+        },
+        {
+          "const": "drop",
+          "description": "Filtered out (reason `python`).",
+          "type": "string"
+        }
+      ]
+    },
     "Urls": {
       "anyOf": [
         {
@@ -2870,6 +2961,10 @@
         "$ref": "#/$defs/PipelineConfig"
       },
       "type": "array"
+    },
+    "python": {
+      "$ref": "#/$defs/PythonConfig",
+      "description": "Settings of the pipelines' Python `functions` (the `walle:<version>-python` image)."
     },
     "shutdown_timeout": {
       "default": "25s",

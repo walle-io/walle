@@ -56,6 +56,7 @@ fn pipeline(id: &str, exhausted_skip: bool) -> PipelineEntry {
             route: BTreeMap::new(),
             columns: Vec::new(),
             enrich: Vec::new(),
+            functions: Vec::new(),
             on_failure: "retry 1s..10m".into(),
             backlog: "max_bytes 10.0 GiB (default)".into(),
             on_transform_error: "dead".into(),

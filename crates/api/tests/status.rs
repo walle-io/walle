@@ -34,6 +34,7 @@ fn pipeline(id: &str) -> PipelineEntry {
             route: BTreeMap::from([("big".into(), "after.total > 100".into())]),
             columns: vec!["public.orders: exclude card".into()],
             enrich: Vec::new(),
+            functions: Vec::new(),
             on_failure: "retry 1s..10m".into(),
             backlog: "max_bytes 10.0 GiB (default)".into(),
             on_transform_error: "dead".into(),
@@ -105,16 +106,19 @@ async fn app() -> Router {
             name: "reader:main".into(),
             ready: true,
             role_state: None,
+            degraded: Vec::new(),
         },
         ComponentStatus {
             name: "worker:orders".into(),
             ready: true,
             role_state: None,
+            degraded: Vec::new(),
         },
         ComponentStatus {
             name: "worker:audit-log".into(),
             ready: false,
             role_state: None,
+            degraded: Vec::new(),
         },
     ];
     instances.heartbeat(&running).await.unwrap();

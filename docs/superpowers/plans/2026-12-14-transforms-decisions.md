@@ -7,8 +7,10 @@ reliability and consistency first, per-key order and the delivery guarantees hol
 infrastructure, nothing is written to the source DB, maintained libraries, no benchmarks on GitHub runners and no
 performance claims in the docs, reference docs generated from code, every release is `0.1.0-alpha.N`.
 
-Status: **Plan 16a merged (76b5acc). Plan 16b executed (2026-12-13); awaiting coordinator verification and merge**
+Status: **Plan 16a merged (76b5acc). Plan 16b merged (6f8cf8f). Plan 16c executed (2026-12-14); awaiting coordinator verification and merge**
 Clarifications made while writing plan 16a, from reading the code, are marked "(16a)": T3, T5, B1, B3 and K1.
+Notes from plan 16c's first task (the PyPI re-check, the toolchain check and the measurements) are marked "(16c)":
+P1, P10 to P16 and "Plan 16c measurements".
 
 ## Intent
 
@@ -161,6 +163,9 @@ the whole pipeline down when only one function or table is affected.
 
 - **P1 (owner). CPython 3.15, embedded with PyO3.** Standard (GIL) build until Polars publishes free-threaded wheels on
   PyPI, then switch to 3.15t; that is a build change, not a design change. Plan 16c's first task re-checks PyPI.
+  (16c) Re-checked 2026-12-14: `polars`, `polars-runtime-32`, `polars-runtime-64` and `polars-runtime-compat` are at
+  2.2.0, and no release of any of them has an `abi3t`, `cp315t`, `cp314t` or `cp313t` file; every runtime wheel is
+  `cp311-abi3`. Plan 16c builds the GIL variant.
 - **P2 (owner). One contract, two runtimes.** `in_process` (PyO3) first and the default. `process_pool` (plan 16e):
   Python child processes that walle starts and supervises in the same container, over a Unix socket with Arrow IPC.
   The pool gives crash isolation and one interpreter lock per process without new infrastructure.
@@ -169,13 +174,17 @@ the whole pipeline down when only one function or table is affected.
 - **P4. Two APIs.** Per change: the function receives one typed change and returns a list of outputs (T1). Per batch:
   the function receives a Polars `LazyFrame` per table and returns one; this is the fast path, since Polars
   expressions run in Rust and release the interpreter lock.
+  (16c, R27) Batch functions must be row-independent: each input row's outputs depend only on that row. Batches
+  are arbitrary groupings (`max_batch`, the exactly-once cut, redelivery), so logic across rows is unsupported; the
+  SDK's `batch_transform` docstring says so, and the user docs (Task 9) will.
 - **P5 (owner). Functions are fully typed and checked at load.**
   - walle generates a `TypedDict` per table from the schema registry: column types mapped to Python types
     (`int`, `Decimal`, `datetime`, `UUID`, `bytes`, JSON values), nullable columns `T | None`, TOAST-able columns
-    `NotRequired` in update images, and `before` typed as the key-only dict unless the table is `REPLICA IDENTITY FULL`
+    `T | Unchanged` in update images (R9), and `before` typed as the key-only dict unless the table is `REPLICA IDENTITY FULL`
     (read at load with a read-only catalog query).
-  - Changes are `Insert[T]`, `Update[T]`, `Delete[T]` classes; the function's parameter type says which tables it
-    handles, so there is no separate table list to drift.
+  - Changes are `Insert[A, K]`, `Read[A, K]`, `Update[A, K, B]` and `Delete[K, B]` classes, filled per table by the
+    generated stubs (P12); the function's parameter type says which tables it handles, so there is no separate
+    table list to drift.
   - **ty is embedded** (owner chose embedding over running the CLI): the published crates, pinned exactly, wrapped in
     one module behind the `python` feature. walle checks the user's source in memory against the generated types, the
     SDK and the image's site-packages. Warnings count as errors. walle also requires every parameter and the return to
@@ -183,10 +192,15 @@ the whole pipeline down when only one function or table is affected.
   - ty cannot see into Polars expressions (column names are strings), so a batch function is also dry-run at load on
     an empty `LazyFrame` with the table's exact schema, and `collect_schema()` must succeed and match the declared
     output.
-  - **Unchanged TOAST columns are absent, not `None`** (call). The Postgres source fills them with `Null` and marks
-    them through `changed_cols`; the conversion to Python and Arrow rebuilds the absence from `changed_cols`, so a
-    user can never mistake "unchanged" for a real null. In Arrow they are a null plus a per-row
-    `_walle_unchanged` list column.
+  - **Unchanged TOAST columns are `walle.UNCHANGED`, not `None`** (16c, supersedes the absent-key call; R9). The
+    Postgres source fills them with `Null` and marks them through `changed_cols`; the conversion to Python rebuilds
+    them from `changed_cols` as the value `walle.UNCHANGED`, the single member of `class Unchanged(enum.Enum):
+    UNCHANGED = "unchanged"`. The column is present in the dict (ty 1.x cannot flag reading a `NotRequired` key
+    that is absent, so absence would not be checked). The `<Name>Update` TypedDict types such a column as
+    `T | Unchanged`, so ty flags any use without a narrowing (`if v is not UNCHANGED:` or `isinstance`), and a user
+    can never mistake "unchanged" for a real null. In an output a column whose value is `UNCHANGED` stays
+    unchanged: it is delivered exactly as an unchanged TOAST column is today. In Arrow, and so in batch frames, they
+    are a null plus a per-row `_walle_unchanged` list column, as before.
   - **Where types come from at load** (call). The schema registry's latest version of each table the function
     handles; for a table the registry has not seen yet, a read-only catalog query on the source at start. If neither
     is available (source unreachable, table never seen), the function loads **unchecked** and is reported through the
@@ -195,7 +209,7 @@ the whole pipeline down when only one function or table is affected.
 - **P4a. Batch lineage** (call). Every batch frame has a read-only `_walle_row` column (the input's position in the
   batch). Output rows must keep it; several rows with one `_walle_row` are a fan-out, in frame order, and walle
   re-sorts outputs stably by `_walle_row`, so T1's slot rule holds whatever the user's code does. The load-time dry
-  run rejects a function whose output schema drops `_walle_row`. P7's one-change-at-a-time retry uses it to find the
+  run rejects a function whose output schema drops `_walle_row` (16c: or another meta column). P7's bisection (R27) finds the
   failing input.
 - **P6 (owner). A schema change that breaks a function does not stop the pipeline.** On a new schema version for a
   table a function handles, walle regenerates the types and re-runs the check. If it fails, the function keeps
@@ -204,9 +218,33 @@ the whole pipeline down when only one function or table is affected.
   with ty's diagnostics in the UI and API, and an ERROR log with the diagnostics, at most once a minute while stale.
 - **P7. Python failures.** Per-change API: an exception fails that change under `on_transform_error`. Batch API: an
   exception retries the batch one change at a time to find the failing change(s), which follow `on_transform_error`;
-  the rest are delivered. Timeouts: in-process Python cannot be interrupted safely mid-call, so a timeout fails the
+  the rest are delivered. (16c, R27, replacing one change at a time) The worker bisects: a raising call's changes are
+  called again in halves, recursively, so a change that still raises alone fails (stage `python`), and k failing rows
+  cost O(k·log n) calls. Every bisection call has the function's timeout and the stuck rules. After 64 bisection
+  calls for one failure, the changes not yet isolated fail retryably (as a timeout, never dead). Timeouts: in-process Python cannot be interrupted safely mid-call, so a timeout fails the
   attempt and is reported; the process pool (16e) kills the stuck call, and a change that repeatedly kills its worker
   is parked.
+  (16c, owner) Ruling R2 replaces the in-process timeout above. On timeout walle stops waiting (a tokio timeout on
+  the `spawn_blocking` handle) and never uses a late result. The changes fail retryably: under `at_least_once` they
+  are parked Retrying behind their keys, under `exactly_once` the batch returns `Interrupt::Retry` with K kept, and
+  under `at_most_once` they are tombstoned `transform_failed`. An abandoned call stays counted until its thread
+  returns. While a pipeline's count of stuck calls is at its cap (`python.max_stuck_calls`, default 1), the pipeline
+  halts as degraded, and it resumes by itself when the call returns. Visibility: the gauge
+  `walle.python.stuck_calls{pipeline}`, the counter `walle.python.timeouts{pipeline,function}`, the degraded reason
+  "python function <f> is stuck (call abandoned after <timeout>)", and an ERROR log once a minute. The docs explain
+  the interpreter lock: a pure-Python loop yields it every 5 ms but slows all Python in the process, and a C extension
+  that holds it blocks every pipeline's Python; they point to 16e for risky code.
+  (16c, R34) Progress on Python retries. The bisection runs depth first, left half first, so a budget that runs out
+  has always resolved a prefix of the call's changes (at least the first, for up to 2^63 changes). Under
+  `exactly_once` a retryable Python failure (an abandoned call, a bisection out of budget) cuts the write at its
+  change, as the R10 cut does: the resolved prefix is written, dead-parked poison rows included, and the read
+  resumes at the first unresolved change; with nothing resolved before it the write is a retry. A whole-batch
+  timeout (a pipeline with a batch function, where an abandoned call leaves no input with a result) of more than
+  one change charges no change and halves the partition's Python batch size for the next attempt, down to one
+  change per run, where a timeout is charged to that change exactly as a per-change function's timeout is under
+  each guarantee; the size goes back to `max_batch` once a run completes. Batch calls group changes by table and
+  schema shape (the version and the exact column list), never the version alone: a per-change function's output
+  or an `undeclared: pass` change can carry a derived schema under the same version.
 - **P8. SDK on PyPI as `walle-sdk`, imported as `walle`.** Holds the change classes, `Out`, value types, decorators
   and the pytest harness. Per-table types are not in the package: `walle types generate --pipeline <name>` writes them
   from the live schema with the same generator walle uses at load. The name `walle` was rejected by PyPI as too
@@ -214,6 +252,320 @@ the whole pipeline down when only one function or table is affected.
   owner's PyPI account: `walle-io/walle`, workflow `release.yml`, environment `pypi`. The name is not reserved until
   the first upload. Versions map `0.1.0-alpha.N` to `0.1.0aN`.
 - **P9. No hot reload.** Functions load at start like the rest of `walle.yaml`. The fast loop is plan 16d.
+- **P10 (16c). Crate layout and the `python` feature.** A workspace member `crates/python` (`walle-python`) with:
+  - `stubs`: the per-table TypedDict generator. No pyo3, so it builds with default features and serves
+    `walle types generate`.
+  - `check` (crate feature `check`): embedded ty (`ty_python_semantic`, `ruff_db`, `ty_module_resolver`,
+    `ty_vendored`, `ruff_python_parser`, all `=0.0.24`) plus the annotation pass.
+  - `runtime` (crate feature `runtime`): `pyo3 0.30.1` without `auto-initialize`. walle initialises the interpreter
+    itself (`Python::initialize`, pyo3 0.30's name for `prepare_freethreaded_python`), imports modules, converts
+    values (P13) and calls.
+  - `arrow` (with `runtime`): rows to Arrow and back, and the Polars hand-off (P15).
+  - `step`: `PyStep`, implementing a `PythonStep` trait defined in `walle-core`, so the worker needs no pyo3.
+
+  The bin's feature is `python = ["walle-python/check", "walle-python/runtime"]`. Without it nothing from pyo3 or ty
+  is in the default graph (`cargo tree -p walle -e normal | grep -c pyo3` prints 0; Task 9 makes that a step of
+  `just ci`), and a config with `functions` fails load (P11). `just ci` builds and tests the default features;
+  `just ci-python` builds and tests with `python` and needs Python 3.15 (`PYO3_PYTHON`, locally
+  `uv python find 3.15`). The crate also has a `bench` feature that only `examples/bench.rs` (this plan's
+  measurement harness) uses. `deny.toml` checks every feature, so from Task 1 on `cargo deny check licenses` flags
+  two crates of these trees: `target-lexicon` (Apache-2.0 WITH LLVM-exception, a build dependency of every pyo3
+  build) and `tiny-keccak` (CC0-1.0, through arrow's `ahash` and `const-random`). The owner allowed both (R4), and
+  the ty tree's `colored` (MPL-2.0) and `ruff_unicode_names2` (Unicode-DFS-2016) as crate-scoped exceptions (R10).
+  Threads: one interpreter per process (GIL build, P1) shared by all partitions; every call runs on
+  `tokio::task::spawn_blocking`, attached to the interpreter only while it calls, and never across an `await`;
+  modules are imported once per process, at load.
+- **P11 (16c). The `functions` config.** `pipelines[].functions[]`, each with `path` (a `.py` file), `function` (a
+  name in it) and `timeout` (humantime, default `1s`, 1ms to 60s). Functions run after the built-ins (T5 step 5).
+  Chaining (call, R3): functions chain in list order. Each receives the previous function's outputs; a fan-out
+  gives the next one N inputs, which still form one unit per original input. A pipeline with `functions` in a
+  binary built without `python` fails config load: "pipelines[i].functions needs the walle python image
+  (walle:<ver>-python)". A function that breaks the contract (P4, P5: exactly one parameter, an annotated
+  return, an SDK decorator and SDK types) fails load with `pipelines[i].functions[j]: <reason>`. On timeout walle
+  stops waiting and never uses a late result; the changes fail retryably, a pipeline at its
+  `python.max_stuck_calls` cap (default 1) halts as degraded until the call returns, and `walle.python.timeouts`
+  and `walle.python.stuck_calls` count it (P7, ruling R2).
+  (16c Task 9) Each entry also has `undeclared: pass | drop` (R6; no default) and `specials: reject | allow`
+  (R26; default `reject`); `python: { max_stuck_calls }` is top-level (at least 1). With `python`, config load also
+  refuses two source ids whose types modules (`walle_types.<source>`, R30) are one, when a pipeline has functions.
+- **P12 (16c). The SDK's layout and build.** `python/walle-sdk`, distribution `walle-sdk`, import `walle`,
+  `requires-python >=3.15`, depending on `polars>=2.2,<3`, built with hatchling through uv and fully typed
+  (`py.typed`; `uv run ty check` passes with no ignores). `just sdk-check` runs `uv run pytest` and
+  `uv run ty check`. The version follows the workspace's: `0.1.0-alpha.N` becomes `0.1.0aN` (until the first
+  alpha it is the workspace's `0.0.1`). `release.yml` builds it with `uv build` and publishes it through the
+  trusted publisher of P8. Per-table types are not in the package: they are generated (`walle types generate`),
+  one module per source, `walle_types.<source>` (R30), with one `<Name>`, `<Name>Key` and `<Name>Update`
+  TypedDict per table, `<Name>` being the PascalCase of `<namespace><table>` with `public` left out.
+  (16c, R30, coordinator; supersedes Task 3's numeric suffix on collisions) Types are namespaced per source:
+  `<source>` is the source id with every character other than an ASCII letter, digit or `_` replaced by `_`
+  (a leading digit or an empty id gets a leading `_`, a Python keyword a trailing `_`), so two sources'
+  `public.orders` never collide. A function imports only its pipeline's source's module (`from
+  walle_types.<source> import ...`); the annotation pass refuses another source's module, or the bare
+  `walle_types` package (for `from walle_types import <Name>`: "import it from `walle_types.<source>`"), at
+  any depth (`match` cases included), with `pipelines[i].functions[j]`, and ty never sees another source's
+  module. Two tables of one source that take one Python name (`a_b.c` and `a.b_c` are both `ABC`, or a
+  table and another's `<Name>Key`) are refused, by `walle types generate` and at load
+  (`pipelines[i].functions: tables a.b_c and a_b.c both take ...`), naming both; nothing is renamed, so a
+  type's name never depends on which tables a pipeline selects. At runtime walle registers each source's
+  module as `walle_types.<source>` in a `walle_types` package it owns. A function file is imported once per
+  process, binding its source's types, so one file serves pipelines of one source only: naming it in a
+  pipeline of another source fails that load ("... already serves a pipeline of another source ...; copy
+  it"). `walle types generate` writes a source's module for the union of the tables of every pipeline on
+  that source, so pipelines never overwrite each other's types; `--out <dir>` writes it to
+  `<dir>/walle_types/<source>.py` (and the package's `__init__.py`). At load each pipeline's functions are
+  still checked against stubs of that pipeline's own tables (a function cannot receive another table's
+  changes, so naming one fails its load).
+  (16c, R31, coordinator) Generated modules never take names from the user's tables: they import every
+  SDK, `typing` and standard library name under a `_` alias (`from walle import Update as _Update`, `from
+  decimal import Decimal as _Decimal`, `TypedDict as _TypedDict`), so `public.update`, `public.read` or
+  `public.json` are just the classes `Update`, `Read` and `Json`, and a function can use the SDK's `Update`
+  beside them (`import walle_types.<source> as t`, then `t.Update`). Only the keywords `None`, `True` and
+  `False` cannot be class names: they get a trailing `_` (`public.none` is `None_`), which does not depend
+  on the selection. Refusal is left for true table-against-table collisions only.
+  (Task 2) The exact API, which the Rust side (loader, conversion) relies on:
+  - `changes`: `Insert[A, K]`, `Read[A, K]`, `Update[A, K, B]` and `Delete[K, B]` are frozen, slotted,
+    keyword-only dataclasses whose type parameters the generated stubs fill, with no runtime discriminator
+    (there is no `Key[T]`). `A` is the after-image TypedDict (for an `Update`, the table's `<Name>Update` with the
+    TOAST-able columns typed `T | Unchanged`), `K` the key-only TypedDict, `B` the before-image TypedDict: the full row
+    under `REPLICA IDENTITY FULL`, otherwise the key-only one. Common fields `table: str`, `namespace: str`,
+    `key: K`, `commit_ts: datetime | None` (an aware UTC datetime, `None` outside a transaction) and
+    `output_index: int`. `Insert` and `Read` add `after: A`; `Update` adds `after: A` and `before: B | None`;
+    `Delete` has `before: B | None`. `Read` is a row read by a backfill or snapshot (op `read`). The stubs define
+    `<Name>Change = Insert[Order, OrderKey] | Read[Order, OrderKey] | Update[OrderUpdate, OrderKey, OrderKey] |
+    Delete[OrderKey, <B>]` (a PEP 695 `type` alias). `Change` (no parameters) is the union of the four classes
+    over `Any`. Rust builds these with keyword arguments; keys and before images are plain dicts. `before` is
+    `None` when the change has no before image; walle never builds one from the new key (R19). Otherwise it
+    matches the stub type: the full row under `REPLICA IDENTITY FULL`, else the old row's key columns. The
+    identity comes from the `TableStub`s the function's stubs were generated from (`Loaded::set_tables`, Task 8);
+    a table whose identity is unknown is key-only, as the stubs type it. A ty test
+    proves `change.key["id"]` is `int`, that a key-only `before` rejects a non-key column, and that
+    `u["bio"].upper()` on a `str | Unchanged` column is an error unless narrowed by `is not UNCHANGED` or
+    `isinstance` (ty 1.x has no rule for reading an absent `NotRequired` key, hence R9).
+  - `values`/`__init__` also export `Unchanged` and `UNCHANGED` (R9). In batch frames an `UNCHANGED` cell becomes a null
+    plus its column's name in `_walle_unchanged`, and back to `UNCHANGED` on return. `Unchanged.__bool__` raises `TypeError("UNCHANGED has no truth value; test it
+    with `is UNCHANGED`")`, so `if row["bio"]:` cannot treat it as a value. `testing.run` also resolves string
+    annotations (`from __future__ import annotations`, quoted names) through the function's module globals.
+  - `values`/`__init__` also export `EndOfDay` and `END_OF_DAY` (R22, superseding R8's failure): a frozen,
+    hashable value type with one optional field `utcoffset: timedelta | None`, and `END_OF_DAY = EndOfDay(None)`;
+    its `__bool__` raises. Postgres time 24:00:00 is `END_OF_DAY`, timetz 24:00:00 with offset `o` is
+    `EndOfDay(timedelta(seconds=o))`, per array element too, and each maps back exactly. The stubs type time and
+    timetz columns `time | EndOfDay`, so ty demands a narrowing before time arithmetic; misuse (`.hour` on it)
+    is a Python exception, which fails the change at stage `python`. The runtime accepts `EndOfDay` only in time
+    and timetz columns, with an offset only in timetz.
+  - `values`/`__init__` also export `JsonNull` and `JSON_NULL` (R16): a single-member enum like `Unchanged`, whose
+    `__bool__` raises. A json or jsonb column (or json array element) holding JSON `null` is `JSON_NULL`; `None`
+    there is SQL NULL. Nulls nested inside a JSON object or array stay `None`. The stubs type a nullable json
+    column `Json | JsonNull`, a NOT NULL one `JsonValue | JsonNull` (`JsonValue` is `Json` without a top-level
+    `None`, so ty rejects SQL NULL there), and json arrays `list[Json | JsonNull]`. In batch frames a `JSON_NULL` cell is the JSON
+    text `null`, and back to `JSON_NULL` on return.
+  - `out`: `Out` is a frozen keyword-only dataclass `Out(change, after, route, key)`; `change` is the input change,
+    `after: dict[str, Any] | None` (`None` keeps the input's `after`), `route: dict[str, str | dict[str, str]] |
+    None` (text fields, or the headers map), `key: str | None` (the Kafka record key; `str` only, R15).
+    `Out.of(change, *, after=None, route=None, key=None)` shallow-copies the input's row and the given `route` (so
+    editing the copy never changes the input), and `after` given replaces the row. For a `Delete`, `after` is `None`
+    and giving one raises `ValueError`.
+  - `decorators`: `transform` and `batch_transform` return the function itself after setting the attribute
+    `__walle_kind__` to `"transform"` or `"batch"`; `walle.kind_of(fn)` reads it. A non-function (not a
+    `types.FunctionType`: a class, a builtin, a partial, a method object), an `async def` function or generator,
+    or an already decorated function (by either decorator) raises `TypeError` at decoration, so at import.
+  - `batch`: `Batch[T]` is a frozen dataclass with one field, `frame: pl.LazyFrame`; a batch function returns a
+    `pl.LazyFrame`. The frame has the table's columns plus `_walle_row` (UInt32), `_walle_op` (String: `insert`,
+    `read`, `update` or `delete`), `_walle_unchanged` (`List[String]`) and `_walle_special`
+    (`List[Struct{column: String, value: String}]`, R24 to R26), named by the constants `ROW_COLUMN`, `OP_COLUMN`,
+    `UNCHANGED_COLUMN` and `SPECIAL_COLUMN`. Rules for the returned frame, which the Rust side enforces too (R14;
+    a bad row fails its change, a bad frame every change of it): it keeps all four meta columns (the load-time dry
+    run checks it); `_walle_row` is a non-null integer in `[0, input rows)` (a row that breaks this cannot be traced
+    to its input, so it fails the call, which the worker bisects like an exception, R27); `_walle_op` is unchanged;
+    `_walle_unchanged` and `_walle_special` are non-null lists in every row (else `ValueError`; a null list would
+    silently turn unchanged columns into nulls); a column still listed in a row's `_walle_unchanged` must stay
+    null (the cell is then delivered unchanged), and a value written into one is
+    `ValueError("column <c> is unchanged; drop it from _walle_unchanged to set it")`; each table column keeps its
+    dtype below (a `Decimal(38, s)` numeric column any `Decimal`), with no null in a NOT NULL or key column; a new column has a
+    dtype walle delivers (Boolean, integers, floats, Decimal, String, Binary, Datetime, Date, Time and Lists of
+    them). Polars may return String as a view and lists with large offsets; both are read.
+  - Specials (R24 to R26, owner: "Reject by default"; R29 acknowledges numeric NaN/±Infinity as specials and the
+    `cleared` marker). ±infinity (date, timestamp, timestamptz, numeric), numeric
+    NaN and time/timetz 24:00:00 have no cell a frame can carry safely (Polars arithmetic on a physical extreme
+    silently gives garbage). Each batch function has `specials: reject | allow` (default `reject`, carried by
+    `walle_core::Specials` through `PythonFunction`; the YAML field is Task 9's). Under `reject`, a change whose
+    frame row holds one in any column fails before the call ("<function>: column <c> holds <±infinity|NaN|24:00>;
+    use a per-change function or set specials: allow"), and the rest of the batch runs. Under `allow`, the cell is
+    null and listed in `_walle_special` with the value `infinity`, `-infinity`, `nan`, `end_of_day` or
+    `end_of_day±HH:MM:SS`; a cell that comes back null and still listed is restored exactly. A non-null value in a
+    listed cell, or a listed entry that disappears, fails the change, naming the column and its kind; the SDK's
+    `walle.batch.clear_special(frame, column)` is the only way to take such a cell over: it sets the entry's value
+    to `cleared` (so walle can tell it from a lost entry), after which the cell is the function's, a null there
+    being SQL NULL (R29). Known limit: walle cannot trace Polars lineage, so a new column computed from a special cell is
+    null. Inside an array a special cannot be listed: such a change fails in both modes ("... in an array, which a
+    batch frame cannot carry; use a per-change function").
+  - Frame dtypes (R28, coordinator): walle never infers a frame dtype from data. Each table column's dtype comes
+    from its schema entry alone (`stubs::FrameType`), the same for every batch, so a row gets the same frame, outcome
+    and delivered bytes whatever its batch-mates hold: bool Boolean; int Int64; float Float64; text and every type
+    walle delivers as text String; bytes Binary; a numeric whose typmod (`Column.source["typmod"]`) fixes a
+    precision of at most 38 `Decimal(38, typmod scale)` (a value that does not fit it fails its change); an
+    unconstrained or wider numeric String holding the exact decimal text; json String holding the JSON text (a
+    top-level JSON null is the text `null`); uuid String (hyphenated lowercase); timestamp `Datetime(us)`;
+    timestamptz `Datetime(us, UTC)`; date Date; time `Time` (24:00 is a special, R24); timetz
+    `Struct{time: Time, offset_secs: Int32}`; an array a one-dimensional `List` of its element's dtype (a
+    multi-dimensional value fails its change). A column with no type (computed, positional `unknown`, a built-in's
+    `array` or `null`) is a FIXED String holding the payload v1 typed value's JSON (`{"t":..,"v":..}`), decoded back
+    exactly (serde_json's `float_roundtrip`, enabled only by walle-python's `runtime` feature, so a float the function writes
+    there is read back bit for bit; a NaN's payload bits are canonicalised, its wire form being the string `NaN`).
+    Returned rows are checked against these expectations only. A returned JSON, wire or decimal cell equal
+    to the input's keeps the input's exact value. The load-time dry run checks the returned layout against them
+    (meta columns, table column dtypes, new column dtypes, key columns), so such mistakes fail at load. The stubs
+    record each table's frame types in `__walle_frames__` (`<Name>` to column to `int`, `decimal:2`,
+    `decimal_text`, `list:text`, `wire`, ...; the harness raises on a name it does not know); `walle.testing` builds its frames from `Batch[T]` by them, so local
+    tests match production; for a hand-written TypedDict it uses the annotations that name one frame type (`int`,
+    `float`, `bool`, `str`, `bytes`, `UUID`, `date`, `Decimal` as exact text, `Json`, `list[...]`) and the wire
+    fallback otherwise (`datetime` and `time` do not say whether they have a time zone), and its column set is the
+    annotation's plus the rows' (walle's is the schema's). The harness cannot tell a
+    JSON array from a Postgres array in the wire fallback (a Python list is an array). `walle.testing.run(fn,
+    changes, specials="reject" | "allow")` mirrors the setting; under `reject` it raises walle's message. A delete
+    passes through untouched, so a value its frame cannot hold is just a null cell there, never a failure.
+  - `values`: `from_wire(typed_value)` maps a payload v1 `{"t", "v"}` value to its Python value (P13). A malformed
+    value (wrong type, missing `v`, bad base64, uuid or decimal, out of range) raises `ValueError` naming the tag; a
+    decimal parse error is "invalid decimal" and an out-of-range one "out of range". `time` and `time_tz` at
+    24:00:00 (`micros == 86_400_000_000`) are `END_OF_DAY` and `EndOfDay(offset)` (R22) and never wrap to 00:00;
+    other values outside `[0, 86_400_000_000)` raise "out of range". Floats are always `float`.
+    The reverse mapping is the Rust side's. `time_tz`'s `micros` is read as the wall-clock time in its own offset.
+  - `testing`: `load_changes(path)` reads payload v1 JSON Lines (`insert`, `read`, `update`, `delete`; other ops
+    raise `ValueError`); every per-line error names its line. `changed` is non-null only for a partial update, as
+    the Postgres source writes it, so an update's columns that `changed` leaves out are `walle.UNCHANGED` in `after`; a full
+    image keeps its real nulls. `enriched` is ignored. `run(fn, changes, *, table=None)` returns `list[Out]` and
+    fails closed: a per-change function is called for the changes whose class its parameter's type names, resolved
+    through PEP 695 aliases, generic aliases and unions; a member that is not one of the four classes (`None`, an
+    unresolvable alias, another type) raises `TypeError` ("not a change class"), mirroring the loader's contract
+    error. Undefined names inside a class's type arguments (a table type not generated yet) are tolerated. Without
+    `table`, `run` does no table selection; with it, only that table's changes reach the function. A batch
+    function's parameter must be a `Batch[...]` (else `TypeError`); it is called once with every selected change as
+    one `Batch`, and rows come back as `Out`s ordered stably by `_walle_row`, a delete passed through as a delete.
+
+- **P13 (16c). The value mapping**, Rust `Value` to Python and back:
+
+  | walle `Value` | Python |
+  |---|---|
+  | Null | None |
+  | Bool | bool |
+  | Int | int |
+  | Float | float |
+  | Decimal | `decimal.Decimal` |
+  | Text | str |
+  | Bytes | bytes |
+  | Json | dict, list, str, int, float, bool or None (from JSON); a top-level JSON `null` is `walle.JSON_NULL` (R16) |
+  | Timestamp | naive `datetime`; ±infinity is `walle.INFINITY`/`NEG_INFINITY` (R23) |
+  | TimestampTz | aware UTC `datetime`; ±infinity as Timestamp (R23) |
+  | Date | `date`; ±infinity as Timestamp (R23) |
+  | Time | `time`; 24:00:00 is `walle.END_OF_DAY` (R22) |
+  | TimeTz | aware `time`; 24:00:00 is `walle.EndOfDay(offset)` (R22) |
+  | Uuid | `uuid.UUID` |
+  | Array | list |
+
+  ±infinity timestamps and dates are `walle.INFINITY` and `walle.NEG_INFINITY` (the members `POSITIVE` and
+  `NEGATIVE` of the enum `walle.Infinity`, whose `__bool__` raises) and map back exactly (16c, owner-accepted correction, R23; it replaces the
+  `datetime.max`/`min` mapping, which turned the valid values 9999-12-31, 9999-12-31 23:59:59.999999 and
+  0001-01-01 into infinity). `datetime.max`/`min` and `date.max`/`min` are ordinary values. The stubs type timestamp
+  columns `datetime | Infinity` and date columns `date | Infinity`; the runtime accepts an infinity only in date
+  and timestamp(tz) columns (and an untyped column whose input held a date or timestamp). Float NaN and ±infinity
+  round-trip bit for bit. `EndOfDay`'s offset, like any timetz offset, must be within Postgres' ±15:59:59. A Python value of an unsupported type in an output fails the change at stage
+  `python`: "cannot deliver <type> in column <name>". Unchanged TOAST columns are present in the dict with the value
+  `walle.UNCHANGED`, never `None` (P5, R9): the conversion rebuilds them from `changed_cols`, and an output value of
+  `UNCHANGED` is delivered as unchanged.
+  (16c Task 5) Outputs are checked at runtime before delivery (R14), against the column's type: a column of a type
+  walle has no kind for (an enum, a domain, citext, hstore, the reg* types, int2vector) arrives as text, so it
+  takes a `str` (a list of `str` for its array, R17), and the stubs type it `str` (`list[str | None]`) to match
+  (R20). A column new in the output takes any supported value, a list there a flat array of one type. An input
+  column with no type to check (`computed`, or `unknown` in the worker's positional fallback schema) takes any
+  supported value by its Python type; a dict or list there is JSON (as CEL's computed lists and maps are),
+  unless the input held an array in that column (a positional Postgres array), when a list is an array again. `int2`, `int4` and `oid` columns check their
+  range, a `Decimal` must fit Postgres numeric (131072 digits before the point, 16383 after). In an output,
+  `JSON_NULL` in a json column is `Json(null)`, and `None` is SQL NULL (nullable columns only). An output's
+  `route` may set only the sink's route fields, a text field to a `str` and a map field to a `dict[str, str]`
+  (R18).
+- **P14 (16c). The `Out` contract.** A per-change function returns `list[walle.Out]`.
+  `Out.of(change, *, after=None, route=None, key=None)` copies the input. `after`, given, replaces the row: a dict
+  whose keys become the delivered columns, in insertion order. `route` sets route fields, and an explicit `route`
+  wins over the pipeline's `route` expression for that field (T5). `key` sets the Kafka record key: re-keying, with
+  the T3 WARN at load for any function that may set it (a ty-visible use of `key=`). Returning `[]` filters the
+  change (reason `python`); several outputs are a fan-out with 16a's unit semantics unchanged (T1, T2, T6). An
+  exception fails that change under `on_transform_error`, stage `python`, message
+  `<function>: <ExceptionType>: <message>`; the traceback goes to the WARN log, never to `last_error` (P7).
+- **P15 (16c). Arrow via `pyo3-arrow`.** The batch API converts the batch's rows to one Arrow `RecordBatch` per table
+  (`arrow-array`/`arrow-schema` 60, Apache-2.0), wraps it in `pyo3_arrow::PyTable` (0.21, for pyo3 0.30), which is a
+  Python object with `__arrow_c_stream__`, and builds the frame with `polars.DataFrame(table).lazy()`. The result
+  comes back through `LazyFrame.collect()`, `DataFrame.__arrow_c_stream__()` and
+  `PyTable::from_arrow_pycapsule`. Neither pyarrow nor arro3 is needed at runtime (the harness runs this way with
+  only polars installed). Beside the table's columns the frame has `_walle_row: UInt32` (P4a), `_walle_op: Utf8`,
+  `_walle_unchanged: List<Utf8>` (P5) and `_walle_special: List<Struct{column, value}>` (R24); the per-type layout
+  and the specials are P12's (Task 7). Arrow side: Time is `Time64(ns)`, Datetime `Timestamp(µs[, "UTC"])`, Date
+  `Date32`, a typmod'd numeric `Decimal128(38, s)` (R28). Polars exports the Null dtype with a buffer arrow-rs refuses, so before the
+  frame crosses back walle casts Null (at any depth) to Boolean and treats those columns as all-null. Reading a frame back must accept the layouts Polars exports, which differ from the ones
+  sent: polars 2.2 returned text (and `_walle_op`) as Utf8View and `_walle_unchanged` as `LargeList<Utf8View>`;
+  Int64, Decimal128(38, 2), Timestamp(µs, "UTC") and UInt32 came back as sent.
+- **P16 (16c). The image.** `walle:<ver>-python` comes from a new `python` Dockerfile target: built with
+  `--features python` against Wolfi `python-3.15-dev` (`PYO3_PYTHON=/usr/bin/python3.15`), run on Wolfi
+  `python-3.15-base` with a venv at `/opt/walle/venv` holding `polars==2.2.*` and the repo's `walle-sdk`
+  (`WALLE_PYTHON_VENV=/opt/walle/venv`), as user 65532. Its size gate is set in Task 9 at the measured size plus 15%
+  and recorded here; the default image is unchanged and keeps its 120 MB gate.
+  (16c Task 9) Measured 463.8 MB (`docker image inspect` `.Size`, linux/arm64, Docker Desktop 29.9) on Wolfi base
+  plus `python-3.15-base` (62 MB layer), the venv (172 MB layer, 152 MB of it Polars' runtime) and the binary
+  (88 MB with the interpreter bindings and ty): the gate is 535 MB (`just docker-python-smoke`, docker.yml). The
+  image also sets `PYTHONNOUSERSITE=1` and `PYTHONSAFEPATH=1`, and its build fails if a `sitecustomize` or
+  `usercustomize` module is in the venv or the standard library. The default image measured 99.26 MB at Task 9's
+  HEAD (99.25 MB at 2ac5433), under its 120 MB gate.
+  Toolchain check (2026-12-14): on macOS, pyo3 0.30.1 builds and links against uv's 3.15.2
+  (`PYO3_PYTHON=$(uv python find 3.15)`; the binary links that install's `libpython3.15.dylib`, and no
+  `PYTHONHOME` is needed). In a `cgr.dev/chainguard/wolfi-base` container (aarch64), `apk add python-3.15-dev rust
+  build-base` gave Python 3.15.3 (`python-3.15-dev-3.15.3_git20261211-r0`) with `/usr/bin/python3.15-config` and
+  `/usr/lib/libpython3.15.so.1.0`, and Rust 1.100.1. A pyo3 0.30.1 hello-world built there, ran, imported
+  `decimal`, and still ran after the dev packages were removed and only `python-3.15-base` was left.
+
+#### Plan 16c measurements (16c)
+
+Measured locally on 2026-12-14 for the design, never a claim for the docs. Machine: Apple M2 Pro (10 cores, 32 GB),
+macOS 15.7.2, Rust 1.100.0, release build, Python 3.15.2 from uv, polars 2.2.0. Harness:
+`crates/python/examples/bench.rs` (its doc comment has the command). Payload: a 12-column `public.orders` insert
+(two int8, four text with one nullable, two numeric, two timestamptz, two jsonb of about 150 and 120 bytes). The
+per-change function copies `after` and adds `total_cents`; the batch function adds the same column with one Polars
+expression. The Python side stands in for the SDK with frozen slotted dataclasses. Each line is 300 timed runs after
+20 warm-up; the contention lines are 8 × 38 calls (one call is a batch of 100, through `spawn_blocking`, each
+sample is its wall time including the wait for the lock); the import lines are 200 fresh processes.
+
+| case | batch | median | p99 | median per change |
+|---|---|---|---|---|
+| rows to Arrow | 1 | 7.2 µs | 11.3 µs | 7.2 µs |
+| Arrow to rows | 1 | 0.7 µs | 0.8 µs | 0.7 µs |
+| per-change call (dicts both ways) | 1 | 6.3 µs | 8.3 µs | 6.3 µs |
+| batch call (LazyFrame, one expression) | 1 | 157.7 µs | 220.1 µs | 157.7 µs |
+| rows to Arrow | 100 | 64.3 µs | 92.3 µs | 0.6 µs |
+| Arrow to rows | 100 | 59.8 µs | 77.2 µs | 0.6 µs |
+| per-change call (dicts both ways) | 100 | 605.7 µs | 686.0 µs | 6.1 µs |
+| batch call (LazyFrame, one expression) | 100 | 531.0 µs | 734.3 µs | 5.3 µs |
+| rows to Arrow | 500 | 315.2 µs | 445.4 µs | 0.6 µs |
+| Arrow to rows | 500 | 264.1 µs | 311.4 µs | 0.5 µs |
+| per-change call (dicts both ways) | 500 | 3.13 ms | 3.58 ms | 6.3 µs |
+| batch call (LazyFrame, one expression) | 500 | 974.4 µs | 1.16 ms | 1.9 µs |
+| per-change call, 1 task | 100 | 604.8 µs | 659.5 µs | 6.0 µs |
+| per-change call, 8 tasks at once | 100 | 4.88 ms | 5.28 ms | 48.8 µs |
+| batch call, 1 task | 100 | 487.6 µs | 619.5 µs | 4.9 µs |
+| batch call, 8 tasks at once | 100 | 2.38 ms | 3.81 ms | 23.8 µs |
+| import polars (fresh interpreter) | — | 438.28 ms | 508.79 ms | — |
+| import the user module (after polars) | — | 897.0 µs | 1.13 ms | — |
+
+The batch call includes both Arrow conversions. A second run, taken while unrelated processes kept the machine's
+load average near 10, gave medians up to 4× and p99s up to 20× higher; the table is the quiet run.
+
+What the design takes from it:
+- Rows to Arrow and back cost about 0.6 µs per change each way at 100 and 500 rows. B2 stands: a columnar engine for
+  the built-ins would add about 1.2 µs per change of conversion alone.
+- A per-change call costs about 6 µs per change whatever the batch size, almost all of it the dict conversion both
+  ways. The batch call has a fixed cost of about 150 µs, is on par with the per-change API at 100 rows, and costs
+  about a third of it per change at 500.
+- With 8 tasks calling at once, per-change calls take turns on the interpreter lock: each call waits for the others
+  (about 8× its wall time), so the process still completes about one call per 0.6 ms. Batch calls overlap partly
+  (about 4.9× the wall time, so about 1.6× the throughput of one task), as Polars releases the lock while it runs.
+  This is P1's GIL limit, and why P2's process pool exists.
+- `import polars` is about 0.44 s, once per process at load (P11); a user module after it, about 1 ms.
 
 ### Developer loop (plan 16d)
 
@@ -236,6 +588,10 @@ the whole pipeline down when only one function or table is affected.
 - **K2 (owner). CI changes for this work are approved** (MSRV, the Python image and its size check, the PyPI release
   step). deny.toml and about.toml additions for the ty and PyO3 dependency trees go to the owner in plan 16c's
   report before they are committed.
+- **R33 (owner, 16c Task 9).** The `-python` image's 535 MB size gate (463.8 MB measured plus 15%, P16) is
+  approved. PyPI keeps a human gate: release.yml's `pypi` job, the only job that publishes to PyPI, runs in the
+  GitHub `pypi` environment, and the owner sets required reviewers on that environment, so every upload waits
+  for the owner's approval there.
 
 ## Plans
 
@@ -314,3 +670,93 @@ Deferred minors that remain:
 
 - Pool recovery after a database restart can fail up to `max_connections - 1` lookups (retryable). TLS error text may include the server hostname (as for the source).
 - The `enrich: enrich <name>: ...` repetition in a dead change's `last_error` (the constraint's message under the stage prefix).
+
+## Plan 16c execution record
+
+Controller rulings made while executing plan 16c (2026-12-14), as numbered in its ledger; R2, R4, R10, R11 and the
+owner's acceptance of R23 are the owner's:
+
+- **R1.** The stub generator (`walle types generate`) builds in the default feature set without pyo3; `just ci`
+  checks that walle's dependency graph (default features and none) has no pyo3 and no ty crate.
+- **R2 (owner).** A timeout abandons the call and never uses its result; the changes fail retryably; a pipeline at
+  `python.max_stuck_calls` stuck calls halts degraded until one returns (P7).
+- **R3.** Functions chain in list order; a fan-out stays one unit per original input (P11).
+- **R4, R10 (owner).** Licences: `Apache-2.0 WITH LLVM-exception` and `CC0-1.0` allowed; `colored` (MPL-2.0) and
+  `ruff_unicode_names2` (Unicode-DFS-2016) as crate-scoped exceptions.
+- **R5, R6.** Backfill rows are `Read` changes; a per-change function declares every row op of its tables or sets
+  `undeclared: pass | drop` (fail closed, no default).
+- **R7.** `Insert[A, K]`, `Read[A, K]`, `Update[A, K, B]`, `Delete[K, B]`, filled by the stubs, with no runtime
+  discriminator.
+- **R8, R22, R23 (owner-accepted correction).** Time 24:00 is `walle.END_OF_DAY`/`EndOfDay(offset)`, ±infinity is
+  `walle.INFINITY`/`NEG_INFINITY`; both round-trip exactly (P13).
+- **R9.** Unchanged TOAST columns are present as `walle.UNCHANGED`, never absent or `None`.
+- **R11 (owner).** The embedded ty's binary growth is accepted, in the `-python` image only.
+- **R12.** `indexmap` and `toml_parser` stay at the versions the ty crates need (semver-compatible).
+- **R13, R14.** Suppression comments and `no_type_check` are refused; ty is an early-error aid, and runtime output
+  validation before delivery is the safety boundary.
+- **R15 to R20.** `Out.key` is `str`; `walle.JSON_NULL` is JSON null; types walle does not model are text; route
+  values are validated against the sink's route fields; `before` only when the change has one.
+- **R21.** Identity round-trip property tests, per change and per batch.
+- **R24 to R26, R29 (R26 owner).** Batch "specials" (±infinity, NaN, 24:00): `specials: reject` (default) fails such
+  a change before the call; `allow` passes a listed null, restored on return, `clear_special` to take it over.
+- **R27.** Batch functions must be row-independent; a raising batch is bisected, at most 64 calls per failure.
+- **R28.** Frame dtypes come from the schema alone, never from data.
+- **R30, R31.** Types are per source (`walle_types.<source>`); table-vs-table name collisions are refused; generated
+  modules alias their own names, and the keywords `None`, `True`, `False` get a trailing `_`.
+- **R34.** Python retries make progress: depth-first bisection, the `exactly_once` cut at the first unresolved
+  change, and a Python batch that halves after each whole-batch timeout, down to one change (P7).
+- **Final review (I2).** The types a function is checked against at load, its batch dry run and its runtime type
+  hints are derived through the pipeline's `columns` rules (rename, exclude, cast, mask, compute), with the same
+  projection the worker applies before step 5 (T5), so a function is typed against the change as it receives it.
+  Re-checks still key on the source's schema version.
+- **Final review (M1).** A function that changes a key column's value in `after` re-keys the change; it is
+  documented next to the `key=` WARN, not detected.
+- **Final review (M5).** The config digest members compare includes a SHA-256 of each function file's contents.
+
+Task 9 calls:
+
+- `walle check` loads the functions as `walle run` does. Without `--connect` only the tables `tables.include` names
+  exactly are known, without a schema, so the functions load unchecked (a warning); with it the tables come from the
+  schema registry and the source's catalog. A catalog-only table is typed from the catalog as version 0, so the
+  first registered version supersedes it (P6).
+- `walle run` loads every pipeline's functions one at a time on a blocking thread, after the system DB is open and
+  before the cluster, readers and workers start; any load error fails the start.
+- The worker's `route_fields`, `python` and `python_max_stuck_calls` are set only in a `python` build, so the
+  default build's run path is unchanged.
+- A function whose body passes `key=` to the SDK's `Out` or `Out.of` gets the T3 re-keying WARN at load and in
+  `walle check` (`check::sets_record_key`, on the ruff AST of the named function only).
+- The default release binary at Task 9's HEAD and at 2ac5433 (both without `python`, built by the Dockerfile on
+  linux/arm64) are the same file size, 57,629,312 bytes, but not byte-identical: the new config and describe code
+  shift codegen (`.text` −33,408 bytes, other sections +3,224; allocated sections −30,184 bytes in all).
+
+Deferred minors that remain:
+
+- `just licenses` (default features) still warns "config found for a crate not present in the graph" for the two
+  crate-scoped exceptions (R10): those crates are only in the `python` graph. The `-python` image's licence page,
+  built with `--features python`, does not warn. Silencing it needs an about.toml change (owner).
+- Polars and the SDK's own licences are not in the image's licence page (it lists Rust crates and the UI's
+  JavaScript).
+- The `-python` image keeps wolfi-base's busybox shell (apk is removed), unlike the default distroless image.
+- `.github/dependabot.yml` tracks only Docker digests and GitHub Actions, so nothing keeps
+  `python/walle-sdk/uv.lock` or `build-constraints.txt` fresh; both are regenerated by hand.
+
+Task 9 fix round 1:
+
+- **R32 (coordinator).** The `-python` image has the default image's supply-chain treatment: the same grype gate
+  in docker.yml, edge.yml and release.yml (in release.yml before the push), provenance and SBOM attestations and a
+  cosign signature in release.yml's `sign` and edge.yml's `sign-python`, an `:edge-python` / `:sha-<7>-python`
+  build in edge.yml, and Wolfi package revisions pinned in the Dockerfile.
+- The `pypi` job runs last (after every artifact job, `sign` and the draft `release`), only for a release tag
+  push. The SDK's version check (`scripts/sdk-version-check.sh`) runs in release.yml's `version` job and in
+  `just sdk-check`.
+- The image's venv installs the SDK's dependencies from `uv.lock` with `--require-hashes`; the final stage
+  refuses `sitecustomize`, `usercustomize` and any `.pth` file and removes apk.
+- The start-time catalog read is bounded (10 s per source); past it walle WARNs and types from the registry.
+
+Task 9 fix round 2:
+
+- The SDK's build backend is pinned: `[build-system] requires = ["hatchling==1.33.0"]`, and
+  `python/walle-sdk/build-constraints.txt` (hatchling and its dependencies, with hashes, from `uv pip compile
+  --generate-hashes`) is passed as `--build-constraints ... --require-hashes` to `uv build` in the Dockerfile
+  (the image installs the built wheel) and in release.yml's `pypi` job. A wrong hash fails the build (checked).
+- `check::sets_record_key` also follows `from walle import Out as <alias>`.

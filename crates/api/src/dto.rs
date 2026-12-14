@@ -144,6 +144,11 @@ pub struct PipelineStatus {
     pub state: PipelineState,
     /// Every non-stale instance's worker of this pipeline.
     pub workers: Vec<ComponentState>,
+    /// Why the pipeline works degraded while its workers stay ready, over every worker, each
+    /// reason once: a Python function stuck past its timeout, loaded unchecked (no schema yet)
+    /// or failing its type check after a schema change (with ty's first diagnostic). Empty
+    /// otherwise.
+    pub degraded_reasons: Vec<String>,
     pub lag: LogLag,
     /// The pipeline's backlog in the log against its limits (D12).
     pub backlog: BacklogView,
@@ -282,7 +287,7 @@ pub enum PipelineState {
     /// Paused by an operator, and every worker reports it paused. Until every worker has
     /// observed a requested pause, the state stays `running` or `degraded`.
     Paused,
-    /// A worker is not ready.
+    /// A worker is not ready, or works degraded (`degraded_reasons`).
     Degraded,
     /// No non-stale instance runs a worker.
     Stopped,
@@ -295,6 +300,8 @@ pub struct ComponentState {
     pub instance: Uuid,
     pub hostname: String,
     pub ready: bool,
+    /// Why it works degraded while it stays ready; empty when it does not.
+    pub degraded: Vec<String>,
 }
 
 /// Changes in the log the pipeline has not committed yet (D15), cached for 2 s.

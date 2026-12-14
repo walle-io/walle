@@ -1,15 +1,27 @@
 # Licenses accepted for third-party crates in the walle binary. `cargo about generate` fails on
 # any crate whose license is not covered, which is the gate.
-# deny.toml ([licenses] allow) MUST keep exactly this allow-list; keep the two files in sync.
+# deny.toml ([licenses] allow) MUST keep exactly this allow-list; keep the two files in sync. The
+# per-crate entries below match deny.toml's [licenses] exceptions.
 accepted = [
     "Apache-2.0",
+    # target-lexicon (a build dependency of pyo3); owner ruling R4, plan 16c
+    "Apache-2.0 WITH LLVM-exception",
     # xxhash-rust (a non-optional dependency of redis-rs); owner ruling D1
     "BSL-1.0",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    # tiny-keccak (arrow, through ahash and const-random); owner ruling R4, plan 16c
+    "CC0-1.0",
     "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
     "Unicode-3.0",
     "Zlib",
 ]
+
+# The embedded ty checker (walle-python `check`, the python image); owner ruling R10, plan 16c.
+[colored]
+accepted = ["MPL-2.0"]
+
+[ruff_unicode_names2]
+accepted = ["Unicode-DFS-2016"]

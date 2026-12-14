@@ -135,6 +135,10 @@ pub struct PipelineDescription {
     /// there are none, so the config digest of a pipeline without any does not change.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub enrich: Vec<EnrichDescription>,
+    /// The Python functions, in order. Left out of the JSON when there are none, so the config
+    /// digest of a pipeline without any does not change.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<FunctionDescription>,
     /// One line.
     pub on_failure: String,
     /// The effective backlog limits, one line; an inherited value is marked `(default)`.
@@ -161,6 +165,19 @@ pub struct EnrichDescription {
     /// A humantime duration.
     pub timeout: String,
     pub max_connections: u32,
+}
+
+/// One Python function of a pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FunctionDescription {
+    /// `path:function`.
+    pub function: String,
+    /// A humantime duration.
+    pub timeout: String,
+    /// `pass` or `drop`; `None` when the function must declare every row op of its tables.
+    pub undeclared: Option<String>,
+    /// `reject` or `allow` (batch functions only).
+    pub specials: String,
 }
 
 impl EnrichDescription {

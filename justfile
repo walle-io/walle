@@ -22,7 +22,40 @@ test:
 it:
     cargo test --workspace -- --ignored
 
-ci: fmt clippy test
+ci: fmt no-python-graph clippy test
+
+# The default build has no Python: neither pyo3 nor the ty crates are in walle's dependency graph,
+# with default features or without any (plan 16c; the `python` feature adds them).
+no-python-graph:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for features in "" --no-default-features; do
+        n=$(cargo tree -p walle -e normal $features --locked | { grep -cE '^[^a-z]*(pyo3|ty_python_semantic|ruff_db) ' || true; })
+        if [ "$n" != 0 ]; then
+            echo "walle's graph ($features) has $n pyo3/ty entries; they belong behind the python feature" >&2
+            exit 1
+        fi
+    done
+
+# The Python SDK's version (the workspace's, in PEP 440 form), tests and type check (needs uv;
+# Python 3.15 is `uv python install 3.15`). The tests include ty over the golden `walle types
+# generate` module (crates/python/tests/golden), which `cargo test -p walle-python stubs` keeps
+# equal to the generator's output.
+sdk-check:
+    scripts/sdk-version-check.sh
+    cd python/walle-sdk && uv run --python 3.15 pytest && uv run ty check
+
+# walle-python with its Python-side features and the walle binary with `python` (needs uv; Python
+# 3.15 is `uv python install 3.15`): clippy, then the tests, including the embedded ty checker's
+# (`check`) against the SDK's sources and its uv environment (which has Polars), the embedded
+# interpreter's (`runtime`) against that environment, and the binary's config, check, describe
+# and load wiring. `just ci` stays Python-free.
+ci-python:
+    cd python/walle-sdk && uv sync --python 3.15 --locked
+    PYO3_PYTHON=$(uv python find 3.15) cargo clippy -p walle-python --all-targets --features check,bench,runtime -- -D warnings
+    PYO3_PYTHON=$(uv python find 3.15) cargo clippy -p walle --all-targets --features python -- -D warnings
+    PYO3_PYTHON=$(uv python find 3.15) cargo test -p walle-python --features check,runtime
+    PYO3_PYTHON=$(uv python find 3.15) cargo test -p walle --features python
 
 # Builds walle at `rev` (release, default features) in a temporary detached git worktree under
 # target/old-bin/<rev>, removed afterwards, and prints the binary's path (the binary stays cached
@@ -82,6 +115,19 @@ docker-smoke:
     rm -rf target/tarball
     docker buildx build --target tarball --output type=local,dest=target/tarball .
     docker run --rm -v $PWD/target/tarball:/t:ro debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e /t/walle --version
+
+# Build the walle:<version>-python image (Python functions, plan 16c) for the host architecture.
+docker-python:
+    docker buildx build --load --target python -t walle:dev-python .
+
+# Checks the image from `just docker-python`: runs as 65532, `walle check` loads the example's
+# function (examples/walle-python.yaml; unchecked offline, so the annotation pass and the import),
+# and the image is under 535 MB (463.8 MB measured on linux/arm64, plan 16c, plus 15%: Polars is
+# about 165 MB of it; the gate catches accidental bloat).
+docker-python-smoke:
+    docker run --rm walle:dev-python --version
+    docker run --rm -v $PWD/examples:/etc/walle:ro walle:dev-python check --config /etc/walle/walle-python.yaml
+    docker image inspect walle:dev-python --format '{{ "{{.Config.User}} {{.Size}}" }}' | awk '$1 == "65532" && $2 < 535000000 { ok = 1; print } END { exit !ok }'
 
 # Fails on fixable High or Critical vulnerabilities in the image.
 docker-scan:

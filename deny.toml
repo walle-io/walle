@@ -8,10 +8,14 @@ all-features = true
 # Exactly the accepted list in about.toml; keep the two files in sync.
 allow = [
     "Apache-2.0",
+    # target-lexicon (a build dependency of pyo3); owner ruling R4, plan 16c
+    "Apache-2.0 WITH LLVM-exception",
     # xxhash-rust (a non-optional dependency of redis-rs); owner ruling D1
     "BSL-1.0",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    # tiny-keccak (arrow, through ahash and const-random); owner ruling R4, plan 16c
+    "CC0-1.0",
     "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
@@ -19,6 +23,14 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.93
+# Crate-scoped, so the allow-list above stays as it is (owner ruling R10, plan 16c Task 4). Both
+# come with the embedded ty checker (walle-python `check`); about.toml accepts the same per crate.
+exceptions = [
+    # colored, through ty_site_packages
+    { allow = ["MPL-2.0"], crate = "colored" },
+    # ruff_unicode_names2, through ruff_python_parser
+    { allow = ["Unicode-DFS-2016"], crate = "ruff_unicode_names2" },
+]
 
 [advisories]
 yanked = "deny"

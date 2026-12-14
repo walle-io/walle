@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "walle-sdk"
+version = "0.0.1"
+description = "SDK for in-process Python functions in walle, the Postgres CDC tool"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.15"
+dependencies = ["polars>=2.2,<3"]
+classifiers = [
+    "Programming Language :: Python :: 3.15",
+    "Typing :: Typed",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "ty>=1.0,<2"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/walle"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ty.environment]
+python-version = "3.15"

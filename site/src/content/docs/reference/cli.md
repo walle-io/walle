@@ -18,6 +18,7 @@ Commands:
   dlq          Inspect and act on parked and dead changes
   log          Show what the internal log holds, or forget a removed pipeline's consumer group
   schemas      Act on a source's registered table schema history
+  types        Generate the Python types module of a pipeline's tables, for its functions
   backfill     Copy tables of a source to its pipelines, and watch or cancel those copies
   cluster      Show the cluster of walle processes on this system DB: modes, members, leases
   health       Probe the admin listener's `/readyz` (or `/livez`) and exit 0 or 1; for images without curl
@@ -536,6 +537,96 @@ Options:
 
       --table <TABLE>
           The table as `<namespace>.<table>`, e.g. `public.items`
+
+      --log <LOG>
+          Log filter (tracing EnvFilter syntax)
+          
+          [env: WALLE_LOG]
+          [default: info]
+
+      --log-format <LOG_FORMAT>
+          Log line format on stdout (stderr for operator commands)
+
+          Possible values:
+          - text: Human-readable lines
+          - json: One JSON object per line
+          
+          [env: WALLE_LOG_FORMAT]
+          [default: text]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `walle types`
+
+Generate the Python types module of a pipeline's tables, for its functions
+
+```text
+Generate the Python types module of a pipeline's tables, for its functions
+
+Usage: walle types [OPTIONS] <COMMAND>
+
+Commands:
+  generate  Print the Python types module (`walle_types.<source>`) of a pipeline's source
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --config <CONFIG>
+          Path to the YAML config file
+          
+          [env: WALLE_CONFIG]
+          [default: walle.yaml]
+
+      --log <LOG>
+          Log filter (tracing EnvFilter syntax)
+          
+          [env: WALLE_LOG]
+          [default: info]
+
+      --log-format <LOG_FORMAT>
+          Log line format on stdout (stderr for operator commands)
+
+          Possible values:
+          - text: Human-readable lines
+          - json: One JSON object per line
+          
+          [env: WALLE_LOG_FORMAT]
+          [default: text]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `walle types generate`
+
+Print the Python types module (`walle_types.<source>`) of a pipeline's source.
+
+It covers the tables every pipeline on that source selects, so one module serves them all. Per table a row, key and update TypedDict and a `<Name>Change` alias. Each source has its own module: a function imports its pipeline's source's types (`from walle_types.<source> import ...`, the source id with every character other than a letter, digit or `_` as `_`). Columns come from the schema registry's latest version, else from the source's catalog; the replica identity from the catalog (read-only). Two tables that take one Python name are an error.
+
+Each table is typed as a function receives its changes: after the `columns` rules of the pipelines that select it (renamed, excluded, cast and computed columns). A table the given pipeline selects takes that pipeline's rules. Another pipeline's table that two pipelines shape differently is an error naming both: generate with `--pipeline` set to the one whose functions you are writing.
+
+```text
+Print the Python types module (`walle_types.<source>`) of a pipeline's source.
+
+It covers the tables every pipeline on that source selects, so one module serves them all. Per table a row, key and update TypedDict and a `<Name>Change` alias. Each source has its own module: a function imports its pipeline's source's types (`from walle_types.<source> import ...`, the source id with every character other than a letter, digit or `_` as `_`). Columns come from the schema registry's latest version, else from the source's catalog; the replica identity from the catalog (read-only). Two tables that take one Python name are an error.
+
+Each table is typed as a function receives its changes: after the `columns` rules of the pipelines that select it (renamed, excluded, cast and computed columns). A table the given pipeline selects takes that pipeline's rules. Another pipeline's table that two pipelines shape differently is an error naming both: generate with `--pipeline` set to the one whose functions you are writing.
+
+Usage: walle types generate [OPTIONS] --pipeline <PIPELINE>
+
+Options:
+      --pipeline <PIPELINE>
+          Id of a pipeline (as in the config); its source's module is generated
+
+      --config <CONFIG>
+          Path to the YAML config file
+          
+          [env: WALLE_CONFIG]
+          [default: walle.yaml]
+
+      --out <OUT>
+          Write the module into this directory instead of stdout, as `<out>/walle_types/<source>.py` (with the package's `__init__.py`)
 
       --log <LOG>
           Log filter (tracing EnvFilter syntax)

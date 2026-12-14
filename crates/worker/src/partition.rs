@@ -36,6 +36,22 @@
 //! ([`Interrupt::Retry`]): nothing is parked, written or committed, *K* stays, and the tick is
 //! redone after the backoff a sink transaction retry waits (E5). Without enrichments none of this runs.
 //!
+//! **Python** (T5 step 5, P7). With Python functions, [`PartitionWorker::python`] splits the
+//! rest of the transform: the built-ins of every change, then the functions over the batch's
+//! outputs in one blocking job ([`crate::python`]), then the route of each output. A function's
+//! exception fails its change at stage `python` (under `on_transform_error`, as any transform
+//! error); returning nothing filters it (reason `python`). A call past its timeout is abandoned
+//! and never used (R2): its change is a retryable failure like a failed enrichment lookup
+//! ([`Plan::Unsent`]), and the rest of the batch waits for the next tick (the plans cover only
+//! the batch up to that change, and the offset moves only past them). R34: under `exactly_once`
+//! a retryable Python failure (an abandoned call, a bisection out of budget) cuts the plans
+//! before its change, so the changes before it are written and the next write starts at it
+//! ([`Interrupt::Retry`] when nothing is before it). A whole-batch timeout of more than one
+//! input charges none of them and halves the partition's Python batch for the next attempt.
+//! While the pipeline's stuck calls are at their cap, a tick stops at the Python step
+//! ([`Interrupt::Halted`]) and waits for one to return. Without functions none of this runs: no
+//! blocking job, no extra copy.
+//!
 //! **Retention** (D5, D9). A partition starts where [`LogStore::join`] puts it: the committed
 //! offset, or the log start for a group that has none. A log read at `x` that is `Truncated`
 //! reads the group's floor `f`: above `x`, the partition records `skipped [x, f)` with the
@@ -105,10 +121,11 @@ use walle_core::sink::{
 use walle_core::{Change, EnrichError, EnrichErrorKind};
 use walle_telemetry::trace::deliver_span;
 use walle_transform::{
-    FilterReason, OnTransformError, Outputs, Runner, Stage, TransformError, Verdict,
+    Built, FilterReason, OnTransformError, Outputs, Runner, Stage, TransformError, Verdict,
 };
 
 use crate::policy::{Clock, Discard, INFRA_RETRY, Jitter, backoff, micros};
+use crate::python::{self, Chained, Stuck};
 use crate::recorder::{Outcome, Reason, Recorder};
 use crate::schemas::SchemaCache;
 use crate::{SinkHandle, StartGate, WorkerConfig, WorkerError};
@@ -162,10 +179,16 @@ enum Step {
 enum Interrupt {
     /// A backend error: back off and start the tick over from the committed offset.
     Transient(String),
-    /// Under `exactly_once`, a retryable delivery failure of the whole write found before
-    /// anything was parked, written or committed (an enrichment lookup failed, E5): back off as
-    /// a sink `TxnOutcome::Retry` does ([`INFRA_RETRY`]), then start the tick over from *K*.
+    /// A retryable failure of the whole write found before anything was parked, written or
+    /// committed: back off as a sink `TxnOutcome::Retry` does ([`INFRA_RETRY`]), then start the
+    /// tick over from *K*. Under `exactly_once`: an enrichment lookup failed (E5), or a retryable
+    /// Python failure (an abandoned call, a bisection out of budget) has nothing decided before
+    /// it (R34). Under every guarantee: a whole-batch Python timeout with nothing decided before
+    /// it, retried with half the Python batch (R34).
     Retry(String),
+    /// The pipeline's Python calls are stuck at their cap (R2): nothing was written; wait until
+    /// one returns, then start the tick over.
+    Halted,
     /// Retrying cannot help: stop the run.
     Stop(WorkerError),
 }
@@ -304,6 +327,21 @@ impl Iterator for Stages {
     }
 }
 
+/// The rest of the transform of a batch's staged changes, one decision per change in order (or
+/// fewer: see [`PartitionWorker::python`]): its verdict, or a retryable failure that kept it
+/// from the sink (a lookup it needed failed, or its Python call was abandoned).
+enum Decisions {
+    /// No Python step: each staged change is decided as it is taken, so a cut batch transforms
+    /// nothing past its cut.
+    Lazy(Stages),
+    /// Decided by the Python step, for the whole batch at once: each decision with what its
+    /// input cost each Python function (time, outputs), recorded only when it is taken.
+    Ready(std::vec::IntoIter<(Result<Verdict, SinkError>, PythonStats)>),
+}
+
+/// Per Python function: the time its calls took for one input and the outputs they returned.
+type PythonStats = Vec<(Duration, u64)>;
+
 /// A batch of wanted changes, resolved and transformed: one [`Plan`] per change in log order, and
 /// the changes to send (in log order, a fanned-out change's outputs in its slot, each with the
 /// change's group key and log offset).
@@ -322,6 +360,10 @@ struct Retried {
     changes: Vec<Change>,
     keys: Vec<Bytes>,
     offsets: Vec<Offset>,
+    /// Per plan, what its entry cost each Python function (empty for [`Plan::Hold`], untouched
+    /// this tick). The caller hands the costs of the entries it settles or writes to
+    /// [`PartitionWorker::took`], then records them ([`PartitionWorker::python_recorded`]).
+    stats: Vec<PythonStats>,
 }
 
 /// Per-reason counts of filtered changes, recorded once per batch.
@@ -329,12 +371,13 @@ struct Retried {
 struct FilteredCount([u64; FILTER_REASONS.len()]);
 
 /// Every [`FilterReason`], at its [`FilteredCount::index`].
-const FILTER_REASONS: [FilterReason; 5] = [
+const FILTER_REASONS: [FilterReason; 6] = [
     FilterReason::Table,
     FilterReason::Op,
     FilterReason::Filter,
     FilterReason::DropIf,
     FilterReason::ExplodeEmpty,
+    FilterReason::Python,
 ];
 
 impl FilteredCount {
@@ -346,6 +389,7 @@ impl FilteredCount {
             FilterReason::Filter => 2,
             FilterReason::DropIf => 3,
             FilterReason::ExplodeEmpty => 4,
+            FilterReason::Python => 5,
         }
     }
 
@@ -420,6 +464,19 @@ pub(crate) struct PartitionWorker {
     last_skip_warning: Option<Instant>,
     /// Entries skipped since the last "skipped to the floor" warning.
     unlogged_skips: u64,
+    /// The pipeline's stuck Python calls (shared by its partitions).
+    stuck: Arc<Stuck>,
+    /// `py:<name>` per Python function, the `function` label of its transform metrics.
+    python_labels: Vec<String>,
+    /// The most inputs one Python run takes (R34): the read batch's `max_batch`, halved after
+    /// each whole-batch timeout down to 1, and back to `max_batch` once a run completes.
+    python_batch: usize,
+    /// Per Python function, the time and outputs of the decisions taken since the last
+    /// [`Self::transformed`], which records them.
+    python_taken: PythonStats,
+    /// Under `exactly_once`, the retryable Python failure that cut the last Python step's
+    /// decisions (or made it a retry), R34: the retry path counts it in `walle.retries`.
+    python_cut: Option<SinkError>,
 }
 
 impl Drop for PartitionWorker {
@@ -446,9 +503,17 @@ impl PartitionWorker {
         gate: Arc<StartGate>,
         pause: PauseGate,
         retention: Option<Arc<dyn LogRetention>>,
+        stuck: Arc<Stuck>,
     ) -> Self {
         let blocking = config.failure.exhausted.blocking();
+        let config_max_batch = config.max_batch.max(1);
         let runner = config.transform.runner();
+        let python_labels = config.python.as_ref().map_or_else(Vec::new, |step| {
+            step.functions()
+                .iter()
+                .map(|f| format!("py:{}", f.name))
+                .collect()
+        });
         Self {
             log,
             parking,
@@ -480,6 +545,11 @@ impl PartitionWorker {
             retention,
             last_skip_warning: None,
             unlogged_skips: 0,
+            stuck,
+            python_batch: config_max_batch,
+            python_taken: vec![(Duration::ZERO, 0); python_labels.len()],
+            python_cut: None,
+            python_labels,
         }
     }
 
@@ -525,6 +595,12 @@ impl PartitionWorker {
                     continue;
                 }
                 Err(Interrupt::Stop(e)) => return Err(e),
+                Err(Interrupt::Halted) => {
+                    // Nothing was written; `from` stands. Wait (bounded, so the lease and the
+                    // pause are looked at again) for a stuck call to return.
+                    self.python_halted().await;
+                    continue;
+                }
                 Err(Interrupt::Transient(error)) => {
                     tracing::warn!(partition = self.partition, %error, "transient error, retrying");
                     self.failures = self.failures.saturating_add(1);
@@ -723,7 +799,7 @@ impl PartitionWorker {
         let mut changes: Vec<Change> = due.iter().map(|e| e.change.clone()).collect();
         self.schemas.resolve(&mut changes).await?;
         // R4: parked entries hold the change as read, so the current transform decides now.
-        let (plans, changes, keys, offsets) = if self.config.transform.is_identity() {
+        let (plans, changes, keys, offsets) = if self.transforms_nothing() {
             let keys: Vec<Bytes> = due.iter().map(|e| e.group_key.clone()).collect();
             let offsets: Vec<Offset> = due.iter().map(|e| e.log_offset).collect();
             (None, changes, keys, offsets)
@@ -733,7 +809,13 @@ impl PartitionWorker {
                 changes,
                 keys,
                 offsets,
-            } = self.plan_retry(&runs, changes).await;
+                stats,
+            } = self.plan_retry(&runs, changes).await?;
+            // Every entry with a plan other than Hold is settled or sent this tick.
+            for stats in stats {
+                self.took(stats);
+            }
+            self.python_recorded();
             (Some(plans), changes, keys, offsets)
         };
         let mut outcome = if changes.is_empty() {
@@ -846,46 +928,72 @@ impl PartitionWorker {
     /// and log offsets.
     /// Per run, in order: a `Failed` entry whose pipeline parks it dead stops the run there (its
     /// later entries are [`Plan::Hold`], untouched this tick), so nothing of the key is sent past
-    /// it; so does an entry whose enrichment lookup failed ([`Plan::Unsent`]).
-    async fn plan_retry(&mut self, runs: &[Vec<Parked>], changes: Vec<Change>) -> Retried {
+    /// it; so does an entry whose enrichment lookup failed, or whose Python call was abandoned
+    /// ([`Plan::Unsent`]). After an abandoned call every later entry is [`Plan::Hold`].
+    async fn plan_retry(
+        &mut self,
+        runs: &[Vec<Parked>],
+        changes: Vec<Change>,
+    ) -> Result<Retried, Interrupt> {
         let dead = self.config.transform.on_transform_error() == OnTransformError::Dead;
         let started = Instant::now();
         let mut plans = Vec::with_capacity(changes.len());
-        let mut stages = self.stage(changes, |_| false).await;
+        let first = self
+            .config
+            .python
+            .is_some()
+            .then(|| runs.iter().flatten().map(|e| e.log_offset).min())
+            .flatten();
+        let mut decisions = self.decisions(changes, |_| false, first).await?;
         let (mut send, mut keys, mut offsets) = (Vec::new(), Vec::new(), Vec::new());
+        let mut costs = Vec::with_capacity(plans.capacity());
         for run in runs {
             let mut stopped = false;
             for entry in run {
-                let staged = stages.next().expect("one change per due entry");
-                plans.push(match self.decide(staged) {
+                let (decision, cost) = match self.next_decision(&mut decisions) {
+                    Some((decision, cost)) => (Some(decision), cost),
+                    None => (None, PythonStats::new()),
+                };
+                // An entry held this tick is decided again at the next: its cost is not taken.
+                costs.push(if stopped || decision.is_none() {
+                    PythonStats::new()
+                } else {
+                    cost
+                });
+                plans.push(match decision {
                     _ if stopped => Plan::Hold,
-                    Ok(Verdict::Filtered(reason)) => Plan::Filtered(reason),
-                    Ok(Verdict::Failed(error)) => {
-                        stopped = dead;
-                        Plan::Failed(error)
-                    }
-                    Err(error) => {
-                        stopped = true;
-                        Plan::Unsent(error)
-                    }
-                    Ok(Verdict::Deliver(outputs)) => Plan::Send {
-                        outputs: slot(
-                            outputs,
-                            &entry.group_key,
-                            entry.log_offset,
-                            (&mut send, &mut keys, &mut offsets),
-                        ),
+                    // Past an abandoned Python call: untouched this tick.
+                    None => Plan::Hold,
+                    Some(decision) => match decision {
+                        Ok(Verdict::Filtered(reason)) => Plan::Filtered(reason),
+                        Ok(Verdict::Failed(error)) => {
+                            stopped = dead;
+                            Plan::Failed(error)
+                        }
+                        Err(error) => {
+                            stopped = true;
+                            Plan::Unsent(error)
+                        }
+                        Ok(Verdict::Deliver(outputs)) => Plan::Send {
+                            outputs: slot(
+                                outputs,
+                                &entry.group_key,
+                                entry.log_offset,
+                                (&mut send, &mut keys, &mut offsets),
+                            ),
+                        },
                     },
                 });
             }
         }
         self.transformed(started);
-        Retried {
+        Ok(Retried {
             plans,
             changes: send,
             keys,
             offsets,
-        }
+            stats: costs,
+        })
     }
 
     /// Retry path: act on a due entry the transform kept from the sink. `Filtered` is removed
@@ -1002,14 +1110,18 @@ impl PartitionWorker {
         let Some(last) = entries.last() else {
             return Ok(if retried { Step::Busy } else { Step::Idle });
         };
-        let read_end = Offset(last.offset.0 + 1);
-        let wanted = self.wanted(entries);
+        let mut read_end = Offset(last.offset.0 + 1);
+        let (wanted, deselected) = self.wanted(entries);
 
         let mut park = Vec::new();
         let mut skipped = Vec::new();
         if !wanted.is_empty() {
             let mut blocked = self.blocked(&wanted, may_be_parked).await?;
             let prepared = self.prepare(&wanted, &blocked, true, None).await?;
+            // Past an abandoned Python call the batch is read again next tick.
+            if let Some(w) = wanted.get(prepared.plans.len()) {
+                read_end = w.offset;
+            }
             let mut outcome = HashMap::new();
             if !prepared.offsets.is_empty() {
                 let started = Instant::now();
@@ -1112,6 +1224,7 @@ impl PartitionWorker {
             filtered.record(&self.recorder);
         }
 
+        self.deselected(deselected, read_end);
         self.write_skipped(skipped).await?;
         if !park.is_empty() {
             let started = Instant::now();
@@ -1181,10 +1294,15 @@ impl PartitionWorker {
         let Some(last) = entries.last() else {
             return Ok(Step::Idle);
         };
-        let read_end = Offset(last.offset.0 + 1);
-        let wanted = self.wanted(entries);
+        let mut read_end = Offset(last.offset.0 + 1);
+        let (wanted, deselected) = self.wanted(entries);
         // Resolved and transformed before the commit: an error after it would lose the batch.
         let prepared = self.prepare(&wanted, &HashSet::new(), false, None).await?;
+        // Past an abandoned Python call the batch is read again next tick.
+        if let Some(w) = wanted.get(prepared.plans.len()) {
+            read_end = w.offset;
+        }
+        self.deselected(deselected, read_end);
 
         // Transform failures are known now: tombstoned before the commit, so a crash in between
         // writes them again rather than losing them.
@@ -1493,13 +1611,28 @@ impl PartitionWorker {
 
     /// The changes of `entries` for this worker's source that target this pipeline (a backfill
     /// row may name the pipelines it is for) and that the pipeline's table and op selection
-    /// keeps. The rest are committed past with the batch; the deselected ones are counted in
-    /// `walle.filtered`.
-    fn wanted(&self, entries: Vec<walle_core::log::LogEntry>) -> Vec<Wanted> {
+    /// keeps. The rest are committed past with the batch; the deselected ones (log offset and
+    /// reason) are for [`Self::deselected`] to count once the commit's end is known.
+    fn wanted(
+        &self,
+        entries: Vec<walle_core::log::LogEntry>,
+    ) -> (Vec<Wanted>, Vec<(Offset, FilterReason)>) {
+        let mut deselected = Vec::new();
+        let wanted = self.select(entries, |offset, reason| deselected.push((offset, reason)));
+        (wanted, deselected)
+    }
+
+    /// Counts in `walle.filtered` the `deselected` changes below `end`, where the commit stops:
+    /// past a cut (an abandoned Python call), they are read, and counted, again next tick.
+    fn deselected(&self, deselected: Vec<(Offset, FilterReason)>, end: Offset) {
+        if deselected.is_empty() {
+            return;
+        }
         let mut filtered = FilteredCount::default();
-        let wanted = self.select(entries, |_, reason| filtered.add(reason));
+        for (_, reason) in deselected.into_iter().filter(|(offset, _)| *offset < end) {
+            filtered.add(reason);
+        }
         filtered.record(&self.recorder);
-        wanted
     }
 
     /// [`Self::wanted`], leaving the count of the deselected changes to the caller: `deselected`
@@ -1552,8 +1685,11 @@ impl PartitionWorker {
     /// has more outputs than the budget. The transform runs change by change, so past that prefix
     /// it ran only on the change that marks the cut; the next write transforms the rest.
     ///
-    /// Under the identity transform only the changes to send are cloned and resolved, and the
-    /// runner is not called.
+    /// The plans also cover only a prefix of `wanted` when a Python call was abandoned (R2): the
+    /// change in that call is [`Plan::Unsent`], and the changes after it wait for the next tick.
+    ///
+    /// Under the identity transform (and no Python functions) only the changes to send are
+    /// cloned and resolved, and the runner is not called.
     async fn prepare(
         &mut self,
         wanted: &[Wanted],
@@ -1563,7 +1699,7 @@ impl PartitionWorker {
     ) -> Result<Prepared, Interrupt> {
         let mut plans = Vec::with_capacity(wanted.len());
         let (mut keys, mut offsets) = (Vec::new(), Vec::new());
-        if self.config.transform.is_identity() {
+        if self.transforms_nothing() {
             let mut changes = Vec::new();
             for w in wanted {
                 if blocked.contains(&w.key) {
@@ -1596,11 +1732,29 @@ impl PartitionWorker {
             && self.blocking == Blocking::DeadBlocks;
         let mut held: HashSet<&Bytes> = HashSet::new();
         let mut changes = Vec::new();
-        let stages = self
-            .stage(resolved, |i| blocked.contains(&wanted[i].key))
-            .await;
-        for (w, staged) in wanted.iter().zip(stages) {
-            plans.push(match self.decide(staged) {
+        let first = wanted.first().map(|w| w.offset);
+        let mut decisions = self
+            .decisions(resolved, |i| blocked.contains(&wanted[i].key), first)
+            .await?;
+        for w in wanted {
+            let Some((decision, stats)) = self.next_decision(&mut decisions) else {
+                // A Python call was abandoned: the rest waits for the next tick.
+                break;
+            };
+            // Past the R10 cut (the arms below that `break`) the change is left to the next
+            // write, which counts its cost.
+            let cut = match &decision {
+                Ok(Verdict::Filtered(_) | Verdict::Failed(_)) => false,
+                _ if blocked.contains(&w.key) || held.contains(&w.key) => false,
+                Err(_) => budget.is_some_and(|budget| changes.len() >= budget),
+                Ok(Verdict::Deliver(outputs)) => {
+                    budget.is_some_and(|budget| changes.len() + outputs.len() > budget)
+                }
+            };
+            if !cut {
+                self.took(stats);
+            }
+            plans.push(match decision {
                 Ok(Verdict::Filtered(reason)) => Plan::Filtered(reason),
                 _ if blocked.contains(&w.key) || held.contains(&w.key) => Plan::Hold,
                 Ok(Verdict::Failed(error)) => {
@@ -1655,11 +1809,266 @@ impl PartitionWorker {
         Ok(())
     }
 
+    /// Whether nothing is to be transformed: the identity transform and no Python functions.
+    fn transforms_nothing(&self) -> bool {
+        self.config.transform.is_identity() && self.config.python.is_none()
+    }
+
+    /// The rest of the transform of resolved `changes` (see [`Self::stage`] for `blocked`), to be
+    /// taken with [`Self::next_decision`]. Without Python functions it is decided change by change
+    /// as it is taken, at no extra cost; with them, by [`Self::python`] (`first`: the batch's
+    /// first log offset, for its logs).
+    async fn decisions(
+        &mut self,
+        changes: Vec<Change>,
+        blocked: impl Fn(usize) -> bool,
+        first: Option<Offset>,
+    ) -> Result<Decisions, Interrupt> {
+        let stages = self.stage(changes, &blocked).await;
+        if self.config.python.is_none() {
+            return Ok(Decisions::Lazy(stages));
+        }
+        let decided = self.python(stages, &blocked, first).await?;
+        Ok(Decisions::Ready(decided.into_iter()))
+    }
+
+    /// The next change's decision, with what its input cost each Python function; `None` once
+    /// the batch's are taken. The caller hands the cost to [`Self::took`] for a change it keeps,
+    /// so a change past a cut (the R10 budget, a Python retry under `exactly_once`) is counted
+    /// only by the write that takes it.
+    fn next_decision(
+        &mut self,
+        decisions: &mut Decisions,
+    ) -> Option<(Result<Verdict, SinkError>, PythonStats)> {
+        match decisions {
+            Decisions::Lazy(stages) => stages
+                .next()
+                .map(|staged| (self.decide(staged), PythonStats::new())),
+            Decisions::Ready(decided) => decided.next(),
+        }
+    }
+
+    /// A kept change's Python cost (from [`Self::next_decision`]), recorded by
+    /// [`Self::transformed`].
+    fn took(&mut self, stats: PythonStats) {
+        for (taken, (elapsed, outputs)) in self.python_taken.iter_mut().zip(stats) {
+            taken.0 += elapsed;
+            taken.1 += outputs;
+        }
+    }
+
+    /// The built-ins, the Python step (T5 step 5) and the route of a batch's staged changes, one
+    /// decision per change in order, each with what its input cost each Python function. The
+    /// built-in outputs of every change that is kept and not `blocked` go through the functions in
+    /// one blocking job ([`python::run`]), at most [`Self::python_batch`] inputs of them: the
+    /// decisions stop before the next one (R34), and the rest of the batch waits for the next
+    /// tick. A function returning nothing filters the change (reason `python`), and one that fails
+    /// fails it (stage `python`, under `on_transform_error`). The functions' outputs are routed
+    /// after it.
+    ///
+    /// When a call is abandoned past its timeout (R2), the change in it is a retryable failure,
+    /// and the decisions stop after it: the rest of the batch waits for the next tick. A
+    /// whole-batch timeout (a pipeline with a batch function, whose abandoned call leaves no
+    /// input with a result) of more than one input charges no input: the decisions stop before
+    /// the first input sent, and the Python batch size halves for the next attempt (R34), down to
+    /// one input, where a timeout is charged to that input as above. While the pipeline's stuck
+    /// calls are at their cap, no call is made: [`Interrupt::Halted`].
+    ///
+    /// Under `exactly_once` a retryable Python failure (an abandoned call, a bisection out of
+    /// budget) cuts the decisions before its change, as the R10 cut does: the changes before it
+    /// are written and the read resumes at it (R34). When nothing is decided before it, the write
+    /// is a retry ([`Interrupt::Retry`]), as for a whole-batch timeout with nothing before it.
+    async fn python(
+        &mut self,
+        stages: Stages,
+        blocked: impl Fn(usize) -> bool,
+        first: Option<Offset>,
+    ) -> Result<Vec<(Result<Verdict, SinkError>, PythonStats)>, Interrupt> {
+        /// A change before the Python step: decided already, or waiting for its outputs.
+        enum Pending {
+            Decided(Result<Verdict, SinkError>),
+            Python(walle_transform::Routing),
+        }
+        let step = Arc::clone(self.config.python.as_ref().expect("a Python step"));
+        self.python_cut = None;
+        let mut pending = Vec::new();
+        let mut inputs = Vec::new();
+        for (i, staged) in stages.enumerate() {
+            // R34: the run is full; the rest of the batch waits for the next tick.
+            if inputs.len() >= self.python_batch {
+                break;
+            }
+            let built = match staged {
+                Staged::Apply(change) => match self.runner.select_and_filter(&change) {
+                    Some(verdict) => Err(verdict),
+                    None => self.runner.builtins(change, true),
+                },
+                Staged::Finish(change) => self.runner.builtins(change, true),
+                Staged::Decided(verdict) => Err(verdict),
+                Staged::Unsent(error) => {
+                    pending.push(Pending::Decided(Err(error)));
+                    continue;
+                }
+                // Held for its blocked key whatever its verdict; never sent to Python.
+                Staged::Blocked(change) => Ok(Built {
+                    outputs: Outputs::One(change),
+                    routing: walle_transform::Routing::default(),
+                }),
+            };
+            pending.push(match built {
+                Err(verdict) => Pending::Decided(Ok(verdict)),
+                // Not sent: a placeholder (the caller holds it; the transform re-runs later).
+                Ok(built) if blocked(i) => Pending::Decided(Ok(Verdict::Deliver(built.outputs))),
+                Ok(Built { outputs, routing }) => {
+                    inputs.push(outputs.into_iter().collect::<Vec<_>>());
+                    Pending::Python(routing)
+                }
+            });
+        }
+        if inputs.is_empty() {
+            return Ok(pending
+                .into_iter()
+                .map(|p| match p {
+                    Pending::Decided(decision) => (decision, PythonStats::new()),
+                    Pending::Python(_) => unreachable!("no input went to Python"),
+                })
+                .collect());
+        }
+        if self.stuck.at_cap() {
+            return Err(Interrupt::Halted);
+        }
+        let sent = inputs.len();
+        let gauge = self.recorder.stuck_calls();
+        let ran = python::run(&step, inputs, self.config.route_fields, &self.stuck, &gauge).await;
+        // A whole-batch timeout of more than one input (R34): no input is charged.
+        let mut whole_timeout = None;
+        // The decision of the first input without a result, if the run stopped early: `None`
+        // cuts the batch before it (it was never called).
+        let missing = match ran.stopped {
+            None => {
+                self.python_batch = self.config.max_batch.max(1);
+                None
+            }
+            Some(python::Stopped::Abandoned(f)) => {
+                let function = &step.functions()[f];
+                self.recorder.python_timeout(&function.name);
+                if self.stuck.error_due() {
+                    tracing::error!(
+                        pipeline = %self.config.pipeline,
+                        partition = self.partition,
+                        function = %function.name,
+                        offset = first.map(|o| o.0),
+                        timeout = ?function.timeout,
+                        "python function is stuck: call abandoned past its timeout; its result \
+                         will never be used"
+                    );
+                }
+                let error = format!(
+                    "python function {} timed out after {:?}",
+                    function.name, function.timeout
+                );
+                if ran.whole && sent > 1 {
+                    self.python_batch = (sent / 2).max(1);
+                    whole_timeout = Some(error);
+                    None
+                } else {
+                    Some(error)
+                }
+            }
+            // Another call of the pipeline got stuck meanwhile: nothing past it was called.
+            Some(python::Stopped::AtCap) if ran.results.is_empty() => {
+                return Err(Interrupt::Halted);
+            }
+            Some(python::Stopped::AtCap) => None,
+            Some(python::Stopped::Panicked) => {
+                Some("the python step stopped unexpectedly".to_owned())
+            }
+        };
+        let exactly_once = matches!(self.sink, SinkHandle::Transactional(_));
+        let mut results = ran.results.into_iter();
+        let mut stats = ran.stats.into_iter();
+        let mut decided: Vec<(Result<Verdict, SinkError>, PythonStats)> =
+            Vec::with_capacity(pending.len());
+        for p in pending {
+            let routing = match p {
+                Pending::Decided(decision) => {
+                    decided.push((decision, PythonStats::new()));
+                    continue;
+                }
+                Pending::Python(routing) => routing,
+            };
+            let input_stats = stats.next().unwrap_or_default();
+            // A retryable failure of this input: under `exactly_once` the write is cut before
+            // it (R34), or is a retry when nothing is before it.
+            // Under `exactly_once` the cut's error is kept for the retry path's `walle.retries`.
+            let mut retry =
+                |decided: &Vec<_>, error: String| match (exactly_once, decided.is_empty()) {
+                    (false, _) => Ok(Some(Err(SinkError::retryable(error)))),
+                    (true, true) => {
+                        self.python_cut = Some(SinkError::retryable(error.clone()));
+                        Err(Interrupt::Retry(error))
+                    }
+                    (true, false) => {
+                        self.python_cut = Some(SinkError::retryable(error));
+                        Ok(None)
+                    }
+                };
+            let Some(result) = results.next() else {
+                // The abandoned (or unknown) call's change is a retryable failure; the rest
+                // waits for the next tick.
+                if let Some(error) = missing
+                    && let Some(decision) = retry(&decided, error)?
+                {
+                    decided.push((decision, input_stats));
+                }
+                break;
+            };
+            let decision = match result {
+                // A batch failure the bisection could not isolate in its budget (R27): retryable,
+                // as a timeout.
+                Chained::Retry(error) => match retry(&decided, error)? {
+                    Some(decision) => decision,
+                    None => break,
+                },
+                Chained::Failed(error) => Ok(Verdict::Failed(error)),
+                Chained::Outputs(changes) => Ok(match Outputs::from_changes(changes) {
+                    None => Verdict::Filtered(FilterReason::Python),
+                    Some(outputs) => {
+                        let verdict = self.runner.route(Built { outputs, routing });
+                        self.within_max_batch(verdict)
+                    }
+                }),
+            };
+            decided.push((decision, input_stats));
+        }
+        if let Some(error) = whole_timeout
+            && decided.is_empty()
+        {
+            // Nothing before the batch: retried after the backoff, with the smaller batch.
+            if exactly_once {
+                self.python_cut = Some(SinkError::retryable(error.clone()));
+            }
+            return Err(Interrupt::Retry(error));
+        }
+        Ok(decided)
+    }
+
+    /// The pipeline's Python calls are stuck at their cap: wait until one returns, at most
+    /// [`IDLE_WAIT`] (or shutdown).
+    async fn python_halted(&self) {
+        let stuck = Arc::clone(&self.stuck);
+        tokio::select! {
+            () = stuck.below_cap() => {}
+            () = self.shutdown.cancelled() => {}
+            () = tokio::time::sleep(IDLE_WAIT) => {}
+        }
+    }
+
     /// Stage resolved `changes` for [`Self::decide`]. Without enrichment they are passed on as
     /// they are, at no cost; with it, [`Self::enrich`] runs the selection, the filter and the
     /// batch's lookups first (T5). `blocked(i)`: whether change `i`'s key is blocked, so it
     /// will be held whatever its verdict (see [`Staged::Blocked`]).
-    async fn stage(&mut self, changes: Vec<Change>, blocked: impl Fn(usize) -> bool) -> Stages {
+    async fn stage(&mut self, changes: Vec<Change>, blocked: &impl Fn(usize) -> bool) -> Stages {
         if self.config.transform.enrichments().is_empty() {
             return Stages::Plain(changes.into_iter());
         }
@@ -1840,6 +2249,17 @@ impl PartitionWorker {
         self.recorder.phase("transform", started.elapsed());
         for (function, elapsed, outputs) in self.runner.take_rule_stats() {
             self.recorder.transform_rule(&function, elapsed, outputs);
+        }
+        self.python_recorded();
+    }
+
+    /// Records the Python costs [`Self::took`] collected since the last record.
+    fn python_recorded(&mut self) {
+        for (label, taken) in self.python_labels.iter().zip(&mut self.python_taken) {
+            let (elapsed, outputs) = std::mem::take(taken);
+            if elapsed > Duration::ZERO || outputs > 0 {
+                self.recorder.transform_rule(label, Some(elapsed), outputs);
+            }
         }
     }
 

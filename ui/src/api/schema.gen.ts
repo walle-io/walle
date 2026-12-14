@@ -738,6 +738,8 @@ export interface components {
             instance: string;
             hostname: string;
             ready: boolean;
+            /** @description Why it works degraded while it stays ready; empty when it does not. */
+            degraded: string[];
         };
         /** @description Exactly one of `ids`, `all_dead: true` and `all: true`; `all` also needs `confirm: true`. */
         DiscardRequest: {
@@ -1198,6 +1200,13 @@ export interface components {
             state: components["schemas"]["PipelineState"];
             /** @description Every non-stale instance's worker of this pipeline. */
             workers: components["schemas"]["ComponentState"][];
+            /**
+             * @description Why the pipeline works degraded while its workers stay ready, over every worker, each
+             *     reason once: a Python function stuck past its timeout, loaded unchecked (no schema yet)
+             *     or failing its type check after a schema change (with ty's first diagnostic). Empty
+             *     otherwise.
+             */
+            degraded_reasons: string[];
             lag: components["schemas"]["LogLag"];
             /** @description The pipeline's backlog in the log against its limits (D12). */
             backlog: components["schemas"]["BacklogView"];

@@ -24,6 +24,7 @@ fn worker(id: u128, paused: bool) -> walle_core::instances::Instance {
         name: "worker:orders".into(),
         ready: true,
         role_state: None,
+        degraded: Vec::new(),
     }];
     i.report.paused = BTreeMap::from([("orders".into(), paused)]);
     i

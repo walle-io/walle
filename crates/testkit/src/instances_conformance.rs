@@ -36,11 +36,13 @@ pub fn instance(id: u128) -> Instance {
                         name: "reader:main".into(),
                         ready: true,
                         role_state: None,
+                        degraded: Vec::new(),
                     },
                     ComponentStatus {
                         name: "worker:orders".into(),
                         ready: false,
                         role_state: None,
+                        degraded: Vec::new(),
                     },
                 ],
                 blocked: BlockMap::from([(

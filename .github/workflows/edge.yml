@@ -4,6 +4,8 @@ name: edge
 # ghcr.io/walle-io/walle:edge and :sha-<7>. The build, scan, push-by-digest, merge and sign steps
 # mirror release.yml (which publishes the versioned images); keep the two files in step.
 # While the repository is private: linux/amd64 only, and no attestations or cosign signature.
+# The -python image (the Dockerfile's `python` target, plan 16c) gets the same jobs with a -python
+# suffix: :edge-python and :sha-<7>-python.
 on:
   push:
     branches: [main]
@@ -247,6 +249,188 @@ jobs:
           output-file: sbom.spdx.json
           upload-release-assets: false
       # actions/attest in SBOM mode (actions/attest-sbom is deprecated).
+      - name: Attest the SBOM
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.GHCR_IMAGE }}
+          subject-digest: ${{ env.DIGEST }}
+          sbom-path: sbom.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - uses: sigstore/cosign-installer@v4.1.4
+      - name: Sign with cosign (keyless)
+        run: cosign sign --yes --recursive "$GHCR_IMAGE@$DIGEST"
+
+  # walle:edge-python: the build, smoke, scan, push-by-digest, merge and sign above for the
+  # Dockerfile's `python` target (plan 16c).
+  build-python:
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: python
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: walle:edge-python
+          cache-from: type=gha,scope=edge-python-${{ matrix.arch }}
+          cache-to: type=gha,scope=edge-python-${{ matrix.arch }},mode=max
+      - name: Smoke
+        if: matrix.arch == 'amd64'
+        run: |
+          docker run --rm walle:edge-python --version
+          docker run --rm -v "$PWD/examples:/etc/walle:ro" walle:edge-python check --config /etc/walle/walle-python.yaml
+          docker image inspect walle:edge-python --format '{{.Config.User}} {{.Size}}' \
+            | awk '$1 == "65532" && $2 < 535000000 { ok = 1; print } END { exit !ok }'
+      - name: grype scan
+        id: scan
+        uses: anchore/scan-action@v7
+        with:
+          image: walle:edge-python
+          only-fixed: true
+          severity-cutoff: high
+          fail-build: true
+          output-format: sarif
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.scan.outputs.sarif != ''
+        with:
+          name: grype-report-python-${{ matrix.arch }}
+          path: ${{ steps.scan.outputs.sarif }}
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the image by digest
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: python
+          platforms: linux/${{ matrix.arch }}
+          provenance: mode=max
+          sbom: true
+          outputs: type=image,name=${{ env.GHCR_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=edge-python-${{ matrix.arch }}
+      - name: Record the digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p digests
+          touch "digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-digests-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+
+  merge-python:
+    needs: [plan, build-python]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.inspect.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: digests
+          pattern: python-digests-*
+          merge-multiple: true
+      - name: Require the planned architectures
+        env:
+          EXPECTED: ${{ needs.plan.outputs.count }}
+        run: |
+          n=$(find digests -type f | wc -l)
+          if [ "$n" -ne "$EXPECTED" ]; then
+            echo "::error::expected $EXPECTED image digests, found $n"
+            exit 1
+          fi
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v4
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.GHCR_IMAGE }}
+          flavor: |
+            suffix=-python,onlatest=true
+          tags: |
+            type=edge,branch=main
+            type=sha,prefix=sha-,format=short
+      - name: Create the multi-arch manifest
+        working-directory: digests
+        run: |
+          # shellcheck disable=SC2046
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.description=$IMAGE_DESCRIPTION With Python functions." \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "$GHCR_IMAGE@sha256:%s " *)
+      - name: Inspect
+        id: inspect
+        run: |
+          ref=$(jq -er '.tags[] | select(test(":sha-[0-9a-f]+-python$"))' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          docker buildx imagetools inspect "$ref"
+          digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest)
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::cannot resolve the digest of $ref (got '$digest')"
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  sign-python:
+    needs: merge-python
+    if: ${{ toJSON(github.event.repository.private) == 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      DIGEST: ${{ needs.merge-python.outputs.digest }}
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.GHCR_IMAGE }}
+          subject-digest: ${{ env.DIGEST }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Generate the SBOM
+        uses: anchore/sbom-action@v0
+        env:
+          SYFT_PLATFORM: linux/amd64
+        with:
+          image: ${{ env.GHCR_IMAGE }}@${{ env.DIGEST }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-release-assets: false
       - name: Attest the SBOM
         uses: actions/attest@v4
         with:

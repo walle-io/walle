@@ -12,7 +12,7 @@ use walle::{
     config::{Config, LogMasker},
     describe, dlq, health, log_cmd,
     masking::MaskingMakeWriter,
-    migrate, run, schemas, shutdown as stop, token,
+    migrate, run, schemas, shutdown as stop, token, types_cmd,
 };
 use walle_core::health::Readiness;
 use walle_telemetry::Telemetry;
@@ -88,6 +88,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                 | Command::Log(_)
                 | Command::Backfill(_)
                 | Command::Schemas(_)
+                | Command::Types(_)
                 | Command::Cluster(_)
         )
     ) && let Err(e) = migrate::require_current(&config).await
@@ -164,6 +165,15 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(e) = schemas::connect_and_run_schemas(&config, args.action, &mut out).await {
             let e = config.interpolated.mask(e.to_string());
             tracing::error!(error = %e, "schemas command failed");
+            return Err(e.into());
+        }
+        return Ok(());
+    }
+    if let Some(Command::Types(args)) = cli.command {
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = types_cmd::connect_and_run_types(&config, args.action, &mut out).await {
+            let e = config.interpolated.mask(e.to_string());
+            tracing::error!(error = %e, "types command failed");
             return Err(e.into());
         }
         return Ok(());

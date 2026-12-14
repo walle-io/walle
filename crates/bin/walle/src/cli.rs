@@ -10,6 +10,7 @@ use crate::health::HealthArgs;
 use crate::log_cmd::LogArgs;
 use crate::schemas::SchemasArgs;
 use crate::token::TokenArgs;
+use crate::types_cmd::TypesArgs;
 
 /// What a walle process does. One binary, any combination of roles.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -102,6 +103,8 @@ pub enum Command {
     Log(LogArgs),
     /// Act on a source's registered table schema history.
     Schemas(SchemasArgs),
+    /// Generate the Python types module of a pipeline's tables, for its functions.
+    Types(TypesArgs),
     /// Copy tables of a source to its pipelines, and watch or cancel those copies.
     Backfill(BackfillArgs),
     /// Show the cluster of walle processes on this system DB: modes, members, leases.

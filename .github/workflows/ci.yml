@@ -39,6 +39,35 @@ jobs:
       - name: test
         run: cargo test --workspace --locked
 
+  # Python functions (plan 16c, K2): walle-python and the walle binary with the `python` feature
+  # (clippy and tests, `just ci-python`), then the SDK's tests and type check (`just sdk-check`).
+  # Python 3.15 and just come from uv; the `check` job stays Python-free.
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h /
+      - uses: actions/checkout@v7
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install Python 3.15 and just
+        run: |
+          uv python install 3.15
+          uv tool install rust-just==1.38.0
+      # R1: the default graph has no pyo3 or ty crate (also a step of `just ci`).
+      - name: no-python-graph
+        run: just no-python-graph
+      - name: ci-python
+        run: just ci-python
+      - name: sdk-check
+        run: just sdk-check
+
   # The web UI: lint, types, tests, the production build (with its size budget and license check),
   # an audit of every dependency, then the Rust tests with the real dist embedded and served.
   ui:

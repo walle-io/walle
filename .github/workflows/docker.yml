@@ -10,6 +10,7 @@ on:
       - Dockerfile
       - .dockerignore
       - Cargo.lock
+      - 'python/walle-sdk/**'
       - 'ui/**'
       - openapi.json
       - 'deploy/**'
@@ -106,6 +107,51 @@ jobs:
           version: v4.3.2
       - name: End to end
         run: WALLE_IMAGE="$IMAGE" deploy/helm/e2e/e2e.sh
+
+  # walle:<version>-python (plan 16c): the `python` target, smoked like the image above (user,
+  # `walle check` of examples/walle-python.yaml, which loads its function, and its size gate:
+  # 535 MB, the 463.8 MB measured locally plus 15%), then scanned with the same grype policy.
+  image-python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      IMAGE: walle:dev-python
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Build linux/amd64
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: python
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}
+          cache-from: type=gha,scope=docker-python-amd64
+          cache-to: type=gha,scope=docker-python-amd64,mode=max
+      - name: Smoke
+        run: |
+          docker run --rm "$IMAGE" --version
+          docker run --rm -v "$PWD/examples:/etc/walle:ro" "$IMAGE" check --config /etc/walle/walle-python.yaml
+          docker image inspect "$IMAGE" --format '{{.Config.User}} {{.Size}}' \
+            | awk '$1 == "65532" && $2 < 535000000 { ok = 1; print } END { exit !ok }'
+      # The image job's policy: fixable High or Critical vulnerabilities fail it.
+      - name: grype scan
+        id: scan
+        uses: anchore/scan-action@v7
+        with:
+          image: ${{ env.IMAGE }}
+          only-fixed: true
+          severity-cutoff: high
+          fail-build: true
+          output-format: sarif
+      - name: Upload the scan report
+        if: always() && steps.scan.outputs.sarif != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: grype-report-python
+          path: ${{ steps.scan.outputs.sarif }}
 
   tarball:
     runs-on: ubuntu-24.04

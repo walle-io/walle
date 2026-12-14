@@ -6,6 +6,12 @@
 //! no lease) is ready, a `leader` is ready once its source streams. The role is reported per
 //! component as `role_state`; a component that never sets one (every component in single mode)
 //! reports none, and its JSON has no `role_state` field.
+//!
+//! A component may also be degraded while it stays ready ([`ReadyFlag::watch_degraded`]): it
+//! keeps working, but something needs an operator's attention (a Python function stuck past its
+//! timeout, R2, or failing its type check after a schema change, P6). The reasons are reported
+//! per component as `degraded`; they never change `ready`, so a degraded process stays in
+//! service.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -33,15 +39,41 @@ const ROLE: u8 = 0b110;
 const LEADER: u8 = 0b010;
 const STANDBY: u8 = 0b100;
 
+/// Why a component works degraded right now (see [`ReadyFlag::watch_degraded`]).
+pub trait DegradedReasons: Send + Sync {
+    /// The current reasons, one human line each; empty while it is not degraded. Called on every
+    /// report, so it must be cheap and must not block.
+    fn degraded_reasons(&self) -> Vec<String>;
+}
+
 /// One component's state, shared by its [`ReadyFlag`] and the registry.
 ///
 /// The role and the readiness live in one atomic: a role change and its readiness are one
 /// store, and a report reads both with one load. A reader that becomes leader is therefore never
 /// reported as a ready leader on the strength of its readiness as a standby.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Flag {
     /// [`READY`] or-ed with a role.
     state: AtomicU8,
+    /// Where the component's degraded reasons come from, if it has any.
+    degraded: Mutex<Vec<Arc<dyn DegradedReasons>>>,
+}
+
+impl std::fmt::Debug for Flag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Flag")
+            .field("state", &self.state)
+            // The providers' count only: their reasons may take their own locks.
+            .field(
+                "degraded_sources",
+                &self
+                    .degraded
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len(),
+            )
+            .finish()
+    }
 }
 
 impl Flag {
@@ -53,6 +85,15 @@ impl Flag {
             _ => None,
         };
         (state & READY != 0, role)
+    }
+
+    fn degraded_reasons(&self) -> Vec<String> {
+        self.degraded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .flat_map(|d| d.degraded_reasons())
+            .collect()
     }
 
     fn set_ready(&self, ready: bool) {
@@ -119,6 +160,7 @@ impl Readiness {
                     name: name.clone(),
                     ready,
                     role_state,
+                    degraded: flag.degraded_reasons(),
                 }
             })
             .collect();
@@ -154,6 +196,21 @@ impl ReadyFlag {
     /// A flag registered nowhere: the default for components built without a registry.
     pub fn detached() -> Self {
         Self(Arc::default())
+    }
+
+    /// Report `source`'s reasons as this component's `degraded` from now on (beside any watched
+    /// before). They never change its readiness.
+    pub fn watch_degraded(&self, source: Arc<dyn DegradedReasons>) {
+        self.0
+            .degraded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(source);
+    }
+
+    /// The reasons the component works degraded now (see [`Self::watch_degraded`]).
+    pub fn degraded_reasons(&self) -> Vec<String> {
+        self.0.degraded_reasons()
     }
 
     /// The reader's role, if one was set (distributed mode only).
@@ -223,6 +280,10 @@ pub struct ComponentStatus {
     /// A reader's role in distributed mode; absent (and not serialized) otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_state: Option<RoleState>,
+    /// Why it works degraded while it stays ready (a stuck Python call, a function failing its
+    /// type check); absent (and not serialized) while it is not degraded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded: Vec<String>,
 }
 
 #[cfg(test)]
@@ -234,6 +295,7 @@ mod tests {
             name: name.into(),
             ready,
             role_state: None,
+            degraded: Vec::new(),
         }
     }
 
@@ -432,6 +494,45 @@ mod tests {
         }
         done.store(true, Ordering::Relaxed);
         writer.join().unwrap();
+    }
+
+    struct Reasons(Mutex<Vec<String>>);
+
+    impl DegradedReasons for Reasons {
+        fn degraded_reasons(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// A degraded component reports its watched reasons, in order, and stays ready; without
+    /// reasons its JSON has no `degraded` field.
+    #[test]
+    fn degraded_reasons_are_reported_and_keep_readiness() {
+        let readiness = Readiness::new();
+        readiness.set_started();
+        let worker = readiness.register("worker:p");
+        worker.set(true);
+        let a = Arc::new(Reasons(Mutex::new(Vec::new())));
+        let b = Arc::new(Reasons(Mutex::new(vec!["b".to_owned()])));
+        worker.watch_degraded(a.clone());
+        worker.watch_degraded(b.clone());
+        *a.0.lock().unwrap() = vec!["a".to_owned()];
+        let report = readiness.report();
+        assert!(report.ready, "degraded is still ready");
+        assert_eq!(report.components[0].degraded, ["a", "b"]);
+        assert_eq!(worker.degraded_reasons(), ["a", "b"]);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            json["components"][0]["degraded"],
+            serde_json::json!(["a", "b"])
+        );
+        a.0.lock().unwrap().clear();
+        b.0.lock().unwrap().clear();
+        let json = serde_json::to_value(readiness.report()).unwrap();
+        assert_eq!(
+            json["components"],
+            serde_json::json!([{ "name": "worker:p", "ready": true }])
+        );
     }
 
     #[test]

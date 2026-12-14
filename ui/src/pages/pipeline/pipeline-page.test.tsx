@@ -41,7 +41,9 @@ function detailed() {
   p.filter = "amount > 100";
   p.columns = ["drop ssn", "mask email"];
   p.on_failure = "retry 5 times, then dead-letter";
-  p.workers = [{ instance: "0192-a", hostname: "walle-0", ready: true }];
+  p.workers = [
+    { instance: "0192-a", hostname: "walle-0", ready: true, degraded: [] },
+  ];
   p.lag = {
     changes: 7,
     partitions: [{ partition: 0, end: 107, committed: 100 }],

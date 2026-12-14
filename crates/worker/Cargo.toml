@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Test hooks (`python_jobs_on_this_thread`); off by default.
+testing = []
+
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
@@ -24,6 +28,8 @@ walle-transform.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 uuid.workspace = true
+# Self dev-dependency: turns the `testing` feature on for this crate's own tests.
+walle-worker = { workspace = true, features = ["testing"] }
 walle-telemetry = { workspace = true, features = ["testing"] }
 walle-testkit.workspace = true
 

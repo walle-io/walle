@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use glob::Glob;
-use walle_core::{Change, Op, RouteField};
+use walle_core::{Change, Op, Route, RouteField};
 
 /// Why a change was filtered out; the `walle.filtered` metric's `reason` label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +27,8 @@ pub enum FilterReason {
     DropIf,
     /// A column rule's `explode` returned an empty list.
     ExplodeEmpty,
+    /// A Python function returned no outputs (plan 16c).
+    Python,
 }
 
 impl FilterReason {
@@ -37,6 +39,7 @@ impl FilterReason {
             Self::Filter => "filter",
             Self::DropIf => "drop_if",
             Self::ExplodeEmpty => "explode_empty",
+            Self::Python => "python",
         }
     }
 }
@@ -51,6 +54,8 @@ pub enum Stage {
     Compute,
     /// An enrichment: its `join_on`, or a `required` row that is missing.
     Enrich,
+    /// A Python function (plan 16c): an exception, or an output walle cannot deliver.
+    Python,
 }
 
 impl Stage {
@@ -61,6 +66,7 @@ impl Stage {
             Self::Columns => "columns",
             Self::Compute => "compute",
             Self::Enrich => "enrich",
+            Self::Python => "python",
         }
     }
 }
@@ -84,6 +90,12 @@ pub enum Outputs {
 }
 
 impl Outputs {
+    /// `changes` with `output_index` set to each one's position, `One` when there is exactly
+    /// one; `None` for none.
+    pub fn from_changes(changes: Vec<Change>) -> Option<Outputs> {
+        (!changes.is_empty()).then(|| Self::indexed(changes))
+    }
+
     /// `changes`, at least one, with `output_index` set to each one's position; `One` when there
     /// is exactly one.
     pub(crate) fn indexed(mut changes: Vec<Change>) -> Outputs {
@@ -177,6 +189,32 @@ pub enum Verdict {
     Failed(TransformError),
 }
 
+/// A change after the built-ins (T5 step 4), before its route (step 6): its outputs, which the
+/// Python step may replace, and what [`Runner::route`] needs to route them.
+#[derive(Debug)]
+pub struct Built {
+    pub outputs: Outputs,
+    pub routing: Routing,
+}
+
+/// What routing a [`Built`] change needs from before its built-ins: the change as read (kept only
+/// when a route expression reads a row the column rule reshaped) and the `out`-free route. The
+/// default routes nothing.
+#[derive(Debug, Default)]
+pub struct Routing {
+    as_read: Option<Change>,
+    shared: Option<Arc<Route>>,
+}
+
+/// `route` with `set`'s fields over it.
+fn overlay(route: &Route, set: &Route) -> Route {
+    let mut merged = route.clone();
+    merged
+        .0
+        .extend(set.0.iter().map(|(k, v)| (k.clone(), v.clone())));
+    merged
+}
+
 /// Per-partition transform state: the projection cache, the WARN-once memory and the per-rule
 /// stats. Single-threaded (`&mut self`); the shared, immutable [`Transform`] sits behind an `Arc`.
 pub struct Runner {
@@ -225,8 +263,26 @@ impl Runner {
 
     /// The rest of [`Self::apply`] on a change [`Self::select_and_filter`] kept, enriched or
     /// not: the `out`-free route, the column rule (ending with `drop_if` and `explode`), then the
-    /// `out` route.
+    /// `out` route. It is [`Self::builtins`], then [`Self::route`]; the worker runs the Python
+    /// step between the two (T5 step 5).
     pub fn finish(&mut self, change: Change) -> Verdict {
+        match self.builtins(change, false) {
+            Ok(built) => self.route(built),
+            Err(verdict) => verdict,
+        }
+    }
+
+    /// The built-ins (T5 step 4) of a change [`Self::select_and_filter`] kept: the `out`-free
+    /// route, evaluated on the change as read, then the column rule. `Err`: the change is
+    /// filtered or failed. Nothing is cloned that [`Self::finish`] did not clone before, unless
+    /// `keep_as_read`: then a route expression that reads a row (`key`, `before`, `after`,
+    /// `changed`) always gets the change as read, even when no column rule reshaped it. The
+    /// worker sets it when a Python step runs between this and [`Self::route`], since the outputs
+    /// that reach the route are then the functions', not the change as read.
+    // The `Err` is `Filtered` or `Failed`, both small; boxing it would allocate per filtered
+    // change.
+    #[allow(clippy::result_large_err)]
+    pub fn builtins(&mut self, change: Change, keep_as_read: bool) -> Result<Built, Verdict> {
         let cel = self.transform.cel.as_ref();
         let route = cel.filter(|c| c.has_route());
         let per_output = route.filter(|c| c.route_reads_out());
@@ -234,7 +290,7 @@ impl Runner {
         let shared = match route.filter(|_| per_output.is_none()) {
             Some(cel) => match cel.route(&change, &change) {
                 Ok(route) => route.map(Arc::new),
-                Err(err) => return Verdict::Failed(err),
+                Err(err) => return Err(Verdict::Failed(err)),
             },
             None => None,
         };
@@ -246,12 +302,17 @@ impl Runner {
             &mut self.stats,
         ) {
             Ok(shaped) => shaped,
-            Err(err) => return Verdict::Failed(err),
+            Err(err) => return Err(Verdict::Failed(err)),
         };
-        // The change as read: kept only when a later expression reads a row the rule reshaped.
-        // Otherwise the output itself shows those expressions what they read.
-        let as_read = shaped.as_read;
-        let mut outputs = match shaped.rule {
+        // The change as read: kept only when a later expression reads a row the rule reshaped,
+        // or (`keep_as_read`) one the Python step may rewrite. Otherwise the output itself shows
+        // those expressions what they read. A matched rule already kept it for a route that
+        // reads rows; unmatched, the change is still as read, so this is its only copy.
+        let as_read = match shaped.as_read {
+            None if keep_as_read && route_reads_rows => Some(shaped.change.clone()),
+            as_read => as_read,
+        };
+        let outputs = match shaped.rule {
             None => Outputs::One(shaped.change),
             Some(matched) => {
                 let finished = matched.rule.finish(as_read.as_ref(), shaped.change);
@@ -262,21 +323,49 @@ impl Runner {
                 self.stats[matched.index].record(matched.started, produced);
                 match finished {
                     Ok(Ok(outputs)) => outputs,
-                    Ok(Err(reason)) => return Verdict::Filtered(reason),
-                    Err(err) => return Verdict::Failed(err),
+                    Ok(Err(reason)) => return Err(Verdict::Filtered(reason)),
+                    Err(err) => return Err(Verdict::Failed(err)),
                 }
             }
         };
+        Ok(Built {
+            outputs,
+            routing: Routing { as_read, shared },
+        })
+    }
+
+    /// The `route` of each of `built`'s outputs (T5 step 6): the shared `out`-free route, or the
+    /// route expressions evaluated per output. An output that arrives with a route of its own
+    /// (set by a Python function) keeps its fields over the expressions' (T5: an explicit `Out`
+    /// value wins).
+    pub fn route(&mut self, built: Built) -> Verdict {
+        let Built {
+            mut outputs,
+            routing: Routing { as_read, shared },
+        } = built;
+        let per_output = self
+            .transform
+            .cel
+            .as_ref()
+            .filter(|c| c.has_route() && c.route_reads_out());
         if let Some(route) = shared {
             for out in outputs.as_mut_slice() {
-                out.route = Some(Arc::clone(&route));
+                out.route = Some(match out.route.take() {
+                    None => Arc::clone(&route),
+                    Some(set) => Arc::new(overlay(&route, &set)),
+                });
             }
         } else if let Some(cel) = per_output {
             for out in outputs.as_mut_slice() {
                 let read = as_read.as_ref().unwrap_or(out);
                 match cel.route(read, out) {
-                    Ok(Some(route)) => out.route = Some(Arc::new(route)),
-                    Ok(None) => {}
+                    Ok(route) => {
+                        out.route = match (route, out.route.take()) {
+                            (route, None) => route.map(Arc::new),
+                            (None, set) => set,
+                            (Some(route), Some(set)) => Some(Arc::new(overlay(&route, &set))),
+                        }
+                    }
                     Err(err) => return Verdict::Failed(err),
                 }
             }
@@ -561,6 +650,18 @@ impl Transform {
         self.on_transform_error
     }
 
+    /// The schema a change of `schema` has after the pipeline's `columns` rules: the first rule
+    /// matching its table projects it exactly as it projects the change's row at runtime (kept,
+    /// renamed, cast, masked and hashed columns, then computed, set and exploded ones), keeping
+    /// the version. `schema` itself when no rule matches. `Err` when the matching rule cannot be
+    /// applied to it (a change of it fails at stage `columns`).
+    pub fn project_schema(
+        &self,
+        schema: &Arc<walle_core::schema::TableSchema>,
+    ) -> Result<Arc<walle_core::schema::TableSchema>, String> {
+        columns::project_schema(&self.columns, schema)
+    }
+
     /// Whether changes of `namespace.table` pass the pipeline's table selection (the include and
     /// exclude globs); op selection is not looked at.
     pub fn selects_table(&self, namespace: &str, table: &str) -> bool {
@@ -842,6 +943,71 @@ mod tests {
         assert_eq!(got, [("a".into(), 0), ("b".into(), 1), ("c".into(), 2)]);
         let got: Vec<_> = one.into_iter().map(|c| c.output_index).collect();
         assert_eq!(got, [0]);
+    }
+
+    /// `finish` is `builtins` then `route`; a route field an output arrives with (set by a
+    /// Python function) wins over the route expressions, shared or per output.
+    #[test]
+    fn route_keeps_fields_an_output_set() {
+        use walle_core::{RouteKind, RouteValue};
+        let fields = [
+            RouteField {
+                name: "topic",
+                kind: RouteKind::Text,
+            },
+            RouteField {
+                name: "key",
+                kind: RouteKind::Text,
+            },
+        ];
+        let text = |v: &str| RouteValue::Text(v.into());
+        for expression in ["'shared'", "out.table"] {
+            let cfg = TransformConfig {
+                route: [("topic".to_string(), expression.to_string())].into(),
+                ..Default::default()
+            };
+            let transform = Arc::new(Transform::compile(&cfg, &fields).unwrap());
+            let mut runner = transform.runner();
+            let expected = if expression == "out.table" {
+                "a"
+            } else {
+                "shared"
+            };
+
+            let Verdict::Deliver(outputs) = runner.finish(change("p", "a", Op::Insert)) else {
+                panic!("delivered");
+            };
+            let route = outputs.as_slice()[0].route.as_deref().unwrap();
+            assert_eq!(route.text("topic"), Some(expected));
+
+            let mut built = runner
+                .builtins(change("p", "a", Op::Insert), false)
+                .unwrap();
+            let set = [
+                ("key".to_owned(), text("k")),
+                ("topic".to_owned(), text("mine")),
+            ];
+            built.outputs.as_mut_slice()[0].route = Some(Arc::new(Route(set.into())));
+            let Verdict::Deliver(outputs) = runner.route(built) else {
+                panic!("delivered");
+            };
+            let route = outputs.as_slice()[0].route.as_deref().unwrap();
+            assert_eq!(route.text("topic"), Some("mine"), "{expression}");
+            assert_eq!(route.text("key"), Some("k"), "{expression}");
+
+            let mut built = runner
+                .builtins(change("p", "a", Op::Insert), false)
+                .unwrap();
+            let set = [("key".to_owned(), text("k"))];
+            built.outputs.as_mut_slice()[0].route = Some(Arc::new(Route(set.into())));
+            let Verdict::Deliver(outputs) = runner.route(built) else {
+                panic!("delivered");
+            };
+            let route = outputs.as_slice()[0].route.as_deref().unwrap();
+            assert_eq!(route.text("topic"), Some(expected), "{expression}");
+            assert_eq!(route.text("key"), Some("k"), "{expression}");
+        }
+        assert!(Outputs::from_changes(Vec::new()).is_none());
     }
 
     #[test]

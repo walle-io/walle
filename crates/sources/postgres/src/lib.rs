@@ -1,6 +1,7 @@
 #![doc = "walle Postgres source built on supabase/etl"]
 
 pub(crate) mod backfill;
+pub mod catalog;
 pub mod convert;
 mod destination;
 mod enrich;

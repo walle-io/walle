@@ -473,6 +473,15 @@ async fn run_on(
     } else {
         None
     };
+    // Every pipeline's Python functions, loaded and type checked before any reader or worker
+    // starts: a load error stops the start (plan 16c).
+    #[cfg(feature = "python")]
+    let mut python_steps = match &worker_schemas {
+        Some(schemas) => crate::python::load_all(config, schemas.as_ref(), &meter)
+            .await
+            .map_err(|e| RunError::Config(config.interpolated.mask(e)))?,
+        None => BTreeMap::new(),
+    };
     let source_metrics = SourceMetrics::new(&meter);
     let worker_metrics = WorkerMetrics::new(&meter);
     // Distributed mode only: single mode registers no cluster instruments at all.
@@ -693,6 +702,11 @@ async fn run_on(
 
     let mut sampled_pipelines = Vec::new();
     let sampled_parking = parking.clone();
+    #[cfg(feature = "python")]
+    let (max_stuck_calls, route_registry) = (
+        config.python.max_stuck_calls,
+        crate::registry::default_sink_registry(),
+    );
     if let (Some(parking), Some(schemas)) = (parking, &worker_schemas) {
         for (pipeline, sink, transform, enricher) in sinks {
             let pipeline_id = pipeline.id.clone();
@@ -700,6 +714,16 @@ async fn run_on(
             // Every namespace has the log's partition count (decision N3).
             let mut config = worker_config(pipeline, transform, log.partitions(), epoch);
             config.enricher = enricher;
+            // Before `with_readiness`, which reports the step's degraded reasons. The route
+            // fields are the ones a Python output's route may set (R18).
+            #[cfg(feature = "python")]
+            {
+                config.python = python_steps.remove(&pipeline_id);
+                config.python_max_stuck_calls = max_stuck_calls;
+                config.route_fields = route_registry
+                    .route_fields(&pipeline.sink.kind)
+                    .unwrap_or(&[]);
+            }
             if let Some(cluster) = &cluster {
                 // `distributed`: the partitions this process holds (D5).
                 config.assignment = Assignment::Leased {
@@ -2006,6 +2030,7 @@ sources:
             columns: Vec::new(),
             route: Default::default(),
             enrich: Vec::new(),
+            functions: Vec::new(),
             on_transform_error: Default::default(),
             written: None,
             interpolated: Default::default(),
@@ -2632,6 +2657,7 @@ pipelines:
             columns: Vec::new(),
             route: Default::default(),
             enrich: Vec::new(),
+            functions: Vec::new(),
             on_transform_error: Default::default(),
             written: None,
             interpolated: Default::default(),

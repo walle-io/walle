@@ -42,10 +42,18 @@
 //! `exactly_once` (R10) each transaction holds at most `max_batch` outputs, cut at input
 //! boundaries, and one input whose fan-out exceeds `max_batch` outputs fails under
 //! `on_transform_error`.
+//!
+//! **Python** (T5 step 5). A pipeline's Python functions ([`WorkerConfig::python`], a
+//! [`PythonStep`] so the worker needs no interpreter) run after the built-ins and before the
+//! route, on a blocking thread, each call under its function's timeout. A call past it is
+//! abandoned (its result is never used) and fails its change retryably; while the pipeline's
+//! abandoned calls that have not returned reach [`WorkerConfig::python_max_stuck_calls`], its
+//! partitions make no call and deliver nothing past the Python step ([`Worker::python_status`]).
 
 mod assignment;
 mod partition;
 mod policy;
+mod python;
 mod recorder;
 pub mod schemas;
 
@@ -66,7 +74,7 @@ use walle_core::parking::{ParkError, ParkingStore};
 use walle_core::retention::LogRetention;
 use walle_core::schema::SchemaRegistry;
 use walle_core::sink::{DeliveryGuarantee, Sink, TransactionalSink};
-use walle_core::{Enricher, SourceId};
+use walle_core::{Enricher, PythonStep, RouteField, SourceId};
 use walle_telemetry::WorkerMetrics;
 use walle_transform::Transform;
 
@@ -76,6 +84,9 @@ pub use policy::{
     Clock, Discard, Exhausted, FailurePolicy, INFRA_RETRY, ParkLimits, RetryPolicy, backoff,
     system_clock,
 };
+pub use python::PythonStatus;
+#[cfg(feature = "testing")]
+pub use python::python_jobs_on_this_thread;
 /// Re-exported from walle-core, where it lives so readers can use it too.
 pub use walle_core::cluster::LeaseHandback;
 
@@ -111,6 +122,15 @@ pub struct WorkerConfig {
     /// consulted when the transform has an enrichment; a pipeline that has one but no enricher
     /// fails each lookup as a retryable failure (fail closed: never delivered unenriched).
     pub enricher: Option<Arc<dyn Enricher>>,
+    /// The pipeline's Python functions (T5 step 5), run after the built-ins and before the
+    /// route; `None` (the default) has no Python step and costs nothing.
+    pub python: Option<Arc<dyn PythonStep>>,
+    /// The most Python calls of the pipeline that may be stuck (abandoned past their timeout,
+    /// their thread not returned yet) before the pipeline halts until one returns (P7, R2).
+    /// Default 1; 0 counts as 1.
+    pub python_max_stuck_calls: usize,
+    /// The sink's route fields, which a Python output's route may set (R18).
+    pub route_fields: &'static [RouteField],
 }
 
 /// Every field, the enricher by presence only (it is not `Debug`).
@@ -128,16 +148,20 @@ impl std::fmt::Debug for WorkerConfig {
             .field("sink_kind", &self.sink_kind)
             .field("transform", &self.transform)
             .field("enricher", &self.enricher.as_ref().map(|_| "<enricher>"))
+            .field("python", &self.python.as_ref().map(|p| p.functions()))
+            .field("python_max_stuck_calls", &self.python_max_stuck_calls)
+            .field("route_fields", &self.route_fields)
             .finish()
     }
 }
 
 impl WorkerConfig {
     pub const DEFAULT_MAX_BATCH: usize = 500;
+    pub const DEFAULT_PYTHON_MAX_STUCK_CALLS: usize = 1;
 
     /// All of `partitions` under `lease` ([`Assignment::Static`]), every source,
     /// `at_least_once`, default batch size and failure policy, a sink with per-message outcomes,
-    /// the identity transform and no enricher.
+    /// the identity transform, no enricher and no Python functions.
     pub fn new(
         pipeline: impl Into<String>,
         group: ConsumerGroup,
@@ -156,6 +180,9 @@ impl WorkerConfig {
             sink_kind: "unknown".into(),
             transform: Arc::new(Transform::identity()),
             enricher: None,
+            python: None,
+            python_max_stuck_calls: Self::DEFAULT_PYTHON_MAX_STUCK_CALLS,
+            route_fields: &[],
         }
     }
 }
@@ -338,6 +365,7 @@ pub struct Worker {
     pause: PauseGate,
     retention: Option<Arc<dyn LogRetention>>,
     status: watch::Sender<BTreeMap<u32, PartitionStatus>>,
+    python: Arc<python::Stuck>,
 }
 
 impl Worker {
@@ -379,6 +407,7 @@ impl Worker {
         let jitter_seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64);
+        let python = Arc::new(python::Stuck::new(config.python_max_stuck_calls));
         Self {
             log,
             parking,
@@ -392,6 +421,7 @@ impl Worker {
             pause: PauseGate::never(),
             retention: None,
             status: watch::channel(BTreeMap::new()).0,
+            python,
         }
     }
 
@@ -405,7 +435,12 @@ impl Worker {
     /// session under `exactly_once`). It is never cleared: a partition error stops the run.
     /// Under [`Assignment::Leased`] it is set once the first guard map has been applied, whatever
     /// the partitions it holds (none included).
+    ///
+    /// The flag also reports the pipeline's Python step as degraded while it is
+    /// ([`PythonStatus::degraded_reasons`]: a stuck call, a function unchecked or failing its
+    /// type check); that never clears it.
     pub fn with_readiness(mut self, flag: ReadyFlag) -> Self {
+        flag.watch_degraded(Arc::new(self.python_status()));
         self.readiness = flag;
         self
     }
@@ -450,6 +485,15 @@ impl Worker {
     /// [`Assignment::Static`], where a fatal error stops the run instead.
     pub fn partition_status(&self) -> watch::Receiver<BTreeMap<u32, PartitionStatus>> {
         self.status.subscribe()
+    }
+
+    /// The pipeline's Python step as the worker sees it: its stuck calls and, while one is
+    /// stuck, the degraded reason. Always available; without functions nothing is ever stuck.
+    pub fn python_status(&self) -> PythonStatus {
+        PythonStatus {
+            stuck: Arc::clone(&self.python),
+            step: self.config.python.clone(),
+        }
     }
 
     /// One task per partition.
@@ -565,6 +609,7 @@ impl Worker {
             metrics: self.metrics.clone(),
             pause: self.pause.clone(),
             retention: self.retention.clone(),
+            python: Arc::clone(&self.python),
         }
     }
 }
@@ -582,6 +627,7 @@ pub(crate) struct PartitionFactory {
     metrics: WorkerMetrics,
     pause: PauseGate,
     retention: Option<Arc<dyn LogRetention>>,
+    python: Arc<python::Stuck>,
 }
 
 impl PartitionFactory {
@@ -616,6 +662,7 @@ impl PartitionFactory {
             gate,
             self.pause.clone(),
             self.retention.clone(),
+            Arc::clone(&self.python),
         )
     }
 }

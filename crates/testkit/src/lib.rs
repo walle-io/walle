@@ -7,6 +7,7 @@ pub mod backfill_conformance;
 pub mod controls_conformance;
 #[cfg(feature = "dex")]
 pub mod dex;
+mod fake_python;
 mod gated_leases;
 pub mod instances_conformance;
 #[cfg(feature = "kafka")]
@@ -60,6 +61,7 @@ pub mod sink_conformance;
 pub(crate) mod supervised;
 pub mod txn_sink_conformance;
 
+pub use fake_python::{BatchResult, FakePython, python_out};
 pub use gated_leases::GatedLeases;
 pub use memory_audit::MemoryAudit;
 pub use memory_backfills::MemoryBackfills;

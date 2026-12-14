@@ -3112,3 +3112,23 @@ No throughput or latency was measured for SQLite, and the docs make no performan
 - `lock::tests::lock_is_released_on_drop` (`crates/log-sqlite/src/lock.rs`) is flaky; to be fixed in the final wave.
 - Deferred minors from the task reviews, listed in the decisions file under "Deferred minors"; triaged in the final review.
 - Restore fingerprint (plan 15, L8): a restored backup keeps the log identity, so identity cannot tell it from the original; a fingerprint of the entry at K - 1 in the sink commit is a follow-up (`docs/superpowers/plans/2026-12-13-log-identity-decisions.md`).
+
+## Python functions (plan 16c, 2026-12-14)
+
+Pipelines can run typed Python functions (`pipelines[].functions`) in the `walle:<version>-python` image,
+built from the Dockerfile's `python` target with the `python` cargo feature; the default binary and image have no
+Python. Design, rulings and the execution record are in `docs/superpowers/plans/2026-12-14-transforms-decisions.md`
+(P1 to P16, "Plan 16c execution record"); the user guide is `site/src/content/docs/concepts/python.md`.
+
+**Release process changes.**
+- `release.yml` also builds, scans (grype, same gate), smokes and pushes `walle:<version>-python` per architecture,
+  merges it under `<version>-python`, and attests and signs it in `sign`; `edge.yml` publishes `:edge-python` and
+  `:sha-<7>-python`.
+- The SDK (`python/walle-sdk`, distribution `walle-sdk`) goes to PyPI from the `pypi` job, the only job that
+  publishes there. It runs last (after every artifact job, `sign` and the draft release), only for a release tag
+  push, never a dispatch, through the trusted publisher registered for `release.yml` and the `pypi` environment.
+  **The upload waits for the owner's approval**: the owner sets required reviewers on the GitHub `pypi`
+  environment (R33). An upload cannot be taken back.
+- Before tagging `0.1.0-alpha.N`, set `python/walle-sdk/pyproject.toml`'s version to `0.1.0aN`:
+  `scripts/sdk-version-check.sh` (in `just sdk-check` and release.yml's `version` job) fails on a mismatch.
+- The `-python` image's size gate is 535 MB (owner-approved, R33); the default image keeps 120 MB.

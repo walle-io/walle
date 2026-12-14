@@ -70,20 +70,22 @@ const PHASES: [&str; 10] = [
 ];
 
 /// The `reason` attribute of `walle.filtered`, in [`FilterReason`] order.
-const FILTER_REASONS: [FilterReason; 5] = [
+const FILTER_REASONS: [FilterReason; 6] = [
     FilterReason::Table,
     FilterReason::Op,
     FilterReason::Filter,
     FilterReason::DropIf,
     FilterReason::ExplodeEmpty,
+    FilterReason::Python,
 ];
 /// The `stage` attribute of `walle.transform.errors`, indexed by `stage as usize`.
-const STAGES: [Stage; 5] = [
+const STAGES: [Stage; 6] = [
     Stage::Filter,
     Stage::Route,
     Stage::Columns,
     Stage::Compute,
     Stage::Enrich,
+    Stage::Python,
 ];
 const TRANSFORM_ACTIONS: [OnTransformError; 2] = [OnTransformError::Dead, OnTransformError::Skip];
 
@@ -280,6 +282,26 @@ impl Recorder {
         self.metrics.transform_outputs.add(outputs, &attributes);
     }
 
+    /// A call of the Python function `function` was abandoned past its timeout: one more in
+    /// `walle.python.timeouts`. Rare, so the attributes are built here.
+    pub(crate) fn python_timeout(&self, function: &str) {
+        self.metrics.python_timeouts.add(
+            1,
+            &[
+                self.pipeline[0].clone(),
+                KeyValue::new("function", function.to_owned()),
+            ],
+        );
+    }
+
+    /// The pipeline's `walle.python.stuck_calls` gauge, for whoever changes the count.
+    pub(crate) fn stuck_calls(&self) -> StuckCalls {
+        StuckCalls {
+            gauge: self.metrics.python_stuck_calls.clone(),
+            pipeline: self.pipeline.clone(),
+        }
+    }
+
     /// One lookup of the enrichment `name` for `keys` distinct join values took `elapsed` and
     /// matched `rows` rows, or failed with `error`. Called once per enrichment per batch, so the
     /// attributes are built here.
@@ -339,6 +361,20 @@ impl Recorder {
     }
 }
 
+/// Records a pipeline's count of stuck Python calls (`walle.python.stuck_calls`).
+#[derive(Clone)]
+pub(crate) struct StuckCalls {
+    gauge: opentelemetry::metrics::Gauge<i64>,
+    pipeline: [KeyValue; 1],
+}
+
+impl StuckCalls {
+    pub(crate) fn record(&self, stuck: usize) {
+        self.gauge
+            .record(i64::try_from(stuck).unwrap_or(i64::MAX), &self.pipeline);
+    }
+}
+
 fn unix_micros() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -365,6 +401,7 @@ mod tests {
         recorder.filtered(FilterReason::Filter, 0);
         recorder.filtered(FilterReason::DropIf, 4);
         recorder.filtered(FilterReason::ExplodeEmpty, 5);
+        recorder.filtered(FilterReason::Python, 6);
         let snapshot = capture.collect().await;
         for (reason, n) in [
             ("table", 3.0),
@@ -372,6 +409,7 @@ mod tests {
             ("filter", 2.0),
             ("drop_if", 4.0),
             ("explode_empty", 5.0),
+            ("python", 6.0),
         ] {
             assert_eq!(
                 snapshot.counter("walle.filtered", &[("pipeline", "p"), ("reason", reason)]),
@@ -390,6 +428,7 @@ mod tests {
         recorder.transform_error(Stage::Columns, OnTransformError::Dead);
         recorder.transform_error(Stage::Compute, OnTransformError::Skip);
         recorder.transform_error(Stage::Enrich, OnTransformError::Dead);
+        recorder.transform_error(Stage::Python, OnTransformError::Skip);
         let snapshot = capture.collect().await;
         for (stage, action, n) in [
             ("filter", "dead", 1.0),
@@ -397,6 +436,7 @@ mod tests {
             ("columns", "dead", 1.0),
             ("compute", "skip", 1.0),
             ("enrich", "dead", 1.0),
+            ("python", "skip", 1.0),
         ] {
             assert_eq!(
                 snapshot.counter(
