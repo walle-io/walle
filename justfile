@@ -50,12 +50,21 @@ sdk-check:
 # (`check`) against the SDK's sources and its uv environment (which has Polars), the embedded
 # interpreter's (`runtime`) against that environment, and the binary's config, check, describe
 # and load wiring. `just ci` stays Python-free.
+# The test binaries link libpython dynamically. uv's Python (python-build-standalone) keeps it in
+# its own lib directory with no rpath on Linux, so the loader is pointed there (LD_LIBRARY_PATH on
+# Linux, DYLD_FALLBACK_LIBRARY_PATH on macOS); the -python image installs it in /usr/lib.
 ci-python:
-    cd python/walle-sdk && uv sync --python 3.15 --locked
-    PYO3_PYTHON=$(uv python find 3.15) cargo clippy -p walle-python --all-targets --features check,bench,runtime -- -D warnings
-    PYO3_PYTHON=$(uv python find 3.15) cargo clippy -p walle --all-targets --features python -- -D warnings
-    PYO3_PYTHON=$(uv python find 3.15) cargo test -p walle-python --features check,runtime
-    PYO3_PYTHON=$(uv python find 3.15) cargo test -p walle --features python
+    #!/usr/bin/env bash
+    set -euo pipefail
+    (cd python/walle-sdk && uv sync --python 3.15 --locked)
+    export PYO3_PYTHON=$(uv python find 3.15)
+    libdir=$("$PYO3_PYTHON" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
+    export LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export DYLD_FALLBACK_LIBRARY_PATH="$libdir${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+    cargo clippy -p walle-python --all-targets --features check,bench,runtime -- -D warnings
+    cargo clippy -p walle --all-targets --features python -- -D warnings
+    cargo test -p walle-python --features check,runtime
+    cargo test -p walle --features python
 
 # Builds walle at `rev` (release, default features) in a temporary detached git worktree under
 # target/old-bin/<rev>, removed afterwards, and prints the binary's path (the binary stays cached

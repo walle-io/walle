@@ -146,7 +146,10 @@ RUN uv export --frozen --no-dev --no-emit-project --format requirements.txt -o /
 FROM ${WOLFI_BASE} AS python
 LABEL org.opencontainers.image.source="https://github.com/walle-io/walle" \
       org.opencontainers.image.description="Postgres change data capture to webhooks, queues and streams, with per-sink delivery guarantees and horizontal scale-out. With Python functions."
-RUN apk add --no-cache python-3.15-base=3.15.3_git20261211-r0 libgcc=16.2.0-r5
+# OpenSSL (libcrypto and libssl, which Python's ssl and hashlib load) is pinned above the base
+# digest's revision: the base ships 4.0.3-r8, with fixable High CVEs that fail the scan gate.
+RUN apk add --no-cache python-3.15-base=3.15.3_git20261211-r0 libgcc=16.2.0-r5 \
+        openssl-4.0-libcrypto=4.0.4-r5 openssl-4.0-libssl=4.0.4-r5
 COPY --from=python-venv /opt/walle/venv /opt/walle/venv
 RUN found=$(find /usr/lib/python3.15 /opt/walle/venv \( -name 'sitecustomize.py' -o -name 'usercustomize.py' -o -name '*.pth' \)) \
     && if [ -n "$found" ]; then echo "code that runs at interpreter start: $found" >&2; exit 1; fi \
