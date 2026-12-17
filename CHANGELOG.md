@@ -35,6 +35,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Bug fixes
 
+- **ci:** Load uv's libpython on Linux; patched OpenSSL in the -python image (5979a68)
 - **sqlite:** Open an existing system DB without a write (67d7636)
 - **deps:** Bump ecdsa to 0.17.1 (0.17.0 was yanked) (af63e47)
 - **e2e:** Two flaky e2e tests that could miss their scenario (a95a425)
@@ -52,6 +53,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after plan 16c (0d3960b)
 - Regenerate the changelog after plan 16b (af0a191)
 - Regenerate the changelog after plan 16a (313c659)
 - Regenerate the changelog after the pipelined-emit test fix (4053698)
