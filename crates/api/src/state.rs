@@ -15,6 +15,7 @@ use walle_core::log::LogStore;
 use walle_core::parking::ParkingStore;
 use walle_core::retention::LogRetention;
 use walle_core::schema::SchemaRegistry;
+use walle_telemetry::DevloopMetrics;
 
 use crate::auth::AuthChain;
 use crate::auth::tokens::TokenAuthenticator;
@@ -22,6 +23,7 @@ use crate::authz::{Authorizer, RoleAuthorizer};
 use crate::catalog::Catalog;
 use crate::cluster::ClusterSource;
 use crate::config::{ApiConfig, ApiConfigError, AuthMethod, TailConfig, UiConfig};
+use crate::devloop::DevLoop;
 use crate::guard::GuardConfig;
 use crate::limit::Limits;
 use crate::oidc::Oidc;
@@ -87,6 +89,14 @@ pub struct ApiState {
     pub tail_config: TailConfig,
     /// `api.ui`.
     pub ui: Arc<UiConfig>,
+    /// Each pipeline's dry-run chain (plan 16d), by pipeline id; empty until the binary fills
+    /// it. A pipeline missing here answers `404` to its dry run and export.
+    pub devloop: BTreeMap<String, Arc<DevLoop>>,
+    /// Why a pipeline has no dry-run chain in this API-only process: its functions failed to
+    /// load (ruling P15). Its dry run and export answer `503` with the reason.
+    pub devloop_unavailable: BTreeMap<String, String>,
+    /// `walle.devloop.runs`, built once.
+    pub devloop_metrics: DevloopMetrics,
 }
 
 /// The system DB stores the API reads and writes.
@@ -257,6 +267,9 @@ impl ApiState {
             audit_events: crate::audit::events_counter(&meter),
             rate_limited: crate::limit::rate_limited_counter(&meter),
             catalog,
+            devloop: BTreeMap::new(),
+            devloop_unavailable: BTreeMap::new(),
+            devloop_metrics: DevloopMetrics::new(&meter),
             instance: Arc::new(instance),
             auth: Arc::new(auth),
             auth_failures: crate::auth::failures_counter(&meter),

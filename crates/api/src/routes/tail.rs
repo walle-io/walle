@@ -80,11 +80,16 @@ impl Close {
     }
 }
 
-fn parse_op(text: &str) -> Result<Op, ApiError> {
+/// `text` as an op name: a `400` naming the op names otherwise.
+pub(crate) fn parse_op(text: &str) -> Result<Op, ApiError> {
+    op_name(text).map_err(ApiError::BadRequest)
+}
+
+/// `text` as an op name (`insert`, `update`, `delete`, `truncate`, `message` or `read`), as the
+/// API and `walle dev --op` take it; otherwise why not.
+pub fn op_name(text: &str) -> Result<Op, String> {
     serde_json::from_value(serde_json::Value::String(text.to_owned())).map_err(|_| {
-        ApiError::BadRequest(format!(
-            "op {text:?} is not one of insert, update, delete, truncate, message or read"
-        ))
+        format!("op {text:?} is not one of insert, update, delete, truncate, message or read")
     })
 }
 

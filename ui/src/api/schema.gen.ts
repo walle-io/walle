@@ -317,6 +317,37 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/pipelines/{pipeline}/dry-run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Dry-run a pipeline on its newest retained changes (operator and `data:read`).
+         * @description Reads the newest `limit` changes the log still retains for the pipeline, across its
+         *     partitions, newest first (scanning at most 50000 entries); with fewer, waits up to `wait_ms`
+         *     for new ones. Runs each through the pipeline's deployed transform (selection, filter,
+         *     enrichment, built-ins, Python functions and route) and delivers nothing: no sink, offsets,
+         *     parking or pipeline metrics. Each sample shows the change as the Python functions receive it
+         *     (never the raw log row) and how it would leave the transform. A retryable failure is
+         *     `would_retry`, never retried.
+         *
+         *     The log keeps delivered changes only for `log.retention.keep` (default 0): with none
+         *     retained the answer has no samples and a `hint`. The request is audited with its parameters
+         *     only, counts against the mutation rate limit, and finishes within 25 s. One dry run or
+         *     export of a pipeline runs at a time per process.
+         */
+        post: operations["dry_run_pipeline"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/pipelines/{pipeline}/pause": {
         parameters: {
             query?: never;
@@ -345,6 +376,40 @@ export interface paths {
         put?: never;
         /** Resume a paused pipeline (operator): its workers deliver the backlog. */
         post: operations["resume_pipeline"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/pipelines/{pipeline}/samples": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export a pipeline's newest retained changes as JSON Lines (viewer and `data:read`).
+         * @description Reads the samples as the dry run does, then answers, oldest first, one payload v1 object per
+         *     line of each change as the pipeline's Python functions would receive it: after enrichment and
+         *     the built-ins (masks and hashes applied), never the raw log row. A change the built-ins drop
+         *     is left out; a fan-out gives each output. A change that fails or would retry before the
+         *     functions (an enrichment outage, say) is left out too, and counted in the `walle-skipped`
+         *     header, with the first one's stage in `walle-skipped-reason` (`<stage> failed` or
+         *     `would_retry`, never the message). This is the input of the Python SDK's
+         *     `walle.testing.load_changes`. Only row changes are sampled and exported, so `limit` counts
+         *     them: a truncate or a message is passed over (not counted as skipped), and `op=truncate` or
+         *     `op=message` answers `400`. When nothing can be exported (the log holds none of the
+         *     pipeline's changes, see `log.retention.keep`), the body is empty and the `walle-hint` header
+         *     says why.
+         *
+         *     Audited with its parameters only, counted against the mutation rate limit, and finished
+         *     within 25 s. One dry run or export of a pipeline runs at a time per process.
+         */
+        get: operations["export_samples"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -795,6 +860,99 @@ export interface components {
              * @description The `after` of the next page; `null` on the last page.
              */
             next_after: number | null;
+        };
+        /** @description How a change would leave the transform. */
+        DryRunOutcome: {
+            outputs: components["schemas"]["DryRunOutput"][];
+            /** @enum {string} */
+            kind: "delivered";
+        } | {
+            reason: string;
+            /** @enum {string} */
+            kind: "filtered";
+        } | {
+            stage: string;
+            message: string;
+            /** @enum {string} */
+            kind: "failed";
+        } | {
+            reason: string;
+            /** @enum {string} */
+            kind: "would_retry";
+        };
+        /** @description One output of a delivered change. */
+        DryRunOutput: {
+            /** @description The change in payload v1. */
+            change: Record<string, never>;
+            /** @description What the pipeline's `route` expressions chose: each field's text, or map of text. */
+            route: Record<string, never> | null;
+        };
+        /** @description What to dry-run. */
+        DryRunRequest: {
+            /**
+             * Format: int32
+             * @description Most samples, 1 to 200.
+             * @default 20
+             */
+            limit: number;
+            /** @description Only changes of this table, as `schema.table`. */
+            table?: string | null;
+            /**
+             * @description Only changes with this op: `insert`, `update`, `delete`, `truncate`, `message` or
+             *     `read`.
+             */
+            op?: string | null;
+            /**
+             * Format: int32
+             * @description How long to wait for new changes when the log holds fewer than `limit`, in
+             *     milliseconds, 0 to 20000.
+             * @default 10000
+             */
+            wait_ms: number;
+        };
+        /** @description A dry run's samples, newest first. */
+        DryRunResponse: {
+            samples: components["schemas"]["DryRunSample"][];
+            /**
+             * Format: int32
+             * @description How many samples the log held when the request began.
+             */
+            from_log: number;
+            /**
+             * Format: int32
+             * @description How many samples were appended while it waited.
+             */
+            waited: number;
+            /**
+             * Format: int32
+             * @description Log entries read, matching or not.
+             */
+            scanned: number;
+            /** @description What to do when the log held none of the pipeline's changes. */
+            hint: string | null;
+        };
+        /**
+         * @description One sample: where it is in the log, the change as the pipeline's functions receive it, and
+         *     how it would leave the transform.
+         */
+        DryRunSample: {
+            /**
+             * Format: int32
+             * @description Its partition of the internal log.
+             */
+            partition: number;
+            /**
+             * Format: int64
+             * @description Its offset in that partition.
+             */
+            offset: number;
+            /**
+             * @description The change in payload v1 as step 5 (the Python functions) receives it: after
+             *     enrichment and the built-ins, so masks and hashes are applied. One per built-in output;
+             *     empty when the change was filtered, failed or would retry before step 5.
+             */
+            staged: Record<string, never>[];
+            outcome: components["schemas"]["DryRunOutcome"];
         };
         /**
          * @description What kind of failure an entry's last error was.
@@ -2971,6 +3129,107 @@ export interface operations {
             };
         };
     };
+    dry_run_pipeline: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The pipeline id from the config */
+                pipeline: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DryRunRequest"];
+            };
+        };
+        responses: {
+            /** @description The samples, newest first, and their outcomes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DryRunResponse"];
+                };
+            };
+            /** @description The body is not valid, `table` is not `schema.table`, `op` is not an op name, `limit` is not 1 to 200, or `wait_ms` is over 20000 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not authenticated: no credentials, or credentials that are not valid */
+            401: {
+                headers: {
+                    /** @description Always `Bearer realm="walle"` */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not allowed: the caller lacks the role or permission, or a browser protection refused the request */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No pipeline has this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dry run or export of this pipeline is running */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Over the caller's mutation rate limit */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description An internal error; the details are logged */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unavailable: the log cannot be read, the dry runs' stuck Python calls are at their cap, the pipeline's functions failed to load in this API-only process, or the run did not finish within 25 s */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     pause_pipeline: {
         parameters: {
             query?: never;
@@ -3145,6 +3404,124 @@ export interface operations {
                 };
             };
             /** @description Unavailable, or the request took longer than 30 s */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    export_samples: {
+        parameters: {
+            query?: {
+                /** @description Most samples, 1 to 200 (default 20). */
+                limit?: number;
+                /** @description Only changes of this table, as `schema.table`. */
+                table?: string;
+                /**
+                 * @description Only changes with this op: `insert`, `update`, `delete` or `read` (a backfill row). An
+                 *     export holds row changes only, so `truncate` and `message` are refused.
+                 */
+                op?: string;
+                /**
+                 * @description How long to wait for new changes when the log holds fewer than `limit`, in
+                 *     milliseconds, 0 to 20000 (default 10000).
+                 */
+                wait_ms?: number;
+            };
+            header?: never;
+            path: {
+                /** @description The pipeline id from the config */
+                pipeline: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One payload v1 change per line */
+            200: {
+                headers: {
+                    /** @description Why the body is empty and what to do about it; only when it is empty */
+                    "walle-hint"?: string;
+                    /** @description How many sampled changes failed or would retry before the Python functions, and so are not in the body */
+                    "walle-skipped"?: number;
+                    /** @description Why the first of them was left out, as its stage only: `<stage> failed` or `would_retry` (never the message); only when `walle-skipped` is above 0 */
+                    "walle-skipped-reason"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/jsonl": string;
+                };
+            };
+            /** @description `table` is not `schema.table`, `op` is not an op name or is not a row op (`truncate` and `message` are refused: an export holds row changes only), `limit` is not 1 to 200, or `wait_ms` is over 20000 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not authenticated: no credentials, or credentials that are not valid */
+            401: {
+                headers: {
+                    /** @description Always `Bearer realm="walle"` */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not allowed: the caller lacks the role or permission, or a browser protection refused the request */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No pipeline has this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A dry run or export of this pipeline is running */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Over the caller's mutation rate limit */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description An internal error; the details are logged */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unavailable: the log cannot be read, the pipeline's functions failed to load in this API-only process, or the export did not finish within 25 s */
             503: {
                 headers: {
                     [name: string]: unknown;

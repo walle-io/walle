@@ -26,7 +26,7 @@ use tokio::sync::broadcast;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use walle_core::log::{LogEntry, LogError, LogStore, Offset};
-use walle_core::{Op, SourceId};
+use walle_core::{Change, Op, SourceId};
 use walle_transform::{Outputs, Runner, Transform, Verdict};
 use walle_worker::SchemaCache;
 
@@ -138,6 +138,11 @@ impl TailHub {
             streams_gauge: streams_gauge(&noop),
             warned: Mutex::default(),
         }
+    }
+
+    /// The schema cache the hub resolves changes through, shared with the dry run and export.
+    pub fn schemas(&self) -> &SchemaCache {
+        &self.schemas
     }
 
     /// Records `walle.api.tail.streams` on `meter`.
@@ -367,6 +372,26 @@ async fn stop_when_idle(hub: Weak<TailHub>, source: SourceId, stop: Cancellation
     }
 }
 
+/// Whether a view of `pipeline` (reading `source` through `transform`), narrowed to `table`
+/// (namespace, table) and `op` when set, shows `change`: what the worker skips before resolving
+/// the schema (other sources, backfill rows for other pipelines, the table and op selection),
+/// then the view's own filters. The transform never changes a change's namespace, table or op,
+/// so checking them before it shows the same as checking after, without a clone.
+pub(crate) fn shows(
+    change: &Change,
+    source: &SourceId,
+    pipeline: &str,
+    transform: &Transform,
+    table: Option<&(String, String)>,
+    op: Option<Op>,
+) -> bool {
+    change.source_id == *source
+        && change.origin.targets(pipeline)
+        && transform.selects(change).is_ok()
+        && table.is_none_or(|(ns, t)| change.namespace == *ns && change.table == *t)
+        && op.is_none_or(|op| change.op == op)
+}
+
 /// What one stream shows of a pipeline: its source's changes, after its transform, narrowed by
 /// the stream's `table` and `op`.
 pub struct PipelineView {
@@ -407,22 +432,14 @@ impl PipelineView {
     /// (logged at most once a minute per pipeline).
     pub async fn apply(&mut self, entry: &TailEntry) -> Option<Outputs> {
         let change = &entry.entry.change;
-        // What the worker skips before resolving: other sources, backfill rows for other
-        // pipelines, and the table and op selection.
-        if change.source_id != self.source
-            || !change.origin.targets(&self.pipeline)
-            || self.transform.selects(change).is_err()
-        {
-            return None;
-        }
-        // The stream's own filters. The transform never changes a change's namespace, table or
-        // op, so checking them before it shows the same as checking after, without the clone.
-        if self
-            .table
-            .as_ref()
-            .is_some_and(|(ns, t)| change.namespace != *ns || change.table != *t)
-            || self.op.is_some_and(|op| change.op != op)
-        {
+        if !shows(
+            change,
+            &self.source,
+            &self.pipeline,
+            &self.transform,
+            self.table.as_ref(),
+            self.op,
+        ) {
             return None;
         }
         let mut change = change.clone();
@@ -470,7 +487,6 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use async_trait::async_trait;
-    use walle_core::Change;
     use walle_core::log::{ConsumerGroup, ConsumerLease, Floor, OffsetRange, WriterLease};
     use walle_core::schema::{NewSchema, Registered, SchemaError, SchemaRegistry, TableSchema};
     use walle_testkit::{MemoryLog, MemorySchemaRegistry};

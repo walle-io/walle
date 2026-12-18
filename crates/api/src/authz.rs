@@ -25,6 +25,8 @@ pub enum Action {
     PausePipeline,
     ResumePipeline,
     Tail,
+    DryRunPipeline,
+    ExportSamples,
     ReadAudit,
 }
 
@@ -45,6 +47,8 @@ impl Action {
         Self::PausePipeline,
         Self::ResumePipeline,
         Self::Tail,
+        Self::DryRunPipeline,
+        Self::ExportSamples,
         Self::ReadAudit,
     ];
 
@@ -66,6 +70,8 @@ impl Action {
             Self::PausePipeline => "pause_pipeline",
             Self::ResumePipeline => "resume_pipeline",
             Self::Tail => "tail",
+            Self::DryRunPipeline => "dry_run_pipeline",
+            Self::ExportSamples => "export_samples",
             Self::ReadAudit => "read_audit",
         }
     }
@@ -103,9 +109,10 @@ pub fn required(action: Action) -> (Role, bool) {
     use Action::*;
     match action {
         ReadMeta | ReadStatus | ReadSchemas | ReadDlq | ReadBackfills => (Role::Viewer, false),
-        ReadDlqData | ReadBackfillData | Tail => (Role::Viewer, true),
+        ReadDlqData | ReadBackfillData | Tail | ExportSamples => (Role::Viewer, true),
         RetryDlq | SkipDlq | DiscardDlq | StartBackfill | CancelBackfill | PausePipeline
         | ResumePipeline => (Role::Operator, false),
+        DryRunPipeline => (Role::Operator, true),
         ReadAudit => (Role::Admin, false),
     }
 }
@@ -238,6 +245,16 @@ pub const ROUTES: &[(&str, &str, Action)] = &[
         Action::ReadSchemas,
     ),
     ("GET", "/api/v1/pipelines/{pipeline}/tail", Action::Tail),
+    (
+        "POST",
+        "/api/v1/pipelines/{pipeline}/dry-run",
+        Action::DryRunPipeline,
+    ),
+    (
+        "GET",
+        "/api/v1/pipelines/{pipeline}/samples",
+        Action::ExportSamples,
+    ),
 ];
 
 #[cfg(test)]
@@ -264,6 +281,8 @@ mod tests {
         (Action::PausePipeline, Role::Operator, false),
         (Action::ResumePipeline, Role::Operator, false),
         (Action::Tail, Role::Viewer, true),
+        (Action::DryRunPipeline, Role::Operator, true),
+        (Action::ExportSamples, Role::Viewer, true),
         (Action::ReadAudit, Role::Admin, false),
     ];
 

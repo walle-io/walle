@@ -1,0 +1,37 @@
+# The Try-tab screenshots (screenshots.spec.ts; ui/e2e/stack.ts fills the WALLE_E2E_* variables of
+# the `tokens` mode). One pipeline `trial` to the stdout sink, on its own stack so the other docs
+# shots do not show it. The log keeps delivered changes to try against. Its columns rule casts
+# `customer` to an integer (a name fails at that built-in), adds a fixed column, and drops large
+# totals.
+system_db: ${WALLE_E2E_SYSTEM_DB}
+system_db_migrations: auto
+log: { partitions: 4, retention: { keep: 1h } }
+admin: { listen: "127.0.0.1:${WALLE_E2E_ADMIN_PORT}" }
+sources:
+  - id: main
+    kind: postgres
+    connection: ${WALLE_E2E_SOURCE_DB}
+    publication: walle_pub
+pipelines:
+  - id: trial
+    source: main
+    sink: { kind: stdout }
+    on_transform_error: skip
+    columns:
+      - tables: [ public.orders ]
+        cast: { customer: int }
+        set: { source_system: billing }
+        drop_if: "double(after.total) >= 100.0"
+api:
+  listen: "127.0.0.1:${WALLE_E2E_API_PORT}"
+  auth:
+    methods: [ tokens ]
+    tokens:
+      - {
+          id: operator,
+          hash: "${WALLE_E2E_TOKEN_OPERATOR_HASH}",
+          role: operator,
+          permissions: [ "data:read" ],
+        }
+  session:
+    key: "${WALLE_E2E_SESSION_KEY}"

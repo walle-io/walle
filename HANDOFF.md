@@ -3132,3 +3132,44 @@ Python. Design, rulings and the execution record are in `docs/superpowers/plans/
 - Before tagging `0.1.0-alpha.N`, set `python/walle-sdk/pyproject.toml`'s version to `0.1.0aN`:
   `scripts/sdk-version-check.sh` (in `just sdk-check` and release.yml's `version` job) fails on a mismatch.
 - The `-python` image's size gate is 535 MB (owner-approved, R33); the default image keeps 120 MB.
+
+## Developer loop (plan 16d, 2026-12-18)
+
+A pipeline's transforms can be tried on the newest changes the log still retains, from the web UI (the Try tab),
+the API (`POST /api/v1/pipelines/{pipeline}/dry-run`, `GET /api/v1/pipelines/{pipeline}/samples`) and the CLI
+(`walle dev run`, `walle dev export`). Nothing is delivered, parked or committed. Design, rulings and the execution
+record are in `docs/superpowers/plans/2026-12-14-transforms-decisions.md` (D1 to D11, P1 to P16, "Plan 16d
+execution record"); the user guide is `site/src/content/docs/guides/developing-transforms.md`.
+
+**What to know when you pick this up.**
+- History is only what `log.retention.keep` keeps (default `0s`); with fewer samples than asked for, a request waits
+  up to `wait` (API at most 20 s, CLI at most 10 min).
+- The API and UI run the **deployed** pipeline; `walle dev` runs the **edited** config and function files, reading
+  the log and the sources read-only.
+- In an api-only process the API role has its own `PyStep` per pipeline; in a combined process it shares the
+  workers' steps (and the interpreter lock), with its own `Chain` and stuck-call budget. It always has its own
+  enrichment pool (at most 2 connections per enrichment database, lazily opened). An api-only
+  process opens no dry-run enrichment connection at start; `walle check --connect` prepares the queries.
+- An api-only process (any process without workers) loads its dry runs' functions at start: it starts the
+  interpreter and reads the catalog of each source whose pipelines have functions, as a worker does. It loads them
+  with a no-op meter (no `walle.transform.*` series, D11) and its type check messages start with `dry run: `. A
+  pipeline whose functions fail that load gets no dev loop: one ERROR at start, and its dry run and export answer
+  `503` "dry runs are unavailable: functions failed to load: <reason>"; the process still starts (ruling P15).
+  Workers keep 16c's fatal load.
+- The export is oldest first and holds row changes only (its `limit`/`--last` counts them), the dry run newest
+  first. A partial export is flagged (`walle-skipped`, and `walle-skipped-reason` with the stage only, never the
+  message; the CLI's exit code 3 unless `--allow-partial`; the UI's confirm). An empty export never overwrites
+  anything (ruling P16): the CLI writes nothing and exits 4, the API answers an empty body with a `walle-hint`
+  header, the UI says "Nothing to download".
+- `walle dev` must not hold the stderr lock while it runs: other threads (the Python load, the type check
+  thread, SQLite's connection threads) log to stderr. `crates/bin/walle/tests/dev_cmd.rs` runs the binary to
+  guard it.
+- The export golden (`crates/bin/walle/tests/golden/devloop_export.jsonl`) is read by the SDK's pytest harness;
+  regenerate it with `WALLE_BLESS_DEVLOOP=1`.
+
+**Release process changes.** None. No CI, `deny.toml`, `about.toml` or dependency change; the default build stays
+Python-free.
+
+**Open items.**
+- Awaiting the coordinator's verification and the squash merge.
+- Dry runs are measured by no benchmark, by design (no performance claims, no benchmarks on CI runners).

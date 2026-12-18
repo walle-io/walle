@@ -7,6 +7,7 @@ pub mod cli;
 pub mod cluster_cmd;
 pub mod config;
 pub mod describe;
+pub mod dev_cmd;
 pub mod dlq;
 pub mod docs;
 pub mod health;

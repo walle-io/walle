@@ -620,3 +620,76 @@ impl Drop for Proxy {
         self.set_up(false);
     }
 }
+
+/// The `walle_enrich` connections waiting in `pg_sleep`.
+async fn sleeping(admin: &mut PgConnection) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE application_name = 'walle_enrich' AND wait_event = 'PgSleep'",
+    )
+    .fetch_one(admin)
+    .await
+    .unwrap()
+}
+
+/// Ruling P10: the API's dry-run enricher ([`PgEnricher::capped`] at 2, as `walle run` builds
+/// it) and the workers' enricher on one database. While dry-run lookups hold both of the dry-run
+/// pool's connections (each in `pg_sleep`), a live lookup still completes at once, though the
+/// live pool is only 2 connections too: a shared pool would be saturated. A third dry-run lookup
+/// waits for a dry-run slot.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn capped_enricher_never_takes_live_connections() {
+    let (_pg, url) = start_pg().await;
+    // Sleeps 3 s for a lookup of key 2 only.
+    const SLOW_FOR_2: &str = "SELECT id, name FROM customers WHERE id = ANY($1::int8[]) AND \
+         CASE WHEN 2 = ANY($1::int8[]) THEN (SELECT true FROM pg_sleep(3)) ELSE true END";
+    let live = spec("customer", SLOW_FOR_2, "id", &url);
+    let mut asked = live.clone();
+    asked.max_connections = 8;
+    let live = PgEnricher::new(vec![live]);
+    live.prepare().await.expect("prepare");
+    let dry = Arc::new(PgEnricher::capped(vec![asked], 2));
+
+    let dry_runs: Vec<JoinHandle<Duration>> = (0..3)
+        .map(|_| {
+            let dry = Arc::clone(&dry);
+            tokio::spawn(async move {
+                let started = Instant::now();
+                dry.lookup("customer", &keys(&["2"]))
+                    .await
+                    .expect("dry run");
+                started.elapsed()
+            })
+        })
+        .collect();
+    let mut admin = PgConnection::connect(&url).await.expect("connect");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sleeping(&mut admin).await < 2 {
+        assert!(Instant::now() < deadline, "the dry runs never slept");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(sleeping(&mut admin).await, 2, "two dry-run connections");
+
+    let started = Instant::now();
+    let rows = live.lookup("customer", &keys(&["1"])).await.expect("live");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(1), "live lookup took {took:?}");
+    assert_eq!(rows["1"]["name"], "Ada");
+    assert_eq!(
+        sleeping(&mut admin).await,
+        2,
+        "the dry runs still hold both of theirs"
+    );
+
+    let mut took: Vec<Duration> = Vec::new();
+    for run in dry_runs {
+        took.push(run.await.unwrap());
+    }
+    took.sort();
+    assert!(
+        took[2] >= Duration::from_secs(5),
+        "the third dry run waited for a dry-run slot: {took:?}"
+    );
+}

@@ -8,7 +8,9 @@
 //! version of each, else from a read-only catalog read of its source (as `walle types generate`
 //! does); a table neither knows, but that `tables.include` names exactly, is listed without a
 //! schema, so its functions load unchecked (P5). Pipelines load one at a time, on a blocking
-//! thread, before any reader or worker starts: one failure stops the start.
+//! thread, before any reader or worker starts: one failure stops the start. An API-only process
+//! loads its dry runs' steps the same way ([`load_for_dry_runs`]), but a failure there leaves
+//! that pipeline without dry runs and stops nothing (ruling P15).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -258,13 +260,19 @@ pub fn load(
     })
 }
 
-/// Every source's catalog that a pipeline with functions reads, by source id.
-async fn catalogs(config: &Config) -> BTreeMap<String, Result<Vec<PublishedTable>, String>> {
+/// Which pipelines a load reads for.
+type Selected<'a> = dyn Fn(&PipelineConfig) -> bool + Sync + 'a;
+
+/// Every source's catalog that a pipeline `selected` with functions reads, by source id.
+async fn catalogs(
+    config: &Config,
+    selected: &Selected<'_>,
+) -> BTreeMap<String, Result<Vec<PublishedTable>, String>> {
     let mut out = BTreeMap::new();
     let used: HashSet<&str> = config
         .pipelines
         .iter()
-        .filter(|p| !p.functions.is_empty())
+        .filter(|p| !p.functions.is_empty() && selected(p))
         .map(|p| p.source.as_str())
         .collect();
     for source in config
@@ -283,13 +291,18 @@ async fn catalogs(config: &Config) -> BTreeMap<String, Result<Vec<PublishedTable
     out
 }
 
-/// Every source's schema history that a pipeline with functions reads, by source id.
+/// Every source's schema history that a pipeline `selected` with functions reads, by source id.
 async fn histories(
     config: &Config,
     registry: &dyn SchemaRegistry,
+    selected: &Selected<'_>,
 ) -> Result<BTreeMap<String, Vec<TableSchema>>, String> {
     let mut out = BTreeMap::new();
-    for pipeline in config.pipelines.iter().filter(|p| !p.functions.is_empty()) {
+    for pipeline in config
+        .pipelines
+        .iter()
+        .filter(|p| !p.functions.is_empty() && selected(p))
+    {
         if out.contains_key(&pipeline.source) {
             continue;
         }
@@ -316,57 +329,202 @@ pub async fn load_all(
 }
 
 /// [`load_all`] with the interpreter's venv given.
-async fn load_all_with(
+pub(crate) async fn load_all_with(
     config: &Config,
     registry: &dyn SchemaRegistry,
     meter: &Meter,
     venv: PathBuf,
 ) -> Result<BTreeMap<String, Arc<dyn PythonStep>>, String> {
-    if !any(config) {
-        return Ok(BTreeMap::new());
+    load_selected(config, registry, meter, venv, &|_| true).await
+}
+
+/// `walle dev`: the step of pipeline `id` alone, loaded as [`load_all`] loads it; `None` when it
+/// has no functions.
+pub async fn load_one(
+    config: &Config,
+    registry: &dyn SchemaRegistry,
+    meter: &Meter,
+    id: &str,
+) -> Result<Option<Arc<dyn PythonStep>>, String> {
+    let has_functions = |p: &PipelineConfig| p.id == id && !p.functions.is_empty();
+    if !config.pipelines.iter().any(has_functions) {
+        return Ok(None);
     }
-    let histories = histories(config, registry).await?;
-    let catalogs = catalogs(config).await;
+    load_one_with(config, registry, meter, venv()?, id).await
+}
+
+/// [`load_one`] with the interpreter's venv given.
+pub(crate) async fn load_one_with(
+    config: &Config,
+    registry: &dyn SchemaRegistry,
+    meter: &Meter,
+    venv: PathBuf,
+    id: &str,
+) -> Result<Option<Arc<dyn PythonStep>>, String> {
+    let mut steps = load_selected(config, registry, meter, venv, &|p| p.id == id).await?;
+    Ok(steps.remove(id))
+}
+
+/// Each pipeline's step, or why it did not load, by pipeline id.
+pub type Loads = BTreeMap<String, Result<Arc<dyn PythonStep>, String>>;
+
+/// Who loads: `walle run` for its workers (or `walle dev`), or an API-only process for its dry
+/// runs (P15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Loader {
+    /// The first failure fails the load.
+    Start,
+    /// A failure leaves that pipeline out and the load goes on; the messages say `dry run: `.
+    DryRuns,
+}
+
+impl Loader {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Start => "",
+            Self::DryRuns => "dry run: ",
+        }
+    }
+}
+
+/// The steps of the pipelines `selected`, by pipeline id.
+async fn load_selected(
+    config: &Config,
+    registry: &dyn SchemaRegistry,
+    meter: &Meter,
+    venv: PathBuf,
+    selected: &Selected<'_>,
+) -> Result<BTreeMap<String, Arc<dyn PythonStep>>, String> {
+    // A `Start` load fails at its first failure: every load in it succeeded.
+    load_each(config, registry, meter, venv, selected, Loader::Start)
+        .await?
+        .into_iter()
+        .map(|(id, step)| step.map(|step| (id, step)))
+        .collect()
+}
+
+/// The API's own steps in a process without workers (D5): every pipeline with functions,
+/// each on its own, so one that fails to load is left out (its dry runs answer `503`) and the
+/// process still starts (ruling P15). Loaded with no meter, so this process records none of the
+/// pipelines' `walle.transform.*` series, which are the workers' (D11); its messages begin
+/// `dry run: `, so they are not taken for the workers'.
+pub async fn load_for_dry_runs(config: &Config, registry: &dyn SchemaRegistry) -> Loads {
+    if !any(config) {
+        return Loads::new();
+    }
+    match venv() {
+        Ok(venv) => load_for_dry_runs_with(config, registry, venv).await,
+        Err(e) => each_failed(config, &e),
+    }
+}
+
+/// [`load_for_dry_runs`] with the interpreter's venv given.
+pub(crate) async fn load_for_dry_runs_with(
+    config: &Config,
+    registry: &dyn SchemaRegistry,
+    venv: PathBuf,
+) -> Loads {
+    use opentelemetry::metrics::MeterProvider as _;
+    let meter = opentelemetry::metrics::noop::NoopMeterProvider::new().meter("walle");
+    load_each(config, registry, &meter, venv, &|_| true, Loader::DryRuns)
+        .await
+        .unwrap_or_else(|e| each_failed(config, &e))
+}
+
+/// Every pipeline with functions, failed with `why`.
+fn each_failed(config: &Config, why: &str) -> Loads {
+    config
+        .pipelines
+        .iter()
+        .filter(|p| !p.functions.is_empty())
+        .map(|p| (p.id.clone(), Err(why.to_owned())))
+        .collect()
+}
+
+/// The steps of the pipelines `selected`, or why each did not load. `Err`: nothing could load
+/// (the schema registry or the interpreter), or, for [`Loader::Start`], the first failure.
+async fn load_each(
+    config: &Config,
+    registry: &dyn SchemaRegistry,
+    meter: &Meter,
+    venv: PathBuf,
+    selected: &Selected<'_>,
+    loader: Loader,
+) -> Result<Loads, String> {
+    if !config
+        .pipelines
+        .iter()
+        .any(|p| !p.functions.is_empty() && selected(p))
+    {
+        return Ok(Loads::new());
+    }
+    let prefix = loader.prefix();
+    let histories = histories(config, registry, selected).await?;
+    let catalogs = catalogs(config, selected).await;
+    let mut loads = Loads::new();
     let mut inputs = Vec::new();
     for (index, pipeline) in config.pipelines.iter().enumerate() {
-        if pipeline.functions.is_empty() {
+        if pipeline.functions.is_empty() || !selected(pipeline) {
             continue;
         }
         let catalog = &catalogs[&pipeline.source];
         if let Err(why) = catalog {
             tracing::warn!(
                 pipeline = %pipeline.id,
-                "cannot read the source's catalog ({why}); its functions are typed from the \
-                 schema registry only"
+                "{prefix}cannot read the source's catalog ({why}); its functions are typed from \
+                 the schema registry only"
             );
         }
         let registered = histories[&pipeline.source].clone();
-        let tables = source_tables(pipeline, registered, catalog)
-            .map_err(|e| format!("pipeline {}: {e}", pipeline.id))?;
-        inputs.push((index, tables, catalog.as_ref().err().cloned()));
+        match source_tables(pipeline, registered, catalog) {
+            Ok(tables) => inputs.push((index, tables, catalog.as_ref().err().cloned())),
+            Err(e) => {
+                let e = format!("pipeline {}: {e}", pipeline.id);
+                if loader == Loader::Start {
+                    return Err(e);
+                }
+                loads.insert(pipeline.id.clone(), Err(e));
+            }
+        }
+    }
+    if inputs.is_empty() {
+        return Ok(loads);
     }
     let config = config.clone();
     let meter = meter.clone();
-    tokio::task::spawn_blocking(move || {
-        let runtime = start(&venv, &meter)?;
-        let mut steps: BTreeMap<String, Arc<dyn PythonStep>> = BTreeMap::new();
+    let loaded = tokio::task::spawn_blocking(move || {
+        let mut runtime = start(&venv, &meter)?;
+        runtime.log_prefix = prefix;
+        let mut loads = Loads::new();
         for (index, tables, catalog_error) in inputs {
-            let step = load(&runtime, &config, index, tables, catalog_error.as_deref())?;
             let pipeline = &config.pipelines[index];
+            let step = match load(&runtime, &config, index, tables, catalog_error.as_deref()) {
+                Ok(step) => step,
+                Err(e) if loader == Loader::Start => return Err(e),
+                Err(e) => {
+                    loads.insert(pipeline.id.clone(), Err(e));
+                    continue;
+                }
+            };
             for function in rekeying(pipeline) {
-                tracing::warn!(pipeline = %pipeline.id, "{function} {FUNCTION_REKEYS}");
+                tracing::warn!(pipeline = %pipeline.id, "{prefix}{function} {FUNCTION_REKEYS}");
             }
             tracing::info!(
                 pipeline = %pipeline.id,
                 functions = pipeline.functions.len(),
-                "python functions loaded"
+                "{prefix}python functions loaded"
             );
-            steps.insert(pipeline.id.clone(), Arc::new(step));
+            loads.insert(
+                pipeline.id.clone(),
+                Ok(Arc::new(step) as Arc<dyn PythonStep>),
+            );
         }
-        Ok(steps)
+        Ok(loads)
     })
     .await
-    .map_err(|e| format!("loading the python functions panicked: {e}"))?
+    .map_err(|e| format!("loading the python functions panicked: {e}"))??;
+    loads.extend(loaded);
+    Ok(loads)
 }
 
 /// `walle check`: each pipeline's functions loaded as `walle run` loads them (the annotation
@@ -398,7 +556,7 @@ async fn findings_with(
             Err(e) => Err(e.to_string()),
         };
         match registry {
-            Ok(registry) => match self::histories(config, registry.as_ref()).await {
+            Ok(registry) => match self::histories(config, registry.as_ref(), &|_| true).await {
                 Ok(h) => histories = h,
                 Err(e) => findings.push(Finding::new(
                     "python",
@@ -414,7 +572,7 @@ async fn findings_with(
                 format!("cannot read the schema registry: {e}"),
             )),
         }
-        catalogs = self::catalogs(config).await;
+        catalogs = self::catalogs(config, &|_| true).await;
     }
     findings.extend(findings_from(config, &histories, &catalogs, venv).await);
     findings

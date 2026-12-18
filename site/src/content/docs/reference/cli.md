@@ -20,6 +20,7 @@ Commands:
   schemas      Act on a source's registered table schema history
   types        Generate the Python types module of a pipeline's tables, for its functions
   backfill     Copy tables of a source to its pipelines, and watch or cancel those copies
+  dev          Try this config's transforms on the newest changes the log retains for a pipeline, or export those changes as JSON Lines for the Python SDK's tests; delivers nothing
   cluster      Show the cluster of walle processes on this system DB: modes, members, leases
   health       Probe the admin listener's `/readyz` (or `/livez`) and exit 0 or 1; for images without curl
   token        Make API tokens; needs no config
@@ -870,6 +871,168 @@ Options:
           
           [env: WALLE_LOG_FORMAT]
           [default: text]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `walle dev`
+
+Try this config's transforms on the newest changes the log retains for a pipeline, or export those changes as JSON Lines for the Python SDK's tests; delivers nothing
+
+```text
+Try this config's transforms on the newest changes the log retains for a pipeline, or export those changes as JSON Lines for the Python SDK's tests; delivers nothing
+
+Usage: walle dev [OPTIONS] <COMMAND>
+
+Commands:
+  run     Run this config's transforms, enrichment and Python functions on the newest changes the log retains for a pipeline, newest first, and print how each would leave the transform. Delivers nothing; exits 0 whatever the outcomes
+  export  Write the newest changes the log retains for a pipeline as JSON Lines, oldest first: one payload v1 change per line, as the pipeline's Python functions receive it (the input of `walle.testing.load_changes`). A change that fails or would retry before the functions is left out; then the command warns on stderr and exits 3 unless `--allow-partial`. With nothing to export it writes nothing (`--out` is left as it was), says why on stderr and exits 4. Exit 4 (nothing written) takes precedence over 3 (changes left out), and `--allow-partial` does not change 4. Only row changes (insert, update, delete, read) are sampled and exported, so `--last` counts them; `--op truncate` or `--op message` is an error
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --config <CONFIG>
+          Path to the YAML config file
+          
+          [env: WALLE_CONFIG]
+          [default: walle.yaml]
+
+      --log <LOG>
+          Log filter (tracing EnvFilter syntax)
+          
+          [env: WALLE_LOG]
+          [default: info]
+
+      --log-format <LOG_FORMAT>
+          Log line format on stdout (stderr for operator commands)
+
+          Possible values:
+          - text: Human-readable lines
+          - json: One JSON object per line
+          
+          [env: WALLE_LOG_FORMAT]
+          [default: text]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `walle dev run`
+
+Run this config's transforms, enrichment and Python functions on the newest changes the log retains for a pipeline, newest first, and print how each would leave the transform. Delivers nothing; exits 0 whatever the outcomes
+
+```text
+Run this config's transforms, enrichment and Python functions on the newest changes the log retains for a pipeline, newest first, and print how each would leave the transform. Delivers nothing; exits 0 whatever the outcomes
+
+Usage: walle dev run [OPTIONS] --pipeline <PIPELINE>
+
+Options:
+      --pipeline <PIPELINE>
+          The pipeline's id in the config
+
+      --config <CONFIG>
+          Path to the YAML config file
+          
+          [env: WALLE_CONFIG]
+          [default: walle.yaml]
+
+      --table <TABLE>
+          Only changes of this table, as `schema.table`
+
+      --log <LOG>
+          Log filter (tracing EnvFilter syntax)
+          
+          [env: WALLE_LOG]
+          [default: info]
+
+      --op <OP>
+          Only changes with this op: `insert`, `update`, `delete`, `truncate`, `message` or `read` (a backfill row)
+
+      --log-format <LOG_FORMAT>
+          Log line format on stdout (stderr for operator commands)
+
+          Possible values:
+          - text: Human-readable lines
+          - json: One JSON object per line
+          
+          [env: WALLE_LOG_FORMAT]
+          [default: text]
+
+      --wait <WAIT>
+          How long to wait for new changes when the log retains fewer than asked for, at most 10m
+          
+          [default: 10s]
+
+      --last <LAST>
+          Most samples, 1 to 10000
+          
+          [default: 20]
+
+      --json
+          Print the result as JSON, in the shape of `POST /api/v1/pipelines/{pipeline}/dry-run`
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `walle dev export`
+
+Write the newest changes the log retains for a pipeline as JSON Lines, oldest first: one payload v1 change per line, as the pipeline's Python functions receive it (the input of `walle.testing.load_changes`). A change that fails or would retry before the functions is left out; then the command warns on stderr and exits 3 unless `--allow-partial`. With nothing to export it writes nothing (`--out` is left as it was), says why on stderr and exits 4. Exit 4 (nothing written) takes precedence over 3 (changes left out), and `--allow-partial` does not change 4. Only row changes (insert, update, delete, read) are sampled and exported, so `--last` counts them; `--op truncate` or `--op message` is an error
+
+```text
+Write the newest changes the log retains for a pipeline as JSON Lines, oldest first: one payload v1 change per line, as the pipeline's Python functions receive it (the input of `walle.testing.load_changes`). A change that fails or would retry before the functions is left out; then the command warns on stderr and exits 3 unless `--allow-partial`. With nothing to export it writes nothing (`--out` is left as it was), says why on stderr and exits 4. Exit 4 (nothing written) takes precedence over 3 (changes left out), and `--allow-partial` does not change 4. Only row changes (insert, update, delete, read) are sampled and exported, so `--last` counts them; `--op truncate` or `--op message` is an error
+
+Usage: walle dev export [OPTIONS] --pipeline <PIPELINE>
+
+Options:
+      --pipeline <PIPELINE>
+          The pipeline's id in the config
+
+      --config <CONFIG>
+          Path to the YAML config file
+          
+          [env: WALLE_CONFIG]
+          [default: walle.yaml]
+
+      --table <TABLE>
+          Only changes of this table, as `schema.table`
+
+      --log <LOG>
+          Log filter (tracing EnvFilter syntax)
+          
+          [env: WALLE_LOG]
+          [default: info]
+
+      --op <OP>
+          Only changes with this op: `insert`, `update`, `delete`, `truncate`, `message` or `read` (a backfill row)
+
+      --log-format <LOG_FORMAT>
+          Log line format on stdout (stderr for operator commands)
+
+          Possible values:
+          - text: Human-readable lines
+          - json: One JSON object per line
+          
+          [env: WALLE_LOG_FORMAT]
+          [default: text]
+
+      --wait <WAIT>
+          How long to wait for new changes when the log retains fewer than asked for, at most 10m
+          
+          [default: 10s]
+
+      --last <LAST>
+          Most samples, 1 to 10000
+          
+          [default: 100]
+
+      --out <OUT>
+          Where to write: a file, or `-` for stdout
+          
+          [default: -]
+
+      --allow-partial
+          Exit 0 even when changes were left out (the warning is still printed)
 
   -h, --help
           Print help (see a summary with '-h')

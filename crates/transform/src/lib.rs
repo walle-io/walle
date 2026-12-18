@@ -56,6 +56,8 @@ pub enum Stage {
     Enrich,
     /// A Python function (plan 16c): an exception, or an output walle cannot deliver.
     Python,
+    /// The change's table schema could not be resolved (a dry run, plan 16d).
+    Schema,
 }
 
 impl Stage {
@@ -67,6 +69,7 @@ impl Stage {
             Self::Compute => "compute",
             Self::Enrich => "enrich",
             Self::Python => "python",
+            Self::Schema => "schema",
         }
     }
 }

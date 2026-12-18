@@ -25,6 +25,7 @@ process.env.HOSTNAME = "walle-demo";
 const OUT = resolve(import.meta.dir, "../../site/src/assets/screenshots");
 const CONFIG = "screenshots";
 const BLOCKED_CONFIG = "screenshots-blocked";
+const TRY_CONFIG = "screenshots-try";
 const MOBILE = { width: 375, height: 812 };
 /** A rate above zero, as the overview and pipeline pages print it (`14/s`, `0.7/s`). */
 const LIVE_RATE = /(?:[1-9]\d*|0\.\d*[1-9]\d*)\/s$/u;
@@ -32,7 +33,7 @@ const LIVE_RATE = /(?:[1-9]\d*|0\.\d*[1-9]\d*)\/s$/u;
 async function shoot(
   page: Page,
   name: string,
-  { idle = true }: { idle?: boolean } = {}
+  { idle = true, fullPage = false }: { idle?: boolean; fullPage?: boolean } = {}
 ): Promise<void> {
   // The tail's event stream never goes idle; its page waits on its events instead.
   if (idle) {
@@ -41,6 +42,7 @@ async function shoot(
   }
   await page.screenshot({
     animations: "disabled",
+    fullPage,
     path: `${OUT}/${name}.png`,
   });
 }
@@ -209,6 +211,50 @@ test.describe("desktop", () => {
     await expect(events).toContainText("demo");
     await forBothThemes(page, async (scheme) => {
       await shoot(page, `tail-${scheme}`, { idle: false });
+    });
+  });
+
+  it("try", async ({ page, stacks }) => {
+    const stack = await stacks.get("tokens", TRY_CONFIG);
+    await signedIn(page, stack);
+    // `trial` casts `customer` to an integer and drops totals from 100: two rows are delivered,
+    // one is filtered and one fails at the cast (so the export is partial).
+    await stack.sql(
+      `insert into public.orders (customer, total) values
+         ('1001', 12), ('1002', 30), ('1003', 250), ('not-a-number', 7);`
+    );
+    await page.goto(`${stack.baseURL}/pipelines/trial?tab=try`);
+    await expect(page.getByRole("button", { name: "Run" })).toBeVisible();
+    await forBothThemes(page, async (scheme) => {
+      await shoot(page, `try-empty-${scheme}`);
+    });
+
+    await page.getByLabel("Table").fill("public.orders");
+    await page.getByLabel("Limit").fill("4");
+    await page.getByLabel("Wait (seconds)").fill("5");
+    const samples = page.getByRole("list", { name: "Samples" });
+    await expect(async () => {
+      await page.getByRole("button", { name: "Run" }).click();
+      await expect(
+        samples.getByText("Delivered: 1 output").first()
+      ).toBeVisible({ timeout: 8000 });
+      await expect(
+        samples.getByText("Filtered", { exact: true }).first()
+      ).toBeVisible();
+      await expect(
+        samples.getByText("Failed", { exact: true }).first()
+      ).toBeVisible();
+    }).toPass({ timeout: 60_000 });
+    await forBothThemes(page, async (scheme) => {
+      // Full page: each card holds its change and outputs, so the list is taller than the window.
+      await shoot(page, `try-results-${scheme}`, { fullPage: true });
+    });
+
+    await page.getByRole("button", { name: "Download for pytest" }).click();
+    const dialog = page.getByRole("dialog", { name: "Save a partial file?" });
+    await expect(dialog).toContainText(/\d+ changes? skipped: /u);
+    await forBothThemes(page, async (scheme) => {
+      await shoot(page, `try-partial-download-${scheme}`);
     });
   });
 

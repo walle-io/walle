@@ -1164,6 +1164,50 @@ pipelines:
         assert!(!out.contains("pipeline p1: enrich: "), "{out}");
     }
 
+    /// Ruling P11: `walle check --connect` prepares every pipeline's enrichment queries, the
+    /// same `enrich_slots` the API's dry runs look up through (`run::devloop_enricher`), so an
+    /// invalid one an api-only process would show only at its first dry run fails the check.
+    /// No Docker: a key holding a NUL character is invalid before any connection.
+    #[tokio::test]
+    async fn check_prepares_every_pipelines_enrichments() {
+        let yaml = "
+system_db: postgres://u:pw4321@127.0.0.1:1/walle
+sources:
+  - { id: main, kind: postgres, connection: 'postgres://u:pw4321@127.0.0.1:1/app', publication: pub }
+pipelines:
+  - id: p1
+    source: main
+    sink: { kind: stdout }
+    enrich:
+      - { name: customer, tables: [public.orders], query: \"SELECT 1 AS id\", key: \"i\\0d\", join_on: after.c }
+  - id: p2
+    source: main
+    sink: { kind: stdout }
+    enrich:
+      - { name: plan, tables: [public.orders], query: \"SELECT 1 AS id\", key: id, join_on: after.p }
+      - { name: region, tables: [public.orders], query: \"SELECT 1 AS id\", key: id, join_on: after.r }
+";
+        let (ok, out) = check_yaml(yaml, true, false).await;
+        assert!(!ok, "{out}");
+        let enrich: Vec<&str> = out.lines().filter(|l| l.contains(": enrich: ")).collect();
+        assert_eq!(enrich.len(), 3, "{out}");
+        assert!(
+            enrich[0].starts_with(
+                "fail  pipeline p1: enrich: pipelines[0].enrich[0] (customer): invalid query: key \
+                 holds a NUL character"
+            ),
+            "{out}"
+        );
+        assert!(
+            enrich[1].starts_with("warn  pipeline p2: enrich: pipelines[1].enrich[0] (plan): "),
+            "{out}"
+        );
+        assert!(
+            enrich[2].starts_with("warn  pipeline p2: enrich: pipelines[1].enrich[1] (region): "),
+            "{out}"
+        );
+    }
+
     #[tokio::test]
     #[cfg(feature = "nats")]
     async fn check_reports_unreachable_nats_as_fail() {

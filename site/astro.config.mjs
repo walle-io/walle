@@ -70,6 +70,7 @@ export default defineConfig({
               icon: "open-book",
               items: [
                 group("Getting started", "getting-started"),
+                group("Guides", "guides"),
                 group("Concepts", "concepts"),
                 group("Sources", "sources"),
                 group("Sinks", "sinks"),

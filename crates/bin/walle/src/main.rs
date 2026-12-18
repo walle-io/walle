@@ -10,7 +10,7 @@ use walle::{
     cli::{Cli, Command, LogFormat, Role},
     cluster_cmd,
     config::{Config, LogMasker},
-    describe, dlq, health, log_cmd,
+    describe, dev_cmd, dlq, health, log_cmd,
     masking::MaskingMakeWriter,
     migrate, run, schemas, shutdown as stop, token, types_cmd,
 };
@@ -54,7 +54,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if let Some(Command::SessionKey) = &cli.command {
-        token::run_session_key(&mut std::io::stdout().lock(), &mut std::io::stderr().lock())?;
+        token::run_session_key(&mut std::io::stdout().lock(), &mut std::io::stderr())?;
         return Ok(());
     }
     // `check` reports a config that does not load as a finding, so it runs before the load.
@@ -87,6 +87,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
             Command::Dlq(_)
                 | Command::Log(_)
                 | Command::Backfill(_)
+                | Command::Dev(_)
                 | Command::Schemas(_)
                 | Command::Types(_)
                 | Command::Cluster(_)
@@ -115,6 +116,25 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(e.into());
         }
         return Ok(());
+    }
+    if let Some(Command::Dev(args)) = cli.command {
+        let mut out = std::io::stdout().lock();
+        // Unlocked: the logs go to stderr, from other threads too (the Python load, the type
+        // check thread, SQLite's connection threads), and would block on a lock held here.
+        let mut warn = std::io::stderr();
+        return match dev_cmd::connect_and_run_dev(&config, args.action, &mut out, &mut warn).await {
+            Ok(dev_cmd::DevOutcome::Done) => Ok(()),
+            Ok(outcome @ (dev_cmd::DevOutcome::Partial | dev_cmd::DevOutcome::Empty)) => {
+                use std::io::Write as _;
+                out.flush()?;
+                std::process::exit(outcome.exit_code());
+            }
+            Err(e) => {
+                let e = config.interpolated.mask(e.to_string());
+                tracing::error!(error = %e, "dev command failed");
+                Err(e.into())
+            }
+        };
     }
     if let Some(Command::Cluster(args)) = cli.command {
         let mut out = std::io::stdout().lock();

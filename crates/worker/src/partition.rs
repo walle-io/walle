@@ -104,6 +104,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 use walle_core::cluster::LeaseGuard;
@@ -121,7 +122,8 @@ use walle_core::sink::{
 use walle_core::{Change, EnrichError, EnrichErrorKind};
 use walle_telemetry::trace::deliver_span;
 use walle_transform::{
-    Built, FilterReason, OnTransformError, Outputs, Runner, Stage, TransformError, Verdict,
+    Built, FilterReason, OnTransformError, Outputs, Runner, Stage, Transform, TransformError,
+    Verdict,
 };
 
 use crate::policy::{Clock, Discard, INFRA_RETRY, Jitter, backoff, micros};
@@ -294,7 +296,7 @@ enum Plan {
 }
 
 /// One change between [`Runner::select_and_filter`] and the rest of the transform.
-enum Staged {
+pub(crate) enum Staged {
     /// Not looked at yet: [`Runner::apply`] decides it (no enrichment in the pipeline).
     Apply(Change),
     /// Kept by the selection and filter, enriched: [`Runner::finish`] decides it.
@@ -307,6 +309,125 @@ enum Staged {
     /// of the transform would decide: never joined, so it neither adds keys to a lookup nor
     /// fails with it.
     Blocked(Change),
+}
+
+/// Answers [`enrich_changes`]' lookups: one per enrichment per batch.
+pub(crate) trait Lookup: Sync {
+    /// The rows of enrichment `name` for `keys`, by key text.
+    fn lookup<'a>(
+        &'a self,
+        name: &'a str,
+        keys: &'a [String],
+    ) -> BoxFuture<'a, Result<HashMap<String, serde_json::Value>, EnrichError>>;
+
+    /// Whether a lookup error of kind [`EnrichErrorKind::Query`] fails the changes that needed
+    /// it (stage `enrich`) instead of making them retry. The worker retries every lookup error;
+    /// a dry run fails on an invalid query, which a worker's start would have refused (P12).
+    fn query_error_fails(&self) -> bool {
+        false
+    }
+}
+
+/// The worker's lookups are timed, counted and logged ([`PartitionWorker::lookup`]).
+impl Lookup for PartitionWorker {
+    fn lookup<'a>(
+        &'a self,
+        name: &'a str,
+        keys: &'a [String],
+    ) -> BoxFuture<'a, Result<HashMap<String, serde_json::Value>, EnrichError>> {
+        Box::pin(PartitionWorker::lookup(self, name, keys))
+    }
+}
+
+/// Per enrichment, one lookup of the distinct join values (canonical text, in first-seen order)
+/// of the [`Staged::Finish`] changes whose table it matches, each of which gets its row (or
+/// `null`) in `enriched`. An enrichment that matches no change, or only null join values, makes
+/// no call. A lookup error makes every change that needed it (a non-null join value)
+/// [`Staged::Unsent`] with a retryable error `enrich <name>: <message>` (or fails it, stage
+/// `enrich`, for a [`EnrichErrorKind::Query`] error when [`Lookup::query_error_fails`]); a
+/// `join_on` error or a missing `required` row fails the change (stage `enrich`). Other stages
+/// are left as they are.
+///
+/// Shared by the worker ([`PartitionWorker::enrich`], whose `lookup` is timed and counted) and
+/// the dry run ([`crate::chain::Chain`], whose is not), so both group lookups the same way (D6).
+pub(crate) async fn enrich_changes(
+    transform: &Transform,
+    runner: &Runner,
+    staged: &mut [Staged],
+    lookup: &impl Lookup,
+) {
+    for (i, enrichment) in transform.enrichments().iter().enumerate() {
+        let name = enrichment.name();
+        // The changes it enriches (by index into `staged`) and their join values (by index
+        // into `keys`, the distinct ones in first-seen order).
+        let mut joins: Vec<(usize, Option<usize>)> = Vec::new();
+        let mut keys: Vec<String> = Vec::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for (j, stage) in staged.iter_mut().enumerate() {
+            let Staged::Finish(change) = stage else {
+                continue;
+            };
+            if !enrichment.matches(&change.namespace, &change.table) {
+                continue;
+            }
+            match runner.join_value(i, change) {
+                Ok(value) => {
+                    let key = value.map(|key| match seen.get(&key) {
+                        Some(&k) => k,
+                        None => {
+                            seen.insert(key.clone(), keys.len());
+                            keys.push(key);
+                            keys.len() - 1
+                        }
+                    });
+                    joins.push((j, key));
+                }
+                Err(error) => *stage = Staged::Decided(Verdict::Failed(error)),
+            }
+        }
+        if joins.is_empty() {
+            continue;
+        }
+        let rows = if keys.is_empty() {
+            Ok(HashMap::new())
+        } else {
+            lookup.lookup(name, &keys).await
+        };
+        for (j, value) in joins {
+            let Staged::Finish(change) = &mut staged[j] else {
+                unreachable!("only kept changes are joined");
+            };
+            let row = match (&rows, &value) {
+                (_, None) => None,
+                (Err(error), Some(_)) => {
+                    let message = format!("enrich {name}: {}", error.message);
+                    staged[j] =
+                        if error.kind == EnrichErrorKind::Query && lookup.query_error_fails() {
+                            Staged::Decided(Verdict::Failed(TransformError {
+                                stage: Stage::Enrich,
+                                message,
+                            }))
+                        } else {
+                            Staged::Unsent(SinkError::retryable(message))
+                        };
+                    continue;
+                }
+                (Ok(rows), Some(k)) => match rows.get(&keys[*k]) {
+                    Some(row) => Some(row.clone()),
+                    None if enrichment.required() => {
+                        staged[j] = Staged::Decided(Verdict::Failed(TransformError {
+                            stage: Stage::Enrich,
+                            message: format!("enrich {name}: no row for key {}", keys[*k]),
+                        }));
+                        continue;
+                    }
+                    None => None,
+                },
+            };
+            Arc::make_mut(change.enriched.get_or_insert_with(Default::default))
+                .insert(name.to_owned(), row);
+        }
+    }
 }
 
 /// The changes of a batch, staged for the rest of the transform, in order. Without enrichment
@@ -2075,13 +2196,8 @@ impl PartitionWorker {
         Stages::Enriched(self.enrich(changes, blocked).await.into_iter())
     }
 
-    /// The selection and filter of every change of a batch, then, per enrichment, one lookup of
-    /// the distinct join values (canonical text, in first-seen order) of the kept changes whose
-    /// table it matches, each of which gets its row (or `null`) in `enriched`. An enrichment
-    /// that matches no change, or only null join values, makes no call. A lookup error makes
-    /// every change that needed it (a non-null join value) [`Staged::Unsent`] with a retryable
-    /// error `enrich <name>: <message>`; a `join_on` error or a missing `required` row fails the
-    /// change (stage `enrich`). A change whose key is `blocked` is filtered as usual but never
+    /// The selection and filter of every change of a batch, then the batch's lookups
+    /// ([`enrich_changes`]). A change whose key is `blocked` is filtered as usual but never
     /// joined ([`Staged::Blocked`]).
     async fn enrich(
         &mut self,
@@ -2098,72 +2214,7 @@ impl PartitionWorker {
                 None => Staged::Finish(change),
             })
             .collect();
-        for (i, enrichment) in transform.enrichments().iter().enumerate() {
-            let name = enrichment.name();
-            // The changes it enriches (by index into `staged`) and their join values (by index
-            // into `keys`, the distinct ones in first-seen order).
-            let mut joins: Vec<(usize, Option<usize>)> = Vec::new();
-            let mut keys: Vec<String> = Vec::new();
-            let mut seen: HashMap<String, usize> = HashMap::new();
-            for (j, stage) in staged.iter_mut().enumerate() {
-                let Staged::Finish(change) = stage else {
-                    continue;
-                };
-                if !enrichment.matches(&change.namespace, &change.table) {
-                    continue;
-                }
-                match self.runner.join_value(i, change) {
-                    Ok(value) => {
-                        let key = value.map(|key| match seen.get(&key) {
-                            Some(&k) => k,
-                            None => {
-                                seen.insert(key.clone(), keys.len());
-                                keys.push(key);
-                                keys.len() - 1
-                            }
-                        });
-                        joins.push((j, key));
-                    }
-                    Err(error) => *stage = Staged::Decided(Verdict::Failed(error)),
-                }
-            }
-            if joins.is_empty() {
-                continue;
-            }
-            let rows = if keys.is_empty() {
-                Ok(HashMap::new())
-            } else {
-                self.lookup(name, &keys).await
-            };
-            for (j, value) in joins {
-                let Staged::Finish(change) = &mut staged[j] else {
-                    unreachable!("only kept changes are joined");
-                };
-                let row = match (&rows, &value) {
-                    (_, None) => None,
-                    (Err(error), Some(_)) => {
-                        staged[j] = Staged::Unsent(SinkError::retryable(format!(
-                            "enrich {name}: {}",
-                            error.message
-                        )));
-                        continue;
-                    }
-                    (Ok(rows), Some(k)) => match rows.get(&keys[*k]) {
-                        Some(row) => Some(row.clone()),
-                        None if enrichment.required() => {
-                            staged[j] = Staged::Decided(Verdict::Failed(TransformError {
-                                stage: Stage::Enrich,
-                                message: format!("enrich {name}: no row for key {}", keys[*k]),
-                            }));
-                            continue;
-                        }
-                        None => None,
-                    },
-                };
-                Arc::make_mut(change.enriched.get_or_insert_with(Default::default))
-                    .insert(name.to_owned(), row);
-            }
-        }
+        enrich_changes(&transform, &self.runner, &mut staged, &*self).await;
         staged
     }
 

@@ -361,6 +361,9 @@ def test_tag_order() -> None:
 `run` passes a per-change function only the changes its parameter type names, and a batch function
 one `Batch` of all of them. `run(fn, changes, specials="allow")` mirrors the `specials` setting.
 
+To try functions on real changes, and to export those changes for your tests, see
+[Developing transforms](/walle/guides/developing-transforms/).
+
 ## The image
 
 `walle:<version>-python` is built from the Dockerfile's `python` target. It has the `walle` binary

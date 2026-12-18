@@ -141,6 +141,9 @@ pub struct Runtime {
     pub metrics: PythonMetrics,
     /// How often a stale function's type check ERROR may be logged; [`ERROR_INTERVAL`].
     pub error_interval: Duration,
+    /// Starts each type check message: empty for a worker's steps, `dry run: ` for the steps an
+    /// API-only process loads for its dry runs, so they are not taken for the workers'.
+    pub log_prefix: &'static str,
 }
 
 impl Runtime {
@@ -150,6 +153,7 @@ impl Runtime {
             checker,
             metrics,
             error_interval: ERROR_INTERVAL,
+            log_prefix: "",
         }
     }
 }
@@ -747,18 +751,19 @@ impl Inner {
         if previous.as_ref() == Some(&verdict) {
             return;
         }
+        let prefix = self.runtime.log_prefix;
         match &verdict {
             Verdict::Passed => match previous {
                 Some(Verdict::Failed(_)) => tracing::info!(
                     pipeline = %self.pipeline,
                     function = %f.name,
-                    "python function {} passes its type check again",
+                    "{prefix}python function {} passes its type check again",
                     f.name
                 ),
                 Some(_) => tracing::info!(
                     pipeline = %self.pipeline,
                     function = %f.name,
-                    "python function {} passes its type check",
+                    "{prefix}python function {} passes its type check",
                     f.name
                 ),
                 None => {}
@@ -766,8 +771,8 @@ impl Inner {
             Verdict::Unchecked(tables) => tracing::warn!(
                 pipeline = %self.pipeline,
                 function = %f.name,
-                "python function {} is not type checked: no schema yet for {}; it is checked when \
-                 the first change of each arrives",
+                "{prefix}python function {} is not type checked: no schema yet for {}; it is \
+                 checked when the first change of each arrives",
                 f.name,
                 tables.join(", ")
             ),
@@ -777,7 +782,7 @@ impl Inner {
                         pipeline = %self.pipeline,
                         function = %f.name,
                         table = %table,
-                        "python function {} is not type checked: the pipeline's columns rules \
+                        "{prefix}python function {} is not type checked: the pipeline's columns rules \
                          cannot be applied to {table} ({why}); its changes fail at stage columns \
                          until a schema version they apply to arrives",
                         f.name
@@ -805,8 +810,9 @@ impl Inner {
             pipeline = %self.pipeline,
             function = %f.name,
             diagnostics = %diagnostics.join("\n"),
-            "python function {} fails its type check after a schema change; it keeps running \
+            "{}python function {} fails its type check after a schema change; it keeps running \
              on its old types, and its runtime errors follow on_transform_error",
+            self.runtime.log_prefix,
             f.name
         );
     }

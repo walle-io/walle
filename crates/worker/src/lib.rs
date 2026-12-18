@@ -51,6 +51,7 @@
 //! partitions make no call and deliver nothing past the Python step ([`Worker::python_status`]).
 
 mod assignment;
+pub mod chain;
 mod partition;
 mod policy;
 mod python;

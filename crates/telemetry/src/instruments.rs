@@ -494,6 +494,26 @@ impl PythonMetrics {
     }
 }
 
+/// The developer loop's dry runs and sample exports (plan 16d, D11), by the API. Attributes:
+/// `pipeline`, `kind` (`dry_run` or `export`) and `outcome` (`ok`, `error` or `busy`). A dry run
+/// records nothing under the pipeline's `walle.transform.*` or delivery instruments.
+#[derive(Clone, Debug)]
+pub struct DevloopMetrics {
+    pub runs: Counter<u64>,
+}
+
+impl DevloopMetrics {
+    pub fn new(meter: &Meter) -> Self {
+        Self {
+            runs: counter(
+                meter,
+                "walle.devloop.runs",
+                "Dry runs and sample exports of a pipeline, by kind and outcome",
+            ),
+        }
+    }
+}
+
 /// NATS sink side. Attributes: `stream` on `duplicates`; `event` (`connected`, `disconnected`,
 /// `server_error`, `slow_consumer`, `lame_duck`, `client_error`) on `connection_events`.
 #[derive(Clone, Debug)]

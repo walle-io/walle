@@ -2006,6 +2006,139 @@
         "x-walle-data-read": "optional"
       }
     },
+    "/api/v1/pipelines/{pipeline}/dry-run": {
+      "post": {
+        "tags": [
+          "devloop"
+        ],
+        "summary": "Dry-run a pipeline on its newest retained changes (operator and `data:read`).",
+        "description": "Reads the newest `limit` changes the log still retains for the pipeline, across its\npartitions, newest first (scanning at most 50000 entries); with fewer, waits up to `wait_ms`\nfor new ones. Runs each through the pipeline's deployed transform (selection, filter,\nenrichment, built-ins, Python functions and route) and delivers nothing: no sink, offsets,\nparking or pipeline metrics. Each sample shows the change as the Python functions receive it\n(never the raw log row) and how it would leave the transform. A retryable failure is\n`would_retry`, never retried.\n\nThe log keeps delivered changes only for `log.retention.keep` (default 0): with none\nretained the answer has no samples and a `hint`. The request is audited with its parameters\nonly, counts against the mutation rate limit, and finishes within 25 s. One dry run or\nexport of a pipeline runs at a time per process.",
+        "operationId": "dry_run_pipeline",
+        "parameters": [
+          {
+            "name": "pipeline",
+            "in": "path",
+            "description": "The pipeline id from the config",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DryRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The samples, newest first, and their outcomes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DryRunResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not valid, `table` is not `schema.table`, `op` is not an op name, `limit` is not 1 to 200, or `wait_ms` is over 20000",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No pipeline has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A dry run or export of this pipeline is running",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Over the caller's mutation rate limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable: the log cannot be read, the dry runs' stuck Python calls are at their cap, the pipeline's functions failed to load in this API-only process, or the run did not finish within 25 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-walle-role": "operator",
+        "x-walle-data-read": "required"
+      }
+    },
     "/api/v1/pipelines/{pipeline}/pause": {
       "post": {
         "tags": [
@@ -2248,6 +2381,193 @@
         },
         "x-walle-role": "operator",
         "x-walle-data-read": "none"
+      }
+    },
+    "/api/v1/pipelines/{pipeline}/samples": {
+      "get": {
+        "tags": [
+          "devloop"
+        ],
+        "summary": "Export a pipeline's newest retained changes as JSON Lines (viewer and `data:read`).",
+        "description": "Reads the samples as the dry run does, then answers, oldest first, one payload v1 object per\nline of each change as the pipeline's Python functions would receive it: after enrichment and\nthe built-ins (masks and hashes applied), never the raw log row. A change the built-ins drop\nis left out; a fan-out gives each output. A change that fails or would retry before the\nfunctions (an enrichment outage, say) is left out too, and counted in the `walle-skipped`\nheader, with the first one's stage in `walle-skipped-reason` (`<stage> failed` or\n`would_retry`, never the message). This is the input of the Python SDK's\n`walle.testing.load_changes`. Only row changes are sampled and exported, so `limit` counts\nthem: a truncate or a message is passed over (not counted as skipped), and `op=truncate` or\n`op=message` answers `400`. When nothing can be exported (the log holds none of the\npipeline's changes, see `log.retention.keep`), the body is empty and the `walle-hint` header\nsays why.\n\nAudited with its parameters only, counted against the mutation rate limit, and finished\nwithin 25 s. One dry run or export of a pipeline runs at a time per process.",
+        "operationId": "export_samples",
+        "parameters": [
+          {
+            "name": "pipeline",
+            "in": "path",
+            "description": "The pipeline id from the config",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Most samples, 1 to 200 (default 20).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 200,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "table",
+            "in": "query",
+            "description": "Only changes of this table, as `schema.table`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "op",
+            "in": "query",
+            "description": "Only changes with this op: `insert`, `update`, `delete` or `read` (a backfill row). An\nexport holds row changes only, so `truncate` and `message` are refused.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "wait_ms",
+            "in": "query",
+            "description": "How long to wait for new changes when the log holds fewer than `limit`, in\nmilliseconds, 0 to 20000 (default 10000).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 20000,
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One payload v1 change per line",
+            "headers": {
+              "walle-hint": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Why the body is empty and what to do about it; only when it is empty"
+              },
+              "walle-skipped": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "How many sampled changes failed or would retry before the Python functions, and so are not in the body"
+              },
+              "walle-skipped-reason": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Why the first of them was left out, as its stage only: `<stage> failed` or `would_retry` (never the message); only when `walle-skipped` is above 0"
+              }
+            },
+            "content": {
+              "application/jsonl": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`table` is not `schema.table`, `op` is not an op name or is not a row op (`truncate` and `message` are refused: an export holds row changes only), `limit` is not 1 to 200, or `wait_ms` is over 20000",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No pipeline has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A dry run or export of this pipeline is running",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Over the caller's mutation rate limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable: the log cannot be read, the pipeline's functions failed to load in this API-only process, or the export did not finish within 25 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "required"
       }
     },
     "/api/v1/pipelines/{pipeline}/tail": {
@@ -3486,6 +3806,230 @@
             ],
             "format": "int64",
             "description": "The `after` of the next page; `null` on the last page."
+          }
+        }
+      },
+      "DryRunOutcome": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The outputs the sink would receive.",
+            "required": [
+              "outputs",
+              "kind"
+            ],
+            "properties": {
+              "outputs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/DryRunOutput"
+                }
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "delivered"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Dropped: `table`, `op`, `filter`, `drop_if`, `explode_empty` or `python`.",
+            "required": [
+              "reason",
+              "kind"
+            ],
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "filtered"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A stage failed it: `filter`, `route`, `columns`, `compute`, `enrich`, `python` or\n`schema` (the schema registry could not be read for it).",
+            "required": [
+              "stage",
+              "message",
+              "kind"
+            ],
+            "properties": {
+              "stage": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "failed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A failure the worker would retry: an enrichment lookup error, a Python timeout, or the\ndry runs' stuck calls at their cap.",
+            "required": [
+              "reason",
+              "kind"
+            ],
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "would_retry"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "How a change would leave the transform."
+      },
+      "DryRunOutput": {
+        "type": "object",
+        "description": "One output of a delivered change.",
+        "required": [
+          "change",
+          "route"
+        ],
+        "properties": {
+          "change": {
+            "type": "object",
+            "description": "The change in payload v1."
+          },
+          "route": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "What the pipeline's `route` expressions chose: each field's text, or map of text."
+          }
+        }
+      },
+      "DryRunRequest": {
+        "type": "object",
+        "description": "What to dry-run.",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Most samples, 1 to 200.",
+            "default": 20,
+            "maximum": 200,
+            "minimum": 1
+          },
+          "table": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only changes of this table, as `schema.table`."
+          },
+          "op": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only changes with this op: `insert`, `update`, `delete`, `truncate`, `message` or\n`read`."
+          },
+          "wait_ms": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How long to wait for new changes when the log holds fewer than `limit`, in\nmilliseconds, 0 to 20000.",
+            "default": 10000,
+            "maximum": 20000,
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "DryRunResponse": {
+        "type": "object",
+        "description": "A dry run's samples, newest first.",
+        "required": [
+          "samples",
+          "from_log",
+          "waited",
+          "scanned",
+          "hint"
+        ],
+        "properties": {
+          "samples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DryRunSample"
+            }
+          },
+          "from_log": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many samples the log held when the request began.",
+            "minimum": 0
+          },
+          "waited": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many samples were appended while it waited.",
+            "minimum": 0
+          },
+          "scanned": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Log entries read, matching or not.",
+            "minimum": 0
+          },
+          "hint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What to do when the log held none of the pipeline's changes."
+          }
+        }
+      },
+      "DryRunSample": {
+        "type": "object",
+        "description": "One sample: where it is in the log, the change as the pipeline's functions receive it, and\nhow it would leave the transform.",
+        "required": [
+          "partition",
+          "offset",
+          "staged",
+          "outcome"
+        ],
+        "properties": {
+          "partition": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Its partition of the internal log.",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its offset in that partition.",
+            "minimum": 0
+          },
+          "staged": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "The change in payload v1 as step 5 (the Python functions) receives it: after\nenrichment and the built-ins, so masks and hashes are applied. One per built-in output;\nempty when the change was filtered, failed or would retry before step 5."
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/DryRunOutcome"
           }
         }
       },
@@ -5229,6 +5773,10 @@
     {
       "name": "tail",
       "description": "A pipeline's changes, live"
+    },
+    {
+      "name": "devloop",
+      "description": "Dry runs and sample exports of a pipeline"
     },
     {
       "name": "audit",

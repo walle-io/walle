@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use crate::backfill::BackfillArgs;
 use crate::cluster_cmd::ClusterArgs;
+use crate::dev_cmd::DevArgs;
 use crate::dlq::DlqArgs;
 use crate::health::HealthArgs;
 use crate::log_cmd::LogArgs;
@@ -107,6 +108,9 @@ pub enum Command {
     Types(TypesArgs),
     /// Copy tables of a source to its pipelines, and watch or cancel those copies.
     Backfill(BackfillArgs),
+    /// Try this config's transforms on the newest changes the log retains for a pipeline, or
+    /// export those changes as JSON Lines for the Python SDK's tests; delivers nothing.
+    Dev(DevArgs),
     /// Show the cluster of walle processes on this system DB: modes, members, leases.
     Cluster(ClusterArgs),
     /// Probe the admin listener's `/readyz` (or `/livez`) and exit 0 or 1; for images without curl.

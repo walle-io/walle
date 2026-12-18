@@ -151,6 +151,21 @@ impl PgEnricher {
         PgEnricher { entries }
     }
 
+    /// [`Self::new`] with every pool at most `max_connections` (at least 1) whatever the specs
+    /// ask, the queries, DSNs and timeouts unchanged: a second enricher whose lookups never
+    /// take the connections of another on the same databases (the API's dry runs).
+    pub fn capped(specs: Vec<EnrichSpec>, max_connections: u32) -> PgEnricher {
+        PgEnricher::new(
+            specs
+                .into_iter()
+                .map(|spec| EnrichSpec {
+                    max_connections: spec.max_connections.min(max_connections.max(1)),
+                    ..spec
+                })
+                .collect(),
+        )
+    }
+
     /// Prepares every query not prepared yet; idempotent. When several fail, an
     /// [`EnrichStartError::Invalid`] is returned before any `Unreachable`.
     pub async fn prepare(&self) -> Result<(), EnrichStartError> {

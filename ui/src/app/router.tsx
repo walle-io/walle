@@ -21,8 +21,8 @@ export interface RouterContext {
   queryClient: QueryClient;
 }
 
-export type PipelineTab = "overview" | "dlq" | "tail";
-const PIPELINE_TABS: readonly string[] = ["overview", "dlq", "tail"];
+export type PipelineTab = "overview" | "dlq" | "tail" | "try";
+const PIPELINE_TABS: readonly string[] = ["overview", "dlq", "tail", "try"];
 
 export type DlqStatus = "retrying" | "dead";
 

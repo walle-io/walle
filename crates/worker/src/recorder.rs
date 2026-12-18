@@ -79,14 +79,23 @@ const FILTER_REASONS: [FilterReason; 6] = [
     FilterReason::Python,
 ];
 /// The `stage` attribute of `walle.transform.errors`, indexed by `stage as usize`.
-const STAGES: [Stage; 6] = [
+const STAGES: [Stage; 7] = [
     Stage::Filter,
     Stage::Route,
     Stage::Columns,
     Stage::Compute,
     Stage::Enrich,
     Stage::Python,
+    Stage::Schema,
 ];
+// `STAGES[i]` is the stage whose discriminant is `i`, so the array cannot drift from the enum.
+const _: () = {
+    let mut i = 0;
+    while i < STAGES.len() {
+        assert!(STAGES[i] as usize == i, "STAGES is in discriminant order");
+        i += 1;
+    }
+};
 const TRANSFORM_ACTIONS: [OnTransformError; 2] = [OnTransformError::Dead, OnTransformError::Skip];
 
 /// The `path` and `outcome` attributes of `walle.transactions`.
@@ -298,7 +307,7 @@ impl Recorder {
     pub(crate) fn stuck_calls(&self) -> StuckCalls {
         StuckCalls {
             gauge: self.metrics.python_stuck_calls.clone(),
-            pipeline: self.pipeline.clone(),
+            attributes: self.pipeline.to_vec(),
         }
     }
 
@@ -361,17 +370,31 @@ impl Recorder {
     }
 }
 
-/// Records a pipeline's count of stuck Python calls (`walle.python.stuck_calls`).
+/// Records a count of stuck Python calls: a pipeline's (`walle.python.stuck_calls`), or a dry
+/// run's ([`Self::devloop`]).
 #[derive(Clone)]
 pub(crate) struct StuckCalls {
     gauge: opentelemetry::metrics::Gauge<i64>,
-    pipeline: [KeyValue; 1],
+    attributes: Vec<KeyValue>,
 }
 
 impl StuckCalls {
+    /// The dry run's own gauge, `walle.devloop.stuck_calls` (D5, D11): never the pipeline's.
+    pub(crate) fn devloop(meter: &opentelemetry::metrics::Meter, pipeline: &str) -> Self {
+        Self {
+            gauge: meter
+                .i64_gauge("walle.devloop.stuck_calls")
+                .with_description(
+                    "Abandoned dry-run Python calls whose thread has not returned yet",
+                )
+                .build(),
+            attributes: vec![KeyValue::new("pipeline", pipeline.to_owned())],
+        }
+    }
+
     pub(crate) fn record(&self, stuck: usize) {
         self.gauge
-            .record(i64::try_from(stuck).unwrap_or(i64::MAX), &self.pipeline);
+            .record(i64::try_from(stuck).unwrap_or(i64::MAX), &self.attributes);
     }
 }
 
@@ -429,6 +452,7 @@ mod tests {
         recorder.transform_error(Stage::Compute, OnTransformError::Skip);
         recorder.transform_error(Stage::Enrich, OnTransformError::Dead);
         recorder.transform_error(Stage::Python, OnTransformError::Skip);
+        recorder.transform_error(Stage::Schema, OnTransformError::Dead);
         let snapshot = capture.collect().await;
         for (stage, action, n) in [
             ("filter", "dead", 1.0),
@@ -437,6 +461,7 @@ mod tests {
             ("compute", "skip", 1.0),
             ("enrich", "dead", 1.0),
             ("python", "skip", 1.0),
+            ("schema", "dead", 1.0),
         ] {
             assert_eq!(
                 snapshot.counter(

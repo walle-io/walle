@@ -5,6 +5,7 @@ pub mod auth;
 pub mod backfills;
 pub mod cluster;
 pub mod controls;
+pub mod devloop;
 pub mod dlq;
 pub mod instances;
 pub mod log;

@@ -20,8 +20,8 @@ use utoipa_axum::routes;
 use crate::authz::{self, Action};
 use crate::error::{ApiError, Problem};
 use crate::routes::{
-    audit, backfills, cluster, controls, dlq, instances, log, meta, pipelines, schemas, sources,
-    tail,
+    audit, backfills, cluster, controls, devloop, dlq, instances, log, meta, pipelines, schemas,
+    sources, tail,
 };
 use crate::state::ApiState;
 use crate::trace::REQUEST_TIMEOUT;
@@ -42,6 +42,7 @@ use crate::trace::REQUEST_TIMEOUT;
         (name = "backfills", description = "Table backfills"),
         (name = "schemas", description = "Table schema history"),
         (name = "tail", description = "A pipeline's changes, live"),
+        (name = "devloop", description = "Dry runs and sample exports of a pipeline"),
         (name = "audit", description = "The audit log of mutations"),
     ),
 )]
@@ -72,8 +73,12 @@ fn api_router() -> OpenApiRouter<ApiState> {
         .routes(routes!(backfills::cancel))
         .routes(routes!(schemas::history))
         .routes(routes!(audit::list));
-    // Every route above; streaming routes are added after this, so they have no timeout.
-    with_timeout(routes, REQUEST_TIMEOUT).routes(routes!(tail::tail))
+    // Every route above. Streaming routes, and the dev loop's with its own 25 s deadline, are
+    // added after this, so they have no timeout.
+    with_timeout(routes, REQUEST_TIMEOUT)
+        .routes(routes!(tail::tail))
+        .routes(routes!(devloop::dry_run))
+        .routes(routes!(devloop::export))
 }
 
 /// Answers `503` for a request on the routes so far that takes longer than `timeout`.

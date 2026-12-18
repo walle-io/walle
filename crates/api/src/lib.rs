@@ -12,6 +12,7 @@ pub mod catalog;
 pub mod cluster;
 pub mod config;
 pub mod context;
+pub mod devloop;
 pub mod dto;
 pub mod error;
 pub mod guard;

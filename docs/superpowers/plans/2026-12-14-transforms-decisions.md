@@ -7,7 +7,7 @@ reliability and consistency first, per-key order and the delivery guarantees hol
 infrastructure, nothing is written to the source DB, maintained libraries, no benchmarks on GitHub runners and no
 performance claims in the docs, reference docs generated from code, every release is `0.1.0-alpha.N`.
 
-Status: **Plan 16a merged (76b5acc). Plan 16b merged (6f8cf8f). Plan 16c executed (2026-12-14); awaiting coordinator verification and merge**
+Status: **Plan 16a merged (76b5acc). Plan 16b merged (6f8cf8f). Plan 16c merged (f223102). Plan 16d executed (2026-12-18); awaiting coordinator verification and merge**
 Clarifications made while writing plan 16a, from reading the code, are marked "(16a)": T3, T5, B1, B3 and K1.
 Notes from plan 16c's first task (the PyPI re-check, the toolchain check and the measurements) are marked "(16c)":
 P1, P10 to P16 and "Plan 16c measurements".
@@ -573,6 +573,48 @@ What the design takes from it:
   the last N real changes from the log and shows the outputs and errors, delivering nothing.
 - **D2.** Export of recorded changes as JSON Lines for the SDK's pytest harness.
 
+Plan 16d's decisions (2026-12-17). D3 and D4 are the owner's; the rest are calls within the brief, for owner approval with the plan.
+
+- **D3 (owner). Sample source.**
+  - The log deletes delivered changes after `log.retention.keep`, which defaults to 0. So the dev loop takes the newest changes the log still retains for the pipeline, newest first.
+  - When it finds fewer than N, it waits for new ones up to a `wait` deadline: default 10s, at most 20s through the API and 10min from the CLI.
+  - No new storage is added and nothing is added to the delivery path. The docs point at `log.retention.keep` as the way to keep history to try against.
+- **D4 (owner). Which code runs.**
+  - The API and UI dry-run the **deployed** pipeline: the transforms and functions the server loaded at start.
+  - A local `walle dev run` runs the **edited** `walle.yaml` and function files against the same samples, reading the log and the sources read-only.
+  - The server never accepts code.
+- **D5. Where a server dry run executes.**
+  - In the API role's process. When the binary has the `python` feature and the pipeline has functions, the API role loads its **own** `PyStep` per pipeline through the worker's load path, and its own enricher, separate from the worker's.
+  - Dry-run Python calls go through the worker's chain code (`python::run`) with a **separate** stuck-call budget, `python.max_stuck_calls`. A dry run therefore never counts toward, halts or degrades a live pipeline. At its cap a dry run answers 503, "dry runs are busy (stuck calls)".
+  - In a process that also runs workers, the interpreter lock is shared. The docs say so.
+  - Without the `python` feature, a pipeline with functions cannot be configured at all (16c), so the case does not arise.
+- **D6. Same semantics as delivery.**
+  - The dry run uses the worker's code for each stage: `Runner` select, filter and built-ins; the enrichment lookup grouping (extracted from `PartitionWorker::enrich` into one shared helper); `python::run`; and `Runner::route`.
+  - It does not re-implement them. A test runs the same inputs through a worker and through the dry run and compares the outputs.
+  - A dry run parks nothing, retries nothing and commits nothing. A retryable outcome (an enrichment lookup error, a Python timeout or the R27 budget) is reported as `would_retry: <reason>`.
+- **D7. What a dry run shows, per sample.**
+  - Its partition and offset.
+  - The change **as step 5 receives it**: after enrichment and the built-ins, so masks and hashes are already applied.
+  - The outcome: `delivered` (the outputs with their routes), `filtered` (the reason), `failed` (the stage and message) or `would_retry`.
+  - The raw log row is **never** returned, so a dry run reveals no more than delivery would.
+  - The response also gives the number of samples found in the log, the number that arrived while waiting, and a hint when the log held none ("set `log.retention.keep` to keep delivered changes to try against").
+- **D8. Export format (D2).**
+  - JSON Lines, one payload-v1 object (`ChangeV1`) per line, of the change as step 5 receives it: the same shape and stage as D7, after the built-ins, before Python.
+  - This is the input of `walle.testing.load_changes`.
+  - A change the built-ins filter is not exported. A built-in fan-out (`explode`) exports each output.
+- **D9. Access.**
+  - Dry run: `POST /api/v1/pipelines/{pipeline}/dry-run`, action `DryRunPipeline`. It needs Operator plus DataRead, because it runs code and queries and returns row data.
+  - Export: `GET /api/v1/pipelines/{pipeline}/samples`, action `ExportSamples`, as `application/jsonl`. It needs Viewer plus DataRead, like the tail.
+  - Both are recorded in the audit log, with parameters only (limit, table, op, wait) and never row data, and both count against the mutation rate limit: bulk row data leaving walle is auditable.
+- **D10. Limits.**
+  - `limit` is 1 to 200 for the API and up to 10,000 for the CLI.
+  - A dry run scans at most 50,000 log entries looking for matches.
+  - One dry run at a time per pipeline per process; a second answers 409.
+  - The whole request finishes within 25s, under the API's 30s request timeout. A function timeout inside it still applies per call.
+- **D11. Metrics.**
+  - Dry runs record nothing under the pipeline's `walle.transform.*` or delivery metrics.
+  - They record `walle.devloop.runs{pipeline, kind=dry_run|export, outcome=ok|error|busy}`.
+
 ### Observability (all plans)
 
 - **O1.** Per function: a latency histogram (`walle.transform.duration`, labels pipeline and function, buckets that
@@ -600,7 +642,7 @@ What the design takes from it:
 | 16a | Output model (T1–T7), built-ins (B1, B3), per-function metrics (O1), MSRV (K1) | — |
 | 16b | SQL enrichment (E1–E5) | — |
 | 16c | In-process Python, SDK, embedded ty, `-python` image, PyPI step (P1, P3–P9) | 16a |
-| 16d | Developer loop (D1, D2) | 16c |
+| 16d | Developer loop (D1–D11) | 16c |
 | 16e | Process-pool runtime (P2, P7 timeouts) | 16c |
 
 16a and 16b are independent. Each plan starts with what it must measure locally (16c: Row-to-Arrow cost, per-change
@@ -760,3 +802,105 @@ Task 9 fix round 2:
   --generate-hashes`) is passed as `--build-constraints ... --require-hashes` to `uv build` in the Dockerfile
   (the image installs the built wheel) and in release.yml's `pypi` job. A wrong hash fails the build (checked).
 - `check::sets_record_key` also follows `from walle import Out as <alias>`.
+
+## Plan 16d execution record
+
+Plan 16d (the developer loop, D1 to D11) was built in eight tasks on `claude/plan-16d-devloop` (2026-12-17 to
+2026-12-18), then a fix wave after the final review. Controller rulings P1 to P16 are numbered as in its ledger;
+P10 to P16 were made by the coordinator.
+
+What was built:
+
+- **Chain** (`walle-worker`): the dry run's chain, which reuses the worker's stages (`Runner` select, filter and
+  built-ins; the extracted `enrich_changes`; `python::run`; `Runner::route`) and delivers nothing. It reports
+  `delivered`, `filtered`, `failed` or `would_retry`, and `walle.devloop.*` metrics labelled by pipeline. A test
+  compares it with a worker on the same inputs.
+- **Samples** (`walle-api`): `samples::latest`, which scans the log newest first for a pipeline's changes, with a
+  bounded scan and a wait for new changes through a pluggable `Waiter`.
+- **API routes**: `POST /api/v1/pipelines/{pipeline}/dry-run` and `GET /api/v1/pipelines/{pipeline}/samples`
+  (`application/jsonl`), the `DryRunPipeline` and `ExportSamples` actions, audit with parameters only, the mutation
+  rate limit, one busy flag per pipeline, a 25 s deadline, and `walle.devloop.runs{pipeline, kind, outcome}`.
+- **Api-role wiring**: in an api-only process the API role loads its own `PyStep` per pipeline; in a combined
+  process it shares the workers' steps, with its own `Chain` and stuck-call budget. It always has its own capped
+  enrichment pool, and an api-only process opens no dry-run connection at start.
+- **CLI**: `walle dev run` and `walle dev export` on the edited config, read-only, with `--wait` up to 10 minutes
+  and `--last` up to 10,000.
+- **SDK export test**: the pytest harness reads a golden export (`crates/bin/walle/tests/golden`), so the export
+  format and `walle.testing.load_changes` cannot drift apart.
+- **UI**: the Try tab on a pipeline's page, with the results, a partial-export warning and a confirmed download,
+  and its screenshots (`try-*-{light,dark}.png`).
+- **Docs**: `site/src/content/docs/guides/developing-transforms.md`, and a pointer from `concepts/python.md`.
+
+Rulings:
+
+- **P1.** The CLI waits through a pluggable waiter: `latest_with(.., waiter)`, a hub-based waiter for the API and a
+  `LogStore::wait_for`-polling waiter for the CLI, so the scan is not written twice.
+- **P2.** `Chain::new` takes `pipeline: &str` and labels the `walle.devloop.*` instruments with it, as several
+  chains share one meter.
+- **P3.** A dry run does not chunk Python inputs by `max_batch`. R34's halving handles timeouts. No delivery
+  guarantee applies, and batch functions are row-independent (R27).
+- **P4.** Task 2's interface changes are accepted: a `pipeline` parameter (the backfill-origin rule),
+  `SampleQuery.table: Option<(String, String)>`, `&mut dyn Waiter` with `arm()` before the ends are read (no missed
+  append), and a scan bound that covers entries read while waiting.
+- **P5.** Rows without a transaction are ranked round-robin by their per-partition position, so they never starve
+  CDC rows.
+- **P6.** One busy flag per pipeline covers a dry run and an export: either one running answers 409 to the other.
+  It also bounds the hub subscriptions of waiting requests.
+- **P7.** An unknown schema version takes positional names, as in the worker (D6). The `schema` stage appears only
+  when the registry errors. `op` is a string parsed by the tail's `parse_op`. The export is oldest first (the replay
+  order for pytest) and the dry run newest first. A run past its deadline is not cancelled: it holds the busy flag
+  until the chain returns, which function timeouts bound.
+- **P8.** An export reports what it skipped, as a `walle-skipped` count header and a `walle-skipped-reason` first
+  reason; `Chain::staged` returns the skipped changes.
+- **P9.** A partial export cannot silently become a fixture. `walle dev export` prints "N changes skipped:
+  <reason>" on stderr, still writes the file and exits 3 unless `--allow-partial`. The UI downloads through the
+  page so it can read the headers, shows the warning and asks to confirm saving a partial file.
+- **P10.** The devloop has its own enricher pool (at most 2 connections, opened lazily), never the live
+  enricher's, in every process. Python steps are still shared in combined processes. A Docker test holds the
+  devloop's connections with `pg_sleep` and shows a live lookup still completes in its normal bound.
+- **P11.** The api-only startup deviation is accepted and documented: an invalid enrichment query shows at the
+  first dry run, and `walle check --connect` prepares the devloop enricher's queries.
+- **P12.** In a dry run, an enrichment lookup of kind `Query` (an invalid query) is `failed` at `enrich`, not
+  `would_retry`, because a worker would refuse it at start.
+- **P13.** The devloop pool is shared per enrichment database (cap 2), not per pipeline, to keep the source
+  database's footprint small. A step shared with a worker (combined process) means a dry run can re-run a
+  function's type check earlier than the worker would, and so its verdict can move.
+- **P14.** An export holds row changes only (insert, update, delete, read), because Python functions and
+  `walle.testing.load_changes` take only those. `Chain::staged` leaves out truncate and message changes without
+  counting them as skipped, an export with `op=truncate|message` is a 400 (API) and an error (CLI), and a dry run
+  still takes all six ops. An export also samples row changes only (`SampleQuery::rows_only`), so its `limit`
+  counts the changes it can hold.
+- **P15.** An api-only process whose pipeline's functions fail to load still starts, by the owner's rule that a
+  function problem must not take the system down (and the UI is most needed when functions break). That pipeline
+  gets no dev loop: one ERROR at start, and its dry run and export answer 503, "dry runs are unavailable:
+  functions failed to load: <reason>". The other pipelines' dry runs work. Workers keep 16c's fatal load. The
+  api-only load uses a no-op meter, so the process records none of the pipelines' `walle.transform.*` series
+  (D11), and its type check messages start with `dry run: `.
+- **P16.** An empty export does not overwrite anything (the P9 risk again): `walle dev export` writes nothing,
+  leaves `--out` as it was, prints why on stderr and exits 4; the UI shows "Nothing to download" with the reason;
+  the API answers 200 with an empty body and a `walle-hint` header.
+
+Other calls:
+
+- The Try tab shows routes and outputs only when they say something: no empty route, and an output equal to the
+  staged change is collapsed. The built-ins change the staged change, so a delivered output only differs from it
+  with Python or a route.
+- The CLI shows zero samples for an empty or never-started log instead of creating it, and a hint for a source
+  with no namespace yet. Its `--op` takes the same values as the API's.
+- `walle dev run` exits 0 whatever the outcomes; exit code 1 is a config or connect error, 3 a partial export
+  and 4 an export with nothing to write (P16).
+
+Final-review fix wave:
+
+- `walle dev` hung when another thread logged (the Python load, the type check thread): `main` held the stderr
+  lock across the command. It now passes an unlocked `stderr`; a binary-level test runs `walle dev run` while
+  SQLite's connection threads log.
+- `walle-skipped-reason` carries only the stage form, `<stage> failed` or `would_retry`, never the message
+  (`Skipped::kind`); the CLI's stderr and a dry run keep the full reason.
+- `walle.devloop.runs` counts every 400 as `outcome=error`, the export's op refusal included.
+- The CLI refuses an export's non-row `--op` before it connects.
+- The guide promises only that the dry runs' stuck-call budget never affects the live pipeline, and states that
+  in a combined process a dry run can surface a newer schema's type check result on the live pipeline earlier.
+  The Try tab and its download need the operator role and `data:read`; a viewer exports through the API only.
+- The deferred minor from Task 6 is done: the export golden test asserts `!out.contains("tok-")`.
+- No CI, `deny.toml` or `about.toml` change and no new dependency. The default build stays Python-free.

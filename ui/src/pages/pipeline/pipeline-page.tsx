@@ -6,7 +6,7 @@ import { ErrorView } from "../../app/error-view";
 import { NotFoundBody } from "../../app/not-found";
 import { pipelineQuery } from "../../app/queries";
 import type { DlqStatus, PipelineTab } from "../../app/router";
-import { hasDataRead } from "../../auth/can";
+import { can, hasDataRead } from "../../auth/can";
 import { useMe } from "../../auth/me";
 import { Badge, pipelineStatus, StatusBadge } from "../../components/ui/badge";
 import { Skeleton } from "../../components/ui/skeleton";
@@ -25,6 +25,7 @@ import { PauseControl } from "./pause-control";
 import { PauseObserved } from "./pause-observed";
 import { PipelineConfig } from "./pipeline-config";
 import { TailTab } from "./tail/tail-tab";
+import { TryTab } from "./try/try-tab";
 import { WorkersTable } from "./workers-table";
 
 /** One pipeline: configuration, workers, lag, pause and resume, and the DLQ and tail tabs. */
@@ -43,14 +44,19 @@ export function PipelinePage({
   const me = useMe().data;
   const navigate = useNavigate();
   const canTail = hasDataRead(me);
-  // `?tab=tail` can be typed by hand: without data:read it is the overview, and opens nothing.
-  const active: PipelineTab = tab === "tail" && !canTail ? "overview" : tab;
+  const canTry = can(me, "POST /api/v1/pipelines/{pipeline}/dry-run");
+  // `?tab=tail` or `?tab=try` can be typed by hand: without the permission it is the overview.
+  const hidden = (tab === "tail" && !canTail) || (tab === "try" && !canTry);
+  const active: PipelineTab = hidden ? "overview" : tab;
   const select = useCallback(
     (value: string) =>
       navigate({
         to: "/pipelines/$pipeline",
         params: { pipeline: id },
-        search: value === "dlq" || value === "tail" ? { tab: value } : {},
+        search:
+          value === "dlq" || value === "tail" || value === "try"
+            ? { tab: value }
+            : {},
       }),
     [navigate, id]
   );
@@ -90,6 +96,7 @@ export function PipelinePage({
           <TabsTrigger value="overview">Overview</TabsTrigger>
           <TabsTrigger value="dlq">DLQ</TabsTrigger>
           {canTail ? <TabsTrigger value="tail">Tail</TabsTrigger> : null}
+          {canTry ? <TabsTrigger value="try">Try</TabsTrigger> : null}
         </TabsList>
         <TabsContent value="overview">
           <div className="grid gap-4 lg:grid-cols-2">
@@ -111,6 +118,11 @@ export function PipelinePage({
         {canTail ? (
           <TabsContent value="tail">
             <TailTab pipeline={p.id} />
+          </TabsContent>
+        ) : null}
+        {canTry ? (
+          <TabsContent value="try">
+            <TryTab pipeline={p.id} />
           </TabsContent>
         ) : null}
       </Tabs>

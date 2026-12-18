@@ -15,6 +15,7 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
+use walle_api::devloop::DevLoop;
 use walle_api::server::{ApiBound, ApiServer};
 use walle_api::state::{ApiState, InstanceInfo, Stores};
 use walle_core::audit::AuditError;
@@ -34,7 +35,7 @@ use walle_core::retention::LogRetention;
 use walle_core::schema::{SchemaError, SchemaRegistry};
 use walle_core::sink::{DeliveryGuarantee, Sink, SinkError, SinkRegistry, TransactionalSink};
 use walle_core::source::{Source, SourceError};
-use walle_core::{EnrichError, Enricher, SourceId};
+use walle_core::{EnrichError, Enricher, PythonStep, SourceId};
 use walle_log_sql::PgLeases;
 use walle_log_sqlite::DataFileLock;
 use walle_source_postgres::{
@@ -45,6 +46,7 @@ use walle_telemetry::{
     ClusterMetrics, LogMetrics, MeteredLog, SourceMetrics, Telemetry, WorkerMetrics,
 };
 use walle_transform::Transform;
+use walle_worker::chain::Chain;
 use walle_worker::{
     Assignment, FailurePolicy, INFRA_RETRY, PartitionStatus, Worker, WorkerConfig, WorkerError,
 };
@@ -404,7 +406,7 @@ async fn run_on(
             return Ok(());
         }
     }
-    let api_state = match api_catalog {
+    let mut api_state = match api_catalog {
         Some(catalog) => Some(api_state(config, system, &instance, telemetry, catalog).await?),
         None => None,
     };
@@ -434,6 +436,9 @@ async fn run_on(
 
     // No readers or workers: serve the API, if it runs, and heartbeat until `shutdown`.
     if !run_readers && !run_workers {
+        if let Some((state, _)) = &mut api_state {
+            fill_devloops(config, state, None, &telemetry.meter()).await;
+        }
         let server = api
             .zip(api_state)
             .map(|(bound, state)| serve_api(config, bound, state, shutdown.clone()));
@@ -482,6 +487,14 @@ async fn run_on(
             .map_err(|e| RunError::Config(config.interpolated.mask(e)))?,
         None => BTreeMap::new(),
     };
+    // The API's dry runs share the workers' steps when this process runs workers (D5).
+    #[cfg(feature = "python")]
+    let worker_python = workers_python(&roles, &python_steps);
+    #[cfg(not(feature = "python"))]
+    let worker_python: Option<&PythonSteps> = None;
+    if let Some((state, _)) = &mut api_state {
+        fill_devloops(config, state, worker_python, &meter).await;
+    }
     let source_metrics = SourceMetrics::new(&meter);
     let worker_metrics = WorkerMetrics::new(&meter);
     // Distributed mode only: single mode registers no cluster instruments at all.
@@ -928,6 +941,179 @@ impl walle_api::cluster::ClusterSource for PoolClusterView {
     ) -> Result<walle_core::cluster::ClusterView, walle_core::cluster::LeaseError> {
         walle_log_sql::cluster_view(&self.0).await
     }
+}
+
+/// Each pipeline's loaded Python step, by pipeline id.
+type PythonSteps = BTreeMap<String, Arc<dyn PythonStep>>;
+
+/// Each pipeline's Python step, or why it did not load, by pipeline id.
+type PythonLoads = BTreeMap<String, Result<Arc<dyn PythonStep>, String>>;
+
+/// The most connections the dev loop's enricher opens to one enrichment database, whatever the
+/// pipelines' `max_connections`: a dry run never takes the live pipelines' pool slots.
+const DEVLOOP_ENRICH_CONNECTIONS: u32 = 2;
+
+/// The API's dry runs' own enricher (D5): every enrichment of `config`, as the workers' enricher
+/// has them (same queries, DSNs and per-lookup timeouts), on pools of its own capped at
+/// [`DEVLOOP_ENRICH_CONNECTIONS`]. Lazy: it connects at a dry run's first lookup. `None` when no
+/// pipeline enriches.
+///
+/// Never prepared at start (ruling P11): an api-only process opens no connection for it, so an
+/// invalid query, which a worker's start refuses, shows at the first dry run as `failed` at
+/// stage `enrich` (P12). `walle check --connect` prepares these same queries beforehand.
+pub(crate) fn devloop_enricher(config: &Config) -> Option<Arc<dyn Enricher>> {
+    let specs: Vec<EnrichSpec> = enrich_slots(config).into_iter().map(|s| s.spec).collect();
+    (!specs.is_empty()).then(|| {
+        Arc::new(PgEnricher::capped(specs, DEVLOOP_ENRICH_CONNECTIONS)) as Arc<dyn Enricher>
+    })
+}
+
+/// Each pipeline's dev loop for the API role (D5), by pipeline id: its compiled transform from
+/// `catalog`, its view of the dev loop's `enricher`, its step in `python`, the route fields its
+/// sink kind allows, and a stuck-call budget of `python.max_stuck_calls` of its own.
+fn devloops(
+    config: &Config,
+    catalog: &walle_api::catalog::Catalog,
+    enricher: Option<Arc<dyn Enricher>>,
+    python: &PythonSteps,
+    meter: &opentelemetry::metrics::Meter,
+) -> BTreeMap<String, Arc<DevLoop>> {
+    config
+        .pipelines
+        .iter()
+        .filter_map(|pipeline| {
+            // The catalog has every configured pipeline (it is built from the same config).
+            let entry = catalog
+                .pipelines
+                .iter()
+                .find(|e| e.description.id == pipeline.id)?;
+            let chain = devloop_chain(
+                config,
+                pipeline,
+                Arc::clone(&entry.transform),
+                enricher.as_ref(),
+                python.get(&pipeline.id).cloned(),
+                meter,
+            );
+            Some((pipeline.id.clone(), Arc::new(DevLoop::new(chain))))
+        })
+        .collect()
+}
+
+/// `pipeline`'s dry-run chain, for the API's dev loop and `walle dev`: its `transform`, its view
+/// of the dev loop's `enricher` when it enriches, its Python `step`, the route fields its sink
+/// kind allows, and a stuck-call budget of `python.max_stuck_calls` of its own.
+pub(crate) fn devloop_chain(
+    config: &Config,
+    pipeline: &PipelineConfig,
+    transform: Arc<Transform>,
+    enricher: Option<&Arc<dyn Enricher>>,
+    step: Option<Arc<dyn PythonStep>>,
+    meter: &opentelemetry::metrics::Meter,
+) -> Chain {
+    let enricher = enricher
+        .filter(|_| !pipeline.enrich.is_empty())
+        .map(|e| PipelineEnricher::of(pipeline, Arc::clone(e)));
+    Chain::new(
+        &pipeline.id,
+        transform,
+        enricher,
+        step,
+        crate::registry::default_sink_registry()
+            .route_fields(&pipeline.sink.kind)
+            .unwrap_or(&[]),
+        config.python.max_stuck_calls,
+        meter,
+    )
+}
+
+/// The workers' Python steps for the API's dev loops to share: `steps` when this process runs
+/// workers (which loaded them), `None` otherwise (the API role loads its own).
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
+fn workers_python<'a>(roles: &BTreeSet<Role>, steps: &'a PythonSteps) -> Option<&'a PythonSteps> {
+    roles.contains(&Role::Worker).then_some(steps)
+}
+
+/// The API role's dev loops: each pipeline's, and why a pipeline has none.
+#[derive(Default)]
+struct ApiDevloops {
+    built: BTreeMap<String, Arc<DevLoop>>,
+    /// Pipelines whose functions failed to load, with the reason (masked).
+    unavailable: BTreeMap<String, String>,
+}
+
+/// [`devloops`] for a process's API role. The Python steps are the workers' (`worker`, shared:
+/// the dry runs' stuck calls still count against each chain's own budget) when this process runs
+/// workers, else loaded by `load`. A pipeline whose functions fail that load gets no dev loop and
+/// one ERROR: the process starts anyway, and its dry runs answer `503` (ruling P15; a worker's
+/// load failure still stops the start, 16c). The enricher is always the dev loop's own
+/// ([`devloop_enricher`]).
+async fn api_devloops<F, Fut>(
+    config: &Config,
+    catalog: &walle_api::catalog::Catalog,
+    worker: Option<&PythonSteps>,
+    load: F,
+    meter: &opentelemetry::metrics::Meter,
+) -> ApiDevloops
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = PythonLoads>,
+{
+    let mut unavailable = BTreeMap::new();
+    let python = match worker {
+        Some(steps) => steps.clone(),
+        None => {
+            let mut python = PythonSteps::new();
+            for (id, loaded) in load().await {
+                match loaded {
+                    Ok(step) => {
+                        python.insert(id, step);
+                    }
+                    Err(why) => {
+                        let why = config.interpolated.mask(why);
+                        tracing::error!(
+                            pipeline = %id,
+                            "{}",
+                            walle_api::routes::devloop::functions_unavailable(&why)
+                        );
+                        unavailable.insert(id, why);
+                    }
+                }
+            }
+            python
+        }
+    };
+    let mut built = devloops(config, catalog, devloop_enricher(config), &python, meter);
+    built.retain(|id, _| !unavailable.contains_key(id));
+    ApiDevloops { built, unavailable }
+}
+
+/// Fills `state`'s dev loops ([`api_devloops`]); without the workers' steps, loads them on the
+/// API's schema registry, with no meter and `dry run: ` messages
+/// ([`load_for_dry_runs`](crate::python::load_for_dry_runs)). `meter` is the dev loops' own
+/// (`walle.devloop.*`).
+async fn fill_devloops(
+    config: &Config,
+    state: &mut ApiState,
+    worker: Option<&PythonSteps>,
+    meter: &opentelemetry::metrics::Meter,
+) {
+    let schemas = Arc::clone(&state.schemas);
+    let load = || async move {
+        #[cfg(feature = "python")]
+        {
+            crate::python::load_for_dry_runs(config, schemas.as_ref()).await
+        }
+        #[cfg(not(feature = "python"))]
+        {
+            // Without the feature no pipeline can have functions (config validation).
+            let _ = schemas;
+            PythonLoads::new()
+        }
+    };
+    let devloops = api_devloops(config, &state.catalog, worker, load, meter).await;
+    state.devloop = devloops.built;
+    state.devloop_unavailable = devloops.unavailable;
 }
 
 /// The API listener, its audit pruner, its rate sampler and, with sessions, the deletion of
@@ -3539,5 +3725,540 @@ shutdown_timeout: 30s
             "a clean stop removes the row"
         );
         system.close().await;
+    }
+
+    /// A no-op meter for the dev loops' gauges.
+    fn noop_meter() -> opentelemetry::metrics::Meter {
+        use opentelemetry::metrics::MeterProvider as _;
+        opentelemetry::metrics::noop::NoopMeterProvider::new().meter("walle")
+    }
+
+    /// Two pipelines on SQLite (no Docker), the first enriched; the source and the enrichment
+    /// database are never reached.
+    fn devloop_config(dir: &std::path::Path) -> Config {
+        let yaml = format!(
+            "system_db: \"sqlite://{}\"
+log: {{ partitions: 2 }}
+api: {{ listen: \"127.0.0.1:0\" }}
+sources:
+  - {{ id: s, kind: postgres, connection: 'postgres://r@127.0.0.1:1/app', publication: p }}
+pipelines:
+  - id: p1
+    source: s
+    sink: {{ kind: stdout }}
+    enrich:
+      - {{ name: customer, tables: [public.orders], query: \"SELECT 1 AS id\", key: id, join_on: after.c }}
+  - {{ id: p2, source: s, sink: {{ kind: webhook, config: {{ url: 'http://127.0.0.1:1/' }} }} }}
+",
+            dir.join("walle.db").display()
+        );
+        Config::parse_with_env(&yaml, |_| None).unwrap()
+    }
+
+    /// D5: the API role builds a dev loop for every configured pipeline, enriched or not, and
+    /// loads Python only when this process has no workers' steps to share. A running api-only
+    /// process serves the dry run and the export of each (the log holds nothing: no samples and
+    /// the hint), and 404 for a pipeline it does not have.
+    #[tokio::test]
+    async fn api_role_builds_devloop_for_each_pipeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = devloop_config(dir.path());
+        let catalog = crate::describe::catalog(&config).unwrap();
+        let meter = noop_meter();
+        let loads = std::sync::atomic::AtomicUsize::new(0);
+        let built = api_devloops(
+            &config,
+            &catalog,
+            None,
+            || async {
+                loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                PythonLoads::new()
+            },
+            &meter,
+        )
+        .await
+        .built;
+        assert_eq!(built.keys().collect::<Vec<_>>(), ["p1", "p2"]);
+        assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // With the workers' steps, nothing is loaded.
+        let shared = api_devloops(
+            &config,
+            &catalog,
+            Some(&PythonSteps::new()),
+            || async { panic!("a process with workers loads no second step") },
+            &meter,
+        )
+        .await
+        .built;
+        assert_eq!(shared.keys().collect::<Vec<_>>(), ["p1", "p2"]);
+        // Ruling P15: a pipeline whose functions fail to load gets no dev loop, and the reason;
+        // the others get theirs.
+        let failed = api_devloops(
+            &config,
+            &catalog,
+            None,
+            || async { PythonLoads::from([("p1".to_owned(), Err("cannot load".to_owned()))]) },
+            &meter,
+        )
+        .await;
+        assert_eq!(failed.built.keys().collect::<Vec<_>>(), ["p2"]);
+        assert_eq!(
+            failed.unavailable,
+            BTreeMap::from([("p1".to_owned(), "cannot load".to_owned())])
+        );
+
+        // End to end, in a running api-only process.
+        let bound = walle_api::server::bind(config.api.as_ref().unwrap().listen)
+            .await
+            .unwrap();
+        let base = format!("http://{}/api/v1/pipelines", bound.addr());
+        let telemetry = Telemetry::start(None).await.unwrap();
+        let shutdown = CancellationToken::new();
+        let readiness = Readiness::new();
+        let running = {
+            let (shutdown, readiness) = (shutdown.clone(), readiness.clone());
+            tokio::spawn(async move {
+                let roles = BTreeSet::from([Role::Api]);
+                run(config, roles, Some(bound), shutdown, &telemetry, &readiness).await
+            })
+        };
+        let client = reqwest::Client::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while readiness.report().starting {
+            assert!(!running.is_finished(), "run returned early");
+            assert!(tokio::time::Instant::now() < deadline, "never started");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        for pipeline in ["p1", "p2"] {
+            let response = client
+                .post(format!("{base}/{pipeline}/dry-run"))
+                .json(&serde_json::json!({ "limit": 5, "wait_ms": 0 }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{pipeline}");
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["samples"], serde_json::json!([]), "{body}");
+            assert!(body["hint"].is_string(), "{body}");
+            let response = client
+                .get(format!("{base}/{pipeline}/samples?wait_ms=0"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{pipeline}");
+            assert_eq!(response.text().await.unwrap(), "");
+        }
+        let missing = client
+            .post(format!("{base}/nope/dry-run"))
+            .json(&serde_json::json!({ "wait_ms": 0 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), 404);
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(10), running)
+            .await
+            .expect("run stops")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// Ruling P10: the dev loop's enricher, as `walle run` builds it, is lazy and capped at two
+    /// connections per enrichment database whatever the pipeline's `max_connections`. Against a
+    /// server that accepts connections and never answers, four dry-run lookups open exactly two.
+    ///
+    /// That dry runs never take the workers' connections holds by construction: `api_devloops`
+    /// and `fill_devloops` take no enricher, and [`devloop_enricher`] always builds a new
+    /// `PgEnricher`, with pools of its own. Against a real Postgres, walle-source-postgres's
+    /// `capped_enricher_never_takes_live_connections` shows a live lookup completing while the
+    /// dry runs hold both of theirs.
+    #[tokio::test]
+    async fn devloop_enricher_is_lazy_and_capped() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let server = {
+            let accepted = Arc::clone(&accepted);
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((socket, _)) = listener.accept().await {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    held.push(socket);
+                }
+            }))
+        };
+        let yaml = format!(
+            "
+system_db: postgres://sys
+sources:
+  - {{ id: main, kind: postgres, connection: 'postgres://r@src:5432/app', publication: pub }}
+pipelines:
+  - id: orders
+    source: main
+    sink: {{ kind: stdout }}
+    enrich:
+      - {{ name: customer, tables: [public.orders], query: \"SELECT 1 AS id\", key: id, join_on: after.c, dsn: 'postgres://u@127.0.0.1:{port}/app', max_connections: 8, timeout: 30s }}
+"
+        );
+        let config = Config::parse_with_env(&yaml, |_| None).unwrap();
+        let pipeline = &config.pipelines[0];
+        let wait_for = |n: usize| {
+            let accepted = Arc::clone(&accepted);
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while accepted.load(Ordering::SeqCst) < n {
+                    assert!(tokio::time::Instant::now() < deadline, "{n} connections");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+
+        let devloop = PipelineEnricher::of(pipeline, devloop_enricher(&config).unwrap());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "lazy: no lookup yet");
+        let dry_runs: Vec<_> = (0..4)
+            .map(|i| {
+                let devloop = Arc::clone(&devloop);
+                AbortOnDropHandle::new(tokio::spawn(async move {
+                    let _ = devloop.lookup("customer", &[i.to_string()]).await;
+                }))
+            })
+            .collect();
+        wait_for(2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 2, "capped at two");
+
+        drop(dry_runs);
+        drop(server);
+    }
+
+    /// Blocks a fake call until opened.
+    #[derive(Default)]
+    struct Gate {
+        open: std::sync::Mutex<bool>,
+        changed: std::sync::Condvar,
+    }
+
+    impl Gate {
+        fn wait(&self) {
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.changed.wait(open).unwrap();
+            }
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.changed.notify_all();
+        }
+    }
+
+    /// D5 in a process running workers and the API: the dev loop shares the worker's step (the
+    /// same `Arc`), but a dry run's hung call counts against the dev loop's own stuck budget,
+    /// never the worker's.
+    #[tokio::test]
+    async fn combined_process_shares_pystep_not_stuck() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = devloop_config(dir.path());
+        let catalog = crate::describe::catalog(&config).unwrap();
+        let gate = Arc::new(Gate::default());
+        let step: Arc<dyn PythonStep> = Arc::new(walle_testkit::FakePython::new().function(
+            "slow",
+            Duration::from_millis(50),
+            {
+                let gate = Arc::clone(&gate);
+                move |c| {
+                    gate.wait();
+                    Ok(vec![walle_testkit::python_out(c.clone())])
+                }
+            },
+        ));
+        let pipeline = &config.pipelines[1];
+        let steps = PythonSteps::from([(pipeline.id.clone(), Arc::clone(&step))]);
+
+        // The worker as `run_on` wires it.
+        let mut worker_config =
+            worker_config(pipeline, Arc::clone(&catalog.pipelines[1].transform), 2, 1);
+        worker_config.python = steps.get(&pipeline.id).cloned();
+        worker_config.python_max_stuck_calls = config.python.max_stuck_calls;
+        let worker = Worker::new(
+            Arc::new(walle_testkit::MemoryLog::new(2)),
+            Arc::new(walle_testkit::MemoryParking::new()),
+            Arc::new(walle_testkit::MemorySchemaRegistry::new()),
+            Arc::new(walle_testkit::RecordingSink::new()),
+            worker_config,
+        );
+        let status = worker.python_status();
+
+        let devloops = api_devloops(
+            &config,
+            &catalog,
+            Some(&steps),
+            || async { panic!("the worker's steps are shared") },
+            &noop_meter(),
+        )
+        .await
+        .built;
+        let chain = devloops[&pipeline.id].chain();
+        assert!(!chain.busy_stuck());
+        let registry = Arc::new(walle_testkit::MemorySchemaRegistry::new());
+        registry
+            .register(walle_core::schema::NewSchema {
+                source_id: SourceId::from("s"),
+                namespace: "public".into(),
+                table: "t".into(),
+                columns: vec![walle_core::schema::Column {
+                    name: "id".into(),
+                    type_name: "int8".into(),
+                    nullable: false,
+                    key_ordinal: Some(1),
+                    source: serde_json::json!({}),
+                }],
+                first_position: walle_core::Position::postgres(1, 0),
+            })
+            .await
+            .unwrap();
+        let mut changes = vec![walle_testkit::change("s", 1, 1)];
+        walle_worker::SchemaCache::new(registry as _)
+            .resolve(&mut changes)
+            .await
+            .unwrap();
+        let trials = chain.try_changes(changes).await;
+        assert_eq!(trials.len(), 1);
+        assert!(
+            matches!(
+                &trials[0].outcome,
+                walle_worker::chain::TrialOutcome::WouldRetry(reason)
+                    if reason == "python function slow timed out after 50ms"
+            ),
+            "{:?}",
+            trials[0].outcome
+        );
+        assert!(chain.busy_stuck(), "the dev loop's budget of 1 is used");
+        assert_eq!(status.stuck_calls(), 0, "the worker's is untouched");
+        assert_eq!(status.degraded_reason(), None);
+        // The other pipeline's dev loop has a budget of its own too.
+        assert!(!devloops["p1"].chain().busy_stuck());
+
+        gate.open();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while chain.busy_stuck() {
+            assert!(tokio::time::Instant::now() < deadline, "the call returns");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// D5 in an api-only process: the API role loads the pipeline's functions itself, on its
+    /// own schema registry, and its dry runs call them. Ruling P15: a pipeline whose functions
+    /// fail to load gets no dev loop and the reason, and the others still load. I1 (D11): the
+    /// load records none of the pipelines' `walle.transform.*` series on the process's meter.
+    #[cfg(feature = "python")]
+    #[tokio::test]
+    async fn api_only_process_loads_python_for_devloop() {
+        use walle_core::schema::{Column, NewSchema};
+        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let venv = crate::python::venv().unwrap_or_else(|_| repo.join("python/walle-sdk/.venv"));
+        let mut config = Config::load(&repo.join("examples/walle-python.yaml")).unwrap();
+        config.pipelines[0].functions[0].path = repo.join("examples/functions/orders.py");
+        config.sources[0].connection = "postgres://u@127.0.0.1:1/app".into();
+        let mut broken = config.pipelines[0].clone();
+        broken.id = "broken".into();
+        broken.functions[0].path = repo.join("examples/functions/missing.py");
+        config.pipelines.push(broken);
+        let catalog = crate::describe::catalog(&config).unwrap();
+        let registry = Arc::new(walle_testkit::MemorySchemaRegistry::new());
+        let col = |name: &str, type_name: &str, key: Option<u16>| Column {
+            name: name.into(),
+            type_name: type_name.into(),
+            nullable: key.is_none(),
+            key_ordinal: key,
+            source: serde_json::json!({}),
+        };
+        registry
+            .register(NewSchema {
+                source_id: SourceId::from("main"),
+                namespace: "public".into(),
+                table: "orders".into(),
+                columns: vec![
+                    col("id", "int8", Some(1)),
+                    col("total", "numeric", None),
+                    col("note", "text", None),
+                ],
+                first_position: walle_core::Position::postgres(1, 0),
+            })
+            .await
+            .unwrap();
+        let capture = walle_telemetry::testing::MetricsCapture::new();
+        let devloops = api_devloops(
+            &config,
+            &catalog,
+            None,
+            || crate::python::load_for_dry_runs_with(&config, registry.as_ref(), venv),
+            &capture.meter(),
+        )
+        .await;
+        let reason = &devloops.unavailable["broken"];
+        assert!(
+            reason.starts_with("pipelines[1].functions[0] (tag_order): "),
+            "{reason}"
+        );
+        assert_eq!(
+            devloops.built.keys().collect::<Vec<_>>(),
+            ["orders-to-stdout"]
+        );
+        let devloops = devloops.built;
+        let mut change = walle_testkit::change("main", 2, 7);
+        change.table = "orders".into();
+        change.after = Some(walle_core::Row(vec![
+            walle_core::Value::Int(7),
+            walle_core::Value::Null,
+            walle_core::Value::Text("n".into()),
+        ]));
+        let mut changes = vec![change];
+        walle_worker::SchemaCache::new(Arc::clone(&registry) as _)
+            .resolve(&mut changes)
+            .await
+            .unwrap();
+        let trials = devloops["orders-to-stdout"]
+            .chain()
+            .try_changes(changes)
+            .await;
+        let walle_worker::chain::TrialOutcome::Delivered(outputs) = &trials[0].outcome else {
+            panic!("{:?}", trials[0].outcome);
+        };
+        let shown = format!("{outputs:?}");
+        assert!(shown.contains("Text(\"insert\")"), "tag_order ran: {shown}");
+        let snapshot = capture.collect().await;
+        let p = [("pipeline", "orders-to-stdout")];
+        assert_eq!(
+            snapshot.gauge("walle.transform.typecheck.failed", &p),
+            None,
+            "the workers' series"
+        );
+        assert_eq!(
+            snapshot.histogram_count("walle.transform.duration", &p),
+            None
+        );
+    }
+
+    /// Minor 5, the `run_on` decision: a worker plus api process shares the workers' steps (the
+    /// same `Arc`, no load); a reader plus api process, without workers, loads its own.
+    #[tokio::test]
+    async fn api_shares_workers_python_only_with_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = devloop_config(dir.path());
+        let catalog = crate::describe::catalog(&config).unwrap();
+        let meter = noop_meter();
+        let step: Arc<dyn PythonStep> = Arc::new(walle_testkit::FakePython::new());
+        let steps = PythonSteps::from([("p2".to_owned(), Arc::clone(&step))]);
+
+        let combined = BTreeSet::from([Role::Worker, Role::Api]);
+        let shared = api_devloops(
+            &config,
+            &catalog,
+            workers_python(&combined, &steps),
+            || async { panic!("a process with workers loads no second step") },
+            &meter,
+        )
+        .await
+        .built;
+        assert_eq!(
+            Arc::strong_count(&step),
+            3,
+            "the dev loop holds the same step"
+        );
+        drop(shared);
+
+        let loaded: Arc<dyn PythonStep> = Arc::new(walle_testkit::FakePython::new());
+        let loads = std::sync::atomic::AtomicUsize::new(0);
+        let readers = BTreeSet::from([Role::Reader, Role::Api]);
+        let own = api_devloops(
+            &config,
+            &catalog,
+            workers_python(&readers, &steps),
+            || async {
+                loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                PythonLoads::from([("p2".to_owned(), Ok(Arc::clone(&loaded)))])
+            },
+            &meter,
+        )
+        .await
+        .built;
+        assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(Arc::strong_count(&step), 2, "the workers' step is not used");
+        assert_eq!(Arc::strong_count(&loaded), 2, "the dev loop holds its own");
+        drop(own);
+    }
+
+    /// Ruling P11 and P12: an api-only process opens no dev-loop connection at start, so an
+    /// invalid enrichment query shows at the first dry run, as `failed` at stage `enrich`
+    /// (`walle check --connect` reports it before). No Docker: a key holding a NUL character
+    /// is invalid before any connection.
+    #[tokio::test]
+    async fn invalid_enrichment_fails_the_dry_run_at_enrich() {
+        let yaml = "
+system_db: postgres://sys
+sources:
+  - { id: main, kind: postgres, connection: 'postgres://r@127.0.0.1:1/app', publication: pub }
+pipelines:
+  - id: p1
+    source: main
+    sink: { kind: stdout }
+    enrich:
+      - { name: customer, tables: [public.orders], query: \"SELECT 1 AS id\", key: \"i\\0d\", join_on: after.c }
+";
+        let config = Config::parse_with_env(yaml, |_| None).unwrap();
+        let catalog = crate::describe::catalog(&config).unwrap();
+        let devloops = api_devloops(
+            &config,
+            &catalog,
+            None,
+            || async { PythonLoads::new() },
+            &noop_meter(),
+        )
+        .await
+        .built;
+        let registry = Arc::new(walle_testkit::MemorySchemaRegistry::new());
+        let column = |name: &str, key: Option<u16>| walle_core::schema::Column {
+            name: name.into(),
+            type_name: "int8".into(),
+            nullable: key.is_none(),
+            key_ordinal: key,
+            source: serde_json::json!({}),
+        };
+        registry
+            .register(walle_core::schema::NewSchema {
+                source_id: SourceId::from("main"),
+                namespace: "public".into(),
+                table: "orders".into(),
+                columns: vec![column("id", Some(1)), column("c", None)],
+                first_position: walle_core::Position::postgres(1, 0),
+            })
+            .await
+            .unwrap();
+        let mut change = walle_testkit::change("main", 2, 1);
+        change.table = "orders".into();
+        change.after = Some(walle_core::Row(vec![
+            walle_core::Value::Int(1),
+            walle_core::Value::Int(5),
+        ]));
+        let mut changes = vec![change];
+        walle_worker::SchemaCache::new(registry as _)
+            .resolve(&mut changes)
+            .await
+            .unwrap();
+        let trials = devloops["p1"].chain().try_changes(changes).await;
+        match &trials[0].outcome {
+            walle_worker::chain::TrialOutcome::Failed(error) => {
+                assert_eq!(error.stage, walle_transform::Stage::Enrich);
+                assert!(
+                    error.message.contains("key holds a NUL character"),
+                    "{}",
+                    error.message
+                );
+            }
+            other => panic!("expected failed at enrich, got {other:?}"),
+        }
     }
 }
