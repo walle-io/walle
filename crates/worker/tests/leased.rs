@@ -34,8 +34,8 @@ use walle_core::sink::DeliveryGuarantee;
 use walle_core::sink::{BatchOutcome, Sink, SinkError, TransactionalSink as _};
 use walle_core::{Change, Value, partition_for};
 use walle_testkit::{
-    GatedLeases, MemoryLeases, MemoryLog, MemoryParking, MemorySchemaRegistry, MemoryTxnSink,
-    change,
+    FakePython, GatedLeases, MemoryLeases, MemoryLog, MemoryParking, MemorySchemaRegistry,
+    MemoryTxnSink, change, python_out,
 };
 use walle_worker::{
     Assignment, Discard, FailurePolicy, LeaseHandback, PartitionStatus, RetryPolicy, Worker,
@@ -534,6 +534,45 @@ async fn leased_worker_delivers_only_held_partitions() {
     .await;
     assert!(a.handback.calls().is_empty());
     a.stop().await.unwrap();
+}
+
+/// Leased mode tells its Python step how many partitions it runs (R7, plan 16e): the count
+/// follows each adopted and lost partition, and is 0 as soon as the worker stops (before its
+/// tasks are joined, so a call waiting for a pool's worker process is released) and again after.
+#[tokio::test]
+async fn hold_follows_leased_partitions() {
+    let log = Arc::new(MemoryLog::new(PARTITIONS));
+    let parking = fenced_parking(&log);
+    let python = Arc::new(
+        FakePython::new().function("tag", Duration::from_secs(5), |c| {
+            Ok(vec![python_out(c.clone())])
+        }),
+    );
+    let step = Arc::clone(&python);
+    let a = Member::start(
+        "a",
+        plain_with(&log, parking, TestSink::ok(), move |cfg| {
+            cfg.python = Some(step);
+        }),
+    );
+    a.grant(0, 10);
+    wait_until("one held", Duration::from_secs(2), async || {
+        python.holds().last() == Some(&1)
+    })
+    .await;
+    a.grant(2, 10);
+    wait_until("two held", Duration::from_secs(2), async || {
+        python.holds().last() == Some(&2)
+    })
+    .await;
+    a.mark_lost(2);
+    wait_until("one lost", Duration::from_secs(5), async || {
+        python.holds().last() == Some(&1)
+    })
+    .await;
+    a.stop().await.unwrap();
+    let holds = python.holds();
+    assert!(holds.ends_with(&[1, 2, 1, 0, 0]), "{holds:?}");
 }
 
 #[tokio::test]

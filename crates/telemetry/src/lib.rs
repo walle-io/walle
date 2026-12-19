@@ -33,7 +33,7 @@ pub use config::{OtlpConfig, OtlpProtocol, TelemetryConfig, TraceConfig};
 pub use encoder::MetricsEncoder;
 pub use instruments::{
     BATCH_EVENT_BOUNDARIES, BackfillMetrics, DevloopMetrics, LATENCY_BOUNDARIES, LogMetrics,
-    NatsMetrics, PythonMetrics, SinkRequestMetrics, SourceMetrics, WorkerMetrics,
+    NatsMetrics, PoolMetrics, PythonMetrics, SinkRequestMetrics, SourceMetrics, WorkerMetrics,
 };
 pub use metered_log::MeteredLog;
 pub use retention::RetentionMetrics;

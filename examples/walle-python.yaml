@@ -26,3 +26,19 @@ pipelines:
         timeout: 1s                             # 1ms to 60s; past it walle stops waiting
         # undeclared: pass   # pass | drop: row ops the function's type leaves out (default: fail load)
         # specials: reject   # reject | allow: ±infinity, NaN and 24:00 in a batch function's frame
+  # The same function in a pool of `walle python-worker` child processes: a function that hangs,
+  # crashes or leaks memory takes down its child, which walle replaces, never walle itself.
+  - id: orders-pooled
+    source: main
+    sink: { kind: stdout }
+    tables:
+      include: [public.orders]
+    functions:
+      - path: /etc/walle/functions/orders.py
+        function: tag_order
+        timeout: 1s
+    python:
+      runtime: process_pool       # in_process (the default) | process_pool
+      pool:
+        size: 2                   # 1 to 64 children (default 2)
+        # max_memory: 512MiB      # a child over it is killed and replaced (default: no limit)

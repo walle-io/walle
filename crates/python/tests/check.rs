@@ -708,3 +708,121 @@ fn check_sets_record_key_reads_the_named_function_only() {
     let other_module = "from mylib import Out as O\n\ndef f(c):\n    return [O.of(c, key='k')]\n";
     assert_eq!(sets_record_key(other_module, "f"), Ok(false));
 }
+
+/// W5 (plan 16e): the type checks of a pipeline's functions load without an interpreter, so a
+/// process pool's parent checks them while only its children import them. `Python::start` is
+/// never called here (this test builds with the `check` feature alone).
+#[test]
+fn checks_load_without_interpreter() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use walle_core::schema::{Column, TableSchema};
+    use walle_core::{
+        CallKind, Change, Declared, Op, Origin, Position, PythonFunction, Row, SourceId, Specials,
+        Value,
+    };
+    use walle_python::checks::{Checks, FunctionSpec, Pipeline, SourceTable};
+
+    let col = |name: &str, type_name: &str, nullable: bool, key: Option<u16>| Column {
+        name: name.into(),
+        type_name: type_name.into(),
+        nullable,
+        key_ordinal: key,
+        source: serde_json::json!({}),
+    };
+    let orders = Arc::new(TableSchema {
+        source_id: SourceId::from("main"),
+        namespace: "public".into(),
+        table: "orders".into(),
+        version: 1,
+        columns: vec![
+            col("id", "int8", false, Some(1)),
+            col("total", "numeric", false, None),
+        ],
+        first_position: Position::postgres(1, 0),
+        last_position: Position::postgres(1, 0),
+    });
+    let tables = vec![
+        SourceTable {
+            namespace: "public".into(),
+            table: "orders".into(),
+            full_identity: false,
+            schema: Some(Arc::clone(&orders)),
+            unprojected: None,
+        },
+        SourceTable {
+            namespace: "public".into(),
+            table: "items".into(),
+            full_identity: false,
+            schema: None,
+            unprojected: None,
+        },
+    ];
+    let specs = [FunctionSpec {
+        path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/functions/orders.py"),
+        function: "tag_order".into(),
+        timeout: Duration::from_secs(1),
+        undeclared: None,
+        specials: Specials::Reject,
+    }];
+    let checker = Arc::new(Checker::new(&site_packages()).expect("checker setup"));
+    let checks = Checks::load(
+        &checker,
+        Pipeline {
+            id: "orders-to-stdout",
+            index: 0,
+            source: "main",
+            functions: &specs,
+        },
+        &tables,
+    )
+    .expect("the example loads");
+    assert_eq!(
+        checks.functions(),
+        &[PythonFunction {
+            name: "tag_order".into(),
+            timeout: Duration::from_secs(1),
+            undeclared: None,
+            kind: CallKind::Change,
+        }]
+    );
+    assert!(
+        checks.degraded_reasons().is_empty(),
+        "{:?}",
+        checks.degraded_reasons()
+    );
+    let change = |table: &str, op: Op| Change {
+        source_id: SourceId::from("main"),
+        namespace: "public".into(),
+        table: table.into(),
+        op,
+        key: Row(vec![Value::Int(1)]),
+        before: None,
+        after: Some(Row(vec![Value::Int(1), Value::Int(2)])),
+        changed_cols: None,
+        schema_version: 1,
+        position: Position::postgres(1, 1),
+        txn: None,
+        origin: Origin::Stream,
+        message: None,
+        schema: Some(Arc::clone(&orders)),
+        trace: None,
+        route: None,
+        output_index: 0,
+        enriched: None,
+    };
+    assert_eq!(
+        checks.declares(0, &change("orders", Op::Insert), || {}),
+        Declared::Yes
+    );
+    assert_eq!(
+        checks.declares(0, &change("items", Op::Insert), || {}),
+        Declared::NotItsTable
+    );
+    // The spec a child process loads the calls from.
+    let spec = checks.load_spec();
+    assert_eq!(spec.types_module, "walle_types.main");
+    assert_eq!(spec.functions[0].function, "tag_order");
+    assert_eq!(spec.functions[0].kind, CallKind::Change);
+}

@@ -11,15 +11,18 @@ repository.workspace = true
 [features]
 # The embedded ty type checker (plan 16c Task 4, `src/check.rs`), for the bin's `python` feature
 # (Task 9); never in the default graph. The ty crates are internal and unstable: pinned exactly,
-# and used only in `src/check.rs`, so an upgrade touches that one file.
-check = ["dep:salsa", "dep:ty_python_core", "dep:ty_python_semantic", "dep:ty_module_resolver", "dep:ty_vendored", "dep:ruff_db", "dep:ruff_notebook", "dep:ruff_python_parser", "dep:ruff_python_ast", "dep:ruff_text_size", "dep:ruff_source_file"]
+# and used only in `src/check.rs`, so an upgrade touches that one file. `checks` (a pipeline's type
+# checks without an interpreter, plan 16e W5) logs through tracing, records its gauge through
+# walle-telemetry, and gives a pool's child its load spec and regenerated stubs through serde.
+check = ["dep:serde", "dep:tracing", "dep:opentelemetry", "dep:walle-telemetry", "dep:salsa", "dep:ty_python_core", "dep:ty_python_semantic", "dep:ty_module_resolver", "dep:ty_vendored", "dep:ruff_db", "dep:ruff_notebook", "dep:ruff_python_parser", "dep:ruff_python_ast", "dep:ruff_text_size", "dep:ruff_source_file"]
 # The embedded CPython runtime, the per-change API (plan 16c Task 5, `src/runtime.rs` and
 # `src/convert.rs`) and the batch API over Arrow (Task 7, `src/arrow/`), for the bin's `python`
 # feature (Task 9); never in the default graph. Needs Python 3.15 to build
 # (`PYO3_PYTHON=$(uv python find 3.15)`). serde_json's `float_roundtrip`: a batch frame's JSON and
 # wire cells are parsed back bit for bit (only here, so the default graph keeps serde_json as is).
 # `step` (PyStep, with `check`) logs through tracing and records its gauge through walle-telemetry.
-runtime = ["dep:pyo3", "dep:pyo3-arrow", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema", "dep:bytes", "dep:chrono", "dep:serde_json", "serde_json/float_roundtrip", "dep:walle-transform", "dep:opentelemetry", "dep:tracing", "dep:walle-telemetry"]
+# A process pool's wire (`pool`, with `check`) is serde over rmp-serde (plan 16e W10, PL4).
+runtime = ["dep:rmp-serde", "dep:serde", "dep:pyo3", "dep:pyo3-arrow", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema", "dep:bytes", "dep:chrono", "dep:serde_json", "serde_json/float_roundtrip", "dep:walle-transform", "dep:opentelemetry", "dep:tracing", "dep:walle-telemetry"]
 # Only for `examples/bench.rs`, the plan 16c Task 1 measurement harness; never enabled by the
 # workspace, so the default build and `just ci` stay Python-free. Needs Python 3.15
 # (`PYO3_PYTHON=$(uv python find 3.15)`).
@@ -44,6 +47,8 @@ ty_vendored = { version = "=0.0.24", optional = true }
 opentelemetry = { workspace = true, optional = true }
 pyo3 = { version = "0.30.1", optional = true, features = ["chrono"] }
 pyo3-arrow = { version = "0.21.0", optional = true }
+rmp-serde = { workspace = true, optional = true }
+serde = { workspace = true, optional = true, features = ["rc"] }
 salsa = { version = "=0.28.7", optional = true, default-features = false, features = ["macros"] }
 serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
@@ -59,9 +64,21 @@ walle-transform = { workspace = true, optional = true }
 proptest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio-util.workspace = true
+# The pool supervisor's tests capture the child's stdout, logged on threads of their own.
+tracing-subscriber.workspace = true
 walle-telemetry = { workspace = true, features = ["testing"] }
 walle-testkit.workspace = true
+# The pool-pipeline suite (`tests/pool_pipeline.rs`) drives a real worker over a `PoolStep`.
+walle-worker.workspace = true
+
+# A process pool's child, for `crates/python/tests/pool_wire.rs` (plan 16e Task 4); walle itself
+# runs the child as its hidden `walle python-worker` subcommand. `pool` needs both features: the
+# load spec comes from `checks` (`check`), the calls from `runtime`.
+[[bin]]
+name = "walle-python-worker"
+required-features = ["check", "runtime"]
 
 [[example]]
 name = "bench"

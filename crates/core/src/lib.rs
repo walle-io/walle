@@ -33,7 +33,7 @@ pub use enrich::{EnrichError, EnrichErrorKind, Enriched, Enricher};
 pub use partition::partition_for;
 pub use position::Position;
 pub use python::{
-    CallKind, Declared, PythonError, PythonFunction, PythonOutput, PythonStep, Specials,
+    CallKind, Declared, Kill, PythonError, PythonFunction, PythonOutput, PythonStep, Specials,
     Undeclared, batch_groups, same_shape,
 };
 pub use route::{Route, RouteField, RouteKind, RouteValue};

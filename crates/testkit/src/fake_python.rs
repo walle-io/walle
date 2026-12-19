@@ -13,6 +13,8 @@ pub type BatchResult = Result<Vec<Result<Vec<PythonOutput>, PythonError>>, Pytho
 
 type BatchCall = Box<dyn Fn(&[Change]) -> BatchResult + Send + Sync>;
 
+type OnHold = Box<dyn Fn(usize) + Send + Sync>;
+
 enum Body {
     Change(Call),
     Batch(BatchCall),
@@ -38,6 +40,12 @@ pub struct FakePython {
     batch_calls: Mutex<Vec<(String, Vec<Change>)>>,
     /// [`PythonStep::degraded_reasons`]' answer, set by [`Self::set_degraded`].
     degraded: Mutex<Vec<String>>,
+    /// [`PythonStep::kills_on_timeout`]' answer, set by [`Self::kills_on_timeout`].
+    kills_on_timeout: bool,
+    /// Every [`PythonStep::hold`] call, in order.
+    holds: Mutex<Vec<usize>>,
+    /// Called on every [`PythonStep::hold`], set by [`Self::on_hold`].
+    on_hold: Option<OnHold>,
 }
 
 impl FakePython {
@@ -125,6 +133,26 @@ impl FakePython {
         *self.degraded.lock().unwrap() = reasons.iter().map(|r| (*r).to_owned()).collect();
     }
 
+    /// Whether the step claims to kill its own calls past their timeout
+    /// ([`PythonStep::kills_on_timeout`]). The fake never kills a call itself: a function plays a
+    /// kill by returning [`PythonError::killed`].
+    pub fn kills_on_timeout(mut self, kills: bool) -> Self {
+        self.kills_on_timeout = kills;
+        self
+    }
+
+    /// Calls `f` with each partition count the worker reports through [`PythonStep::hold`]:
+    /// to play a step that releases its waiting calls on `hold(0)` (a process pool, R7).
+    pub fn on_hold(mut self, f: impl Fn(usize) + Send + Sync + 'static) -> Self {
+        self.on_hold = Some(Box::new(f));
+        self
+    }
+
+    /// Every partition count the worker reported through [`PythonStep::hold`], in order.
+    pub fn holds(&self) -> Vec<usize> {
+        self.holds.lock().unwrap().clone()
+    }
+
     fn last(&mut self) -> &mut Function {
         self.functions.last_mut().expect("a function")
     }
@@ -163,6 +191,17 @@ impl PythonStep for FakePython {
         self.degraded.lock().unwrap().clone()
     }
 
+    fn kills_on_timeout(&self) -> bool {
+        self.kills_on_timeout
+    }
+
+    fn hold(&self, partitions: usize) {
+        self.holds.lock().unwrap().push(partitions);
+        if let Some(f) = &self.on_hold {
+            f(partitions);
+        }
+    }
+
     fn call(
         &self,
         function: usize,
@@ -176,9 +215,10 @@ impl PythonStep for FakePython {
             .push((f.function.name.clone(), change.clone()));
         match &f.call {
             Body::Change(call) => call(change),
-            Body::Batch(_) => Err(PythonError {
-                message: format!("{}: a batch function called per change", f.function.name),
-            }),
+            Body::Batch(_) => Err(PythonError::failed(format!(
+                "{}: a batch function called per change",
+                f.function.name
+            ))),
         }
     }
 
@@ -195,12 +235,10 @@ impl PythonStep for FakePython {
             .push((f.function.name.clone(), changes.to_vec()));
         match &f.call {
             Body::Batch(call) => call(changes),
-            Body::Change(_) => Err(PythonError {
-                message: format!(
-                    "{}: a per-change function called per batch",
-                    f.function.name
-                ),
-            }),
+            Body::Change(_) => Err(PythonError::failed(format!(
+                "{}: a per-change function called per batch",
+                f.function.name
+            ))),
         }
     }
 }

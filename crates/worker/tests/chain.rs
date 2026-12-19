@@ -11,7 +11,7 @@ use walle_core::log::{ConsumerGroup, ConsumerLease, LogStore, Offset, WriterLeas
 use walle_core::payload::ChangeV1;
 use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
 use walle_core::{
-    Change, EnrichError, EnrichErrorKind, Op, Position, PythonError, Row, SourceId, Value,
+    Change, EnrichError, EnrichErrorKind, Kill, Op, Position, PythonError, Row, SourceId, Value,
 };
 use walle_telemetry::WorkerMetrics;
 use walle_telemetry::testing::{MetricsCapture, Snapshot};
@@ -246,9 +246,7 @@ async fn chain_matches_worker_outputs() {
     let python = Arc::new(
         FakePython::new()
             .function("tag", Duration::from_secs(5), |c| match id_of(c) {
-                id if id % 11 == 0 => Err(PythonError {
-                    message: "eleven".into(),
-                }),
+                id if id % 11 == 0 => Err(PythonError::failed("eleven")),
                 id if id % 13 == 0 => Ok(vec![]),
                 _ => {
                     let mut out = c.clone();
@@ -610,6 +608,61 @@ async fn chain_whole_batch_timeout_at_cap_names_the_timeout() {
     assert!(chain.busy_stuck());
     gate.open();
     wait_until("the stuck call returned", || !chain.busy_stuck()).await;
+}
+
+/// A call killed under its function (plan 16e) would retry, naming the kill, and the other
+/// inputs go on; a batch call of more than one change killed past its timeout halves the run, as
+/// an abandoned one would, but nothing is stuck.
+#[tokio::test]
+async fn chain_python_kill_is_would_retry() {
+    let registry = registry().await;
+    let transform = Arc::new(Transform::identity());
+    let changes = resolved(
+        &registry,
+        vec![order(0, 1, None, &[]), order(1, 2, None, &[])],
+    )
+    .await;
+
+    let per_change = Arc::new(
+        FakePython::new().function("tag", TIMEOUT, |c| match id_of(c) {
+            1 => Err(PythonError::killed(Kill::Crash, "tag: the worker crashed")),
+            _ => Ok(vec![python_out(c.clone())]),
+        }),
+    );
+    let capture = MetricsCapture::new();
+    let trials = chain(&transform, None, Some(per_change), &capture)
+        .try_changes(changes.clone())
+        .await;
+    assert!(
+        matches!(&trials[0].outcome, TrialOutcome::WouldRetry(r) if r == "tag: the worker crashed"),
+        "{:?}",
+        trials[0].outcome
+    );
+    assert!(matches!(trials[1].outcome, TrialOutcome::Delivered(_)));
+
+    let batch = Arc::new(
+        FakePython::new()
+            .batch_function("slow", TIMEOUT, |changes| match changes.len() {
+                1 => Ok(changes
+                    .iter()
+                    .map(|c| Ok(vec![python_out(c.clone())]))
+                    .collect()),
+                _ => Err(PythonError::killed(Kill::Timeout, "slow: killed past 50ms")),
+            })
+            .kills_on_timeout(true),
+    );
+    let chain = chain(&transform, None, Some(Arc::clone(&batch)), &capture);
+    let trials = chain.try_changes(changes).await;
+    for trial in &trials {
+        assert!(
+            matches!(trial.outcome, TrialOutcome::Delivered(_)),
+            "{:?}",
+            trial.outcome
+        );
+    }
+    let sizes: Vec<usize> = batch.batch_calls().iter().map(|(_, c)| c.len()).collect();
+    assert_eq!(sizes, [2, 1, 1], "halved after the kill");
+    assert!(!chain.busy_stuck(), "nothing stuck");
 }
 
 /// `staged` is the change as step 5 receives it: the masked value, never the raw one; every

@@ -45,6 +45,12 @@ static VENV: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Modules imported so far, by canonical path: each is imported once per process.
 static MODULES: OnceLock<Mutex<HashMap<PathBuf, Py<PyModule>>>> = OnceLock::new();
 
+/// Whether this process's interpreter was started ([`Python::start`] succeeded): a process
+/// whose pipelines all run in process pools never starts it (plan 16e W5).
+pub fn started() -> bool {
+    VENV.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
 /// The process's Python interpreter, started with a venv's site-packages on its path.
 #[derive(Debug, Clone, Copy)]
 pub struct Python {
@@ -143,7 +149,7 @@ pub struct PyCallError {
     pub traceback: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PyCallErrorKind {
     /// The function raised.
     Exception,

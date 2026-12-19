@@ -155,6 +155,11 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// A process pool's child (plan 16e): imports a pipeline's Python functions and answers its
+    /// parent's calls over the socket that is its stdin. walle starts it; never run by hand.
+    #[cfg(feature = "python")]
+    #[command(hide = true)]
+    PythonWorker,
 }
 
 impl Cli {

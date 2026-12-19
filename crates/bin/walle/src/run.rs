@@ -52,7 +52,9 @@ use walle_worker::{
 };
 
 use crate::cli::Role;
-use crate::config::{Config, Interpolated, PipelineConfig, SourceConfig, SystemBackend};
+use crate::config::{
+    Config, Interpolated, PipelineConfig, PythonRuntime, SourceConfig, SystemBackend,
+};
 use crate::heartbeat::ClusterProbe;
 use crate::janitor::{JanitorReport, JanitorSettings};
 use crate::reader_ha::{ReaderState, ReaderSupervisor, busy_limit, leased_emitter};
@@ -1044,10 +1046,11 @@ struct ApiDevloops {
 
 /// [`devloops`] for a process's API role. The Python steps are the workers' (`worker`, shared:
 /// the dry runs' stuck calls still count against each chain's own budget) when this process runs
-/// workers, else loaded by `load`. A pipeline whose functions fail that load gets no dev loop and
-/// one ERROR: the process starts anyway, and its dry runs answer `503` (ruling P15; a worker's
-/// load failure still stops the start, 16c). The enricher is always the dev loop's own
-/// ([`devloop_enricher`]).
+/// workers, else loaded by `load`. A `process_pool` pipeline's dry runs never share the workers'
+/// live pool (W11): with workers, `load` loads those pipelines' own (and only those). A pipeline
+/// whose functions fail that load gets no dev loop and one ERROR: the process starts anyway, and
+/// its dry runs answer `503` (ruling P15; a worker's load failure still stops the start, 16c).
+/// The enricher is always the dev loop's own ([`devloop_enricher`]).
 async fn api_devloops<F, Fut>(
     config: &Config,
     catalog: &walle_api::catalog::Catalog,
@@ -1060,29 +1063,48 @@ where
     Fut: std::future::Future<Output = PythonLoads>,
 {
     let mut unavailable = BTreeMap::new();
-    let python = match worker {
-        Some(steps) => steps.clone(),
-        None => {
-            let mut python = PythonSteps::new();
-            for (id, loaded) in load().await {
-                match loaded {
-                    Ok(step) => {
-                        python.insert(id, step);
-                    }
-                    Err(why) => {
-                        let why = config.interpolated.mask(why);
-                        tracing::error!(
-                            pipeline = %id,
-                            "{}",
-                            walle_api::routes::devloop::functions_unavailable(&why)
-                        );
-                        unavailable.insert(id, why);
-                    }
+    let pooled = |id: &str| {
+        config
+            .pipelines
+            .iter()
+            .any(|p| p.id == id && p.python_runtime() == PythonRuntime::ProcessPool)
+    };
+    let (mut python, loads) = match worker {
+        Some(steps) => (
+            steps
+                .iter()
+                .filter(|(id, _)| !pooled(id))
+                .map(|(id, step)| (id.clone(), Arc::clone(step)))
+                .collect(),
+            config
+                .pipelines
+                .iter()
+                .any(|p| !p.functions.is_empty() && pooled(&p.id)),
+        ),
+        None => (PythonSteps::new(), true),
+    };
+    if loads {
+        for (id, loaded) in load().await {
+            // With workers, only the pool pipelines' own steps (the others are shared).
+            if worker.is_some() && !pooled(&id) {
+                continue;
+            }
+            match loaded {
+                Ok(step) => {
+                    python.insert(id, step);
+                }
+                Err(why) => {
+                    let why = config.interpolated.mask(why);
+                    tracing::error!(
+                        pipeline = %id,
+                        "{}",
+                        walle_api::routes::devloop::functions_unavailable(&why)
+                    );
+                    unavailable.insert(id, why);
                 }
             }
-            python
         }
-    };
+    }
     let mut built = devloops(config, catalog, devloop_enricher(config), &python, meter);
     built.retain(|id, _| !unavailable.contains_key(id));
     ApiDevloops { built, unavailable }
@@ -1090,8 +1112,8 @@ where
 
 /// Fills `state`'s dev loops ([`api_devloops`]); without the workers' steps, loads them on the
 /// API's schema registry, with no meter and `dry run: ` messages
-/// ([`load_for_dry_runs`](crate::python::load_for_dry_runs)). `meter` is the dev loops' own
-/// (`walle.devloop.*`).
+/// ([`load_for_dry_runs`](crate::python::load_for_dry_runs)); with them, loads the `process_pool`
+/// pipelines' own the same way (W11). `meter` is the dev loops' own (`walle.devloop.*`).
 async fn fill_devloops(
     config: &Config,
     state: &mut ApiState,
@@ -1099,15 +1121,19 @@ async fn fill_devloops(
     meter: &opentelemetry::metrics::Meter,
 ) {
     let schemas = Arc::clone(&state.schemas);
+    let pools_only = worker.is_some();
     let load = || async move {
         #[cfg(feature = "python")]
         {
-            crate::python::load_for_dry_runs(config, schemas.as_ref()).await
+            match pools_only {
+                true => crate::python::load_pools_for_dry_runs(config, schemas.as_ref()).await,
+                false => crate::python::load_for_dry_runs(config, schemas.as_ref()).await,
+            }
         }
         #[cfg(not(feature = "python"))]
         {
             // Without the feature no pipeline can have functions (config validation).
-            let _ = schemas;
+            let _ = (schemas, pools_only);
             PythonLoads::new()
         }
     };
@@ -2218,6 +2244,7 @@ sources:
             enrich: Vec::new(),
             functions: Vec::new(),
             on_transform_error: Default::default(),
+            python: None,
             written: None,
             interpolated: Default::default(),
         };
@@ -2845,6 +2872,7 @@ pipelines:
             enrich: Vec::new(),
             functions: Vec::new(),
             on_transform_error: Default::default(),
+            python: None,
             written: None,
             interpolated: Default::default(),
         }
@@ -4060,6 +4088,8 @@ pipelines:
         let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let venv = crate::python::venv().unwrap_or_else(|_| repo.join("python/walle-sdk/.venv"));
         let mut config = Config::load(&repo.join("examples/walle-python.yaml")).unwrap();
+        // The in-process pipeline alone (the example's second runs in a process pool).
+        config.pipelines.truncate(1);
         config.pipelines[0].functions[0].path = repo.join("examples/functions/orders.py");
         config.sources[0].connection = "postgres://u@127.0.0.1:1/app".into();
         let mut broken = config.pipelines[0].clone();
@@ -4189,6 +4219,52 @@ pipelines:
         assert_eq!(Arc::strong_count(&step), 2, "the workers' step is not used");
         assert_eq!(Arc::strong_count(&loaded), 2, "the dev loop holds its own");
         drop(own);
+    }
+
+    /// W11: in a process with workers and the API, a pool pipeline's dry runs get a step of
+    /// their own (a lazy pool), never the workers' live one; an in-process pipeline's dry runs
+    /// still share the workers' step (D5).
+    #[cfg(feature = "python")]
+    #[tokio::test]
+    async fn dry_run_pool_is_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = devloop_config(dir.path());
+        let function = |id: &str| crate::config::FunctionConfig {
+            path: dir.path().join(format!("{id}.py")),
+            function: "f".into(),
+            timeout: Duration::from_secs(1),
+            undeclared: None,
+            specials: Default::default(),
+        };
+        config.pipelines[0].functions = vec![function("p1")];
+        config.pipelines[1].functions = vec![function("p2")];
+        config.pipelines[1].python = Some(crate::config::PipelinePythonConfig {
+            runtime: crate::config::PythonRuntime::ProcessPool,
+            pool: None,
+        });
+        let catalog = crate::describe::catalog(&config).unwrap();
+        let meter = noop_meter();
+        let in_process: Arc<dyn PythonStep> = Arc::new(walle_testkit::FakePython::new());
+        let live: Arc<dyn PythonStep> = Arc::new(walle_testkit::FakePython::new());
+        let steps = PythonSteps::from([
+            ("p1".to_owned(), Arc::clone(&in_process)),
+            ("p2".to_owned(), Arc::clone(&live)),
+        ]);
+        let own: Arc<dyn PythonStep> = Arc::new(walle_testkit::FakePython::new());
+        let combined = BTreeSet::from([Role::Worker, Role::Api]);
+        let built = api_devloops(
+            &config,
+            &catalog,
+            workers_python(&combined, &steps),
+            || async { PythonLoads::from([("p2".to_owned(), Ok(Arc::clone(&own)))]) },
+            &meter,
+        )
+        .await
+        .built;
+        assert_eq!(built.len(), 2);
+        assert_eq!(Arc::strong_count(&live), 2, "the live pool is not shared");
+        assert_eq!(Arc::strong_count(&own), 2, "the dev loop holds its own");
+        assert_eq!(Arc::strong_count(&in_process), 3, "shared as before");
     }
 
     /// Ruling P11 and P12: an api-only process opens no dev-loop connection at start, so an

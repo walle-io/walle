@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 /// What a pipeline's `route` expressions chose for one change; the sink reads the fields it declared.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Route(pub BTreeMap<String, RouteValue>);
 
 impl Route {
@@ -24,21 +26,21 @@ impl Route {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RouteValue {
     Text(String),
     Map(BTreeMap<String, String>),
 }
 
 /// The type of a route field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RouteKind {
     Text,
     Map,
 }
 
 /// A route field a sink kind declares it can consume.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteField {
     pub name: &'static str,
     pub kind: RouteKind,
@@ -66,5 +68,29 @@ mod tests {
         assert_eq!(route.text("headers"), None);
         assert_eq!(route.text("missing"), None);
         assert_eq!(route.map("missing"), None);
+    }
+
+    #[test]
+    fn route_roundtrips_through_serde() {
+        let route = Route(
+            [
+                ("topic".to_owned(), RouteValue::Text("orders".into())),
+                (
+                    "headers".to_owned(),
+                    RouteValue::Map([("k".to_owned(), "v".to_owned())].into()),
+                ),
+            ]
+            .into(),
+        );
+        let json = serde_json::to_string(&route).unwrap();
+        assert_eq!(serde_json::from_str::<Route>(&json).unwrap(), route);
+        let field = RouteField {
+            name: "topic",
+            kind: RouteKind::Text,
+        };
+        let json = serde_json::to_string(&field).unwrap();
+        // A `&'static str` field deserializes from a `'static` input only.
+        let json: &'static str = Box::leak(json.into_boxed_str());
+        assert_eq!(serde_json::from_str::<RouteField>(json).unwrap(), field);
     }
 }

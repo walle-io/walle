@@ -339,9 +339,144 @@ walle calls functions on its blocking threads, never on the threads that read th
   process until it returns. A timeout does not end it.
 - Polars runs its expressions in Rust and gives the lock up while it does.
 
-For code that might hang, crash or hold the lock, run it in a separate walle process (its own
-container), or wait for a future process-pool runtime, which will run functions in child
-processes that walle can stop.
+For code that might hang, crash or hold the lock, use the [process pool](#process-pool), which
+runs functions in child processes that walle can stop, or run it in a separate walle process (its
+own container).
+
+## Process pool
+
+By default functions run `in_process`, as described above. A pipeline can instead set
+`runtime: process_pool`. Its functions then run in child processes that walle starts and
+supervises in the same container. A child that crashes, hangs or grows too large is killed and
+replaced, and walle goes on. Each child has its own interpreter lock.
+
+Choose it when:
+
+- a function might crash in native code (a segfault, an abort), which in process would take walle
+  down;
+- a timeout must stop the call, not just stop waiting for it;
+- partitions should run Python at the same time, which one interpreter lock does not allow.
+
+It has a cost: each child is a Python interpreter plus your imports, in memory and in start time,
+and a call crosses a socket to reach it. If none of the three reasons applies, keep `in_process`.
+
+```yaml
+pipelines:
+  - id: orders-to-stdout
+    source: main
+    sink: { kind: stdout }
+    functions:
+      - path: /etc/walle/functions/orders.py
+        function: tag_order
+        timeout: 5s
+    python:
+      runtime: process_pool # default: in_process
+      pool:
+        size: 2 # child processes, 1 to 64; default 2
+        max_memory: 512MiB # most resident memory of one child; default: no limit
+```
+
+The keys are in the configuration reference under
+[`pipelines[].python`](/walle/reference/configuration/#pipelinespython). A pipeline has its own
+pool: a function that keeps crashing slows only its own pipeline. The contract is the same as
+`in_process`, and the same inputs give the same outputs. `pool` needs `runtime: process_pool`
+(`pipelines[i].python.pool needs runtime: process_pool`), `python` needs `functions`
+(`pipelines[i].python needs functions`), and `size` must be 1 to 64
+(`pipelines[i].python.pool.size must be within 1 and 64`).
+
+Do not confuse `pipelines[].python` with the top-level `python:` block shown at the top of this
+page. The top-level `python.max_stuck_calls` applies to `in_process` pipelines only. A pool kills
+a stuck call, so a pool pipeline never halts on stuck calls.
+
+### Kills and poisoned changes
+
+walle kills a child for one of three reasons:
+
+- `timeout`: a call ran past its function's `timeout`. The time is counted from when a child takes
+  the call. Waiting for a free child is not charged;
+- `crash`: the child exited on its own or on a signal (a segfault, an abort, `os._exit`);
+- `memory`: the child's resident memory went past `max_memory`. walle checks once a second.
+
+A call whose child is killed fails its change retryably, as a timeout does in process: under
+`at_least_once` the change is parked and retried behind its key, under `exactly_once` the write
+stops before it, and under `at_most_once` it gets a `transform_failed` tombstone. Other keys keep
+delivering.
+
+A change that kills its worker again and again is poisoned. On the third kill of the same change
+it fails like a function that raised: it follows `on_transform_error` (dead-parked or skipped),
+with the message `function <f> killed its worker 3 times (last: <timeout|crash|memory>)`, where the
+last reason is the one of the third kill. Only a call of a single change counts. A batch that is
+killed by a crash or by memory is split in halves like a batch that raised, and a batch that times
+out is called again with half as many changes, so only the change that kills alone is poisoned
+and the others are delivered. walle keeps the kill counts in memory, for at most 10,000 changes.
+A restart of walle resets them, so after one restart a change can cost up to 3 more kills.
+
+The memory rule: a memory kill counts toward a change's three kills only when the killed child was
+fresh, that is, it had handled no call before the one it was killed on. Memory is sampled, so a
+child that leaked a little with each call can cross the limit on an innocent change. That change is
+not charged. It is retried in a newly started child. A change that is too big for the limit alone
+is poisoned after three tries in fresh children. A leak shows only as kills and restarts in the
+metrics. A child that is idle when it crosses the limit is killed too, and no change is charged.
+
+Set `max_memory`. When a container runs out of memory the kernel may kill walle itself rather than
+the child that grew. No default fits every workload, so none is set. Pick a size that leaves room
+for `size` children and walle in the container.
+
+### Starting, restarting and stopping
+
+At start, walle starts one child per pool pipeline to load the functions, and its result is the
+load result: an import error or a contract violation stops the start with the same
+`pipelines[i].functions[j]: <reason>` as in process. walle itself never runs the functions of a
+pool pipeline. Its type check (ty) and the checks of the contract still run in walle, and every
+child runs the code walle checked: a child that finds a function file changed on disk since walle
+read it refuses to load it, with `<path> changed since walle checked it; restart walle to load the
+new version`. That is a failed start (see below). So, as with `in_process`, editing a function file
+needs a walle restart. After a [schema change](#schema-changes), walle checks the types again and
+sends the new types to every child before the table's next call.
+
+A child that dies is replaced. If children keep dying while they start (an import that now fails, a
+crash at load, a file edited since walle checked it), walle retries with a delay that starts at 1 s
+and doubles up to 30 s. The delay starts again from 1 s once a child has lived 60 s. While there is
+no live child the pipeline is degraded with `python pool: no live worker (<last reason>)`, and its
+partitions wait. They do not fail changes. Other pipelines keep running. The pipeline recovers by
+itself once a child starts.
+
+A child's `print` output and tracebacks go to walle's log, with the pipeline and child as fields. A
+child also exits when its connection to walle closes, so none stays behind if walle is killed. On a
+stop, walle closes the connection and waits 5 s for the child to exit, then kills it.
+
+In `cluster.mode: distributed`, children run only while this member holds partitions of the
+pipeline: the pool starts at the member's first lease and stops after its last one is lost. A
+member with no partitions of a pipeline keeps no children for it. A pool never has more children
+than the partitions the member holds. A call that is already waiting for a free child when its
+partition's lease is lost, while the member keeps other partitions of the pipeline, waits until a
+child is free, as an `in_process` call that is running when the lease is lost finishes first.
+
+### Dry runs and `walle dev`
+
+Dry runs (the web UI's Try tab and the API) and `walle dev run` use the pipeline's runtime, so a
+crash that would happen in delivery shows there. They use their own pool of one child, never the
+live pool. It starts at the first dry run and stops after 5 minutes without one. A kill in a dry run
+gives the outcome `would_retry`, with the kill in its `reason` field. A dry run keeps no kill
+counts, so it never poisons a change, and it records none of the pool metrics.
+
+### Metrics
+
+- `walle.python.pool.workers{pipeline}`: a gauge of live children;
+- `walle.python.pool.kills{pipeline,function,reason}`: a counter of killed children, with `reason`
+  `timeout`, `crash` or `memory`. `function` is empty for an idle child killed for memory;
+- `walle.python.pool.restarts{pipeline}`: a counter of children started to replace one that died or
+  was killed.
+
+Each kill also logs a WARN with the pipeline, function, reason and the child's exit status or
+signal. A poisoned change shows like any transform failure (UI, DLQ, logs and
+`walle.transform.errors`). A timeout kill counts in `walle.python.timeouts` as well. See
+[Monitoring](/walle/operations/monitoring/#metrics).
+
+### What it is not
+
+The pool contains crashes. It is not a sandbox. A child runs your function with the same file,
+network and environment access as walle, so it does not make untrusted or multi-tenant code safe.
 
 ## Testing functions
 

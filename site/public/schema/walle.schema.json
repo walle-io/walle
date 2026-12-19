@@ -1613,6 +1613,17 @@
             "null"
           ]
         },
+        "python": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PipelinePythonConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How this pipeline's Python `functions` run. Omitted: in this process.\nNeeds `functions`."
+        },
         "route": {
           "additionalProperties": {
             "type": "string"
@@ -1639,6 +1650,52 @@
         "source",
         "sink"
       ],
+      "type": "object"
+    },
+    "PipelinePythonConfig": {
+      "additionalProperties": false,
+      "description": "`pipelines[].python`: where a pipeline's Python functions run, and the pool's settings.",
+      "properties": {
+        "pool": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PoolConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Settings of the worker pool. Only with `runtime: process_pool`. Omitted: the defaults."
+        },
+        "runtime": {
+          "$ref": "#/$defs/PythonRuntime",
+          "description": "Where the functions run. Omitted: `in_process`."
+        }
+      },
+      "type": "object"
+    },
+    "PoolConfig": {
+      "additionalProperties": false,
+      "description": "`pipelines[].python.pool`: a process pool's settings.",
+      "properties": {
+        "max_memory": {
+          "default": null,
+          "description": "Most resident memory of one child; past it the child is killed and replaced. A byte\nsize, e.g. `512MiB`. Omitted: no limit.",
+          "minimum": 0,
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ]
+        },
+        "size": {
+          "default": 2,
+          "description": "Child processes, 1 to 64. Omitted: 2.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
       "type": "object"
     },
     "ProxyConfig": {
@@ -1694,6 +1751,21 @@
         }
       },
       "type": "object"
+    },
+    "PythonRuntime": {
+      "description": "`pipelines[].python.runtime`.",
+      "oneOf": [
+        {
+          "const": "in_process",
+          "description": "In the walle process, on its Python interpreter.",
+          "type": "string"
+        },
+        {
+          "const": "process_pool",
+          "description": "In a pool of child processes, so a function that hangs or crashes is killed alone.",
+          "type": "string"
+        }
+      ]
     },
     "RateLimitConfig": {
       "additionalProperties": false,

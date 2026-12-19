@@ -7826,6 +7826,7 @@ dependencies = [
  "proptest",
  "pyo3",
  "pyo3-arrow",
+ "rmp-serde",
  "ruff_db",
  "ruff_notebook",
  "ruff_python_ast",
@@ -7833,11 +7834,14 @@ dependencies = [
  "ruff_source_file",
  "ruff_text_size",
  "salsa",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "ty_module_resolver",
  "ty_python_core",
  "ty_python_semantic",
@@ -7846,6 +7850,7 @@ dependencies = [
  "walle-telemetry",
  "walle-testkit",
  "walle-transform",
+ "walle-worker",
 ]
 
 [[package]]

@@ -1003,6 +1003,10 @@ pub struct PipelineConfig {
     /// What a filter, route or column error does to the change. Omitted: `dead`.
     #[serde(default)]
     pub on_transform_error: OnTransformError,
+    /// How this pipeline's Python `functions` run. Omitted: in this process.
+    /// Needs `functions`.
+    #[serde(default)]
+    pub python: Option<PipelinePythonConfig>,
     /// `filter` and `route` as written in the file, before `${NAME}` interpolation; `None` for a
     /// pipeline not loaded from YAML (nothing was interpolated). See [`Written`].
     #[serde(skip)]
@@ -1097,6 +1101,56 @@ impl SpecialsConfig {
         match self {
             Self::Reject => "reject",
             Self::Allow => "allow",
+        }
+    }
+}
+
+/// `pipelines[].python`: where a pipeline's Python functions run, and the pool's settings.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PipelinePythonConfig {
+    /// Where the functions run. Omitted: `in_process`.
+    #[serde(default)]
+    pub runtime: PythonRuntime,
+    /// Settings of the worker pool. Only with `runtime: process_pool`. Omitted: the defaults.
+    #[serde(default)]
+    pub pool: Option<PoolConfig>,
+}
+
+/// `pipelines[].python.runtime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PythonRuntime {
+    /// In the walle process, on its Python interpreter.
+    #[default]
+    InProcess,
+    /// In a pool of child processes, so a function that hangs or crashes is killed alone.
+    ProcessPool,
+}
+
+/// `pipelines[].python.pool`: a process pool's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct PoolConfig {
+    /// Child processes, 1 to 64. Omitted: 2.
+    pub size: usize,
+    /// Most resident memory of one child; past it the child is killed and replaced. A byte
+    /// size, e.g. `512MiB`. Omitted: no limit.
+    #[serde(serialize_with = "ser_optional_byte_size")]
+    #[schemars(schema_with = "walle_core::config_schema::optional_byte_size")]
+    pub max_memory: Option<ByteSize>,
+}
+
+impl PoolConfig {
+    pub const MIN_SIZE: usize = 1;
+    pub const MAX_SIZE: usize = 64;
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        Self {
+            size: 2,
+            max_memory: None,
         }
     }
 }
@@ -1328,6 +1382,19 @@ impl Written {
 }
 
 impl PipelineConfig {
+    /// Where this pipeline's Python functions run.
+    pub fn python_runtime(&self) -> PythonRuntime {
+        self.python.as_ref().map(|p| p.runtime).unwrap_or_default()
+    }
+
+    /// This pipeline's pool settings, the defaults when unset.
+    pub fn pool(&self) -> PoolConfig {
+        self.python
+            .as_ref()
+            .and_then(|p| p.pool)
+            .unwrap_or_default()
+    }
+
     /// `filter` as shown: as written, `${NAME}` references intact.
     pub fn shown_filter(&self) -> Option<&str> {
         match &self.written {
@@ -2127,13 +2194,21 @@ impl Config {
     /// function fails: this binary cannot run Python.
     #[cfg(not(feature = "python"))]
     fn validate_functions(&self) -> Result<(), ConfigError> {
-        match self.pipelines.iter().position(|p| !p.functions.is_empty()) {
-            Some(i) => Err(ConfigError::Invalid(format!(
-                "pipelines[{i}].functions needs the walle python image (walle:{}-python)",
+        let needs = |field: &str, i: usize| {
+            Err(ConfigError::Invalid(format!(
+                "pipelines[{i}].{field} needs the walle python image (walle:{}-python)",
                 env!("CARGO_PKG_VERSION")
-            ))),
-            None => Ok(()),
+            )))
+        };
+        for (i, pipeline) in self.pipelines.iter().enumerate() {
+            if !pipeline.functions.is_empty() {
+                return needs("functions", i);
+            }
+            if pipeline.python.is_some() {
+                return needs("python", i);
+            }
         }
+        Ok(())
     }
 
     /// `pipelines[].functions` and `python` (plan 16c): timeouts in range, a name, and source
@@ -2146,6 +2221,23 @@ impl Config {
         }
         let mut python_sources = BTreeSet::new();
         for (i, pipeline) in self.pipelines.iter().enumerate() {
+            if let Some(python) = &pipeline.python {
+                if pipeline.functions.is_empty() {
+                    return invalid(format!("pipelines[{i}].python needs functions"));
+                }
+                if let Some(pool) = &python.pool {
+                    if python.runtime != PythonRuntime::ProcessPool {
+                        return invalid(format!(
+                            "pipelines[{i}].python.pool needs runtime: process_pool"
+                        ));
+                    }
+                    if !(PoolConfig::MIN_SIZE..=PoolConfig::MAX_SIZE).contains(&pool.size) {
+                        return invalid(format!(
+                            "pipelines[{i}].python.pool.size must be within 1 and 64"
+                        ));
+                    }
+                }
+            }
             for (j, function) in pipeline.functions.iter().enumerate() {
                 if function.function.is_empty() {
                     return invalid(format!("pipelines[{i}].functions[{j}].function is empty"));
@@ -2267,6 +2359,7 @@ impl std::fmt::Debug for PipelineConfig {
             .field("enrich", &self.enrich)
             .field("functions", &self.functions)
             .field("on_transform_error", &self.on_transform_error)
+            .field("python", &self.python)
             .finish_non_exhaustive()
     }
 }
@@ -4333,6 +4426,115 @@ pipelines:
             err.to_string(),
             "invalid config: python.max_stuck_calls must be at least 1"
         );
+    }
+
+    #[cfg(feature = "python")]
+    const FN_LINE: &str = "    functions: [{ path: f.py, function: f }]\n";
+
+    /// `pipelines[].python` parses in every build, with its defaults. Deserialized without
+    /// validation, like `parses_functions`.
+    #[test]
+    fn parses_pipeline_python() {
+        let pipeline = |fields: &str| -> PipelineConfig {
+            let tree: serde_json::Value =
+                serde_saphyr::from_str(&with_pipeline_fields(fields)).unwrap();
+            serde_json::from_value(tree["pipelines"][0].clone()).unwrap()
+        };
+        let none = pipeline("");
+        assert_eq!(none.python, None);
+        assert_eq!(none.python_runtime(), PythonRuntime::InProcess);
+        assert_eq!(
+            none.pool(),
+            PoolConfig {
+                size: 2,
+                max_memory: None
+            }
+        );
+        let in_process = pipeline("    python: {}\n");
+        assert_eq!(in_process.python_runtime(), PythonRuntime::InProcess);
+        let pooled = pipeline(
+            "    python:\n      runtime: process_pool\n      pool: { size: 4, max_memory: 512MiB }\n",
+        );
+        assert_eq!(pooled.python_runtime(), PythonRuntime::ProcessPool);
+        assert_eq!(
+            pooled.pool(),
+            PoolConfig {
+                size: 4,
+                max_memory: Some(ByteSize::mib(512))
+            }
+        );
+        let defaults = pipeline("    python: { runtime: process_pool, pool: {} }\n");
+        assert_eq!(
+            defaults.pool(),
+            PoolConfig {
+                size: 2,
+                max_memory: None
+            }
+        );
+    }
+
+    /// Without `python`, a pipeline setting `python` is refused like one with functions.
+    #[cfg(not(feature = "python"))]
+    #[test]
+    fn pipeline_python_needs_python_build() {
+        let err = parse(&with_pipeline_fields(
+            "    python: { runtime: process_pool }\n",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "invalid config: pipelines[0].python needs the walle python image \
+                 (walle:{}-python)",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }
+
+    /// With `python`: `pool` needs `process_pool`, `python` needs `functions`, and the pool
+    /// size is within 1 and 64.
+    #[cfg(feature = "python")]
+    #[test]
+    fn pipeline_python_validated() {
+        let ok = format!(
+            "{FN_LINE}    python: {{ runtime: process_pool, pool: {{ size: 4, max_memory: 512MiB }} }}\n"
+        );
+        let config = parse(&with_pipeline_fields(&ok)).unwrap();
+        assert_eq!(config.pipelines[0].pool().size, 4);
+        let err = |fields: String| {
+            parse(&with_pipeline_fields(&fields))
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            err(format!("{FN_LINE}    python: {{ pool: {{ size: 4 }} }}\n")),
+            "invalid config: pipelines[0].python.pool needs runtime: process_pool"
+        );
+        assert_eq!(
+            err(format!(
+                "{FN_LINE}    python: {{ runtime: in_process, pool: {{}} }}\n"
+            )),
+            "invalid config: pipelines[0].python.pool needs runtime: process_pool"
+        );
+        assert_eq!(
+            err("    python: { runtime: process_pool }\n".into()),
+            "invalid config: pipelines[0].python needs functions"
+        );
+        for size in [0, 65] {
+            assert_eq!(
+                err(format!(
+                    "{FN_LINE}    python: {{ runtime: process_pool, pool: {{ size: {size} }} }}\n"
+                )),
+                "invalid config: pipelines[0].python.pool.size must be within 1 and 64"
+            );
+        }
+        for size in [1, 64] {
+            parse(&with_pipeline_fields(&format!(
+                "{FN_LINE}    python: {{ runtime: process_pool, pool: {{ size: {size} }} }}\n"
+            )))
+            .unwrap();
+        }
     }
 
     /// With `python`: two source ids that give one types module (`walle_types.<source>`, R30)

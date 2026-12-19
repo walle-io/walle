@@ -6,7 +6,8 @@
 //! ([`enrich_changes`], shared with the worker), the built-ins, the Python step
 //! ([`python::run`]) and [`Runner::route`]. It writes nothing: no log, parking, offsets or sink,
 //! and none of the pipeline's metrics (D11). A retryable outcome (a failed lookup, a Python
-//! timeout, the R27 bisection budget) is [`TrialOutcome::WouldRetry`], never retried.
+//! timeout, a call killed under its function, the R27 bisection budget) is
+//! [`TrialOutcome::WouldRetry`], never retried.
 //!
 //! Python calls count against the chain's own stuck-call budget ([`Chain::busy_stuck`]), shown
 //! as `walle.devloop.stuck_calls`, never against a live pipeline's (D5).
@@ -277,7 +278,8 @@ impl Chain {
             // Whether the first input without a result is charged, and with what.
             let charged = match ran.stopped {
                 None => None,
-                Some(Stopped::Abandoned(f)) => {
+                // A batch call the step killed past its timeout: as an abandoned one.
+                Some(Stopped::Abandoned(f) | Stopped::Killed(f)) => {
                     let function = &step.functions()[f];
                     let error = format!(
                         "python function {} timed out after {:?}",

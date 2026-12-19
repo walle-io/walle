@@ -17,8 +17,8 @@ use walle_core::sink::{
     DeliveryGuarantee, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
 };
 use walle_core::{
-    Change, Op, Position, PythonError, Route, RouteField, RouteKind, RouteValue, Row, SourceId,
-    Undeclared, Value,
+    Change, Kill, Op, Position, PythonError, Route, RouteField, RouteKind, RouteValue, Row,
+    SourceId, Undeclared, Value,
 };
 use walle_telemetry::WorkerMetrics;
 use walle_telemetry::testing::{MetricsCapture, Snapshot};
@@ -337,9 +337,7 @@ fn ids(changes: &[Change]) -> Vec<i64> {
 }
 
 fn error(message: &str) -> PythonError {
-    PythonError {
-        message: message.into(),
-    }
+    PythonError::failed(message)
 }
 
 fn transform_errors(snapshot: &Snapshot, stage: &str, action: &str) -> Option<f64> {
@@ -1935,4 +1933,321 @@ async fn eos_retry_path_python_retry_counts_in_retries() {
     let retries = |outcome| snapshot.counter("walle.retries", &[P, ("outcome", outcome)]);
     assert_eq!(retries("retryable"), Some(1.0));
     assert!(retries("ok").is_some_and(|n| n >= 1.0));
+}
+
+/// W4: a per-change call killed under the function (its worker process crashed) retries that
+/// input only: it is parked Retrying, never dead, and the other changes of the batch deliver.
+#[tokio::test]
+async fn killed_change_retries_only_that_input() {
+    let f = Fixture::new(1, vec![(0, vec![order(0, 10), order(1, 11), order(2, 12)])]).await;
+    let python =
+        Arc::new(
+            FakePython::new().function("tag", Duration::from_secs(5), |c| match id_of(c) {
+                11 => Err(PythonError::killed(Kill::Crash, "tag: the worker crashed")),
+                _ => Ok(vec![python_out(with_column(c.clone(), "py_tag", "fresh"))]),
+            }),
+        );
+    let sink = Arc::new(RecordingSink::new());
+    let mut cfg = config(Some(Arc::clone(&python)), vec![0]);
+    cfg.failure.retry.initial = Duration::from_secs(3600);
+    cfg.failure.retry.max = Duration::from_secs(3600);
+    let running = f.spawn(&sink, cfg, &MetricsCapture::new());
+    f.wait_committed(0, 3).await;
+    wait_until("parked", async || !f.parked().await.is_empty()).await;
+    running.stop().await;
+    let mut got = ids(&delivered(&sink));
+    got.sort_unstable();
+    assert_eq!(got, vec![10, 12], "the other inputs deliver");
+    let parked = f.parked().await;
+    assert_eq!(parked.len(), 1);
+    assert_eq!(parked[0].log_offset, Offset(1));
+    assert_eq!(parked[0].status, ParkedStatus::Retrying);
+    assert_eq!(
+        parked[0].last_error.as_deref(),
+        Some("tag: the worker crashed")
+    );
+}
+
+/// A per-change call the step killed past its timeout (plan 16e) retries that input only, and
+/// counts in `walle.python.timeouts` as an abandoned call does.
+#[tokio::test]
+async fn killed_change_timeout_counts() {
+    let f = Fixture::new(1, vec![(0, vec![order(0, 10), order(1, 11)])]).await;
+    let python = Arc::new(
+        FakePython::new()
+            .function("slow", TIMEOUT, |c| match id_of(c) {
+                11 => Err(PythonError::killed(Kill::Timeout, "slow: killed past 50ms")),
+                _ => Ok(vec![python_out(with_column(c.clone(), "py_tag", "fresh"))]),
+            })
+            .kills_on_timeout(true),
+    );
+    let sink = Arc::new(RecordingSink::new());
+    let mut cfg = config(Some(Arc::clone(&python)), vec![0]);
+    cfg.failure.retry.initial = Duration::from_secs(3600);
+    cfg.failure.retry.max = Duration::from_secs(3600);
+    let capture = MetricsCapture::new();
+    let running = f.spawn(&sink, cfg, &capture);
+    f.wait_committed(0, 2).await;
+    wait_until("parked", async || !f.parked().await.is_empty()).await;
+    assert_eq!(running.status.stuck_calls(), 0);
+    running.stop().await;
+    assert_eq!(tags(&delivered(&sink)), fresh(&[10]));
+    let parked = f.parked().await;
+    assert_eq!(parked.len(), 1);
+    assert_eq!(parked[0].status, ParkedStatus::Retrying);
+    let snapshot = capture.collect().await;
+    assert_eq!(
+        snapshot.counter("walle.python.timeouts", &[P, ("function", "slow")]),
+        Some(1.0)
+    );
+}
+
+/// W4 with R27: a batch call killed by a crash is bisected like a raise. Change #3 kills the
+/// worker whenever it is in the call; alone, it is a retryable failure (parked Retrying, never
+/// dead), and the other changes deliver.
+#[tokio::test]
+async fn killed_batch_crash_is_bisected() {
+    let f = Fixture::new(1, vec![(0, orders(8))]).await;
+    let python = Arc::new(FakePython::new().batch_function(
+        "batch",
+        Duration::from_secs(5),
+        |changes| match changes.iter().any(|c| id_of(c) == 3) {
+            true => Err(PythonError::killed(
+                Kill::Crash,
+                "batch: the worker crashed",
+            )),
+            false => batch_identity(changes),
+        },
+    ));
+    let sink = Arc::new(RecordingSink::new());
+    let mut cfg = config(Some(Arc::clone(&python)), vec![0]);
+    cfg.max_batch = 8;
+    cfg.failure.retry.initial = Duration::from_secs(3600);
+    cfg.failure.retry.max = Duration::from_secs(3600);
+    let running = f.spawn(&sink, cfg, &MetricsCapture::new());
+    f.wait_committed(0, 8).await;
+    wait_until("parked", async || !f.parked().await.is_empty()).await;
+    running.stop().await;
+    assert_eq!(python.batch_calls()[0].1.len(), 8, "one call first");
+    let mut got = ids(&delivered(&sink));
+    got.sort_unstable();
+    assert_eq!(got, vec![0, 1, 2, 4, 5, 6, 7]);
+    let parked = f.parked().await;
+    assert_eq!(parked.len(), 1);
+    assert_eq!(parked[0].log_offset, Offset(3));
+    assert_eq!(parked[0].status, ParkedStatus::Retrying, "never dead");
+    assert_eq!(
+        parked[0].last_error.as_deref(),
+        Some("batch: the worker crashed")
+    );
+    assert!(f.tombstones().await.is_empty());
+}
+
+/// W4 with R34: a batch call of more than one change killed past its timeout charges no change:
+/// the Python batch halves, as for an abandoned call, but nothing is stuck. The timeout is still
+/// counted.
+#[tokio::test]
+async fn killed_batch_timeout_halves() {
+    let f = Fixture::new(1, vec![(0, orders(4))]).await;
+    let python = Arc::new(
+        FakePython::new()
+            .batch_function("slow", TIMEOUT, |changes| match changes.len() {
+                1 => batch_identity(changes),
+                _ => Err(PythonError::killed(Kill::Timeout, "slow: killed past 50ms")),
+            })
+            .kills_on_timeout(true),
+    );
+    let sink = Arc::new(RecordingSink::new());
+    let mut cfg = config(Some(Arc::clone(&python)), vec![0]);
+    cfg.max_batch = 4;
+    cfg.failure.retry.max_attempts = Some(1);
+    let capture = MetricsCapture::new();
+    let running = f.spawn(&sink, cfg, &capture);
+    f.wait_committed(0, 4).await;
+    assert_eq!(running.status.stuck_calls(), 0);
+    running.stop().await;
+    assert!(f.parked().await.is_empty(), "{:?}", f.parked().await);
+    let mut got = tags(&delivered(&sink));
+    got.sort_by_key(|(id, _)| *id);
+    assert_eq!(got, fresh(&[0, 1, 2, 3]));
+    let sizes: Vec<usize> = python.batch_calls().iter().map(|(_, c)| c.len()).collect();
+    assert_eq!(&sizes[..3], &[4, 2, 1], "halved after each kill: {sizes:?}");
+    let snapshot = capture.collect().await;
+    assert_eq!(snapshot.gauge("walle.python.stuck_calls", &[P]), None);
+    assert!(
+        snapshot
+            .counter("walle.python.timeouts", &[P, ("function", "slow")])
+            .is_some_and(|n| n >= 2.0)
+    );
+}
+
+/// R10 under `exactly_once`: a change that hangs whenever it is in a call is narrowed down by
+/// halving, then retried alone with the batch kept at one change, so its kills are the step's
+/// counted ones and it is poisoned on the third (the pool's poison, played by the function),
+/// without the batch growing back to `max_batch` between those kills.
+#[tokio::test]
+async fn killed_hang_is_poisoned_alone() {
+    let f = Fixture::new(1, vec![(0, orders(8))]).await;
+    let sink = Arc::new(MemoryTxnSink::new());
+    let alone = Arc::new(AtomicUsize::new(0));
+    let kills = Arc::clone(&alone);
+    let python = Arc::new(
+        FakePython::new()
+            .batch_function("batch", TIMEOUT, move |changes| {
+                if !changes.iter().any(|c| id_of(c) == 3) {
+                    return batch_identity(changes);
+                }
+                // As a pool does: a call of row 3 alone is a counted kill, poisoned on the third.
+                if changes.len() == 1 && kills.fetch_add(1, Ordering::SeqCst) == 2 {
+                    return Err(PythonError::failed(
+                        "function batch killed its worker 3 times (last: timeout)",
+                    ));
+                }
+                Err(PythonError::killed(
+                    Kill::Timeout,
+                    "batch: killed past 50ms",
+                ))
+            })
+            .kills_on_timeout(true),
+    );
+    let mut cfg = config(Some(Arc::clone(&python)), vec![0]);
+    cfg.max_batch = 8;
+    let capture = MetricsCapture::new();
+    let running = f.spawn_eos(&sink, cfg, &capture);
+    wait_until("written", async || {
+        sink.committed(0).map(|c| c.next) == Some(Offset(8))
+    })
+    .await;
+    running.stop().await;
+    let sizes: Vec<(usize, bool)> = python
+        .batch_calls()
+        .iter()
+        .map(|(_, c)| (c.len(), c.iter().any(|c| id_of(c) == 3)))
+        .collect();
+    let first = sizes
+        .iter()
+        .position(|&call| call == (1, true))
+        .expect("row 3 is called alone");
+    assert_eq!(
+        sizes[first..first + 3],
+        [(1, true); 3],
+        "alone three times in a row, the batch not grown back: {sizes:?}"
+    );
+    assert!(
+        !sizes[first + 3..].iter().any(|&(_, three)| three),
+        "never called again once poisoned: {sizes:?}"
+    );
+    assert_eq!(alone.load(Ordering::SeqCst), 3);
+    let mut got = ids(&sink.visible(0));
+    got.sort_unstable();
+    assert_eq!(got, vec![0, 1, 2, 4, 5, 6, 7]);
+    let parked = f.parked().await;
+    assert_eq!(parked.len(), 1, "{parked:?}");
+    assert_eq!(parked[0].log_offset, Offset(3));
+    assert_eq!(parked[0].status, ParkedStatus::Dead);
+    assert!(
+        parked[0]
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("killed its worker 3 times (last: timeout)")),
+        "{parked:?}"
+    );
+    let snapshot = capture.collect().await;
+    assert!(
+        snapshot
+            .counter("walle.python.timeouts", &[P, ("function", "batch")])
+            .is_some_and(|n| n >= 2.0)
+    );
+}
+
+/// A step that kills its own calls on timeout: the worker waits for each call however long it
+/// takes, abandons nothing and counts nothing as stuck.
+#[tokio::test]
+async fn kills_on_timeout_disables_stuck() {
+    let f = Fixture::new(1, vec![(0, vec![order(0, 10)])]).await;
+    let python = Arc::new(
+        FakePython::new()
+            .function("slow", TIMEOUT, |c| {
+                std::thread::sleep(TIMEOUT * 3);
+                Ok(vec![python_out(with_column(c.clone(), "py_tag", "fresh"))])
+            })
+            .kills_on_timeout(true),
+    );
+    let sink = Arc::new(RecordingSink::new());
+    let capture = MetricsCapture::new();
+    let running = f.spawn(&sink, config(Some(Arc::clone(&python)), vec![0]), &capture);
+    f.wait_committed(0, 1).await;
+    assert_eq!(running.status.stuck_calls(), 0);
+    running.stop().await;
+    assert!(f.parked().await.is_empty(), "nothing abandoned");
+    assert_eq!(tags(&delivered(&sink)), fresh(&[10]));
+    assert_eq!(python.calls().len(), 1, "called once");
+    let snapshot = capture.collect().await;
+    assert_eq!(snapshot.gauge("walle.python.stuck_calls", &[P]), None);
+    assert_eq!(
+        snapshot.counter("walle.python.timeouts", &[P, ("function", "slow")]),
+        None
+    );
+}
+
+/// R7: the worker tells its step it holds no partition as soon as it starts stopping, so a call
+/// waiting for a worker process (a pool with none live) is released and the stop completes.
+#[tokio::test]
+async fn shutdown_releases_a_call_waiting_for_the_step() {
+    let f = Fixture::new(1, vec![(0, vec![order(0, 10)])]).await;
+    let released = Arc::new((Mutex::new(false), Condvar::new()));
+    let (on_hold, waits) = (Arc::clone(&released), Arc::clone(&released));
+    let python = Arc::new(
+        FakePython::new()
+            .function("pooled", TIMEOUT, move |_| {
+                // Waits for a worker process that never comes, until `hold(0)` releases it.
+                let (lock, cvar) = &*waits;
+                let guard = cvar
+                    .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(30), |r| !*r)
+                    .unwrap()
+                    .0;
+                assert!(*guard, "released by hold(0), not by the safety timeout");
+                Err(PythonError::killed(Kill::Crash, "python pool stopped"))
+            })
+            .kills_on_timeout(true)
+            .on_hold(move |partitions| {
+                if partitions == 0 {
+                    *on_hold.0.lock().unwrap() = true;
+                    on_hold.1.notify_all();
+                }
+            }),
+    );
+    let sink = Arc::new(RecordingSink::new());
+    let running = f.spawn(
+        &sink,
+        config(Some(Arc::clone(&python)), vec![0]),
+        &MetricsCapture::new(),
+    );
+    wait_until("the call waits", async || !python.calls().is_empty()).await;
+    tokio::time::timeout(Duration::from_secs(5), running.stop())
+        .await
+        .expect("the stop completes while the call waits");
+    assert!(delivered(&sink).is_empty());
+    assert_eq!(python.holds().last(), Some(&0));
+}
+
+/// The worker tells its step how many partitions it runs: all of them at start, none on stop.
+#[tokio::test]
+async fn hold_follows_partitions() {
+    let f = Fixture::new(3, vec![]).await;
+    let python = Arc::new(
+        FakePython::new().function("tag", Duration::from_secs(5), |c| {
+            Ok(vec![python_out(c.clone())])
+        }),
+    );
+    let sink = Arc::new(RecordingSink::new());
+    let running = f.spawn(
+        &sink,
+        config(Some(Arc::clone(&python)), vec![0, 1, 2]),
+        &MetricsCapture::new(),
+    );
+    wait_until("held", async || !python.holds().is_empty()).await;
+    assert_eq!(python.holds()[0], 3);
+    running.stop().await;
+    assert_eq!(python.holds().last(), Some(&0));
 }

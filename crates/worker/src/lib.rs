@@ -565,6 +565,7 @@ impl Worker {
     ) -> Result<(), WorkerError> {
         let shutdown = shutdown.child_token();
         let gate = Arc::new(StartGate::new(partitions.len(), self.readiness.clone()));
+        self.hold(partitions.len());
         let mut tasks = JoinSet::new();
         for &partition in partitions {
             let partition_worker = self.factory().build(
@@ -580,7 +581,21 @@ impl Worker {
         }
 
         let mut first_error = None;
-        while let Some(joined) = tasks.join_next().await {
+        let mut stopping = false;
+        loop {
+            let joined = tokio::select! {
+                joined = tasks.join_next() => match joined {
+                    Some(joined) => joined,
+                    None => break,
+                },
+                // Stopping: the Python step releases calls waiting for a worker process now
+                // (R7), so the tasks can stop even while its pool has none.
+                () = shutdown.cancelled(), if !stopping => {
+                    stopping = true;
+                    self.hold(0);
+                    continue;
+                }
+            };
             match joined {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
@@ -594,7 +609,16 @@ impl Worker {
                 }
             }
         }
+        self.hold(0);
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// Tells the pipeline's Python step how many partitions this worker runs now
+    /// ([`PythonStep::hold`]).
+    pub(crate) fn hold(&self, partitions: usize) {
+        if let Some(step) = &self.config.python {
+            step.hold(partitions);
+        }
     }
 
     /// Builds this worker's partition tasks.

@@ -1992,8 +1992,10 @@ impl PartitionWorker {
     /// whole-batch timeout (a pipeline with a batch function, whose abandoned call leaves no
     /// input with a result) of more than one input charges no input: the decisions stop before
     /// the first input sent, and the Python batch size halves for the next attempt (R34), down to
-    /// one input, where a timeout is charged to that input as above. While the pipeline's stuck
-    /// calls are at their cap, no call is made: [`Interrupt::Halted`].
+    /// one input, where a timeout is charged to that input as above. A batch call of more than
+    /// one change that the step killed past its timeout (plan 16e) is handled the same way,
+    /// with nothing stuck. While the pipeline's stuck calls are at their cap, no call is made:
+    /// [`Interrupt::Halted`].
     ///
     /// Under `exactly_once` a retryable Python failure (an abandoned call, a bisection out of
     /// budget) cuts the decisions before its change, as the R10 cut does: the changes before it
@@ -2061,19 +2063,32 @@ impl PartitionWorker {
         let sent = inputs.len();
         let gauge = self.recorder.stuck_calls();
         let ran = python::run(&step, inputs, self.config.route_fields, &self.stuck, &gauge).await;
+        // Calls of one change the step killed past their timeout (plan 16e): retried, counted.
+        for f in &ran.timeouts {
+            self.recorder.python_timeout(&step.functions()[*f].name);
+        }
+        let abandoned = matches!(ran.stopped, Some(python::Stopped::Abandoned(_)));
         // A whole-batch timeout of more than one input (R34): no input is charged.
         let mut whole_timeout = None;
         // The decision of the first input without a result, if the run stopped early: `None`
         // cuts the batch before it (it was never called).
         let missing = match ran.stopped {
+            // A call of one change killed past its timeout keeps the batch where it is (R10),
+            // as an abandoned one does in process: a hanging change is retried alone, so its
+            // kills are counted and it is poisoned on the third, instead of the batch growing
+            // back to `max_batch` and halving through uncounted kills each time.
             None => {
-                self.python_batch = self.config.max_batch.max(1);
+                if ran.timeouts.is_empty() {
+                    self.python_batch = self.config.max_batch.max(1);
+                }
                 None
             }
-            Some(python::Stopped::Abandoned(f)) => {
+            // A batch call the step killed past its timeout (plan 16e) is handled as an
+            // abandoned one, but nothing is stuck: no stuck ERROR.
+            Some(python::Stopped::Abandoned(f) | python::Stopped::Killed(f)) => {
                 let function = &step.functions()[f];
                 self.recorder.python_timeout(&function.name);
-                if self.stuck.error_due() {
+                if abandoned && self.stuck.error_due() {
                     tracing::error!(
                         pipeline = %self.config.pipeline,
                         partition = self.partition,

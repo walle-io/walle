@@ -8,6 +8,7 @@ use walle_core::schema::Column;
 
 /// One table to generate types for.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "check", derive(serde::Serialize, serde::Deserialize))]
 pub struct TableStub {
     pub namespace: String,
     pub table: String,

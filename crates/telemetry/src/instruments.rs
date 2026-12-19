@@ -494,6 +494,41 @@ impl PythonMetrics {
     }
 }
 
+/// A pipeline's process pool of Python children (plan 16e, W12). Attributes: `pipeline` on
+/// all; `function` (the function's name, `""` for an idle child) and `reason` (`timeout`,
+/// `crash` or `memory`) on `kills`. A dry run's or `walle dev`'s pool records none (D11).
+#[derive(Clone, Debug)]
+pub struct PoolMetrics {
+    /// The pipeline's live children.
+    pub workers: Gauge<i64>,
+    /// Children killed under a call (or idle, for memory), by function and reason.
+    pub kills: Counter<u64>,
+    /// Children started to replace one that died or was killed.
+    pub restarts: Counter<u64>,
+}
+
+impl PoolMetrics {
+    pub fn new(meter: &Meter) -> Self {
+        Self {
+            workers: gauge(
+                meter,
+                "walle.python.pool.workers",
+                "Live Python worker processes of a pipeline's pool",
+            ),
+            kills: counter(
+                meter,
+                "walle.python.pool.kills",
+                "Python worker processes killed, by function and reason",
+            ),
+            restarts: counter(
+                meter,
+                "walle.python.pool.restarts",
+                "Python worker processes started to replace one that died or was killed",
+            ),
+        }
+    }
+}
+
 /// The developer loop's dry runs and sample exports (plan 16d, D11), by the API. Attributes:
 /// `pipeline`, `kind` (`dry_run` or `export`) and `outcome` (`ok`, `error` or `busy`). A dry run
 /// records nothing under the pipeline's `walle.transform.*` or delivery instruments.
@@ -565,6 +600,39 @@ mod tests {
 
     use super::*;
     use crate::testing::MetricsCapture;
+
+    #[tokio::test]
+    async fn pool_metrics_record_by_pipeline() {
+        let capture = MetricsCapture::new();
+        let metrics = PoolMetrics::new(&capture.meter());
+        let pipeline = KeyValue::new("pipeline", "p");
+        metrics.workers.record(2, std::slice::from_ref(&pipeline));
+        metrics.kills.add(
+            1,
+            &[
+                pipeline.clone(),
+                KeyValue::new("function", "f"),
+                KeyValue::new("reason", "timeout"),
+            ],
+        );
+        metrics.restarts.add(1, std::slice::from_ref(&pipeline));
+        let snapshot = capture.collect().await;
+        assert_eq!(
+            snapshot.gauge("walle.python.pool.workers", &[("pipeline", "p")]),
+            Some(2.0)
+        );
+        assert_eq!(
+            snapshot.counter(
+                "walle.python.pool.kills",
+                &[("pipeline", "p"), ("function", "f"), ("reason", "timeout")]
+            ),
+            Some(1.0)
+        );
+        assert_eq!(
+            snapshot.counter("walle.python.pool.restarts", &[("pipeline", "p")]),
+            Some(1.0)
+        );
+    }
 
     #[tokio::test]
     async fn sink_request_retries_count_by_sink_and_reason() {

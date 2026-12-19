@@ -125,6 +125,7 @@ Which changes of a source reach which sink.
 | `pipelines[].on_failure` | object |  | What to do with changes the sink fails to take. Omitted: all defaults. |
 | `pipelines[].on_transform_error` | string | `dead` | What a filter, route or column error does to the change. Omitted: `dead`. Values: `dead` (The change is parked dead), `skip` (The change is skipped, leaving a tombstone). |
 | `pipelines[].ops` | array of string or null | `null` | Ops that reach the sink. Omitted: every op. Values: `insert`, `update`, `delete`, `truncate`, `message`, `read` (A row read by a backfill or an initial snapshot: its current state, not a change). |
+| `pipelines[].python` | object or null |  | How this pipeline's Python `functions` run. Omitted: in this process. Needs `functions`. |
 | `pipelines[].route` | map of string | `{}` | Route field (declared by the sink kind) to CEL expression. |
 | `pipelines[].sink` | object | required | Where the changes are delivered. |
 | `pipelines[].source` | string | required | Id of one of `sources`. |
@@ -236,6 +237,24 @@ Backoff `initial` doubling up to `max`; after `max_attempts` delivery attempts (
 | `pipelines[].on_failure.retry.initial` | string | `1s` | The first backoff, at least 10ms. A humantime duration, e.g. `30s`. |
 | `pipelines[].on_failure.retry.max` | string | `10m` | The longest backoff, at least `initial` and at most 30d. A humantime duration, e.g. `30s`. |
 | `pipelines[].on_failure.retry.max_attempts` | integer or null | `null` | Delivery attempts before a change goes dead, at least 1. `null`: retry forever. |
+
+### `pipelines[].python`
+
+How this pipeline's Python `functions` run. Omitted: in this process. Needs `functions`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].python.pool` | object or null |  | Settings of the worker pool. Only with `runtime: process_pool`. Omitted: the defaults. |
+| `pipelines[].python.runtime` | string |  | Where the functions run. Omitted: `in_process`. Values: `in_process` (In the walle process, on its Python interpreter), `process_pool` (In a pool of child processes, so a function that hangs or crashes is killed alone). |
+
+### `pipelines[].python.pool`
+
+Settings of the worker pool. Only with `runtime: process_pool`. Omitted: the defaults.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].python.pool.max_memory` | string or integer or null | `null` | Most resident memory of one child; past it the child is killed and replaced. A byte size, e.g. `512MiB`. Omitted: no limit. |
+| `pipelines[].python.pool.size` | integer | `2` | Child processes, 1 to 64. Omitted: 2. |
 
 ### `pipelines[].sink`
 

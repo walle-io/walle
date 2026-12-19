@@ -25,6 +25,15 @@
 //! The run reports each call's time and outputs per input (a batch call's time split evenly over
 //! its changes' inputs), so the partition records only those of the inputs it delivers.
 //!
+//! A call killed under its function (a [`PythonError::kill`], from a step that runs calls in
+//! worker processes, plan 16e) is retried, never failed (W4): a per-change call's input is a
+//! retryable failure and the run goes on with the next input; a batch call killed by a crash or
+//! the memory limit is bisected like a raise, a change killed alone being retryable; and a batch
+//! call of more than one change killed past its timeout stops the run ([`Stopped::Killed`]),
+//! which the partition handles as a whole-batch timeout (R34) with nothing stuck. When the step
+//! kills its own calls on timeout ([`PythonStep::kills_on_timeout`]), the run waits for every
+//! call however long it takes, and never abandons one or consults the stuck count.
+//!
 //! The stuck count is the pipeline's, shared by its partitions ([`Stuck`]). While it is at the
 //! cap (`python_max_stuck_calls`), the partitions make no Python call: a job in flight stops
 //! before its next call, and the partitions' ticks stop at the Python step and wait for a stuck
@@ -37,8 +46,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc};
 use walle_core::health::DegradedReasons;
 use walle_core::{
-    CallKind, Change, Declared, PythonError, PythonFunction, PythonOutput, PythonStep, RouteField,
-    RouteKind, RouteValue, Undeclared,
+    CallKind, Change, Declared, Kill, PythonError, PythonFunction, PythonOutput, PythonStep,
+    RouteField, RouteKind, RouteValue, Undeclared,
 };
 use walle_transform::{Stage, TransformError};
 
@@ -199,8 +208,9 @@ pub(crate) enum Chained {
     Outputs(Vec<Change>),
     /// A function failed it (stage `python`).
     Failed(TransformError),
-    /// A batch call kept raising and the bisection ran out of calls before it isolated this
-    /// input's change: a retryable failure, as for a timeout (R27).
+    /// A retryable failure, as for a timeout: a call of this input was killed under its
+    /// function (W4), or a batch call kept raising and the bisection ran out of calls before it
+    /// isolated this input's change (R27).
     Retry(String),
 }
 
@@ -216,6 +226,9 @@ pub(crate) struct Ran {
     pub(crate) whole: bool,
     /// How the run stopped early, if it did.
     pub(crate) stopped: Option<Stopped>,
+    /// The function of each call of one change the step killed past its timeout (plan 16e):
+    /// retried, not stopping the run, but still a timeout (`walle.python.timeouts`).
+    pub(crate) timeouts: Vec<usize>,
 }
 
 /// Why a run has results for only a prefix of its inputs.
@@ -223,6 +236,10 @@ pub(crate) enum Stopped {
     /// A call of this function was abandoned past its timeout; the input after the last result
     /// was in it.
     Abandoned(usize),
+    /// A batch call of this function, of more than one change, was killed past its timeout by
+    /// the step itself ([`Kill::Timeout`]): nothing is stuck, and no input has a result (the run
+    /// was function by function).
+    Killed(usize),
     /// The pipeline's stuck calls reached the cap: the input after the last result was never
     /// called.
     AtCap,
@@ -245,11 +262,17 @@ enum Event {
     Input(Chained),
     /// The pipeline reached its cap: the job makes no further call.
     AtCap,
+    /// A batch call of the function, of more than one change, was killed past its timeout: the
+    /// job makes no further call.
+    Killed(usize),
+    /// A call of the function on one change was killed past its timeout: that change retries.
+    TimedOut(usize),
 }
 
 /// Runs `inputs` (each the outputs of one input change, after the built-ins) through `step`'s
 /// functions on one blocking thread. A call past its function's timeout is abandoned: `stuck`
-/// counts it until the thread returns, and `gauge` shows the count.
+/// counts it until the thread returns, and `gauge` shows the count. Unless the step kills its
+/// own calls on timeout: then the run waits for each call and never touches `stuck`.
 pub(crate) async fn run(
     step: &Arc<dyn PythonStep>,
     inputs: Vec<Vec<Change>>,
@@ -258,6 +281,7 @@ pub(crate) async fn run(
     gauge: &StuckCalls,
 ) -> Ran {
     let functions = step.functions();
+    let kills = step.kills_on_timeout();
     let n = inputs.len();
     let whole = functions
         .iter()
@@ -277,7 +301,7 @@ pub(crate) async fn run(
                 route_fields,
                 tx: &tx,
                 cancel: &cancel,
-                stuck: &stuck,
+                stuck: (!kills).then_some(&*stuck),
             };
             if whole {
                 let Some(results) = job.by_function(inputs) else {
@@ -302,8 +326,12 @@ pub(crate) async fn run(
     };
     let mut calling = None;
     let mut at_cap = false;
+    let mut killed = None;
+    let mut timeouts = Vec::new();
     loop {
-        let event = match calling {
+        // When the step kills its own calls past their timeout, a call is waited for as long as
+        // it takes: it ends with a result or a `Kill::Timeout`.
+        let event = match calling.filter(|_| !kills) {
             None => rx.recv().await,
             Some(f) => {
                 let function: &PythonFunction = &functions[f];
@@ -316,6 +344,7 @@ pub(crate) async fn run(
                             stats,
                             whole,
                             stopped: Some(Stopped::Abandoned(f)),
+                            timeouts,
                         };
                     }
                 }
@@ -338,6 +367,8 @@ pub(crate) async fn run(
             }
             Some(Event::Input(chained)) => results.push(chained),
             Some(Event::AtCap) => at_cap = true,
+            Some(Event::Killed(f)) => killed = Some(f),
+            Some(Event::TimedOut(f)) => timeouts.push(f),
             None => break,
         }
     }
@@ -348,16 +379,17 @@ pub(crate) async fn run(
             true
         }
     };
-    let stopped = (results.len() < n).then_some(if at_cap && !panicked {
-        Stopped::AtCap
-    } else {
-        Stopped::Panicked
+    let stopped = (results.len() < n).then_some(match killed {
+        Some(f) if !panicked => Stopped::Killed(f),
+        _ if at_cap && !panicked => Stopped::AtCap,
+        _ => Stopped::Panicked,
     });
     Ran {
         results,
         stats,
         whole,
         stopped,
+        timeouts,
     }
 }
 
@@ -387,7 +419,8 @@ struct Job<'a> {
     route_fields: &'a [RouteField],
     tx: &'a mpsc::UnboundedSender<Event>,
     cancel: &'a AtomicBool,
-    stuck: &'a Stuck,
+    /// The pipeline's stuck calls; `None` when the step kills its own calls on timeout.
+    stuck: Option<&'a Stuck>,
 }
 
 impl Job<'_> {
@@ -414,7 +447,7 @@ impl Job<'_> {
         if self.cancel.load(Ordering::SeqCst) {
             return None;
         }
-        if self.stuck.at_cap() {
+        if self.stuck.is_some_and(Stuck::at_cap) {
             let _ = self.tx.send(Event::AtCap);
             return None;
         }
@@ -473,6 +506,11 @@ impl Job<'_> {
                                     Err(error) => return Some(Err(Chained::Failed(error))),
                                 }
                             }
+                        }
+                        // Killed under the function: not the change's fault (W4).
+                        Err(error) if error.kill.is_some() => {
+                            self.timed_out(f, &error);
+                            return Some(Err(Chained::Retry(error.message)));
                         }
                         Err(error) => return Some(Err(Chained::Failed(failed(error.message)))),
                     }
@@ -613,14 +651,12 @@ impl Job<'_> {
             .call_batch(f, changes, self.route_fields)
             .and_then(|results| match results.len() == changes.len() {
                 true => Ok(results),
-                false => Err(PythonError {
-                    message: format!(
-                        "{}: the batch call returned {} results for {} changes",
-                        self.step.functions()[f].name,
-                        results.len(),
-                        changes.len()
-                    ),
-                }),
+                false => Err(PythonError::failed(format!(
+                    "{}: the batch call returned {} results for {} changes",
+                    self.step.functions()[f].name,
+                    results.len(),
+                    changes.len()
+                ))),
             });
         let members = owners
             .iter()
@@ -643,7 +679,8 @@ impl Job<'_> {
     }
 
     /// `changes` (`owners`: each one's input) through batch function `f`, bisecting when the
-    /// call raises (R27).
+    /// call raises or its worker crashes or runs out of memory (R27, W4). `None`: no further
+    /// call may be made, or a call of more than one change was killed past its timeout.
     fn resolve(
         &self,
         f: usize,
@@ -654,7 +691,11 @@ impl Job<'_> {
     ) -> Option<()> {
         match self.call_batch(f, changes, owners)? {
             Ok(results) => assign(results, outcomes),
-            Err(error) if changes.len() == 1 => outcomes[0] = Some(Outcome::Failed(error.message)),
+            Err(error) if killed_past_timeout(&error, changes.len()) => return self.killed(f),
+            Err(error) if changes.len() == 1 => {
+                self.timed_out(f, &error);
+                outcomes[0] = Some(alone(error));
+            }
             Err(_) => {
                 let mut budget = BISECT_BUDGET;
                 self.bisect(f, function, changes, owners, outcomes, &mut budget)?;
@@ -696,13 +737,45 @@ impl Job<'_> {
             *budget -= 1;
             match self.call_batch(f, part, owners)? {
                 Ok(results) => assign(results, outcomes),
+                Err(error) if killed_past_timeout(&error, part.len()) => return self.killed(f),
                 Err(error) if part.len() == 1 => {
-                    outcomes[0] = Some(Outcome::Failed(error.message));
+                    self.timed_out(f, &error);
+                    outcomes[0] = Some(alone(error));
                 }
                 Err(_) => self.bisect(f, function, part, owners, outcomes, budget)?,
             }
         }
         Some(())
+    }
+
+    /// A call of function `f` on one change failed with `error`: a kill past its timeout is
+    /// reported, to be counted in `walle.python.timeouts` (plan 16e).
+    fn timed_out(&self, f: usize, error: &PythonError) {
+        if error.kill == Some(Kill::Timeout) {
+            let _ = self.tx.send(Event::TimedOut(f));
+        }
+    }
+
+    /// A batch call of function `f`, of more than one change, was killed past its timeout: the
+    /// run stops ([`Stopped::Killed`]). Always `None`: no further call is made.
+    fn killed(&self, f: usize) -> Option<()> {
+        let _ = self.tx.send(Event::Killed(f));
+        None
+    }
+}
+
+/// Whether a batch call's error stops the run: killed past its timeout, with more than one change
+/// in the call. One change killed past its timeout is that change's own retry (plan 16e).
+fn killed_past_timeout(error: &PythonError, changes: usize) -> bool {
+    error.kill == Some(Kill::Timeout) && changes > 1
+}
+
+/// What a change that failed alone in a batch call became: retryable if its call was killed
+/// under the function (W4), failed otherwise.
+fn alone(error: PythonError) -> Outcome {
+    match error.kill {
+        Some(_) => Outcome::Retry(error.message),
+        None => Outcome::Failed(error.message),
     }
 }
 
@@ -724,7 +797,7 @@ fn assign(results: Vec<Result<Vec<PythonOutput>, PythonError>>, outcomes: &mut [
     for (outcome, result) in outcomes.iter_mut().zip(results) {
         *outcome = Some(match result {
             Ok(outputs) => Outcome::Outputs(outputs),
-            Err(error) => Outcome::Failed(error.message),
+            Err(error) => alone(error),
         });
     }
 }

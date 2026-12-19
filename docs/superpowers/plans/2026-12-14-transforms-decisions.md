@@ -615,6 +615,120 @@ Plan 16d's decisions (2026-12-17). D3 and D4 are the owner's; the rest are calls
   - Dry runs record nothing under the pipeline's `walle.transform.*` or delivery metrics.
   - They record `walle.devloop.runs{pipeline, kind=dry_run|export, outcome=ok|error|busy}`.
 
+### Process pool (plan 16e)
+
+Plan 16e's design (2026-12-19). W1, W3, W4 and W9's fresh-child rule are the owner's; the rest are calls the owner approved in the
+brainstorm ("looks right"), marked (call) where they were not discussed.
+
+**Intent.** P2 promised two runtimes behind one contract. `in_process` runs every pipeline's Python in walle's own
+interpreter: one interpreter lock for all pipelines, a timed-out call can only be abandoned (R2), and a crash in
+native code (a segfault, an abort) kills walle. `process_pool` moves the calls into child processes that walle
+starts and supervises in the same container. A child that crashes, hangs or grows too large is killed and replaced.
+Each child has its own interpreter lock. No new infrastructure is needed.
+
+**Goals.** Crash isolation, killable timeouts, Python parallelism across partitions, the same contract and results
+as `in_process`. **Non-goals.** A sandbox for untrusted or multi-tenant code (the pool isolates crashes; it does
+not confine code). Per-function runtimes. Pools shared between pipelines. Windows. **Anti-goal.** A Python failure
+that takes walle, or other pipelines, down when only one function or table is at fault; problems show as a metric,
+a UI error and a log (the owner's 16c rule).
+
+**Approaches considered (owner picked A).**
+- **A. The child is walle, started again** as a hidden `walle python-worker` command, running the same embedded
+  interpreter and the same `crates/python` code as `in_process`. One implementation of the contract; parent and
+  child are one binary, so they never disagree on types, TypedDicts or the SDK; the `-python` image is unchanged.
+- **B. The child is a Python program** (`python -m walle.worker` in walle-sdk). Rejected: it re-implements in Python
+  the value conversion 16c wrote in Rust (two implementations that drift), needs a standalone interpreter and
+  pyarrow in the image, and a version handshake with the installed SDK.
+- **C. Fork from a pre-warmed child.** Rejected: Polars starts threads on import, and forking a threaded process is
+  unsafe, the kind of crash the pool exists to contain.
+
+- **W1 (owner). One pool per pipeline.** A pipeline in `process_pool` mode has its own children. A function that
+  crash-loops slows only its own pipeline, matching the per-pipeline failure accounting. Each child costs an
+  interpreter plus the user's imports (Polars measured about 0.44 s and tens of MB at import, 16c).
+- **W2. Choosing the runtime.** `pipelines[i].python: { runtime: in_process | process_pool, pool: { size,
+  max_memory } }`. `runtime` defaults to `in_process`, so existing configs behave as before. `pool.size` defaults
+  to 2 (1 to 64); `pool.max_memory` (a byte size such as `512MiB`) is unset by default (call: no default fits every
+  workload; the docs recommend setting it). `pool` with `runtime: in_process` fails config load
+  (`pipelines[i].python.pool needs runtime: process_pool`). The top-level `python.max_stuck_calls` applies to
+  `in_process` pipelines only. A pipeline without `functions` may not set `pipelines[i].python`.
+- **W3 (owner). The child.** `walle python-worker` is a hidden subcommand of the same binary, built only with the
+  `python` feature. The parent passes one end of a Unix `socketpair` as the child's stdin-like fd; nothing is
+  created on disk. The child exits when the socket closes (and, on Linux, on its parent's death through
+  `PR_SET_PDEATHSIG`). Its stdout and stderr go to walle's log with the pipeline and child as fields, so `print`
+  and tracebacks are visible.
+- **W4 (owner). Repeated kills poison a change.** A call whose child is killed (timeout, crash, or `max_memory`)
+  fails that change retryably, as a timeout does today (R2's per-guarantee handling: Retrying behind its key under
+  `at_least_once`, `Interrupt::Retry` under `exactly_once`, tombstoned `transform_failed` under `at_most_once`). The
+  third kill of the same change fails it as a function exception does: it follows `on_transform_error` (dead-parked
+  or skipped), with the message `function <f> killed its worker 3 times (last: <timeout|crash|memory>)`. A batch
+  call killed by a crash or `max_memory` is bisected (R27) like one that raised; a batch call killed by its timeout
+  halves the batch (R34) as today, and does not count toward any change's kills until the batch is down to one
+  change (call, builder check). Only single-change calls count toward a change's kills, so only the change that
+  kills alone is poisoned and the rest are delivered. A killed per-change call is a retryable failure of that input
+  only (the worker's `Chained::Retry`): the job goes on with the batch's later inputs, so other keys keep
+  delivering under `at_least_once` (call, builder check). The count is the parent's, in memory, keyed by the change's partition and log
+  position, removed when the change completes, bounded (call: 10,000 entries, oldest dropped); a walle restart
+  resets it (call: at most 3 more kills per change after a restart, documented).
+- **W5. Who runs what.** No user Python runs in the walle process for a `process_pool` pipeline: not imports, not
+  calls, not a batch function's load-time dry run. The parent keeps everything that needs no interpreter: the
+  config, ty and the annotation checks (P4, P5), the table snapshot and stubs, `functions`, `declares`,
+  `degraded_reasons` and the P6 re-check's ty half. Children do the rest: `provide_types`, imports, `set_tables`,
+  the batch dry run, `call` and `call_batch`. On a schema change the parent re-checks with ty and sends the new
+  stubs and tables to every child before that table's next call; a batch dry run runs in one child and its verdict
+  comes back to the parent. Calls never wait for a re-check's verdict, as in `in_process` (call, builder check). (Builder: split `PyStep` along this line rather than running a full `PyStep` with its
+  own ty in every child.)
+- **W6. Timeouts and the worker.** `PythonStep` gains `fn kills_on_timeout(&self) -> bool` (default `false`). For
+  the pool step it is `true`: the pool enforces each function's `timeout` itself, measured from when a child takes
+  the call (time waiting for a free child is not charged), kills the child at the deadline and returns the
+  retryable kill error. The worker then waits for the call without its own timeout and its stuck machinery (R2)
+  is not used, so a `process_pool` pipeline never halts on stuck calls.
+- **W7. Dispatch.** Each call goes to a free child; a partition with no free child waits. A partition sends its
+  next call only after the previous one returns, so key order holds. Up to `pool.size` partitions run Python at
+  once, each in its own process.
+- **W8. Starting and restarting.** At process start, where `in_process` loads every pipeline's step today
+  (`run.rs`), walle starts one child per `process_pool` pipeline to load the functions; its load result is the
+  load result: an import error or a contract violation fails startup with the same
+  `pipelines[i].functions[j]: <reason>` as `in_process`. The pool's children run only while this process holds a
+  partition of the pipeline (call, builder check): in single mode that is from start to stop; in
+  `cluster.mode: distributed` the pool starts at the member's first lease of the pipeline and stops after its last
+  lease is lost, so a member with no partitions of a pipeline keeps no children for it. The pool never runs more
+  children than the partitions this process holds. Later, a child that dies is replaced. Children that
+  die during startup (an import that now fails, a crash at load) are retried with backoff from 1 s doubling to
+  30 s, reset once a child stays up 60 s (call). While a pipeline has no live child it is degraded,
+  `python pool: no live worker (<last reason>)`, and its partitions wait; other pipelines and walle keep running.
+  On pipeline stop the parent closes the sockets, sends SIGTERM, and SIGKILL after 5 s (call).
+- **W9. Memory.** With `pool.max_memory` set, the parent samples each child's resident memory once a second
+  (Linux `/proc/<pid>/statm`, macOS `proc_pidinfo`) and kills a child over the limit; that is a kill with reason
+  `memory` (W4). The reason: when a container runs out of memory, the kernel may kill walle itself rather than the
+  child that grew.
+  (owner, builder check) Memory is sampled, so a child that leaked over many calls can cross the limit on an
+  innocent change. A memory kill therefore counts toward W4's three kills only when the killed child was fresh:
+  it had handled no call before the one it was killed on. A change whose call is killed for memory in a used
+  child is retried in a newly started child (the dispatcher holds it for the replacement). A leak only shows as
+  restarts and kills; a row that exceeds the limit alone is poisoned after three fresh tries. Killing an idle
+  child for memory charges no change; it counts as a kill with no function (`function=""`) and a restart.
+- **W10. Wire.** Length-prefixed frames over the socketpair. The first frame is a handshake: binary version and
+  protocol version, refused on mismatch (they are one binary, so a mismatch is a bug). Batch inputs and outputs are
+  Arrow IPC, as P2 says, reusing 16c's Arrow layout. Per-change calls and control messages use a serde encoding of
+  walle's own types (call: both ends are the same binary, so a second Arrow conversion for one row buys nothing).
+- **W11. Dev loop and CLI.** Dry runs and `walle dev run` use the pipeline's runtime, so a crash that would happen
+  in delivery shows in the Try tab. The API role's dry-run step (D5) for a `process_pool` pipeline is its own pool
+  of one child, never the live pool, started at the first dry run and stopped after 5 minutes without one (call,
+  builder check: the start fits the 25 s budget; no resident child per pipeline in every API process). A dry-run kill is reported as `would_retry: <reason>`; a dry run keeps no
+  kill counts.
+- **W12. Visibility.** Gauge `walle.python.pool.workers{pipeline}` (live children); counters
+  `walle.python.pool.kills{pipeline,function,reason}` (reason `timeout`, `crash` or `memory`) and
+  `walle.python.pool.restarts{pipeline}`. Each kill logs a WARN with the pipeline, function, reason and the
+  child's exit status or signal; a poisoned change appears like any transform failure (UI, DLQ, logs,
+  `walle.transform.errors`). `walle.transform.duration` keeps its meaning (the call as the worker sees it).
+- **W13. Proof.** Tests run real children with functions that segfault (`ctypes.string_at(0)`), sleep past the
+  timeout, allocate past `max_memory`, raise, and work; they check the kill reasons, the poison on the third kill,
+  bisection isolating the killing row, restart backoff, that other pipelines keep flowing, and that `in_process`
+  and `process_pool` give the same outputs for the same inputs. These tests live in `crates/python` or
+  `crates/worker`, not the `walle` crate. `just docker-python-smoke` gains a `process_pool` pipeline. The plan
+  measures the per-call cost of the socket hop and child startup locally; results go in the ledger, never in the
+  docs.
+
 ### Observability (all plans)
 
 - **O1.** Per function: a latency histogram (`walle.transform.duration`, labels pipeline and function, buckets that
@@ -643,7 +757,7 @@ Plan 16d's decisions (2026-12-17). D3 and D4 are the owner's; the rest are calls
 | 16b | SQL enrichment (E1–E5) | — |
 | 16c | In-process Python, SDK, embedded ty, `-python` image, PyPI step (P1, P3–P9) | 16a |
 | 16d | Developer loop (D1–D11) | 16c |
-| 16e | Process-pool runtime (P2, P7 timeouts) | 16c |
+| 16e | Process-pool runtime (P2, P7 timeouts; W1–W13) | 16c |
 
 16a and 16b are independent. Each plan starts with what it must measure locally (16c: Row-to-Arrow cost, per-change
 and batch call cost on real payload sizes, interpreter-lock contention across partitions, import time); results go in
@@ -904,3 +1018,76 @@ Final-review fix wave:
   The Try tab and its download need the operator role and `data:read`; a viewer exports through the API only.
 - The deferred minor from Task 6 is done: the export golden test asserts `!out.contains("tok-")`.
 - No CI, `deny.toml` or `about.toml` change and no new dependency. The default build stays Python-free.
+
+## Plan 16e execution record
+
+Plan 16e (the process-pool runtime, W1 to W13) was built in nine tasks on `claude/plan-16e-process-pool`
+(2026-12-19), each reviewed. Rulings PL1 to PL6 were made while planning and R1 to R8 during execution, numbered
+as in its ledger. The per-call and start-up measurements the plan asked for were taken locally and are kept in the
+ledger, not in the docs.
+
+What was built:
+
+- **Config** (`walle`): `pipelines[].python: { runtime, pool: { size, max_memory } }`, with the three config
+  errors of W2 and the generated reference.
+- **Pool** (`walle-python`, `runtime` feature): the wire (`rmp-serde` frames over a socketpair, with a handshake),
+  the child (`serve`), `ChildProc` (spawn, send, kill, stop), restart backoff, memory sampling, and `PoolStep`
+  with the kill counts, the poison on the third kill and the dry-run pool of one child.
+- **Contract split** (`walle-python`, `check` feature): `Checks` (ty and the annotation checks, with no
+  interpreter), `LoadSpec` and `Regenerated`, so a child loads what the parent checked.
+- **Worker** (`walle-worker`): `PythonStep::kills_on_timeout`, the per-input retry of a killed single-change call,
+  `walle.python.timeouts` for pool kills, and `hold` so a pool runs only while the member holds partitions.
+- **Bin**: the hidden `walle python-worker` command, the pool wiring in `run.rs`, and the three
+  `walle.python.pool.*` metrics.
+- **Proof**: a failure suite with real children (segfault, sleep past the timeout, allocate past `max_memory`,
+  raise), run through the real worker, in `crates/python/tests`. No Docker test in the `walle` crate.
+- **Docs**: the "Process pool" section of `concepts/python.md` and the three metrics in `operations/monitoring.md`.
+
+Planning rulings:
+
+- **PL1 (W3). No death signal.** `PR_SET_PDEATHSIG` needs `libc`. The child reads its socket on a thread of its
+  own and exits on EOF, even while the main thread is inside a Python call. The kernel closes the parent's end when
+  the parent dies, however it dies. A test kills the parent's end and checks the child is gone within 2 s.
+- **PL2 (W3). The socket is the child's stdin.** The parent passes one end as the child's stdin; the child takes it
+  back from there. No fd numbers are passed and no `pre_exec` is used.
+- **PL3 (W8). Stop.** The parent closes the socket (the child exits by PL1), waits 5 s, then kills it. No SIGTERM,
+  which would need `libc`.
+- **PL4 (W10). No Arrow on the wire.** The child runs the same `Loaded::call_batch` as in process, which already
+  builds the Arrow frame from `&[Change]`. The wire carries walle's own types for every call. Arrow IPC would need
+  a new dependency and a second conversion on each side. This replaces the "batch frames are Arrow IPC" part of W10.
+- **PL5 (W9). Memory on macOS.** macOS (development only) reads resident memory with `ps -o rss= -p <pid>`; Linux
+  reads `/proc/<pid>/statm`. Both are std only.
+- **PL6. Kill identity.** One pipeline has one source, so a change is keyed by its position and output index in the
+  pipeline.
+
+Execution rulings:
+
+- **R1.** A `call_batch` of exactly one change killed by a timeout is a per-input retry (counted as a single-change
+  kill), never a stop of the run. Only a batch of more than one change halves, since a batch cannot halve below one
+  change (R34).
+- **R2.** Pool metrics are optional: dry-run and `walle dev` pools record none (D11).
+- **R3.** `Checks` may use `tracing` and `walle-telemetry`, so those existing workspace dependencies join the
+  `check` feature. No new crates.
+- **R4.** The Docker image builds (`docker-python`, `docker-python-smoke`) moved to the final verification, because
+  of disk space.
+- **R5.** A child's first exchange (hello and load) has a 60 s deadline. Past it the child is killed and the start
+  fails with `python worker did not load within 60s`, so a hanging import cannot block a start forever.
+- **R6.** A child started after a schema change loads the newest checks. A load-time dry-run failure there is the
+  function's stale or degraded verdict (as P6 in process), never a crash loop at load.
+- **R7.** At the start of a shutdown, static or leased, the worker calls `hold(0)` before it joins its partition tasks. The pool then wakes
+  every caller waiting for a child. They fail with a crash-kind error that is not counted toward poisoning or the
+  kill metrics, and the change is retried after the restart. With partitions held and no live child, callers keep
+  waiting (W8).
+- **R8.** A dry-run pool keeps no kill counts (W11 gap): a kill there always reports `would_retry` and never
+  poisons.
+
+Other calls:
+
+- Only a failed start backs off. A child killed in a call is replaced at once.
+- The kill key includes the function, so two functions of one chain do not share a count.
+- A pool pipeline's functions are claimed in walle (R30) although it never imports them: the same rule as in
+  process.
+- The top-level `python.max_stuck_calls` applies to `in_process` pipelines only.
+
+Left for later: a lost lease while other partitions are still held does not release a waiting call (R7 covers
+shutdown); the leased start can spawn a child before the first `hold`.

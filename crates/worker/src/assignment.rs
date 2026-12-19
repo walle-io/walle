@@ -174,6 +174,8 @@ pub(crate) async fn run_leased(
     let mut tasks: JoinSet<(u32, u64)> = JoinSet::new();
     let mut applied = false;
     let mut watching = true;
+    // The partition count last given to the Python step (`Worker::hold`).
+    let mut holding = None;
     let mut foreign = HashSet::new();
     loop {
         let held = held_partitions(
@@ -239,6 +241,11 @@ pub(crate) async fn run_leased(
                 .instrument(span),
             );
         }
+        // A partition adopted above, or one whose task ended (the join below loops back here).
+        if holding != Some(running.len()) {
+            holding = Some(running.len());
+            worker.hold(running.len());
+        }
         if !applied {
             applied = true;
             worker.readiness.set(true);
@@ -259,11 +266,15 @@ pub(crate) async fn run_leased(
             }
         }
     }
+    // Stopping: the Python step releases calls waiting for a worker process now (R7), so the
+    // tasks can stop even while its pool has none.
+    worker.hold(0);
     while let Some(joined) = tasks.join_next().await {
         if let Err(e) = joined {
             std::panic::resume_unwind(e.into_panic());
         }
     }
+    worker.hold(0);
 }
 
 /// The error a panicked partition run halts with.

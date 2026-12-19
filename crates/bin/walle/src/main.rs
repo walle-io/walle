@@ -22,7 +22,14 @@ const ADMIN_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    match try_main().await {
+    let cli = Cli::parse();
+    // A process pool's child (plan 16e): before any config, logging or telemetry, since it has
+    // none; its stdout and stderr are logged by its parent.
+    #[cfg(feature = "python")]
+    if let Some(Command::PythonWorker) = cli.command {
+        return tokio::task::block_in_place(walle_python::pool::serve);
+    }
+    match try_main(cli).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
@@ -31,8 +38,7 @@ async fn main() -> std::process::ExitCode {
     }
 }
 
-async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+async fn try_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     // Fail on a bad filter before anything starts.
     EnvFilter::try_new(&cli.log)?;
     // A probe with an explicit URL needs no config; without one it loads and validates the whole
