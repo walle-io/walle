@@ -6,6 +6,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Features
 
+- **transforms:** Python process-pool runtime (plan 16e) (f157eb6)
 - **transforms:** Developer loop for trying transforms on real changes (plan 16d) (874a7bc)
 - **transforms:** Python functions in the worker (plan 16c) (f223102)
 - **transforms:** SQL enrichment (plan 16b) (6f8cf8f)
@@ -54,6 +55,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after plan 16d (d6c5877)
 - Regenerate the changelog after the 16c CI fix (b4948f2)
 - Regenerate the changelog after plan 16c (0d3960b)
 - Regenerate the changelog after plan 16b (af0a191)
