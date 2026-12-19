@@ -225,6 +225,14 @@ test.describe("desktop", () => {
     );
     await page.goto(`${stack.baseURL}/pipelines/trial?tab=try`);
     await expect(page.getByRole("button", { name: "Run" })).toBeVisible();
+    // The pipeline's state comes from the instance's heartbeat (every 5 s). A fresh stack's first
+    // one was sent before the worker's partitions started, so it reads "degraded" (a worker not
+    // ready) until the next. Wait for it: the shots must show the pipeline as it runs.
+    await expect(
+      page.getByText("running", { exact: true }).first()
+    ).toBeVisible({
+      timeout: 30_000,
+    });
     await forBothThemes(page, async (scheme) => {
       await shoot(page, `try-empty-${scheme}`);
     });

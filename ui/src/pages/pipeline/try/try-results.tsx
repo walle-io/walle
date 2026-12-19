@@ -1,8 +1,11 @@
 import { FlaskConical } from "lucide-react";
+import { useCallback, useState } from "react";
 import type { components } from "../../../api/schema.gen";
 import { Badge } from "../../../components/ui/badge";
+import { Button } from "../../../components/ui/button";
 import { EmptyState } from "../../../components/ui/empty-state";
 import { JsonView } from "../../../components/ui/json-view";
+import { ChangeView } from "./change-view";
 
 type Response = components["schemas"]["DryRunResponse"];
 type Sample = components["schemas"]["DryRunSample"];
@@ -27,6 +30,23 @@ function deepEqual(a: unknown, b: unknown): boolean {
   );
 }
 
+/** A change as compact rows, or as the exact payload JSON while `raw` is set. */
+function Change({
+  value,
+  label,
+  raw,
+}: {
+  value: unknown;
+  label: string;
+  raw: boolean;
+}) {
+  return raw ? (
+    <JsonView label={label} value={value} />
+  ) : (
+    <ChangeView label={label} value={value} />
+  );
+}
+
 function Route({ id, route }: { id: string; route: unknown }) {
   return (
     <div className="flex flex-col gap-1">
@@ -40,7 +60,9 @@ function Delivered({
   id,
   staged,
   outputs,
+  raw,
 }: {
+  raw: boolean;
   id: string;
   staged: Sample["staged"];
   outputs: Extract<Outcome, { kind: "delivered" }>["outputs"];
@@ -64,7 +86,11 @@ function Delivered({
             </span>
           ) : null}
           {same[i] ? null : (
-            <JsonView label={`Output ${i + 1} of ${id}`} value={o.change} />
+            <Change
+              label={`Output ${i + 1} of ${id}`}
+              raw={raw}
+              value={o.change}
+            />
           )}
           {o.route === null ? null : (
             <Route id={`output ${i + 1} of ${id}`} route={o.route} />
@@ -75,12 +101,25 @@ function Delivered({
   );
 }
 
-function OutcomeView({ sample, id }: { sample: Sample; id: string }) {
+function OutcomeView({
+  sample,
+  id,
+  raw,
+}: {
+  sample: Sample;
+  id: string;
+  raw: boolean;
+}) {
   const { outcome } = sample;
   switch (outcome.kind) {
     case "delivered":
       return (
-        <Delivered id={id} outputs={outcome.outputs} staged={sample.staged} />
+        <Delivered
+          id={id}
+          outputs={outcome.outputs}
+          raw={raw}
+          staged={sample.staged}
+        />
       );
     case "filtered":
       return (
@@ -106,18 +145,30 @@ function OutcomeView({ sample, id }: { sample: Sample; id: string }) {
 
 function SampleCard({ sample }: { sample: Sample }) {
   const id = `${sample.partition}:${sample.offset}`;
+  const [raw, setRaw] = useState(false);
+  const toggle = useCallback(() => setRaw((v) => !v), []);
   return (
     <li className="border-line flex flex-col gap-2 rounded-lg border px-3 py-2">
       <div className="flex flex-wrap items-center gap-2">
         <span className="font-mono text-sm">Offset {sample.offset}</span>
         <Badge>partition {sample.partition}</Badge>
+        <Button
+          aria-pressed={raw}
+          className="ml-auto"
+          onClick={toggle}
+          size="sm"
+          variant="ghost"
+        >
+          Raw JSON
+        </Button>
       </div>
       {sample.staged.length > 0 ? (
         sample.staged.map((c, i) => (
-          <JsonView
+          <Change
             // biome-ignore lint/suspicious/noArrayIndexKey: staged changes are static
             key={i}
             label={`Staged change ${i + 1} of ${id}`}
+            raw={raw}
             value={c}
           />
         ))
@@ -126,7 +177,7 @@ function SampleCard({ sample }: { sample: Sample }) {
           No staged change: it left before the functions.
         </p>
       )}
-      <OutcomeView id={id} sample={sample} />
+      <OutcomeView id={id} raw={raw} sample={sample} />
     </li>
   );
 }

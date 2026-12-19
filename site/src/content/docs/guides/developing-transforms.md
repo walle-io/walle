@@ -101,7 +101,10 @@ If a table's schema version is not known to walle, the columns are named by thei
 | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | ![The Try tab with a dry run's results, light](../../../assets/screenshots/try-results-light.png) | ![The Try tab with a dry run's results, dark](../../../assets/screenshots/try-results-dark.png) |
 
-The tab shows how each change turned out and the change as the functions receive it. When there
+The tab shows how each change turned out and the change as the functions receive it. Each column
+is one line: its name, its value and its type. A null, a `JSON_NULL`, `INFINITY` and `-INFINITY`,
+and `END_OF_DAY` show as labels, so they cannot be mistaken for text, and a long value is cut short
+with the whole value on hover. **Raw JSON**, on each sample, shows the exact payload instead. When there
 are no samples yet, it says so and points at `log.retention.keep`:
 
 | Light                                                                                  | Dark                                                                                 |
