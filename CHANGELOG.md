@@ -57,6 +57,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after the transforms docs split (8bb2830)
 - **site:** Give transforms and enrichment their own pages (b67897e)
 - Regenerate the changelog after the landing page update (d84d54d)
 - **site:** Show transforms and enrichment as shipped on the landing page (10330eb)
@@ -108,6 +109,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Other
 
+- test: retry the idle-cluster WAL switch until no background WAL follows it (0ed4b52)
 - test(postgres): inject the pipelined append failure by depth, not timing (891b163)
 - test(kafka): count enqueued records instead of librdkafka's outq length (5468809)
 - test(namespaces): start only once the readers stream, not on an active slot (b9cb652)
