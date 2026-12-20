@@ -51,7 +51,8 @@ See [Scaling out](/walle/concepts/scaling/).
 - A **source** is one Postgres database and its publication. walle creates nothing in it except
   its replication slot (see [Postgres source](/walle/sources/postgres/)).
 - A **pipeline** connects one source to one sink. It chooses which changes reach the sink and
-  what they look like ([filtering and routing](/walle/concepts/routing/)), what delivery
+  what they look like ([filtering and routing](/walle/concepts/routing/),
+  [transforms](/walle/concepts/transforms/), [enrichment](/walle/concepts/enrichment/)), what delivery
   guarantee it promises and what happens to changes the sink fails to take
   ([delivery](/walle/concepts/delivery/)).
 - A **sink** is where changes go: [stdout](/walle/sinks/stdout/),

@@ -43,25 +43,25 @@ batch.
   a zero-length key.
 - **Headers** on every record:
 
-| header                  | value                                                                                                    |
-| ----------------------- | -------------------------------------------------------------------------------------------------------- |
-| `walle-idempotency-key` | 32 lowercase hex characters, the change's `idempotency_key`; identical on every redelivery               |
-| `walle-schema-version`  | the change's `schema_version`, in decimal                                                                |
-| `walle-op`              | the change's `op` (`insert`, `update`, `delete`, `truncate`, `message`, `read`)                          |
-| `walle-origin`          | `stream` or `backfill`                                                                                   |
-| `walle-backfill-id`     | the backfill's id; only on backfill rows                                                                 |
-| `walle-source`          | the source id                                                                                            |
-| `walle-payload-version` | `1`; the version of the value's shape                                                                    |
-| `walle-pipeline`        | the id of the pipeline delivering                                                                        |
-| `walle-partition`       | the log partition the record comes from                                                                  |
-| `walle-output-index`    | the output's index within a fan-out; only when above 0 (see [Fan-out](/walle/concepts/routing/#fan-out)) |
-| `walle-epoch`           | the delivering owner's lease epoch; it only rises per partition of the pipeline                          |
-| `traceparent`           | W3C trace context; only when the delivery is traced                                                      |
+| header                  | value                                                                                                       |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `walle-idempotency-key` | 32 lowercase hex characters, the change's `idempotency_key`; identical on every redelivery                  |
+| `walle-schema-version`  | the change's `schema_version`, in decimal                                                                   |
+| `walle-op`              | the change's `op` (`insert`, `update`, `delete`, `truncate`, `message`, `read`)                             |
+| `walle-origin`          | `stream` or `backfill`                                                                                      |
+| `walle-backfill-id`     | the backfill's id; only on backfill rows                                                                    |
+| `walle-source`          | the source id                                                                                               |
+| `walle-payload-version` | `1`; the version of the value's shape                                                                       |
+| `walle-pipeline`        | the id of the pipeline delivering                                                                           |
+| `walle-partition`       | the log partition the record comes from                                                                     |
+| `walle-output-index`    | the output's index within a fan-out; only when above 0 (see [Fan-out](/walle/concepts/transforms/#fan-out)) |
+| `walle-epoch`           | the delivering owner's lease epoch; it only rises per partition of the pipeline                             |
+| `traceparent`           | W3C trace context; only when the delivery is traced                                                         |
 
 The value has an `offset` field: the change's position in the log of its partition (see the
 [webhook payload](/walle/sinks/webhook/#payload)). `exactly_once` records have the same headers
 and `offset` as `at_least_once` records. A change that a pipeline
-[enriches](/walle/concepts/routing/#enrichment) has an `enriched` field (enrichment name to row).
+[enriches](/walle/concepts/enrichment/) has an `enriched` field (enrichment name to row).
 
 **Stale records after a takeover.** Under `at_least_once` in distributed mode, walle checks the
 partition's lease before it produces each record. Once a worker has lost its lease, it hands
@@ -77,7 +77,7 @@ for its (`walle-pipeline`, source, namespace, table, key), compared lexicographi
 
 A pipeline's `route` can replace the topic per record and add headers (see
 [Filtering and routing](/walle/concepts/routing/#route)); the `key` route field sets the record
-key (see [Re-keying](/walle/concepts/routing/#re-keying)).
+key (see [Re-keying](/walle/concepts/transforms/#re-keying)).
 
 ## Topics
 

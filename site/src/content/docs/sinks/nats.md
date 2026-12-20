@@ -85,7 +85,7 @@ the Kafka sink's, with the same names and values: `walle-idempotency-key`, `wall
 lease epoch; it only rises per partition of the pipeline), and `traceparent`
 inside a sampled trace. The payload has an `offset` field, the change's position in the log of its
 partition. `exactly_once` messages carry the same headers and `offset`. A change that a pipeline
-[enriches](/walle/concepts/routing/#enrichment) has an `enriched` field (enrichment name to row). Outside atomic batches the
+[enriches](/walle/concepts/enrichment/) has an `enriched` field (enrichment name to row). Outside atomic batches the
 sink adds `Nats-Msg-Id` (the same 32 hex characters as `walle-idempotency-key`) and, when `stream`
 is set, `Nats-Expected-Stream`. There is no `content-type` header.
 

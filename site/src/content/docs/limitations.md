@@ -346,11 +346,19 @@ See [Filtering and routing](/walle/concepts/routing/).
   and table).
 - Expressions are not type-checked at startup (a wrong result type or a missing column is found
   when a change reaches it, and goes through `on_transform_error`).
-- A misspelled name in a column rule's `exclude` delivers the column it was meant to hide.
 - A route that depends on row values can send one key's changes to different targets, and their
   order across targets is not kept.
 - A webhook batch that routes to several paths is posted as several requests; if one fails, the
   batch is retried and the requests before it can be delivered again.
+
+## Transforms and enrichment
+
+See [Transforms](/walle/concepts/transforms/), [Enrichment](/walle/concepts/enrichment/) and
+[Python transforms](/walle/concepts/python/).
+
+- A misspelled name in a column rule's `exclude` delivers the column it was meant to hide.
+- Enrichment reads the row at delivery time, so a redelivery can carry newer data (see
+  [Point in time](/walle/concepts/enrichment/#point-in-time)).
 
 ## Kafka sink
 

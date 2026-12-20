@@ -1,14 +1,18 @@
 ---
-title: Python functions
+title: Python transforms
 description: Transform changes with typed Python functions, per change or per batch with Polars, in the walle python image.
 sidebar:
-  order: 4.5
+  order: 4.3
 ---
 
-A pipeline can run Python functions on its changes, after the built-in [transforms](/walle/concepts/routing/#transforms)
-and before the route. Each function is typed: walle generates a `TypedDict` per table from the
+A pipeline can transform its changes with typed Python functions, for anything the built-in
+[column rules](/walle/concepts/transforms/#column-rules) and [enrichment](/walle/concepts/enrichment/)
+don't cover. Functions run after the column rules and before the route (see
+[Order](/walle/concepts/transforms/#order)). Each function is typed: walle generates a `TypedDict` per table from the
 table's schema, and checks the function against it with [ty](https://github.com/astral-sh/ty) when
-it loads. Python runs inside the walle process, in an embedded CPython 3.15 interpreter.
+it loads. By default Python runs inside the walle process, in an embedded CPython 3.15
+interpreter; a pipeline can instead run its functions in a pool of supervised child processes
+(see [Process pool](#process-pool)).
 
 Functions need the `walle:<version>-python` image (see [The image](#the-image)). The default image
 has no Python and refuses a config with `functions`:
@@ -121,7 +125,7 @@ schemas like a start does, without it only the tables `tables.include` names exa
 the functions load unchecked (a warning).
 
 The types describe the change as the function receives it: after the pipeline's `columns` rules
-(see [`columns`](/walle/concepts/routing/#columns)). A renamed column has its new name, an
+(see [Column rules](/walle/concepts/transforms/#column-rules)). A renamed column has its new name, an
 excluded one is absent, a cast or masked one has its new type, and computed columns are present.
 A function typed against the source's column names instead fails to load. The batch dry run uses
 the same columns.
@@ -190,14 +194,14 @@ The function returns what to deliver:
   `dict[str, str]`), and wins over the pipeline's `route` expression for that field.
 - `key="..."` sets the Kafka record key. This re-keys records, so walle logs a WARN at load, and
   `walle check` warns, for a function whose body passes `key=` to `Out` or `Out.of` (see
-  [Re-keying](/walle/concepts/routing/#re-keying)).
+  [Re-keying](/walle/concepts/transforms/#re-keying)).
   A function that changes the value of a key column in `after` re-keys the change as well: the
   delivered key is read from the key columns of its output. walle does not detect this, and gives
   no WARN for it.
 - `[]` filters the change out (reason `python` in `walle.filtered`).
 - Several outputs are a fan-out, with the same rules as `explode`: the outputs of one input are
   delivered together, in order, and succeed or fail as one unit (see
-  [Fan-out](/walle/concepts/routing/#fan-out)).
+  [Fan-out](/walle/concepts/transforms/#fan-out)).
 
 ### Values
 

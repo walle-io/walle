@@ -25,7 +25,8 @@ with `REPLICATION` and `SELECT`, and a publication; nothing ever migrates a sour
 To [stdout](/walle/sinks/stdout/), a [webhook](/walle/sinks/webhook/), [Kafka](/walle/sinks/kafka/),
 [NATS JetStream](/walle/sinks/nats/), [Amazon SQS](/walle/sinks/sqs/), [Amazon SNS](/walle/sinks/sns/)
 or [Redis Streams](/walle/sinks/redis/), per pipeline, after optional
-[filtering and routing](/walle/concepts/routing/).
+[filtering and routing](/walle/concepts/routing/), [transforms](/walle/concepts/transforms/) and
+[enrichment](/walle/concepts/enrichment/).
 
 ## Can a change be lost or delivered twice?
 

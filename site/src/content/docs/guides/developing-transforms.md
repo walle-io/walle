@@ -7,8 +7,8 @@ sidebar:
 
 You can try a pipeline's transforms on real changes before you deliver anything. A **dry run**
 takes the newest changes walle still holds for a pipeline and runs them through the pipeline's
-stages: the built-in [transforms](/walle/concepts/routing/#transforms), the
-[enrichment](/walle/concepts/routing/#enrichment), the [Python functions](/walle/concepts/python/)
+stages: the built-in [transforms](/walle/concepts/transforms/), the
+[enrichment](/walle/concepts/enrichment/), the [Python transforms](/walle/concepts/python/)
 and the route. It shows what each change would turn into, or why it would not be delivered.
 A dry run delivers nothing, parks nothing, retries nothing and commits nothing.
 

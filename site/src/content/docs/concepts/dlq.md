@@ -56,15 +56,15 @@ The same operations are in the management API, with roles and an audit log: see 
 Every change that leaves a pipeline undelivered leaves a tombstone (no payload) in
 `walle.discarded`, which records why:
 
-| reason                  | meaning                                                                                                                 |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `discarded_old`         | purged to make room under `discard: old`                                                                                |
-| `expired`               | dead for longer than `limits.max_age`                                                                                   |
-| `at_most_once_failed`   | delivery failed under `sink.delivery: at_most_once` (never retried)                                                     |
-| `skipped_by_operator`   | removed with `walle dlq skip`                                                                                           |
-| `discarded_by_operator` | removed with `walle dlq discard`                                                                                        |
-| `transform_failed`      | the transform failed under `sink.delivery: at_most_once` (see [Filtering and routing](/walle/concepts/routing/#errors)) |
-| `transform_skipped`     | the transform failed with `on_transform_error: skip`                                                                    |
+| reason                  | meaning                                                                                                         |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `discarded_old`         | purged to make room under `discard: old`                                                                        |
+| `expired`               | dead for longer than `limits.max_age`                                                                           |
+| `at_most_once_failed`   | delivery failed under `sink.delivery: at_most_once` (never retried)                                             |
+| `skipped_by_operator`   | removed with `walle dlq skip`                                                                                   |
+| `discarded_by_operator` | removed with `walle dlq discard`                                                                                |
+| `transform_failed`      | the transform failed under `sink.delivery: at_most_once` (see [Transforms](/walle/concepts/transforms/#errors)) |
+| `transform_skipped`     | the transform failed with `on_transform_error: skip`                                                            |
 
 ## Under exactly once
 

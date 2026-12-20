@@ -44,7 +44,7 @@ pipelines:
   and [NATS](/walle/sinks/nats/) sinks do; `stdout`, `webhook`, [SQS](/walle/sinks/sqs/),
   [SNS](/walle/sinks/sns/) and [Redis](/walle/sinks/redis/) reject it at startup. It works
   differently from the other two, see [Exactly once](/walle/concepts/exactly-once/). With
-  [enrichment](/walle/concepts/routing/#enrichment), the enriched output can differ between a
+  [enrichment](/walle/concepts/enrichment/), the enriched output can differ between a
   failed attempt and its redelivery, since each attempt reads the database at that time; the
   idempotency keys stay the same.
 
@@ -157,7 +157,7 @@ epochs of different pipelines (or partitions) are unrelated. Use one of these:
   `(offset, output_index)` of the last change applied, where the key is the change's `source_id`,
   `namespace`, `table` and primary `key`. Apply a change only if its `(offset, output_index)` is
   greater, compared lexicographically, an absent `output_index` being 0. The outputs of one
-  [fanned-out](/walle/concepts/routing/#fan-out) change share its offset and differ only in
+  [fanned-out](/walle/concepts/transforms/#fan-out) change share its offset and differ only in
   `output_index`: compared by `offset` alone, every output after the first would be dropped. The
   offset is the change's position in its source's stream of that partition (from payload v1).
   Every pipeline of a source sees the same offset for a change, other sources number their
@@ -191,4 +191,4 @@ checked at startup.
 
 A change can also fail before it reaches the sink, when a pipeline's filter, route, column rule or
 enrichment `join_on` cannot be applied to it, or a `required` enrichment finds no row. Those are handled by `on_transform_error`, see
-[Filtering and routing](/walle/concepts/routing/#errors).
+[Transforms](/walle/concepts/transforms/#errors).

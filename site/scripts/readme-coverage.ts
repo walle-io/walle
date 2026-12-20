@@ -24,6 +24,7 @@ const API = "operations/api-and-tokens";
 const WEB_UI = "operations/web-ui";
 const MONITORING = "operations/monitoring";
 const ROUTING = "concepts/routing";
+const TRANSFORMS = "concepts/transforms";
 const KAFKA = "sinks/kafka";
 const NATS = "sinks/nats";
 const EXACTLY_ONCE = "concepts/exactly-once";
@@ -133,15 +134,13 @@ export const MAP: Record<string, Entry> = {
   ...under(
     "Filtering and routing",
     [ROUTING],
-    [
-      "Tables and ops",
-      "`filter` and `route` (CEL)",
-      "`columns`",
-      "`route`",
-      "Errors",
-      "Config changes",
-      "Cost",
-    ]
+    ["Tables and ops", "`filter` and `route` (CEL)", "`route`", "Cost"]
+  ),
+  // `columns`, transform errors and config changes moved to the transforms page
+  ...under(
+    "Filtering and routing",
+    [TRANSFORMS],
+    ["`columns`", "Errors", "Config changes"]
   ),
 
   "Webhook sink": { pages: ["sinks/webhook"] },
