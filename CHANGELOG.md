@@ -57,6 +57,8 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- **site:** Give transforms and enrichment their own pages (b67897e)
+- Regenerate the changelog after the landing page update (d84d54d)
 - **site:** Show transforms and enrichment as shipped on the landing page (10330eb)
 - Regenerate the changelog after the base image bump (dff959a)
 - Regenerate the changelog after the Try-tab polish (b24c43d)
