@@ -400,21 +400,47 @@ async fn wait_slot_caught_up(running: &mut Running, src: &str) {
     .await;
 }
 
-/// `pg_switch_wal()` on an idle cluster: afterwards the insert position is the new segment's
-/// start, past its 40-byte page header, where no record ends.
-async fn switch_wal(src: &str) {
+/// Bring the source cluster to the idle-cluster scenario: the slot has confirmed every write and
+/// `pg_switch_wal()` has just completed, so the insert position is the new segment's start, past
+/// its 40-byte page header, where no record ends.
+///
+/// The gap of exactly 40 bytes between the insert and flush positions is what proves the scenario
+/// was reached: any other gap means some record was inserted after the switch. On the test's own
+/// cluster that is the server's background WAL (autovacuum after heavy updates, a checkpoint, a
+/// standby snapshot), which walle does not control, so the switch is retried: up to `ATTEMPTS`
+/// times, waiting for the slot to catch up again before each. The check itself is never relaxed;
+/// if no attempt sees the 40-byte gap, the test fails with every gap it saw.
+async fn switch_wal_when_idle(running: &mut Running, src: &str) {
+    const ATTEMPTS: usize = 30;
     let mut conn = PgConnection::connect(src).await.expect("connect");
-    sqlx::query("select pg_switch_wal()")
-        .execute(&mut conn)
+    let mut gaps = Vec::with_capacity(ATTEMPTS);
+    for _ in 0..ATTEMPTS {
+        wait_slot_caught_up(running, src).await;
+        sqlx::query("select pg_switch_wal()")
+            .execute(&mut conn)
+            .await
+            .expect("switch wal");
+        let gap: i64 = sqlx::query_scalar(
+            "select (pg_current_wal_insert_lsn() - pg_current_wal_flush_lsn())::int8",
+        )
+        .fetch_one(&mut conn)
         .await
-        .expect("switch wal");
-    let gap: i64 = sqlx::query_scalar(
-        "select (pg_current_wal_insert_lsn() - pg_current_wal_flush_lsn())::int8",
-    )
-    .fetch_one(&mut conn)
-    .await
-    .expect("insert and flush lsn");
-    assert_eq!(gap, 40, "insert lsn - flush lsn right after the switch");
+        .expect("insert and flush lsn");
+        if gap == 40 {
+            if !gaps.is_empty() {
+                eprintln!(
+                    "idle cluster: background WAL right after earlier switches, gaps {gaps:?}"
+                );
+            }
+            return;
+        }
+        gaps.push(gap);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!(
+        "insert lsn - flush lsn right after the switch was never 40 in {ATTEMPTS} attempts: \
+         {gaps:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -649,8 +675,7 @@ async fn e2e_idle_cluster_backfill_completes() {
         &format!("insert into idle select g, 0 from generate_series(1, {ROWS}) g"),
     )
     .await;
-    wait_slot_caught_up(&mut running, &bed.src).await;
-    switch_wal(&bed.src).await;
+    switch_wal_when_idle(&mut running, &bed.src).await;
 
     let started = Instant::now();
     let id = bed.start_backfill("idle", None).await;
@@ -931,8 +956,7 @@ async fn e2e_source_db_untouched_by_part2() {
     assert!(queued > 0.0, "no follow-up was queued ({updates} updates)");
 
     // The idle cluster, right after a WAL switch.
-    wait_slot_caught_up(&mut running, &bed.src).await;
-    switch_wal(&bed.src).await;
+    switch_wal_when_idle(&mut running, &bed.src).await;
     let idle = bed.start_backfill("idle", None).await;
     wait_completed(&mut running, &store, &idle, Duration::from_secs(90)).await;
 
