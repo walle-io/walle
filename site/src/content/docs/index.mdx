@@ -108,6 +108,30 @@ pipelines:
 ```
 
 </TabItem>
+<TabItem label="Transform and enrich">
+
+```yaml title="walle.yaml"
+pipelines:
+  - id: orders-to-kafka
+    source: main
+    sink: { kind: kafka, config: { brokers: "localhost:9092", topic: "cdc.{table}" } }
+    enrich:
+      - name: customer
+        tables: [public.orders]
+        query: "SELECT id, name, plan FROM customers WHERE id = ANY($1::int8[])"
+        key: id
+        join_on: "after.customer_id"
+    columns:
+      - tables: [public.orders]
+        mask: { card_number: { keep_last: 4 } }
+        compute: { plan: "enriched.customer == null ? 'none' : enriched.customer.plan" }
+    functions:
+      - path: functions/orders.py
+        function: tag_order
+        timeout: 1s
+```
+
+</TabItem>
 <TabItem label="Retries and DLQ">
 
 ```yaml title="walle.yaml"
