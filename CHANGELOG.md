@@ -38,6 +38,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Bug fixes
 
+- **docker:** Bump the Wolfi base images for the glibc CVEs (0904ae7)
 - **ci:** Load uv's libpython on Linux; patched OpenSSL in the -python image (5979a68)
 - **sqlite:** Open an existing system DB without a write (67d7636)
 - **deps:** Bump ecdsa to 0.17.1 (0.17.0 was yanked) (af63e47)
@@ -56,6 +57,7 @@ All notable changes to walle, generated from the conventional commit subjects on
 
 ### Documentation
 
+- Regenerate the changelog after the Try-tab polish (b24c43d)
 - Regenerate the changelog after plan 16e (33e6d9c)
 - Regenerate the changelog after plan 16d (d6c5877)
 - Regenerate the changelog after the 16c CI fix (b4948f2)
