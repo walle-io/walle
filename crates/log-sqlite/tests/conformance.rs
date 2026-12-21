@@ -38,10 +38,11 @@ use walle_core::{Change, Position, Row, SourceId, Value};
 use walle_log_sqlite::log::{FALLBACK_POLL, SqliteLog, max_recorded_epoch};
 use walle_log_sqlite::{
     OpenOptions, SqliteAudit, SqliteBackfills, SqliteControls, SqliteDb, SqliteInstances,
-    SqliteParking, SqliteSchemaRegistry, SqliteUrl, migrations,
+    SqliteParking, SqliteReplays, SqliteSchemaRegistry, SqliteUrl, migrations,
 };
 use walle_testkit::log_conformance as c;
 use walle_testkit::namespace_conformance as ns;
+use walle_testkit::replay_conformance::{self as replay_c, ReplayFixture};
 use walle_testkit::retention_conformance as r;
 use walle_testkit::{audit_conformance as audit_c, controls_conformance as controls_c};
 use walle_testkit::{backfill_conformance as backfill_c, parking_conformance as park_c};
@@ -143,6 +144,7 @@ conformance!(
     claim_records_epoch_for_committed_group,
     claim_with_lower_epoch_is_fenced_and_records_nothing,
     floor_is_none_until_raised,
+    claim_existing_without_a_row_writes_nothing,
 );
 
 // The checks that trim (`log_conformance::run_trimmed`), on a retention root.
@@ -152,7 +154,32 @@ conformance!(
     claim_fresh_group_starts_at_log_start,
     read_below_start_is_truncated,
     read_of_fully_trimmed_partition_is_truncated,
+    join_at_holds_from,
+    join_at_below_start_is_truncated_and_writes_nothing,
+    join_at_returns_an_existing_commit,
+    join_at_races_trim,
 );
+
+#[tokio::test]
+async fn first_offset_at_finds_batch_by_append_time() {
+    let dirs = Dirs::default();
+    c::first_offset_at_finds_batch_by_append_time(
+        async |n| dirs.rooted(n).await,
+        async |log: &SqliteLog, physical, start, at| {
+            let set = sqlx::query(
+                "UPDATE log_batches SET created_at = ?3 WHERE partition = ?1 AND start_offset = ?2",
+            )
+            .bind(physical)
+            .bind(start.0 as i64)
+            .bind(at)
+            .execute(log.db().writer())
+            .await
+            .unwrap();
+            assert_eq!(set.rows_affected(), 1);
+        },
+    )
+    .await;
+}
 
 #[tokio::test]
 async fn run_trimmed() {
@@ -1369,6 +1396,42 @@ async fn backlog_probes_start_at_the_log_start() {
             .unwrap()
             .is_empty()
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replays.
+// ---------------------------------------------------------------------------------------------
+
+impl Dirs {
+    async fn replays(&self, partitions: u32) -> ReplayFixture {
+        let log = self.log(partitions).await;
+        ReplayFixture {
+            log: log.open(&SourceId::from(replay_c::SOURCE)).await.unwrap(),
+            store: Arc::new(SqliteReplays::new(log.db().clone())),
+            root: Arc::new(log),
+        }
+    }
+}
+
+// `create_spans_the_shared_end` does not apply (S12): a SQLite log's shared range is empty.
+conformance!(
+    replay_c, replays:
+    create_records_the_replay_and_holds_its_ranges,
+    create_replay_on_trimmed_range_rolls_back,
+    create_holds_every_range_or_none,
+    create_refuses_bad_ranges,
+    create_races_trim,
+    terminal_transition_stores_cursors_and_releases,
+    pending_replays_can_be_cancelled_or_failed,
+    cancel_finished_replay_is_an_error,
+    store_writes_are_epoch_fenced,
+    list_filters_by_pipeline_and_state,
+);
+
+#[tokio::test]
+async fn replay_run_all() {
+    let dirs = Dirs::default();
+    replay_c::run_all(async |n| dirs.replays(n).await).await;
 }
 
 // ---------------------------------------------------------------------------------------------

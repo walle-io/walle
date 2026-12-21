@@ -210,6 +210,41 @@ mod tests {
         assert!(apply(&db).await.unwrap().is_current());
     }
 
+    /// 0009 reserves `~` for replay groups: a database whose consumer groups contain it is
+    /// refused, naming them, and stays as it was.
+    #[tokio::test]
+    async fn migration_refuses_tilde_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&url_in(dir.path(), "walle.db"), true).await;
+        let older = apply_up_to(&db, 8).await.unwrap();
+        for (group, partition) in [("a~b", 0), ("a~b", 1), ("plain", 0), ("~", 0)] {
+            sqlx::query(
+                "INSERT INTO consumer_offsets (grp, partition, next_offset, epoch, member) \
+                 VALUES (?1, ?2, 0, 1, 'm')",
+            )
+            .bind(group)
+            .bind(partition)
+            .execute(db.writer())
+            .await
+            .unwrap();
+        }
+        let err = apply(&db).await.unwrap_err().to_string();
+        assert!(
+            err.contains("\"a~b\", \"~\"") && err.contains("reserved for replays"),
+            "{err}"
+        );
+        assert!(!err.contains("plain"), "{err}");
+        assert_eq!(status(&db).await.unwrap(), older);
+        assert!(!table_exists(&db, "replays").await);
+        // Renamed away, the same database migrates.
+        sqlx::query("DELETE FROM consumer_offsets WHERE grp LIKE '%~%'")
+            .execute(db.writer())
+            .await
+            .unwrap();
+        assert!(apply(&db).await.unwrap().is_current());
+        assert!(table_exists(&db, "replays").await);
+    }
+
     #[tokio::test]
     async fn apply_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();

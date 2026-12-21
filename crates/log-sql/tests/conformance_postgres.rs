@@ -104,6 +104,7 @@ conformance!(
     claim_records_epoch_for_committed_group,
     claim_with_lower_epoch_is_fenced_and_records_nothing,
     floor_is_none_until_raised,
+    claim_existing_without_a_row_writes_nothing,
 );
 
 conformance!(
@@ -112,7 +113,35 @@ conformance!(
     claim_fresh_group_starts_at_log_start,
     read_below_start_is_truncated,
     read_of_fully_trimmed_partition_is_truncated,
+    join_at_holds_from,
+    join_at_below_start_is_truncated_and_writes_nothing,
+    join_at_returns_an_existing_commit,
+    join_at_races_trim,
 );
+
+/// Set the append time of the batch of physical partition `physical` starting at `start`.
+async fn set_append_time(log: &PgLog, physical: u32, start: Offset, at: i64) {
+    let set = sqlx::query(
+        "UPDATE walle.log_batches \
+         SET created_at = 'epoch'::timestamptz + $3 * interval '1 microsecond' \
+         WHERE partition = $1 AND start_offset = $2",
+    )
+    .bind(physical as i32)
+    .bind(start.0 as i64)
+    .bind(at)
+    .execute(log.read_pool())
+    .await
+    .unwrap();
+    assert_eq!(set.rows_affected(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn first_offset_at_finds_batch_by_append_time() {
+    let pg = PgContainer::start().await;
+    c::first_offset_at_finds_batch_by_append_time(async |n| rooted(&pg, n).await, set_append_time)
+        .await;
+}
 
 #[tokio::test]
 #[ignore = "needs Docker"]
@@ -147,6 +176,15 @@ async fn join_without_a_log_start_fails() {
         }
         other => panic!("expected Backend, got {other:?}"),
     }
+    // `join_at` cannot tell what is retained either: it fails and writes nothing.
+    match log.join_at(&group, &lease, 1, Offset(0)).await {
+        Err(LogError::Backend(e)) => {
+            assert_eq!(e.to_string(), "partition 1 has no log start")
+        }
+        other => panic!("expected Backend, got {other:?}"),
+    }
+    assert!(log.first_offset_at(1, 0).await.is_err());
+    assert_eq!(log.committed(&group, 1).await.unwrap(), None);
     assert_eq!(log.join(&group, &lease, 0).await.unwrap(), Offset(0));
 }
 

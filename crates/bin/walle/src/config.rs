@@ -960,7 +960,7 @@ impl MemoryBackpressureConfig {
 pub struct PipelineConfig {
     /// Unique; also names the pipeline's consumer group of the log. Sent in the `walle-pipeline`
     /// header of every delivery, so it must not be empty or contain control characters (CR, LF,
-    /// tab, NUL, DEL); letters of any script and spaces are fine.
+    /// tab, NUL, DEL); letters of any script and spaces are fine. `~` is reserved for replays.
     pub id: String,
     /// Id of one of `sources`.
     pub source: String,
@@ -2141,6 +2141,13 @@ impl Config {
                 return invalid(format!(
                     "pipeline id {:?}: must be non-empty and contain no control characters (it is \
                      sent in the walle-pipeline header of every delivery)",
+                    pipeline.id
+                ));
+            }
+            // A replay reads the log as consumer group `<pipeline>~<replay id>`.
+            if pipeline.id.contains('~') {
+                return invalid(format!(
+                    "pipeline id {:?}: `~` is reserved for replays",
                     pipeline.id
                 ));
             }
@@ -3504,6 +3511,18 @@ pipelines:
     fn zero_partitions_rejected() {
         let err = parse(&format!("{MINIMAL}log: {{ partitions: 0 }}\n")).unwrap_err();
         assert!(err.to_string().contains("partitions"), "{err}");
+    }
+
+    #[test]
+    fn pipeline_id_with_tilde_is_rejected() {
+        for bad in ["a~b", "p~rp-1", r#""~""#] {
+            let err = parse(&MINIMAL.replace("id: p1", &format!("id: {bad}"))).unwrap_err();
+            let id = bad.trim_matches('"');
+            assert_eq!(
+                err.to_string(),
+                format!("invalid config: pipeline id {id:?}: `~` is reserved for replays")
+            );
+        }
     }
 
     #[test]

@@ -21,6 +21,37 @@ use crate::postgres::{
     epoch_param, fenced, offset, offset_param, position_text, skip_replayed, truncated,
 };
 
+/// The start of a stream (module docs of `postgres.rs`, "Namespaces"), given its two `log_starts`
+/// rows, `s` (the shared partition's) and `n` (the namespace's), and `E_i` as `$e`: the shared
+/// start while the shared partition holds entries and the namespace's partition starts at `E_i`,
+/// else the namespace's (a namespace trimmed above `E_i` leaves a gap no stream crosses). The one
+/// definition every statement that needs a stream's start uses.
+macro_rules! stream_start {
+    ($e:literal) => {
+        concat!(
+            "CASE WHEN s.start_offset < ",
+            $e,
+            " AND n.start_offset = ",
+            $e,
+            " THEN s.start_offset ELSE n.start_offset END"
+        )
+    };
+}
+pub(crate) use stream_start;
+
+/// CTEs `s` and `n`: the stream's two `log_starts` rows (`$2` its logical, `$6` its physical
+/// partition), read `FOR SHARE`: the shared one first (`s`, whose row is locked before `n`'s join
+/// can produce a row to lock), then the namespace's.
+macro_rules! lock_stream_starts {
+    () => {
+        "s AS MATERIALIZED ( \
+             SELECT start_offset FROM walle.log_starts WHERE partition = $2 FOR SHARE), \
+         n AS MATERIALIZED ( \
+             SELECT l.start_offset FROM walle.log_starts l, s \
+             WHERE l.partition = $6 FOR SHARE OF l)"
+    };
+}
+
 /// The view of one namespace of a [`PgLog`]: its logical partitions, each the frozen shared
 /// partition up to its end `E_i`, then the namespace's own physical partition (decision N2).
 /// Created by [`LogNamespaces::open`]; shares the root's pools, wakeups and epoch cache.
@@ -300,25 +331,21 @@ impl PgNamespace {
         result
     }
 
-    /// The first retained offset of logical partition `logical`'s stream: the shared start while
-    /// the shared partition holds entries and the namespace's partition starts at `E_i`, else the
-    /// namespace's start (a namespace trimmed above `E_i` leaves a gap the stream cannot cross).
+    /// The first retained offset of logical partition `logical`'s stream ([`stream_start!`]).
     async fn stream_start(&self, logical: i32, physical: i32) -> Result<i64, LogError> {
-        let start: Option<i64> = sqlx::query_scalar(
-            "SELECT CASE WHEN s.start_offset < $3 AND n.start_offset = $3 \
-                         THEN s.start_offset ELSE n.start_offset END \
-             FROM walle.log_starts s, walle.log_starts n \
-             WHERE s.partition = $1 AND n.partition = $2",
-        )
+        let start: Option<i64> = sqlx::query_scalar(concat!(
+            "SELECT ",
+            stream_start!("$3"),
+            " FROM walle.log_starts s, walle.log_starts n \
+             WHERE s.partition = $1 AND n.partition = $2"
+        ))
         .bind(logical)
         .bind(physical)
         .bind(self.shared[logical as usize].0)
         .fetch_optional(&self.inner.read_pool)
         .await
         .map_err(backend)?;
-        start.ok_or_else(|| {
-            LogError::Backend(format!("partition {logical} has no log start").into())
-        })
+        start.ok_or_else(|| no_start(logical))
     }
 
     /// Whether both `log_starts` rows of logical partition `logical`'s stream exist.
@@ -329,6 +356,54 @@ impl PgNamespace {
             .fetch_one(&self.inner.read_pool)
             .await
             .map_err(backend)
+    }
+
+    fn consumer_fenced(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        current: i64,
+    ) -> LogError {
+        LogError::ConsumerFenced {
+            group: group.0.clone(),
+            partition,
+            member: lease.member.clone(),
+            epoch: lease.epoch,
+            current: current as u64,
+        }
+    }
+
+    /// The offset of `group`'s row in `partition`, checked for a caller at `epoch` as `join`
+    /// does: `ConsumerFenced` below the stored epoch, then `NamespaceMismatch`. `None` without a
+    /// row.
+    async fn checked_row(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        logical: i32,
+        epoch: i64,
+    ) -> Result<Option<Offset>, LogError> {
+        let stored: Option<(i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT next_offset, epoch, namespace FROM walle.consumer_offsets \
+             WHERE grp = $1 AND partition = $2",
+        )
+        .bind(&group.0)
+        .bind(logical)
+        .fetch_optional(&self.inner.read_pool)
+        .await
+        .map_err(backend)?;
+        match stored {
+            Some((_, current, _)) if epoch < current => {
+                Err(self.consumer_fenced(group, lease, partition, current))
+            }
+            Some((_, _, stored)) if self.foreign(stored.as_deref()) => {
+                Err(self.mismatch(group, partition, stored.unwrap_or_default()))
+            }
+            Some((next, _, _)) => Ok(Some(offset(next))),
+            None => Ok(None),
+        }
     }
 
     fn mismatch(&self, group: &ConsumerGroup, partition: u32, stored: String) -> LogError {
@@ -346,26 +421,23 @@ impl PgNamespace {
     }
 }
 
+fn no_start(partition: impl std::fmt::Display) -> LogError {
+    LogError::Backend(format!("partition {partition} has no log start").into())
+}
+
 /// Insert a fresh consumer row at its stream's start (`$1..$7`: group, logical partition, epoch,
-/// member, namespace, physical partition, `E_i`), reading both `log_starts` rows `FOR SHARE`: the
-/// shared one first (`s`, whose row is locked before `n`'s join can produce a row to lock), then
-/// the namespace's. The stream start is the shared start while the shared partition holds
-/// entries and the namespace's partition starts at `E_i`, else the namespace's (a namespace
-/// trimmed above `E_i` leaves a gap no stream crosses). `ON CONFLICT` follows.
+/// member, namespace, physical partition, `E_i`), under [`lock_stream_starts!`]. `ON CONFLICT`
+/// follows.
 macro_rules! insert_at_stream_start {
     ($on_conflict:literal) => {
         concat!(
-            "WITH s AS MATERIALIZED ( \
-                 SELECT start_offset FROM walle.log_starts WHERE partition = $2 FOR SHARE), \
-             n AS MATERIALIZED ( \
-                 SELECT l.start_offset FROM walle.log_starts l, s \
-                 WHERE l.partition = $6 FOR SHARE OF l) \
-             INSERT INTO walle.consumer_offsets AS c \
+            "WITH ",
+            lock_stream_starts!(),
+            " INSERT INTO walle.consumer_offsets AS c \
                  (grp, partition, next_offset, epoch, member, namespace) \
-             SELECT $1, $2, \
-                    CASE WHEN s.start_offset < $7 AND n.start_offset = $7 \
-                         THEN s.start_offset ELSE n.start_offset END, \
-                    $3, $4, $5 \
+             SELECT $1, $2, ",
+            stream_start!("$7"),
+            ", $3, $4, $5 \
              FROM s, n ",
             $on_conflict
         )
@@ -918,6 +990,151 @@ impl LogStore for PgNamespace {
                 _ => {}
             }
         }
+    }
+
+    async fn join_at(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        at: Offset,
+    ) -> Result<Offset, LogError> {
+        let (logical, physical) = self.partitions_of(partition)?;
+        let epoch = epoch_param(lease.epoch)?;
+        let at_param = offset_param(at);
+        loop {
+            // An existing row is `join`'s: it records this view's namespace if it has none and
+            // the epoch is not fenced, and keeps its offset, whatever `at` is.
+            sqlx::query(
+                "UPDATE walle.consumer_offsets SET namespace = $4 \
+                 WHERE grp = $1 AND partition = $2 AND namespace IS NULL AND epoch <= $3",
+            )
+            .bind(&group.0)
+            .bind(logical)
+            .bind(epoch)
+            .bind(&self.ns.id)
+            .execute(&self.inner.read_pool)
+            .await
+            .map_err(backend)?;
+            if let Some(next) = self
+                .checked_row(group, lease, partition, logical, epoch)
+                .await?
+            {
+                return Ok(next);
+            }
+            // No row: `join`'s insert at `at`, if the stream still holds it. Both log starts are
+            // locked `FOR SHARE` first, so a trim either committed before and its start is the
+            // one compared, or waits for this statement and then counts the group. The head is
+            // the statement snapshot's; it only grows.
+            let checked: Option<(i64, i64, bool)> = sqlx::query_as(concat!(
+                "WITH ",
+                lock_stream_starts!(),
+                ", stream AS MATERIALIZED (SELECT ",
+                stream_start!("$7"),
+                " AS start, h.next_offset AS head \
+                  FROM s, n, walle.log_heads h WHERE h.partition = $6), \
+                 inserted AS ( \
+                     INSERT INTO walle.consumer_offsets \
+                         (grp, partition, next_offset, epoch, member, namespace) \
+                     SELECT $1, $2, $8, $3, $4, $5 FROM stream \
+                     WHERE stream.start <= $8 AND $8 <= stream.head \
+                     ON CONFLICT (grp, partition) DO NOTHING \
+                     RETURNING 1) \
+                 SELECT start, head, EXISTS (SELECT 1 FROM inserted) FROM stream"
+            ))
+            .bind(&group.0)
+            .bind(logical)
+            .bind(epoch)
+            .bind(&lease.member)
+            .bind(&self.ns.id)
+            .bind(physical)
+            .bind(self.shared_end_of(partition))
+            .bind(at_param)
+            .fetch_optional(&self.inner.read_pool)
+            .await
+            .map_err(backend)?;
+            match checked {
+                None => return Err(no_start(partition)),
+                Some((_, _, true)) => return Ok(at),
+                Some((start, _, _)) if at_param < start => {
+                    return Err(truncated(partition, at, start));
+                }
+                Some((_, head, _)) if at_param > head => {
+                    return Err(LogError::OffsetOutOfRange {
+                        partition,
+                        offset: at.0,
+                    });
+                }
+                // The group got a row between the two statements: it keeps that one.
+                Some(_) => {}
+            }
+        }
+    }
+
+    async fn claim_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Option<Offset>, LogError> {
+        let (logical, _) = self.partitions_of(partition)?;
+        let epoch = epoch_param(lease.epoch)?;
+        loop {
+            // `claim`'s update of an existing row, with no insert: it locks that row only.
+            let recorded: Option<i64> = sqlx::query_scalar(
+                "UPDATE walle.consumer_offsets SET epoch = $3, member = $4, namespace = $5 \
+                 WHERE grp = $1 AND partition = $2 AND epoch <= $3 \
+                   AND (namespace IS NULL OR namespace = $5) \
+                 RETURNING next_offset",
+            )
+            .bind(&group.0)
+            .bind(logical)
+            .bind(epoch)
+            .bind(&lease.member)
+            .bind(&self.ns.id)
+            .fetch_optional(&self.inner.read_pool)
+            .await
+            .map_err(backend)?;
+            if let Some(next) = recorded {
+                return Ok(Some(offset(next)));
+            }
+            // Refused, or no row. A row that passes the checks now appeared since: claim it.
+            if self
+                .checked_row(group, lease, partition, logical, epoch)
+                .await?
+                .is_none()
+            {
+                return Ok(None);
+            }
+        }
+    }
+
+    async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
+        let (logical, physical) = self.partitions_of(partition)?;
+        // One statement, so one snapshot: the stream's start, its batches (the shared
+        // partition's are left out when the stream starts past them) and its head. Times compare
+        // as whole microseconds, so no `at_us` is out of range. No index serves this: it scans
+        // the retained rows.
+        let first: Option<i64> = sqlx::query_scalar(concat!(
+            "WITH stream AS (SELECT ",
+            stream_start!("$3"),
+            " AS start FROM walle.log_starts s, walle.log_starts n \
+              WHERE s.partition = $1 AND n.partition = $2) \
+             SELECT COALESCE( \
+                 (SELECT min(b.start_offset) FROM walle.log_batches b \
+                  WHERE b.partition IN ($1, $2) AND b.start_offset >= stream.start \
+                    AND (extract(epoch FROM b.created_at) * 1000000)::int8 >= $4), \
+                 h.next_offset) \
+             FROM stream, walle.log_heads h WHERE h.partition = $2"
+        ))
+        .bind(logical)
+        .bind(physical)
+        .bind(self.shared_end_of(partition))
+        .bind(at_us)
+        .fetch_optional(&self.inner.read_pool)
+        .await
+        .map_err(backend)?;
+        first.map(offset).ok_or_else(|| no_start(partition))
     }
 
     async fn floor(

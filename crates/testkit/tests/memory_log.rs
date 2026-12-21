@@ -200,6 +200,42 @@ async fn run_trimmed() {
     c::run_trimmed(rooted).await;
 }
 
+#[tokio::test]
+async fn join_at_holds_from() {
+    c::join_at_holds_from(rooted).await;
+}
+
+#[tokio::test]
+async fn join_at_below_start_is_truncated_and_writes_nothing() {
+    c::join_at_below_start_is_truncated_and_writes_nothing(rooted).await;
+}
+
+#[tokio::test]
+async fn join_at_returns_an_existing_commit() {
+    c::join_at_returns_an_existing_commit(rooted).await;
+}
+
+#[tokio::test]
+async fn join_at_races_trim() {
+    c::join_at_races_trim(rooted).await;
+}
+
+#[tokio::test]
+async fn claim_existing_without_a_row_writes_nothing() {
+    c::claim_existing_without_a_row_writes_nothing(view).await;
+}
+
+#[tokio::test]
+async fn first_offset_at_finds_batch_by_append_time() {
+    c::first_offset_at_finds_batch_by_append_time(
+        rooted,
+        async |log: &MemoryLog, physical, start, at| {
+            log.test_set_append_time(physical, start, at).await
+        },
+    )
+    .await;
+}
+
 #[test]
 #[should_panic(expected = "at least one partition")]
 fn memory_log_rejects_zero_partitions() {

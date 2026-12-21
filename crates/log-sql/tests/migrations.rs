@@ -15,7 +15,7 @@ use walle_log_sql::{PgLog, PgLogPools};
 use walle_testkit::pg::PgContainer;
 
 const WAIT: Duration = Duration::from_secs(60);
-const KNOWN: usize = 20;
+const KNOWN: usize = 21;
 const FUTURE: i64 = 99_991_231_000_000;
 
 static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
@@ -616,4 +616,43 @@ async fn migration_0015_on_empty_log() {
             .unwrap();
     assert_eq!(starts, vec![(0, 0), (1, 0), (2, 0)]);
     drop(log);
+}
+
+/// 0021 reserves `~` for replay groups: a system DB whose consumer groups contain it is refused,
+/// naming them, and nothing of the migration is applied.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn migration_refuses_tilde_groups() {
+    let pg = PgContainer::start().await;
+    let url = fresh_db(&pg).await;
+    migrate_to(&url, 20).await;
+    exec(
+        &url,
+        "INSERT INTO walle.consumer_offsets (grp, partition, next_offset, epoch, member) \
+         VALUES ('a~b', 0, 0, 1, 'm'), ('a~b', 1, 0, 1, 'm'), ('plain', 0, 0, 1, 'm'), \
+                ('~', 0, 0, 1, 'm')",
+    )
+    .await;
+    let error = apply(&url, WAIT).await.unwrap_err().to_string();
+    assert!(
+        error.contains("\"a~b\", \"~\"") && error.contains("reserved for replays"),
+        "{error}"
+    );
+    assert!(!error.contains("plain"), "{error}");
+    let mut conn = PgConnection::connect(&url).await.expect("connect");
+    assert_eq!(applied_versions(&mut conn).await.last(), Some(&20));
+    let created: bool = sqlx::query_scalar(
+        "SELECT to_regclass('walle.replays') IS NOT NULL \
+             OR to_regclass('walle.replay_ids') IS NOT NULL",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .expect("query");
+    assert!(!created);
+    exec(
+        &url,
+        "DELETE FROM walle.consumer_offsets WHERE grp LIKE '%~%'",
+    )
+    .await;
+    assert!(apply(&url, WAIT).await.expect("apply").is_current());
 }

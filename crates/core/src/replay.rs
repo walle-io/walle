@@ -2,19 +2,30 @@
 //! consumer group, without touching live delivery.
 //!
 //! This module holds the types every layer shares: the id and group names, the stored spec and
-//! state, the mark a replayed [`Change`] carries, the failures and errors, and the [`KeyMatcher`]
-//! that applies a replay's `tables`/`keys` selection.
+//! state, the mark a replayed [`Change`] carries, the failures and errors, the [`KeyMatcher`]
+//! that applies a replay's `tables`/`keys` selection, and the [`ReplayStore`] that keeps replays.
+//!
+//! **State machine.** `Pending → Running → Completed | Failed`; `Pending | Running → Cancelled |
+//! Failed`. Completed, Cancelled and Failed are terminal: no call changes a replay that reached
+//! one, and it holds nothing.
+//!
+//! **Hold.** While a replay is not terminal, its [`replay_group`] has a consumer row in every
+//! partition of its ranges, so retention keeps what it still needs. The rows are written in the
+//! transaction that creates the replay and deleted in the one that ends it.
+//!
+//! **Time.** Every timestamp is `i64` unix microseconds, read by the store when the call is made.
 
 use std::collections::BTreeSet;
 use std::fmt;
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
-use crate::Change;
 use crate::log::{ConsumerGroup, LogError, Offset};
 use crate::retention::LimitKind;
 use crate::schema::TableSchema;
+use crate::{Change, SourceId};
 
 /// Identifier of one replay, `rp-<seq>`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -58,8 +69,13 @@ pub enum Selection {
     Offsets,
 }
 
-/// What a replay was asked to do, with its ranges resolved.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// The member the consumer rows of a new replay's hold record, at epoch 0, until a runner claims
+/// them.
+pub const HOLD_MEMBER: &str = "create";
+
+/// What a replay was asked to do, with its ranges resolved. Its `Debug` leaves out the `keys`
+/// (row data).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplaySpec {
     pub pipeline: String,
     /// The target (sink) within the pipeline; `None` is the pipeline's only or default target.
@@ -74,6 +90,103 @@ pub struct ReplaySpec {
     pub rate: Option<u32>,
     /// Clamp a trimmed `from` to the log start instead of failing.
     pub from_log_start: bool,
+}
+
+/// Row data in a `Debug` output: only how many there are.
+struct Redacted(usize);
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} redacted>", self.0)
+    }
+}
+
+impl fmt::Debug for ReplaySpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReplaySpec")
+            .field("pipeline", &self.pipeline)
+            .field("target", &self.target)
+            .field("selection", &self.selection)
+            .field("ranges", &self.ranges)
+            .field("tables", &self.tables)
+            .field("keys", &Redacted(self.keys.len()))
+            .field("rate", &self.rate)
+            .field("from_log_start", &self.from_log_start)
+            .finish()
+    }
+}
+
+impl ReplaySpec {
+    /// What a store checks before it reads the log: at least one range
+    /// ([`ReplayError::Empty`]), one range per partition with `from <= to`
+    /// ([`ReplayError::BadRange`]), and the shape of `tables`/`keys` ([`KeyMatcher::new`]).
+    pub fn validate(&self) -> Result<(), ReplayError> {
+        KeyMatcher::new(&self.tables, &self.keys)?;
+        if self.ranges.is_empty() {
+            return Err(ReplayError::Empty {
+                oldest_append_us: None,
+            });
+        }
+        let mut seen = BTreeSet::new();
+        for range in &self.ranges {
+            if !seen.insert(range.partition) || range.from > range.to {
+                return Err(ReplayError::BadRange {
+                    partition: range.partition,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The ranges to hold, given each partition's stream `(start, end)`, which the store reads
+    /// while no trim can move the starts. A `to` above the end is [`ReplayError::BadRange`]: a
+    /// replay never chases live data. A `from` below the start is
+    /// [`ReplayError::RangeTrimmed`], naming every such range; with `from_log_start` it is raised
+    /// to the start instead, a range trimmed whole is dropped, and nothing left is
+    /// [`ReplayError::Empty`]. The ranges returned have no cursor.
+    pub fn place(
+        &self,
+        bounds: impl Fn(u32) -> Result<(Offset, Offset), ReplayError>,
+    ) -> Result<Vec<ReplayRange>, ReplayError> {
+        let mut placed = Vec::with_capacity(self.ranges.len());
+        let mut trimmed = Vec::new();
+        for range in &self.ranges {
+            let (start, end) = bounds(range.partition)?;
+            if range.to > end {
+                return Err(ReplayError::BadRange {
+                    partition: range.partition,
+                });
+            }
+            let mut from = range.from;
+            if from < start {
+                if !self.from_log_start {
+                    trimmed.push((range.partition, from, start));
+                    continue;
+                }
+                if range.to <= start {
+                    continue;
+                }
+                from = start;
+            }
+            placed.push(ReplayRange {
+                partition: range.partition,
+                from,
+                to: range.to,
+                cursor: None,
+            });
+        }
+        if !trimmed.is_empty() {
+            return Err(ReplayError::RangeTrimmed {
+                partitions: trimmed,
+            });
+        }
+        if placed.is_empty() {
+            return Err(ReplayError::Empty {
+                oldest_append_us: None,
+            });
+        }
+        Ok(placed)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -99,6 +212,18 @@ impl ReplayState {
             Self::Completed => "completed",
             Self::Cancelled => "cancelled",
             Self::Failed => "failed",
+        }
+    }
+
+    /// The inverse of [`ReplayState::as_str`].
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "pending" => Some(Self::Pending),
+            "running" => Some(Self::Running),
+            "completed" => Some(Self::Completed),
+            "cancelled" => Some(Self::Cancelled),
+            "failed" => Some(Self::Failed),
+            _ => None,
         }
     }
 }
@@ -144,6 +269,157 @@ pub enum ReplayFailure {
     Fatal(String),
 }
 
+/// What a store records for [`ReplayFailure::HoldExceeded`], before the limit's name.
+const HOLD_EXCEEDED: &str = "replay_hold_exceeded: ";
+
+impl ReplayFailure {
+    /// The stored `(error, error_partition, error_offset)`.
+    pub fn to_columns(&self) -> (String, Option<u32>, Option<Offset>) {
+        match self {
+            Self::Rejected {
+                partition,
+                offset,
+                reason,
+            } => (reason.clone(), Some(*partition), Some(*offset)),
+            Self::HoldExceeded { limit } => {
+                (format!("{HOLD_EXCEEDED}{}", limit.as_str()), None, None)
+            }
+            Self::Fatal(error) => (error.clone(), None, None),
+        }
+    }
+
+    /// The inverse of [`ReplayFailure::to_columns`].
+    pub fn from_columns(error: String, partition: Option<u32>, offset: Option<Offset>) -> Self {
+        if let (Some(partition), Some(offset)) = (partition, offset) {
+            return Self::Rejected {
+                partition,
+                offset,
+                reason: error,
+            };
+        }
+        match error.strip_prefix(HOLD_EXCEEDED).and_then(LimitKind::parse) {
+            Some(limit) => Self::HoldExceeded { limit },
+            None => Self::Fatal(error),
+        }
+    }
+}
+
+/// A replay as its store records it. Its `Debug` leaves out the `keys` (row data).
+#[derive(Clone, PartialEq)]
+pub struct Replay {
+    /// `rp-<n>`, with `n` increasing per store.
+    pub id: ReplayId,
+    pub pipeline: String,
+    pub target: Option<String>,
+    /// The log namespace it reads: the pipeline's source.
+    pub namespace: SourceId,
+    pub selection: Selection,
+    /// `cursor` is the group's committed offset when the replay ended; `None` until then (a
+    /// replay that has not ended has it in its group's consumer rows).
+    pub ranges: Vec<ReplayRange>,
+    pub tables: Vec<String>,
+    /// Row data: never log it.
+    pub keys: Vec<Map<String, Json>>,
+    pub rate: Option<u32>,
+    pub state: ReplayState,
+    /// The highest runner epoch recorded; 0 until one claims the replay.
+    pub epoch: u64,
+    pub counters: ReplayCounters,
+    /// Why it failed.
+    pub failure: Option<ReplayFailure>,
+    pub created_by: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+impl fmt::Debug for Replay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Replay")
+            .field("id", &self.id)
+            .field("pipeline", &self.pipeline)
+            .field("target", &self.target)
+            .field("namespace", &self.namespace)
+            .field("selection", &self.selection)
+            .field("ranges", &self.ranges)
+            .field("tables", &self.tables)
+            .field("keys", &Redacted(self.keys.len()))
+            .field("rate", &self.rate)
+            .field("state", &self.state)
+            .field("epoch", &self.epoch)
+            .field("counters", &self.counters)
+            .field("failure", &self.failure)
+            .field("created_by", &self.created_by)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .field("finished_at", &self.finished_at)
+            .finish()
+    }
+}
+
+impl Replay {
+    /// The consumer group that holds and reads this replay's ranges.
+    pub fn group(&self) -> ConsumerGroup {
+        replay_group(&self.pipeline, &self.id)
+    }
+
+    /// For a store, holding the replay's row: whether it may still change, for a runner at
+    /// `epoch` (`None`: an unfenced caller). [`ReplayError::Finished`] in a terminal state, then
+    /// [`ReplayError::Fenced`] below the recorded epoch.
+    pub fn check_open(&self, epoch: Option<u64>) -> Result<(), ReplayError> {
+        if self.state.is_terminal() {
+            return Err(ReplayError::Finished(self.state));
+        }
+        match epoch {
+            Some(epoch) if epoch < self.epoch => Err(ReplayError::Fenced {
+                id: self.id.clone(),
+                epoch,
+                current: self.epoch,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// For a store, holding the replay's row: [`check_open`](Self::check_open), then
+    /// [`ReplayError::InvalidTransition`] unless the replay is Running (what its runner may
+    /// write progress to).
+    pub fn check_running(&self, epoch: u64) -> Result<(), ReplayError> {
+        self.check_open(Some(epoch))?;
+        match self.state {
+            ReplayState::Running => Ok(()),
+            _ => Err(self.invalid(ReplayState::Running)),
+        }
+    }
+
+    /// [`check_running`](Self::check_running) for a runner ending the replay in `to`, which must
+    /// be Completed or Failed.
+    pub fn check_finish(&self, epoch: u64, to: ReplayState) -> Result<(), ReplayError> {
+        self.check_open(Some(epoch))?;
+        match (self.state, to) {
+            (ReplayState::Running, ReplayState::Completed | ReplayState::Failed) => Ok(()),
+            _ => Err(self.invalid(to)),
+        }
+    }
+
+    fn invalid(&self, to: ReplayState) -> ReplayError {
+        ReplayError::InvalidTransition {
+            id: self.id.clone(),
+            from: self.state,
+            to,
+        }
+    }
+
+    /// Record the group's committed offsets as the cursors of its ranges. A range with no
+    /// committed offset keeps the cursor it has.
+    pub fn set_cursors(&mut self, committed: &[(u32, Offset)]) {
+        for range in &mut self.ranges {
+            if let Some((_, at)) = committed.iter().find(|(p, _)| *p == range.partition) {
+                range.cursor = Some(*at);
+            }
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ReplayError {
     /// A selected `from` is below the partition's log start: `(partition, from, log start)`.
@@ -164,15 +440,112 @@ pub enum ReplayError {
     UnknownTarget(String),
     #[error("replay already {0}")]
     Finished(ReplayState),
+    #[error("replay {0} not found")]
+    NotFound(ReplayId),
+    #[error("replay {id} cannot go from {from} to {to}")]
+    InvalidTransition {
+        id: ReplayId,
+        from: ReplayState,
+        to: ReplayState,
+    },
+    /// A runner's write was refused: a runner with a newer epoch claimed the replay. Nothing was
+    /// changed.
+    #[error("replay {id}: epoch {epoch} is fenced by epoch {current}")]
+    Fenced {
+        id: ReplayId,
+        epoch: u64,
+        current: u64,
+    },
     #[error(transparent)]
     Log(#[from] LogError),
+    #[error("replay store: {0}")]
+    Backend(Box<dyn std::error::Error + Send + Sync>),
 }
 
-/// A replay's `tables`/`keys` selection.
-#[derive(Debug, Clone, PartialEq)]
+/// The durable record of replays (module docs), in the log's own database, so a replay and its
+/// hold on the log change together.
+///
+/// The runner's calls ([`claim_running`](Self::claim_running), [`progress`](Self::progress),
+/// [`finish`](Self::finish)) are fenced like a consumer's commits: an epoch below the recorded
+/// one is [`ReplayError::Fenced`], and `claim_running` and `progress` record any other. Every call
+/// on an unknown id is
+/// [`ReplayError::NotFound`], every change to a replay in a terminal state
+/// [`ReplayError::Finished`]; a refused call changes nothing.
+#[async_trait]
+pub trait ReplayStore: Send + Sync {
+    /// Create a Pending replay with the next id (`rp-<n>`) that reads `namespace` (the pipeline's
+    /// source, which must have a log namespace) and hold its ranges, in one transaction: a
+    /// consumer row of its [`replay_group`] at each `from`, at epoch 0 by [`HOLD_MEMBER`],
+    /// recording the namespace as a join through its view does.
+    ///
+    /// The ranges are checked by [`ReplaySpec::validate`] and [`ReplaySpec::place`] against the
+    /// log starts, read under locks a trim conflicts with: a racing trim either moved a start
+    /// first, and is seen here, or waits and then keeps what the replay holds. On any error
+    /// ([`ReplayError::RangeTrimmed`] listing every trimmed range,
+    /// [`ReplayError::NoSuchPartition`], ...) nothing is created and nothing held.
+    async fn create(
+        &self,
+        namespace: &SourceId,
+        spec: ReplaySpec,
+        created_by: Option<&str>,
+    ) -> Result<Replay, ReplayError>;
+
+    async fn get(&self, id: &ReplayId) -> Result<Option<Replay>, ReplayError>;
+
+    /// Replays of `pipeline` (every pipeline when `None`) in one of `states` (any state when
+    /// empty), in id order.
+    async fn list(
+        &self,
+        pipeline: Option<&str>,
+        states: &[ReplayState],
+    ) -> Result<Vec<Replay>, ReplayError>;
+
+    /// Pending → Running by a runner at `epoch`, which fences every older one; a Running replay
+    /// stays Running (its new runner takes over).
+    async fn claim_running(&self, id: &ReplayId, epoch: u64) -> Result<Replay, ReplayError>;
+
+    /// Only while Running: add `delta` to the counters.
+    async fn progress(
+        &self,
+        id: &ReplayId,
+        epoch: u64,
+        delta: ReplayCounters,
+    ) -> Result<(), ReplayError>;
+
+    /// Running → `state` (Completed or Failed), recording `failure`. Ends the hold: in the same
+    /// transaction the group's committed offsets become the ranges' cursors and its consumer rows
+    /// are deleted.
+    async fn finish(
+        &self,
+        id: &ReplayId,
+        epoch: u64,
+        state: ReplayState,
+        failure: Option<ReplayFailure>,
+    ) -> Result<Replay, ReplayError>;
+
+    /// Pending | Running → Failed by a caller that is not the runner (the janitor), so unfenced.
+    /// Ends the hold as [`finish`](Self::finish) does.
+    async fn fail(&self, id: &ReplayId, failure: ReplayFailure) -> Result<Replay, ReplayError>;
+
+    /// Pending | Running → Cancelled, unfenced. Ends the hold as [`finish`](Self::finish) does.
+    /// Returns the state the replay is now in (Cancelled).
+    async fn cancel(&self, id: &ReplayId) -> Result<ReplayState, ReplayError>;
+}
+
+/// A replay's `tables`/`keys` selection. Its `Debug` leaves out the `keys` (row data).
+#[derive(Clone, PartialEq)]
 pub struct KeyMatcher {
     tables: Vec<String>,
     keys: Vec<Map<String, Json>>,
+}
+
+impl fmt::Debug for KeyMatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyMatcher")
+            .field("tables", &self.tables)
+            .field("keys", &Redacted(self.keys.len()))
+            .finish()
+    }
 }
 
 impl KeyMatcher {
@@ -448,5 +821,178 @@ mod tests {
             serde_json::to_string(&ReplayState::Running).unwrap(),
             "\"running\""
         );
+    }
+
+    fn spec(ranges: &[(u32, u64, u64)], from_log_start: bool) -> ReplaySpec {
+        ReplaySpec {
+            pipeline: "orders".into(),
+            target: None,
+            selection: Selection::Offsets,
+            ranges: ranges
+                .iter()
+                .map(|&(partition, from, to)| ReplayRange {
+                    partition,
+                    from: Offset(from),
+                    to: Offset(to),
+                    cursor: None,
+                })
+                .collect(),
+            tables: tables(&["public.orders"]),
+            keys: vec![obj(json!({"id": "secret-key"}))],
+            rate: None,
+            from_log_start,
+        }
+    }
+
+    fn replay() -> Replay {
+        let spec = spec(&[(0, 1, 5), (1, 2, 6)], false);
+        Replay {
+            id: ReplayId("rp-1".into()),
+            pipeline: spec.pipeline,
+            target: None,
+            namespace: SourceId::from("pg"),
+            selection: spec.selection,
+            ranges: spec.ranges,
+            tables: spec.tables,
+            keys: spec.keys,
+            rate: None,
+            state: ReplayState::Running,
+            epoch: 5,
+            counters: ReplayCounters::default(),
+            failure: None,
+            created_by: None,
+            created_at: 0,
+            updated_at: 0,
+            finished_at: None,
+        }
+    }
+
+    /// `keys` are row data: no `Debug` output, which a log line or a panic may print, has them.
+    #[test]
+    fn debug_output_leaves_out_the_keys() {
+        let spec = spec(&[(0, 0, 1)], false);
+        let matcher = KeyMatcher::new(&spec.tables, &spec.keys).unwrap();
+        for text in [
+            format!("{spec:?}"),
+            format!("{:?}", replay()),
+            format!("{matcher:?}"),
+        ] {
+            assert!(!text.contains("secret-key"), "{text}");
+            assert!(text.contains("keys: <1 redacted>"), "{text}");
+        }
+    }
+
+    #[test]
+    fn validate_refuses_bad_shapes() {
+        spec(&[(0, 0, 1), (1, 3, 3)], false).validate().unwrap();
+        assert!(matches!(
+            spec(&[], false).validate(),
+            Err(ReplayError::Empty { .. })
+        ));
+        assert!(matches!(
+            spec(&[(0, 2, 1)], false).validate(),
+            Err(ReplayError::BadRange { partition: 0 })
+        ));
+        assert!(matches!(
+            spec(&[(3, 0, 1), (3, 1, 2)], false).validate(),
+            Err(ReplayError::BadRange { partition: 3 })
+        ));
+        let mut keys_without_a_table = spec(&[(0, 0, 1)], false);
+        keys_without_a_table.tables.clear();
+        assert!(matches!(
+            keys_without_a_table.validate(),
+            Err(ReplayError::KeyColumns(_))
+        ));
+    }
+
+    #[test]
+    fn place_lists_every_trimmed_range_or_clamps() {
+        let bounds = |_: u32| Ok((Offset(4), Offset(10)));
+        let ranges = [(0, 0, 6), (1, 4, 10), (2, 3, 4)];
+        match spec(&ranges, false).place(bounds) {
+            Err(ReplayError::RangeTrimmed { partitions }) => assert_eq!(
+                partitions,
+                [(0, Offset(0), Offset(4)), (2, Offset(3), Offset(4))]
+            ),
+            other => panic!("expected RangeTrimmed, got {other:?}"),
+        }
+        let placed = spec(&ranges, true).place(bounds).unwrap();
+        let got: Vec<_> = placed
+            .iter()
+            .map(|r| (r.partition, r.from.0, r.to.0))
+            .collect();
+        assert_eq!(got, [(0, 4, 6), (1, 4, 10)]);
+        assert!(matches!(
+            spec(&[(2, 3, 4)], true).place(bounds),
+            Err(ReplayError::Empty { .. })
+        ));
+        assert!(matches!(
+            spec(&[(1, 4, 11)], true).place(bounds),
+            Err(ReplayError::BadRange { partition: 1 })
+        ));
+    }
+
+    #[test]
+    fn checks_name_the_reason_in_order() {
+        let mut r = replay();
+        r.check_finish(5, ReplayState::Completed).unwrap();
+        r.check_running(6).unwrap();
+        r.check_open(None).unwrap();
+        assert!(matches!(
+            r.check_open(Some(4)),
+            Err(ReplayError::Fenced {
+                epoch: 4,
+                current: 5,
+                ..
+            })
+        ));
+        for to in [
+            ReplayState::Pending,
+            ReplayState::Running,
+            ReplayState::Cancelled,
+        ] {
+            assert!(matches!(
+                r.check_finish(5, to),
+                Err(ReplayError::InvalidTransition { .. })
+            ));
+        }
+        r.state = ReplayState::Pending;
+        r.check_open(Some(5)).unwrap();
+        assert!(matches!(
+            r.check_running(5),
+            Err(ReplayError::InvalidTransition {
+                from: ReplayState::Pending,
+                ..
+            })
+        ));
+        r.state = ReplayState::Failed;
+        assert!(matches!(
+            r.check_open(Some(4)),
+            Err(ReplayError::Finished(ReplayState::Failed))
+        ));
+    }
+
+    #[test]
+    fn failures_round_trip_through_their_columns() {
+        for failure in [
+            ReplayFailure::Rejected {
+                partition: 3,
+                offset: Offset(9),
+                reason: "too large".into(),
+            },
+            ReplayFailure::HoldExceeded {
+                limit: LimitKind::Bytes,
+            },
+            ReplayFailure::Fatal("boom".into()),
+        ] {
+            let (error, partition, offset) = failure.to_columns();
+            assert_eq!(
+                ReplayFailure::from_columns(error, partition, offset),
+                failure
+            );
+        }
+        for state in ["pending", "running", "completed", "cancelled", "failed"] {
+            assert_eq!(ReplayState::parse(state).unwrap().as_str(), state);
+        }
     }
 }

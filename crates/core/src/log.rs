@@ -380,6 +380,23 @@ pub trait LogStore: Send + Sync {
         partition: u32,
     ) -> Result<Offset, LogError>;
 
+    /// [`join`](Self::join), except that a group with no row starts at `at` instead of the log
+    /// start: `at` is committed for it (with `lease`) atomically with checking it against the
+    /// start, so retention cannot delete what the group holds from then on.
+    ///
+    /// Checked like `join`: unknown partition → `NoSuchPartition`, then on an existing row
+    /// `ConsumerFenced` and `NamespaceMismatch`; otherwise a group that has a row keeps it and
+    /// its offset is returned, whatever `at` is. Without a row, `at` below the log start →
+    /// `Truncated` (`offset: at`, and the start), `at` above `end(partition)` →
+    /// `OffsetOutOfRange`; nothing is written in either case.
+    async fn join_at(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        at: Offset,
+    ) -> Result<Offset, LogError>;
+
     /// [`join`](Self::join), and additionally record `lease.epoch` and `lease.member` for
     /// `(group, partition)` when the epoch is not lower than the stored one, also for a group that
     /// has committed (its committed offset is unchanged). A new owner of a partition claims it
@@ -397,6 +414,23 @@ pub trait LogStore: Send + Sync {
         lease: &ConsumerLease,
         partition: u32,
     ) -> Result<Offset, LogError>;
+
+    /// [`claim`](Self::claim) of a row that exists, with the same checks: records the lease and
+    /// returns the committed offset. `None`, writing nothing, when `group` has no row in
+    /// `partition` (where `claim` would start it at the log start).
+    async fn claim_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Option<Offset>, LogError>;
+
+    /// The start of the first retained batch of `partition` (in offset order) appended at or
+    /// after `at_us` (unix microseconds, the log's clock); [`end`](Self::end) when there is none.
+    /// Batches can carry append times slightly out of offset order (concurrent appends), so a
+    /// batch after the returned offset may be older than `at_us`. Only what a reader of the
+    /// stream can reach from its start counts. Scans the partition's batches.
+    async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError>;
 
     /// The identity of this log, and whether `group`'s unidentified sink positions are its own.
     ///

@@ -1585,7 +1585,7 @@
           "type": "array"
         },
         "id": {
-          "description": "Unique; also names the pipeline's consumer group of the log. Sent in the `walle-pipeline`\nheader of every delivery, so it must not be empty or contain control characters (CR, LF,\ntab, NUL, DEL); letters of any script and spaces are fine.",
+          "description": "Unique; also names the pipeline's consumer group of the log. Sent in the `walle-pipeline`\nheader of every delivery, so it must not be empty or contain control characters (CR, LF,\ntab, NUL, DEL); letters of any script and spaces are fine. `~` is reserved for replays.",
           "type": "string"
         },
         "initial_snapshot": {

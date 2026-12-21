@@ -106,6 +106,44 @@ async fn commit_adopts_an_unadopted_row() {
     .await;
 }
 
+/// Set the append time of the batch of physical partition `physical` starting at `start`.
+async fn set_append_time(log: &PgLog, physical: u32, start: Offset, at: i64) {
+    let set = sqlx::query(
+        "UPDATE walle.log_batches \
+         SET created_at = 'epoch'::timestamptz + $3 * interval '1 microsecond' \
+         WHERE partition = $1 AND start_offset = $2",
+    )
+    .bind(physical as i32)
+    .bind(start.0 as i64)
+    .bind(at)
+    .execute(log.read_pool())
+    .await
+    .unwrap();
+    assert_eq!(set.rows_affected(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn join_at_spans_the_shared_end() {
+    let pg = PgContainer::start().await;
+    namespace_conformance::join_at_spans_the_shared_end(
+        async |n, entries| seeded(&pg, n, entries).await,
+        async |log: &PgLog, partition, to| trim_shared_unchecked(log, partition, to).await.unwrap(),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn first_offset_at_spans_the_shared_end() {
+    let pg = PgContainer::start().await;
+    namespace_conformance::first_offset_at_spans_the_shared_end(
+        async |n, entries| seeded(&pg, n, entries).await,
+        set_append_time,
+    )
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn join_skips_a_trimmed_gap_above_the_shared_end() {

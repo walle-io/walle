@@ -23,7 +23,7 @@
 //!   append commits.
 //! - *Replay dedupe.* The `writer_positions` row is read, the batch filtered against it, and the
 //!   row upserted in the append's transaction, so the dedupe state and the log always agree.
-//! - *Commits, joins and claims* read the consumer row and the head (or log starts) and decide in
+//! - *Commits, joins (at the log start or a given offset) and claims* read the consumer row and the head (or log starts) and decide in
 //!   Rust, in the order the trait documents, then write, in one transaction: nothing can change
 //!   in between, so there is no retry loop.
 //!

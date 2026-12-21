@@ -239,27 +239,14 @@ impl SqliteNamespace {
         stored.is_some_and(|stored| stored != self.ns.id)
     }
 
-    /// The first retained offset of logical partition `logical`'s stream: the shared start while
-    /// the shared partition holds entries and the namespace's partition starts at its end, else
-    /// the namespace's start. `None` when a `log_starts` row is missing.
+    /// [`stream_start`] of logical partition `logical`.
     async fn stream_start(
         &self,
         conn: &mut SqliteConnection,
         logical: i64,
         physical: i64,
     ) -> Result<Option<i64>, LogError> {
-        sqlx::query_scalar(
-            "SELECT CASE WHEN s.start_offset < ?3 AND n.start_offset = ?3 \
-                         THEN s.start_offset ELSE n.start_offset END \
-             FROM log_starts s, log_starts n \
-             WHERE s.partition = ?1 AND n.partition = ?2",
-        )
-        .bind(logical)
-        .bind(physical)
-        .bind(self.shared[logical as usize])
-        .fetch_optional(conn)
-        .await
-        .map_err(backend)
+        stream_start(conn, logical, physical, self.shared[logical as usize]).await
     }
 
     /// The consumer row of `(group, logical)`.
@@ -279,17 +266,31 @@ impl SqliteNamespace {
         .map_err(backend)
     }
 
-    /// `join` (`claim: false`) or `claim` in one write transaction: an existing row is checked
-    /// (fenced, then namespace), records this view's namespace if it has none, and with `claim`
-    /// the lease's epoch and member; a missing row is inserted at the stream start. Returns where
-    /// the group starts.
-    async fn join_or_claim(
+    /// [`enter`](Self::enter) for every `how` but `ClaimExisting`: the group has a row afterwards.
+    async fn start(
         &self,
         group: &ConsumerGroup,
         lease: &ConsumerLease,
         partition: u32,
-        claim: bool,
+        how: Enter,
     ) -> Result<Offset, LogError> {
+        self.enter(group, lease, partition, how)
+            .await?
+            .ok_or_else(|| LogError::Backend(format!("group {} was given no row", group.0).into()))
+    }
+
+    /// `join`, `join_at`, `claim` or `claim_existing` (`how`) in one write transaction: an
+    /// existing row is checked (fenced, then namespace), records this view's namespace if it has
+    /// none, and with a claim the lease's epoch and member; a missing row is inserted at the
+    /// stream start or the given offset. Returns where the group starts; `None` only from
+    /// `ClaimExisting` without a row.
+    async fn enter(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        how: Enter,
+    ) -> Result<Option<Offset>, LogError> {
         let (logical, physical) = self.partitions_of(partition)?;
         let epoch = epoch_param(lease.epoch)?;
         let mut tx = self
@@ -307,7 +308,7 @@ impl SqliteNamespace {
                 return Err(self.mismatch(group, partition, stored.unwrap_or_default()));
             }
             Some((next, _, stored)) => {
-                if claim {
+                if matches!(how, Enter::Claim | Enter::ClaimExisting) {
                     sqlx::query(
                         "UPDATE consumer_offsets SET epoch = ?3, member = ?4, namespace = ?5 \
                          WHERE grp = ?1 AND partition = ?2",
@@ -334,11 +335,32 @@ impl SqliteNamespace {
                 }
                 next
             }
+            None if how == Enter::ClaimExisting => return Ok(None),
             None => {
                 let Some(start) = self.stream_start(&mut tx, logical, physical).await? else {
                     return Err(LogError::Backend(
                         format!("partition {partition} has no log start").into(),
                     ));
+                };
+                let from = match how {
+                    Enter::JoinAt(at) => {
+                        let from = offset_param(at);
+                        if from < start {
+                            return Err(LogError::Truncated {
+                                partition,
+                                offset: at.0,
+                                start: start as u64,
+                            });
+                        }
+                        if from > head_in(&mut tx, physical).await? {
+                            return Err(LogError::OffsetOutOfRange {
+                                partition,
+                                offset: at.0,
+                            });
+                        }
+                        from
+                    }
+                    _ => start,
                 };
                 sqlx::query(
                     "INSERT INTO consumer_offsets \
@@ -347,19 +369,80 @@ impl SqliteNamespace {
                 )
                 .bind(&group.0)
                 .bind(logical)
-                .bind(start)
+                .bind(from)
                 .bind(epoch)
                 .bind(&lease.member)
                 .bind(&self.ns.id)
                 .execute(&mut *tx)
                 .await
                 .map_err(backend)?;
-                start
+                from
             }
         };
         tx.commit().await.map_err(backend)?;
-        Ok(offset(next))
+        Ok(Some(offset(next)))
     }
+}
+
+/// The start of a stream, given its two `log_starts` rows, `s` (the shared partition's) and `n`
+/// (the namespace's), and the shared end as `$e`: the shared start while the shared partition
+/// holds entries and the namespace's partition starts at its end, else the namespace's. The one
+/// definition every statement that needs a stream's start uses.
+macro_rules! stream_start {
+    ($e:literal) => {
+        concat!(
+            "CASE WHEN s.start_offset < ",
+            $e,
+            " AND n.start_offset = ",
+            $e,
+            " THEN s.start_offset ELSE n.start_offset END"
+        )
+    };
+}
+
+/// The first retained offset of the stream of logical partition `logical` with shared end
+/// `shared_end`, then the namespace's `physical` ([`stream_start!`]). `None` when a `log_starts`
+/// row is missing. In a write transaction no trim moves it until the transaction ends.
+pub(crate) async fn stream_start(
+    conn: &mut SqliteConnection,
+    logical: i64,
+    physical: i64,
+    shared_end: i64,
+) -> Result<Option<i64>, LogError> {
+    sqlx::query_scalar(concat!(
+        "SELECT ",
+        stream_start!("?3"),
+        " FROM log_starts s, log_starts n WHERE s.partition = ?1 AND n.partition = ?2"
+    ))
+    .bind(logical)
+    .bind(physical)
+    .bind(shared_end)
+    .fetch_optional(conn)
+    .await
+    .map_err(backend)
+}
+
+/// The head of physical partition `partition`, read on `conn`.
+pub(crate) async fn head_in(conn: &mut SqliteConnection, partition: i64) -> Result<i64, LogError> {
+    sqlx::query_scalar("SELECT next_offset FROM log_heads WHERE partition = ?1")
+        .bind(partition)
+        .fetch_optional(conn)
+        .await
+        .map_err(backend)?
+        .ok_or_else(|| no_head(partition))
+}
+
+/// How a group takes a partition ([`SqliteNamespace::enter`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Enter {
+    /// `join`: a missing row starts at the stream start.
+    Join,
+    /// `join_at`: a missing row starts here, if the stream holds it.
+    JoinAt(Offset),
+    /// `claim`: a join that records the lease on an existing row too.
+    Claim,
+    /// `claim_existing`: a claim that leaves a missing row missing.
+    ClaimExisting,
 }
 
 /// Read the writer's stored epoch in `tx` and record `epoch` when it is higher (or the writer has
@@ -749,12 +832,7 @@ impl LogStore for SqliteNamespace {
                 next: next.0,
             });
         }
-        let end: i64 = sqlx::query_scalar("SELECT next_offset FROM log_heads WHERE partition = ?1")
-            .bind(physical)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(backend)?
-            .ok_or_else(|| no_head(physical))?;
+        let end = head_in(&mut tx, physical).await?;
         if next_param > end {
             return Err(LogError::OffsetOutOfRange {
                 partition,
@@ -805,7 +883,17 @@ impl LogStore for SqliteNamespace {
         lease: &ConsumerLease,
         partition: u32,
     ) -> Result<Offset, LogError> {
-        self.join_or_claim(group, lease, partition, false).await
+        self.start(group, lease, partition, Enter::Join).await
+    }
+
+    async fn join_at(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        at: Offset,
+    ) -> Result<Offset, LogError> {
+        self.start(group, lease, partition, Enter::JoinAt(at)).await
     }
 
     async fn claim(
@@ -814,7 +902,46 @@ impl LogStore for SqliteNamespace {
         lease: &ConsumerLease,
         partition: u32,
     ) -> Result<Offset, LogError> {
-        self.join_or_claim(group, lease, partition, true).await
+        self.start(group, lease, partition, Enter::Claim).await
+    }
+
+    async fn claim_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Option<Offset>, LogError> {
+        self.enter(group, lease, partition, Enter::ClaimExisting)
+            .await
+    }
+
+    async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
+        let (logical, physical) = self.partitions_of(partition)?;
+        // One statement, so one snapshot: the stream's start, its batches (the shared
+        // partition's are left out when the stream starts past them) and its head. No index
+        // serves this: it scans the retained rows.
+        let first: Option<i64> = sqlx::query_scalar(concat!(
+            "SELECT coalesce( \
+                 (SELECT min(b.start_offset) FROM log_batches b \
+                  WHERE b.partition IN (?1, ?2) AND b.start_offset >= stream.start \
+                    AND b.created_at >= ?4), \
+                 h.next_offset) \
+             FROM (SELECT ",
+            stream_start!("?3"),
+            " AS start FROM log_starts s, log_starts n \
+              WHERE s.partition = ?1 AND n.partition = ?2) AS stream, log_heads h \
+             WHERE h.partition = ?2"
+        ))
+        .bind(logical)
+        .bind(physical)
+        .bind(self.shared_end_of(partition))
+        .bind(at_us)
+        .fetch_optional(self.inner.db.reader())
+        .await
+        .map_err(backend)?;
+        first.map(offset).ok_or_else(|| {
+            LogError::Backend(format!("partition {partition} has no log start").into())
+        })
     }
 
     async fn floor(

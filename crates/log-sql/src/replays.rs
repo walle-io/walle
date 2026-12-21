@@ -1,0 +1,456 @@
+//! `ReplayStore` on Postgres, in schema `walle` of walle's system DB (table `walle.replays`,
+//! sequence `walle.replay_ids`, migration `0021_replays.sql`), and the replays' holds on the log
+//! (rows of `walle.consumer_offsets`).
+//!
+//! Every call that changes something is one READ COMMITTED transaction. `create` locks the log
+//! starts its ranges need before it checks them, so a trim cannot delete what it holds. Every
+//! later change locks the replay's row first, checks it in Rust ([`Replay::check_open`] and the
+//! checks built on it) and updates it, so competing changes (a `cancel` against a `finish`) are
+//! serialised and exactly one wins. The ones that end a replay also take its group's limits lock,
+//! before the row, and delete the group's consumer rows. Their locks and order are in the module
+//! docs of `postgres.rs` ("Lock order").
+//!
+//! Timestamps are read from the process clock (unix microseconds), never from the database.
+
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use sqlx::postgres::{PgPool, PgRow};
+use sqlx::types::Json;
+use sqlx::{Connection, PgConnection, Postgres, Row, Transaction};
+use walle_core::SourceId;
+use walle_core::log::{LogError, Offset, SHARED_NAMESPACE};
+use walle_core::replay::{
+    HOLD_MEMBER, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplaySpec,
+    ReplayState, ReplayStore, replay_group,
+};
+
+use crate::namespace::stream_start;
+use crate::postgres::{BEGIN, LIMITS_LOCK_CLASS, epoch_param, migrate, offset, offset_param};
+
+/// The `replays` columns `replay_row` decodes.
+macro_rules! columns {
+    () => {
+        "id, pipeline, target, namespace, selection, ranges, tables, keys, rate, state, epoch, \
+         delivered, filtered, skipped, error, error_partition, error_offset, created_by, \
+         created_at, updated_at, finished_at"
+    };
+}
+
+/// Postgres-backed `ReplayStore`.
+pub struct PgReplays {
+    pool: PgPool,
+}
+
+impl PgReplays {
+    /// Use an existing pool on the log's system DB (e.g.
+    /// [`PgLog::read_pool`](crate::PgLog::read_pool)) and apply walle's migrations if they are
+    /// not applied yet. The pool's connections are left unchanged.
+    pub async fn from_pool(pool: PgPool) -> Result<PgReplays, ReplayError> {
+        // Migrating changes the connection's search_path, so it must not go back to the pool.
+        let mut conn = pool.acquire().await.map_err(backend)?.detach();
+        migrate(&mut conn, None).await.map_err(backend)?;
+        conn.close().await.map_err(backend)?;
+        Ok(PgReplays { pool })
+    }
+
+    async fn begin(&self) -> Result<Transaction<'static, Postgres>, ReplayError> {
+        self.pool.begin_with(BEGIN).await.map_err(backend)
+    }
+
+    /// End replay `id` in `to`, if `check` allows it from the state its (locked) row is in:
+    /// store the group's committed offsets as its cursors and delete the group's rows, in the
+    /// same transaction.
+    async fn end(
+        &self,
+        id: &ReplayId,
+        to: ReplayState,
+        failure: Option<ReplayFailure>,
+        check: impl FnOnce(&Replay) -> Result<(), ReplayError> + Send,
+    ) -> Result<Replay, ReplayError> {
+        let mut tx = self.begin().await?;
+        // The group's name, for its lock: a replay's pipeline never changes.
+        let pipeline: Option<String> =
+            sqlx::query_scalar("SELECT pipeline FROM walle.replays WHERE id = $1")
+                .bind(&id.0)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(backend)?;
+        let Some(pipeline) = pipeline else {
+            return Err(ReplayError::NotFound(id.clone()));
+        };
+        let group = replay_group(&pipeline, id);
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+            .bind(LIMITS_LOCK_CLASS)
+            .bind(&group.0)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        let mut replay = locked(&mut tx, id).await?;
+        check(&replay)?;
+        // The latest version of each row: a commit in flight is waited for and counted.
+        let committed: Vec<(i32, i64)> = sqlx::query_as(
+            "DELETE FROM walle.consumer_offsets WHERE grp = $1 RETURNING partition, next_offset",
+        )
+        .bind(&group.0)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let committed: Vec<(u32, Offset)> = committed
+            .into_iter()
+            .map(|(partition, next)| (partition as u32, offset(next)))
+            .collect();
+        replay.set_cursors(&committed);
+        let (error, error_partition, error_offset) = match &failure {
+            Some(failure) => {
+                let (error, partition, at) = failure.to_columns();
+                (Some(error), partition, at)
+            }
+            None => (None, None, None),
+        };
+        let row = sqlx::query(concat!(
+            "UPDATE walle.replays \
+             SET state = $2, ranges = $3, error = $4, error_partition = $5, error_offset = $6, \
+                 updated_at = $7, finished_at = $7 \
+             WHERE id = $1 RETURNING ",
+            columns!()
+        ))
+        .bind(&id.0)
+        .bind(to.as_str())
+        .bind(Json(&replay.ranges))
+        .bind(error)
+        .bind(error_partition.map(|p| p as i32))
+        .bind(error_offset.map(offset_param))
+        .bind(now())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let ended = replay_row(&row)?;
+        tx.commit().await.map_err(backend)?;
+        Ok(ended)
+    }
+}
+
+/// Replay `id`, its row locked until `tx` ends.
+async fn locked(tx: &mut PgConnection, id: &ReplayId) -> Result<Replay, ReplayError> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM walle.replays WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(&id.0)
+    .fetch_optional(tx)
+    .await
+    .map_err(backend)?;
+    row.as_ref()
+        .map(replay_row)
+        .transpose()?
+        .ok_or_else(|| ReplayError::NotFound(id.clone()))
+}
+
+/// Lock the log starts of `partitions` (logical) of `namespace`'s streams and read each stream's
+/// `(start, end)`: from here to the end of `tx` no trim moves them.
+async fn lock_streams(
+    tx: &mut PgConnection,
+    namespace: &SourceId,
+    partitions: &[u32],
+) -> Result<HashMap<u32, (Offset, Offset)>, ReplayError> {
+    let row: Option<(i32, i32)> = match namespace.0.as_str() {
+        // No source reads as the shared range.
+        SHARED_NAMESPACE => None,
+        id => {
+            sqlx::query_as("SELECT base, partitions FROM walle.log_namespaces WHERE namespace = $1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(backend)?
+        }
+    };
+    let Some((base, count)) = row else {
+        let missing = format!("the log has no namespace {:?}", namespace.0);
+        return Err(LogError::Backend(missing.into()).into());
+    };
+    let logical = partitions
+        .iter()
+        .map(|&p| match i32::try_from(p) {
+            Ok(p) if p < count => Ok(p),
+            _ => Err(ReplayError::NoSuchPartition(p)),
+        })
+        .collect::<Result<Vec<i32>, _>>()?;
+    // Every row in one ascending pass over physical partitions, the shared ones (below every
+    // namespace's) first: the locks are taken in the sort's order, and the sort key of a row
+    // never changes.
+    sqlx::query(
+        "SELECT partition FROM walle.log_starts \
+         WHERE partition = ANY($1) OR partition - $2 = ANY($1) \
+         ORDER BY partition FOR SHARE",
+    )
+    .bind(&logical)
+    .bind(base)
+    .execute(&mut *tx)
+    .await
+    .map_err(backend)?;
+    // A new statement, so a new snapshot: it sees what a trim waited for above committed.
+    let rows: Vec<(i32, i64, i64)> = sqlx::query_as(concat!(
+        "SELECT l.partition, ",
+        stream_start!("l.end_offset"),
+        ", h.next_offset \
+         FROM walle.log_legacy l \
+         JOIN walle.log_starts s ON s.partition = l.partition \
+         JOIN walle.log_starts n ON n.partition = $2 + l.partition \
+         JOIN walle.log_heads h ON h.partition = n.partition \
+         WHERE l.partition = ANY($1)"
+    ))
+    .bind(&logical)
+    .bind(base)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(backend)?;
+    Ok(rows
+        .into_iter()
+        .map(|(partition, start, end)| (partition as u32, (offset(start), offset(end))))
+        .collect())
+}
+
+fn backend(e: impl std::error::Error + Send + Sync + 'static) -> ReplayError {
+    ReplayError::Backend(Box::new(e))
+}
+
+fn corrupt(what: &str, value: &str) -> ReplayError {
+    ReplayError::Backend(format!("unknown {what} {value:?}").into())
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+}
+
+/// Counts beyond `i64::MAX` are beyond anything stored; clamping keeps them correct.
+fn clamp(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+fn replay_row(row: &PgRow) -> Result<Replay, ReplayError> {
+    // Counts and epochs are written from u64 clamped to i64::MAX, so they are >= 0.
+    let count = |name: &str| -> Result<u64, ReplayError> {
+        let n: i64 = row.try_get(name).map_err(backend)?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    };
+    let state: String = row.try_get("state").map_err(backend)?;
+    let rate: Option<i32> = row.try_get("rate").map_err(backend)?;
+    let error: Option<String> = row.try_get("error").map_err(backend)?;
+    let error_partition: Option<i32> = row.try_get("error_partition").map_err(backend)?;
+    let error_offset: Option<i64> = row.try_get("error_offset").map_err(backend)?;
+    Ok(Replay {
+        id: ReplayId(row.try_get("id").map_err(backend)?),
+        pipeline: row.try_get("pipeline").map_err(backend)?,
+        target: row.try_get("target").map_err(backend)?,
+        namespace: SourceId(row.try_get("namespace").map_err(backend)?),
+        selection: row.try_get::<Json<_>, _>("selection").map_err(backend)?.0,
+        ranges: row.try_get::<Json<_>, _>("ranges").map_err(backend)?.0,
+        tables: row.try_get("tables").map_err(backend)?,
+        keys: row.try_get::<Json<_>, _>("keys").map_err(backend)?.0,
+        rate: rate.map(|n| u32::try_from(n).unwrap_or(0)),
+        state: ReplayState::parse(&state).ok_or_else(|| corrupt("replay state", &state))?,
+        epoch: count("epoch")?,
+        counters: ReplayCounters {
+            delivered: count("delivered")?,
+            filtered: count("filtered")?,
+            skipped: count("skipped")?,
+        },
+        failure: error.map(|error| {
+            ReplayFailure::from_columns(
+                error,
+                error_partition.map(|p| p as u32),
+                error_offset.map(offset),
+            )
+        }),
+        created_by: row.try_get("created_by").map_err(backend)?,
+        created_at: row.try_get("created_at").map_err(backend)?,
+        updated_at: row.try_get("updated_at").map_err(backend)?,
+        finished_at: row.try_get("finished_at").map_err(backend)?,
+    })
+}
+
+#[async_trait]
+impl ReplayStore for PgReplays {
+    async fn create(
+        &self,
+        namespace: &SourceId,
+        spec: ReplaySpec,
+        created_by: Option<&str>,
+    ) -> Result<Replay, ReplayError> {
+        spec.validate()?;
+        let partitions: Vec<u32> = spec.ranges.iter().map(|r| r.partition).collect();
+        let mut tx = self.begin().await?;
+        let streams = lock_streams(&mut tx, namespace, &partitions).await?;
+        let ranges = spec.place(|partition| {
+            streams.get(&partition).copied().ok_or_else(|| {
+                LogError::Backend(format!("partition {partition} has no log start").into()).into()
+            })
+        })?;
+        let row = sqlx::query(concat!(
+            "WITH n AS (SELECT nextval('walle.replay_ids') AS n) \
+             INSERT INTO walle.replays \
+                 (seq, id, pipeline, target, namespace, selection, ranges, tables, keys, rate, \
+                  state, created_by, created_at, updated_at) \
+             SELECT n, 'rp-' || n, $1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $10, $10 FROM n \
+             RETURNING ",
+            columns!()
+        ))
+        .bind(&spec.pipeline)
+        .bind(&spec.target)
+        .bind(&namespace.0)
+        .bind(Json(&spec.selection))
+        .bind(Json(&ranges))
+        .bind(&spec.tables)
+        .bind(Json(&spec.keys))
+        .bind(spec.rate.map(|n| i32::try_from(n).unwrap_or(i32::MAX)))
+        .bind(created_by)
+        .bind(now())
+        .fetch_one(&mut *tx)
+        .await
+        // The database's error can quote the JSON it refused (in its detail and context), and
+        // `keys` are row data: keep its message only.
+        .map_err(|e| ReplayError::Backend(e.to_string().into()))?;
+        let created = replay_row(&row)?;
+        // The hold: new rows, as `join` writes them. The id is new, so a row that exists belongs
+        // to something else, and the insert fails.
+        let (at, from): (Vec<i32>, Vec<i64>) = ranges
+            .iter()
+            .map(|r| (r.partition as i32, offset_param(r.from)))
+            .unzip();
+        sqlx::query(
+            "INSERT INTO walle.consumer_offsets \
+                 (grp, partition, next_offset, epoch, member, namespace) \
+             SELECT $1, r.partition, r.at, 0, $4, $5 \
+             FROM unnest($2::int[], $3::int8[]) AS r (partition, at)",
+        )
+        .bind(created.group().0)
+        .bind(at)
+        .bind(from)
+        .bind(HOLD_MEMBER)
+        .bind(&namespace.0)
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        tx.commit().await.map_err(backend)?;
+        Ok(created)
+    }
+
+    async fn get(&self, id: &ReplayId) -> Result<Option<Replay>, ReplayError> {
+        sqlx::query(concat!(
+            "SELECT ",
+            columns!(),
+            " FROM walle.replays WHERE id = $1"
+        ))
+        .bind(&id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(backend)?
+        .as_ref()
+        .map(replay_row)
+        .transpose()
+    }
+
+    async fn list(
+        &self,
+        pipeline: Option<&str>,
+        states: &[ReplayState],
+    ) -> Result<Vec<Replay>, ReplayError> {
+        let states: Vec<&str> = states.iter().map(|s| s.as_str()).collect();
+        sqlx::query(concat!(
+            "SELECT ",
+            columns!(),
+            " FROM walle.replays \
+             WHERE ($1::text IS NULL OR pipeline = $1) \
+               AND (cardinality($2::text[]) = 0 OR state = ANY($2)) \
+             ORDER BY seq"
+        ))
+        .bind(pipeline)
+        .bind(states)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?
+        .iter()
+        .map(replay_row)
+        .collect()
+    }
+
+    async fn claim_running(&self, id: &ReplayId, epoch: u64) -> Result<Replay, ReplayError> {
+        let epoch_value = epoch_param(epoch)?;
+        let mut tx = self.begin().await?;
+        locked(&mut tx, id).await?.check_open(Some(epoch))?;
+        let row = sqlx::query(concat!(
+            "UPDATE walle.replays SET state = 'running', epoch = $2, updated_at = $3 \
+             WHERE id = $1 RETURNING ",
+            columns!()
+        ))
+        .bind(&id.0)
+        .bind(epoch_value)
+        .bind(now())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let claimed = replay_row(&row)?;
+        tx.commit().await.map_err(backend)?;
+        Ok(claimed)
+    }
+
+    async fn progress(
+        &self,
+        id: &ReplayId,
+        epoch: u64,
+        delta: ReplayCounters,
+    ) -> Result<(), ReplayError> {
+        let epoch_value = epoch_param(epoch)?;
+        let mut tx = self.begin().await?;
+        locked(&mut tx, id).await?.check_running(epoch)?;
+        sqlx::query(
+            "UPDATE walle.replays \
+             SET delivered = delivered + $3, filtered = filtered + $4, skipped = skipped + $5, \
+                 epoch = $2, updated_at = $6 \
+             WHERE id = $1",
+        )
+        .bind(&id.0)
+        .bind(epoch_value)
+        .bind(clamp(delta.delivered))
+        .bind(clamp(delta.filtered))
+        .bind(clamp(delta.skipped))
+        .bind(now())
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        tx.commit().await.map_err(backend)
+    }
+
+    async fn finish(
+        &self,
+        id: &ReplayId,
+        epoch: u64,
+        state: ReplayState,
+        failure: Option<ReplayFailure>,
+    ) -> Result<Replay, ReplayError> {
+        self.end(id, state, failure, |replay| {
+            replay.check_finish(epoch, state)
+        })
+        .await
+    }
+
+    async fn fail(&self, id: &ReplayId, failure: ReplayFailure) -> Result<Replay, ReplayError> {
+        self.end(id, ReplayState::Failed, Some(failure), |replay| {
+            replay.check_open(None)
+        })
+        .await
+    }
+
+    async fn cancel(&self, id: &ReplayId) -> Result<ReplayState, ReplayError> {
+        self.end(id, ReplayState::Cancelled, None, |replay| {
+            replay.check_open(None)
+        })
+        .await
+        .map(|replay| replay.state)
+    }
+}

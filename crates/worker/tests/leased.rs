@@ -965,6 +965,30 @@ impl LogStore for TaggedLog {
             .push((partition, lease.epoch, start.0));
         Ok(start)
     }
+
+    async fn join_at(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        at: Offset,
+    ) -> Result<Offset, LogError> {
+        self.inner.join_at(group, lease, partition, at).await
+    }
+
+    async fn claim_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Option<Offset>, LogError> {
+        self.inner.claim_existing(group, lease, partition).await
+    }
+
+    async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
+        self.inner.first_offset_at(partition, at_us).await
+    }
+
     async fn floor(
         &self,
         group: &ConsumerGroup,

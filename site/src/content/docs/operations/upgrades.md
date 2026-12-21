@@ -251,3 +251,16 @@ sink position, which redelivers.
 - **No downgrade across the migration.** As with any migration, an older walle refuses a system DB
   that this version migrated (see
   [Rollback](/walle/operations/migrations/#rollback)).
+
+## `~` reserved in pipeline ids (migrations 0021 and 0009)
+
+The Postgres migration `0021_replays` and the SQLite migration `0009_replays` add the `replays`
+table for change replay. They are additive. A replay reads the log as the consumer group
+`<pipeline>~<replay id>`, so a pipeline id may no longer contain `~`: the config is refused with
+``pipeline id "a~b": `~` is reserved for replays``.
+
+If the system DB still holds the offsets of a pipeline with `~` in its id, the migration stops,
+names the pipelines and changes nothing. With the previous version, let the pipeline catch up,
+rename it (a renamed pipeline is a new consumer group, which starts at the log start) or remove
+it, and forget the old group with
+[`walle log forget-group`](/walle/reference/cli/#walle-log-forget-group). Then upgrade.

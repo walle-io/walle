@@ -113,6 +113,27 @@
 //!   `log_starts`; owner-fenced writes (below) hold a `consumer_offsets` row shared and then
 //!   parking rows, never `log_starts`. Nothing holds a `consumer_offsets` row while it waits
 //!   for `log_starts`, so a claim waiting for either lock closes no cycle.
+//! - A *join at an offset* (`join_at`) is two autocommit statements. The first updates an
+//!   existing `consumer_offsets` row only. The second, for a group without one, takes a join's
+//!   locks in a join's order (a refused one writes no row). A *claim of an existing row*
+//!   (`claim_existing`) locks that row only.
+//! - A replay's *creation* (`replays.rs`) locks the `log_starts` rows of every stream it holds
+//!   (shared) in one statement, in ascending order of physical partition, which puts every
+//!   shared partition before every namespace's. Only then does it write: its `replays` row and
+//!   its group's `consumer_offsets` rows, all new under an id no other transaction has seen, so
+//!   it waits for nothing after its last `log_starts` lock. Why no cycle: joins, claims and
+//!   trims also take `log_starts` rows in ascending order (the shared partition's, then the
+//!   namespace's, at most one of each), so every transaction that waits for one of those rows
+//!   holds only lower ones, whichever queue it waits in. What a holder of one may wait for
+//!   besides (a join's or claim's `consumer_offsets` row, last) is held by nobody who waits for
+//!   a `log_starts` row; a trim's advisory lock is never waited for. Appends and commits take no
+//!   `log_starts` row, and no forget does.
+//! - A replay's *end* (finish, fail, cancel) takes its group's limits lock, then its `replays`
+//!   row, then deletes the group's `consumer_offsets` rows. The limits lock is a forget's first
+//!   lock too, so the two never delete one group's rows at once, in two orders. Whoever holds
+//!   the `replays` row otherwise (a runner's claim or progress) takes nothing else. A commit or
+//!   claim of the group holds one consumer row and waits for nothing. An end waits for
+//!   `log_starts` never, so it is in no cycle with creations or trims.
 //! - A *trim* of a physical partition takes, in this order, the partition's trim lock
 //!   (`TRIM_LOCK_CLASS`, a transaction try-lock keyed by the physical partition, which never
 //!   waits), for a namespace partition its shared partition's `log_starts` row (shared), its own
@@ -174,7 +195,10 @@
 //!   one that comes later waits for the join's insert to commit and then counts the new group
 //!   when it decides how far it may delete. So a trim racing a join never deletes the offset the
 //!   join chose. A *claim* runs the same insert (its `ON CONFLICT` updates the epoch, member and
-//!   namespace of an existing row, never its offset), so the same holds.
+//!   namespace of an existing row, never its offset), so the same holds. A `join_at` inserts at
+//!   a given offset instead, if it is at or above the start read under the same locks
+//!   (`Truncated` otherwise), and a replay's creation does that for several partitions in one
+//!   transaction, all or none: what they hold cannot be trimmed under them either.
 //! - *Namespaces (decision N6).* Trims take physical partitions; `usage` lists them with their
 //!   namespace and logical index. A trim of a shared partition is bounded by every group of its
 //!   logical partition (each of their streams holds it), a namespace's by its own groups and the
@@ -623,8 +647,8 @@ pub(crate) fn offset(value: i64) -> Offset {
     Offset(value as u64)
 }
 
-/// walle's embedded migrations (the log's, the parking store's, the schema registry's and the
-/// backfill store's).
+/// walle's embedded migrations (the log's, the parking store's, the schema registry's, the
+/// backfill store's and the replay store's, among others).
 pub(crate) fn migrator() -> Migrator {
     sqlx::migrate!("./migrations")
 }

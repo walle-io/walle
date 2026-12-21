@@ -1,6 +1,6 @@
 //! Shared test fixtures and conformance suites. Every `LogStore`, `LogNamespaces`, `LogRetention`,
-//! `ParkingStore`, `BackfillStore`, `AuditStore`, `InstanceRegistry`, `LeaseStore`, `ControlStore`,
-//! `SchemaRegistry` and `Sink` backend runs these.
+//! `ParkingStore`, `BackfillStore`, `ReplayStore`, `AuditStore`, `InstanceRegistry`, `LeaseStore`,
+//! `ControlStore`, `SchemaRegistry` and `Sink` backend runs these.
 
 pub mod audit_conformance;
 pub mod backfill_conformance;
@@ -32,6 +32,7 @@ mod memory_instances;
 mod memory_leases;
 mod memory_log;
 mod memory_parking;
+mod memory_replays;
 mod memory_schemas;
 mod memory_txn_sink;
 #[cfg(feature = "moto")]
@@ -54,6 +55,7 @@ pub mod ports;
 mod recording_sink;
 #[cfg(feature = "redis")]
 pub mod redis;
+pub mod replay_conformance;
 pub mod retention_conformance;
 pub mod schema_conformance;
 pub mod sink_conformance;
@@ -71,6 +73,7 @@ pub use memory_instances::MemoryInstances;
 pub use memory_leases::MemoryLeases;
 pub use memory_log::MemoryLog;
 pub use memory_parking::MemoryParking;
+pub use memory_replays::MemoryReplays;
 pub use memory_schemas::MemorySchemaRegistry;
 pub use memory_txn_sink::{MemoryTxnSink, TxnScript};
 pub use recording_sink::{RecordedDelivery, RecordingSink};

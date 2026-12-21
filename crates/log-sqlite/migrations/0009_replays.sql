@@ -1,0 +1,52 @@
+-- Change replay (`SqliteReplays`), ported from the Postgres migration 0021 of `walle-log-sql`.
+-- Times are unix microseconds written by walle; JSON documents and lists are TEXT.
+
+-- A replay reads the log under the consumer group `<pipeline>~<replay id>`, so from now on `~`
+-- separates the two and no pipeline id may contain it. A group that already does would be taken
+-- for a replay's: refuse, naming them. SQLite raises an error of its own only in a trigger, so
+-- one on a table made for it does; both are dropped again, and a refusal rolls the whole
+-- migration back.
+CREATE TABLE replays_guard (taken TEXT);
+CREATE TRIGGER replays_guard_raise BEFORE INSERT ON replays_guard WHEN NEW.taken IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'pipeline ids containing ~ have offsets in this system DB: '
+        || NEW.taken
+        || '; ~ is reserved for replays: with the previous walle version, rename or remove these '
+        || 'pipelines and forget their groups (walle log forget-group), then migrate');
+END;
+INSERT INTO replays_guard (taken)
+SELECT group_concat('"' || grp || '"', ', ' ORDER BY grp)
+FROM (SELECT DISTINCT grp FROM consumer_offsets WHERE grp LIKE '%~%');
+DROP TABLE replays_guard;
+
+-- One row per replay. `seq` is the numeric part of `id` ('rp-' || seq); AUTOINCREMENT, so an id is
+-- never handed out twice. `namespace` is the pipeline's source id; `selection` a JSON document,
+-- `ranges` a JSON array of {"partition", "from", "to", "cursor"} (the cursor is set when it ends),
+-- `tables` a JSON array of strings, `keys` a JSON array of key objects (row data).
+CREATE TABLE replays (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    pipeline TEXT NOT NULL,
+    target TEXT,
+    namespace TEXT NOT NULL,
+    selection TEXT NOT NULL,
+    ranges TEXT NOT NULL,
+    tables TEXT NOT NULL DEFAULT '[]',
+    keys TEXT NOT NULL DEFAULT '[]',
+    rate INTEGER,
+    state TEXT NOT NULL
+        CHECK (state IN ('pending', 'running', 'completed', 'cancelled', 'failed')),
+    epoch INTEGER NOT NULL DEFAULT 0,
+    delivered INTEGER NOT NULL DEFAULT 0,
+    filtered INTEGER NOT NULL DEFAULT 0,
+    skipped INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    error_partition INTEGER,
+    error_offset INTEGER,
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    finished_at INTEGER
+);
+
+CREATE INDEX replays_pipeline_state ON replays (pipeline, state);

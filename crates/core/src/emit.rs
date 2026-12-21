@@ -605,6 +605,29 @@ mod tests {
             unimplemented!()
         }
 
+        async fn join_at(
+            &self,
+            _: &ConsumerGroup,
+            _: &ConsumerLease,
+            _: u32,
+            _: Offset,
+        ) -> Result<Offset, LogError> {
+            unimplemented!()
+        }
+
+        async fn claim_existing(
+            &self,
+            _: &ConsumerGroup,
+            _: &ConsumerLease,
+            _: u32,
+        ) -> Result<Option<Offset>, LogError> {
+            unimplemented!()
+        }
+
+        async fn first_offset_at(&self, _: u32, _: i64) -> Result<Offset, LogError> {
+            unimplemented!()
+        }
+
         async fn floor(&self, _: &ConsumerGroup, _: u32) -> Result<Option<Floor>, LogError> {
             unimplemented!()
         }
