@@ -1,5 +1,7 @@
 # Plan 17 decisions: open questions and recommended answers
 
+**Revision 1 (owner answers, 2026-12-21).** Approved as recommended: R1 to R16, including R4 (reserve `~` in pipeline ids) and R14 (`governor`; any `about.toml` or `deny.toml` change it needs is asked first).
+
 These questions are for the owner, about [plan 17](2026-12-21-replay.md). The plan's tasks follow the recommended answers. Each entry says what a different answer would change and which tasks it touches. When execution starts, this file becomes the execution record (rulings and deferred minors), as for earlier plans.
 
 ## Facts the answers rest on
