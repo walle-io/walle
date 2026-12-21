@@ -163,6 +163,7 @@ fn insert(schema: &Arc<TableSchema>, note: Option<Value>) -> Change {
 fn change(op: Op, schema: &Arc<TableSchema>, note: Option<Value>) -> Change {
     let row = Row([vec![Value::Int(1)], note.into_iter().collect()].concat());
     Change {
+        replay: None,
         source_id: SourceId::from("pg"),
         namespace: schema.namespace.clone(),
         table: schema.table.clone(),

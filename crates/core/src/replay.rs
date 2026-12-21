@@ -209,7 +209,8 @@ impl KeyMatcher {
     /// Whether `change` is selected: its `namespace.table` is in `tables` (empty: any) and, with
     /// keys, its key columns (named by its schema, positionally without one) are exactly one key
     /// object's columns with equal values. Values compare as payload v1 renders them: a tagged
-    /// `{"t","v"}` value as its `v`, numbers by their JSON text.
+    /// `{"t","v"}` value as its `v`, numbers by their JSON text. A change with another number of
+    /// key values than key columns (a truncate has none) matches no key.
     pub fn matches(&self, change: &Change) -> bool {
         if !self.tables.is_empty() {
             let name = format!("{}.{}", change.namespace, change.table);
@@ -221,12 +222,21 @@ impl KeyMatcher {
             return true;
         }
         let names = key_column_names(change.schema.as_deref(), change.key.0.len());
-        let values: Vec<Json> = change
+        // A truncate has no key values and a short key row has fewer than its key columns:
+        // neither is any one key's change.
+        if change.key.0.len() != names.len() {
+            return false;
+        }
+        // A value that does not serialize matches nothing, not a `null` key.
+        let Ok(values) = change
             .key
             .0
             .iter()
-            .map(|v| plain(serde_json::to_value(v).unwrap_or(Json::Null)))
-            .collect();
+            .map(|v| serde_json::to_value(v).map(plain))
+            .collect::<Result<Vec<Json>, _>>()
+        else {
+            return false;
+        };
         self.keys.iter().any(|object| {
             object.len() == names.len()
                 && names
@@ -397,6 +407,34 @@ mod tests {
         bare.schema = None;
         let positional = KeyMatcher::new(&t, &[obj(json!({"1": 42}))]).unwrap();
         assert!(positional.matches(&bare));
+    }
+
+    #[test]
+    fn keys_filter_never_matches_a_truncate() {
+        let t = tables(&["public.orders"]);
+        let mut truncate = change(Value::Int(42), "orders");
+        truncate.op = Op::Truncate;
+        truncate.key = Row(Vec::new());
+        let keyed = KeyMatcher::new(&t, &[obj(json!({"id": 42}))]).unwrap();
+        assert!(!keyed.matches(&truncate));
+        assert!(KeyMatcher::new(&t, &[]).unwrap().matches(&truncate));
+    }
+
+    #[test]
+    fn keys_filter_never_matches_a_key_shorter_than_the_key_columns() {
+        let t = tables(&["public.orders"]);
+        // A composite key with fewer values than key columns matches nothing, not a prefix.
+        let mut short = change(Value::Int(42), "orders");
+        let mut schema = (**short.schema.as_ref().unwrap()).clone();
+        let mut line = schema.columns[0].clone();
+        line.name = "line".into();
+        line.key_ordinal = Some(2);
+        schema.columns.push(line);
+        short.schema = Some(Arc::new(schema));
+        let composite = KeyMatcher::new(&t, &[obj(json!({"id": 42, "line": 1}))]).unwrap();
+        assert!(!composite.matches(&short));
+        short.key = Row(vec![Value::Int(42), Value::Int(1)]);
+        assert!(composite.matches(&short));
     }
 
     #[test]

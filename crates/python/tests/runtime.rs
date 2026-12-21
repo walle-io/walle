@@ -96,6 +96,7 @@ fn change(op: Op, schema: &Arc<TableSchema>, row: Vec<Value>) -> Change {
         .map(|(_, v)| v.clone())
         .collect();
     Change {
+        replay: None,
         source_id: SourceId::from("pg"),
         namespace: "public".into(),
         table: "users".into(),

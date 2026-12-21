@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use proptest::prelude::*;
+use walle_core::replay::{ReplayId, ReplayMark};
 use walle_core::schema::{Column, TableSchema};
 use walle_core::{
     CallKind, Change, Op, Origin, Position, PythonStep, RouteField, RouteKind, Row, SourceId,
@@ -130,6 +131,7 @@ fn load_spec(functions: &[FunctionSpec]) -> LoadSpec {
 fn insert(note: &str) -> Change {
     let schema = orders();
     Change {
+        replay: None,
         source_id: SourceId::from("pg"),
         namespace: "public".into(),
         table: "orders".into(),
@@ -307,6 +309,7 @@ proptest! {
     ) {
         let row = Row([cells, specials()].concat());
         let change = Change {
+            replay: None,
             source_id: SourceId::from("pg"),
             namespace: "public".into(),
             table: "t".into(),
@@ -473,6 +476,43 @@ fn child_serves_calls() {
         .read_to_string(&mut stdout)
         .unwrap();
     assert!(stdout.contains("upper hello"), "{stdout:?}");
+}
+
+#[test]
+fn child_outputs_keep_the_replay_mark() {
+    let functions = [spec("orders", None)];
+    let mut change = insert("hello");
+    change.replay = Some(Arc::new(ReplayMark {
+        id: ReplayId("rp-7".into()),
+        epoch: 3,
+    }));
+
+    let mut worker = Worker::spawn();
+    worker.hello();
+    worker.load(load_spec(&functions));
+    worker.send(&ToChild::Schema(orders()));
+    let route_fields = [("topic", RouteKind::Text), ("headers", RouteKind::Map)]
+        .map(|(name, kind)| RouteField { name, kind });
+    worker.send(&ToChild::RouteFields(
+        route_fields.iter().map(WireRouteField::from).collect(),
+    ));
+    let FromChild::Outputs(outputs) = worker.ask(&ToChild::Call {
+        function: 0,
+        change: WireChange::of(&change),
+    }) else {
+        panic!("not Outputs");
+    };
+    let outputs = outputs.expect("the call succeeds");
+    assert!(!outputs.is_empty());
+    for out in outputs {
+        let got = out.into_output(&change).change;
+        assert_eq!(got.replay, change.replay);
+        let mut marked = change.clone();
+        marked.output_index = got.output_index;
+        assert_eq!(got.idempotency_key(), marked.idempotency_key());
+        assert_ne!(got.idempotency_key(), got.live_idempotency_key());
+    }
+    worker.close();
 }
 
 #[test]

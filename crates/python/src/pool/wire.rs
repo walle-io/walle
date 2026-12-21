@@ -15,8 +15,9 @@
 //! Fields `Change` does not serialize are carried beside it: [`WireChange::output_index`] and
 //! the schema as a `(namespace, table, version)` triple the child resolves from the
 //! [`ToChild::Schema`]s sent before. An output's change is its input's, so the parent restores
-//! the input's `route` and `enriched` ([`WireOut::into_output`]); its schema is the input's
-//! unless the function changed the columns, when [`WireOut::derived`] carries it.
+//! the input's `route`, `enriched` and `replay` mark ([`WireOut::into_output`]; the mark never
+//! crosses to the child); its schema is the input's unless the function changed the columns, when
+//! [`WireOut::derived`] carries it.
 //!
 //! Route fields: `RouteField::name` is `&'static str`, which cannot be deserialized from a frame
 //! buffer, so they travel as [`WireRouteField`]s (owned names). The child turns them back into
@@ -154,14 +155,15 @@ impl WireOut {
     }
 
     /// The output as the in-process step gives it, for a call on `input`: the schema (the
-    /// derived one, else `input`'s), `route` and `enriched` (`input`'s, since an output's change
-    /// is a copy of its input) and the output index restored.
+    /// derived one, else `input`'s), `route`, `enriched` and `replay` (`input`'s, since an
+    /// output's change is a copy of its input) and the output index restored.
     pub fn into_output(self, input: &Change) -> PythonOutput {
         PythonOutput {
             change: Change {
                 schema: self.derived.or_else(|| input.schema.clone()),
                 route: input.route.clone(),
                 enriched: input.enriched.clone(),
+                replay: input.replay.clone(),
                 output_index: self.output_index,
                 ..self.change
             },
