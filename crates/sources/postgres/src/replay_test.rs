@@ -299,6 +299,7 @@ async fn replay_after_poison_keeps_chunk_order() {
         .expect("the stream decoded t");
     let cells = [Cell::I32(id), Cell::I32(v)];
     let change = Change {
+        replay: None,
         output_index: 0,
         enriched: None,
         source_id: SourceId::from("src"),

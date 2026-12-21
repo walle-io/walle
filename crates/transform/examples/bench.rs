@@ -63,6 +63,7 @@ fn change() -> Change {
         last_position: Position::from_bytes(Bytes::from_static(b"\x01")),
     });
     Change {
+        replay: None,
         output_index: 0,
         enriched: None,
         source_id: SourceId::from("main"),

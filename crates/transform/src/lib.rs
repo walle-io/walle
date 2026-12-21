@@ -699,6 +699,7 @@ mod tests {
 
     fn change(ns: &str, table: &str, op: Op) -> Change {
         Change {
+            replay: None,
             output_index: 0,
             enriched: None,
             source_id: SourceId::from("src"),

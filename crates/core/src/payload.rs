@@ -38,6 +38,25 @@ pub const HEADER_TRACEPARENT: &str = "traceparent";
 /// 0). A fenced receiver orders by `(offset, output_index)` lexicographically, an absent header
 /// being 0.
 pub const HEADER_OUTPUT_INDEX: &str = "walle-output-index";
+/// The replay a delivery belongs to (`rp-<seq>`). Takes the place of [`HEADER_EPOCH`] in a replay
+/// delivery's fencing headers: a replay never carries `walle-epoch`.
+pub const HEADER_REPLAY_ID: &str = "walle-replay-id";
+/// The idempotency key (lowercase hex) the replayed change has in live delivery.
+pub const HEADER_REPLAY_OF: &str = "walle-replay-of";
+/// The epoch of the lease the replay was running under.
+pub const HEADER_REPLAY_EPOCH: &str = "walle-replay-epoch";
+
+/// The replay headers of `change` beyond the fencing headers: [`HEADER_REPLAY_EPOCH`] and
+/// [`HEADER_REPLAY_OF`] for a replayed change, none for a live one.
+pub fn replay_headers(change: &Change) -> Vec<(&'static str, String)> {
+    match &change.replay {
+        Some(mark) => vec![
+            (HEADER_REPLAY_EPOCH, mark.epoch.to_string()),
+            (HEADER_REPLAY_OF, hex(&change.live_idempotency_key())),
+        ],
+        None => Vec::new(),
+    }
+}
 
 /// Name of the column at zero-based `index` when no schema names it.
 pub fn positional_name(index: usize) -> String {
@@ -59,7 +78,8 @@ pub fn hex(bytes: &[u8]) -> String {
 /// `offset` is serialized (after `position`) only when present, so a change without one has the
 /// same bytes as before the field existed. Likewise `output_index` (after `offset`, or after
 /// `position` without one) only when the change's is above 0. `enriched` (right after `after`)
-/// only when the change has an enrichment map.
+/// only when the change has an enrichment map. `replay` (after `origin`) only on a replayed
+/// change.
 #[derive(Debug, Clone, Copy)]
 pub struct ChangeV1<'a> {
     pub change: &'a Change,
@@ -120,6 +140,13 @@ fn key_names(schema: Option<&TableSchema>) -> Vec<String> {
     keyed.into_iter().map(|(_, n)| n.to_owned()).collect()
 }
 
+#[derive(serde::Serialize)]
+struct ReplayField<'a> {
+    id: &'a str,
+    of: String,
+    epoch: u64,
+}
+
 impl Serialize for ChangeV1<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let c = self.change;
@@ -142,7 +169,8 @@ impl Serialize for ChangeV1<'_> {
         let mut map = s.serialize_map(Some(
             14 + usize::from(self.offset.is_some())
                 + usize::from(c.output_index > 0)
-                + usize::from(c.enriched.is_some()),
+                + usize::from(c.enriched.is_some())
+                + usize::from(c.replay.is_some()),
         ))?;
         map.serialize_entry("idempotency_key", &hex(&c.idempotency_key()))?;
         map.serialize_entry("source_id", &c.source_id)?;
@@ -184,6 +212,16 @@ impl Serialize for ChangeV1<'_> {
         }
         map.serialize_entry("txn", &c.txn)?;
         map.serialize_entry("origin", &c.origin)?;
+        if let Some(mark) = &c.replay {
+            map.serialize_entry(
+                "replay",
+                &ReplayField {
+                    id: &mark.id.0,
+                    of: hex(&c.live_idempotency_key()),
+                    epoch: mark.epoch,
+                },
+            )?;
+        }
         map.serialize_entry("message", &c.message)?;
         map.end()
     }
@@ -209,6 +247,7 @@ mod tests {
 
     fn update() -> Change {
         Change {
+            replay: None,
             output_index: 0,
             enriched: None,
             source_id: SourceId::from("main"),
@@ -266,6 +305,67 @@ mod tests {
             serde_json::to_value(&c.position).unwrap().as_str().unwrap(),
         );
         assert_eq!(serde_json::to_string(&ChangeV1::new(&c)).unwrap(), expected);
+    }
+
+    fn replayed(id: &str) -> Change {
+        let mut c = with_schema(update());
+        c.replay = Some(Arc::new(crate::replay::ReplayMark {
+            id: crate::replay::ReplayId(id.into()),
+            epoch: 3,
+        }));
+        c
+    }
+
+    #[test]
+    fn payload_v1_replay_field_after_origin() {
+        let c = replayed("rp-7");
+        let live = hex(&c.live_idempotency_key());
+        let json = serde_json::to_string(&ChangeV1::new(&c)).unwrap();
+        let expected_tail = format!(
+            r#""origin":{{"kind":"stream"}},"replay":{{"id":"rp-7","of":"{live}","epoch":3}},"message":null}}"#
+        );
+        assert!(json.ends_with(&expected_tail), "{json}");
+        assert!(
+            json.starts_with(&format!(
+                r#"{{"idempotency_key":"{}""#,
+                hex(&c.idempotency_key())
+            )),
+            "{json}"
+        );
+        assert_ne!(hex(&c.idempotency_key()), live);
+    }
+
+    #[test]
+    fn payload_v1_without_replay_is_byte_identical() {
+        let live = with_schema(update());
+        let json = serde_json::to_string(&ChangeV1::new(&live)).unwrap();
+        assert!(!json.contains("\"replay\""), "{json}");
+        let mut marked = live.clone();
+        marked.replay = replayed("rp-1").replay;
+        let with = serde_json::to_string(&ChangeV1::new(&marked)).unwrap();
+        // Apart from the key, the replay object and nothing else differs.
+        let stripped = with.replace(
+            &format!(
+                r#""replay":{{"id":"rp-1","of":"{}","epoch":3}},"#,
+                hex(&live.idempotency_key())
+            ),
+            "",
+        );
+        let strip_key = |s: &str| s.split_once(',').unwrap().1.to_owned();
+        assert_eq!(strip_key(&stripped), strip_key(&json));
+    }
+
+    #[test]
+    fn replay_headers_for_replay_and_live() {
+        let c = replayed("rp-7");
+        assert_eq!(
+            replay_headers(&c),
+            vec![
+                ("walle-replay-epoch", "3".to_owned()),
+                ("walle-replay-of", hex(&c.live_idempotency_key())),
+            ]
+        );
+        assert!(replay_headers(&update()).is_empty());
     }
 
     #[test]

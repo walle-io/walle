@@ -619,6 +619,7 @@ mod tests {
 
     fn change(lsn: u64, key: i64) -> Change {
         Change {
+            replay: None,
             output_index: 0,
             enriched: None,
             source_id: SourceId::from("src"),

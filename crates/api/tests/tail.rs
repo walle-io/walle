@@ -245,6 +245,7 @@ fn change(lsn: u64, table: &str, op: Op, id: i64, status: &str) -> Change {
         row.push(Value::Text(format!("secret-{id}")));
     }
     Change {
+        replay: None,
         output_index: 0,
         enriched: None,
         source_id: SourceId::from("main"),

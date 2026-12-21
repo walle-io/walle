@@ -141,6 +141,7 @@ impl<'a> Delivery<'a> {
             partition: self.partition,
             epoch: self.epoch,
             offset: self.offsets.get(index).copied(),
+            replay: None,
         }
     }
 }
@@ -154,16 +155,25 @@ pub struct Fencing<'a> {
     pub partition: u32,
     pub epoch: u64,
     pub offset: Option<u64>,
+    /// Set for a replay's delivery: `epoch` is then the replay's lease epoch, which must not
+    /// reach a receiver as `walle-epoch` (it is not comparable with the live epochs).
+    pub replay: Option<&'a crate::replay::ReplayMark>,
 }
 
 impl Fencing<'_> {
-    /// The fencing headers as `(name, value)`, in the order the sinks send them.
+    /// The fencing headers as `(name, value)`, in the order the sinks send them. The third is
+    /// `walle-epoch` for a live delivery and `walle-replay-id` for a replay's, which carries no
+    /// `walle-epoch`.
     pub fn headers(&self) -> [(&'static str, String); 3] {
-        use crate::payload::{HEADER_EPOCH, HEADER_PARTITION, HEADER_PIPELINE};
+        use crate::payload::{HEADER_EPOCH, HEADER_PARTITION, HEADER_PIPELINE, HEADER_REPLAY_ID};
+        let third = match self.replay {
+            Some(mark) => (HEADER_REPLAY_ID, mark.id.to_string()),
+            None => (HEADER_EPOCH, self.epoch.to_string()),
+        };
         [
             (HEADER_PIPELINE, self.pipeline.to_owned()),
             (HEADER_PARTITION, self.partition.to_string()),
-            (HEADER_EPOCH, self.epoch.to_string()),
+            third,
         ]
     }
 }
@@ -691,6 +701,7 @@ mod tests {
 
     fn sample_change(lsn: u64) -> Change {
         Change {
+            replay: None,
             output_index: 0,
             enriched: None,
             source_id: crate::SourceId::from("s"),
@@ -801,6 +812,31 @@ mod tests {
     }
 
     #[test]
+    fn replay_fencing_headers_omit_walle_epoch() {
+        let mark = crate::replay::ReplayMark {
+            id: crate::replay::ReplayId("rp-7".into()),
+            epoch: 5,
+        };
+        let f = Fencing {
+            pipeline: "hooks",
+            partition: 3,
+            epoch: 5,
+            offset: Some(1),
+            replay: Some(&mark),
+        };
+        let headers = f.headers();
+        assert_eq!(
+            headers,
+            [
+                ("walle-pipeline", "hooks".to_owned()),
+                ("walle-partition", "3".to_owned()),
+                ("walle-replay-id", "rp-7".to_owned()),
+            ]
+        );
+        assert!(headers.iter().all(|(name, _)| *name != "walle-epoch"));
+    }
+
+    #[test]
     fn fencing_of_a_change_and_its_headers() {
         let delivery = Delivery {
             pipeline: "hooks",
@@ -817,6 +853,7 @@ mod tests {
                 partition: 3,
                 epoch: 9,
                 offset: Some(41),
+                replay: None,
             }
         );
         assert_eq!(

@@ -127,6 +127,11 @@ pub struct Change {
     /// transform. Never stored in the log or in parked rows.
     #[serde(skip)]
     pub enriched: Option<Arc<crate::Enriched>>,
+    /// Set by a replay's worker on the changes it re-delivers; `None` for live delivery. Never
+    /// stored in the log or in parked rows. It makes the idempotency key a per-replay key and
+    /// adds the `replay` field to the payload.
+    #[serde(skip)]
+    pub replay: Option<Arc<crate::replay::ReplayMark>>,
 }
 
 impl Change {
@@ -135,7 +140,20 @@ impl Change {
     /// one position (multi-table truncate), and unambiguous for any field contents. A change with
     /// `output_index` above 0 also hashes it (as a 4-byte LE length-prefixed field after the
     /// position), so the outputs of one input change get distinct keys.
+    ///
+    /// A replayed change (`replay` set) hashes one more such field, the replay id's bytes, after
+    /// the position and the output index: a per-replay key, distinct from the live key.
     pub fn idempotency_key(&self) -> [u8; 16] {
+        self.key_with(self.replay.as_deref())
+    }
+
+    /// The key this change has in live delivery: [`Self::idempotency_key`] without the replay
+    /// field. Equal to it for a change that is not a replay.
+    pub fn live_idempotency_key(&self) -> [u8; 16] {
+        self.key_with(None)
+    }
+
+    fn key_with(&self, replay: Option<&crate::replay::ReplayMark>) -> [u8; 16] {
         let mut hasher = blake3::Hasher::new();
         for field in [
             self.source_id.0.as_bytes(),
@@ -153,6 +171,12 @@ impl Change {
             let index = self.output_index.to_le_bytes();
             hasher.update(&4u32.to_le_bytes());
             hasher.update(&index);
+        }
+        if let Some(mark) = replay {
+            let id = mark.id.0.as_bytes();
+            let len = u32::try_from(id.len()).expect("field longer than u32::MAX bytes");
+            hasher.update(&len.to_le_bytes());
+            hasher.update(id);
         }
         let mut out = [0u8; 16];
         out.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
@@ -175,6 +199,7 @@ mod tests {
 
     fn change(source: &str, position: Position) -> Change {
         Change {
+            replay: None,
             output_index: 0,
             enriched: None,
             source_id: SourceId::from(source),
@@ -304,6 +329,60 @@ mod tests {
         assert_ne!(keys[0], keys[1]);
         assert_ne!(keys[0], keys[2]);
         assert_ne!(keys[1], keys[2]);
+    }
+
+    fn hex16(key: [u8; 16]) -> String {
+        key.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn mark(id: &str) -> Option<Arc<crate::replay::ReplayMark>> {
+        Some(Arc::new(crate::replay::ReplayMark {
+            id: crate::replay::ReplayId(id.into()),
+            epoch: 3,
+        }))
+    }
+
+    #[test]
+    fn replay_key_differs_from_live_and_is_stable() {
+        let live = change("src1", Position::postgres(1, 0));
+        let mut a = live.clone();
+        a.replay = mark("rp-1");
+        assert_eq!(a.idempotency_key(), a.idempotency_key());
+        assert_ne!(a.idempotency_key(), live.idempotency_key());
+        assert_eq!(a.live_idempotency_key(), live.idempotency_key());
+        let mut b = live.clone();
+        b.replay = mark("rp-2");
+        assert_ne!(a.idempotency_key(), b.idempotency_key());
+        // A fanned output stays distinct from the first output within one replay.
+        let mut fanned = a.clone();
+        fanned.output_index = 1;
+        assert_ne!(fanned.idempotency_key(), a.idempotency_key());
+        assert_ne!(fanned.live_idempotency_key(), a.live_idempotency_key());
+    }
+
+    #[test]
+    fn live_key_unchanged_by_replay_field() {
+        let mut c = change("src1", Position::postgres(1, 0));
+        assert_eq!(
+            hex16(c.idempotency_key()),
+            "3be738d67db0037a66d822c3ef322f4e"
+        );
+        c.replay = mark("rp-9");
+        assert_eq!(
+            hex16(c.live_idempotency_key()),
+            "3be738d67db0037a66d822c3ef322f4e"
+        );
+    }
+
+    #[test]
+    fn replay_is_not_serialized() {
+        let plain = change("src1", Position::postgres(10, 2));
+        let mut replayed = plain.clone();
+        replayed.replay = mark("rp-1");
+        let json = serde_json::to_string(&replayed).unwrap();
+        assert_eq!(json, serde_json::to_string(&plain).unwrap());
+        let back: Change = serde_json::from_str(&json).unwrap();
+        assert!(back.replay.is_none());
     }
 
     #[test]

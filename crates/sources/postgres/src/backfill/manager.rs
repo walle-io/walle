@@ -2311,6 +2311,7 @@ impl RangeRun {
         rows.into_iter()
             .map(|cells| {
                 let change = Change {
+                    replay: None,
                     output_index: 0,
                     enriched: None,
                     source_id: self.ctx.parts.source_id.clone(),

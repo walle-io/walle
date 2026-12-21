@@ -165,6 +165,7 @@ mod tests {
 
     fn fencing() -> Fencing<'static> {
         Fencing {
+            replay: None,
             pipeline: "orders",
             partition: 3,
             epoch: 7,

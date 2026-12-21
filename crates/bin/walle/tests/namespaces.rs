@@ -547,6 +547,7 @@ const SEEDED_VERSIONS: i64 = 10;
 /// workers deliver it with positional column names.
 fn seeded(source: &str, lsn: u64, key: i64, v: i64) -> Change {
     Change {
+        replay: None,
         output_index: 0,
         enriched: None,
         source_id: SourceId::from(source),

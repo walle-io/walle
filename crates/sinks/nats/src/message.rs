@@ -341,6 +341,7 @@ mod tests {
 
         let opts = EncodeOptions {
             fencing: Some(Fencing {
+                replay: None,
                 pipeline: "hooks",
                 partition: 3,
                 epoch: 9,
@@ -364,6 +365,7 @@ mod tests {
         // A missing offset is omitted; the headers stay.
         let opts = EncodeOptions {
             fencing: Some(Fencing {
+                replay: None,
                 pipeline: "hooks",
                 partition: 3,
                 epoch: 9,
@@ -382,6 +384,7 @@ mod tests {
         let mut c = change("main", 1, 7);
         let opts = EncodeOptions {
             fencing: Some(Fencing {
+                replay: None,
                 pipeline: "hooks",
                 partition: 3,
                 epoch: 9,

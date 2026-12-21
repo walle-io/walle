@@ -132,6 +132,7 @@ fn put_value(buf: &mut BytesMut, value: &Value) {
 pub(crate) fn test_change(source: &str, lsn: u64, key: i64) -> Change {
     use crate::{Op, Origin, Position, Row, SourceId};
     Change {
+        replay: None,
         output_index: 0,
         enriched: None,
         source_id: SourceId::from(source),

@@ -203,6 +203,7 @@ mod tests {
         );
         // Fenced: the offset is in the payload.
         let fencing = Fencing {
+            replay: None,
             pipeline: "p",
             partition: 1,
             epoch: 2,
@@ -256,6 +257,7 @@ mod tests {
         // as Kafka does; an unfanned one adds nothing.
         let mut c = change("main", 1, 7);
         let fencing = Fencing {
+            replay: None,
             pipeline: "hooks",
             partition: 3,
             epoch: 9,
@@ -274,6 +276,7 @@ mod tests {
         // Fenced, then traceparent, then route fields.
         let c = routed(&[("fields", fields_route(&[("tenant", "acme")]))]);
         let fencing = Fencing {
+            replay: None,
             pipeline: "hooks",
             partition: 3,
             epoch: 9,

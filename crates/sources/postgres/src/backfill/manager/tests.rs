@@ -255,6 +255,7 @@ fn schema() -> ReplicatedTableSchema {
 
 fn stream_change(key: i64, xid: u32) -> Change {
     Change {
+        replay: None,
         output_index: 0,
         enriched: None,
         source_id: SourceId::from(SOURCE),

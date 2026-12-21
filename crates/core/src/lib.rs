@@ -20,6 +20,7 @@ pub mod payload;
 pub mod position;
 pub mod preflight;
 pub mod python;
+pub mod replay;
 pub mod retention;
 pub mod route;
 pub mod schema;

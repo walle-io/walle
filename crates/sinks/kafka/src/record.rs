@@ -507,6 +507,7 @@ mod tests {
         let c = change("main", 1, 7);
         let plain = encode(&t, &c, None, None).unwrap();
         let f = Fencing {
+            replay: None,
             pipeline: "hooks",
             partition: 3,
             epoch: 9,
@@ -541,6 +542,7 @@ mod tests {
         let t = TopicTemplate::parse("cdc").unwrap();
         let mut c = change("main", 1, 7);
         let f = Fencing {
+            replay: None,
             pipeline: "hooks",
             partition: 3,
             epoch: 9,
@@ -571,6 +573,7 @@ mod tests {
         let c = routed(&[("headers", headers_map(&[("x-a", "1")]))]);
         let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
         let f = Fencing {
+            replay: None,
             pipeline: "p",
             partition: 0,
             epoch: 1,
