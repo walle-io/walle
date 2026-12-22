@@ -99,3 +99,15 @@ These questions are for the owner, about [plan 17](2026-12-21-replay.md). The pl
 
 - `walle pipeline rewind` (R1's alternative), commit-time selection (R3), CEL `where` (R2), key-based partition pruning (R2), parallel replays across members (R12).
 - Replaying parked or dead changes: these are already redelivered through the DLQ commands (`concepts/dlq.md`), and they are copies outside the log.
+
+## Execution record
+
+Rulings made while building, by the implementing session. The owner has not explicitly approved them unless an entry says so, and each is open to change.
+
+- **`at_most_once` replays stop at the first failed delivery (R9).** This mode commits a batch before sending it, so sending again could deliver twice. Any change the sink does not take, in an outage or by rejection, fails the replay at that offset, and nothing is retried. R9's "outages are retried" applies to `at_least_once`. The cost: a short sink outage ends an `at_most_once` replay, and its status shows where. Shown to the owner on 2026-12-22, who neither objected nor explicitly approved it.
+- **A time range that may already be partly trimmed is refused (R3, R6).** If a partition's log start is above 0 and its oldest retained entry was appended after `since`, entries of the window may be gone, so creation fails like any trimmed range. `from_log_start` accepts what is left. With the default `log.retention.keep: 0s`, delivered entries are deleted within moments, so replay needs `keep` set beforehand.
+- **`log.replay.max_backlog` measures only what a replay alone holds (R7).** Batches that a live pipeline or `keep` holds anyway do not count: otherwise a replay under a large `keep` would fail at once. It has no `max_age`, because replays read old entries by design. In a source with no pipelines, everything past `keep` from the replay's cursor counts.
+- **Forgetting a pipeline fails its open replays (R7).** Otherwise a replay that nothing can run would hold the log up to its limit.
+- **Keys are checked and rewritten at creation (R2).** They must name exactly the table's key columns, in the form payload v1 writes. Types walle cannot match for certain are refused: floats, JSON, arrays, numeric without a scale, `char` without a length, and others such as `inet`. Domains and extension types are registered as plain `text`, so their keys are taken as typed. A replay by key that delivers nothing says so in its status.
+- **`replays.keys` is `json`, not `jsonb`.** `jsonb` rewrites number text, and keys are compared by it.
+- **The webhook sink sends no `walle-replay-of` header (R11).** Its `idempotency-key` covers the whole request. The payload has `replay.of` for each change.
