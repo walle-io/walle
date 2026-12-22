@@ -969,15 +969,16 @@ orphaned groups: none
     async fn forget_group_refuses_replay_group() {
         let log = log().await;
         let (store, id) = replay(&log, "p1").await;
-        let (result, _) = run_with(&log, &store, forget("p1~rp-1", true)).await;
+        let group = format!("p1~{id}");
+        let (result, _) = run_with(&log, &store, forget(&group, true)).await;
         assert_eq!(
             result.unwrap_err().to_string(),
-            "group p1~rp-1 belongs to replay rp-1; cancel the replay"
+            format!("group {group} belongs to replay {id}; cancel the replay")
         );
         let replay = store.get(&id).await.unwrap().unwrap();
         assert_eq!(replay.state, ReplayState::Pending);
         let groups = log.usage().await.unwrap().groups;
-        assert!(groups.iter().any(|g| g.group == "p1~rp-1"));
+        assert!(groups.iter().any(|g| g.group == group));
         assert!(log.audit_rows().await.is_empty());
     }
 
@@ -990,11 +991,12 @@ orphaned groups: none
             let (store, id) = replay(&log, "gone").await;
             let (refused, out) = run_with(&log, &store, forget("gone", false)).await;
             assert!(matches!(refused, Err(LogCmdError::ConfirmationRequired)));
-            assert!(out.contains("its open replays fail with it: rp-1"), "{out}");
+            let named = format!("its open replays fail with it: {id}");
+            assert!(out.contains(&named), "{out}");
             assert!(store.get(&id).await.unwrap().unwrap().failure.is_none());
             let (result, out) = run_with(&log, &store, forget("gone", true)).await;
             result.unwrap();
-            assert!(out.contains("failed replay rp-1"), "{out}");
+            assert!(out.contains(&format!("failed replay {id}")), "{out}");
             let failed = store.get(&id).await.unwrap().unwrap();
             assert_eq!(failed.state, ReplayState::Failed);
             let groups = log.usage().await.unwrap().groups;
@@ -1009,8 +1011,9 @@ orphaned groups: none
     async fn log_status_shows_a_replay_as_one() {
         let log = log().await;
         log.forget_group("gone", ForgetBy::Grace).await.unwrap();
-        let (store, _) = replay(&log, "p1").await;
-        let orphans = ["p1~rp-1".to_owned()].into();
+        let (store, id) = replay(&log, "p1").await;
+        let group = format!("p1~{id}");
+        let orphans = [group.clone()].into();
         log.mark_orphans(&orphans, &[].into()).await.unwrap();
         log.commit(
             &ConsumerGroup("p1".into()),
@@ -1026,12 +1029,12 @@ orphaned groups: none
         let (result, out) = run_with(&log, &store, LogAction::Status { json: false }).await;
         result.unwrap();
         assert!(
-            out.contains(
-                "replay rp-1 of pipeline p1: 3 entries behind the end of the log, 2 of them"
-            ),
+            out.contains(&format!(
+                "replay {id} of pipeline p1: 3 entries behind the end of the log, 2 of them"
+            )),
             "{out}"
         );
-        assert!(!out.contains("p1~rp-1"), "{out}");
+        assert!(!out.contains(&group), "{out}");
         assert!(!out.contains("forget-group"), "{out}");
         assert!(out.contains("orphaned groups: none"), "{out}");
         let (result, out) = run_with(&log, &store, LogAction::Status { json: true }).await;
@@ -1039,15 +1042,15 @@ orphaned groups: none
         let json: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(json["orphans"], serde_json::json!([]));
         assert_eq!(json["groups"][0].get("replay"), None, "a pipeline's group");
-        let group = &json["groups"][1];
+        let shown = &json["groups"][1];
         assert_eq!(
-            (&group["group"], &group["configured"]),
-            (&"p1~rp-1".into(), &true.into())
+            (&shown["group"], &shown["configured"]),
+            (&group.into(), &true.into())
         );
-        let replay = &group["replay"];
+        let replay = &shown["replay"];
         assert_eq!(
             (&replay["id"], &replay["pipeline"]),
-            (&"rp-1".into(), &"p1".into())
+            (&id.0.into(), &"p1".into())
         );
         assert_eq!(replay["held_entries"], 2);
         assert!(replay["held_bytes"].as_u64() > Some(0));

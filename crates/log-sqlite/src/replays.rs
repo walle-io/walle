@@ -9,7 +9,7 @@
 //! orphan record in the same transaction. `release_ended` finds the rows written back after that
 //! in one write transaction too, so it sees a replay being created with its rows or not at all.
 //!
-//! **Ids.** `rp-<n>`, where `n` is the next value of `replays.seq` (AUTOINCREMENT), computed as
+//! **Ids.** [`ReplayId::generate`] of the next value of `replays.seq` (AUTOINCREMENT), computed as
 //! `backfills.rs` does.
 //!
 //! Lists and JSON documents are TEXT holding JSON written by `serde_json`, decoded in Rust.
@@ -282,13 +282,18 @@ impl ReplayStore for SqliteReplays {
                 .copied()
                 .ok_or(ReplayError::NoSuchPartition(partition))
         })?;
+        let seq: i64 = sqlx::query_scalar(
+            "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'replays'), 0), \
+                        coalesce((SELECT max(seq) FROM replays), 0)) + 1",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
         let row = sqlx::query(concat!(
             "INSERT INTO replays \
                  (seq, id, pipeline, target, namespace, selection, ranges, tables, keys, rate, \
                   state, created_by, created_at, updated_at) \
-             SELECT n, 'rp-' || n, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10, ?10 \
-             FROM (SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'replays'), 0), \
-                              coalesce((SELECT max(seq) FROM replays), 0)) + 1 AS n) \
+             VALUES (?11, ?12, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10, ?10) \
              RETURNING ",
             columns!()
         ))
@@ -300,9 +305,14 @@ impl ReplayStore for SqliteReplays {
         .bind(json!(&spec.tables)?)
         .bind(json!(&spec.keys)?)
         // As on Postgres (an `int` there).
-        .bind(spec.rate.map(|n| i64::from(i32::try_from(n).unwrap_or(i32::MAX))))
+        .bind(
+            spec.rate
+                .map(|n| i64::from(i32::try_from(n).unwrap_or(i32::MAX))),
+        )
         .bind(created_by)
         .bind(now_micros())
+        .bind(seq)
+        .bind(ReplayId::generate(seq.unsigned_abs()).0)
         .fetch_one(&mut *tx)
         .await
         .map_err(backend)?;

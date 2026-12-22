@@ -19,8 +19,9 @@ SELECT group_concat('"' || grp || '"', ', ' ORDER BY grp)
 FROM (SELECT DISTINCT grp FROM consumer_offsets WHERE grp LIKE '%~%');
 DROP TABLE replays_guard;
 
--- One row per replay. `seq` is the numeric part of `id` ('rp-' || seq); AUTOINCREMENT, so an id is
--- never handed out twice. `namespace` is the pipeline's source id; `selection` a JSON document,
+-- One row per replay. `seq` is the number in `id` ('rp-<seq>-<random>', made by
+-- `ReplayId::generate`); AUTOINCREMENT, so a number is not handed out twice, except after a restore,
+-- where the random part keeps the ids apart. `namespace` is the pipeline's source id; `selection` a JSON document,
 -- `ranges` a JSON array of {"partition", "from", "to", "cursor"} (the cursor is set when it ends),
 -- `tables` a JSON array of strings, `keys` a JSON array of key objects (row data).
 CREATE TABLE replays (

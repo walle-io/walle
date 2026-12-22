@@ -382,7 +382,7 @@ impl PartitionWorker {
                 ..
             } => format!(
                 "the sink's position of this replay, {sink}, was written for another walle log \
-                 ({sink_log}; this system DB's is {walle_log}), which had a replay of the same id"
+                 ({sink_log}; this system DB's is {walle_log})"
             ),
             WorkerError::SinkPositionUnidentified { sink, .. } => format!(
                 "the sink's position of this replay, {sink}, has no log identity, so no replay \

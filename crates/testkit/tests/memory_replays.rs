@@ -23,6 +23,11 @@ async fn create_records_the_replay_and_holds_its_ranges() {
 }
 
 #[tokio::test]
+async fn ids_differ_between_databases() {
+    c::ids_differ_between_databases(make).await;
+}
+
+#[tokio::test]
 async fn create_replay_on_trimmed_range_rolls_back() {
     c::create_replay_on_trimmed_range_rolls_back(make).await;
 }

@@ -978,6 +978,10 @@ mod tests {
     fn replay_groups_split_at_the_last_tilde() {
         assert_eq!(is_replay_group("orders~rp-7"), Some(("orders", "rp-7")));
         assert_eq!(is_replay_group("a~b~rp-7"), Some(("a~b", "rp-7")));
+        assert_eq!(
+            is_replay_group("orders-rp-1~rp-7-4f2a9c1e"),
+            Some(("orders-rp-1", "rp-7-4f2a9c1e"))
+        );
         assert_eq!(is_replay_group("orders"), None);
         assert_eq!(is_replay_group(""), None);
         let id = crate::replay::ReplayId("rp-7".into());

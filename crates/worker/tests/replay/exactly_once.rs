@@ -461,6 +461,75 @@ async fn a_batch_rejected_as_a_whole_is_narrowed_down() {
     assert_eq!(e.w(&replay).await, Some(2));
 }
 
+/// A system DB restored from a backup keeps its log identity and hands out numbers it handed out
+/// before. The replay it creates then stores all it selects, whatever the earlier one of that
+/// number left at the sink; a replay that is in the backup goes on where the sink is.
+#[tokio::test(start_paused = true)]
+async fn a_replay_of_a_restored_log_does_not_meet_an_earlier_one() {
+    let keys = [1, 2, 3, 4, 5, 6];
+    let spec = ReplaySpec {
+        pipeline: PIPELINE.into(),
+        target: None,
+        selection: Selection::Offsets,
+        ranges: vec![range(0, 1, 6)],
+        tables: vec![],
+        keys: vec![],
+        rate: None,
+        from_log_start: false,
+    };
+    let namespace = SourceId::from(MemoryLog::DEFAULT_NAMESPACE);
+    // `Eos::new` gives both logs one identity.
+    let before = Eos::new(&keys).await;
+    let store = MemoryReplays::new(before.f.log.clone());
+    let created = store.create(&namespace, spec.clone(), None).await.unwrap();
+    let old = store.claim_running(&created.id, EPOCH).await.unwrap();
+    let result = before.run(&old, config()).await;
+    assert_eq!(result.end, ReplayEnd::Completed);
+
+    let mut restored = Eos::new(&keys).await;
+    assert_eq!(restored.id, before.id);
+    restored.broker = before.broker.clone();
+    let store = MemoryReplays::new(restored.f.log.clone());
+    let created = store.create(&namespace, spec, None).await.unwrap();
+    let new = store.claim_running(&created.id, EPOCH).await.unwrap();
+    let number = |id: &ReplayId| id.0.split('-').nth(1).map(str::to_owned);
+    assert_eq!(number(&new.id), number(&old.id));
+    let result = restored.run(&new, config()).await;
+    assert_eq!(result.end, ReplayEnd::Completed);
+    assert_eq!(result.counters, counters(5, 0, 0));
+    let stored = |replay: &Replay| {
+        let sink = restored.broker.scope(&replay.group().0);
+        sink.visible(0)
+    };
+    let lsns = |changes: &[Change]| changes.iter().map(lsn_of).collect::<Vec<_>>();
+    assert_eq!(lsns(&stored(&old)), [1, 2, 3, 4, 5]);
+    assert_eq!(lsns(&stored(&new)), [1, 2, 3, 4, 5]);
+    // Consumers do not take the one for the other either.
+    for (a, b) in stored(&old).iter().zip(&stored(&new)) {
+        assert_ne!(a.idempotency_key(), b.idempotency_key());
+        assert_eq!(a.live_idempotency_key(), b.live_idempotency_key());
+    }
+
+    // The old replay as the backup had it, not started.
+    let copy = hold(&*restored.f.log, &[]).await;
+    let resumed = Replay {
+        id: old.id.clone(),
+        ranges: old.ranges.clone(),
+        ..copy
+    };
+    let creator = consumer(HOLD_MEMBER, 0);
+    (restored
+        .f
+        .log
+        .join_at(&resumed.group(), &creator, 0, Offset(1)))
+    .await
+    .unwrap();
+    let ctx = restored.context(config(), EPOCH + 1);
+    let result = restored.f.run_with(&resumed, ctx).await;
+    assert_eq!(result.end, ReplayEnd::Completed);
+    assert_eq!(lsns(&stored(&old)), [1, 2, 3, 4, 5], "nothing twice");
+}
+
 /// The live worker of the same pipeline and partition runs meanwhile: its session, position and
 /// offsets are as without the replay.
 #[tokio::test(start_paused = true)]

@@ -834,23 +834,24 @@ fn a_replay_scope_names_a_producer_of_its_own() {
             .unwrap();
         props["transactional.id"].clone()
     };
-    let scope = replay_scope("orders", &ReplayId("rp-7".into()));
-    assert_eq!(id(&scope, 0), "walle-orders~rp-7-0");
+    let scope = replay_scope("orders", &ReplayId::of(7, 0x4f2a_9c1e));
+    assert_eq!(id(&scope, 0), "walle-orders~rp-7-4f2a9c1e-0");
     let others = [
         ("orders", 0),
         ("orders", 7),
+        ("orders-rp-7-4f2a9c1e", 0),
         ("orders-rp-7", 0),
-        ("orders-rp", 7),
-        ("orders~rp-70", 0),
-        ("orders~rp-7", 10),
+        ("orders~rp-7-4f2a9c1f", 0),
+        ("orders~rp-70-4f2a9c1e", 0),
+        ("orders~rp-7-4f2a9c1e", 10),
     ];
     for (other, partition) in others {
         assert_ne!(id(&scope, 0), id(other, partition));
     }
     // Neither librdkafka nor the protocol (16-bit lengths) limits a name walle could make.
     let long = "p".repeat(10_000);
-    let scope = replay_scope(&long, &ReplayId(format!("rp-{}", u64::MAX)));
-    assert_eq!(id(&scope, u32::MAX).len(), 10_000 + 41);
+    let scope = replay_scope(&long, &ReplayId::of(i64::MAX as u64, u32::MAX));
+    assert_eq!(id(&scope, u32::MAX).len(), 10_000 + 49);
     KafkaTransactionalSink::new(&scope, config("127.0.0.1:1", "cdc", json!({}))).unwrap();
 }
 

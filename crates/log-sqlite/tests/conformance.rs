@@ -1473,6 +1473,7 @@ impl Dirs {
 conformance!(
     replay_c, replays:
     create_records_the_replay_and_holds_its_ranges,
+    ids_differ_between_databases,
     create_replay_on_trimmed_range_rolls_back,
     create_holds_every_range_or_none,
     create_refuses_bad_ranges,

@@ -24,6 +24,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
+use uuid::{NoContext, Timestamp, Uuid};
 
 use crate::log::{ConsumerGroup, LogError, Offset, OldestRetained};
 use crate::retention::{ForgetBy, LimitKind, LogRetention};
@@ -36,10 +37,30 @@ mod resolve;
 pub use keys::canonical_keys;
 pub use resolve::{ReplayRequest, RequestedRange, check_retained, resolve};
 
-/// Identifier of one replay, `rp-<seq>`.
+/// Identifier of one replay: `rp-<seq>-<random>`, for example `rp-7-4f2a9c1e`.
+///
+/// `seq` is the store's running number, which orders replays. The random part makes the id unique
+/// across databases: the id names what a replay leaves outside its system DB (its sink position,
+/// the idempotency keys and headers of its deliveries), and a DB restored from a backup hands out
+/// the same numbers again.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ReplayId(pub String);
+
+impl ReplayId {
+    /// The id of a new replay with number `seq`: what every store's `create` uses.
+    pub fn generate(seq: u64) -> Self {
+        // Without a counter, all that a v7 UUID holds after its time and version is random.
+        let uuid = Uuid::new_v7(Timestamp::from_unix(NoContext, 0, 0));
+        let [.., a, b, c, d] = *uuid.as_bytes();
+        Self::of(seq, u32::from_be_bytes([a, b, c, d]))
+    }
+
+    /// The id with number `seq` and this random part.
+    pub fn of(seq: u64, random: u32) -> Self {
+        Self(format!("rp-{seq}-{random:08x}"))
+    }
+}
 
 impl fmt::Display for ReplayId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -322,7 +343,7 @@ pub struct UndecodableKeys;
 /// A replay as its store records it. Its `Debug` leaves out the `keys` (row data).
 #[derive(Clone, PartialEq)]
 pub struct Replay {
-    /// `rp-<n>`, with `n` increasing per store.
+    /// Its number increases per store.
     pub id: ReplayId,
     pub pipeline: String,
     pub target: Option<String>,
@@ -591,7 +612,7 @@ pub enum ReplayError {
 /// [`ReplayError::Finished`]; a refused call changes nothing.
 #[async_trait]
 pub trait ReplayStore: Send + Sync {
-    /// Create a Pending replay with the next id (`rp-<n>`) that reads `namespace` (the pipeline's
+    /// Create a Pending replay with the next number ([`ReplayId::generate`]) that reads `namespace` (the pipeline's
     /// source, which must have a log namespace) and hold its ranges, in one transaction: a
     /// consumer row of its [`replay_group`] at each `from`, at epoch 0 by [`HOLD_MEMBER`],
     /// recording the namespace as a join through its view does.
@@ -902,6 +923,22 @@ mod tests {
 
     fn tables(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn replay_ids() {
+        assert_eq!(ReplayId::of(7, 0x4f2a_9c1e).0, "rp-7-4f2a9c1e");
+        assert_eq!(ReplayId::of(7, 0xa).0, "rp-7-0000000a");
+        // The bound the names built from an id have to fit: SQL's largest number.
+        let longest = ReplayId::of(i64::MAX as u64, u32::MAX);
+        assert_eq!(longest.0.len(), 31);
+        let ids: BTreeSet<ReplayId> = (0..100).map(|_| ReplayId::generate(7)).collect();
+        assert_eq!(ids.len(), 100);
+        // Every hex digit varies: none of them is a clock's or a version's.
+        for at in 5..13 {
+            let digits: BTreeSet<u8> = ids.iter().map(|id| id.0.as_bytes()[at]).collect();
+            assert!(digits.len() > 4, "digit {at}: {digits:?}");
+        }
     }
 
     #[test]

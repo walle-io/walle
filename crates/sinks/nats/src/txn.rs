@@ -1180,22 +1180,25 @@ mod tests {
     fn a_replay_scope_names_markers_of_its_own() {
         use crate::subject::valid_subject;
         use walle_core::replay::{ReplayId, replay_scope};
-        let scope = replay_scope("orders", &ReplayId("rp-7".into()));
+        let scope = replay_scope("orders", &ReplayId::of(7, 0x4f2a_9c1e));
         NatsTransactionalSink::new(&scope, config(serde_json::json!({}))).unwrap();
         let marker = marker_subject("walle.offsets", &scope, 0);
-        assert_eq!(marker, "walle.offsets.orders~rp-7.0");
+        assert_eq!(marker, "walle.offsets.orders~rp-7-4f2a9c1e.0");
         valid_subject(&marker).unwrap();
         assert!(subject_matches("walle.offsets.>", &marker));
-        assert!(subject_matches("walle.offsets.orders~rp-7.*", &marker));
-        for other in ["walle.offsets.orders.*", "walle.offsets.orders~rp-70.*"] {
+        assert!(subject_matches(
+            "walle.offsets.orders~rp-7-4f2a9c1e.*",
+            &marker
+        ));
+        for other in ["walle.offsets.orders.*", "walle.offsets.orders~rp-7.*"] {
             assert!(!subject_matches(other, &marker), "{other}");
         }
-        // A replay's marker subject is at most 24 bytes longer than the pipeline's.
+        // A replay's marker subject is at most 32 bytes longer than the pipeline's.
         let long = "p".repeat(900);
-        let scope = replay_scope(&long, &ReplayId(format!("rp-{}", u64::MAX)));
+        let scope = replay_scope(&long, &ReplayId::of(i64::MAX as u64, u32::MAX));
         let marker = marker_subject("walle.offsets", &scope, u32::MAX);
         let live = marker_subject("walle.offsets", &long, u32::MAX);
-        assert_eq!(marker.len() - live.len(), 24);
+        assert_eq!(marker.len() - live.len(), 32);
         valid_subject(&marker).unwrap();
     }
 

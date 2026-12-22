@@ -19,7 +19,8 @@ $$;
 
 CREATE SEQUENCE walle.replay_ids;
 
--- seq is the numeric part of id ('rp-' || seq), kept so listings sort numerically.
+-- seq is the number in id ('rp-<seq>-<random>', made by `ReplayId::generate`), kept so listings
+-- sort numerically. The random part keeps ids apart across a restore, which rewinds the sequence.
 CREATE TABLE walle.replays (
     seq bigint PRIMARY KEY,
     id text NOT NULL UNIQUE,

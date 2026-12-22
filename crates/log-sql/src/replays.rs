@@ -337,13 +337,16 @@ impl ReplayStore for PgReplays {
                 LogError::Backend(format!("partition {partition} has no log start").into()).into()
             })
         })?;
+        let seq: i64 = sqlx::query_scalar("SELECT nextval('walle.replay_ids')")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(backend)?;
         let row = sqlx::query(concat!(
-            "WITH n AS (SELECT nextval('walle.replay_ids') AS n) \
-             INSERT INTO walle.replays \
+            "INSERT INTO walle.replays \
                  (seq, id, pipeline, target, namespace, selection, ranges, tables, keys, rate, \
                   state, created_by, created_at, updated_at) \
-             SELECT n, 'rp-' || n, $1, $2, $3, $4, $5, $6, $7::text::json, $8, 'pending', \
-                    $9, $10, $10 FROM n \
+             VALUES ($11, $12, $1, $2, $3, $4, $5, $6, $7::text::json, $8, 'pending', \
+                     $9, $10, $10) \
              RETURNING ",
             columns!()
         ))
@@ -357,6 +360,8 @@ impl ReplayStore for PgReplays {
         .bind(spec.rate.map(|n| i32::try_from(n).unwrap_or(i32::MAX)))
         .bind(created_by)
         .bind(now())
+        .bind(seq)
+        .bind(ReplayId::generate(seq.unsigned_abs()).0)
         .fetch_one(&mut *tx)
         .await
         // The database's error can quote the JSON it refused (in its detail and context), and

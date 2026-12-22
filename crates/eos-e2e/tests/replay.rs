@@ -59,6 +59,7 @@ enum Broker {
 }
 
 const DATA: &str = "changes";
+const ID: &str = "rp-7-4f2a9c1e";
 
 impl Broker {
     fn kind(&self) -> &'static str {
@@ -432,7 +433,7 @@ async fn a_replay_with_two_crashes_stores_each_change_once(
             ("walle-idempotency-key", Some(key.as_str())),
             ("walle-pipeline", Some(pipeline.as_str())),
             ("walle-partition", Some("0")),
-            ("walle-replay-id", Some("rp-7")),
+            ("walle-replay-id", Some(ID)),
             ("walle-replay-epoch", Some(epoch.to_string().as_str())),
             ("walle-replay-of", Some(of.as_str())),
             ("walle-epoch", None),
@@ -442,7 +443,7 @@ async fn a_replay_with_two_crashes_stores_each_change_once(
         assert_eq!(record.payload["offset"], offset);
         assert_eq!(
             record.payload["replay"],
-            json!({"id": "rp-7", "of": of, "epoch": epoch})
+            json!({"id": ID, "of": of, "epoch": epoch})
         );
     }
 
@@ -479,7 +480,7 @@ fn hold() -> ConsumerLease {
 
 fn replay(pipeline: &str) -> Replay {
     Replay {
-        id: ReplayId("rp-7".into()),
+        id: ReplayId(ID.into()),
         pipeline: pipeline.into(),
         target: None,
         namespace: SourceId::from(SOURCE),

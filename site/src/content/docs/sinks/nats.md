@@ -172,7 +172,7 @@ stored. Atomic batches are limited to 1000 messages, one of which is the marker;
 batch size stays below that.
 
 A replay keeps its markers under `{pipeline}~{replay id}` in place of `{pipeline}`, for example
-`walle.offsets.orders~rp-7.0`. The stream must bind those too, so bind `walle.offsets.>` rather
+`walle.offsets.orders~rp-7-4f2a9c1e.0`. The stream must bind those too, so bind `walle.offsets.>` rather
 than one pipeline's subjects, and let the user publish to them. A replayed change is stored even
 within the stream's duplicate window of its live delivery. The replay's markers stay after it ends.
 

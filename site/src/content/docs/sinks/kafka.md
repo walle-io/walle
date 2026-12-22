@@ -240,7 +240,7 @@ share a Kafka cluster. Two walle deployments with the same prefixes and a pipeli
 would fence each other's producers and share offsets.
 
 A replay uses `{pipeline}~{replay id}` in place of `{pipeline}` in both names, for example
-`walle-orders~rp-7-0`. With ACLs, grant the transactional id and the group as prefixes
+`walle-orders~rp-7-4f2a9c1e-0`. With ACLs, grant the transactional id and the group as prefixes
 (`walle-orders`), not as literal names, or the replay fails when it opens the sink. Its groups stay
 until the broker expires them.
 

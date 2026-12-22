@@ -18,7 +18,7 @@ use crate::MemoryLog;
 /// together for every caller of this store.
 pub struct MemoryReplays {
     log: Arc<MemoryLog>,
-    /// In id order: `rp-<n>` is at `n - 1`.
+    /// In the order of their numbers: number `n` is at `n - 1`.
     replays: Mutex<Vec<Replay>>,
 }
 
@@ -82,7 +82,7 @@ impl ReplayStore for MemoryReplays {
     ) -> Result<Replay, ReplayError> {
         spec.validate()?;
         let mut replays = self.replays.lock().await;
-        let id = ReplayId(format!("rp-{}", replays.len() + 1));
+        let id = ReplayId::generate(replays.len() as u64 + 1);
         let group = replay_group(&spec.pipeline, &id);
         let ranges = self.log.hold(namespace, &group, &spec).await?;
         let at = now();

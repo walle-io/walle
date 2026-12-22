@@ -55,6 +55,7 @@ macro_rules! conformance {
 
 conformance!(
     create_records_the_replay_and_holds_its_ranges,
+    ids_differ_between_databases,
     create_replay_on_trimmed_range_rolls_back,
     create_holds_every_range_or_none,
     create_refuses_bad_ranges,
@@ -188,7 +189,7 @@ async fn a_trim_waits_for_a_create_in_flight() {
             .create(&SourceId::from(SOURCE), spec(3, 0, 2), None)
             .await
     });
-    let inserting = "WITH n AS (SELECT nextval('walle.replay_ids')%";
+    let inserting = "INSERT INTO walle.replays %";
     until_blocked(&log, inserting, || create.is_finished()).await;
     // `src`'s partition 1 is physical 3 + 1.
     let root = Arc::clone(&log);

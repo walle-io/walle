@@ -183,7 +183,7 @@ pub async fn create_records_the_replay_and_holds_its_ranges(
         ..spec(&[(2, 1, 5), (0, 3, 4)])
     };
     let created = f.create(full.clone()).await.unwrap();
-    assert_eq!(created.id, ReplayId("rp-1".into()));
+    assert_seq(&created.id, 1);
     assert_eq!(created.pipeline, full.pipeline);
     assert_eq!(created.target, full.target);
     assert_eq!(created.namespace, source());
@@ -214,7 +214,7 @@ pub async fn create_records_the_replay_and_holds_its_ranges(
         .into_iter()
         .map(|g| (g.group, g.namespace, g.partition, g.committed.0))
         .collect();
-    let group = "orders~rp-1".to_owned();
+    let group = format!("orders~{}", created.id);
     let ns = Some(SOURCE.to_owned());
     assert_eq!(held, [(group.clone(), ns.clone(), 0, 3), (group, ns, 2, 1)]);
     // Epoch 0: any runner's claim takes it over, and starts at `from`.
@@ -238,10 +238,35 @@ pub async fn create_records_the_replay_and_holds_its_ranges(
         .create(&source(), spec(&[(1, 5, 5)]), None)
         .await
         .unwrap();
-    assert_eq!(second.id, ReplayId("rp-2".into()));
+    assert_seq(&second.id, 2);
     assert_eq!(second.created_by, None);
     assert_eq!(second.selection, Selection::Offsets);
     assert_eq!(f.store.list(None, &[]).await.unwrap()[1], second);
+}
+
+/// `id` is `rp-<seq>-<8 lowercase hex digits>`.
+fn assert_seq(id: &ReplayId, seq: u64) {
+    let random = id.0.strip_prefix(&format!("rp-{seq}-"));
+    let random = random.unwrap_or_else(|| panic!("{id} is not number {seq}"));
+    let hex = |c: char| matches!(c, '0'..='9' | 'a'..='f');
+    assert!(random.len() == 8 && random.chars().all(hex), "{id}");
+}
+
+/// Two databases that hand out the same number, as one restored from a backup does, give
+/// different ids: the id names what a replay leaves outside the database.
+pub async fn ids_differ_between_databases(make: impl AsyncFn(u32) -> ReplayFixture) {
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let f = make(1).await;
+        f.fill(0, 1).await;
+        for seq in 1..=2 {
+            let id = f.create(spec(&[(0, 0, 1)])).await.unwrap().id;
+            assert_seq(&id, seq);
+            ids.push(id);
+        }
+    }
+    let distinct: std::collections::BTreeSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "{ids:?}");
 }
 
 /// A replay whose range was trimmed is refused with the range and the log start, and leaves no
@@ -893,7 +918,10 @@ pub async fn undecodable_keys_are_not_quoted(
     for error in errors {
         assert_eq!(
             error.to_string(),
-            "replay store: replay rp-1: the stored keys do not decode"
+            format!(
+                "replay store: replay {}: the stored keys do not decode",
+                replay.id
+            )
         );
         assert!(!format!("{error:?}").contains("secret-key"));
     }
@@ -904,7 +932,7 @@ pub async fn list_filters_by_pipeline_and_state(make: impl AsyncFn(u32) -> Repla
     let f = make(1).await;
     f.fill(0, 1).await;
     let mut ids = Vec::new();
-    // Eleven: `rp-10` sorts after `rp-9`, not after `rp-1`.
+    // Eleven: number 10 sorts after 9, not after 1.
     for n in 0..11 {
         let pipeline = if n % 2 == 0 { PIPELINE } else { "other" };
         let spec = ReplaySpec {
@@ -972,6 +1000,7 @@ pub async fn create_spans_the_shared_end<T>(
 /// Run every check that needs no shared range.
 pub async fn run_all(make: impl AsyncFn(u32) -> ReplayFixture) {
     create_records_the_replay_and_holds_its_ranges(&make).await;
+    ids_differ_between_databases(&make).await;
     create_replay_on_trimmed_range_rolls_back(&make).await;
     create_holds_every_range_or_none(&make).await;
     create_refuses_bad_ranges(&make).await;
