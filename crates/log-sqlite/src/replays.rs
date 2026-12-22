@@ -78,11 +78,11 @@ impl SqliteReplays {
         id: &ReplayId,
         to: ReplayState,
         failure: Option<ReplayFailure>,
-        check: impl FnOnce(&Replay) -> Result<(), ReplayError> + Send,
+        check: impl FnOnce(&Replay, Option<&ReplayFailure>) -> Result<(), ReplayError> + Send,
     ) -> Result<Replay, ReplayError> {
         let mut tx = self.write().await?;
         let mut replay = existing(&mut tx, id).await?;
-        check(&replay)?;
+        check(&replay, failure.as_ref())?;
         let committed: Vec<(i64, i64)> = sqlx::query_as(
             "DELETE FROM consumer_offsets WHERE grp = ?1 RETURNING partition, next_offset",
         )
@@ -208,15 +208,21 @@ fn replay_row(row: &SqliteRow) -> Result<Replay, ReplayError> {
     let error: Option<String> = row.try_get("error").map_err(backend)?;
     let error_partition: Option<i64> = row.try_get("error_partition").map_err(backend)?;
     let error_offset: Option<i64> = row.try_get("error_offset").map_err(backend)?;
+    let keys: String = row.try_get("keys").map_err(backend)?;
+    let id: String = row.try_get("id").map_err(backend)?;
+    // Row data: neither the value nor serde's error, which can quote it, goes into the message.
+    let keys = serde_json::from_str(&keys)
+        .map_err(|_| format!("replay {id}: the stored keys do not decode"))
+        .map_err(|e| ReplayError::Backend(e.into()))?;
     Ok(Replay {
-        id: ReplayId(row.try_get("id").map_err(backend)?),
+        id: ReplayId(id),
         pipeline: row.try_get("pipeline").map_err(backend)?,
         target: row.try_get("target").map_err(backend)?,
         namespace: SourceId(row.try_get("namespace").map_err(backend)?),
         selection: from_json!(row, "selection")?,
         ranges: from_json!(row, "ranges")?,
         tables: from_json!(row, "tables")?,
-        keys: from_json!(row, "keys")?,
+        keys,
         rate: rate.map(|n| u32::try_from(n).unwrap_or(0)),
         state: ReplayState::parse(&state).ok_or_else(|| corrupt("replay state", &state))?,
         epoch: count("epoch")?,
@@ -393,21 +399,21 @@ impl ReplayStore for SqliteReplays {
         state: ReplayState,
         failure: Option<ReplayFailure>,
     ) -> Result<Replay, ReplayError> {
-        self.end(id, state, failure, |replay| {
-            replay.check_finish(epoch, state)
+        self.end(id, state, failure, |replay, failure| {
+            replay.check_finish(epoch, state, failure)
         })
         .await
     }
 
     async fn fail(&self, id: &ReplayId, failure: ReplayFailure) -> Result<Replay, ReplayError> {
-        self.end(id, ReplayState::Failed, Some(failure), |replay| {
+        self.end(id, ReplayState::Failed, Some(failure), |replay, _| {
             replay.check_open(None)
         })
         .await
     }
 
     async fn cancel(&self, id: &ReplayId) -> Result<ReplayState, ReplayError> {
-        self.end(id, ReplayState::Cancelled, None, |replay| {
+        self.end(id, ReplayState::Cancelled, None, |replay, _| {
             replay.check_open(None)
         })
         .await

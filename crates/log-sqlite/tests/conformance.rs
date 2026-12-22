@@ -1425,8 +1425,29 @@ conformance!(
     pending_replays_can_be_cancelled_or_failed,
     cancel_finished_replay_is_an_error,
     store_writes_are_epoch_fenced,
+    finish_needs_a_failure_exactly_when_failed,
     list_filters_by_pipeline_and_state,
 );
+
+#[tokio::test]
+async fn undecodable_keys_are_not_quoted() {
+    let (_dir, log) = fresh(2).await;
+    let db = log.db().clone();
+    let fixture = ReplayFixture {
+        log: open(&log).await,
+        store: Arc::new(SqliteReplays::new(db.clone())),
+        root: Arc::new(log),
+    };
+    replay_c::undecodable_keys_are_not_quoted(&fixture, async |id, json| {
+        sqlx::query("UPDATE replays SET keys = ?2 WHERE id = ?1")
+            .bind(&id.0)
+            .bind(json)
+            .execute(db.writer())
+            .await
+            .unwrap();
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn replay_run_all() {

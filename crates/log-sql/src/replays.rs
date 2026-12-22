@@ -29,11 +29,12 @@ use walle_core::replay::{
 use crate::namespace::stream_start;
 use crate::postgres::{BEGIN, LIMITS_LOCK_CLASS, epoch_param, migrate, offset, offset_param};
 
-/// The `replays` columns `replay_row` decodes.
+/// The `replays` columns `replay_row` decodes. `keys` is read and written as text: sqlx's `Json`
+/// binds as `jsonb`, which rewrites numbers (`1e16`), and a key matches by its number's text.
 macro_rules! columns {
     () => {
-        "id, pipeline, target, namespace, selection, ranges, tables, keys, rate, state, epoch, \
-         delivered, filtered, skipped, error, error_partition, error_offset, created_by, \
+        "id, pipeline, target, namespace, selection, ranges, tables, keys::text AS keys, rate, \
+         state, epoch, delivered, filtered, skipped, error, error_partition, error_offset, created_by, \
          created_at, updated_at, finished_at"
     };
 }
@@ -67,7 +68,7 @@ impl PgReplays {
         id: &ReplayId,
         to: ReplayState,
         failure: Option<ReplayFailure>,
-        check: impl FnOnce(&Replay) -> Result<(), ReplayError> + Send,
+        check: impl FnOnce(&Replay, Option<&ReplayFailure>) -> Result<(), ReplayError> + Send,
     ) -> Result<Replay, ReplayError> {
         let mut tx = self.begin().await?;
         // The group's name, for its lock: a replay's pipeline never changes.
@@ -88,7 +89,7 @@ impl PgReplays {
             .await
             .map_err(backend)?;
         let mut replay = locked(&mut tx, id).await?;
-        check(&replay)?;
+        check(&replay, failure.as_ref())?;
         // The latest version of each row: a commit in flight is waited for and counted.
         let committed: Vec<(i32, i64)> = sqlx::query_as(
             "DELETE FROM walle.consumer_offsets WHERE grp = $1 RETURNING partition, next_offset",
@@ -243,15 +244,21 @@ fn replay_row(row: &PgRow) -> Result<Replay, ReplayError> {
     let error: Option<String> = row.try_get("error").map_err(backend)?;
     let error_partition: Option<i32> = row.try_get("error_partition").map_err(backend)?;
     let error_offset: Option<i64> = row.try_get("error_offset").map_err(backend)?;
+    let keys: String = row.try_get("keys").map_err(backend)?;
+    let id: String = row.try_get("id").map_err(backend)?;
+    // Row data: neither the value nor serde's error, which can quote it, goes into the message.
+    let keys = serde_json::from_str(&keys)
+        .map_err(|_| format!("replay {id}: the stored keys do not decode"))
+        .map_err(|e| ReplayError::Backend(e.into()))?;
     Ok(Replay {
-        id: ReplayId(row.try_get("id").map_err(backend)?),
+        id: ReplayId(id),
         pipeline: row.try_get("pipeline").map_err(backend)?,
         target: row.try_get("target").map_err(backend)?,
         namespace: SourceId(row.try_get("namespace").map_err(backend)?),
         selection: row.try_get::<Json<_>, _>("selection").map_err(backend)?.0,
         ranges: row.try_get::<Json<_>, _>("ranges").map_err(backend)?.0,
         tables: row.try_get("tables").map_err(backend)?,
-        keys: row.try_get::<Json<_>, _>("keys").map_err(backend)?.0,
+        keys,
         rate: rate.map(|n| u32::try_from(n).unwrap_or(0)),
         state: ReplayState::parse(&state).ok_or_else(|| corrupt("replay state", &state))?,
         epoch: count("epoch")?,
@@ -296,7 +303,8 @@ impl ReplayStore for PgReplays {
              INSERT INTO walle.replays \
                  (seq, id, pipeline, target, namespace, selection, ranges, tables, keys, rate, \
                   state, created_by, created_at, updated_at) \
-             SELECT n, 'rp-' || n, $1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $10, $10 FROM n \
+             SELECT n, 'rp-' || n, $1, $2, $3, $4, $5, $6, $7::text::json, $8, 'pending', \
+                    $9, $10, $10 FROM n \
              RETURNING ",
             columns!()
         ))
@@ -306,7 +314,7 @@ impl ReplayStore for PgReplays {
         .bind(Json(&spec.selection))
         .bind(Json(&ranges))
         .bind(&spec.tables)
-        .bind(Json(&spec.keys))
+        .bind(serde_json::to_string(&spec.keys).map_err(backend)?)
         .bind(spec.rate.map(|n| i32::try_from(n).unwrap_or(i32::MAX)))
         .bind(created_by)
         .bind(now())
@@ -433,21 +441,21 @@ impl ReplayStore for PgReplays {
         state: ReplayState,
         failure: Option<ReplayFailure>,
     ) -> Result<Replay, ReplayError> {
-        self.end(id, state, failure, |replay| {
-            replay.check_finish(epoch, state)
+        self.end(id, state, failure, |replay, failure| {
+            replay.check_finish(epoch, state, failure)
         })
         .await
     }
 
     async fn fail(&self, id: &ReplayId, failure: ReplayFailure) -> Result<Replay, ReplayError> {
-        self.end(id, ReplayState::Failed, Some(failure), |replay| {
+        self.end(id, ReplayState::Failed, Some(failure), |replay, _| {
             replay.check_open(None)
         })
         .await
     }
 
     async fn cancel(&self, id: &ReplayId) -> Result<ReplayState, ReplayError> {
-        self.end(id, ReplayState::Cancelled, None, |replay| {
+        self.end(id, ReplayState::Cancelled, None, |replay, _| {
             replay.check_open(None)
         })
         .await

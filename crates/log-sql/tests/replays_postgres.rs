@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use sqlx::Connection;
 use walle_core::log::{LogNamespaces, LogStore, Offset, WriterLease};
 use walle_core::replay::{ReplayError, ReplayRange, ReplaySpec, ReplayState, Selection};
 use walle_core::retention::{ForgetBy, LogRetention};
@@ -62,6 +63,7 @@ conformance!(
     pending_replays_can_be_cancelled_or_failed,
     cancel_finished_replay_is_an_error,
     store_writes_are_epoch_fenced,
+    finish_needs_a_failure_exactly_when_failed,
     list_filters_by_pipeline_and_state,
 );
 
@@ -120,6 +122,102 @@ async fn fill(log: &dyn LogStore, partition: u32, n: u64) {
     }
 }
 
+/// Wait until a session of the log's database waits for a lock in a statement like `statement`.
+/// Panics if `finished` (the call that should wait returned), or after a minute.
+async fn until_blocked(log: &PgLog, statement: &str, finished: impl Fn() -> bool) {
+    let blocked = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                   AND query LIKE $1)",
+            )
+            .bind(statement)
+            .fetch_one(log.read_pool())
+            .await
+            .unwrap();
+            if waiting {
+                return;
+            }
+            assert!(!finished(), "did not wait for a lock: {statement}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), blocked)
+        .await
+        .unwrap_or_else(|_| panic!("nothing waits for a lock in {statement}"));
+}
+
+/// The other order: a `create` that has checked its ranges but not committed holds them already.
+/// A trim that may delete past `from` waits for it, then counts its hold and deletes nothing.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_trim_waits_for_a_create_in_flight() {
+    let pg = PgContainer::start().await;
+    let url = fresh_url(&pg).await;
+    let (f, log) = fixture(&url, 3).await;
+    for p in 0..3 {
+        fill(&*f.log, p, 2).await;
+    }
+    let helper = walle_core::log::ConsumerLease {
+        member: "h".into(),
+        epoch: 1,
+    };
+    f.log
+        .commit(
+            &walle_core::log::ConsumerGroup("helper".into()),
+            &helper,
+            1,
+            Offset(1),
+        )
+        .await
+        .unwrap();
+    // Holds up `create`'s insert into `walle.replays`, which follows its locks and checks.
+    let mut side = sqlx::PgConnection::connect(&url).await.unwrap();
+    let mut gate = side.begin().await.unwrap();
+    sqlx::query("LOCK TABLE walle.replays IN EXCLUSIVE MODE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let store = Arc::clone(&f.store);
+    let create = tokio::spawn(async move {
+        store
+            .create(&SourceId::from(SOURCE), spec(3, 0, 2), None)
+            .await
+    });
+    let inserting = "WITH n AS (SELECT nextval('walle.replay_ids')%";
+    until_blocked(&log, inserting, || create.is_finished()).await;
+    // `src`'s partition 1 is physical 3 + 1.
+    let root = Arc::clone(&log);
+    let trim = tokio::spawn(async move { root.trim(4, Duration::ZERO, 10, None).await });
+    let locking = "%FROM walle.log_starts s%FOR UPDATE OF s";
+    until_blocked(&log, locking, || trim.is_finished()).await;
+    gate.rollback().await.unwrap();
+    let created = create.await.unwrap().expect("the create came first");
+    let trimmed = trim.await.unwrap().unwrap().expect("the only trim");
+    assert_eq!((trimmed.start, trimmed.batches), (Offset(0), 0));
+    let held = f.log.committed(&created.group(), 1).await.unwrap();
+    assert_eq!(held, Some(Offset(0)));
+    assert_eq!(f.log.read(1, Offset(0), 1).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn undecodable_keys_are_not_quoted() {
+    let pg = PgContainer::start().await;
+    let (f, log) = fixture(&fresh_url(&pg).await, 2).await;
+    c::undecodable_keys_are_not_quoted(&f, async |id, json| {
+        // Whatever the column's JSON type is.
+        sqlx::query("UPDATE walle.replays SET keys = $2::json WHERE id = $1")
+            .bind(&id.0)
+            .bind(json)
+            .execute(log.read_pool())
+            .await
+            .unwrap();
+    })
+    .await;
+}
+
 /// A `create` that meets a trim in flight (its `log_starts` row moved, not committed) waits for
 /// it, and then sees its start: the replay is refused. The same for `join_at`.
 #[tokio::test]
@@ -162,9 +260,9 @@ async fn create_and_join_at_wait_for_a_trim_in_flight() {
         let group = walle_core::log::ConsumerGroup("j".into());
         view.join_at(&group, &who, 1, Offset(0)).await
     });
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(!create.is_finished(), "create did not wait for the trim");
-    assert!(!join.is_finished(), "join_at did not wait for the trim");
+    let create_waits = "SELECT partition FROM walle.log_starts%FOR SHARE";
+    until_blocked(&log, create_waits, || create.is_finished()).await;
+    until_blocked(&log, "WITH s AS MATERIALIZED%", || join.is_finished()).await;
     release.send(()).unwrap();
     assert_eq!(trim.await.unwrap().unwrap().unwrap().start, Offset(1));
     match create.await.unwrap() {

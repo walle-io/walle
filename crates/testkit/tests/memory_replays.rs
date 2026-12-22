@@ -63,6 +63,11 @@ async fn store_writes_are_epoch_fenced() {
 }
 
 #[tokio::test]
+async fn finish_needs_a_failure_exactly_when_failed() {
+    c::finish_needs_a_failure_exactly_when_failed(make).await;
+}
+
+#[tokio::test]
 async fn list_filters_by_pipeline_and_state() {
     c::list_filters_by_pipeline_and_state(make).await;
 }

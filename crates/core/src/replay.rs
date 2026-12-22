@@ -392,12 +392,27 @@ impl Replay {
     }
 
     /// [`check_running`](Self::check_running) for a runner ending the replay in `to`, which must
-    /// be Completed or Failed.
-    pub fn check_finish(&self, epoch: u64, to: ReplayState) -> Result<(), ReplayError> {
+    /// be Completed or Failed; then [`ReplayError::BadFinish`] unless `failure` is there exactly
+    /// when it failed.
+    pub fn check_finish(
+        &self,
+        epoch: u64,
+        to: ReplayState,
+        failure: Option<&ReplayFailure>,
+    ) -> Result<(), ReplayError> {
         self.check_open(Some(epoch))?;
-        match (self.state, to) {
-            (ReplayState::Running, ReplayState::Completed | ReplayState::Failed) => Ok(()),
-            _ => Err(self.invalid(to)),
+        let failed = match (self.state, to) {
+            (ReplayState::Running, ReplayState::Completed) => false,
+            (ReplayState::Running, ReplayState::Failed) => true,
+            _ => return Err(self.invalid(to)),
+        };
+        if failure.is_some() == failed {
+            Ok(())
+        } else {
+            Err(ReplayError::BadFinish {
+                id: self.id.clone(),
+                to,
+            })
         }
     }
 
@@ -448,6 +463,13 @@ pub enum ReplayError {
         from: ReplayState,
         to: ReplayState,
     },
+    /// [`ReplayStore::finish`] into Completed with a failure, or into Failed without one. Nothing
+    /// was changed.
+    #[error("replay {id}: finishing {to} {}", match to {
+        ReplayState::Failed => "needs a failure",
+        _ => "takes no failure",
+    })]
+    BadFinish { id: ReplayId, to: ReplayState },
     /// A runner's write was refused: a runner with a newer epoch claimed the replay. Nothing was
     /// changed.
     #[error("replay {id}: epoch {epoch} is fenced by epoch {current}")]
@@ -512,7 +534,8 @@ pub trait ReplayStore: Send + Sync {
         delta: ReplayCounters,
     ) -> Result<(), ReplayError>;
 
-    /// Running → `state` (Completed or Failed), recording `failure`. Ends the hold: in the same
+    /// Running → `state`: Completed without a `failure` or Failed with one, which is recorded
+    /// (any other pair is [`ReplayError::BadFinish`]). Ends the hold: in the same
     /// transaction the group's committed offsets become the ranges' cursors and its consumer rows
     /// are deleted.
     async fn finish(
@@ -935,7 +958,21 @@ mod tests {
     #[test]
     fn checks_name_the_reason_in_order() {
         let mut r = replay();
-        r.check_finish(5, ReplayState::Completed).unwrap();
+        r.check_finish(5, ReplayState::Completed, None).unwrap();
+        let boom = ReplayFailure::Fatal("boom".into());
+        r.check_finish(5, ReplayState::Failed, Some(&boom)).unwrap();
+        let mismatched = [
+            r.check_finish(5, ReplayState::Completed, Some(&boom)),
+            r.check_finish(5, ReplayState::Failed, None),
+        ]
+        .map(|refused| refused.unwrap_err().to_string());
+        assert_eq!(
+            mismatched,
+            [
+                "replay rp-1: finishing completed takes no failure",
+                "replay rp-1: finishing failed needs a failure"
+            ]
+        );
         r.check_running(6).unwrap();
         r.check_open(None).unwrap();
         assert!(matches!(
@@ -952,7 +989,7 @@ mod tests {
             ReplayState::Cancelled,
         ] {
             assert!(matches!(
-                r.check_finish(5, to),
+                r.check_finish(5, to, None),
                 Err(ReplayError::InvalidTransition { .. })
             ));
         }

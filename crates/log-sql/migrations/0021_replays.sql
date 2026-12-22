@@ -31,8 +31,9 @@ CREATE TABLE walle.replays (
     -- jsonb array of {"partition", "from", "to", "cursor"}; the cursor is set when it ends.
     ranges jsonb NOT NULL,
     tables text[] NOT NULL DEFAULT '{}',
-    -- jsonb array of key objects: row data.
-    keys jsonb NOT NULL DEFAULT '[]',
+    -- json array of key objects: row data. json, not jsonb, which rewrites numbers (1e16 becomes
+    -- 10000000000000000), while a key matches by its numbers' text.
+    keys json NOT NULL DEFAULT '[]',
     rate int,
     state text NOT NULL
         CHECK (state IN ('pending', 'running', 'completed', 'cancelled', 'failed')),

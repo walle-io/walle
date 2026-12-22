@@ -159,9 +159,13 @@ pub async fn create_records_the_replay_and_holds_its_ranges(
     for p in 0..3 {
         f.fill(p, 5).await;
     }
+    // Numbers whose text a store must not rewrite: `KeyMatcher` compares it. (`1e-7` can only
+    // change under serde_json's `arbitrary_precision`, which the walle binary has.)
     let keys = [
         json!({"id": 7, "region": "é\"'\\"}),
         json!({"id": 8, "region": null}),
+        serde_json::from_str(r#"{"id": 1e16, "region": 1e-7}"#).unwrap(),
+        serde_json::from_str(r#"{"id": 12345678901234567890, "region": 1.50}"#).unwrap(),
     ];
     let full = ReplaySpec {
         target: Some("backup".into()),
@@ -186,6 +190,11 @@ pub async fn create_records_the_replay_and_holds_its_ranges(
     assert_eq!(created.ranges, full.ranges);
     assert_eq!(created.tables, full.tables);
     assert_eq!(created.keys, full.keys);
+    // As text too, which is what the matcher compares.
+    let text = |r: &Replay| serde_json::to_string(&r.keys).unwrap();
+    assert_eq!(text(&created), serde_json::to_string(&full.keys).unwrap());
+    let stored = f.store.get(&created.id).await.unwrap().unwrap();
+    assert_eq!(text(&stored), text(&created));
     assert_eq!(created.rate, full.rate);
     assert_eq!((created.state, created.epoch), (ReplayState::Pending, 0));
     assert_eq!(created.counters, ReplayCounters::default());
@@ -646,6 +655,56 @@ pub async fn store_writes_are_epoch_fenced(make: impl AsyncFn(u32) -> ReplayFixt
     );
 }
 
+/// A runner's `finish` into Completed with a failure, or into Failed without one, is refused: the
+/// replay stays Running and keeps its hold.
+pub async fn finish_needs_a_failure_exactly_when_failed(make: impl AsyncFn(u32) -> ReplayFixture) {
+    let f = make(2).await;
+    let replay = f.two_partitions().await;
+    let id = &replay.id;
+    let before = f.store.claim_running(id, 1).await.unwrap();
+    let failure = ReplayFailure::Fatal("x".into());
+    for (to, failure) in [
+        (ReplayState::Completed, Some(failure.clone())),
+        (ReplayState::Failed, None),
+    ] {
+        match f.store.finish(id, 1, to, failure).await {
+            Err(ReplayError::BadFinish { id: refused, to: t }) => {
+                assert_eq!((&refused, t), (id, to));
+            }
+            other => panic!("expected BadFinish, got {other:?}"),
+        }
+        assert_eq!(f.store.get(id).await.unwrap().unwrap(), before);
+        assert_eq!(f.replay_rows().await.len(), 2);
+    }
+    f.store
+        .finish(id, 1, ReplayState::Failed, Some(failure))
+        .await
+        .unwrap();
+}
+
+/// A `keys` column that does not decode is an error that quotes none of it: keys are row data.
+/// `corrupt(id, json)` stores `json` as the replay's keys.
+pub async fn undecodable_keys_are_not_quoted(
+    f: &ReplayFixture,
+    corrupt: impl AsyncFn(&ReplayId, &'static str),
+) {
+    let replay = f.two_partitions().await;
+    corrupt(&replay.id, r#"["secret-key"]"#).await;
+    let errors = [
+        f.store.get(&replay.id).await.unwrap_err(),
+        f.store.list(None, &[]).await.unwrap_err(),
+        f.store.claim_running(&replay.id, 1).await.unwrap_err(),
+        f.store.cancel(&replay.id).await.unwrap_err(),
+    ];
+    for error in errors {
+        assert_eq!(
+            error.to_string(),
+            "replay store: replay rp-1: the stored keys do not decode"
+        );
+        assert!(!format!("{error:?}").contains("secret-key"));
+    }
+}
+
 /// `list` filters by pipeline and state and is in id order.
 pub async fn list_filters_by_pipeline_and_state(make: impl AsyncFn(u32) -> ReplayFixture) {
     let f = make(1).await;
@@ -727,5 +786,6 @@ pub async fn run_all(make: impl AsyncFn(u32) -> ReplayFixture) {
     pending_replays_can_be_cancelled_or_failed(&make).await;
     cancel_finished_replay_is_an_error(&make).await;
     store_writes_are_epoch_fenced(&make).await;
+    finish_needs_a_failure_exactly_when_failed(&make).await;
     list_filters_by_pipeline_and_state(&make).await;
 }

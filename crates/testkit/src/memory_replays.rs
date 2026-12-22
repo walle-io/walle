@@ -50,11 +50,11 @@ impl MemoryReplays {
         id: &ReplayId,
         to: ReplayState,
         failure: Option<ReplayFailure>,
-        check: impl FnOnce(&Replay) -> Result<(), ReplayError> + Send,
+        check: impl FnOnce(&Replay, Option<&ReplayFailure>) -> Result<(), ReplayError> + Send,
     ) -> Result<Replay, ReplayError> {
         let mut replays = self.replays.lock().await;
         let replay = find(&mut replays, id)?;
-        check(replay)?;
+        check(replay, failure.as_ref())?;
         let committed = self.log.release(&replay.group()).await;
         replay.set_cursors(&committed);
         replay.state = to;
@@ -155,21 +155,21 @@ impl ReplayStore for MemoryReplays {
         state: ReplayState,
         failure: Option<ReplayFailure>,
     ) -> Result<Replay, ReplayError> {
-        self.end(id, state, failure, |replay| {
-            replay.check_finish(epoch, state)
+        self.end(id, state, failure, |replay, failure| {
+            replay.check_finish(epoch, state, failure)
         })
         .await
     }
 
     async fn fail(&self, id: &ReplayId, failure: ReplayFailure) -> Result<Replay, ReplayError> {
-        self.end(id, ReplayState::Failed, Some(failure), |replay| {
+        self.end(id, ReplayState::Failed, Some(failure), |replay, _| {
             replay.check_open(None)
         })
         .await
     }
 
     async fn cancel(&self, id: &ReplayId) -> Result<ReplayState, ReplayError> {
-        self.end(id, ReplayState::Cancelled, None, |replay| {
+        self.end(id, ReplayState::Cancelled, None, |replay, _| {
             replay.check_open(None)
         })
         .await
