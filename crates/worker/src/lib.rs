@@ -45,7 +45,8 @@
 //!
 //! **Replay** ([`run_replay`]). A stored range of the log delivered again, under a consumer group
 //! of its own, through the same selection, transform and sink calls. It parks and tombstones
-//! nothing: a change that cannot be delivered ends it.
+//! nothing: a change that cannot be delivered ends it. Under `exactly_once` it has a sink position
+//! of its own too, so it neither moves nor fences the live one.
 //!
 //! **Python** (T5 step 5). A pipeline's Python functions ([`WorkerConfig::python`], a
 //! [`PythonStep`] so the worker needs no interpreter) run after the built-ins and before the
@@ -94,7 +95,9 @@ pub use policy::{
 pub use python::PythonStatus;
 #[cfg(feature = "testing")]
 pub use python::python_jobs_on_this_thread;
-pub use replay::{OnProgress, ReplayContext, ReplayEnd, ReplayResult, ReplayStop, run_replay};
+pub use replay::{
+    BuildTransactional, OnProgress, ReplayContext, ReplayEnd, ReplayResult, ReplayStop, run_replay,
+};
 /// Re-exported from walle-core, where it lives so readers can use it too.
 pub use walle_core::cluster::LeaseHandback;
 

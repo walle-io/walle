@@ -45,6 +45,9 @@ use walle_worker::{
     WorkerConfig, run_replay,
 };
 
+#[path = "replay/exactly_once.rs"]
+mod exactly_once;
+
 const PIPELINE: &str = "p";
 const EPOCH: u64 = 7;
 const BACKOFF: Duration = Duration::from_secs(1);

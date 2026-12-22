@@ -171,6 +171,11 @@ A newer session fences an older one: its commit fails with 10071 and nothing of 
 stored. Atomic batches are limited to 1000 messages, one of which is the marker; the worker's
 batch size stays below that.
 
+A replay keeps its markers under `{pipeline}~{replay id}` in place of `{pipeline}`, for example
+`walle.offsets.orders~rp-7.0`. The stream must bind those too, so bind `walle.offsets.>` rather
+than one pipeline's subjects, and let the user publish to them. A replayed change is stored even
+within the stream's duplicate window of its live delivery. The replay's markers stay after it ends.
+
 Residual: if stream limits (`max_age`, `max_msgs`, `max_bytes` with `discard: old`) or a purge
 remove a partition's last marker, the next open reports no commit and the worker starts at its own
 committed offset with a warning. The writes between the last NATS commit and walle's commit (at

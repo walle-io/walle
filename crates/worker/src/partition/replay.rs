@@ -1,5 +1,5 @@
-//! The partition loop of a replay under `at_least_once` and `at_most_once`: one stored range of
-//! the log, `[cursor, to)`, delivered under the replay's own consumer group.
+//! The partition loop of a replay: one stored range of the log, `[cursor, to)`, delivered under
+//! the replay's own consumer group.
 //!
 //! It is a loop beside the live tick, not a mode of it. A replay parks nothing, consults no
 //! blocked key, never skips to a floor and ends, so what it shares with live delivery is the
@@ -21,11 +21,23 @@
 //! **`at_most_once`.** The chunk is transformed, committed, then sent once. Nothing is retried:
 //! the first change the sink (or a lookup, or a Python call) did not take fails the replay.
 //!
+//! **`exactly_once`.** Live's protocol (`partition::exactly_once`: *K* and *S* at the sink, *W* in
+//! the log) at the replay's own sink scope. The partition is claimed first, then the session is
+//! opened, *K* is checked as live checks it and against the range, and *W* follows it. Each
+//! attempt transforms what has no outputs yet and writes one transaction: the chunk's changes up
+//! to the first without outputs, at most `max_batch` outputs of them, with *K* moved past them and
+//! past whatever was filtered around them. Then *W* := *K*, and the changes are counted. A failed
+//! lookup holds the whole write back. A stretch with nothing to send is an empty transaction. An
+//! attempt that did not commit is repeated after live's transaction backoff. A run that dies
+//! between the sink's commit and *W* leaves changes that the next one finds stored: it skips them
+//! and does not count them, since what became of each (delivered or filtered) is not known.
+//!
 //! **Rejection.** A change that cannot be delivered cuts the work before it: what follows it is
 //! dropped, what precedes it is settled, and only then the partition ends with
-//! [`WorkerError::ReplayRejected`]. Under `at_least_once` the committed cursor is then exactly
-//! the rejected change's offset. Changes of other keys that follow it in the same sink call may
-//! have been delivered by that call, which no later step can undo.
+//! [`WorkerError::ReplayRejected`]. Under `at_least_once` and `exactly_once` the committed cursor
+//! is then exactly the rejected change's offset. Under `exactly_once` nothing after it is stored;
+//! otherwise changes of other keys that follow it in the same sink call may have been delivered by
+//! that call, which no later step can undo.
 //!
 //! **Fail closed.** A missing group row, a cursor outside the range, any floor of the group and a
 //! read that finds less than the range holds all end the partition, at the start and in mid-run.
@@ -49,9 +61,13 @@ use walle_core::replay::{KeyMatcher, ReplayCounters, ReplayMark, ReplayRange};
 use walle_core::sink::{DeliveryGuarantee, ErrorClass, SinkError};
 use walle_transform::{OnTransformError, TransformError, Verdict};
 
+use super::exactly_once::Sent;
 use super::{Arc, Attempt, Bytes, Interrupt, PartitionWorker, Wanted, backoff};
-use crate::WorkerError;
 use crate::replay::Rate;
+use crate::{SinkHandle, WorkerError};
+
+/// The remedy for a sink position that is not the replay's own.
+const NEW_ID: &str = "create the replay again: a new one has a position of its own";
 
 /// How a partition's run ended without an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +142,14 @@ struct Item {
     timeouts: u32,
 }
 
+/// A change that must be transformed again after a backoff.
+struct Unready {
+    offset: Offset,
+    error: SinkError,
+    /// An enrichment lookup failed; otherwise a Python call did.
+    lookup: bool,
+}
+
 /// Why a change ends the replay, at the offset where the work was cut.
 struct Rejection {
     offset: Offset,
@@ -147,6 +171,8 @@ struct Work {
     rejection: Option<Rejection>,
     /// Attempts in a row that settled nothing.
     failures: u32,
+    /// `exactly_once`: the next transaction carries one change only.
+    alone: bool,
 }
 
 impl Work {
@@ -159,6 +185,7 @@ impl Work {
             settled: BTreeMap::new(),
             rejection: None,
             failures: 0,
+            alone: false,
         }
     }
 
@@ -182,6 +209,7 @@ impl PartitionWorker {
     /// Deliver what is left of `job`'s range. The lease lost or fenced is
     /// [`WorkerError::LeaseLost`] or a `ConsumerFenced`; any other error fails the replay.
     pub(crate) async fn replay(mut self, job: ReplayJob) -> Result<PartitionEnd, WorkerError> {
+        self.python_cuts = false;
         let shutdown = self.shutdown.clone();
         let handing_over = Arc::clone(&job.handing_over);
         let guard = self.lease.guard.clone();
@@ -230,8 +258,13 @@ impl PartitionWorker {
     async fn replay_range(&mut self, job: &ReplayJob) -> Result<PartitionEnd, WorkerError> {
         let mut errors = 0;
         let mut work = loop {
+            if let Some(end) = self.replay_stopping() {
+                return Ok(end);
+            }
             match self.replay_start(job).await {
-                Ok(work) => break work,
+                Ok(Some(work)) => break work,
+                // It stopped for a shutdown or a revoke.
+                Ok(None) => {}
                 Err(interrupt) => self.replay_interrupted(interrupt, &mut errors).await?,
             }
         };
@@ -272,8 +305,9 @@ impl PartitionWorker {
         Ok(())
     }
 
-    /// Take the partition over: only a row that exists, inside the range, without a floor.
-    async fn replay_start(&mut self, job: &ReplayJob) -> Result<Work, Interrupt> {
+    /// Take the partition over: only a row that exists, inside the range, without a floor. `None`
+    /// if a shutdown or a revoke came first.
+    async fn replay_start(&mut self, job: &ReplayJob) -> Result<Option<Work>, Interrupt> {
         let ReplayRange {
             partition,
             from,
@@ -298,7 +332,90 @@ impl PartitionWorker {
         }
         self.no_floor().await?;
         job.tally.lock().cursors.insert(partition, cursor);
-        Ok(Work::new(cursor))
+        if !matches!(self.sink, SinkHandle::Transactional(_)) {
+            return Ok(Some(Work::new(cursor)));
+        }
+        // Only now: opening the sink fences whoever has it open.
+        let opened = self.eos_open_replay(cursor, cursor == from).await;
+        let Some(stored) = opened.map_err(|e| self.replay_unopened(cursor, e))? else {
+            return Ok(None);
+        };
+        if stored < from || stored > to {
+            return Err(self.replay_broken(format!(
+                "the sink's position of this replay, {}, is outside its range [{}, {}); {NEW_ID}",
+                stored.0, from.0, to.0
+            )));
+        }
+        // Also when they are equal: a runner that was replaced while it opened the sink stops here.
+        let mut errors = 0;
+        while let Err(error) = self
+            .log
+            .commit_existing(&self.config.group, self.lease()?, partition, stored)
+            .await
+        {
+            self.replay_interrupted(error.into(), &mut errors).await?;
+            if self.replay_stopping().is_some() {
+                return Ok(None);
+            }
+        }
+        if stored > cursor {
+            tracing::info!(
+                partition,
+                from = cursor.0,
+                to = stored.0,
+                "an earlier run of the replay stored [from, to) and died before it committed \
+                 them; they are not sent again, and not counted"
+            );
+        }
+        job.tally.lock().cursors.insert(partition, stored);
+        Ok(Some(Work::new(stored)))
+    }
+
+    /// Why the sink's position of the replay, whose cursor is `cursor`, cannot be used. Live's
+    /// reasons end in a remedy for the pipeline's position, which this is not.
+    fn replay_unopened(&self, cursor: Offset, error: WorkerError) -> Interrupt {
+        let detail = match error {
+            WorkerError::SinkLogMismatch {
+                sink,
+                sink_log,
+                walle_log,
+                ..
+            } => format!(
+                "the sink's position of this replay, {sink}, was written for another walle log \
+                 ({sink_log}; this system DB's is {walle_log}), which had a replay of the same id"
+            ),
+            WorkerError::SinkPositionUnidentified { sink, .. } => format!(
+                "the sink's position of this replay, {sink}, has no log identity, so no replay \
+                 wrote it"
+            ),
+            WorkerError::SinkAheadOfLog { sink, end, .. } => {
+                format!(
+                    "the sink's position of this replay, {sink}, is past the end {end} of the log"
+                )
+            }
+            WorkerError::SinkDiverged { .. } => format!(
+                "the sink's position of this replay is behind its committed cursor {}",
+                cursor.0
+            ),
+            error => return self.replay_sink_error(error.into()),
+        };
+        self.replay_broken(format!("{detail}; {NEW_ID}"))
+    }
+
+    /// The sink's own message goes to the log only: it may quote its config.
+    fn replay_sink_error(&self, interrupt: Interrupt) -> Interrupt {
+        let Interrupt::Stop(WorkerError::SinkOpen { message, .. }) = interrupt else {
+            return interrupt;
+        };
+        let kind = self.sink.kind();
+        tracing::error!(
+            partition = self.partition,
+            error = message,
+            "opening the {kind} sink of a replay failed"
+        );
+        self.replay_broken(format!(
+            "opening the {kind} sink failed; walle's log has its error"
+        ))
     }
 
     /// A floor allows a trim of what the replay still needs, and a replay never skips.
@@ -323,6 +440,9 @@ impl PartitionWorker {
     /// is checked before each. `true`: the range is committed.
     async fn replay_step(&mut self, job: &ReplayJob, work: &mut Work) -> Result<bool, Interrupt> {
         if work.active.is_empty() {
+            if self.eos_stored().is_some() && !self.replay_transact(job, work).await? {
+                return Ok(false);
+            }
             // Also redoes a commit that failed.
             self.replay_commit(job, work).await?;
             if let Some(Rejection { offset, reason }) = work.rejection.take() {
@@ -342,10 +462,12 @@ impl PartitionWorker {
             self.replay_chunk(job, work).await;
             return Ok(false);
         }
-        if self.config.delivery == DeliveryGuarantee::AtMostOnce {
-            self.replay_once(job, work).await?;
-        } else {
-            self.replay_attempt(job, work).await?;
+        match self.config.delivery {
+            DeliveryGuarantee::AtMostOnce => self.replay_once(job, work).await?,
+            DeliveryGuarantee::AtLeastOnce => self.replay_attempt(job, work).await?,
+            DeliveryGuarantee::ExactlyOnce => {
+                self.replay_transact(job, work).await?;
+            }
         }
         Ok(false)
     }
@@ -408,11 +530,12 @@ impl PartitionWorker {
         }
         work.active = work.waiting.drain(..chunk).collect();
         work.failures = 0;
+        work.alone = false;
     }
 
-    /// Commit everything settled and count it.
+    /// Commit everything settled (under `exactly_once`: up to *K*) and count it.
     async fn replay_commit(&mut self, job: &ReplayJob, work: &mut Work) -> Result<(), Interrupt> {
-        let next = work.settled_to();
+        let next = self.eos_stored().unwrap_or_else(|| work.settled_to());
         if next > work.cursor {
             self.log
                 .commit_existing(&self.config.group, self.lease()?, self.partition, next)
@@ -445,6 +568,7 @@ impl PartitionWorker {
             work.failures = 0;
         }
         // A rejection may have dropped what failed: then there is nothing to wait for.
+        let transform = transform.map(|unready| (unready.offset, unready.error));
         let retry = [send, transform].into_iter().flatten();
         let kept = |(offset, _): &(Offset, SinkError)| {
             let mut active = work.active.iter();
@@ -468,6 +592,95 @@ impl PartitionWorker {
         Ok(())
     }
 
+    /// `exactly_once`: one attempt at moving *K*, then *W*, past what is ready of the chunk, or past
+    /// the settled changes when there is none, and the backoff when something must be tried again.
+    /// `true` once *K* and *W* are past everything that is ready.
+    async fn replay_transact(
+        &mut self,
+        job: &ReplayJob,
+        work: &mut Work,
+    ) -> Result<bool, Interrupt> {
+        // *W* first, if an earlier commit of it failed.
+        self.replay_commit(job, work).await?;
+        let mut unready = self.replay_transform(work, true).await?;
+        let max = self.config.max_batch.max(1);
+        let mut batch = Batch::default();
+        let mut taken = 0;
+        for item in &work.active {
+            let Some(outputs) = &item.outputs else {
+                if let Some(failed) = unready.take_if(|u| u.lookup && u.offset == item.offset) {
+                    self.replay_back_off(work, &failed.error).await;
+                    return Ok(false);
+                }
+                break;
+            };
+            if taken > 0 && (work.alone || batch.changes.len() + outputs.len() > max) {
+                break;
+            }
+            batch.push(item, outputs);
+            taken += 1;
+        }
+        let after = work.active.get(taken).or(work.waiting.front());
+        let next = after.map_or(work.end, |item| item.offset);
+        if self.eos_stored().is_some_and(|stored| next > stored) {
+            let commit = self.eos_next(next);
+            let sent = self.eos_send(&batch.changes, &batch.offsets, commit).await;
+            match sent.map_err(|e| self.replay_sink_error(e))? {
+                Sent::Committed => self.eos_moved(commit),
+                Sent::NotCommitted => {
+                    // Already logged.
+                    work.failures = work.failures.saturating_add(1);
+                    let delay = self.infra_delay(work.failures);
+                    self.sleep(delay).await;
+                    return Ok(false);
+                }
+                // The loop ends.
+                Sent::Stopped => return Ok(false),
+                Sent::Rejected(rejected) => {
+                    // A sink that cannot tell which change it was rejects them all. Written one
+                    // by one, the others go through.
+                    if taken > 1 && rejected.len() == taken {
+                        work.alone = true;
+                        return Ok(false);
+                    }
+                    if let Some((at, error)) = rejected.into_iter().min_by_key(|(at, _)| *at) {
+                        let offset = work.active[at].offset;
+                        self.not_taken(offset, &error);
+                        work.reject(offset, self.sink_reason(error.status));
+                    }
+                    work.alone = false;
+                    return Ok(false);
+                }
+            }
+            for item in work.active.drain(..taken) {
+                work.settled.insert(item.offset, Settled::Delivered);
+            }
+            work.failures = 0;
+            self.replay_commit(job, work).await?;
+        }
+        if let Some(failed) = unready {
+            self.replay_back_off(work, &failed.error).await;
+            return Ok(false);
+        }
+        Ok(work.active.is_empty())
+    }
+
+    /// `exactly_once`: the changes from the cursor on are not ready to be written; wait as live
+    /// waits before it repeats a transaction.
+    async fn replay_back_off(&mut self, work: &mut Work, error: &SinkError) {
+        work.failures = work.failures.saturating_add(1);
+        let delay = self.infra_delay(work.failures);
+        tracing::warn!(
+            partition = self.partition,
+            offset = work.cursor.0,
+            changes = work.active.len(),
+            %error,
+            retry_in = ?delay,
+            "replayed changes not ready, retrying them"
+        );
+        self.sleep(delay).await;
+    }
+
     /// Transform the chunk's changes that have no outputs yet, and settle those that have none to
     /// send. Returns the first change that must be transformed again after a backoff (a lookup or
     /// a Python call failed); without `retries` such a change is rejected instead. A Python run cut
@@ -476,7 +689,7 @@ impl PartitionWorker {
         &mut self,
         work: &mut Work,
         retries: bool,
-    ) -> Result<Option<(Offset, SinkError)>, Interrupt> {
+    ) -> Result<Option<Unready>, Interrupt> {
         let raw: Vec<Offset> = (work.active.iter())
             .filter(|item| item.outputs.is_none())
             .map(|item| item.offset)
@@ -530,7 +743,11 @@ impl PartitionWorker {
                         work.reject(offset, "an enrichment lookup failed".into());
                         break;
                     }
-                    retry.get_or_insert((offset, error));
+                    retry.get_or_insert(Unready {
+                        offset,
+                        error,
+                        lookup: true,
+                    });
                 }
                 Err(error) => {
                     let item = &mut work.active[at];
@@ -545,7 +762,11 @@ impl PartitionWorker {
                         );
                         break;
                     }
-                    retry.get_or_insert((offset, error));
+                    retry.get_or_insert(Unready {
+                        offset,
+                        error,
+                        lookup: false,
+                    });
                 }
             }
         }

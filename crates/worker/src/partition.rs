@@ -619,6 +619,9 @@ pub(crate) struct PartitionWorker {
     /// Under `exactly_once`, the retryable Python failure that cut the last Python step's
     /// decisions (or made it a retry), R34: the retry path counts it in `walle.retries`.
     python_cut: Option<SinkError>,
+    /// Whether a retryable Python failure cuts the decisions (R34): live `exactly_once`. A replay
+    /// gets it as its change's decision under every guarantee, to count the attempts.
+    python_cuts: bool,
 }
 
 impl Drop for PartitionWorker {
@@ -649,6 +652,7 @@ impl PartitionWorker {
     ) -> Self {
         let blocking = config.failure.exhausted.blocking();
         let config_max_batch = config.max_batch.max(1);
+        let python_cuts = matches!(sink, SinkHandle::Transactional(_));
         let runner = config.transform.runner();
         let python_labels = config.python.as_ref().map_or_else(Vec::new, |step| {
             step.functions()
@@ -691,6 +695,7 @@ impl PartitionWorker {
             python_batch: config_max_batch,
             python_taken: vec![(Duration::ZERO, 0); python_labels.len()],
             python_cut: None,
+            python_cuts,
             python_labels,
         }
     }
@@ -2151,7 +2156,7 @@ impl PartitionWorker {
                 Some("the python step stopped unexpectedly".to_owned())
             }
         };
-        let exactly_once = matches!(self.sink, SinkHandle::Transactional(_));
+        let exactly_once = self.python_cuts;
         let mut results = ran.results.into_iter();
         let mut stats = ran.stats.into_iter();
         let mut decided: Vec<(Result<Verdict, SinkError>, PythonStats)> =

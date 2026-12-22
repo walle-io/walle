@@ -239,6 +239,11 @@ Rules, all checked at startup: `acks: leader` is rejected (transactions need `ac
 share a Kafka cluster. Two walle deployments with the same prefixes and a pipeline of the same id
 would fence each other's producers and share offsets.
 
+A replay uses `{pipeline}~{replay id}` in place of `{pipeline}` in both names, for example
+`walle-orders~rp-7-0`. With ACLs, grant the transactional id and the group as prefixes
+(`walle-orders`), not as literal names, or the replay fails when it opens the sink. Its groups stay
+until the broker expires them.
+
 ### Cost and outages
 
 **Cost.** One transactional producer, with its own connections to the brokers, per walle

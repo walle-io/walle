@@ -7756,6 +7756,7 @@ dependencies = [
 name = "walle-eos-e2e"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
  "serde_json",
  "sqlx",
  "tempfile",

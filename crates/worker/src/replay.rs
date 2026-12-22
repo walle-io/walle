@@ -28,10 +28,10 @@ use walle_core::control::PauseGate;
 use walle_core::health::ReadyFlag;
 use walle_core::log::{ConsumerLease, LogError, LogStore, Offset};
 use walle_core::replay::{
-    KeyMatcher, Replay, ReplayCounters, ReplayFailure, ReplayMark, ReplayRange,
+    KeyMatcher, Replay, ReplayCounters, ReplayFailure, ReplayMark, ReplayRange, replay_scope,
 };
 use walle_core::schema::SchemaRegistry;
-use walle_core::sink::{DeliveryGuarantee, Sink};
+use walle_core::sink::{DeliveryGuarantee, Sink, SinkError, TransactionalSink};
 use walle_telemetry::WorkerMetrics;
 
 use crate::no_parking::NoParking;
@@ -49,13 +49,26 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 /// [`ReplayResult::counters`]. Must not block.
 pub type OnProgress = Arc<dyn Fn(ReplayCounters) + Send + Sync>;
 
+/// Builds the target's transactional sink for the scope it is given, which names the sink's
+/// position and its fencing: `SinkRegistry::build_transactional(kind, scope, config)`. The
+/// message of an error is stored with the replay, so it must hold no secret.
+pub type BuildTransactional =
+    Arc<dyn Fn(&str) -> Result<Arc<dyn TransactionalSink>, SinkError> + Send + Sync>;
+
+/// How a replay reaches its target.
+#[derive(Clone)]
+enum Target {
+    Plain(Arc<dyn Sink>),
+    Transactional(BuildTransactional),
+}
+
 /// What [`run_replay`] delivers with: the pipeline as it is configured now, and the lease the
 /// replay runs under.
 #[derive(Clone)]
 pub struct ReplayContext {
     log: Arc<dyn LogStore>,
     schemas: Arc<dyn SchemaRegistry>,
-    sink: SinkHandle,
+    target: Target,
     config: WorkerConfig,
     lease: ConsumerLease,
     guard: Option<LeaseGuard>,
@@ -75,10 +88,35 @@ impl ReplayContext {
     /// replay has a group of its own, `lease` stands for the assignment, and see
     /// [`Self::with_python`]. `lease.epoch` must be above that of every earlier runner of the
     /// replay; it is also the epoch of the mark the changes carry.
+    ///
+    /// For a target that delivers `at_least_once` or `at_most_once`; see [`Self::exactly_once`].
     pub fn new(
         log: Arc<dyn LogStore>,
         schemas: Arc<dyn SchemaRegistry>,
         sink: Arc<dyn Sink>,
+        config: WorkerConfig,
+        lease: ConsumerLease,
+    ) -> Self {
+        Self::of(log, schemas, Target::Plain(sink), config, lease)
+    }
+
+    /// [`Self::new`] for a target that delivers `exactly_once`. It takes how to build the sink,
+    /// not a sink: [`run_replay`] builds one for the replay's own scope ([`replay_scope`]), so it
+    /// can never open, and so fence, the live pipeline's sessions.
+    pub fn exactly_once(
+        log: Arc<dyn LogStore>,
+        schemas: Arc<dyn SchemaRegistry>,
+        build: BuildTransactional,
+        config: WorkerConfig,
+        lease: ConsumerLease,
+    ) -> Self {
+        Self::of(log, schemas, Target::Transactional(build), config, lease)
+    }
+
+    fn of(
+        log: Arc<dyn LogStore>,
+        schemas: Arc<dyn SchemaRegistry>,
+        target: Target,
         config: WorkerConfig,
         lease: ConsumerLease,
     ) -> Self {
@@ -88,7 +126,7 @@ impl ReplayContext {
         Self {
             log,
             schemas,
-            sink: SinkHandle::Plain(sink),
+            target,
             config,
             lease,
             guard: None,
@@ -149,9 +187,10 @@ pub struct ReplayStop {
     /// a batch that is committed and not delivered yet is given up, and logged.
     pub cancel: CancellationToken,
     /// This process stops, and the replay is resumed later or elsewhere. `at_least_once` ends at
-    /// once. Under `at_most_once` a batch whose commit has started is finished first (the
-    /// commit, then its one sink call), because no later run would deliver it; nothing new is
-    /// read. That wait has no limit of its own: the process's shutdown deadline is its bound, and
+    /// once, and so does `exactly_once`, whose next run finds out whether an interrupted
+    /// transaction was stored. Under `at_most_once` a batch whose commit has started is finished
+    /// first (the commit, then its one sink call), because no later run would deliver it; nothing
+    /// new is read. That wait has no limit of its own: the process's shutdown deadline is its bound, and
     /// `cancel` cuts it short.
     pub shutdown: CancellationToken,
 }
@@ -180,7 +219,9 @@ pub enum ReplayEnd {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayResult {
     pub end: ReplayEnd,
-    /// Input changes of this run (not of the runs before it) whose offsets are committed.
+    /// Input changes of this run (not of the runs before it) whose offsets are committed. Under
+    /// `exactly_once` the changes an earlier run stored but died before committing (at most one
+    /// transaction) are in no run's count: what became of each is not known any more.
     pub counters: ReplayCounters,
     /// The last offset this run saw committed, for each partition it took over.
     pub cursors: BTreeMap<u32, Offset>,
@@ -193,11 +234,12 @@ pub struct ReplayResult {
 /// revoked does not, since they see the revoke themselves. The gravest end is the result's (a
 /// failure or a lost lease over a cancel, that over a shutdown or a revoke), the first of equals.
 ///
-/// See [`ReplayStop`] for how `stop` and the lease end a run early. Dropping the future ends it as
+/// Under `exactly_once` every selected change is stored once per replay, in the replay's own sink
+/// transactions, however often it is interrupted and resumed. See [`ReplayStop`] for how `stop` and the lease end a run early. Dropping the future ends it as
 /// `stop.cancel` does.
 ///
 /// Nothing is delivered when the replay cannot run as it is: its keys do not decode, `ctx` is of
-/// another pipeline, or the target delivers `exactly_once`, which a replay does not support yet.
+/// another pipeline, or its sink cannot be built or does not fit the delivery mode.
 pub async fn run_replay(replay: &Replay, ctx: ReplayContext, stop: ReplayStop) -> ReplayResult {
     let tally = Arc::new(Tally::default());
     let on_progress = Arc::clone(&ctx.on_progress);
@@ -262,12 +304,30 @@ fn prepare(replay: &Replay, ctx: ReplayContext) -> Result<Run, String> {
             replay.id, replay.pipeline, config.pipeline
         ));
     }
-    if config.delivery == DeliveryGuarantee::ExactlyOnce {
-        return Err(format!(
-            "pipeline {} delivers exactly_once, which a replay does not support yet",
-            config.pipeline
-        ));
+    match (&ctx.target, config.delivery) {
+        (Target::Plain(_), DeliveryGuarantee::ExactlyOnce) => {
+            return Err(format!(
+                "pipeline {}: exactly_once needs a transactional sink",
+                config.pipeline
+            ));
+        }
+        (Target::Transactional(_), delivery) if delivery != DeliveryGuarantee::ExactlyOnce => {
+            return Err(format!(
+                "pipeline {}: a transactional sink delivers exactly_once, not {delivery}",
+                config.pipeline
+            ));
+        }
+        _ => {}
     }
+    let sink = match ctx.target {
+        Target::Plain(sink) => SinkHandle::Plain(sink),
+        Target::Transactional(build) => {
+            let scope = replay_scope(&replay.pipeline, &replay.id);
+            let sink = build(&scope)
+                .map_err(|e| format!("the transactional sink of {scope} cannot be built: {e}"))?;
+            SinkHandle::Transactional(sink)
+        }
+    };
     if config.python.is_some() && ctx.python.is_none() {
         return Err(format!(
             "pipeline {} has Python functions, and the replay was given no step to run them",
@@ -301,7 +361,7 @@ fn prepare(replay: &Replay, ctx: ReplayContext) -> Result<Run, String> {
             log: ctx.log,
             parking: Arc::new(NoParking),
             schemas: Arc::new(SchemaCache::new(ctx.schemas)),
-            sink: ctx.sink,
+            sink,
             config,
             clock: system_clock(),
             jitter_seed: ctx.jitter_seed,
@@ -446,9 +506,10 @@ fn gravity(end: &ReplayEnd) -> u8 {
 
 fn end_of(error: WorkerError) -> ReplayEnd {
     ReplayEnd::Failed(match error {
-        WorkerError::LeaseLost { .. } | WorkerError::Log(LogError::ConsumerFenced { .. }) => {
-            return ReplayEnd::LeaseLost;
-        }
+        // Fenced in the log or at the sink: only a newer runner of the replay does either.
+        WorkerError::LeaseLost { .. }
+        | WorkerError::Log(LogError::ConsumerFenced { .. })
+        | WorkerError::SinkFenced { .. } => return ReplayEnd::LeaseLost,
         WorkerError::ReplayRejected {
             partition,
             offset,

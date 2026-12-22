@@ -87,6 +87,10 @@
 //!   this epoch that the new owner's open fenced never commits; one that committed is matched by
 //!   seq and epoch). The lease epoch here is the partition's lease epoch, in every `SinkCommit`
 //!   and redelivery record.
+//! - **Replays.** A replay has a loop of its own (`partition::replay`) and shares the steps: the
+//!   session open, the start position and its checks, one write with its unknown outcomes
+//!   resolved ([`PartitionWorker::eos_send`]). Its *K* and *S* live in its own sink scope and its
+//!   *W* in its own group.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -149,7 +153,7 @@ enum Settling {
 type Redelivery = (Parked, Vec<Change>);
 
 /// How a write of log changes ended ([`PartitionWorker::eos_send`]).
-enum Sent {
+pub(super) enum Sent {
     Committed,
     /// Nothing of it is stored; the same write may be tried again.
     NotCommitted,
@@ -186,7 +190,7 @@ impl PartitionWorker {
     }
 
     /// The commit of the transaction after *K*/*S*, moving *K* to `next`.
-    fn eos_next(&mut self, next: Offset) -> SinkCommit {
+    pub(super) fn eos_next(&mut self, next: Offset) -> SinkCommit {
         let epoch = self.lease_epoch();
         let eos = self.eos();
         SinkCommit {
@@ -197,9 +201,43 @@ impl PartitionWorker {
         }
     }
 
+    /// *K*, once a session is open (`exactly_once` only).
+    pub(super) fn eos_stored(&self) -> Option<Offset> {
+        self.eos.as_ref().map(|eos| eos.committed.next)
+    }
+
     /// The transaction of `commit` committed: move *K* and *S* there.
-    fn eos_moved(&mut self, commit: SinkCommit) {
+    pub(super) fn eos_moved(&mut self, commit: SinkCommit) {
         self.eos().committed = commit;
+    }
+
+    /// Open the session of a replay whose partition is claimed at *W* = `w`, and decide where it
+    /// goes on ([`Self::start_position`]; `first`: no run of it can have stored anything). Returns
+    /// *K*, with *W* not moved yet, or `None` if shutdown or a revoke came first. A replay parks
+    /// nothing, so there is no redelivery to settle.
+    pub(super) async fn eos_open_replay(
+        &mut self,
+        w: Offset,
+        first: bool,
+    ) -> Result<Option<Offset>, WorkerError> {
+        let Some((session, sink)) = self.open_session().await? else {
+            return Ok(None);
+        };
+        let Some(identity) = self.read_identity().await? else {
+            return Ok(None);
+        };
+        let Some(committed) = self.start_position(sink, w, first, identity).await? else {
+            return Ok(None);
+        };
+        self.eos = Some(Eos {
+            session: Mutex::new(session),
+            committed,
+            log: identity.id,
+            walle_behind: false,
+            pending: false,
+            unresolved: false,
+        });
+        Ok(Some(committed.next))
     }
 
     /// Open the session, read *W*, reconcile, and settle a pending redelivery. Returns where the
@@ -331,7 +369,7 @@ impl PartitionWorker {
 
     /// Where to start (*K*/*S*) from the sink's committed state, walle's offset *W* (`joined`: the
     /// sink cannot have a position yet, because the group had no offset and just joined at the log
-    /// start) and the log's `identity`. It moves nothing. The checks
+    /// start, or a replay is at its first) and the log's `identity`. It moves nothing. The checks
     /// run in this order (decision L6), each before anything is delivered and before walle's
     /// committed offset moves (a joined *W*, the log start, was committed by the join, which skips
     /// nothing):
@@ -1369,7 +1407,7 @@ impl PartitionWorker {
     /// One write of log changes: `changes` (`offsets`: the log offset of each, one change's outputs
     /// consecutive) with `commit`, recorded, and an unknown outcome resolved. A fenced session is
     /// an error, as is anything else no later write can fix. It moves neither *K* nor *W*.
-    async fn eos_send(
+    pub(super) async fn eos_send(
         &mut self,
         changes: &[Change],
         offsets: &[Offset],
