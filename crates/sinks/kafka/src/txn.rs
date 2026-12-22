@@ -8,7 +8,8 @@
 //! that offset atomically with the transaction's records, so a `read_committed` consumer sees a
 //! batch exactly when its commit is recorded.
 //!
-//! Every blocking librdkafka call runs on a blocking thread.
+//! Every blocking librdkafka call runs on a blocking thread. A write that is dropped half way aborts
+//! its transaction there (see `AbortOnDrop`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -810,11 +811,69 @@ impl KafkaSession {
         if self.dead {
             return TxnOutcome::Unknown(SinkError::retryable("session closed"));
         }
+        let dropped = AbortOnDrop {
+            producer: Some(self.producer()),
+            timeout: self.timeout,
+            delivery,
+        };
         let outcome = self.transaction(batch, commit, delivery).await;
+        dropped.disarm();
         if matches!(outcome, TxnOutcome::Fenced(_) | TxnOutcome::Unknown(_)) {
             self.dead = true;
         }
         outcome
+    }
+}
+
+/// Aborts the open transaction of a write whose future is dropped before it ended (a cancelled
+/// replay), on a thread of its own. Otherwise the transaction would stay open until the broker
+/// times it out ([`Transactions::timeout_ms`]) unless a newer session opens, and `read_committed`
+/// consumers would wait that long to read anything written after it, live deliveries included.
+///
+/// Without a valid delivery fence it does nothing: the partition's new owner aborts the
+/// transaction when it opens. A commit that is under way is not disturbed.
+struct AbortOnDrop<'a> {
+    /// `None` once the write has ended.
+    producer: Option<Arc<Producer>>,
+    timeout: Duration,
+    delivery: Option<Delivery<'a>>,
+}
+
+impl AbortOnDrop<'_> {
+    fn disarm(mut self) {
+        self.producer = None;
+    }
+}
+
+impl Drop for AbortOnDrop<'_> {
+    fn drop(&mut self) {
+        let Some(producer) = self.producer.take() else {
+            return;
+        };
+        if self.delivery.is_some_and(|d| !d.fence.is_valid()) {
+            return;
+        }
+        let deadline = Instant::now() + self.timeout;
+        let spawned = std::thread::Builder::new()
+            .name("walle-kafka-abort".into())
+            .spawn(move || {
+                while let Err(e) = producer.abort_transaction(left(deadline)) {
+                    // The dropped write's own call (a commit, say) may still be running.
+                    let again = matches!(
+                        e.rdkafka_error_code(),
+                        Some(RDKafkaErrorCode::PreviousInProgress | RDKafkaErrorCode::Conflict)
+                    ) || txn_error(&e) == TxnError::Retriable;
+                    if !again || Instant::now() >= deadline {
+                        // Also when there is nothing to abort: that call ended the transaction.
+                        tracing::debug!(error = %e, "kafka: no abort of a dropped write");
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "kafka: cannot abort the transaction of a dropped write");
+        }
     }
 }
 

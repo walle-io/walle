@@ -12,9 +12,10 @@ use async_trait::async_trait;
 use serde_json::{Value as Json, json};
 use walle_core::log::Offset;
 use walle_core::payload::hex;
+use walle_core::replay::{ReplayId, replay_scope};
 use walle_core::sink::{
-    AlwaysValid, Delivery, DeliveryGuarantee, ErrorClass, Sink, SinkCommit, SinkError, SinkFactory,
-    SinkSession, TransactionalSink, TxnOutcome,
+    AlwaysValid, Delivery, DeliveryFence, DeliveryGuarantee, ErrorClass, Sink, SinkCommit,
+    SinkError, SinkFactory, SinkSession, TransactionalSink, TxnOutcome,
 };
 use walle_core::{Change, Position, Row, Value};
 use walle_sink_kafka::testing::{
@@ -766,6 +767,91 @@ async fn eos_fence_lost_after_a_fatal_record_is_retry() {
             .await
             .is_empty()
     );
+}
+
+/// A write whose future is dropped with records in its open transaction (a cancelled replay, which
+/// nothing resumes) aborts it: consumers of the topic do not wait for `transactions.timeout_ms`,
+/// here a minute, to read past it. With a lost fence it is left to the new owner's open.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn eos_dropped_write_aborts_its_transaction() {
+    let kafka = KafkaContainer::start().await;
+    let bootstrap = kafka.bootstrap();
+    for topic in ["walle-offsets", "big", "small"] {
+        create_topic(&bootstrap, topic, 1).await;
+    }
+    // The large record goes out at once, the small one waits half a minute for company.
+    let extra = json!({ "linger_ms": 30_000, "batch_size": 1000, "message_timeout_ms": 60_000 });
+    let sink = txn_sink(&bootstrap, "{table}", "p", extra);
+    let on = |table: &str, c: Change| Change {
+        table: table.into(),
+        ..c
+    };
+    let batch = [on("big", too_large(1, 1)), on("small", change("src", 2, 2))];
+    for (fence, aborted) in [
+        (&AlwaysValid as &dyn DeliveryFence, true),
+        (&FlipAfter::new(2), false),
+    ] {
+        let (mut s, _) = sink.open(0).await.expect("open");
+        assert_eq!(open_transaction_records(&bootstrap, "big").await, 0);
+        let delivery = Delivery {
+            pipeline: "p",
+            partition: 0,
+            epoch: EPOCH,
+            offsets: &[0, 1],
+            fence,
+        };
+        let deadline = Instant::now() + READ_TIMEOUT;
+        tokio::select! {
+            outcome = s.write_fenced(&batch, delivery, commit(2, 1)) => panic!("{outcome:?}"),
+            () = async {
+                while open_transaction_records(&bootstrap, "big").await == 0 {
+                    assert!(Instant::now() < deadline, "the record reaches the broker");
+                }
+            } => {}
+        }
+        drop(s);
+        let dropped = Instant::now();
+        while dropped.elapsed() < Duration::from_secs(10)
+            && open_transaction_records(&bootstrap, "big").await != 0
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let open = open_transaction_records(&bootstrap, "big").await;
+        assert_eq!(open == 0, aborted, "{open} records in an open transaction");
+    }
+    assert!(read_topic(&bootstrap, "big", 1, SETTLE).await.is_empty());
+}
+
+/// The names a replay's scope gives a producer and a group: its own, whatever other pipelines are
+/// called (`~` is reserved), and unchanged by any encoding.
+#[test]
+fn a_replay_scope_names_a_producer_of_its_own() {
+    let id = |pipeline: &str, partition| {
+        let config = config("127.0.0.1:1", "cdc", json!({}));
+        let props = config
+            .transactional_properties(pipeline, partition)
+            .unwrap();
+        props["transactional.id"].clone()
+    };
+    let scope = replay_scope("orders", &ReplayId("rp-7".into()));
+    assert_eq!(id(&scope, 0), "walle-orders~rp-7-0");
+    let others = [
+        ("orders", 0),
+        ("orders", 7),
+        ("orders-rp-7", 0),
+        ("orders-rp", 7),
+        ("orders~rp-70", 0),
+        ("orders~rp-7", 10),
+    ];
+    for (other, partition) in others {
+        assert_ne!(id(&scope, 0), id(other, partition));
+    }
+    // Neither librdkafka nor the protocol (16-bit lengths) limits a name walle could make.
+    let long = "p".repeat(10_000);
+    let scope = replay_scope(&long, &ReplayId(format!("rp-{}", u64::MAX)));
+    assert_eq!(id(&scope, u32::MAX).len(), 10_000 + 41);
+    KafkaTransactionalSink::new(&scope, config("127.0.0.1:1", "cdc", json!({}))).unwrap();
 }
 
 #[test]
