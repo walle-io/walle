@@ -792,7 +792,6 @@ impl Runner {
                 (item, name, row.is_some_and(|r| r.holder.is_some()))
             })
             .collect();
-        let scope_name = spec.scope.clone();
         let wanted_here: BTreeSet<String> = match spec.kind {
             ScopeKind::Partitions { .. } => spec
                 .items
