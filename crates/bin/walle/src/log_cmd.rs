@@ -146,6 +146,22 @@ pub async fn connect_and_run_log(
     .await
 }
 
+/// An error when a live instance's config has pipeline `id`.
+async fn refuse_running(instances: &dyn InstanceRegistry, id: &str) -> Result<(), LogCmdError> {
+    let listing = instances.list().await?;
+    let running: Vec<String> = live(&listing)
+        .filter(|i| i.report.pipelines.iter().any(|p| p == id))
+        .map(|i| format!("{} ({})", i.hostname, i.id))
+        .collect();
+    if running.is_empty() {
+        return Ok(());
+    }
+    Err(LogCmdError::ConfiguredElsewhere {
+        id: id.to_owned(),
+        instances: running.join(", "),
+    })
+}
+
 /// The stores the log commands work on.
 #[derive(Clone, Copy)]
 pub struct LogStores<'a> {
@@ -204,17 +220,7 @@ pub async fn run_log(
                 return Err(LogCmdError::Configured(id));
             }
             // A group whose pipeline runs elsewhere would lose its range with no discard record.
-            let listing = instances.list().await?;
-            let running: Vec<String> = live(&listing)
-                .filter(|i| i.report.pipelines.contains(&id))
-                .map(|i| format!("{} ({})", i.hostname, i.id))
-                .collect();
-            if !running.is_empty() {
-                return Err(LogCmdError::ConfiguredElsewhere {
-                    id,
-                    instances: running.join(", "),
-                });
-            }
+            refuse_running(instances, &id).await?;
             let usage = retention.usage().await?;
             let held: Vec<_> = usage.groups.iter().filter(|g| g.group == id).collect();
             let open = [ReplayState::Pending, ReplayState::Running];
@@ -253,6 +259,8 @@ pub async fn run_log(
                 if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes") {
                     return Err(LogCmdError::Aborted);
                 }
+                // An instance may have started it while the question was on screen.
+                refuse_running(instances, &id).await?;
             }
             let by = ForgetBy::Cli {
                 actor: actor.to_owned(),
@@ -1043,6 +1051,64 @@ orphaned groups: none
         );
         assert_eq!(replay["held_entries"], 2);
         assert!(replay["held_bytes"].as_u64() > Some(0));
+    }
+
+    /// A pipeline that an instance starts running while the operator reads the prompt is not
+    /// forgotten.
+    #[tokio::test]
+    async fn forget_group_checks_the_instances_again_after_the_prompt() {
+        /// Lists `after` from the second call on, nothing before.
+        struct Late {
+            calls: std::sync::atomic::AtomicUsize,
+            after: Listed,
+        }
+        #[async_trait::async_trait]
+        impl InstanceRegistry for Late {
+            async fn heartbeat(
+                &self,
+                _: &walle_core::instances::Instance,
+            ) -> Result<(), InstanceError> {
+                Ok(())
+            }
+            async fn remove(&self, _: uuid::Uuid) -> Result<(), InstanceError> {
+                Ok(())
+            }
+            async fn list(&self) -> Result<walle_core::instances::InstanceListing, InstanceError> {
+                let calls = &self.calls;
+                let mut listing = self.after.list().await?;
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    listing.instances.clear();
+                }
+                Ok(listing)
+            }
+            async fn prune(&self, _: std::time::Duration) -> Result<u64, InstanceError> {
+                Ok(0)
+            }
+        }
+        let log = log().await;
+        let (store, id) = replay(&log, "gone").await;
+        let mut instance = walle_testkit::instances_conformance::instance(1);
+        instance.last_seen = 0;
+        instance.report.pipelines = vec!["gone".into()];
+        let instances = Late {
+            calls: 0.into(),
+            after: Listed(vec![instance]),
+        };
+        let stores = LogStores {
+            retention: &log,
+            replays: &store,
+            instances: &instances,
+        };
+        let mut out = Vec::new();
+        let mut yes = Cursor::new("y\n");
+        let action = forget("gone", false);
+        let result = run_log(stores, &config(), action, "alice", Some(&mut yes), &mut out).await;
+        assert!(
+            matches!(&result, Err(LogCmdError::ConfiguredElsewhere { id, .. }) if id == "gone"),
+            "{result:?}"
+        );
+        assert!(log.audit_rows().await.is_empty());
+        assert!(store.get(&id).await.unwrap().unwrap().failure.is_none());
     }
 
     #[tokio::test]

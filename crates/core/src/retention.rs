@@ -155,6 +155,12 @@ impl GroupKind {
 ///   cursor counts: the replay makes the namespace a read one, which suspends the `log.backlog`
 ///   bound of unread namespaces, so its own limit is the only bound left. In the shared range
 ///   nothing counts: it is frozen, and a trim keeps all of it when no group reads it.
+/// - *Append times out of offset order.* The SQL stores find the first young batch by a binary
+///   search over the offsets, so that measuring costs a few index probes however much a replay
+///   holds. Where times are out of order by up to `d` (an append records when its transaction
+///   began, and appends wait for each other), a batch may be counted on the wrong side only if its
+///   age is within `d` of `keep`: the hold is what it would be for a `keep` that differs by at
+///   most `d`. In order, it is exact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayHold {
     /// The replay's group.

@@ -173,11 +173,16 @@ const PARTITION_USAGE: &str = "SELECT h.partition, n.namespace, s.start_offset, 
 /// `seg` lists the two segments of each row's stream. In each, `first` is the batch the replay
 /// needs first: the one containing `max(cursor, log start)`, NULL when the segment ends before it.
 /// `need` is where the pipelines' groups reading the segment are, by the rule of a trim (none: the
-/// head, or 0 in the shared range, which a trim then keeps). `stop` is where the run from `first`
-/// ends: at the batch containing `need`, at the first one younger than `keep`, or at the head.
-/// Batches are gap-free, so offsets and `start_byte`s at the two ends count what is between.
+/// head, or 0 in the shared range, which a trim then keeps), and `past` the batch containing it,
+/// or the head. `runs` are the segments where the replay holds something before `past`. `search`
+/// finds where each ends: at `past`, or with a `keep` at the first batch before it that is
+/// younger, by a binary search over the offsets ([`ReplayHold`] says what it finds when append
+/// times are out of order). Every step probes the batch containing the middle and leaves at most
+/// half the offsets, so the statement reads some tens of batches per consumer row whatever the
+/// replay holds; the `CROSS JOIN` makes SQLite probe instead of scanning. Batches are gap-free, so
+/// offsets and `start_byte`s at the two ends count what is between.
 const REPLAY_HOLDS: &str = "\
-    WITH seg AS ( \
+    WITH RECURSIVE seg AS ( \
         SELECT r.grp, r.partition AS lp, r.namespace, r.next_offset AS cursor, k.shared, \
                CASE WHEN k.shared THEN r.partition ELSE n.base + r.partition END AS p \
         FROM consumer_offsets r \
@@ -203,29 +208,42 @@ const REPLAY_HOLDS: &str = "\
                 WHERE partition = needs.p AND start_offset <= needs.at \
                 ORDER BY start_offset DESC LIMIT 1) AS first \
         FROM needs \
-    ), runs AS ( \
-        SELECT firsts.*, \
-               min(head, \
+    ), runs AS MATERIALIZED ( \
+        SELECT * FROM ( \
+            SELECT firsts.*, \
                    coalesce((SELECT CASE WHEN end_offset > firsts.need THEN start_offset END \
                              FROM log_batches \
                              WHERE partition = firsts.p AND start_offset <= firsts.need \
-                             ORDER BY start_offset DESC LIMIT 1), head), \
-                   coalesce((SELECT start_offset FROM log_batches \
-                             WHERE ?1 > 0 AND partition = firsts.p \
-                               AND start_offset >= firsts.first AND start_offset < firsts.need \
-                               AND created_at > ?2 \
-                             ORDER BY start_offset LIMIT 1), head)) AS stop \
-        FROM firsts \
+                             ORDER BY start_offset DESC LIMIT 1), firsts.head) AS past \
+            FROM firsts) \
+        WHERE need > first \
+    ), search (grp, lp, p, lo, hi) AS ( \
+        SELECT grp, lp, p, CASE WHEN ?1 > 0 THEN first ELSE past END, past FROM runs \
+        UNION ALL \
+        SELECT s.grp, s.lp, s.p, \
+               CASE WHEN mid.created_at > ?2 THEN s.lo ELSE mid.end_offset END, \
+               CASE WHEN mid.created_at > ?2 THEN mid.start_offset ELSE s.hi END \
+        FROM search s \
+        CROSS JOIN log_batches mid \
+        WHERE s.lo < s.hi AND mid.partition = s.p AND mid.start_offset = ( \
+            SELECT start_offset FROM log_batches \
+            WHERE partition = s.p AND start_offset <= (s.lo + s.hi) / 2 \
+            ORDER BY start_offset DESC LIMIT 1) \
+    ), held AS ( \
+        SELECT runs.grp, runs.lp, s.hi - runs.first AS entries, \
+               coalesce(e.start_byte, runs.head_byte) - b.start_byte AS bytes \
+        FROM runs \
+        JOIN search s ON s.grp = runs.grp AND s.lp = runs.lp AND s.p = runs.p AND s.lo = s.hi \
+        JOIN log_batches b ON b.partition = runs.p AND b.start_offset = runs.first \
+        LEFT JOIN log_batches e ON e.partition = runs.p AND e.start_offset = s.hi \
     ) \
-    SELECT runs.grp, runs.lp, runs.namespace, \
-           coalesce(sum(CASE WHEN runs.need > runs.first THEN runs.stop - runs.first END), 0), \
-           coalesce(sum(CASE WHEN runs.need > runs.first \
-                        THEN coalesce(e.start_byte, runs.head_byte) - b.start_byte END), 0) \
-    FROM runs \
-    LEFT JOIN log_batches b ON b.partition = runs.p AND b.start_offset = runs.first \
-    LEFT JOIN log_batches e ON e.partition = runs.p AND e.start_offset = runs.stop \
-    GROUP BY runs.grp, runs.lp, runs.namespace \
-    ORDER BY runs.grp, runs.lp";
+    SELECT r.grp, r.partition, r.namespace, \
+           coalesce(sum(held.entries), 0), coalesce(sum(held.bytes), 0) \
+    FROM consumer_offsets r \
+    LEFT JOIN held ON held.grp = r.grp AND held.lp = r.partition \
+    WHERE r.grp LIKE '%~%' AND r.namespace IS NOT NULL \
+    GROUP BY r.grp, r.partition, r.namespace \
+    ORDER BY r.grp, r.partition";
 
 /// A `log_discards` row as [`discard_row`] decodes it.
 type DiscardRow = (
@@ -1579,5 +1597,65 @@ mod tests {
         eprintln!(
             "{seams} chunk boundaries, {during} appends during the trim, slowest {slowest:?}"
         );
+    }
+
+    /// The work of measuring what a replay holds grows with the logarithm of the log, not with
+    /// what the replay holds: 32 times the batches cost less than twice the steps.
+    #[tokio::test]
+    async fn replay_holds_read_few_batches() {
+        const HOUR: i64 = 3_600_000_000;
+        let mut steps = Vec::new();
+        for n in [500_i64, 16_000] {
+            let (_dir, log) = fresh(1).await;
+            let view = log.open(&SourceId::from("src")).await.unwrap();
+            let lease = ConsumerLease {
+                member: "m".into(),
+                epoch: 1,
+            };
+            // Physical partition 1, one batch of one byte a minute, the last one now.
+            for statement in [
+                "WITH RECURSIVE i (i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM i WHERE i + 1 < ?1) \
+                 INSERT INTO log_batches \
+                     (partition, start_offset, end_offset, start_byte, payload, created_at) \
+                 SELECT 1, i, i + 1, i, x'00', ?2 - (?1 - 1 - i) * 60000000 FROM i",
+                "UPDATE log_heads SET next_offset = ?1, next_byte = ?1 WHERE partition = 1 AND ?2",
+            ] {
+                sqlx::query(statement)
+                    .bind(n)
+                    .bind(now_micros())
+                    .execute(log.inner.db.writer())
+                    .await
+                    .unwrap();
+            }
+            for (group, at) in [("p", n), ("p~rp-1", 0)] {
+                let group = ConsumerGroup(group.into());
+                let at = Offset(at as u64);
+                view.join_at(&group, &lease, 0, at).await.unwrap();
+            }
+            let held = log.replay_holds(Duration::from_secs(3600)).await.unwrap();
+            let expected = (n - 60) as u64;
+            assert!(held[0].entries.abs_diff(expected) <= 1, "{held:?}");
+            assert_eq!(held[0].bytes, held[0].entries);
+
+            let count = Arc::new(AtomicU64::new(0));
+            let mut conn = log.inner.db.reader().acquire().await.unwrap();
+            let counted = Arc::clone(&count);
+            conn.lock_handle()
+                .await
+                .unwrap()
+                .set_progress_handler(1, move || {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    true
+                });
+            sqlx::query(REPLAY_HOLDS)
+                .bind(HOUR)
+                .bind(now_micros() - HOUR)
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+            conn.lock_handle().await.unwrap().remove_progress_handler();
+            steps.push(count.load(Ordering::Relaxed));
+        }
+        assert!(steps[0] > 0 && steps[1] < 2 * steps[0], "{steps:?}");
     }
 }

@@ -119,12 +119,14 @@ macro_rules! group_usage {
 /// `seg` is each of the two segments of a row's stream. In it, `first` is the batch the replay
 /// needs first: the one containing `max(cursor, log start)`, none when the segment ends before it.
 /// `needed` is where the pipelines' groups reading the segment are, by the rule of a trim (none:
-/// the head, or 0 in the shared range, which a trim then keeps). `stop` is where the run from
-/// `first` ends: at the batch containing `needed`, at the first one younger than `keep`, or at the
-/// head. Batches are gap-free, so the offsets and `start_byte`s at the two ends count what is
-/// between: with no `keep` these are index probes, else the run itself is scanned for its first
-/// young batch.
-const REPLAY_HOLDS: &str = "\
+/// the head, or 0 in the shared range, which a trim then keeps), and `past` the batch containing
+/// it, or the head. `stop` is where the run from `first` ends: at `past`, or with a `keep` at the
+/// first batch before it that is younger. That one is found by a binary search over the offsets
+/// ([`ReplayHold`] says what it finds when append times are out of order): every step probes the
+/// batch containing the middle and leaves at most half the offsets, so the statement reads some
+/// tens of batches per consumer row whatever the replay holds. Batches are gap-free, so the
+/// offsets and `start_byte`s at the two ends count what is between.
+pub(crate) const REPLAY_HOLDS: &str = "\
     SELECT r.grp, r.partition, r.namespace, \
            COALESCE(sum(held.entries), 0)::int8, COALESCE(sum(held.bytes), 0)::int8 \
     FROM walle.consumer_offsets r \
@@ -157,14 +159,26 @@ const REPLAY_HOLDS: &str = "\
                      ORDER BY start_offset DESC LIMIT 1) containing \
                  WHERE containing.end_offset > needed.pos) \
                 UNION ALL \
-                (SELECT start_offset, start_byte FROM walle.log_batches \
-                 WHERE $1 > 0 AND partition = seg.p AND start_offset >= first.start_offset \
-                   AND start_offset < needed.pos \
-                   AND created_at > now() - $1 * interval '1 microsecond' \
-                 ORDER BY start_offset LIMIT 1) \
+                SELECT h.next_offset, h.next_byte) ends \
+            ORDER BY start_offset LIMIT 1) past \
+        CROSS JOIN LATERAL ( \
+            WITH RECURSIVE search (lo, hi, hi_byte) AS ( \
+                SELECT first.start_offset, past.start_offset, past.start_byte \
                 UNION ALL \
-                SELECT h.next_offset, h.next_byte) stops \
-            ORDER BY start_offset LIMIT 1) stop \
+                SELECT CASE WHEN mid.young THEN s.lo ELSE mid.end_offset END, \
+                       CASE WHEN mid.young THEN mid.start_offset ELSE s.hi END, \
+                       CASE WHEN mid.young THEN mid.start_byte ELSE s.hi_byte END \
+                FROM search s \
+                CROSS JOIN LATERAL ( \
+                    SELECT start_offset, end_offset, start_byte, \
+                           created_at > now() - $1 * interval '1 microsecond' AS young \
+                    FROM walle.log_batches \
+                    WHERE partition = seg.p AND start_offset >= s.lo \
+                      AND start_offset <= (s.lo + s.hi) / 2 \
+                    ORDER BY start_offset DESC LIMIT 1) mid \
+                WHERE $1 > 0 AND s.lo < s.hi) \
+            SELECT hi AS start_offset, hi_byte AS start_byte FROM search \
+            ORDER BY hi - lo LIMIT 1) stop \
         WHERE h.partition = seg.p AND first.end_offset > r.next_offset \
           AND needed.pos > first.start_offset \
     ) held ON true \

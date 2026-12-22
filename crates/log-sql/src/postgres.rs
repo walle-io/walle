@@ -151,7 +151,8 @@
 //!   a trim of the shared partition (which holds only that row).
 //! - A *floor raise* takes the group's limits lock (`LIMITS_LOCK_CLASS`, a try-lock), then its
 //!   `log_floors` rows, and inserts `log_discards` rows. It reads `consumer_offsets` without
-//!   locking. Only floor raises and forgets write `log_floors`, both under the limits lock.
+//!   locking. What else writes `log_floors` only deletes: a forget and a replay's end, both under
+//!   the limits lock too, and the release of ended replays, whose groups no raise touches.
 //! - A *forget* waits for the group's limits lock first, holding nothing, then locks the group's
 //!   `consumer_offsets`, `log_floors` and `log_orphans` rows and inserts its audit row. A commit
 //!   or join that meets one of those rows waits for it, holding nothing it waits for in turn.

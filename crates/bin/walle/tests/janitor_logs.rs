@@ -10,7 +10,7 @@ use walle::janitor::{self, JanitorSettings, Limits};
 use walle_core::health::Readiness;
 use walle_core::instances::{Instance, InstanceRegistry, InstanceReport, Totals};
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogStore, Offset, WriterLease};
-use walle_core::retention::{BacklogLimits, ReplayLimits};
+use walle_core::retention::{BacklogLimits, LogRetention, ReplayLimits};
 use walle_telemetry::LogMetrics;
 use walle_telemetry::testing::MetricsCapture;
 use walle_testkit::{MemoryInstances, MemoryLog, MemoryReplays};
@@ -23,6 +23,29 @@ async fn commit(log: &MemoryLog, group: &str, at: u64) {
     };
     log.join(&g, &lease, 0).await.unwrap();
     log.commit(&g, &lease, 0, Offset(at)).await.unwrap();
+}
+
+/// A live instance whose config has `pipelines`.
+fn instance(pipelines: &[&str]) -> Instance {
+    Instance {
+        id: Uuid::from_u128(1),
+        hostname: "h".into(),
+        version: "0".into(),
+        roles: vec!["worker".into()],
+        started_at: 0,
+        last_seen: 0,
+        config_digest: String::new(),
+        report: InstanceReport {
+            readiness: Readiness::new().report(),
+            totals: Totals::default(),
+            slots: Vec::new(),
+            paused: BTreeMap::new(),
+            pipelines: pipelines.iter().map(|p| (*p).to_owned()).collect(),
+            blocked: None,
+            log: None,
+            cluster: None,
+        },
+    }
 }
 
 /// An orphaned group over the default `max_bytes` never blocks: its WARN names `walle log
@@ -47,28 +70,7 @@ async fn orphan_and_block_warnings() {
     commit(&log, "gone", 0).await;
 
     let registry = Arc::new(MemoryInstances::new());
-    registry
-        .heartbeat(&Instance {
-            id: Uuid::from_u128(1),
-            hostname: "h".into(),
-            version: "0".into(),
-            roles: vec!["worker".into()],
-            started_at: 0,
-            last_seen: 0,
-            config_digest: String::new(),
-            report: InstanceReport {
-                readiness: Readiness::new().report(),
-                totals: Totals::default(),
-                slots: Vec::new(),
-                paused: BTreeMap::new(),
-                pipelines: vec!["live".into()],
-                blocked: None,
-                log: None,
-                cluster: None,
-            },
-        })
-        .await
-        .unwrap();
+    registry.heartbeat(&instance(&["live"])).await.unwrap();
     let limits: Limits = Arc::new(|_| BacklogLimits {
         max_bytes: Some(1),
         ..BacklogLimits::default()
@@ -157,4 +159,83 @@ async fn orphan_and_block_warnings() {
         logged.contains("is under its discard: block limits again: source main's reader resumes"),
         "{logged}"
     );
+}
+
+/// A janitor that finds the group already forgotten (by another one, say) still says which
+/// replays it failed.
+#[tokio::test]
+async fn failed_replays_are_logged_when_the_group_was_forgotten_already() {
+    use walle_core::replay::{ReplayRange, ReplaySpec, ReplayStore, Selection};
+    let lines = walle_testkit::logs::Capture::start();
+    let log = Arc::new(MemoryLog::new(1));
+    log.join(
+        &ConsumerGroup("live".into()),
+        &ConsumerLease {
+            member: "m".into(),
+            epoch: 1,
+        },
+        0,
+    )
+    .await
+    .unwrap();
+    let store = Arc::new(MemoryReplays::new(log.clone()));
+    let spec = ReplaySpec {
+        pipeline: "gone".into(),
+        target: None,
+        selection: Selection::Offsets,
+        ranges: vec![ReplayRange {
+            partition: 0,
+            from: Offset(0),
+            to: Offset(0),
+            cursor: None,
+        }],
+        tables: Vec::new(),
+        keys: Vec::new(),
+        rate: None,
+        from_log_start: false,
+    };
+    let source = MemoryLog::DEFAULT_NAMESPACE.into();
+    store.create(&source, spec, None).await.unwrap();
+    // The orphan record of a group that has no rows any more.
+    log.mark_orphans(&["gone".to_owned()].into(), &[].into())
+        .await
+        .unwrap();
+    let registry = Arc::new(MemoryInstances::new());
+    registry.heartbeat(&instance(&["live"])).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let (task, mut report) = janitor::spawn(
+        log.clone(),
+        JanitorSettings {
+            interval: Duration::from_millis(50),
+            keep: Duration::ZERO,
+            batch: 5000,
+            vacuum_every: Duration::from_secs(1),
+            orphan_grace: Some(Duration::ZERO),
+            configured: ["live".to_owned()].into(),
+            pipeline_sources: BTreeMap::new(),
+            sources: Vec::new(),
+            registry,
+            replays: store,
+            replay_limits: ReplayLimits::default(),
+        },
+        Arc::new(|_| BacklogLimits::default()),
+        None,
+        LogMetrics::new(&MetricsCapture::new().meter()),
+        shutdown.clone(),
+    );
+    for _ in 0..3 {
+        tokio::time::timeout(Duration::from_secs(10), report.changed())
+            .await
+            .expect("a tick")
+            .unwrap();
+    }
+    shutdown.cancel();
+    task.await.unwrap();
+    let logged = lines.text();
+    let failed: Vec<&str> = logged
+        .lines()
+        .filter(|l| l.contains("WARN") && l.contains("rp-1"))
+        .collect();
+    assert_eq!(failed.len(), 1, "{logged}");
+    assert!(failed[0].contains("pipeline=gone"), "{logged}");
 }

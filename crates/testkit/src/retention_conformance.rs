@@ -1020,6 +1020,37 @@ pub async fn replay_holds_stop_at_keep<L: LogRetention>(
     assert_eq!(trimmed.entries, 10, "what a trim deletes without it");
 }
 
+/// With append times in offset order, the run ends exactly at the first batch younger than `keep`,
+/// wherever that is and wherever the replay is.
+pub async fn replay_holds_find_the_first_young_batch<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
+    set_time: impl AsyncFn(&L, u32, Offset, i64),
+) {
+    const HOUR: Duration = Duration::from_secs(3600);
+    let (root, log) = make(1).await;
+    let mut lsn = 1;
+    let mut starts = vec![0];
+    for size in [1, 7, 2, 3, 1, 1, 9] {
+        fill(&*log, 0, 1, size, &mut lsn).await;
+        starts.push(starts.last().unwrap() + size);
+    }
+    commit(&*log, "p", 0, *starts.last().unwrap()).await;
+    // At the start, inside the second batch and in the last one.
+    let replays = [("rp-1", 0, 0), ("rp-2", 4, 1), ("rp-3", 20, 15)];
+    for (id, at, _) in replays {
+        replay_at(&*log, id, 0, at).await;
+    }
+    let physical = own(&*root, 0).await.physical;
+    let old = root.usage().await.unwrap().now - 2 * 3_600_000_000;
+    for (n, &young) in starts.iter().enumerate() {
+        let expected = replays.map(|(id, _, first)| held(id, young.saturating_sub(first)));
+        assert_eq!(holds(&*root, HOUR).await, expected, "{n} old batches");
+        if n + 1 < starts.len() {
+            set_time(&*root, physical, Offset(young), old).await;
+        }
+    }
+}
+
 /// A floor would make a replay skip silently: a raise of its group does nothing.
 pub async fn replay_group_gets_no_floor<L: LogRetention>(
     make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),

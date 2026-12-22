@@ -427,7 +427,9 @@ pub struct ReplayGroupView {
     pub id: String,
     /// The pipeline it replays to.
     pub pipeline: String,
-    /// Entries only it holds; those that other replays hold too count.
+    /// Entries only it holds; those that other replays hold too count. Entries that are just
+    /// turning `log.retention.keep` old may be counted slightly early or late when they were not
+    /// appended in time order.
     pub held_entries: u64,
     /// Payload bytes of those entries.
     pub held_bytes: u64,

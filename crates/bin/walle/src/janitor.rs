@@ -28,7 +28,7 @@
 //! blocks a source, gets no floor and is never an orphan (`walle_core::retention`, "Replay
 //! groups"). Instead a replay that alone holds more than `log.replay.max_backlog` fails, which
 //! releases what it held. A replay ends with its pipeline: forgetting an orphaned one fails its
-//! open replays.
+//! open replays, and a pipeline of which only replays are left in the log is an orphan too.
 //!
 //! **Fail closed.** A failing store logs a WARN (at most once a minute) and ends the tick: the
 //! last block state stays published, so a blocked reader stays blocked while usage cannot be
@@ -206,6 +206,7 @@ pub fn spawn(
             vacuuming: None,
             error_warned: None,
             replays_warned: None,
+            forget_warned: HashMap::new(),
         };
         let mut ticker = tokio::time::interval(janitor.settings.interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -265,6 +266,8 @@ struct Janitor {
     error_warned: Option<Instant>,
     /// When a failure to read or release what replays hold was last logged.
     replays_warned: Option<Instant>,
+    /// When each orphan that could not be forgotten was last logged.
+    forget_warned: HashMap<String, Instant>,
 }
 
 impl Drop for Janitor {
@@ -457,13 +460,16 @@ impl Janitor {
     /// judged orphans still in the log are returned.
     ///
     /// A replay's group is in no config and never an orphan; what another version recorded of one
-    /// is forgotten. The replays of a pipeline that is forgotten fail with it, or they would hold
-    /// the log with nothing left to run them.
+    /// is forgotten. It stands for its pipeline instead: a pipeline no instance has is orphaned
+    /// while its own group or an open replay's is in the log, and its replays fail when it is
+    /// forgotten, or they would hold the log with nothing left to run them.
+    ///
+    /// A pipeline that cannot be forgotten stays an orphan, and the tick goes on.
     async fn orphans(&mut self, usage: &mut LogUsage) -> Result<BTreeMap<String, i64>, LogError> {
         let unjudged = |judged: &BTreeMap<String, i64>, usage: &LogUsage| {
             judged
                 .iter()
-                .filter(|(group, _)| usage.groups.iter().any(|g| g.group == **group))
+                .filter(|(group, _)| usage.groups.iter().any(|g| pipeline_of(&g.group) == *group))
                 .map(|(group, seen)| (group.clone(), *seen))
                 .collect()
         };
@@ -490,9 +496,24 @@ impl Janitor {
         let orphaned: BTreeSet<String> = usage
             .groups
             .iter()
-            .filter(|g| !known.contains(&g.group) && is_replay_group(&g.group).is_none())
-            .map(|g| g.group.clone())
+            .map(|g| pipeline_of(&g.group))
+            .filter(|pipeline| !known.contains(*pipeline))
+            .map(str::to_owned)
             .collect();
+        // A forget deletes the record of an orphan. One that is out of the log without it (its
+        // last replay ended) would keep its record: clear the ones judged before, by this janitor
+        // or, on its first judgement, by any.
+        let mut recorded: Vec<String> = self.judged.keys().cloned().collect();
+        if !self.judged_once {
+            recorded.extend(
+                self.log
+                    .orphans()
+                    .await?
+                    .into_iter()
+                    .map(|(group, _)| group),
+            );
+        }
+        known.extend(recorded.into_iter().filter(|g| !orphaned.contains(g)));
         let replays = usage.groups.iter().map(|g| &g.group);
         known.extend(replays.filter(|g| is_replay_group(g).is_some()).cloned());
         let marked = self.log.mark_orphans(&orphaned, &known).await?;
@@ -509,18 +530,30 @@ impl Janitor {
                     &group,
                     ForgetBy::Grace,
                 )
-                .await
-                .map_err(|error| match error {
-                    ReplayError::Log(error) => error,
-                    error => LogError::Backend(Box::new(error)),
-                })?;
+                .await;
+                let forgotten = match forgotten {
+                    Ok(forgotten) => forgotten,
+                    Err(error) => {
+                        self.warn_not_forgotten(&group, &error);
+                        still.insert(group, first_seen);
+                        continue;
+                    }
+                };
                 let partitions = forgotten.partitions;
-                usage.groups.retain(|g| {
-                    let pipeline = is_replay_group(&g.group).map_or(&*g.group, |(p, _)| p);
-                    pipeline != group
-                });
+                usage.groups.retain(|g| pipeline_of(&g.group) != group);
                 self.orphan_warned.remove(&group);
-                // 0: another janitor forgot it first.
+                self.forget_warned.remove(&group);
+                if !forgotten.replays.is_empty() {
+                    let ids: Vec<&str> = forgotten.replays.iter().map(|id| id.0.as_str()).collect();
+                    tracing::warn!(
+                        pipeline = %group,
+                        orphaned_for = %humantime::format_duration(whole_secs(orphaned_for)),
+                        failed_replays = %ids.join(", "),
+                        "failed the open replays of an orphaned pipeline after log.orphan_grace; \
+                         what they held is released"
+                    );
+                }
+                // 0: another janitor forgot it first, or only its replays were left.
                 if partitions == 0 {
                     continue;
                 }
@@ -530,12 +563,6 @@ impl Janitor {
                     partitions,
                     entries,
                     bytes,
-                    failed_replays = %forgotten
-                        .replays
-                        .iter()
-                        .map(|id| id.0.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
                     "forgot an orphaned consumer group after log.orphan_grace; its entries no \
                      longer hold retention"
                 );
@@ -544,9 +571,30 @@ impl Janitor {
             }
             still.insert(group, first_seen);
         }
+        self.forget_warned
+            .retain(|group, _| still.contains_key(group));
         self.judged.clone_from(&still);
         self.judged_once = true;
         Ok(still)
+    }
+
+    /// Log, at most every [`ERROR_WARN_EVERY`] per pipeline, that orphan `group` could not be
+    /// forgotten.
+    fn warn_not_forgotten(&mut self, group: &str, error: &ReplayError) {
+        if self
+            .forget_warned
+            .get(group)
+            .is_some_and(|last| last.elapsed() < ERROR_WARN_EVERY)
+        {
+            return;
+        }
+        tracing::warn!(
+            pipeline = %group,
+            %error,
+            "log janitor: cannot forget the orphaned pipeline or fail its replays; they hold \
+             retention until it can"
+        );
+        self.forget_warned.insert(group.to_owned(), Instant::now());
     }
 
     /// Log each orphan at most every [`ORPHAN_WARN_EVERY`]: what it holds, when it is
@@ -579,6 +627,18 @@ impl Janitor {
                 .find(|s| s.group == *group)
                 .map(|state| orphan_over_note(state, &(self.limits)(group)))
                 .unwrap_or_default();
+            self.orphan_warned.insert(group.clone(), Instant::now());
+            if !usage.groups.iter().any(|g| g.group == *group) {
+                tracing::warn!(
+                    pipeline = %group,
+                    orphaned_for = %humantime::format_duration(whole_secs(orphaned_for)),
+                    forgotten_in,
+                    "pipeline {group} is orphaned: no running instance's config has it, and only \
+                     its replays are left, which nothing can run and which hold retention; run \
+                     `walle log forget-group {group}` to fail them now"
+                );
+                continue;
+            }
             tracing::warn!(
                 pipeline = %group,
                 orphaned_for = %humantime::format_duration(whole_secs(orphaned_for)),
@@ -589,7 +649,6 @@ impl Janitor {
                  {group}, and it holds retention; run `walle log forget-group {group}` to \
                  forget it now{over}"
             );
-            self.orphan_warned.insert(group.clone(), Instant::now());
         }
         self.orphan_warned
             .retain(|group, _| orphans.contains_key(group));
@@ -1057,6 +1116,11 @@ fn orphan_over_note(state: &BacklogState, limits: &BacklogLimits) -> String {
          log grows until it is forgotten",
         reached(state, limits)
     )
+}
+
+/// The pipeline whose group `group` is, or whose replay's.
+fn pipeline_of(group: &str) -> &str {
+    is_replay_group(group).map_or(group, |(pipeline, _)| pipeline)
 }
 
 /// The entries and bytes `group` holds over the partitions.
@@ -1815,9 +1879,9 @@ mod tests {
         let mut running = start(log.clone(), settings(&["live"], registry), limits);
         let report = running.until("blocked", |r| r.blocked.is_some()).await;
         assert!(report.orphans.is_empty(), "not judged: {report:?}");
-        assert_eq!(report.blocked.unwrap().pipelines, ["live"]);
+        assert_eq!(report.blocked.as_ref().unwrap().pipelines, ["live"]);
         let report = running.ticks(5).await;
-        assert_eq!(report.blocked.unwrap().pipelines, ["live"]);
+        assert_eq!(report.blocked.as_ref().unwrap().pipelines, ["live"]);
         assert_eq!(
             running.blocked.blocked().map(|b| b.pipelines),
             Some(vec!["live".to_owned()])
@@ -2817,5 +2881,226 @@ mod tests {
         running.ticks(3).await;
         assert!(probe.holds.load(Ordering::SeqCst) > 0);
         running.stop().await;
+    }
+
+    /// A replay store whose `list` fails while `broken`.
+    struct Unlistable {
+        inner: Arc<MemoryReplays>,
+        broken: AtomicBool,
+    }
+
+    #[async_trait]
+    impl ReplayStore for Unlistable {
+        async fn create(
+            &self,
+            namespace: &SourceId,
+            spec: walle_core::replay::ReplaySpec,
+            created_by: Option<&str>,
+        ) -> Result<walle_core::replay::Replay, ReplayError> {
+            self.inner.create(namespace, spec, created_by).await
+        }
+
+        async fn get(
+            &self,
+            id: &ReplayId,
+        ) -> Result<Option<walle_core::replay::Replay>, ReplayError> {
+            self.inner.get(id).await
+        }
+
+        async fn list(
+            &self,
+            pipeline: Option<&str>,
+            states: &[ReplayState],
+        ) -> Result<Vec<walle_core::replay::Replay>, ReplayError> {
+            if self.broken.load(Ordering::SeqCst) {
+                return Err(ReplayError::Backend("a row does not decode".into()));
+            }
+            self.inner.list(pipeline, states).await
+        }
+
+        async fn claim_running(
+            &self,
+            id: &ReplayId,
+            epoch: u64,
+        ) -> Result<walle_core::replay::Replay, ReplayError> {
+            self.inner.claim_running(id, epoch).await
+        }
+
+        async fn progress(
+            &self,
+            id: &ReplayId,
+            epoch: u64,
+            delta: walle_core::replay::ReplayCounters,
+        ) -> Result<(), ReplayError> {
+            self.inner.progress(id, epoch, delta).await
+        }
+
+        async fn finish(
+            &self,
+            id: &ReplayId,
+            epoch: u64,
+            state: ReplayState,
+            failure: Option<ReplayFailure>,
+        ) -> Result<walle_core::replay::Replay, ReplayError> {
+            self.inner.finish(id, epoch, state, failure).await
+        }
+
+        async fn fail(
+            &self,
+            id: &ReplayId,
+            failure: ReplayFailure,
+        ) -> Result<walle_core::replay::Replay, ReplayError> {
+            self.inner.fail(id, failure).await
+        }
+
+        async fn cancel(&self, id: &ReplayId) -> Result<ReplayState, ReplayError> {
+            self.inner.cancel(id).await
+        }
+
+        async fn release_ended(&self) -> Result<Vec<String>, ReplayError> {
+            self.inner.release_ended().await
+        }
+    }
+
+    /// An orphan that cannot be forgotten stays one, and the tick goes on: the block state is
+    /// published, floors are raised and the other partitions trimmed. It is forgotten once it can
+    /// be.
+    #[tokio::test]
+    async fn an_orphan_that_cannot_be_forgotten_does_not_stop_the_tick() {
+        let log = Arc::new(MemoryLog::new(2));
+        for p in 0..2 {
+            fill(&log, p, 2, 10).await;
+        }
+        commit(&log, "gone", 0, 0).await;
+        commit(&log, "live", 1, 10).await;
+        commit(&log, "old", 0, 0).await;
+        let store = Arc::new(Unlistable {
+            inner: Arc::new(MemoryReplays::new(log.clone())),
+            broken: AtomicBool::new(true),
+        });
+        let configured = ["live", "old"];
+        let settings = JanitorSettings {
+            orphan_grace: Some(Duration::ZERO),
+            replays: store.clone(),
+            ..settings(&configured, Fixed::with(&configured))
+        };
+        let limits: Limits = Arc::new(|group| BacklogLimits {
+            max_messages: Some(1),
+            discard: match group {
+                "live" => BacklogDiscard::Block,
+                _ => BacklogDiscard::Old,
+            },
+            ..BacklogLimits::default()
+        });
+        let mut running = start(log.clone(), settings, limits);
+        let report = running
+            .until("partition 1 trimmed", |r| {
+                start_of(r, 1) == Some(Offset(10))
+            })
+            .await;
+        assert_eq!(report.orphans, ["gone"]);
+        assert_eq!(report.blocked.as_ref().unwrap().pipelines, ["live"]);
+        assert_eq!(running.blocked.blocked().unwrap().pipelines, ["live"]);
+        assert!(
+            log.floor(&ConsumerGroup("old".into()), 0)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(start_of(&report, 0), Some(Offset(0)), "still held");
+        store.broken.store(false, Ordering::SeqCst);
+        running
+            .until("forgotten", |r| {
+                r.orphans.is_empty() && start_of(r, 0) == Some(Offset(20))
+            })
+            .await;
+        running.stop().await;
+    }
+
+    /// An open replay of a pipeline that nothing runs and that has no group of its own (it never
+    /// joined, or was forgotten before the replay was created) is that pipeline's orphan: failed
+    /// after the grace, not before.
+    #[tokio::test]
+    async fn a_replay_of_an_unknown_pipeline_ends_after_the_grace() {
+        let (log, store, live) = with_replay().await;
+        let gone = replay(&store, "gone", 0, 40).await;
+        let settings = JanitorSettings {
+            orphan_grace: Some(Duration::from_secs(1)),
+            ..with(&store, ReplayLimits::default())
+        };
+        let started = std::time::Instant::now();
+        let mut running = start(log.clone(), settings, no_limits());
+        let report = running.until("the orphan", |r| !r.orphans.is_empty()).await;
+        assert_eq!(report.orphans, ["gone"], "by its pipeline's name");
+        assert_eq!(state(&store, &gone).await, ReplayState::Pending);
+        running
+            .until("trimmed to the live replay", |r| {
+                start_of(r, 0) == Some(Offset(10))
+            })
+            .await;
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        assert_eq!(state(&store, &gone).await, ReplayState::Failed);
+        assert_eq!(state(&store, &live).await, ReplayState::Pending);
+        let report = running.ticks(2).await;
+        assert_eq!(report.orphans, [""; 0]);
+        assert_eq!(log.orphans().await.unwrap(), []);
+        running.stop().await;
+    }
+
+    /// Nothing is judged without a live instance, and a pipeline that some instance has is no
+    /// orphan because it has not joined or committed yet.
+    #[tokio::test]
+    async fn a_replay_of_a_configured_or_unjudged_pipeline_is_kept() {
+        let (log, store, _) = with_replay().await;
+        let new = replay(&store, "new", 0, 40).await;
+        let elsewhere = replay(&store, "elsewhere", 0, 40).await;
+        let registry = Arc::new(Fixed::default());
+        let settings = JanitorSettings {
+            orphan_grace: Some(Duration::ZERO),
+            configured: ["live".to_owned(), "new".to_owned()].into(),
+            registry: registry.clone(),
+            ..with(&store, ReplayLimits::default())
+        };
+        let mut running = start(log.clone(), settings, no_limits());
+        running.until("measured", |r| r.usage.is_some()).await;
+        let report = running.ticks(3).await;
+        assert_eq!(report.orphans, [""; 0], "no live instance");
+        registry.add(&["elsewhere"], now_micros());
+        registry.fail.store(true, Ordering::SeqCst);
+        running.ticks(3).await;
+        registry.fail.store(false, Ordering::SeqCst);
+        let report = running.ticks(3).await;
+        assert_eq!(report.orphans, [""; 0]);
+        for replay in [&new, &elsewhere] {
+            assert_eq!(state(&store, replay).await, ReplayState::Pending);
+        }
+        running.stop().await;
+    }
+
+    /// The orphan record of a pipeline that only a replay was left of goes with the replay, also
+    /// when another janitor made it: it would list the pipeline as orphaned for ever.
+    #[tokio::test]
+    async fn an_orphan_record_goes_with_its_last_replay() {
+        let (log, store, live) = with_replay().await;
+        store.cancel(&live.id).await.unwrap();
+        for restarted in [false, true] {
+            // At the end of the log: nothing else holds it, so the rest is trimmed.
+            let gone = replay(&store, "gone", 40, 40).await;
+            let settings = with(&store, ReplayLimits::default());
+            let mut running = start(log.clone(), settings.clone(), no_limits());
+            running.until("the orphan", |r| r.orphans == ["gone"]).await;
+            if restarted {
+                running.stop().await;
+                store.cancel(&gone.id).await.unwrap();
+                running = start(log.clone(), settings, no_limits());
+                running.until("measured", |r| r.usage.is_some()).await;
+            } else {
+                store.cancel(&gone.id).await.unwrap();
+                running.until("ended", |r| r.orphans.is_empty()).await;
+            }
+            running.ticks(2).await;
+            assert_eq!(log.orphans().await.unwrap(), [], "restarted: {restarted}");
+            running.stop().await;
+        }
     }
 }

@@ -61,6 +61,14 @@ async fn replay_holds_stop_at_keep() {
 }
 
 #[tokio::test]
+async fn replay_holds_find_the_first_young_batch() {
+    c::replay_holds_find_the_first_young_batch(rooted, async |log: &MemoryLog, p, start, at| {
+        log.test_set_append_time(p, start, at).await
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn run_namespaces() {
     c::run_namespaces(seeded, unadopt).await;
 }

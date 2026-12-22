@@ -167,3 +167,46 @@ pub async fn migrate_up_to(pool: &PgPool, version: i64) -> Result<(), MigrateErr
     conn.close().await?;
     Ok(())
 }
+
+/// Append `n` batches of one entry and one byte to physical partition `physical` of `log`, one a
+/// minute, the last one now.
+pub async fn seed_minutes(log: &PgLog, physical: u32, n: i64) -> Result<(), LogError> {
+    let mut tx = log.read_pool().begin_with(BEGIN).await.map_err(backend)?;
+    for statement in [
+        "INSERT INTO walle.log_batches \
+             (partition, start_offset, end_offset, start_byte, payload, created_at) \
+         SELECT h.partition, h.next_offset + i, h.next_offset + i + 1, h.next_byte + i, '\\x00', \
+                now() - ($2 - 1 - i) * interval '1 minute' \
+         FROM walle.log_heads h, generate_series(0, $2 - 1) AS i WHERE h.partition = $1",
+        "UPDATE walle.log_heads SET next_offset = next_offset + $2, next_byte = next_byte + $2 \
+         WHERE partition = $1",
+    ] {
+        sqlx::query(statement)
+            .bind(offset_param(Offset(physical.into())) as i32)
+            .bind(n)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+    }
+    tx.commit().await.map_err(backend)
+}
+
+/// How many rows of the log's batches one `replay_holds` under `keep` reads.
+pub async fn replay_holds_rows_read(
+    log: &PgLog,
+    keep: std::time::Duration,
+) -> Result<i64, LogError> {
+    let mut tx = log.read_pool().begin_with(BEGIN).await.map_err(backend)?;
+    sqlx::query(crate::retention::REPLAY_HOLDS)
+        .bind(i64::try_from(keep.as_micros()).unwrap_or(i64::MAX))
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+    sqlx::query_scalar(
+        "SELECT (seq_tup_read + COALESCE(idx_tup_fetch, 0))::int8 \
+         FROM pg_stat_xact_user_tables WHERE relid = 'walle.log_batches'::regclass",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(backend)
+}

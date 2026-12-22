@@ -1169,6 +1169,13 @@ async fn replay_holds_stop_at_keep() {
 }
 
 #[tokio::test]
+async fn replay_holds_find_the_first_young_batch() {
+    let dirs = Dirs::default();
+    r::replay_holds_find_the_first_young_batch(async |n| dirs.rooted(n).await, set_append_time)
+        .await;
+}
+
+#[tokio::test]
 async fn retention_run_all() {
     let dirs = Dirs::default();
     r::run_all(async |n| dirs.rooted(n).await).await;

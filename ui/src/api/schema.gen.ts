@@ -1477,7 +1477,9 @@ export interface components {
             pipeline: string;
             /**
              * Format: int64
-             * @description Entries only it holds; those that other replays hold too count.
+             * @description Entries only it holds; those that other replays hold too count. Entries that are just
+             *     turning `log.retention.keep` old may be counted slightly early or late when they were not
+             *     appended in time order.
              */
             held_entries: number;
             /**
