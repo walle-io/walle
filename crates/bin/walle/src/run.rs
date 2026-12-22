@@ -2250,6 +2250,7 @@ sources:
             functions: Vec::new(),
             on_transform_error: Default::default(),
             python: None,
+            replay: Default::default(),
             written: None,
             interpolated: Default::default(),
         };
@@ -2878,6 +2879,7 @@ pipelines:
             functions: Vec::new(),
             on_transform_error: Default::default(),
             python: None,
+            replay: Default::default(),
             written: None,
             interpolated: Default::default(),
         }

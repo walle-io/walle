@@ -47,6 +47,8 @@ Replays of the log.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `log.replay.max_backlog` | object |  | The most of the log one replay may hold on its own: changes that every pipeline is past and that are older than `log.retention.keep`, kept only for the replay. A replay above a limit fails and releases them. |
+| `log.replay.max_running` | integer | `1` | Replays of one pipeline that run at once, at least 1, over all instances. The others wait as `pending`, oldest first. Lowering it stops no replay that is running. |
+| `log.replay.parallelism` | integer | `4` | Partitions one replay reads and delivers at once, at least 1. |
 
 ### `log.replay.max_backlog`
 
@@ -144,6 +146,7 @@ Which changes of a source reach which sink.
 | `pipelines[].on_transform_error` | string | `dead` | What a filter, route or column error does to the change. Omitted: `dead`. Values: `dead` (The change is parked dead), `skip` (The change is skipped, leaving a tombstone). |
 | `pipelines[].ops` | array of string or null | `null` | Ops that reach the sink. Omitted: every op. Values: `insert`, `update`, `delete`, `truncate`, `message`, `read` (A row read by a backfill or an initial snapshot: its current state, not a change). |
 | `pipelines[].python` | object or null |  | How this pipeline's Python `functions` run. Omitted: in this process. Needs `functions`. |
+| `pipelines[].replay` | object |  | Where replays of this pipeline can go besides its own sink. Omitted: nowhere else. |
 | `pipelines[].route` | map of string | `{}` | Route field (declared by the sink kind) to CEL expression. |
 | `pipelines[].sink` | object | required | Where the changes are delivered. |
 | `pipelines[].source` | string | required | Id of one of `sources`. |
@@ -196,6 +199,15 @@ Replaces the values of the listed columns with a keyed hash: the lowercase hex H
 | --- | --- | --- | --- |
 | `pipelines[].columns[].hash.columns` | array of string | required | Columns to hash. |
 | `pipelines[].columns[].hash.key` | string | required | The HMAC key: at least 16 bytes, normally `${NAME}` taken from the environment. It is never shown: `walle describe`, the API and error messages print `<redacted>`. |
+
+### `pipelines[].columns[].mask.<name>`
+
+Column name to how much of its text is kept; the rest becomes `****`. Applied to `key`, `before` and `after`. The result is always text, and a null stays null. A column is listed in only one of `cast`, `mask` and `hash`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].columns[].mask.<name>.keep_first` | integer | `0` | Characters kept at the start. |
+| `pipelines[].columns[].mask.<name>.keep_last` | integer | `0` | Characters kept at the end. Masking `5551234567` with `keep_last: 4` gives `****4567`. A text no longer than `keep_first + keep_last` becomes just `****`, so the length of a hidden value never shows. |
 
 ### `pipelines[].enrich[]`
 
@@ -273,6 +285,24 @@ Settings of the worker pool. Only with `runtime: process_pool`. Omitted: the def
 | --- | --- | --- | --- |
 | `pipelines[].python.pool.max_memory` | string or integer or null | `null` | Most resident memory of one child; past it the child is killed and replaced. A byte size, e.g. `512MiB`. Omitted: no limit. |
 | `pipelines[].python.pool.size` | integer | `2` | Child processes, 1 to 64. Omitted: 2. |
+
+### `pipelines[].replay`
+
+Where replays of this pipeline can go besides its own sink. Omitted: nowhere else.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].replay.targets` | map of object |  | The sinks a replay can deliver to in place of the pipeline's own, by the name it is started with. A replay uses the pipeline's current selection, transform and `route`, so the target's kind must take the fields `route` sets. A replay that is resumed after a restart goes on with the target as it is configured then; one whose target is gone from the config fails. |
+
+### `pipelines[].replay.targets.<name>`
+
+The sinks a replay can deliver to in place of the pipeline's own, by the name it is started with. A replay uses the pipeline's current selection, transform and `route`, so the target's kind must take the fields `route` sets. A replay that is resumed after a restart goes on with the target as it is configured then; one whose target is gone from the config fails.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipelines[].replay.targets.<name>.config` | object or null | `null` | The options of the sink kind, as in `sink.config`: see Sinks. |
+| `pipelines[].replay.targets.<name>.delivery` | string or null | `null` | Delivery guarantee of replays to this target; the sink kind must support it. Omitted: the pipeline's `sink.delivery`. Values: `at_most_once`, `at_least_once`, `exactly_once`. |
+| `pipelines[].replay.targets.<name>.kind` | string | required | The sink kind. Values: `kafka`, `nats`, `redis`, `sns`, `sqs`, `stdout`, `webhook`. |
 
 ### `pipelines[].sink`
 

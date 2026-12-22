@@ -9,15 +9,16 @@ use std::path::Path;
 
 use walle_core::migrations::MigrationStatus;
 use walle_core::preflight::{Finding, Severity};
+use walle_core::replay::{ReplayId, replay_scope};
 use walle_core::retention::{
     BacklogDiscard, LimitKind, LogUsage, ReplayHold, evaluate_backlogs, evaluate_unconsumed,
     is_replay_group,
 };
-use walle_core::sink::SinkCheck;
+use walle_core::sink::{DeliveryGuarantee, SinkCheck};
 use walle_source_postgres::preflight::{SourceTarget, check_source};
 use walle_source_postgres::{EnrichStartError, PgEnricher};
 
-use crate::config::{Config, SystemBackend, SystemDbMigrations};
+use crate::config::{Config, PipelineConfig, SystemBackend, SystemDbMigrations};
 use crate::migrate::{pending_list, status_all};
 use crate::redact::passwords;
 use crate::registry::default_sink_registry;
@@ -136,26 +137,20 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
             ),
         ));
     }
-    for pipeline in &config.pipelines {
-        let subject = format!("pipeline {}", pipeline.id);
+    for (subject, pipeline) in &deliveries(config) {
         // Error texts may echo the sink config (a webhook URL, say): drop its strings.
         let mut leaves = Vec::new();
         string_leaves(&pipeline.sink.config, &mut leaves);
         match build_transform(&registry, pipeline) {
             Ok(transform) if transform.route_may_split_keys() => findings.push(Finding::new(
-                &subject,
+                subject,
                 "transform",
                 Severity::Warn,
                 ROUTE_SPLITS_KEYS,
             )),
-            Ok(_) => findings.push(Finding::new(
-                &subject,
-                "transform",
-                Severity::Ok,
-                "compiles",
-            )),
+            Ok(_) => findings.push(Finding::new(subject, "transform", Severity::Ok, "compiles")),
             Err(e) => findings.push(Finding::new(
-                &subject,
+                subject,
                 "transform",
                 Severity::Fail,
                 scrub_leaves(e.to_string(), &leaves),
@@ -163,7 +158,7 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
         }
         if pipeline.rekeys() {
             findings.push(Finding::new(
-                &subject,
+                subject,
                 "transform",
                 Severity::Warn,
                 ROUTE_REKEYS,
@@ -172,7 +167,7 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
         // Never print the sink's config: only its kind and delivery.
         findings.push(match build_sink(&registry, pipeline) {
             Ok(_) => Finding::new(
-                &subject,
+                subject,
                 "sink",
                 Severity::Ok,
                 format!(
@@ -182,7 +177,7 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
                 ),
             ),
             Err(e) => Finding::new(
-                &subject,
+                subject,
                 "sink",
                 Severity::Fail,
                 scrub_leaves(e.to_string(), &leaves),
@@ -192,8 +187,22 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
     findings
 }
 
+/// What each pipeline delivers to: its own sink, then each of its replay targets (the pipeline with
+/// the target as its sink), with the subject of its findings.
+fn deliveries(config: &Config) -> Vec<(String, PipelineConfig)> {
+    let mut all = Vec::new();
+    for pipeline in &config.pipelines {
+        let subject = format!("pipeline {}", pipeline.id);
+        all.push((subject.clone(), pipeline.clone()));
+        for (name, targeted) in pipeline.replay_targets() {
+            all.push((format!("{subject} replay target {name}"), targeted));
+        }
+    }
+    all
+}
+
 /// Every string of at least 4 characters inside `value`, nested ones included.
-fn string_leaves(value: &serde_json::Value, out: &mut Vec<String>) {
+pub(crate) fn string_leaves(value: &serde_json::Value, out: &mut Vec<String>) {
     match value {
         serde_json::Value::String(s) if s.chars().count() >= 4 => out.push(s.clone()),
         serde_json::Value::Array(items) => items.iter().for_each(|v| string_leaves(v, out)),
@@ -203,7 +212,7 @@ fn string_leaves(value: &serde_json::Value, out: &mut Vec<String>) {
 }
 
 /// `message` with each of `leaves` (longest first) replaced by `<redacted>`.
-fn scrub_leaves(mut message: String, leaves: &[String]) -> String {
+pub(crate) fn scrub_leaves(mut message: String, leaves: &[String]) -> String {
     let mut sorted: Vec<&String> = leaves.iter().collect();
     sorted.sort_by_key(|l| std::cmp::Reverse(l.len()));
     for leaf in sorted {
@@ -365,15 +374,20 @@ fn sqlite_file_finding(path: &Path) -> Finding {
     }
 }
 
-/// Each pipeline's connected sink check, for the kinds that have one (`SinkFactory::check`),
-/// with the values `${NAME}` interpolated into the config masked as in every sink error.
+/// The connected check of each pipeline's sink and replay targets, for the kinds that have one
+/// (`SinkFactory::check`), with the values `${NAME}` interpolated into the config masked as in every sink error.
 async fn sink_findings(config: &Config) -> Vec<Finding> {
     let registry = default_sink_registry();
     let mut findings = Vec::new();
-    for pipeline in &config.pipelines {
+    for (subject, pipeline) in &deliveries(config) {
         let routed: Vec<&str> = pipeline.route.keys().map(String::as_str).collect();
+        let own = format!("pipeline {}", pipeline.id);
+        // An `exactly_once` replay keeps its position under a name of its own, which the sink must
+        // take too: checked with that of an example.
+        let example = replay_scope(&pipeline.id, &ReplayId::of(0, 0));
+        let replayed = *subject != own && pipeline.sink.delivery == DeliveryGuarantee::ExactlyOnce;
         let target = SinkCheck {
-            pipeline: &pipeline.id,
+            pipeline: if replayed { &example } else { &pipeline.id },
             delivery: pipeline.sink.delivery,
             config: pipeline.sink.config.clone(),
             routed_fields: &routed,
@@ -385,7 +399,7 @@ async fn sink_findings(config: &Config) -> Vec<Finding> {
         let mut found = match tokio::time::timeout(SINK_CHECK_TIMEOUT, check).await {
             Ok(found) => found,
             Err(_) => vec![Finding::new(
-                &format!("pipeline {}", pipeline.id),
+                subject,
                 "connect",
                 Severity::Fail,
                 format!(
@@ -395,6 +409,7 @@ async fn sink_findings(config: &Config) -> Vec<Finding> {
             )],
         };
         for finding in &mut found {
+            finding.subject.clone_from(subject);
             finding.message = pipeline
                 .interpolated
                 .mask(std::mem::take(&mut finding.message));
@@ -1077,6 +1092,39 @@ pipelines:
         assert!(!out.contains("abcd1234"), "{out}");
     }
 
+    /// A replay target is checked like a pipeline's sink, under its own name.
+    #[tokio::test]
+    async fn replay_targets_are_checked() {
+        let with = |target: &str| {
+            let replay =
+                format!("sink: {{ kind: stdout }}, replay: {{ targets: {{ side: {target} }} }}");
+            MINIMAL.replace("sink: { kind: stdout }", &replay)
+        };
+        let (ok, out) = check_yaml(
+            &with("{ kind: webhook, config: { url: 'http://h/x' } }"),
+            false,
+            false,
+        )
+        .await;
+        assert!(ok, "{out}");
+        assert!(
+            out.contains("ok    pipeline p1 replay target side: sink: webhook, at_least_once"),
+            "{out}"
+        );
+        let (ok, out) = check_yaml(
+            &with("{ kind: webhook, config: { url: 'nope://s3cretpart' } }"),
+            false,
+            false,
+        )
+        .await;
+        assert!(!ok, "{out}");
+        assert!(
+            out.contains("fail  pipeline p1 replay target side: sink: "),
+            "{out}"
+        );
+        assert!(!out.contains("s3cretpart"), "{out}");
+    }
+
     #[test]
     fn scrub_leaves_walks_nested_strings() {
         let config = serde_json::json!({"a": "secret-1", "b": {"c": ["tok-2", "ab"]}, "d": 12345});
@@ -1295,6 +1343,22 @@ pipelines:
             !shown.contains("nats-s3cret") && !shown.contains("tok-s3cret-value"),
             "{shown}"
         );
+    }
+
+    /// `--connect` looks at a replay target's server too.
+    #[tokio::test]
+    #[cfg(feature = "nats")]
+    async fn check_connects_to_replay_targets() {
+        let target = "{ kind: nats, delivery: exactly_once, \
+                      config: { servers: 'nats://127.0.0.1:1', subject: 'cdc.{table}' } }";
+        let replay =
+            format!("sink: {{ kind: stdout }}, replay: {{ targets: {{ side: {target} }} }}");
+        let yaml = MINIMAL.replace("sink: { kind: stdout }", &replay);
+        let config = Config::parse_with_env(&yaml, |_| None).unwrap();
+        let findings = sink_findings(&config).await;
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].subject, "pipeline p1 replay target side");
+        assert_eq!(findings[0].severity, Severity::Fail);
     }
 
     #[tokio::test]

@@ -10,6 +10,7 @@ use bytesize::ByteSize;
 use serde::{Deserialize, Deserializer};
 use walle_api::config::ApiConfig;
 use walle_core::cluster::ClusterMode;
+use walle_core::replay::ReplayError;
 use walle_core::retention::{BacklogDiscard, BacklogLimits, ReplayLimits};
 use walle_core::sink::{DeliveryGuarantee, SinkRegistry};
 use walle_core::{Op, RouteField};
@@ -472,17 +473,40 @@ impl Default for BacklogConfig {
 }
 
 /// `log.replay`: replays of the log.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct ReplayConfig {
     /// The most of the log one replay may hold on its own: changes that every pipeline is past
     /// and that are older than `log.retention.keep`, kept only for the replay. A replay above a
     /// limit fails and releases them.
     pub max_backlog: ReplayBacklogConfig,
+    /// Partitions one replay reads and delivers at once, at least 1.
+    pub parallelism: u32,
+    /// Replays of one pipeline that run at once, at least 1, over all instances. The others wait as
+    /// `pending`, oldest first. Lowering it stops no replay that is running.
+    pub max_running: u32,
+}
+
+impl Default for ReplayConfig {
+    fn default() -> Self {
+        Self {
+            max_backlog: ReplayBacklogConfig::default(),
+            parallelism: 4,
+            max_running: 1,
+        }
+    }
 }
 
 impl ReplayConfig {
     fn validate(&self) -> Result<(), String> {
+        for (key, value) in [
+            ("parallelism", self.parallelism),
+            ("max_running", self.max_running),
+        ] {
+            if value == 0 {
+                return Err(format!("log.replay.{key} must be at least 1"));
+            }
+        }
         let ReplayBacklogConfig {
             max_messages,
             max_bytes,
@@ -1063,6 +1087,9 @@ pub struct PipelineConfig {
     /// Needs `functions`.
     #[serde(default)]
     pub python: Option<PipelinePythonConfig>,
+    /// Where replays of this pipeline can go besides its own sink. Omitted: nowhere else.
+    #[serde(default)]
+    pub replay: PipelineReplayConfig,
     /// `filter` and `route` as written in the file, before `${NAME}` interpolation; `None` for a
     /// pipeline not loaded from YAML (nothing was interpolated). See [`Written`].
     #[serde(skip)]
@@ -1924,6 +1951,78 @@ pub struct SinkConfig {
     pub delivery: DeliveryGuarantee,
 }
 
+/// `pipelines[].replay`: replays of the pipeline.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct PipelineReplayConfig {
+    /// The sinks a replay can deliver to in place of the pipeline's own, by the name it is started
+    /// with. A replay uses the pipeline's current selection, transform and `route`, so the target's
+    /// kind must take the fields `route` sets. A replay that is resumed after a restart goes on
+    /// with the target as it is configured then; one whose target is gone from the config fails.
+    pub targets: BTreeMap<String, ReplayTargetConfig>,
+}
+
+/// One of `pipelines[].replay.targets`: a sink.
+// `Debug` is redacting: see the impl.
+#[derive(Clone, PartialEq, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayTargetConfig {
+    /// The sink kind.
+    pub kind: String,
+    /// The options of the sink kind, as in `sink.config`: see Sinks.
+    #[serde(default)]
+    pub config: serde_json::Value,
+    /// Delivery guarantee of replays to this target; the sink kind must support it. Omitted: the
+    /// pipeline's `sink.delivery`.
+    #[serde(default)]
+    pub delivery: Option<DeliveryGuarantee>,
+}
+
+impl PipelineConfig {
+    /// This pipeline as a replay to `target` (`None`: the pipeline's own sink) delivers it: with
+    /// the target as its sink. [`ReplayError::UnknownTarget`] when the config has no such target.
+    /// What starts a replay checks its target with this too.
+    pub fn for_replay(&self, target: Option<&str>) -> Result<PipelineConfig, ReplayError> {
+        let mut pipeline = self.clone();
+        if let Some(name) = target {
+            let target = (self.replay.targets.get(name))
+                .ok_or_else(|| ReplayError::UnknownTarget(name.to_owned()))?;
+            pipeline.sink = SinkConfig {
+                kind: target.kind.clone(),
+                config: target.config.clone(),
+                delivery: target.delivery.unwrap_or(self.sink.delivery),
+            };
+        }
+        Ok(pipeline)
+    }
+
+    /// Every replay target, by name, as [`Self::for_replay`] gives it.
+    pub fn replay_targets(&self) -> impl Iterator<Item = (&str, PipelineConfig)> {
+        self.replay.targets.keys().map(|name| {
+            let pipeline = self.for_replay(Some(name)).expect("a configured target");
+            (name.as_str(), pipeline)
+        })
+    }
+
+    /// The sink's kind and delivery, and the transform with the route fields the kind takes: what
+    /// the pipeline's own sink and each replay target must pass.
+    fn validate_sink(&self, registry: &SinkRegistry) -> Result<(), String> {
+        let SinkConfig { kind, delivery, .. } = &self.sink;
+        let Some(capabilities) = registry.capabilities(kind) else {
+            return Err(format!(
+                "unknown sink kind {kind:?} (known: {})",
+                registry.kinds().join(", ")
+            ));
+        };
+        if !capabilities.guarantees.contains(delivery) {
+            return Err(format!("sink {kind} does not support {delivery}"));
+        }
+        self.compile_transform(registry)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
 impl SinkConfig {
     fn default_delivery() -> DeliveryGuarantee {
         DeliveryGuarantee::AtLeastOnce
@@ -2250,7 +2349,38 @@ impl Config {
                 }
             }
         }
+        self.validate_replay_targets(registry)?;
         self.validate_functions()
+    }
+
+    /// `pipelines[].replay.targets`, each as the pipeline's own sink.
+    fn validate_replay_targets(&self, registry: &SinkRegistry) -> Result<(), ConfigError> {
+        for (i, pipeline) in self.pipelines.iter().enumerate() {
+            for (name, targeted) in pipeline.replay_targets() {
+                let invalid = |why: String| {
+                    Err(ConfigError::Invalid(format!(
+                        "pipelines[{i}].replay.targets.{name}: {why}"
+                    )))
+                };
+                // It is an attribute of metrics and part of what the instances tell each other.
+                if name.is_empty() || name.chars().any(char::is_control) {
+                    return Err(ConfigError::Invalid(format!(
+                        "pipelines[{i}].replay.targets: the name {name:?} must be non-empty and \
+                         contain no control characters"
+                    )));
+                }
+                if let Err(why) = targeted.validate_sink(registry) {
+                    let inherited = pipeline.replay.targets[name].delivery.is_none();
+                    let unsupported = why.ends_with(&targeted.sink.delivery.to_string());
+                    return invalid(if inherited && unsupported {
+                        format!("{why}, the pipeline's delivery; set `delivery` of the target")
+                    } else {
+                        why
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `pipelines[].functions` and `python` (plan 16c). Without the `python` feature any
@@ -2423,7 +2553,18 @@ impl std::fmt::Debug for PipelineConfig {
             .field("functions", &self.functions)
             .field("on_transform_error", &self.on_transform_error)
             .field("python", &self.python)
+            .field("replay", &self.replay)
             .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ReplayTargetConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplayTargetConfig")
+            .field("kind", &self.kind)
+            .field("config", &format_args!("<redacted>"))
+            .field("delivery", &self.delivery)
+            .finish()
     }
 }
 
@@ -5214,6 +5355,129 @@ pipelines:
             let refused = limits(&log).unwrap_err().to_string();
             assert!(refused.contains(error), "{max}: {refused}");
         }
+    }
+
+    #[test]
+    fn replay_parallelism_and_max_running_default_and_are_bounded() {
+        let replay = |log: &str| parse(&with_log(log)).map(|c| c.log.replay);
+        let defaults = replay("{}").unwrap();
+        assert_eq!((defaults.parallelism, defaults.max_running), (4, 1));
+        let set = replay("{ replay: { parallelism: 2, max_running: 3 } }").unwrap();
+        assert_eq!((set.parallelism, set.max_running), (2, 3));
+        assert_eq!(set.max_backlog, defaults.max_backlog);
+        for key in ["parallelism", "max_running"] {
+            let refused = replay(&format!("{{ replay: {{ {key}: 0 }} }}"));
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                format!("invalid config: log.replay.{key} must be at least 1")
+            );
+        }
+    }
+
+    /// `MINIMAL`'s pipeline with these `keys`, its replay targets among them.
+    fn with_targets(sink: &str, targets: &str, keys: &str) -> String {
+        let pipeline = format!("    sink: {sink}\n    replay: {{ targets: {targets} }}\n{keys}");
+        MINIMAL.replace("    sink: { kind: stdout }\n", &pipeline)
+    }
+
+    const HOOK: &str = "{ kind: webhook, config: { url: 'http://live' } }";
+
+    #[test]
+    fn target_config_validated_like_a_sink() {
+        let side = "{ side: { kind: webhook, config: { url: 'http://side' } } }";
+        let config = parse(&with_targets(HOOK, side, "")).unwrap();
+        let target = config.pipelines[0].for_replay(Some("side")).unwrap();
+        assert_eq!(target.sink.kind, "webhook");
+        assert_eq!(target.sink.config["url"], "http://side");
+        assert_eq!(target.id, "p1");
+
+        let at = "invalid config: pipelines[0].replay.targets.side: ";
+        for (targets, keys, error) in [
+            (
+                "{ side: { kind: nope } }",
+                "",
+                format!("{at}unknown sink kind \"nope\" (known: "),
+            ),
+            (
+                "{ side: { kind: stdout, delivery: exactly_once } }",
+                "",
+                format!("{at}sink stdout does not support exactly_once"),
+            ),
+            // The webhook takes `path`, stdout does not.
+            (
+                "{ side: { kind: stdout } }",
+                "    route: { path: \"'/' + table\" }\n",
+                format!("{at}route.path: "),
+            ),
+            (
+                "{ '': { kind: stdout } }",
+                "",
+                "invalid config: pipelines[0].replay.targets: the name \"\" must be".to_owned(),
+            ),
+            (
+                "{ side: { kind: stdout, sink: 1 } }",
+                "",
+                "unknown field `sink`".to_owned(),
+            ),
+        ] {
+            let refused = parse(&with_targets(HOOK, targets, keys)).unwrap_err();
+            let refused = refused.to_string();
+            assert!(refused.contains(&error), "{targets}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_target_has_the_pipelines_delivery_unless_it_sets_one() {
+        let once = "{ kind: webhook, delivery: at_most_once, config: { url: 'http://live' } }";
+        let targets = "{ a: { kind: stdout }, b: { kind: stdout, delivery: at_least_once } }";
+        let config = parse(&with_targets(once, targets, "")).unwrap();
+        let delivery = |target| {
+            let targeted = config.pipelines[0].for_replay(target).unwrap();
+            targeted.sink.delivery
+        };
+        assert_eq!(delivery(None), DeliveryGuarantee::AtMostOnce);
+        assert_eq!(delivery(Some("a")), DeliveryGuarantee::AtMostOnce);
+        assert_eq!(delivery(Some("b")), DeliveryGuarantee::AtLeastOnce);
+    }
+
+    /// The pipeline's own delivery can be one the target's kind lacks: the error says where it is
+    /// from.
+    #[cfg(feature = "kafka")]
+    #[test]
+    fn an_inherited_delivery_the_target_lacks_is_explained() {
+        let kafka = "{ kind: kafka, delivery: exactly_once, \
+                     config: { brokers: 'k:9092', topic: cdc } }";
+        let refused = parse(&with_targets(kafka, "{ side: { kind: stdout } }", "")).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "invalid config: pipelines[0].replay.targets.side: sink stdout does not support \
+             exactly_once, the pipeline's delivery; set `delivery` of the target"
+        );
+    }
+
+    #[test]
+    fn unknown_target_is_rejected_at_create() {
+        let config = parse(&with_targets(HOOK, "{ side: { kind: stdout } }", "")).unwrap();
+        let refused = config.pipelines[0].for_replay(Some("nope")).unwrap_err();
+        assert!(matches!(refused, ReplayError::UnknownTarget(name) if name == "nope"));
+        assert_eq!(
+            config.pipelines[0].for_replay(None).unwrap(),
+            config.pipelines[0]
+        );
+    }
+
+    /// A target's strings are interpolated and masked like a sink's.
+    #[test]
+    fn a_target_never_shows_its_config() {
+        let targets = "{ side: { kind: webhook, config: { url: 'http://h/?k=${PW}' } } }";
+        let yaml = with_targets(HOOK, targets, "");
+        let env = |name: &str| (name == "PW").then(|| "s3cretvalue".to_owned());
+        let config = Config::parse_with_env(&yaml, env).unwrap();
+        let target = config.pipelines[0].for_replay(Some("side")).unwrap();
+        assert_eq!(target.sink.config["url"], "http://h/?k=s3cretvalue");
+        let shown = format!("{config:?} {target:?}");
+        assert!(!shown.contains("s3cretvalue"), "{shown}");
+        assert!(shown.contains("side"), "{shown}");
     }
 
     #[test]

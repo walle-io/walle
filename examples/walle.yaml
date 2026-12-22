@@ -21,6 +21,8 @@ log: { partitions: 16 }
 #     max_backlog:        # what one replay alone may hold in the log; above it the replay fails
 #       max_messages: null  # >= 1
 #       max_bytes: 10GiB    # >= 1MiB; null = no limit
+#     parallelism: 4      # partitions one replay delivers at once, >= 1
+#     max_running: 1      # replays of one pipeline at once, over all instances; the rest wait, >= 1
 # Optional: how long a stop (SIGTERM or SIGINT) may take before the process exits with status 1,
 # 1s to 10min. Default 25s. A second signal exits at once with status 130.
 # shutdown_timeout: 25s
@@ -105,6 +107,12 @@ pipelines:
     # Optional: backlog limits of this pipeline, overriding `log.backlog` field by field; `null`
     # removes an inherited limit.
     # backlog: { max_bytes: 1GiB, discard: old }
+    # Optional: sinks a replay of this pipeline can deliver to in place of `sink`, by name. `kind`
+    # and `config` as in `sink`; `delivery` defaults to the sink's. The kind must take the fields
+    # `route` sets.
+    # replay:
+    #   targets:
+    #     side: { kind: webhook, config: { url: http://localhost:9000/replayed } }
     # What to do with changes the sink fails to take. All fields optional; the values below are
     # the defaults except where marked. Durations: 500ms, 1s, 10m, 7d. Sizes: 4096, 64KiB, 256MiB.
     # on_failure:
