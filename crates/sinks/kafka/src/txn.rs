@@ -4,8 +4,9 @@
 //! partition 0 of the (empty) offsets topic, with metadata `walle:3:<S>:<epoch>:<log id>` (the
 //! writer's lease epoch and the walle log's identity, hyphenated lowercase). `walle:2:<S>:<epoch>`
 //! (written before identities were recorded, and by a commit without one) and `walle:1:<S>` (before
-//! epochs were recorded) still read, as a commit with no identity. Kafka records that offset atomically with the transaction's records, so a `read_committed` consumer sees a
-//! batch exactly when its commit is recorded.
+//! epochs were recorded) still read, as a commit with no identity. Kafka records that offset
+//! atomically with the transaction's records, so a `read_committed` consumer sees a batch exactly
+//! when its commit is recorded.
 //!
 //! Every blocking librdkafka call runs on a blocking thread. A live write that is dropped half way
 //! leaves its transaction open, as a crash does: the partition's next session fences it, or the

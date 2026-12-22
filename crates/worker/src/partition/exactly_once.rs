@@ -381,10 +381,11 @@ impl PartitionWorker {
         Ok(Some((start, self.commit_walle(start.next).await?)))
     }
 
-    /// Where to start (*K*/*S*) from the sink's committed state, walle's offset *W* (`joined`: the
-    /// sink cannot have a position yet, because the group had no offset and just joined at the log
-    /// start, or a replay is at its first) and the log's `identity`. It moves nothing. The checks
-    /// run in this order (decision L6), each before anything is delivered and before walle's
+    /// Where to start (*K*/*S*) from the sink's committed state, walle's offset *W* and the log's
+    /// `identity`. Without a *K* that is *W*, which is logged unless `joined`: the group had no
+    /// offset and just joined at the log start, so the sink cannot have a position yet. A replay
+    /// always passes `true`, because it says itself what a missing *K* means for it
+    /// ([`Self::eos_open_replay`]). It moves nothing. The checks run in this order (decision L6), each before anything is delivered and before walle's
     /// committed offset moves (a joined *W*, the log start, was committed by the join, which skips
     /// nothing):
     /// 1. *K* carries another log's identity: [`WorkerError::SinkLogMismatch`];

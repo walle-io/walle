@@ -852,12 +852,16 @@ async fn eos_dropped_write_aborts_its_transaction() {
 
 /// A replay's write dropped at any point up to and inside `commit_transaction` is stored whole or
 /// not at all, and the position says which. Only a write dropped while its commit ran can turn out
-/// stored, since its future had not ended: rounds go on until that happened, and an abort too.
+/// stored, since its future had not ended, so rounds search for the commit: between the longest
+/// time after which a dropped write was aborted and the shortest after which it had finished. They
+/// go on until a write has landed after its drop, and one was aborted.
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn eos_write_dropped_in_its_commit_is_all_or_nothing() {
-    const ROUNDS: u64 = 200;
+    const LIMIT: Duration = Duration::from_secs(300);
     const BATCH: u64 = 5;
+    /// Bounds closer than this have met: a timer is no more exact.
+    const MET: Duration = Duration::from_millis(1);
     let kafka = KafkaContainer::start().await;
     let bootstrap = kafka.bootstrap();
     create_topic(&bootstrap, "cut", 1).await;
@@ -866,59 +870,70 @@ async fn eos_write_dropped_in_its_commit_is_all_or_nothing() {
         let changes = (next..next + BATCH).map(|i| change("src", i + 1, 1));
         replayed(changes.collect())
     };
-    // How long a whole write takes.
-    let (mut s, _) = sink.open(0).await.expect("open");
-    let mut stored = batch_at(0);
-    assert_eq!(
-        s.write(&stored, commit(BATCH, 1)).await,
-        TxnOutcome::Committed
-    );
-    let mut k = commit(BATCH, 1);
-    let begun = Instant::now();
-    let batch = batch_at(k.next.0);
-    k = commit(k.next.0 + BATCH, 2);
-    assert_eq!(s.write(&batch, k).await, TxnOutcome::Committed);
-    stored.extend(batch);
-    let whole = begun.elapsed();
-    drop(s);
+    let mut k = commit(0, 0);
+    let mut stored = Vec::new();
+    // The first writes create what later ones find; the last one's time is that of a round's.
+    let mut whole = Duration::ZERO;
+    for _ in 0..3 {
+        let (mut s, _) = sink.open(0).await.expect("open");
+        let batch = batch_at(k.next.0);
+        k = commit(k.next.0 + BATCH, k.seq + 1);
+        let begun = Instant::now();
+        assert_eq!(s.write(&batch, k).await, TxnOutcome::Committed);
+        whole = begun.elapsed();
+        stored.extend(batch);
+    }
 
-    let (mut landed, mut aborted) = (0, 0);
-    for round in 0..ROUNDS {
-        if landed > 0 && aborted > 0 {
-            break;
+    let (mut low, mut high) = (Duration::ZERO, whole * 2);
+    let mut widen = 1.25;
+    let (mut finished, mut landed, mut aborted) = (0, 0, 0);
+    let begun = Instant::now();
+    while (landed == 0 || aborted == 0) && begun.elapsed() < LIMIT {
+        if high.saturating_sub(low) < MET {
+            // They met without a hit: write times vary.
+            (low, high) = (low.div_f64(widen), high.mul_f64(widen) + MET);
+            widen *= 1.25;
         }
+        let cut = low + (high.saturating_sub(low)) / 2;
+        let round = format!("round {}, cut {cut:?}", finished + landed + aborted);
         let (mut s, committed) = sink.open(0).await.expect("open");
-        assert_eq!(committed, Some(k), "round {round}");
+        assert_eq!(committed, Some(k), "{round}");
         let batch = batch_at(k.next.0);
         let next = commit(k.next.0 + BATCH, k.seq + 1);
-        // From the whole of the last write's time downwards, in twentieths.
-        let cut = whole.mul_f64(f64::from(u32::try_from(20 - round % 20).unwrap()) / 20.0);
         let ended = tokio::time::timeout(cut, s.write(&batch, next)).await;
         drop(s);
         // No newer session helps: the abort, or the commit that was under way, ends it.
         let deadline = Instant::now() + READ_TIMEOUT;
         while open_transaction_records(&bootstrap, "cut").await != 0 {
-            assert!(Instant::now() < deadline, "round {round}: still open");
+            assert!(Instant::now() < deadline, "{round}: still open");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let (_s, committed) = sink.open(0).await.expect("reopen");
         if committed == Some(next) {
-            landed += u32::from(ended.is_err());
+            match ended {
+                Ok(_) => finished += 1,
+                Err(_) => landed += 1,
+            }
             stored.extend(batch);
             k = next;
+            high = cut;
         } else {
-            assert_eq!(committed, Some(k), "round {round}");
-            assert!(ended.is_err(), "round {round}: {ended:?}");
+            assert_eq!(committed, Some(k), "{round}");
+            assert!(ended.is_err(), "{round}: {ended:?}");
             aborted += 1;
+            low = cut;
         }
         let records = read_topic(&bootstrap, "cut", stored.len(), READ_TIMEOUT).await;
         assert_exactly(&records, &stored);
     }
-    println!("whole write {whole:?}: {landed} landed after the drop, {aborted} aborted");
-    assert!(
-        landed > 0 && aborted > 0,
-        "{landed} landed, {aborted} aborted"
+    let summary = format!(
+        "{} rounds in {:.1?}: {finished} finished before the drop, {landed} landed after it, \
+         {aborted} aborted; a whole write took {whole:?}, bounds {low:?} to {high:?}",
+        finished + landed + aborted,
+        begun.elapsed()
     );
+    println!("{summary}");
+    assert!(landed > 0 && aborted > 0, "{summary}");
     let records = read_topic(&bootstrap, "cut", usize::MAX, SETTLE).await;
     assert_exactly(&records, &stored);
 }
