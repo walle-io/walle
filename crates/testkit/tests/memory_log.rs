@@ -226,6 +226,16 @@ async fn claim_existing_without_a_row_writes_nothing() {
 }
 
 #[tokio::test]
+async fn commit_existing_without_a_row_writes_nothing() {
+    c::commit_existing_without_a_row_writes_nothing(rooted).await;
+}
+
+#[tokio::test]
+async fn commit_existing_is_a_commit_on_a_row() {
+    c::commit_existing_is_a_commit_on_a_row(view).await;
+}
+
+#[tokio::test]
 async fn first_offset_at_finds_batch_by_append_time() {
     c::first_offset_at_finds_batch_by_append_time(
         rooted,

@@ -116,7 +116,7 @@
 //! - A *join at an offset* (`join_at`) is two autocommit statements. The first updates an
 //!   existing `consumer_offsets` row only. The second, for a group without one, takes a join's
 //!   locks in a join's order (a refused one writes no row). A *claim of an existing row*
-//!   (`claim_existing`) locks that row only.
+//!   (`claim_existing`) locks that row only, and so does a *commit to one* (`commit_existing`).
 //! - A replay's *creation* (`replays.rs`) locks the `log_starts` rows of every stream it holds
 //!   (shared) in one statement, in ascending order of physical partition, which puts every
 //!   shared partition before every namespace's. Only then does it write: its `replays` row and

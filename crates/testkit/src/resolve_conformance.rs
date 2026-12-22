@@ -431,6 +431,16 @@ impl<R: LogRetention> LogStore for TrimBeforeOldest<R> {
         unimplemented!()
     }
 
+    async fn commit_existing(
+        &self,
+        _: &ConsumerGroup,
+        _: &ConsumerLease,
+        _: u32,
+        _: Offset,
+    ) -> Result<(), LogError> {
+        unimplemented!()
+    }
+
     async fn identity(&self, _: &ConsumerGroup) -> Result<LogIdentity, LogError> {
         unimplemented!()
     }

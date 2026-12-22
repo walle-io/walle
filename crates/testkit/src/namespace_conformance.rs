@@ -143,6 +143,8 @@ pub async fn namespace_mismatch_is_refused<L: LogNamespaces>(make: impl AsyncFn(
         "b",
     );
     mismatch_for(b.claim_existing(&g, &consumer(5), 0).await, "g", "a", "b");
+    let refused = b.commit_existing(&g, &consumer(5), 0, Offset(0)).await;
+    mismatch_for(refused, "g", "a", "b");
     // Epoch 5 was not recorded: `a` still claims with 3.
     assert_eq!(a.claim(&g, &consumer(3), 0).await.unwrap(), Offset(0));
     // A group that never joined adopts the namespace of its first join.

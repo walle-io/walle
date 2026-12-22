@@ -521,6 +521,18 @@ impl LogStore for FlakyLog {
         self.inner.claim_existing(group, lease, partition).await
     }
 
+    async fn commit_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+    ) -> Result<(), LogError> {
+        self.inner
+            .commit_existing(group, lease, partition, next)
+            .await
+    }
+
     async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
         self.inner.first_offset_at(partition, at_us).await
     }

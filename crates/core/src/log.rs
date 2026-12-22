@@ -230,6 +230,10 @@ pub enum LogError {
         stored: String,
         requested: String,
     },
+    /// A `commit_existing` of a group that has no row in `partition`: it was forgotten, or (a
+    /// replay's group) the replay ended. Nothing was written.
+    #[error("consumer group {group} has no committed offset in partition {partition}")]
+    GroupMissing { group: String, partition: u32 },
     #[error(transparent)]
     Backend(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -434,6 +438,18 @@ pub trait LogStore: Send + Sync {
         lease: &ConsumerLease,
         partition: u32,
     ) -> Result<Option<Offset>, LogError>;
+
+    /// [`commit`](Self::commit) on a row that exists, with the same checks in the same order,
+    /// except that a `group` with no row in `partition` is `GroupMissing` (checked before the
+    /// end of the log) and stays without one. For a group whose rows another party deletes to end
+    /// it (a replay's): a late commit of its old owner cannot bring the group back.
+    async fn commit_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+    ) -> Result<(), LogError>;
 
     /// The start of the first retained batch of `partition` (in offset order) appended at or
     /// after `at_us` (unix microseconds, the log's clock); [`end`](Self::end) when there is none.

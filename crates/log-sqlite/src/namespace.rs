@@ -266,6 +266,82 @@ impl SqliteNamespace {
         .map_err(backend)
     }
 
+    /// `commit`, or with `existing` `commit_existing` (a missing row is refused), in one write
+    /// transaction.
+    async fn commit_row(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+        existing: bool,
+    ) -> Result<(), LogError> {
+        let (logical, physical) = self.partitions_of(partition)?;
+        let epoch = epoch_param(lease.epoch)?;
+        let next_param = offset_param(next);
+        let mut tx = self
+            .inner
+            .db
+            .writer()
+            .begin_with(BEGIN)
+            .await
+            .map_err(backend)?;
+        let row = Self::consumer_row(&mut tx, group, logical).await?;
+        // The trait's order: fenced, namespace, regression, missing, past the end.
+        if let Some((_, current, _)) = row
+            && epoch < current
+        {
+            return Err(self.fenced_consumer(group, lease, partition, current));
+        }
+        if let Some((_, _, stored)) = &row
+            && self.foreign(stored.as_deref())
+        {
+            return Err(self.mismatch(group, partition, stored.clone().unwrap_or_default()));
+        }
+        if let Some((committed, _, _)) = row
+            && next_param < committed
+        {
+            return Err(LogError::CommitRegression {
+                group: group.0.clone(),
+                partition,
+                committed: committed as u64,
+                next: next.0,
+            });
+        }
+        if row.is_none() && existing {
+            return Err(LogError::GroupMissing {
+                group: group.0.clone(),
+                partition,
+            });
+        }
+        let end = head_in(&mut tx, physical).await?;
+        if next_param > end {
+            return Err(LogError::OffsetOutOfRange {
+                partition,
+                offset: next.0,
+            });
+        }
+        // A fresh row, or one with no namespace yet, records this view's namespace (N9).
+        sqlx::query(
+            "INSERT INTO consumer_offsets AS c \
+                 (grp, partition, next_offset, epoch, member, namespace) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT (grp, partition) DO UPDATE \
+               SET next_offset = excluded.next_offset, epoch = excluded.epoch, \
+                   member = excluded.member, namespace = COALESCE(c.namespace, excluded.namespace)",
+        )
+        .bind(&group.0)
+        .bind(logical)
+        .bind(next_param)
+        .bind(epoch)
+        .bind(&lease.member)
+        .bind(&self.ns.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        tx.commit().await.map_err(backend)
+    }
+
     /// [`enter`](Self::enter) for every `how` but `ClaimExisting`: the group has a row afterwards.
     async fn start(
         &self,
@@ -800,64 +876,7 @@ impl LogStore for SqliteNamespace {
         partition: u32,
         next: Offset,
     ) -> Result<(), LogError> {
-        let (logical, physical) = self.partitions_of(partition)?;
-        let epoch = epoch_param(lease.epoch)?;
-        let next_param = offset_param(next);
-        let mut tx = self
-            .inner
-            .db
-            .writer()
-            .begin_with(BEGIN)
-            .await
-            .map_err(backend)?;
-        let row = Self::consumer_row(&mut tx, group, logical).await?;
-        // The trait's order: fenced, namespace, regression, past the end.
-        if let Some((_, current, _)) = row
-            && epoch < current
-        {
-            return Err(self.fenced_consumer(group, lease, partition, current));
-        }
-        if let Some((_, _, stored)) = &row
-            && self.foreign(stored.as_deref())
-        {
-            return Err(self.mismatch(group, partition, stored.clone().unwrap_or_default()));
-        }
-        if let Some((committed, _, _)) = row
-            && next_param < committed
-        {
-            return Err(LogError::CommitRegression {
-                group: group.0.clone(),
-                partition,
-                committed: committed as u64,
-                next: next.0,
-            });
-        }
-        let end = head_in(&mut tx, physical).await?;
-        if next_param > end {
-            return Err(LogError::OffsetOutOfRange {
-                partition,
-                offset: next.0,
-            });
-        }
-        // A fresh row, or one with no namespace yet, records this view's namespace (N9).
-        sqlx::query(
-            "INSERT INTO consumer_offsets AS c \
-                 (grp, partition, next_offset, epoch, member, namespace) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-             ON CONFLICT (grp, partition) DO UPDATE \
-               SET next_offset = excluded.next_offset, epoch = excluded.epoch, \
-                   member = excluded.member, namespace = COALESCE(c.namespace, excluded.namespace)",
-        )
-        .bind(&group.0)
-        .bind(logical)
-        .bind(next_param)
-        .bind(epoch)
-        .bind(&lease.member)
-        .bind(&self.ns.id)
-        .execute(&mut *tx)
-        .await
-        .map_err(backend)?;
-        tx.commit().await.map_err(backend)
+        self.commit_row(group, lease, partition, next, false).await
     }
 
     async fn committed(
@@ -913,6 +932,16 @@ impl LogStore for SqliteNamespace {
     ) -> Result<Option<Offset>, LogError> {
         self.enter(group, lease, partition, Enter::ClaimExisting)
             .await
+    }
+
+    async fn commit_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+    ) -> Result<(), LogError> {
+        self.commit_row(group, lease, partition, next, true).await
     }
 
     async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {

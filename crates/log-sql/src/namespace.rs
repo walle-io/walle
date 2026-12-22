@@ -406,6 +406,62 @@ impl PgNamespace {
         }
     }
 
+    /// Why a commit of `next` was refused, in the trait's documented order. Epochs and committed
+    /// offsets only grow, and a row's namespace never changes once set, so a fencing, namespace or
+    /// regression reason seen here is still true. `Ok` when no reason holds any more: the log grew
+    /// past `next` since the attempt (or the row went or came), so try again. `existing`: a missing
+    /// row is a reason too ([`LogStore::commit_existing`]).
+    async fn commit_refusal(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+        existing: bool,
+    ) -> Result<(), LogError> {
+        let (logical, physical) = self.partitions_of(partition)?;
+        let epoch = epoch_param(lease.epoch)?;
+        let next_param = offset_param(next);
+        let (end, current, committed, stored): (i64, Option<i64>, Option<i64>, Option<String>) =
+            sqlx::query_as(
+                "SELECT (SELECT next_offset FROM walle.log_heads WHERE partition = $3), \
+                        c.epoch, c.next_offset, c.namespace \
+                 FROM (SELECT 1) AS one \
+                 LEFT JOIN walle.consumer_offsets AS c ON c.grp = $1 AND c.partition = $2",
+            )
+            .bind(&group.0)
+            .bind(logical)
+            .bind(physical)
+            .fetch_one(&self.inner.read_pool)
+            .await
+            .map_err(backend)?;
+        if let Some(current) = current
+            && epoch < current
+        {
+            return Err(self.consumer_fenced(group, lease, partition, current));
+        }
+        if self.foreign(stored.as_deref()) {
+            return Err(self.mismatch(group, partition, stored.unwrap_or_default()));
+        }
+        match committed {
+            Some(committed) if next_param < committed => Err(LogError::CommitRegression {
+                group: group.0.clone(),
+                partition,
+                committed: committed as u64,
+                next: next.0,
+            }),
+            None if existing => Err(LogError::GroupMissing {
+                group: group.0.clone(),
+                partition,
+            }),
+            _ if next_param > end => Err(LogError::OffsetOutOfRange {
+                partition,
+                offset: next.0,
+            }),
+            _ => Ok(()),
+        }
+    }
+
     fn mismatch(&self, group: &ConsumerGroup, partition: u32, stored: String) -> LogError {
         LogError::NamespaceMismatch {
             group: group.0.clone(),
@@ -787,53 +843,8 @@ impl LogStore for PgNamespace {
                 return Ok(());
             }
 
-            // Rejected: find out why, in the trait's documented order. Epochs and committed
-            // offsets only grow, and a row's namespace never changes once set, so a fencing,
-            // namespace or regression reason seen here is still true. If no reason holds any
-            // more, the log grew past `next` since the attempt: try again.
-            let (end, current, committed, stored): (i64, Option<i64>, Option<i64>, Option<String>) =
-                sqlx::query_as(
-                    "SELECT (SELECT next_offset FROM walle.log_heads WHERE partition = $3), \
-                            c.epoch, c.next_offset, c.namespace \
-                     FROM (SELECT 1) AS one \
-                     LEFT JOIN walle.consumer_offsets AS c ON c.grp = $1 AND c.partition = $2",
-                )
-                .bind(&group.0)
-                .bind(logical)
-                .bind(physical)
-                .fetch_one(&self.inner.read_pool)
-                .await
-                .map_err(backend)?;
-            if let Some(current) = current
-                && epoch < current
-            {
-                return Err(LogError::ConsumerFenced {
-                    group: group.0.clone(),
-                    partition,
-                    member: lease.member.clone(),
-                    epoch: lease.epoch,
-                    current: current as u64,
-                });
-            }
-            if self.foreign(stored.as_deref()) {
-                return Err(self.mismatch(group, partition, stored.unwrap_or_default()));
-            }
-            if let Some(committed) = committed
-                && next_param < committed
-            {
-                return Err(LogError::CommitRegression {
-                    group: group.0.clone(),
-                    partition,
-                    committed: committed as u64,
-                    next: next.0,
-                });
-            }
-            if next_param > end {
-                return Err(LogError::OffsetOutOfRange {
-                    partition,
-                    offset: next.0,
-                });
-            }
+            self.commit_refusal(group, lease, partition, next, false)
+                .await?;
         }
     }
 
@@ -1106,6 +1117,46 @@ impl LogStore for PgNamespace {
             {
                 return Ok(None);
             }
+        }
+    }
+
+    async fn commit_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+    ) -> Result<(), LogError> {
+        let (logical, physical) = self.partitions_of(partition)?;
+        let epoch = epoch_param(lease.epoch)?;
+        loop {
+            // `commit`'s update of an existing row, with no insert: a row deleted meanwhile (the
+            // statement waits for that transaction) stays deleted. It locks that row only.
+            let applied: Option<i32> = sqlx::query_scalar(
+                "UPDATE walle.consumer_offsets AS c \
+                 SET next_offset = $3, epoch = $4, member = $5, namespace = $7 \
+                 FROM walle.log_heads AS head \
+                 WHERE c.grp = $1 AND c.partition = $2 \
+                   AND head.partition = $6 AND $3 <= head.next_offset \
+                   AND c.epoch <= $4 AND c.next_offset <= $3 \
+                   AND (c.namespace IS NULL OR c.namespace = $7) \
+                 RETURNING 1",
+            )
+            .bind(&group.0)
+            .bind(logical)
+            .bind(offset_param(next))
+            .bind(epoch)
+            .bind(&lease.member)
+            .bind(physical)
+            .bind(&self.ns.id)
+            .fetch_optional(&self.inner.read_pool)
+            .await
+            .map_err(backend)?;
+            if applied.is_some() {
+                return Ok(());
+            }
+            self.commit_refusal(group, lease, partition, next, true)
+                .await?;
         }
     }
 

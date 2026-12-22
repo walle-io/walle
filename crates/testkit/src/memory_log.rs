@@ -729,6 +729,53 @@ impl LogNamespaces for MemoryLog {
     }
 }
 
+impl MemoryView {
+    /// `commit`, or with `existing` `commit_existing` (a missing row is refused).
+    async fn commit_row(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+        existing: bool,
+    ) -> Result<(), LogError> {
+        let p = self.inner.check(partition)?;
+        let mut state = self.inner.state.lock().await;
+        let ns = state.ensure(&self.namespace, self.inner.partitions);
+        let key = (group.clone(), partition);
+        state.check_epoch(&key, lease)?;
+        state.check_namespace(&key, &self.namespace)?;
+        if let Some(committed) = state.commits.get(&key)
+            && next < *committed
+        {
+            return Err(LogError::CommitRegression {
+                group: group.0.clone(),
+                partition,
+                committed: committed.0,
+                next: next.0,
+            });
+        }
+        if existing && !state.commits.contains_key(&key) {
+            return Err(LogError::GroupMissing {
+                group: group.0.clone(),
+                partition,
+            });
+        }
+        if next.0 > state.stream(&ns, p).end() {
+            return Err(LogError::OffsetOutOfRange {
+                partition,
+                offset: next.0,
+            });
+        }
+        // A row this commit creates, or one with no namespace yet (written before namespaces),
+        // belongs to the committing view's namespace.
+        state.adopt(&key, &self.namespace);
+        state.consumer_epochs.insert(key.clone(), lease.epoch);
+        state.commits.insert(key, next);
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl LogStore for MemoryView {
     fn partitions(&self) -> u32 {
@@ -857,34 +904,7 @@ impl LogStore for MemoryView {
         partition: u32,
         next: Offset,
     ) -> Result<(), LogError> {
-        let p = self.inner.check(partition)?;
-        let mut state = self.inner.state.lock().await;
-        let ns = state.ensure(&self.namespace, self.inner.partitions);
-        let key = (group.clone(), partition);
-        state.check_epoch(&key, lease)?;
-        state.check_namespace(&key, &self.namespace)?;
-        if let Some(committed) = state.commits.get(&key)
-            && next < *committed
-        {
-            return Err(LogError::CommitRegression {
-                group: group.0.clone(),
-                partition,
-                committed: committed.0,
-                next: next.0,
-            });
-        }
-        if next.0 > state.stream(&ns, p).end() {
-            return Err(LogError::OffsetOutOfRange {
-                partition,
-                offset: next.0,
-            });
-        }
-        // A row this commit creates, or one with no namespace yet (written before namespaces),
-        // belongs to the committing view's namespace.
-        state.adopt(&key, &self.namespace);
-        state.consumer_epochs.insert(key.clone(), lease.epoch);
-        state.commits.insert(key, next);
-        Ok(())
+        self.commit_row(group, lease, partition, next, false).await
     }
 
     async fn committed(
@@ -1000,6 +1020,16 @@ impl LogStore for MemoryView {
         state.adopt(&key, &self.namespace);
         state.consumer_epochs.insert(key, lease.epoch);
         Ok(Some(committed))
+    }
+
+    async fn commit_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+    ) -> Result<(), LogError> {
+        self.commit_row(group, lease, partition, next, true).await
     }
 
     async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
@@ -1144,6 +1174,18 @@ impl LogStore for MemoryLog {
     ) -> Result<Option<Offset>, LogError> {
         self.default_view()
             .claim_existing(group, lease, partition)
+            .await
+    }
+
+    async fn commit_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+    ) -> Result<(), LogError> {
+        self.default_view()
+            .commit_existing(group, lease, partition, next)
             .await
     }
 

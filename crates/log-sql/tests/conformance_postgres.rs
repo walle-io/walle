@@ -106,6 +106,7 @@ conformance!(
     claim_with_lower_epoch_is_fenced_and_records_nothing,
     floor_is_none_until_raised,
     claim_existing_without_a_row_writes_nothing,
+    commit_existing_is_a_commit_on_a_row,
 );
 
 conformance!(
@@ -118,6 +119,7 @@ conformance!(
     join_at_below_start_is_truncated_and_writes_nothing,
     join_at_returns_an_existing_commit,
     join_at_races_trim,
+    commit_existing_without_a_row_writes_nothing,
 );
 
 /// Set the append time of the batch of physical partition `physical` starting at `start`.

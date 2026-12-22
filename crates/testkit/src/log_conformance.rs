@@ -950,6 +950,109 @@ pub async fn claim_existing_without_a_row_writes_nothing(
     ));
 }
 
+/// `commit_existing` of a group with no row is `GroupMissing` and leaves none, also after its row
+/// was there and was deleted.
+pub async fn commit_existing_without_a_row_writes_nothing<R: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<R>, Arc<dyn LogStore>),
+) {
+    let missing = |result: Result<(), LogError>, partition| match result {
+        Err(LogError::GroupMissing {
+            group,
+            partition: p,
+        }) => assert_eq!((group.as_str(), p), ("g", partition)),
+        other => panic!("expected GroupMissing, got {other:?}"),
+    };
+    let (root, log) = make(2).await;
+    log.append(&lease(1), 0, batch(5, 1)).await.unwrap();
+    let g = ConsumerGroup("g".into());
+    missing(
+        log.commit_existing(&g, &member("a", 9), 0, Offset(2)).await,
+        0,
+    );
+    // Also where the offset is past the end: the missing row is the reason.
+    missing(
+        log.commit_existing(&g, &member("a", 9), 0, Offset(99))
+            .await,
+        0,
+    );
+    assert!(!has_row(&*log, &g, 0).await);
+    // Epoch 9 was not recorded either: a lower one starts the group, and commits.
+    log.join_at(&g, &member("a", 3), 0, Offset(1))
+        .await
+        .unwrap();
+    log.commit_existing(&g, &member("a", 3), 0, Offset(2))
+        .await
+        .unwrap();
+    // A row in another partition is not this one's.
+    missing(
+        log.commit_existing(&g, &member("a", 3), 1, Offset(0)).await,
+        1,
+    );
+    root.forget_group("g", ForgetBy::Grace).await.unwrap();
+    missing(
+        log.commit_existing(&g, &member("a", 3), 0, Offset(3)).await,
+        0,
+    );
+    assert!(!has_row(&*log, &g, 0).await);
+}
+
+/// On a row, `commit_existing` is `commit`: it moves the offset and records the epoch, an equal
+/// offset is fine, and the same commits are refused, leaving the row as it was.
+pub async fn commit_existing_is_a_commit_on_a_row(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
+    let log = make(1).await;
+    log.append(&lease(1), 0, batch(5, 1)).await.unwrap();
+    let g = ConsumerGroup("g".into());
+    log.join_at(&g, &member("a", 1), 0, Offset(1))
+        .await
+        .unwrap();
+    for at in [3, 3] {
+        log.commit_existing(&g, &member("b", 7), 0, Offset(at))
+            .await
+            .unwrap();
+        assert_eq!(log.committed(&g, 0).await.unwrap(), Some(Offset(at)));
+    }
+    // Epoch 7 was recorded, and fencing is checked before the offset.
+    for at in [2, 4, 99] {
+        match log
+            .commit_existing(&g, &member("a", 6), 0, Offset(at))
+            .await
+        {
+            Err(LogError::ConsumerFenced {
+                group,
+                partition: 0,
+                member,
+                epoch: 6,
+                current: 7,
+            }) => assert_eq!((group.as_str(), member.as_str()), ("g", "a")),
+            other => panic!("expected ConsumerFenced, got {other:?}"),
+        }
+    }
+    assert!(matches!(
+        log.commit_existing(&g, &member("b", 7), 0, Offset(2)).await,
+        Err(LogError::CommitRegression {
+            committed: 3,
+            next: 2,
+            ..
+        })
+    ));
+    assert!(matches!(
+        log.commit_existing(&g, &member("b", 8), 0, Offset(6)).await,
+        Err(LogError::OffsetOutOfRange {
+            partition: 0,
+            offset: 6
+        })
+    ));
+    assert!(matches!(
+        log.commit_existing(&g, &member("b", 7), 9, Offset(0)).await,
+        Err(LogError::NoSuchPartition(9))
+    ));
+    // The refused commit of epoch 8 recorded nothing.
+    log.commit_existing(&g, &member("b", 7), 0, Offset(5))
+        .await
+        .unwrap();
+    assert_eq!(log.committed(&g, 0).await.unwrap(), Some(Offset(5)));
+}
+
 /// `first_offset_at` is the first batch, in offset order, appended at or after a time; the end
 /// when none is. `set_time(root, physical, start, at)` changes the append time of the batch
 /// starting at `start`.
@@ -1037,6 +1140,7 @@ pub async fn run_trimmed<R: LogRetention>(make: impl AsyncFn(u32) -> (Arc<R>, Ar
     join_at_below_start_is_truncated_and_writes_nothing(&make).await;
     join_at_returns_an_existing_commit(&make).await;
     join_at_races_trim(&make).await;
+    commit_existing_without_a_row_writes_nothing(&make).await;
 }
 
 /// Run every check against fresh stores built by `make(partitions).await` (async so SQL
@@ -1074,4 +1178,5 @@ pub async fn run_all(make: impl AsyncFn(u32) -> Arc<dyn LogStore>) {
     claim_with_lower_epoch_is_fenced_and_records_nothing(&make).await;
     floor_is_none_until_raised(&make).await;
     claim_existing_without_a_row_writes_nothing(&make).await;
+    commit_existing_is_a_commit_on_a_row(&make).await;
 }

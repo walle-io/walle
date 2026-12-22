@@ -625,6 +625,16 @@ mod tests {
             unimplemented!()
         }
 
+        async fn commit_existing(
+            &self,
+            _: &ConsumerGroup,
+            _: &ConsumerLease,
+            _: u32,
+            _: Offset,
+        ) -> Result<(), LogError> {
+            unimplemented!()
+        }
+
         async fn first_offset_at(&self, _: u32, _: i64) -> Result<Offset, LogError> {
             unimplemented!()
         }
