@@ -806,7 +806,7 @@ async fn a_lost_sink_position_starts_at_the_cursor_with_a_warning() {
     let e = Eos::new(&[1, 2, 3, 4, 5]).await;
     let replay = hold(&*e.f.log, &[range(0, 1, 5)]).await;
     e.sink.script([TxnScript::Hang]);
-    let running = e.f.spawn(&replay, e.context(config(), EPOCH));
+    let running = e.f.spawn(&replay, e.context(config(), EPOCH).first_run());
     e.until_writes(1).await;
     crash(running).await;
     assert!(!logs.text().contains("no committed offsets"));
@@ -820,6 +820,62 @@ async fn a_lost_sink_position_starts_at_the_cursor_with_a_warning() {
     e.f.ended(&replay, &result, &ReplayEnd::Completed).await;
     assert_eq!(e.stored(), [3, 4]);
     assert!(logs.text().contains("no committed offsets"));
+}
+
+/// The first run stored its first transaction, died before *W* moved, and the sink then lost the
+/// position: *W* is still at the start of the range, and the transaction is stored twice. That is
+/// said, although nothing in the log shows that the replay ran.
+#[tokio::test(start_paused = true)]
+async fn a_position_lost_before_the_cursor_moved_is_warned_about() {
+    let logs = Capture::start();
+    let e = Eos::new(&[1, 2, 3, 4]).await;
+    let replay = hold(&*e.f.log, &[range(0, 1, 4)]).await;
+    let ctx = e.context(config(), EPOCH + 1);
+    let result = e.f.run_with(&replay, ctx).await;
+    e.f.ended(&replay, &result, &ReplayEnd::Completed).await;
+    assert_eq!(e.stored(), [1, 2, 3]);
+    let text = logs.text();
+    assert!(text.contains("no committed offsets"), "{text}");
+    assert!(text.contains("stored twice"), "{text}");
+}
+
+/// A sink that refuses a transaction without saying which change it refused would be asked the
+/// same again for ever.
+#[tokio::test(start_paused = true)]
+async fn a_rejection_that_names_no_change_ends_the_replay() {
+    struct Vague(Arc<MemoryTxnSink>);
+    struct Session;
+    #[async_trait]
+    impl TransactionalSink for Vague {
+        fn kind(&self) -> &'static str {
+            "vague"
+        }
+        async fn open(
+            &self,
+            partition: u32,
+        ) -> Result<(Box<dyn SinkSession>, Option<SinkCommit>), SinkError> {
+            let (_, committed) = self.0.open(partition).await?;
+            Ok((Box::new(Session), committed))
+        }
+    }
+    #[async_trait]
+    impl SinkSession for Session {
+        async fn write(&mut self, _: &[Change], _: SinkCommit) -> TxnOutcome {
+            TxnOutcome::Rejected(vec![])
+        }
+    }
+    let e = Eos::new(&[1, 2]).await;
+    let replay = hold(&*e.f.log, &[range(0, 0, 2)]).await;
+    let sink = e.sink.clone();
+    let build: BuildTransactional = Arc::new(move |_| Ok(Arc::new(Vague(sink.clone()))));
+    let ctx = e.context_with(build, config(), EPOCH);
+    let running = e.f.run_with(&replay, ctx);
+    let result = tokio::time::timeout(LONG, running).await.expect("it ends");
+    let ReplayEnd::Failed(ReplayFailure::Fatal(reason)) = &result.end else {
+        panic!("{result:?}");
+    };
+    assert!(reason.contains("named no change"), "{reason}");
+    assert_eq!(e.w(&replay).await, Some(0));
 }
 
 /// The sink is built for the replay's scope; one that cannot be, or is of the wrong form, ends the

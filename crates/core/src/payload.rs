@@ -38,8 +38,8 @@ pub const HEADER_TRACEPARENT: &str = "traceparent";
 /// 0). A fenced receiver orders by `(offset, output_index)` lexicographically, an absent header
 /// being 0.
 pub const HEADER_OUTPUT_INDEX: &str = "walle-output-index";
-/// The replay a delivery belongs to (`rp-<seq>-<random>`). Takes the place of [`HEADER_EPOCH`] in a replay
-/// delivery's fencing headers: a replay never carries `walle-epoch`.
+/// The replay a delivery belongs to (`rp-<seq>-<random>`). Takes the place of [`HEADER_EPOCH`] in a
+/// replay delivery's fencing headers: a replay never carries `walle-epoch`.
 pub const HEADER_REPLAY_ID: &str = "walle-replay-id";
 /// The idempotency key (lowercase hex) the replayed change has in live delivery.
 pub const HEADER_REPLAY_OF: &str = "walle-replay-of";

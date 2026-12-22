@@ -74,6 +74,7 @@ pub struct ReplayContext {
     guard: Option<LeaseGuard>,
     python: Option<Arc<dyn PythonStep>>,
     pause: PauseGate,
+    first_run: bool,
     parallelism: usize,
     on_progress: OnProgress,
     jitter_seed: u64,
@@ -132,6 +133,7 @@ impl ReplayContext {
             guard: None,
             python: None,
             pause: PauseGate::never(),
+            first_run: false,
             parallelism: Self::DEFAULT_PARALLELISM,
             on_progress: Arc::new(|_| {}),
             jitter_seed,
@@ -157,6 +159,14 @@ impl ReplayContext {
     /// The pipeline's pause: while it is paused, the replay delivers nothing.
     pub fn with_pause(mut self, gate: PauseGate) -> Self {
         self.pause = gate;
+        self
+    }
+
+    /// No run of the replay came before this one: it was pending when the caller claimed it. Under
+    /// `exactly_once` a sink without a position of the replay is then as expected; otherwise it is
+    /// logged, because an earlier run may have stored a transaction that is now stored again.
+    pub fn first_run(mut self) -> Self {
+        self.first_run = true;
         self
     }
 
@@ -190,8 +200,8 @@ pub struct ReplayStop {
     /// once, and so does `exactly_once`, whose next run finds out whether an interrupted
     /// transaction was stored. Under `at_most_once` a batch whose commit has started is finished
     /// first (the commit, then its one sink call), because no later run would deliver it; nothing
-    /// new is read. That wait has no limit of its own: the process's shutdown deadline is its bound, and
-    /// `cancel` cuts it short.
+    /// new is read. That wait has no limit of its own: the process's shutdown deadline is its
+    /// bound, and `cancel` cuts it short.
     pub shutdown: CancellationToken,
 }
 
@@ -235,8 +245,8 @@ pub struct ReplayResult {
 /// failure or a lost lease over a cancel, that over a shutdown or a revoke), the first of equals.
 ///
 /// Under `exactly_once` every selected change is stored once per replay, in the replay's own sink
-/// transactions, however often it is interrupted and resumed. See [`ReplayStop`] for how `stop` and the lease end a run early. Dropping the future ends it as
-/// `stop.cancel` does.
+/// transactions, however often it is interrupted and resumed. See [`ReplayStop`] for how `stop` and
+/// the lease end a run early. Dropping the future ends it as `stop.cancel` does.
 ///
 /// Nothing is delivered when the replay cannot run as it is: its keys do not decode, `ctx` is of
 /// another pipeline, or its sink cannot be built or does not fit the delivery mode.
@@ -292,6 +302,7 @@ struct Run {
     mark: Arc<ReplayMark>,
     matcher: Arc<KeyMatcher>,
     rate: Option<Arc<Rate>>,
+    first_run: bool,
     parallelism: usize,
 }
 
@@ -378,6 +389,7 @@ fn prepare(replay: &Replay, ctx: ReplayContext) -> Result<Run, String> {
         mark: Arc::new(mark),
         matcher: Arc::new(matcher),
         rate,
+        first_run: ctx.first_run,
         parallelism: ctx.parallelism,
     })
 }
@@ -452,6 +464,7 @@ impl Run {
         let job = ReplayJob {
             range,
             mark: Arc::clone(&self.mark),
+            first_run: self.first_run,
             matcher: Arc::clone(&self.matcher),
             rate: self.rate.clone(),
             tally: Arc::clone(tally),

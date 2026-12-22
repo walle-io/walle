@@ -612,9 +612,9 @@ pub enum ReplayError {
 /// [`ReplayError::Finished`]; a refused call changes nothing.
 #[async_trait]
 pub trait ReplayStore: Send + Sync {
-    /// Create a Pending replay with the next number ([`ReplayId::generate`]) that reads `namespace` (the pipeline's
-    /// source, which must have a log namespace) and hold its ranges, in one transaction: a
-    /// consumer row of its [`replay_group`] at each `from`, at epoch 0 by [`HOLD_MEMBER`],
+    /// Create a Pending replay with the next number ([`ReplayId::generate`]) that reads `namespace`
+    /// (the pipeline's source, which must have a log namespace) and hold its ranges, in one
+    /// transaction: a consumer row of its [`replay_group`] at each `from`, at epoch 0 by [`HOLD_MEMBER`],
     /// recording the namespace as a join through its view does.
     ///
     /// The ranges are checked by [`ReplaySpec::validate`] and [`ReplaySpec::place`] against the

@@ -212,9 +212,12 @@ impl PartitionWorker {
     }
 
     /// Open the session of a replay whose partition is claimed at *W* = `w`, and decide where it
-    /// goes on ([`Self::start_position`]; `first`: no run of it can have stored anything). Returns
-    /// *K*, with *W* not moved yet, or `None` if shutdown or a revoke came first. A replay parks
-    /// nothing, so there is no redelivery to settle.
+    /// goes on ([`Self::start_position`]). Returns *K*, with *W* not moved yet, or `None` if
+    /// shutdown or a revoke came first. A replay parks nothing, so there is no redelivery to settle.
+    ///
+    /// Without a *K* it goes on at *W*. Unless this is the `first` run of the replay, that is
+    /// logged: *W* at the start of the range does not mean that nothing was stored, since a run can
+    /// die between the sink's commit and *W*.
     pub(super) async fn eos_open_replay(
         &mut self,
         w: Offset,
@@ -226,7 +229,18 @@ impl PartitionWorker {
         let Some(identity) = self.read_identity().await? else {
             return Ok(None);
         };
-        let Some(committed) = self.start_position(sink, w, first, identity).await? else {
+        if sink.is_none() && !first {
+            tracing::warn!(
+                pipeline = %self.config.pipeline,
+                partition = self.partition,
+                offset = w.0,
+                "the sink has no committed offsets of this replay, which ran before; going on at \
+                 walle's offset. Either no earlier run got to this partition, or the sink lost the \
+                 position (expired or deleted offsets), and then at most one transaction is stored \
+                 twice"
+            );
+        }
+        let Some(committed) = self.start_position(sink, w, true, identity).await? else {
             return Ok(None);
         };
         self.eos = Some(Eos {

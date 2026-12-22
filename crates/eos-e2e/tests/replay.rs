@@ -385,8 +385,10 @@ async fn a_replay_with_two_crashes_stores_each_change_once(
     assert_eq!(result.end, ReplayEnd::Completed);
     assert_eq!(result.counters.delivered, 2);
     assert_eq!(committed(&*log, &group).await, Some(RANGE.end));
-    // JetStream's default duplicate window.
-    assert!(delivered.elapsed() < Duration::from_secs(120));
+    if matches!(broker, Broker::Nats(..)) {
+        // JetStream's default duplicate window.
+        assert!(delivered.elapsed() < Duration::from_secs(120));
+    }
 
     // The live worker's session was never fenced: it delivers what comes next.
     append(&*log, 14..15).await;

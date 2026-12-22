@@ -5,6 +5,7 @@
 //! read back with `read_committed` unless a test says otherwise.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use async_trait::async_trait;
 use serde_json::{Value as Json, json};
 use walle_core::log::Offset;
 use walle_core::payload::hex;
-use walle_core::replay::{ReplayId, replay_scope};
+use walle_core::replay::{ReplayId, ReplayMark, replay_scope};
 use walle_core::sink::{
     AlwaysValid, Delivery, DeliveryFence, DeliveryGuarantee, ErrorClass, Sink, SinkCommit,
     SinkError, SinkFactory, SinkSession, TransactionalSink, TxnOutcome,
@@ -769,9 +770,23 @@ async fn eos_fence_lost_after_a_fatal_record_is_retry() {
     );
 }
 
-/// A write whose future is dropped with records in its open transaction (a cancelled replay, which
-/// nothing resumes) aborts it: consumers of the topic do not wait for `transactions.timeout_ms`,
-/// here a minute, to read past it. With a lost fence it is left to the new owner's open.
+/// `changes` as a replay delivers them.
+fn replayed(changes: Vec<Change>) -> Vec<Change> {
+    let mark = Arc::new(ReplayMark {
+        id: ReplayId("rp-7-4f2a9c1e".into()),
+        epoch: EPOCH,
+    });
+    let marked = |change| Change {
+        replay: Some(Arc::clone(&mark)),
+        ..change
+    };
+    changes.into_iter().map(marked).collect()
+}
+
+/// A write whose future is dropped with records in its open transaction. A replay's (nothing
+/// resumes a cancelled one) aborts it: consumers of the topic do not wait for
+/// `transactions.timeout_ms`, here a minute, to read past it. With a lost fence it is left to the
+/// new owner's open, and so is a live write's, as if the process had died.
 #[tokio::test]
 #[ignore = "needs Docker"]
 async fn eos_dropped_write_aborts_its_transaction() {
@@ -787,11 +802,15 @@ async fn eos_dropped_write_aborts_its_transaction() {
         table: table.into(),
         ..c
     };
-    let batch = [on("big", too_large(1, 1)), on("small", change("src", 2, 2))];
-    for (fence, aborted) in [
-        (&AlwaysValid as &dyn DeliveryFence, true),
-        (&FlipAfter::new(2), false),
+    let live = vec![on("big", too_large(1, 1)), on("small", change("src", 2, 2))];
+    let replay = replayed(live.clone());
+    for (batch, fence, aborted) in [
+        (&replay, &AlwaysValid as &dyn DeliveryFence, true),
+        (&live, &AlwaysValid, false),
+        (&replay, &FlipAfter::new(2), false),
+        (&live, &FlipAfter::new(2), false),
     ] {
+        // Fences what the case before it left open.
         let (mut s, _) = sink.open(0).await.expect("open");
         assert_eq!(open_transaction_records(&bootstrap, "big").await, 0);
         let delivery = Delivery {
@@ -803,14 +822,14 @@ async fn eos_dropped_write_aborts_its_transaction() {
         };
         let deadline = Instant::now() + READ_TIMEOUT;
         tokio::select! {
-            outcome = s.write_fenced(&batch, delivery, commit(2, 1)) => panic!("{outcome:?}"),
+            outcome = s.write_fenced(batch, delivery, commit(2, 1)) => panic!("{outcome:?}"),
             () = async {
                 while open_transaction_records(&bootstrap, "big").await == 0 {
                     assert!(Instant::now() < deadline, "the record reaches the broker");
                 }
             } => {}
         }
-        // Nothing is written behind the abort: the session is over.
+        // Nothing is written behind it: the session is over.
         match s.write(&[], commit(2, 1)).await {
             TxnOutcome::Unknown(e) => assert_eq!(e.message, "session closed"),
             other => panic!("expected Unknown, got {other:?}"),
@@ -825,7 +844,83 @@ async fn eos_dropped_write_aborts_its_transaction() {
         let open = open_transaction_records(&bootstrap, "big").await;
         assert_eq!(open == 0, aborted, "{open} records in an open transaction");
     }
+    let (_s, committed) = sink.open(0).await.expect("open");
+    assert_eq!(committed, None);
+    assert_eq!(open_transaction_records(&bootstrap, "big").await, 0);
     assert!(read_topic(&bootstrap, "big", 1, SETTLE).await.is_empty());
+}
+
+/// A replay's write dropped at any point up to and inside `commit_transaction` is stored whole or
+/// not at all, and the position says which. Only a write dropped while its commit ran can turn out
+/// stored, since its future had not ended: rounds go on until that happened, and an abort too.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn eos_write_dropped_in_its_commit_is_all_or_nothing() {
+    const ROUNDS: u64 = 200;
+    const BATCH: u64 = 5;
+    let kafka = KafkaContainer::start().await;
+    let bootstrap = kafka.bootstrap();
+    create_topic(&bootstrap, "cut", 1).await;
+    let sink = txn_sink(&bootstrap, "cut", "p~rp-7-4f2a9c1e", json!({}));
+    let batch_at = |next: u64| {
+        let changes = (next..next + BATCH).map(|i| change("src", i + 1, 1));
+        replayed(changes.collect())
+    };
+    // How long a whole write takes.
+    let (mut s, _) = sink.open(0).await.expect("open");
+    let mut stored = batch_at(0);
+    assert_eq!(
+        s.write(&stored, commit(BATCH, 1)).await,
+        TxnOutcome::Committed
+    );
+    let mut k = commit(BATCH, 1);
+    let begun = Instant::now();
+    let batch = batch_at(k.next.0);
+    k = commit(k.next.0 + BATCH, 2);
+    assert_eq!(s.write(&batch, k).await, TxnOutcome::Committed);
+    stored.extend(batch);
+    let whole = begun.elapsed();
+    drop(s);
+
+    let (mut landed, mut aborted) = (0, 0);
+    for round in 0..ROUNDS {
+        if landed > 0 && aborted > 0 {
+            break;
+        }
+        let (mut s, committed) = sink.open(0).await.expect("open");
+        assert_eq!(committed, Some(k), "round {round}");
+        let batch = batch_at(k.next.0);
+        let next = commit(k.next.0 + BATCH, k.seq + 1);
+        // From the whole of the last write's time downwards, in twentieths.
+        let cut = whole.mul_f64(f64::from(u32::try_from(20 - round % 20).unwrap()) / 20.0);
+        let ended = tokio::time::timeout(cut, s.write(&batch, next)).await;
+        drop(s);
+        // No newer session helps: the abort, or the commit that was under way, ends it.
+        let deadline = Instant::now() + READ_TIMEOUT;
+        while open_transaction_records(&bootstrap, "cut").await != 0 {
+            assert!(Instant::now() < deadline, "round {round}: still open");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (_s, committed) = sink.open(0).await.expect("reopen");
+        if committed == Some(next) {
+            landed += u32::from(ended.is_err());
+            stored.extend(batch);
+            k = next;
+        } else {
+            assert_eq!(committed, Some(k), "round {round}");
+            assert!(ended.is_err(), "round {round}: {ended:?}");
+            aborted += 1;
+        }
+        let records = read_topic(&bootstrap, "cut", stored.len(), READ_TIMEOUT).await;
+        assert_exactly(&records, &stored);
+    }
+    println!("whole write {whole:?}: {landed} landed after the drop, {aborted} aborted");
+    assert!(
+        landed > 0 && aborted > 0,
+        "{landed} landed, {aborted} aborted"
+    );
+    let records = read_topic(&bootstrap, "cut", usize::MAX, SETTLE).await;
+    assert_exactly(&records, &stored);
 }
 
 /// The names a replay's scope gives a producer and a group: its own, whatever other pipelines are

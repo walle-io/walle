@@ -157,7 +157,7 @@ and its sessions are never read, moved or fenced, and two replays do not affect 
   Kafka, which expires with `offsets.retention.minutes`, and one marker subject per partition on
   NATS, which stream limits or a purge remove. If it is lost while the replay is still going on,
   the replay continues at its committed cursor with a warning, and at most one transaction can be
-  stored twice.
+  stored twice. A resumed replay logs the same warning for a partition that no earlier run got to.
 
 Permissions and stream subjects must cover these names: see
 [Kafka](/walle/sinks/kafka/#exactly-once) and [NATS](/walle/sinks/nats/#exactly-once-on-nats).

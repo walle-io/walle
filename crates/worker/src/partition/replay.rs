@@ -86,6 +86,8 @@ pub(crate) enum PartitionEnd {
 pub(crate) struct ReplayJob {
     pub(crate) range: ReplayRange,
     pub(crate) mark: Arc<ReplayMark>,
+    /// No run of the replay came before this one ([`crate::ReplayContext::first_run`]).
+    pub(crate) first_run: bool,
     pub(crate) matcher: Arc<KeyMatcher>,
     /// Shared by the replay's partitions.
     pub(crate) rate: Option<Arc<Rate>>,
@@ -336,7 +338,8 @@ impl PartitionWorker {
             return Ok(Some(Work::new(cursor)));
         }
         // Only now: opening the sink fences whoever has it open.
-        let opened = self.eos_open_replay(cursor, cursor == from).await;
+        let first = job.first_run && cursor == from;
+        let opened = self.eos_open_replay(cursor, first).await;
         let Some(stored) = opened.map_err(|e| self.replay_unopened(cursor, e))? else {
             return Ok(None);
         };
@@ -637,6 +640,13 @@ impl PartitionWorker {
                 // The loop ends.
                 Sent::Stopped => return Ok(false),
                 Sent::Rejected(rejected) => {
+                    if rejected.is_empty() {
+                        // Writing the same again would be refused the same way, for ever.
+                        return Err(self.replay_broken(format!(
+                            "the {} sink refused a transaction and named no change of it",
+                            self.sink.kind()
+                        )));
+                    }
                     // A sink that cannot tell which change it was rejects them all. Written one
                     // by one, the others go through.
                     if taken > 1 && rejected.len() == taken {
