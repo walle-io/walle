@@ -681,7 +681,7 @@ impl KeyMatcher {
     /// Whether `change` is selected: its `namespace.table` is in `tables` (empty: any) and, with
     /// keys, its key columns (named by its schema, positionally without one) are exactly one key
     /// object's columns with equal values. Values compare as payload v1 renders them: a tagged
-    /// `{"t","v"}` value as its `v`, numbers by their JSON text. A change with another number of
+    /// `{"t","v"}` value as its `v`, a null as `null`, numbers by their JSON text. A change with another number of
     /// key values than key columns (a truncate has none) matches no key.
     pub fn matches(&self, change: &Change) -> bool {
         if !self.tables.is_empty() {
@@ -744,10 +744,14 @@ fn key_column_names(schema: Option<&TableSchema>, len: usize) -> Vec<String> {
     names
 }
 
-/// A key value as the matcher compares it: what payload v1 writes for it, without the tag. The one
-/// definition of that form, for the keys of changes and for [`canonical_keys`].
+/// A key value as the matcher compares it: what payload v1 writes for it, without the tag, and
+/// plain `null` for a null (whose tagged form, `{"t":"null"}`, has no `v`). The one definition of
+/// that form, for the keys of changes and for [`canonical_keys`].
 fn payload_value(value: &Value) -> Result<Json, serde_json::Error> {
-    serde_json::to_value(value).map(plain)
+    match value {
+        Value::Null => Ok(Json::Null),
+        value => serde_json::to_value(value).map(plain),
+    }
 }
 
 /// `{"t","v"}` as its `v`; anything else unchanged.
@@ -889,6 +893,30 @@ mod tests {
         bare.schema = None;
         let positional = KeyMatcher::new(&t, &[obj(json!({"1": 42}))]).unwrap();
         assert!(positional.matches(&bare));
+    }
+
+    #[test]
+    fn shape_errors_quote_nothing_of_the_keys() {
+        let t = tables(&["public.orders"]);
+        let typed = obj(json!({"SECRET": "SECRET"}));
+        let other = obj(json!({"id": "SECRET"}));
+        for refused in [
+            KeyMatcher::new(&[], std::slice::from_ref(&typed)),
+            KeyMatcher::new(&t, &[typed, other]),
+            KeyMatcher::new(&t, &[obj(json!({}))]),
+        ] {
+            let error = refused.unwrap_err();
+            assert!(!format!("{error} {error:?}").contains("SECRET"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_null_key_value_matches_plain_null() {
+        let t = tables(&["public.orders"]);
+        let null = KeyMatcher::new(&t, &[obj(json!({"id": null}))]).unwrap();
+        assert!(null.matches(&change(Value::Null, "orders")));
+        assert!(!null.matches(&change(Value::Int(0), "orders")));
+        assert!(!null.matches(&change(Value::Text("null".into()), "orders")));
     }
 
     #[test]

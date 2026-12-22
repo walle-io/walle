@@ -27,8 +27,7 @@ const MAX_OFFSET_SECS: i128 = 16 * 3600 - 1;
 /// - `numeric` with a declared scale: a number, or a string for all its digits, written with
 ///   exactly that scale; `"NaN"`.
 /// - `bool`: `true` or `false`, also as strings.
-/// - `text`, `varchar`: a string, taken as it is. walle also logs enums, domains and extension
-///   types as `text`, holding Postgres' own output; a key must be spelled the same way.
+/// - `text`, `varchar`: a string, taken as it is (see the limit below).
 /// - `char(n)`: a string; padded with spaces to `n` as Postgres does.
 /// - `uuid`: a string, hyphenated or not, in either case.
 /// - `bytea`: a base64 string.
@@ -36,6 +35,12 @@ const MAX_OFFSET_SECS: i128 = 16 * 3600 - 1;
 ///   `"infinity"`, `"-infinity"`; `time`: microseconds since midnight; `timetz`:
 ///   `{"micros", "offset_secs"}`. A value finer than the column's precision is refused.
 /// - `null` where the column is nullable (a table whose whole row is its key).
+///
+/// **Limit: enums, domains and extension types.** The schema has these columns as plain `text`, so
+/// they cannot be told from text and their keys are taken as given. A change matches only if the
+/// key is spelled exactly as Postgres prints the value: a `citext` key must have the case the row
+/// was stored with, although Postgres compares it without case, and a key of a domain over `uuid`
+/// must be hyphenated and in lower case. Another spelling is not an error; it selects nothing.
 ///
 /// Every other type is refused, since one key can be logged in more than one form, or walle does
 /// not know the form: floats, `numeric` and `char` without a declared scale or length, JSON,
@@ -47,8 +52,8 @@ const MAX_OFFSET_SECS: i128 = 16 * 3600 - 1;
 /// asking for a string; one rounded to a short number (`42.00000000000000000001` to `42.0`) does
 /// not show it, and is read as that number.
 ///
-/// Errors are [`ReplayError::KeyColumns`]. They name columns and types and never a value: keys are
-/// row data.
+/// Errors are [`ReplayError::KeyColumns`]. They name the table's columns and their types, and never
+/// quote what was given, neither a value nor a field name: it is, or can be, row data.
 pub fn canonical_keys(
     schema: &TableSchema,
     keys: &[Map<String, Json>],
@@ -64,11 +69,15 @@ pub fn canonical_keys(
         )));
     }
     let canonical = keys.iter().zip(1..).map(|(key, nth)| {
-        if key.len() != columns.len() || columns.iter().any(|c| !key.contains_key(&c.name)) {
+        let found = columns.iter().filter(|c| key.contains_key(&c.name)).count();
+        let unexpected = key.len() - found;
+        if found != columns.len() || unexpected > 0 {
+            let expected: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
             return Err(ReplayError::KeyColumns(format!(
-                "key {nth} names {}, but {table} is keyed by {}",
-                names(key.keys()),
-                names(columns.iter().map(|c| &c.name))
+                "key {nth} has {found} of the {} key columns of {table} ({}) and {unexpected} \
+                 unexpected fields",
+                columns.len(),
+                expected.join(", ")
             )));
         }
         let values = columns.iter().map(|column| {
@@ -86,16 +95,6 @@ pub fn canonical_keys(
         values.collect()
     });
     canonical.collect()
-}
-
-/// Column names in alphabetical order, whatever order the key's JSON or the schema has.
-fn names<'a>(names: impl Iterator<Item = &'a String>) -> String {
-    let mut names: Vec<&str> = names.map(String::as_str).collect();
-    if names.is_empty() {
-        return "no columns".to_owned();
-    }
-    names.sort_unstable();
-    names.join(", ")
 }
 
 /// `json` as a value of `column`, or why it is not one, without quoting it.
@@ -534,6 +533,9 @@ mod tests {
         let key = canonical(schema, value).unwrap_or_else(|e| panic!("{value}: {e}"));
         let stored = object(&serde_json::to_string(&key).unwrap());
         assert_eq!(stored, key);
+        // The canonical form is its own canonical form.
+        let again = canonical_keys(schema, std::slice::from_ref(&key));
+        assert_eq!(again.unwrap_or_else(|e| panic!("{value}: {e}")), [key]);
         let matcher = KeyMatcher::new(&["public.orders".to_owned()], &[stored]).unwrap();
         matcher.matches(&change(schema, vec![logged]))
     }
@@ -794,6 +796,8 @@ mod tests {
     fn a_null_is_a_key_value_only_of_a_nullable_column() {
         let mut schema = keyed("int4", -1);
         schema.columns[0].nullable = true;
+        let stored = canonical(&schema, "null").unwrap();
+        assert_eq!(serde_json::to_string(&stored).unwrap(), r#"{"id":null}"#);
         assert!(selects(&schema, "null", Value::Null));
         assert!(!selects(&schema, "0", Value::Null));
     }
@@ -809,15 +813,21 @@ mod tests {
             Err(ReplayError::KeyColumns(message)) => message,
             other => panic!("expected KeyColumns, got {other:?}"),
         };
-        for (text, named) in [
-            (r#"{"id":7731}"#, "id"),
-            (r#"{"id":7731,"note":"SECRET"}"#, "id, note"),
-            (r#"{"id":7731,"line":1,"note":"SECRET"}"#, "id, line, note"),
-            ("{}", "no columns"),
+        // Field names are typed too: with name and value swapped they are row data.
+        for (text, found) in [
+            (r#"{"id":7731}"#, "1 of the 2"),
+            (r#"{"SECRET":"id"}"#, "0 of the 2"),
+            (r#"{"id":7731,"SECRET":"line"}"#, "1 of the 2"),
+            (r#"{"id":7731,"line":1,"SECRET":2,"7731":3}"#, "2 of the 2"),
+            ("{}", "0 of the 2"),
         ] {
+            let unexpected = text.matches("SECRET").count() + text.matches("\"7731\"").count();
             assert_eq!(
                 refused(text),
-                format!("key 1 names {named}, but public.orders is keyed by id, line")
+                format!(
+                    "key 1 has {found} key columns of public.orders (id, line) and {unexpected} \
+                     unexpected fields"
+                )
             );
         }
         let keys = [
