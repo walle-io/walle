@@ -546,7 +546,7 @@ pub struct KafkaSession {
     template: Arc<TopicTemplate>,
     queue_full_timeout: Duration,
     timeout: Duration,
-    /// Set after `Fenced` or `Unknown`: the producer's transaction state is not to be trusted, so
+    /// Set after `Fenced`, `Unknown` or a dropped write: the producer's transaction state is not to be trusted, so
     /// every later write returns `Unknown` without calling Kafka.
     dead: bool,
 }
@@ -816,11 +816,11 @@ impl KafkaSession {
             timeout: self.timeout,
             delivery,
         };
+        // Until it has ended: nothing may be written behind a dropped write's abort.
+        self.dead = true;
         let outcome = self.transaction(batch, commit, delivery).await;
         dropped.disarm();
-        if matches!(outcome, TxnOutcome::Fenced(_) | TxnOutcome::Unknown(_)) {
-            self.dead = true;
-        }
+        self.dead = matches!(outcome, TxnOutcome::Fenced(_) | TxnOutcome::Unknown(_));
         outcome
     }
 }
@@ -829,6 +829,11 @@ impl KafkaSession {
 /// replay), on a thread of its own. Otherwise the transaction would stay open until the broker
 /// times it out ([`Transactions::timeout_ms`]) unless a newer session opens, and `read_committed`
 /// consumers would wait that long to read anything written after it, live deliveries included.
+///
+/// It can neither lose nor repeat a change. The transaction holds the records and the partition's
+/// position, so an abort takes back both, and the dropped worker heard of no commit; the next
+/// session reads the position and starts there. A transaction that has committed, or that a newer
+/// session took over, cannot be aborted.
 ///
 /// Without a valid delivery fence it does nothing: the partition's new owner aborts the
 /// transaction when it opens. A commit that is under way is not disturbed.

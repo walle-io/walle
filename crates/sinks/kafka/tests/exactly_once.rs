@@ -810,6 +810,11 @@ async fn eos_dropped_write_aborts_its_transaction() {
                 }
             } => {}
         }
+        // Nothing is written behind the abort: the session is over.
+        match s.write(&[], commit(2, 1)).await {
+            TxnOutcome::Unknown(e) => assert_eq!(e.message, "session closed"),
+            other => panic!("expected Unknown, got {other:?}"),
+        }
         drop(s);
         let dropped = Instant::now();
         while dropped.elapsed() < Duration::from_secs(10)
