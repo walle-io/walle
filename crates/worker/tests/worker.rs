@@ -828,6 +828,13 @@ async fn failure_after_skipped_changes_resumes_at_the_failed_change() {
         committed(&log, 0).await == Some(Offset(4))
     })
     .await;
+    // The failed change is parked before that commit and redelivered after it.
+    wait_until(
+        "the failed change redelivered",
+        Duration::from_secs(2),
+        async || sink.delivered().len() == 2,
+    )
+    .await;
     stop(shutdown, handle).await.unwrap();
     assert_eq!(sink.delivered(), vec![(1, 0), (3, 2)]);
 }
