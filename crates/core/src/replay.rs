@@ -4,6 +4,8 @@
 //! This module holds the types every layer shares: the id and group names, the stored spec and
 //! state, the mark a replayed [`Change`] carries, the failures and errors, the [`KeyMatcher`]
 //! that applies a replay's `tables`/`keys` selection, and the [`ReplayStore`] that keeps replays.
+//! [`resolve`] turns a time range or offset ranges into the ranges of a spec, and
+//! [`canonical_keys`] puts the keys an operator gave into the form the matcher compares.
 //!
 //! **State machine.** `Pending → Running → Completed | Failed`; `Pending | Running → Cancelled |
 //! Failed`. Completed, Cancelled and Failed are terminal: no call changes a replay that reached
@@ -17,15 +19,22 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
-use crate::log::{ConsumerGroup, LogError, Offset};
+use crate::log::{ConsumerGroup, LogError, Offset, OldestRetained};
 use crate::retention::LimitKind;
-use crate::schema::TableSchema;
-use crate::{Change, SourceId};
+use crate::schema::{Column, TableSchema};
+use crate::{Change, SourceId, Value};
+
+mod keys;
+mod resolve;
+
+pub use keys::canonical_keys;
+pub use resolve::{ReplayRequest, RequestedRange, check_retained, resolve};
 
 /// Identifier of one replay, `rp-<seq>`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -435,19 +444,85 @@ impl Replay {
     }
 }
 
+const FROM_LOG_START_HINT: &str = "pass --from-log-start to replay what is left";
+
+/// Unix microseconds as RFC 3339, or as a number outside the years 1970 to 9999.
+struct At(i64);
+
+impl fmt::Display for At {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const YEAR_10000: u64 = 253_402_300_800_000_000;
+        match u64::try_from(self.0) {
+            Ok(us) if us < YEAR_10000 => {
+                let at = UNIX_EPOCH + Duration::from_micros(us);
+                humantime::format_rfc3339_micros(at).fmt(f)
+            }
+            _ => write!(f, "{} microseconds since the Unix epoch", self.0),
+        }
+    }
+}
+
+fn trimmed_ranges(partitions: &[(u32, Offset, Offset)]) -> String {
+    let each = partitions.iter().map(|(partition, from, start)| {
+        format!(
+            "partition {partition}: offset {} was trimmed; the log starts at {}",
+            from.0, start.0
+        )
+    });
+    each.collect::<Vec<_>>().join("; ")
+}
+
+fn trimmed_partitions(partitions: &[(u32, OldestRetained)]) -> String {
+    let each = partitions.iter().map(|(partition, oldest)| {
+        let retained = match oldest.append_us {
+            Some(at) => format!("the oldest retained entry was appended at {}", At(at)),
+            None => "nothing is retained".to_owned(),
+        };
+        format!(
+            "partition {partition}: the log starts at {} and {retained}",
+            oldest.start.0
+        )
+    });
+    each.collect::<Vec<_>>().join("; ")
+}
+
+fn oldest_entry(append_us: Option<i64>) -> String {
+    append_us.map_or_else(String::new, |at| {
+        format!("; the oldest retained entry was appended at {}", At(at))
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ReplayError {
     /// A selected `from` is below the partition's log start: `(partition, from, log start)`.
-    #[error("replay range trimmed: {partitions:?} (partition, from, log start)")]
+    #[error("{}; {FROM_LOG_START_HINT}", trimmed_ranges(partitions))]
     RangeTrimmed {
         partitions: Vec<(u32, Offset, Offset)>,
     },
+    /// Entries of a selected time range may already be deleted, in each partition named (with
+    /// where what it retains begins).
+    #[error(
+        "entries appended since {} may already be deleted; {}; {FROM_LOG_START_HINT}",
+        At(*since), trimmed_partitions(partitions)
+    )]
+    TimeTrimmed {
+        since: i64,
+        partitions: Vec<(u32, OldestRetained)>,
+    },
+    /// The request is not exactly one of a time range and offset ranges, or its times are not in
+    /// order.
+    #[error("bad replay selection: {0}")]
+    BadSelection(&'static str),
     /// Nothing to replay; for a time selection, the append time of the oldest retained batch.
-    #[error("replay selects no entries")]
+    #[error("nothing in the log matches{}", oldest_entry(*oldest_append_us))]
     Empty { oldest_append_us: Option<i64> },
     #[error("partition {0} out of range")]
     NoSuchPartition(u32),
-    #[error("bad range for partition {partition}")]
+    /// `from` above `to`, `to` past the partition's end, or a partition given twice.
+    #[error(
+        "bad range for partition {partition}: a partition takes one range, with from <= to <= \
+         its end"
+    )]
     BadRange { partition: u32 },
     #[error("bad replay keys: {0}")]
     KeyColumns(String),
@@ -574,8 +649,9 @@ impl fmt::Debug for KeyMatcher {
 impl KeyMatcher {
     /// Builds the matcher. Only shape errors are rejected here, as [`ReplayError::KeyColumns`]:
     /// keys with other than exactly one table, an empty key object, key objects with different
-    /// column sets. Whether the columns are the table's key columns is checked against the schema
-    /// registry when the replay is created.
+    /// column sets. The keys must already be in the form of [`canonical_keys`], which also checks
+    /// them against the table's schema when the replay is created: a key in another form matches
+    /// nothing.
     pub fn new(tables: &[String], keys: &[Map<String, Json>]) -> Result<Self, ReplayError> {
         if let Some(first) = keys.first() {
             if tables.len() != 1 {
@@ -628,7 +704,7 @@ impl KeyMatcher {
             .key
             .0
             .iter()
-            .map(|v| serde_json::to_value(v).map(plain))
+            .map(payload_value)
             .collect::<Result<Vec<Json>, _>>()
         else {
             return false;
@@ -643,24 +719,35 @@ impl KeyMatcher {
     }
 }
 
+/// The key columns of `schema` in key order.
+fn key_columns(schema: &TableSchema) -> Vec<&Column> {
+    let mut keyed: Vec<&Column> = schema
+        .columns
+        .iter()
+        .filter(|c| c.key_ordinal.is_some())
+        .collect();
+    keyed.sort_by_key(|c| c.key_ordinal);
+    keyed
+}
+
 /// Key column names in key order: from the schema, positional (`"1"`, `"2"`, ...) without one.
 fn key_column_names(schema: Option<&TableSchema>, len: usize) -> Vec<String> {
     let Some(schema) = schema else {
         return (0..len).map(crate::payload::positional_name).collect();
     };
-    let mut keyed: Vec<(u16, &str)> = schema
-        .columns
-        .iter()
-        .filter_map(|c| c.key_ordinal.map(|o| (o, c.name.as_str())))
-        .collect();
-    keyed.sort_by_key(|(ordinal, _)| *ordinal);
-    let mut names: Vec<String> = keyed.into_iter().map(|(_, n)| n.to_owned()).collect();
+    let mut names: Vec<String> = key_columns(schema).iter().map(|c| c.name.clone()).collect();
     // A schema that names fewer key columns than the change has: fall back to positions for the
     // rest, as payload v1 does.
     for i in names.len()..len {
         names.push(crate::payload::positional_name(i));
     }
     names
+}
+
+/// A key value as the matcher compares it: what payload v1 writes for it, without the tag. The one
+/// definition of that form, for the keys of changes and for [`canonical_keys`].
+fn payload_value(value: &Value) -> Result<Json, serde_json::Error> {
+    serde_json::to_value(value).map(plain)
 }
 
 /// `{"t","v"}` as its `v`; anything else unchanged.
@@ -688,8 +775,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::schema::Column;
-    use crate::{Op, Origin, Position, Row, SourceId, Value};
+    use crate::{Op, Origin, Position, Row};
 
     fn change(key: Value, table: &str) -> Change {
         Change {
@@ -1030,6 +1116,109 @@ mod tests {
         }
         for state in ["pending", "running", "completed", "cancelled", "failed"] {
             assert_eq!(ReplayState::parse(state).unwrap().as_str(), state);
+        }
+    }
+
+    /// 2026-01-02T03:04:05.000006Z
+    const T: i64 = 1_767_323_045_000_006;
+
+    #[test]
+    fn range_trimmed_message_is_exact() {
+        let trimmed = ReplayError::RangeTrimmed {
+            partitions: vec![(0, Offset(1), Offset(4)), (2, Offset(3), Offset(9))],
+        };
+        assert_eq!(
+            trimmed.to_string(),
+            "partition 0: offset 1 was trimmed; the log starts at 4; \
+             partition 2: offset 3 was trimmed; the log starts at 9; \
+             pass --from-log-start to replay what is left"
+        );
+    }
+
+    #[test]
+    fn time_trimmed_and_empty_messages_are_exact() {
+        let oldest = |start, append_us| OldestRetained {
+            start: Offset(start),
+            append_us,
+        };
+        let trimmed = ReplayError::TimeTrimmed {
+            since: 0,
+            partitions: vec![(0, oldest(4, Some(T))), (3, oldest(9, None))],
+        };
+        assert_eq!(
+            trimmed.to_string(),
+            "entries appended since 1970-01-01T00:00:00.000000Z may already be deleted; \
+             partition 0: the log starts at 4 and the oldest retained entry was appended at \
+             2026-01-02T03:04:05.000006Z; \
+             partition 3: the log starts at 9 and nothing is retained; \
+             pass --from-log-start to replay what is left"
+        );
+        let empty = |oldest_append_us| ReplayError::Empty { oldest_append_us }.to_string();
+        assert_eq!(
+            empty(Some(T)),
+            "nothing in the log matches; the oldest retained entry was appended at \
+             2026-01-02T03:04:05.000006Z"
+        );
+        assert_eq!(empty(None), "nothing in the log matches");
+        // Times a calendar cannot show do not panic.
+        for at in [i64::MIN, -1, i64::MAX] {
+            assert!(empty(Some(at)).ends_with("microseconds since the Unix epoch"));
+        }
+    }
+
+    #[test]
+    fn selection_is_exactly_one_of_time_and_offsets() {
+        let range = RequestedRange {
+            partition: 0,
+            from: Offset(0),
+            to: None,
+        };
+        let request = |since, until, ranges: &[RequestedRange]| ReplayRequest {
+            since,
+            until,
+            ranges: ranges.to_vec(),
+            from_log_start: false,
+        };
+        let time = |since, until| Ok(Selection::Time { since, until });
+        let refused = "bad replay selection: ";
+        let cases = [
+            (request(Some(5), Some(9), &[]), time(5, 9)),
+            (request(Some(5), None, &[]), time(5, 100)),
+            (request(Some(5), Some(500), &[]), time(5, 500)),
+            (request(None, None, &[range]), Ok(Selection::Offsets)),
+            (
+                request(None, None, &[]),
+                Err("give a time range or offset ranges"),
+            ),
+            (
+                request(Some(5), None, &[range]),
+                Err("give a time range or offset ranges, not both"),
+            ),
+            (
+                request(None, Some(5), &[range]),
+                Err("give a time range or offset ranges, not both"),
+            ),
+            (request(None, Some(5), &[]), Err("until needs since")),
+            (
+                request(Some(5), Some(5), &[]),
+                Err("until must be after since"),
+            ),
+            (
+                request(Some(5), Some(4), &[]),
+                Err("until must be after since"),
+            ),
+            (
+                request(Some(100), None, &[]),
+                Err("until must be after since"),
+            ),
+        ];
+        for (request, want) in cases {
+            let got = request.selection(100).map_err(|e| e.to_string());
+            assert_eq!(
+                got,
+                want.map_err(|e| format!("{refused}{e}")),
+                "{request:?}"
+            );
         }
     }
 }

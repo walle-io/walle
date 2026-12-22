@@ -9,8 +9,8 @@ use sqlx::{Sqlite, SqliteConnection, Transaction};
 use tokio::time::Instant;
 use walle_core::log::{
     AppendObserver, AppendPhase, ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError,
-    LogIdentity, LogNamespaces, LogStore, Namespace, Offset, OffsetRange, SHARED_NAMESPACE,
-    WriterLease,
+    LogIdentity, LogNamespaces, LogStore, Namespace, Offset, OffsetRange, OldestRetained,
+    SHARED_NAMESPACE, WriterLease,
 };
 use walle_core::retention::LimitKind;
 use walle_core::{Change, SourceId};
@@ -941,6 +941,38 @@ impl LogStore for SqliteNamespace {
         .map_err(backend)?;
         first.map(offset).ok_or_else(|| {
             LogError::Backend(format!("partition {partition} has no log start").into())
+        })
+    }
+
+    async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError> {
+        let (logical, physical) = self.partitions_of(partition)?;
+        // One statement, so one snapshot. A stream that starts in the shared partition has its
+        // first batch there; one that does not starts past every batch of it.
+        let oldest: Option<(i64, Option<i64>)> = sqlx::query_as(concat!(
+            "SELECT stream.start, coalesce( \
+                 (SELECT b.created_at FROM log_batches b \
+                  WHERE b.partition = ?1 AND b.start_offset >= stream.start \
+                  ORDER BY b.start_offset LIMIT 1), \
+                 (SELECT b.created_at FROM log_batches b \
+                  WHERE b.partition = ?2 AND b.start_offset >= stream.start \
+                  ORDER BY b.start_offset LIMIT 1)) \
+             FROM (SELECT ",
+            stream_start!("?3"),
+            " AS start FROM log_starts s, log_starts n \
+              WHERE s.partition = ?1 AND n.partition = ?2) AS stream"
+        ))
+        .bind(logical)
+        .bind(physical)
+        .bind(self.shared_end_of(partition))
+        .fetch_optional(self.inner.db.reader())
+        .await
+        .map_err(backend)?;
+        let (start, append_us) = oldest.ok_or_else(|| {
+            LogError::Backend(format!("partition {partition} has no log start").into())
+        })?;
+        Ok(OldestRetained {
+            start: offset(start),
+            append_us,
         })
     }
 

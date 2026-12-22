@@ -157,6 +157,16 @@ pub struct Floor {
     pub reason: LimitKind,
 }
 
+/// Where the retained part of a stream begins (see [`LogStore::oldest`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OldestRetained {
+    /// The log start: the first retained offset, [`end`](LogStore::end) when nothing is retained.
+    pub start: Offset,
+    /// When the first retained batch (in offset order) was appended, in unix microseconds by the
+    /// log's clock. `None` when nothing is retained.
+    pub append_us: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogEntry {
     pub offset: Offset,
@@ -431,6 +441,12 @@ pub trait LogStore: Send + Sync {
     /// batch after the returned offset may be older than `at_us`. Only what a reader of the
     /// stream can reach from its start counts. Scans the partition's batches.
     async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError>;
+
+    /// The log start of `partition` and the append time of the batch there, read together: no
+    /// trim or append falls between the two. A stream that still reaches the shared range starts
+    /// in it; one that does not leaves that range's batches out. No default: a wrapper must
+    /// delegate it, or a replay could not tell a trimmed range from a complete one.
+    async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError>;
 
     /// The identity of this log, and whether `group`'s unidentified sink positions are its own.
     ///

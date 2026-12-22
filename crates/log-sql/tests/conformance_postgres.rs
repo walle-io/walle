@@ -19,6 +19,7 @@ use walle_core::log::{
 use walle_log_sql::{PgLog, PgLogPools};
 use walle_testkit::log_conformance as c;
 use walle_testkit::pg::PgContainer;
+use walle_testkit::resolve_conformance;
 
 static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
 
@@ -145,6 +146,37 @@ async fn first_offset_at_finds_batch_by_append_time() {
 
 #[tokio::test]
 #[ignore = "needs Docker"]
+async fn oldest_is_the_log_start_and_its_append_time() {
+    let pg = PgContainer::start().await;
+    c::oldest_is_the_log_start_and_its_append_time(async |n| rooted(&pg, n).await, set_append_time)
+        .await;
+}
+
+/// `walle_core::replay::resolve` over this log.
+macro_rules! resolve {
+    ($($check:ident),+ $(,)?) => {$(
+        #[tokio::test]
+        #[ignore = "needs Docker"]
+        async fn $check() {
+            let pg = PgContainer::start().await;
+            resolve_conformance::$check(async |n| rooted(&pg, n).await, set_append_time).await;
+        }
+    )+};
+}
+
+resolve!(
+    resolve_time_range_per_partition,
+    resolve_time_range_edges_follow_offset_order,
+    resolve_offsets_defaults_to_end,
+    resolve_rejects_unknown_partition_and_reversed_range,
+    resolve_empty_selection_names_oldest_entry,
+    resolve_time_refuses_trimmed_partitions,
+    resolve_time_sees_a_trim_between_its_reads,
+    from_log_start_clamps,
+);
+
+#[tokio::test]
+#[ignore = "needs Docker"]
 async fn run_trimmed() {
     let pg = PgContainer::start().await;
     c::run_trimmed(async |n| rooted(&pg, n).await).await;
@@ -184,6 +216,7 @@ async fn join_without_a_log_start_fails() {
         other => panic!("expected Backend, got {other:?}"),
     }
     assert!(log.first_offset_at(1, 0).await.is_err());
+    assert!(log.oldest(1).await.is_err());
     assert_eq!(log.committed(&group, 1).await.unwrap(), None);
     assert_eq!(log.join(&group, &lease, 0).await.unwrap(), Offset(0));
 }

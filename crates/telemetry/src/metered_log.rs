@@ -10,7 +10,7 @@ use tracing::Instrument as _;
 use walle_core::Change;
 use walle_core::log::{
     ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset, OffsetRange,
-    WriterLease,
+    OldestRetained, WriterLease,
 };
 
 use crate::LogMetrics;
@@ -248,6 +248,10 @@ impl LogStore for MeteredLog {
 
     async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
         self.inner.first_offset_at(partition, at_us).await
+    }
+
+    async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError> {
+        self.inner.oldest(partition).await
     }
 
     async fn floor(

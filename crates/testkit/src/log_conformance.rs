@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, LogError, LogStore, Offset, OffsetRange, SHARED_NAMESPACE,
-    WriterLease,
+    ConsumerGroup, ConsumerLease, LogError, LogStore, Offset, OffsetRange, OldestRetained,
+    SHARED_NAMESPACE, WriterLease,
 };
 use walle_core::retention::{ForgetBy, LogRetention};
 
@@ -990,6 +990,41 @@ pub async fn first_offset_at_finds_batch_by_append_time<R: LogRetention>(
     // Only retained batches count.
     trim_to(&*root, &*log, 1, Offset(3)).await;
     assert_eq!(log.first_offset_at(1, t).await.unwrap(), Offset(3));
+}
+
+/// `oldest` is the log start with the append time of the batch there, not the earliest time
+/// retained; no time when nothing is retained. `set_time` as in
+/// [`first_offset_at_finds_batch_by_append_time`].
+pub async fn oldest_is_the_log_start_and_its_append_time<R: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<R>, Arc<dyn LogStore>),
+    set_time: impl AsyncFn(&R, u32, Offset, i64),
+) {
+    let oldest = |start, append_us| OldestRetained {
+        start: Offset(start),
+        append_us,
+    };
+    let (root, log) = make(2).await;
+    assert_eq!(log.oldest(1).await.unwrap(), oldest(0, None));
+    log.append(&lease(1), 1, batch(3, 1)).await.unwrap();
+    log.append(&lease(1), 1, batch(2, 10)).await.unwrap();
+    log.append(&lease(1), 1, batch(1, 20)).await.unwrap();
+    let (physical, _) = own(&*root, 1).await;
+    let t = 1_700_000_000_000_000;
+    // The third batch's append began before the second's: times overlap out of offset order.
+    for (start, at) in [(0, t + 1), (3, t + 30), (5, t + 20)] {
+        set_time(&root, physical, Offset(start), at).await;
+    }
+    assert_eq!(log.oldest(1).await.unwrap(), oldest(0, Some(t + 1)));
+    assert_eq!(log.oldest(0).await.unwrap(), oldest(0, None));
+    trim_to(&*root, &*log, 1, Offset(3)).await;
+    assert_eq!(log.oldest(1).await.unwrap(), oldest(3, Some(t + 30)));
+    trim_to(&*root, &*log, 1, Offset(6)).await;
+    assert_eq!(log.oldest(1).await.unwrap(), oldest(6, None));
+    assert_eq!(log.oldest(0).await.unwrap(), oldest(0, None));
+    assert!(matches!(
+        log.oldest(2).await,
+        Err(LogError::NoSuchPartition(2))
+    ));
 }
 
 /// Run every check that trims (`LogRetention::trim`).

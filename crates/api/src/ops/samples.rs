@@ -539,7 +539,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use walle_core::log::{
-        ConsumerGroup, ConsumerLease, Floor, LogIdentity, OffsetRange, WriterLease,
+        ConsumerGroup, ConsumerLease, Floor, LogIdentity, OffsetRange, OldestRetained, WriterLease,
     };
     use walle_core::schema::{NewSchema, Registered, SchemaError, SchemaRegistry, TableSchema};
     use walle_core::{Origin, Txn};
@@ -1105,6 +1105,10 @@ mod tests {
 
         async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
             self.inner.first_offset_at(partition, at_us).await
+        }
+
+        async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError> {
+            self.inner.oldest(partition).await
         }
         async fn identity(&self, group: &ConsumerGroup) -> Result<LogIdentity, LogError> {
             self.inner.identity(group).await

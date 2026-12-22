@@ -409,6 +409,7 @@ mod tests {
     use super::*;
     use crate::log::{
         ConsumerGroup, ConsumerLease, Floor, LogEntry, LogId, LogIdentity, Offset, OffsetRange,
+        OldestRetained,
     };
     use crate::{Op, Origin, Position, Row, Value};
 
@@ -625,6 +626,10 @@ mod tests {
         }
 
         async fn first_offset_at(&self, _: u32, _: i64) -> Result<Offset, LogError> {
+            unimplemented!()
+        }
+
+        async fn oldest(&self, _: u32) -> Result<OldestRetained, LogError> {
             unimplemented!()
         }
 

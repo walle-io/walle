@@ -12,8 +12,8 @@
 use std::time::Duration;
 
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, LogError, LogNamespaces, Offset, OffsetRange, SHARED_NAMESPACE,
-    WriterLease,
+    ConsumerGroup, ConsumerLease, LogError, LogNamespaces, Offset, OffsetRange, OldestRetained,
+    SHARED_NAMESPACE, WriterLease,
 };
 use walle_core::retention::{LimitKind, LogRetention, UnconsumedBound};
 use walle_core::{Change, SourceId};
@@ -586,6 +586,45 @@ pub async fn first_offset_at_spans_the_shared_end<L: LogNamespaces + LogRetentio
     let b = gapped(&log).await;
     assert_eq!(b.first_offset_at(0, 0).await.unwrap(), Offset(4));
     assert_eq!(b.first_offset_at(0, i64::MAX).await.unwrap(), Offset(5));
+}
+
+/// `oldest` is in the shared range while the stream reaches it, then in the namespace's own
+/// partition, and leaves out a shared range beyond a gap. `set_time` as in
+/// [`first_offset_at_spans_the_shared_end`]; `trim_shared(log, partition, to)` trims the shared
+/// range.
+pub async fn oldest_spans_the_shared_end<L: LogNamespaces + LogRetention>(
+    seed: impl AsyncFn(u32, Vec<(u32, Change)>) -> L,
+    trim_shared: impl AsyncFn(&L, u32, Offset),
+    set_time: impl AsyncFn(&L, u32, Offset, i64),
+) {
+    let oldest = |start, append_us| OldestRetained {
+        start: Offset(start),
+        append_us,
+    };
+    let t = 1_700_000_000_000_000;
+    let log = seed(1, two_sources()).await;
+    let a = log.open(&src("a")).await.unwrap();
+    set_time(&log, 0, Offset(0), t).await;
+    set_time(&log, 0, Offset(1), t + 10).await;
+    assert_eq!(a.oldest(0).await.unwrap(), oldest(0, Some(t)));
+    a.append(&writer("a"), 0, vec![change_of("a", 10)])
+        .await
+        .unwrap();
+    let base = base_of(&log, "a").await;
+    set_time(&log, base, Offset(2), t + 20).await;
+    trim_shared(&log, 0, Offset(1)).await;
+    assert_eq!(a.oldest(0).await.unwrap(), oldest(1, Some(t + 10)));
+    trim_shared(&log, 0, Offset(2)).await;
+    assert_eq!(a.oldest(0).await.unwrap(), oldest(2, Some(t + 20)));
+    // A stream with nothing of its own ends where the shared range did.
+    let c = log.open(&src("c")).await.unwrap();
+    assert_eq!(c.oldest(0).await.unwrap(), oldest(2, None));
+
+    let log = seed(1, two_sources()).await;
+    let b = gapped(&log).await;
+    let base = base_of(&log, "b").await;
+    set_time(&log, base, Offset(4), t + 30).await;
+    assert_eq!(b.oldest(0).await.unwrap(), oldest(4, Some(t + 30)));
 }
 
 /// Replay dedupe of writer `reader:a` continues from what it appended to the shared range.

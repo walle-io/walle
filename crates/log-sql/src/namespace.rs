@@ -11,8 +11,8 @@ use walle_core::Change;
 use walle_core::SourceId;
 use walle_core::log::{
     AppendObserver, AppendPhase, ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError,
-    LogIdentity, LogNamespaces, LogStore, Namespace, Offset, OffsetRange, SHARED_NAMESPACE,
-    WriterLease,
+    LogIdentity, LogNamespaces, LogStore, Namespace, Offset, OffsetRange, OldestRetained,
+    SHARED_NAMESPACE, WriterLease,
 };
 use walle_core::retention::LimitKind;
 
@@ -1135,6 +1135,37 @@ impl LogStore for PgNamespace {
         .await
         .map_err(backend)?;
         first.map(offset).ok_or_else(|| no_start(partition))
+    }
+
+    async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError> {
+        let (logical, physical) = self.partitions_of(partition)?;
+        // One statement, so one snapshot. A stream that starts in the shared partition has its
+        // first batch there; one that does not starts past every batch of it.
+        let oldest: Option<(i64, Option<i64>)> = sqlx::query_as(concat!(
+            "WITH stream AS (SELECT ",
+            stream_start!("$3"),
+            " AS start FROM walle.log_starts s, walle.log_starts n \
+              WHERE s.partition = $1 AND n.partition = $2) \
+             SELECT stream.start, (extract(epoch FROM COALESCE( \
+                 (SELECT b.created_at FROM walle.log_batches b \
+                  WHERE b.partition = $1 AND b.start_offset >= stream.start \
+                  ORDER BY b.start_offset LIMIT 1), \
+                 (SELECT b.created_at FROM walle.log_batches b \
+                  WHERE b.partition = $2 AND b.start_offset >= stream.start \
+                  ORDER BY b.start_offset LIMIT 1))) * 1000000)::int8 \
+             FROM stream"
+        ))
+        .bind(logical)
+        .bind(physical)
+        .bind(self.shared_end_of(partition))
+        .fetch_optional(&self.inner.read_pool)
+        .await
+        .map_err(backend)?;
+        let (start, append_us) = oldest.ok_or_else(|| no_start(partition))?;
+        Ok(OldestRetained {
+            start: offset(start),
+            append_us,
+        })
     }
 
     async fn floor(

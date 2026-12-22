@@ -416,7 +416,8 @@ mod tests {
     use walle_core::Change;
     use walle_core::cluster::{GuardControl, TokioClock};
     use walle_core::log::{
-        ConsumerGroup, ConsumerLease, Floor, LogEntry, Offset, OffsetRange, WriterLease,
+        ConsumerGroup, ConsumerLease, Floor, LogEntry, Offset, OffsetRange, OldestRetained,
+        WriterLease,
     };
     use walle_testkit::MemoryLog;
 
@@ -622,6 +623,10 @@ mod tests {
 
         async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
             self.inner.first_offset_at(partition, at_us).await
+        }
+
+        async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError> {
+            self.inner.oldest(partition).await
         }
 
         async fn floor(&self, g: &ConsumerGroup, p: u32) -> Result<Option<Floor>, LogError> {

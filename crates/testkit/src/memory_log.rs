@@ -9,7 +9,8 @@ use tokio::sync::{Mutex, MutexGuard, Notify};
 use walle_core::audit::{AuditEvent, AuditResult};
 use walle_core::log::{
     ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogId, LogIdentity, LogNamespaces,
-    LogStore, Namespace, Offset, OffsetRange, ReplayWarnings, SHARED_NAMESPACE, WriterLease,
+    LogStore, Namespace, Offset, OffsetRange, OldestRetained, ReplayWarnings, SHARED_NAMESPACE,
+    WriterLease,
 };
 use walle_core::parking::OwnerFence;
 use walle_core::replay::{ReplayError, ReplayRange, ReplaySpec};
@@ -981,6 +982,18 @@ impl LogStore for MemoryView {
         Ok(Offset(state.stream(&ns, p).first_at(at_us)))
     }
 
+    async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError> {
+        let p = self.inner.check(partition)?;
+        let mut state = self.inner.state.lock().await;
+        let ns = state.ensure(&self.namespace, self.inner.partitions);
+        let stream = state.stream(&ns, p);
+        let start = stream.start();
+        Ok(OldestRetained {
+            start: Offset(start),
+            append_us: stream.batches_from(start).next().map(|b| b.created_at),
+        })
+    }
+
     async fn floor(
         &self,
         group: &ConsumerGroup,
@@ -1109,6 +1122,10 @@ impl LogStore for MemoryLog {
 
     async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
         self.default_view().first_offset_at(partition, at_us).await
+    }
+
+    async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError> {
+        self.default_view().oldest(partition).await
     }
 
     async fn floor(

@@ -43,6 +43,7 @@ use walle_log_sqlite::{
 use walle_testkit::log_conformance as c;
 use walle_testkit::namespace_conformance as ns;
 use walle_testkit::replay_conformance::{self as replay_c, ReplayFixture};
+use walle_testkit::resolve_conformance;
 use walle_testkit::retention_conformance as r;
 use walle_testkit::{audit_conformance as audit_c, controls_conformance as controls_c};
 use walle_testkit::{backfill_conformance as backfill_c, parking_conformance as park_c};
@@ -160,26 +161,55 @@ conformance!(
     join_at_races_trim,
 );
 
+/// Set the append time of the batch of physical partition `physical` starting at `start`.
+async fn set_append_time(log: &SqliteLog, physical: u32, start: Offset, at: i64) {
+    let set = sqlx::query(
+        "UPDATE log_batches SET created_at = ?3 WHERE partition = ?1 AND start_offset = ?2",
+    )
+    .bind(physical)
+    .bind(start.0 as i64)
+    .bind(at)
+    .execute(log.db().writer())
+    .await
+    .unwrap();
+    assert_eq!(set.rows_affected(), 1);
+}
+
 #[tokio::test]
 async fn first_offset_at_finds_batch_by_append_time() {
     let dirs = Dirs::default();
-    c::first_offset_at_finds_batch_by_append_time(
-        async |n| dirs.rooted(n).await,
-        async |log: &SqliteLog, physical, start, at| {
-            let set = sqlx::query(
-                "UPDATE log_batches SET created_at = ?3 WHERE partition = ?1 AND start_offset = ?2",
-            )
-            .bind(physical)
-            .bind(start.0 as i64)
-            .bind(at)
-            .execute(log.db().writer())
-            .await
-            .unwrap();
-            assert_eq!(set.rows_affected(), 1);
-        },
-    )
-    .await;
+    c::first_offset_at_finds_batch_by_append_time(async |n| dirs.rooted(n).await, set_append_time)
+        .await;
 }
+
+#[tokio::test]
+async fn oldest_is_the_log_start_and_its_append_time() {
+    let dirs = Dirs::default();
+    c::oldest_is_the_log_start_and_its_append_time(async |n| dirs.rooted(n).await, set_append_time)
+        .await;
+}
+
+/// `walle_core::replay::resolve` over this log.
+macro_rules! resolve {
+    ($($check:ident),+ $(,)?) => {$(
+        #[tokio::test]
+        async fn $check() {
+            let dirs = Dirs::default();
+            resolve_conformance::$check(async |n| dirs.rooted(n).await, set_append_time).await;
+        }
+    )+};
+}
+
+resolve!(
+    resolve_time_range_per_partition,
+    resolve_time_range_edges_follow_offset_order,
+    resolve_offsets_defaults_to_end,
+    resolve_rejects_unknown_partition_and_reversed_range,
+    resolve_empty_selection_names_oldest_entry,
+    resolve_time_refuses_trimmed_partitions,
+    resolve_time_sees_a_trim_between_its_reads,
+    from_log_start_clamps,
+);
 
 #[tokio::test]
 async fn run_trimmed() {

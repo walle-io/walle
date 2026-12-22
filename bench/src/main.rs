@@ -32,7 +32,7 @@ use walle_core::Change;
 use walle_core::health::Readiness;
 use walle_core::log::{
     AppendPhase, ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset,
-    OffsetRange, WriterLease,
+    OffsetRange, OldestRetained, WriterLease,
 };
 use walle_telemetry::Telemetry;
 use walle_telemetry::testing::{MetricsCapture, Snapshot};
@@ -669,6 +669,10 @@ impl LogStore for TimedLog {
 
     async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
         self.inner.first_offset_at(partition, at_us).await
+    }
+
+    async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError> {
+        self.inner.oldest(partition).await
     }
 
     async fn floor(

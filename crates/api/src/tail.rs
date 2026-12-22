@@ -487,7 +487,9 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use async_trait::async_trait;
-    use walle_core::log::{ConsumerGroup, ConsumerLease, Floor, OffsetRange, WriterLease};
+    use walle_core::log::{
+        ConsumerGroup, ConsumerLease, Floor, OffsetRange, OldestRetained, WriterLease,
+    };
     use walle_core::schema::{NewSchema, Registered, SchemaError, SchemaRegistry, TableSchema};
     use walle_testkit::{MemoryLog, MemorySchemaRegistry};
 
@@ -627,6 +629,10 @@ mod tests {
 
         async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
             self.inner.first_offset_at(partition, at_us).await
+        }
+
+        async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError> {
+            self.inner.oldest(partition).await
         }
 
         async fn floor(

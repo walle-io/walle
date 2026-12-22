@@ -83,6 +83,18 @@ async fn first_offset_at_spans_the_shared_end() {
 }
 
 #[tokio::test]
+async fn oldest_spans_the_shared_end() {
+    c::oldest_spans_the_shared_end(
+        seed,
+        trim_shared,
+        async |log: &MemoryLog, physical, start, at| {
+            log.test_set_append_time(physical, start, at).await
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn join_at_and_claim_existing_adopt_an_unadopted_row() {
     c::join_at_and_claim_existing_adopt_an_unadopted_row(async |n| MemoryLog::new(n), unadopt)
         .await;

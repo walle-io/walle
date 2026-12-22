@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use walle_core::emit::{EmitFuture, Emitter, LogEmitter};
 use walle_core::log::{
     ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogNamespaces, LogStore, Offset,
-    OffsetRange, WriterLease,
+    OffsetRange, OldestRetained, WriterLease,
 };
 use walle_core::schema::SchemaRegistry;
 use walle_core::source::Source;
@@ -664,6 +664,10 @@ impl LogStore for FlakyLog {
 
     async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
         self.inner.first_offset_at(partition, at_us).await
+    }
+
+    async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError> {
+        self.inner.oldest(partition).await
     }
 
     async fn floor(

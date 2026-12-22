@@ -31,7 +31,7 @@ use walle_core::cluster::{
 use walle_core::health::{Readiness, RoleState};
 use walle_core::log::{
     ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset, OffsetRange,
-    WriterLease,
+    OldestRetained, WriterLease,
 };
 use walle_core::{Change, Op, Value};
 use walle_telemetry::Telemetry;
@@ -452,6 +452,10 @@ impl LogStore for HoldLog {
 
     async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
         self.inner.first_offset_at(partition, at_us).await
+    }
+
+    async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError> {
+        self.inner.oldest(partition).await
     }
 
     async fn floor(

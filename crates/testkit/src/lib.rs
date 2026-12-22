@@ -56,6 +56,7 @@ mod recording_sink;
 #[cfg(feature = "redis")]
 pub mod redis;
 pub mod replay_conformance;
+pub mod resolve_conformance;
 pub mod retention_conformance;
 pub mod schema_conformance;
 pub mod sink_conformance;

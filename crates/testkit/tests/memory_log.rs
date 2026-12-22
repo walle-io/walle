@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use walle_core::SourceId;
-use walle_core::log::{LogNamespaces, LogStore};
-use walle_testkit::{MemoryLog, log_conformance as c};
+use walle_core::log::{LogNamespaces, LogStore, Offset};
+use walle_testkit::{MemoryLog, log_conformance as c, resolve_conformance};
 
 fn src(id: &str) -> SourceId {
     SourceId::from(id)
@@ -235,6 +235,36 @@ async fn first_offset_at_finds_batch_by_append_time() {
     )
     .await;
 }
+
+async fn set_time(log: &MemoryLog, physical: u32, start: Offset, at: i64) {
+    log.test_set_append_time(physical, start, at).await
+}
+
+#[tokio::test]
+async fn oldest_is_the_log_start_and_its_append_time() {
+    c::oldest_is_the_log_start_and_its_append_time(rooted, set_time).await;
+}
+
+/// `walle_core::replay::resolve` over this log.
+macro_rules! resolve {
+    ($($check:ident),+ $(,)?) => {$(
+        #[tokio::test]
+        async fn $check() {
+            resolve_conformance::$check(rooted, set_time).await;
+        }
+    )+};
+}
+
+resolve!(
+    resolve_time_range_per_partition,
+    resolve_time_range_edges_follow_offset_order,
+    resolve_offsets_defaults_to_end,
+    resolve_rejects_unknown_partition_and_reversed_range,
+    resolve_empty_selection_names_oldest_entry,
+    resolve_time_refuses_trimmed_partitions,
+    resolve_time_sees_a_trim_between_its_reads,
+    from_log_start_clamps,
+);
 
 #[test]
 #[should_panic(expected = "at least one partition")]
