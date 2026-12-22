@@ -326,6 +326,8 @@ impl Sink for TestSink {
     }
 }
 
+type Landed = Box<dyn Fn(u64) + Send>;
+
 /// The log, with every read recorded and faults on demand.
 struct ProbeLog {
     inner: Arc<MemoryLog>,
@@ -339,6 +341,8 @@ struct ProbeLog {
     /// Commits wait here, before they land.
     commit_gate: Gate,
     committing: Notify,
+    /// Runs right after a commit landed, before its caller hears of it.
+    landed: Mutex<Option<Landed>>,
 }
 
 impl ProbeLog {
@@ -351,6 +355,7 @@ impl ProbeLog {
             hang_reads: AtomicBool::new(false),
             commit_gate: Gate::new(true),
             committing: Notify::new(),
+            landed: Mutex::default(),
         })
     }
 }
@@ -466,6 +471,9 @@ impl LogStore for ProbeLog {
             .commit_existing(group, lease, partition, next)
             .await?;
         self.commits.lock().unwrap().push((partition, next.0));
+        if let Some(landed) = &*self.landed.lock().unwrap() {
+            landed(next.0);
+        }
         Ok(())
     }
     async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
@@ -1611,6 +1619,23 @@ async fn a_lost_lease_is_not_a_failure() {
     let result = running.await.unwrap();
     f.ended(&replay, &result, &ReplayEnd::LeaseLost).await;
     assert_eq!(f.committed(&replay, 0).await, Some(0));
+}
+
+/// The lease runs out while the last commit lands: the loop is done, but this member may no longer
+/// say so.
+#[tokio::test(start_paused = true)]
+async fn a_range_finished_without_the_lease_is_not_completed() {
+    both(async |config| {
+        let f = Fixture::with_keys(&[1, 2, 3], TestSink::ok()).await;
+        let replay = hold(&*f.log, &[range(0, 0, 3)]).await;
+        let (control, guard) = guard();
+        let ctx = f.context(config).with_guard(guard);
+        *f.probe.landed.lock().unwrap() = Some(Box::new(move |_| control.mark_lost()));
+        let result = f.run_with(&replay, ctx).await;
+        f.ended(&replay, &result, &ReplayEnd::LeaseLost).await;
+        assert_eq!(f.committed(&replay, 0).await, Some(3));
+    })
+    .await;
 }
 
 /// A cancel, and under `at_least_once` a shutdown, ends the run at once from every wait, with

@@ -205,8 +205,10 @@ impl PartitionWorker {
             result = self.replay_range(&job) => result,
         };
         match result {
-            // Whatever failed, this member no longer speaks for the replay.
-            Err(_) if guard.is_some_and(|guard| !guard.is_valid()) => {
+            // Whatever it found, this member no longer speaks for the replay.
+            Err(_) | Ok(PartitionEnd::Done | PartitionEnd::Revoked)
+                if guard.as_ref().is_some_and(|guard| !guard.is_valid()) =>
+            {
                 Err(WorkerError::LeaseLost { partition })
             }
             result => result,

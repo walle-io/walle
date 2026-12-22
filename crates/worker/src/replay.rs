@@ -189,7 +189,10 @@ pub struct ReplayResult {
 /// Deliver what is left of `replay`'s ranges, from each partition's committed cursor, at most
 /// `parallelism` partitions at once and at most `replay.rate` selected changes a second in all.
 ///
-/// The first partition that does not complete stops the others, and its end is the result's.
+/// A partition that is cancelled, shut down, fails or loses the lease stops the others; one that is
+/// revoked does not, since they see the revoke themselves. The gravest end is the result's (a
+/// failure or a lost lease over a cancel, that over a shutdown or a revoke), the first of equals.
+///
 /// See [`ReplayStop`] for how `stop` and the lease end a run early. Dropping the future ends it as
 /// `stop.cancel` does.
 ///
