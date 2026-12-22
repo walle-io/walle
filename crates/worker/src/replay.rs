@@ -35,7 +35,7 @@ use walle_core::sink::{DeliveryGuarantee, Sink};
 use walle_telemetry::WorkerMetrics;
 
 use crate::no_parking::NoParking;
-use crate::partition::{PartitionLease, ReplayJob, Tally};
+use crate::partition::{PartitionEnd, PartitionLease, ReplayJob, Tally};
 use crate::{
     PartitionFactory, SchemaCache, SinkHandle, StartGate, WorkerConfig, WorkerError, python,
     system_clock,
@@ -109,7 +109,8 @@ impl ReplayContext {
 
     /// The pipeline's Python functions, in a step of the replay's own. Never the live worker's:
     /// the replay tells the step how many partitions it runs ([`PythonStep::hold`]), which would
-    /// overwrite the live count. A pipeline whose `config` has functions is not replayed without.
+    /// overwrite the live count. A pipeline whose `config` has functions is not replayed without,
+    /// nor one that has none with.
     pub fn with_python(mut self, step: Arc<dyn PythonStep>) -> Self {
         self.python = Some(step);
         self
@@ -140,15 +141,35 @@ impl ReplayContext {
     }
 }
 
+/// The two ways a caller stops a run ([`run_replay`]). The third is the lease guard: a revoke
+/// stops it as `shutdown` does, a loss as `cancel` does.
+#[derive(Debug, Clone, Default)]
+pub struct ReplayStop {
+    /// An operator cancelled the replay: end at once, wherever the run is. Under `at_most_once`
+    /// a batch that is committed and not delivered yet is given up, and logged.
+    pub cancel: CancellationToken,
+    /// This process stops, and the replay is resumed later or elsewhere. `at_least_once` ends at
+    /// once. Under `at_most_once` a batch whose commit has started is finished first (the
+    /// commit, then its one sink call), because no later run would deliver it; nothing new is
+    /// read. That wait has no limit of its own: the process's shutdown deadline is its bound, and
+    /// `cancel` cuts it short.
+    pub shutdown: CancellationToken,
+}
+
 /// How a run of a replay ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayEnd {
     /// Every range is delivered and committed.
     Completed,
-    /// The caller's token fired. The replay can be resumed.
+    /// [`ReplayStop::cancel`] fired.
     Cancelled,
-    /// This member must not run the replay any more: its lease was lost or asked back, or a newer
-    /// runner took a partition over. Not a failure of the replay, which another member resumes.
+    /// [`ReplayStop::shutdown`] fired. The replay can be resumed.
+    Shutdown,
+    /// The coordinator asked for the lease back; this member still holds it and should release
+    /// it. The replay can be resumed.
+    Revoked,
+    /// This member must not run the replay any more: its lease was lost, or a newer runner took a
+    /// partition over. Not a failure of the replay, which another member resumes.
     LeaseLost,
     /// The replay cannot go on. When somebody else ended it meanwhile (a cancel deletes its group
     /// rows), this is how the runner notices, and the record already says so.
@@ -169,15 +190,12 @@ pub struct ReplayResult {
 /// `parallelism` partitions at once and at most `replay.rate` selected changes a second in all.
 ///
 /// The first partition that does not complete stops the others, and its end is the result's.
-/// Firing `cancel` ends the run promptly wherever it waits. Dropping the future stops it too.
+/// See [`ReplayStop`] for how `stop` and the lease end a run early. Dropping the future ends it as
+/// `stop.cancel` does.
 ///
 /// Nothing is delivered when the replay cannot run as it is: its keys do not decode, `ctx` is of
 /// another pipeline, or the target delivers `exactly_once`, which a replay does not support yet.
-pub async fn run_replay(
-    replay: &Replay,
-    ctx: ReplayContext,
-    cancel: CancellationToken,
-) -> ReplayResult {
+pub async fn run_replay(replay: &Replay, ctx: ReplayContext, stop: ReplayStop) -> ReplayResult {
     let tally = Arc::new(Tally::default());
     let on_progress = Arc::clone(&ctx.on_progress);
     let mut reported = ReplayCounters::default();
@@ -196,7 +214,7 @@ pub async fn run_replay(
         Ok(run) => {
             let mut ticks = interval_at(Instant::now() + PROGRESS_INTERVAL, PROGRESS_INTERVAL);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            let mut running = std::pin::pin!(run.run(&replay.ranges, &tally, cancel));
+            let mut running = std::pin::pin!(run.run(&replay.ranges, &tally, &stop));
             loop {
                 tokio::select! {
                     end = &mut running => break end,
@@ -253,6 +271,12 @@ fn prepare(replay: &Replay, ctx: ReplayContext) -> Result<Run, String> {
             config.pipeline
         ));
     }
+    if config.python.is_none() && ctx.python.is_some() {
+        return Err(format!(
+            "pipeline {} has no Python functions now, but the replay was given a step with some",
+            config.pipeline
+        ));
+    }
     let keys = replay.keys.as_ref().map_err(ToString::to_string)?;
     let matcher = KeyMatcher::new(&replay.tables, keys).map_err(|e| e.to_string())?;
     let rate = match replay.rate {
@@ -296,46 +320,59 @@ fn prepare(replay: &Replay, ctx: ReplayContext) -> Result<Run, String> {
 }
 
 impl Run {
-    async fn run(
-        self,
-        ranges: &[ReplayRange],
-        tally: &Arc<Tally>,
-        cancel: CancellationToken,
-    ) -> ReplayEnd {
-        let stop = cancel.child_token();
+    async fn run(self, ranges: &[ReplayRange], tally: &Arc<Tally>, stop: &ReplayStop) -> ReplayEnd {
+        let own = ReplayStop {
+            cancel: stop.cancel.child_token(),
+            shutdown: stop.shutdown.child_token(),
+        };
         let mut left = ranges.iter();
         let mut tasks = JoinSet::new();
         let mut ended = None;
         loop {
-            while !stop.is_cancelled() && tasks.len() < self.parallelism {
+            let stopping = own.is_fired();
+            while !stopping && tasks.len() < self.parallelism {
                 let Some(range) = left.next() else { break };
-                tasks.spawn(self.partition(*range, tally, &stop));
+                tasks.spawn(self.partition(*range, tally, &own));
             }
-            self.hold(if stop.is_cancelled() { 0 } else { tasks.len() });
+            self.hold(if stopping { 0 } else { tasks.len() });
             let joined = tokio::select! {
                 joined = tasks.join_next() => joined,
                 // Releases Python calls that wait for a worker process, as a live stop does.
-                () = stop.cancelled(), if !stop.is_cancelled() => continue,
+                () = own.fired(), if !stopping => continue,
             };
             let end = match joined {
                 None => break,
-                Some(Ok(Ok(true))) => continue,
-                Some(Ok(Ok(false))) => ReplayEnd::Cancelled,
+                Some(Ok(Ok(PartitionEnd::Done))) => continue,
+                Some(Ok(Ok(PartitionEnd::Cancelled))) => ReplayEnd::Cancelled,
+                Some(Ok(Ok(PartitionEnd::Shutdown))) => ReplayEnd::Shutdown,
+                Some(Ok(Ok(PartitionEnd::Revoked))) => ReplayEnd::Revoked,
                 Some(Ok(Err(error))) => end_of(error),
                 // Nothing aborts the tasks: it panicked. The message may hold anything.
                 Some(Err(_)) => ReplayEnd::Failed(ReplayFailure::Fatal(
                     "a partition of the replay panicked".into(),
                 )),
             };
-            stop.cancel();
-            // The first partition to end early says why; the others were told to stop.
-            if ended.as_ref().is_none_or(|e| *e == ReplayEnd::Cancelled) {
+            // The others stop too. After a failure they finish what they have committed, as at a
+            // shutdown; without the lease, or cancelled, they do not.
+            match end {
+                ReplayEnd::LeaseLost | ReplayEnd::Cancelled => own.cancel.cancel(),
+                // They see the revoke themselves, and hold the lease until they have ended.
+                ReplayEnd::Revoked => {}
+                _ => own.shutdown.cancel(),
+            }
+            // The first of the gravest ends says why the run ended: a batch finished during a
+            // stop may still fail, and a stop must not hide that.
+            if ended.as_ref().is_none_or(|e| gravity(&end) > gravity(e)) {
                 ended = Some(end);
             }
         }
-        // Cancelled before every range had its turn.
+        // Stopped before every range had its turn.
         if left.next().is_some() {
-            ended.get_or_insert(ReplayEnd::Cancelled);
+            ended.get_or_insert(if own.cancel.is_cancelled() {
+                ReplayEnd::Cancelled
+            } else {
+                ReplayEnd::Shutdown
+            });
         }
         ended.unwrap_or(ReplayEnd::Completed)
     }
@@ -344,18 +381,19 @@ impl Run {
         &self,
         range: ReplayRange,
         tally: &Arc<Tally>,
-        stop: &CancellationToken,
-    ) -> impl Future<Output = Result<bool, WorkerError>> + Send + 'static {
+        stop: &ReplayStop,
+    ) -> impl Future<Output = Result<PartitionEnd, WorkerError>> + Send + 'static {
         let gate = Arc::new(StartGate::new(1, ReadyFlag::detached()));
-        let worker = self
-            .factory
-            .build(range.partition, self.lease.clone(), stop.clone(), gate);
+        let shutdown = stop.shutdown.clone();
+        let worker = (self.factory).build(range.partition, self.lease.clone(), shutdown, gate);
         let job = ReplayJob {
             range,
             mark: Arc::clone(&self.mark),
             matcher: Arc::clone(&self.matcher),
             rate: self.rate.clone(),
             tally: Arc::clone(tally),
+            cancel: stop.cancel.clone(),
+            handing_over: Arc::default(),
         };
         let span = tracing::info_span!(
             "walle.replay",
@@ -377,6 +415,29 @@ impl Drop for Run {
     /// Also when the run's future is dropped.
     fn drop(&mut self) {
         self.hold(0);
+    }
+}
+
+impl ReplayStop {
+    fn is_fired(&self) -> bool {
+        self.cancel.is_cancelled() || self.shutdown.is_cancelled()
+    }
+
+    async fn fired(&self) {
+        tokio::select! {
+            () = self.cancel.cancelled() => {}
+            () = self.shutdown.cancelled() => {}
+        }
+    }
+}
+
+/// Which of two partitions' ends the run reports: the higher one.
+fn gravity(end: &ReplayEnd) -> u8 {
+    match end {
+        ReplayEnd::Completed => 0,
+        ReplayEnd::Shutdown | ReplayEnd::Revoked => 1,
+        ReplayEnd::Cancelled => 2,
+        ReplayEnd::LeaseLost | ReplayEnd::Failed(_) => 3,
     }
 }
 

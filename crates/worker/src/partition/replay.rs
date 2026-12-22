@@ -30,21 +30,41 @@
 //! **Fail closed.** A missing group row, a cursor outside the range, any floor of the group and a
 //! read that finds less than the range holds all end the partition, at the start and in mid-run.
 //!
-//! **Ends.** Cancelling and losing (or being asked for) the lease drop the loop where it waits,
-//! a sink call included; what was in flight is uncommitted, or under `at_most_once` lost.
+//! **Ends.** A cancel and a lost lease drop the loop where it waits, a sink call included. So do a
+//! shutdown and a revoke, except under `at_most_once` once a batch's commit has started
+//! ([`Handover`]): no later run would deliver that batch, so its commit and its one sink call are
+//! finished first, as live delivery does, and the loop stops before it reads or commits anything
+//! else. As in live delivery, a shutdown gives up a commit that fails, whose outcome is then
+//! unknown. A batch that is dropped although it was, or may have been, committed is logged.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use tokio_util::sync::CancellationToken;
 use walle_core::Change;
+use walle_core::cluster::LeaseGuard;
 use walle_core::log::{LogError, Offset};
 use walle_core::replay::{KeyMatcher, ReplayCounters, ReplayMark, ReplayRange};
 use walle_core::sink::{DeliveryGuarantee, ErrorClass, SinkError};
 use walle_transform::{OnTransformError, TransformError, Verdict};
 
-use super::{Arc, Attempt, Bytes, Interrupt, PartitionWorker, Wanted, backoff, revoked_or_lost};
+use super::{Arc, Attempt, Bytes, Interrupt, PartitionWorker, Wanted, backoff};
 use crate::WorkerError;
 use crate::replay::Rate;
+
+/// How a partition's run ended without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PartitionEnd {
+    /// All of its range is committed.
+    Done,
+    /// The replay was cancelled.
+    Cancelled,
+    /// The worker's shutdown token fired.
+    Shutdown,
+    /// The coordinator asked for the lease back.
+    Revoked,
+}
 
 /// What one partition of a replay runs.
 pub(crate) struct ReplayJob {
@@ -54,6 +74,10 @@ pub(crate) struct ReplayJob {
     /// Shared by the replay's partitions.
     pub(crate) rate: Option<Arc<Rate>>,
     pub(crate) tally: Arc<Tally>,
+    /// Ends the partition at once. The worker's own shutdown token stops it in good order.
+    pub(crate) cancel: CancellationToken,
+    /// Whether a [`Handover`] is open. Private to the partition.
+    pub(crate) handing_over: Arc<AtomicBool>,
 }
 
 /// What a replay's partitions have committed, shared with whoever reports it.
@@ -155,18 +179,30 @@ impl Work {
 }
 
 impl PartitionWorker {
-    /// Deliver what is left of `job`'s range. `Ok(true)`: all of it is committed. `Ok(false)`:
-    /// cancelled. The lease lost, revoked or fenced is [`WorkerError::LeaseLost`] or a
-    /// `ConsumerFenced`; any other error fails the replay.
-    pub(crate) async fn replay(mut self, job: ReplayJob) -> Result<bool, WorkerError> {
+    /// Deliver what is left of `job`'s range. The lease lost or fenced is
+    /// [`WorkerError::LeaseLost`] or a `ConsumerFenced`; any other error fails the replay.
+    pub(crate) async fn replay(mut self, job: ReplayJob) -> Result<PartitionEnd, WorkerError> {
         let shutdown = self.shutdown.clone();
+        let handing_over = Arc::clone(&job.handing_over);
         let guard = self.lease.guard.clone();
         let partition = self.partition;
         let result = tokio::select! {
             biased;
-            () = revoked_or_lost(guard.as_ref()) => Err(WorkerError::LeaseLost { partition }),
-            () = shutdown.cancelled() => Ok(false),
-            result = self.replay_range(&job) => result.map(|()| true),
+            () = lost(guard.as_ref()) => Err(WorkerError::LeaseLost { partition }),
+            () = job.cancel.cancelled() => Ok(PartitionEnd::Cancelled),
+            end = async {
+                let end = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => PartitionEnd::Shutdown,
+                    () = revoked(guard.as_ref()) => PartitionEnd::Revoked,
+                };
+                if handing_over.load(Ordering::Relaxed) {
+                    // The loop ends by itself after it ([`Self::replay_stopping`]).
+                    std::future::pending::<()>().await;
+                }
+                end
+            } => Ok(end),
+            result = self.replay_range(&job) => result,
         };
         match result {
             // Whatever failed, this member no longer speaks for the replay.
@@ -177,7 +213,19 @@ impl PartitionWorker {
         }
     }
 
-    async fn replay_range(&mut self, job: &ReplayJob) -> Result<(), WorkerError> {
+    /// Whether a shutdown or a revoke asks the loop to stop.
+    fn replay_stopping(&self) -> Option<PartitionEnd> {
+        let guard = self.lease.guard.as_ref();
+        if self.shutdown.is_cancelled() {
+            Some(PartitionEnd::Shutdown)
+        } else if guard.is_some_and(LeaseGuard::revoke_requested) {
+            Some(PartitionEnd::Revoked)
+        } else {
+            None
+        }
+    }
+
+    async fn replay_range(&mut self, job: &ReplayJob) -> Result<PartitionEnd, WorkerError> {
         let mut errors = 0;
         let mut work = loop {
             match self.replay_start(job).await {
@@ -186,12 +234,15 @@ impl PartitionWorker {
             }
         };
         loop {
+            if let Some(end) = self.replay_stopping() {
+                return Ok(end);
+            }
             if self.pause.is_paused() {
                 self.paused().await;
                 continue;
             }
             match self.replay_step(job, &mut work).await {
-                Ok(true) => return Ok(()),
+                Ok(true) => return Ok(PartitionEnd::Done),
                 Ok(false) => errors = 0,
                 Err(interrupt) => self.replay_interrupted(interrupt, &mut errors).await?,
             }
@@ -385,14 +436,20 @@ impl PartitionWorker {
     /// when something must be tried again.
     async fn replay_attempt(&mut self, job: &ReplayJob, work: &mut Work) -> Result<(), Interrupt> {
         let before = work.active.len();
-        let retry = self.replay_transform(work, true).await?;
-        let retry = self.replay_send(work).await?.or(retry);
+        let transform = self.replay_transform(work, true).await?;
+        let send = self.replay_send(work).await?;
         self.replay_commit(job, work).await?;
         if work.active.len() < before {
             work.failures = 0;
         }
+        // A rejection may have dropped what failed: then there is nothing to wait for.
+        let retry = [send, transform].into_iter().flatten();
+        let kept = |(offset, _): &(Offset, SinkError)| {
+            let mut active = work.active.iter();
+            active.any(|item| item.offset == *offset)
+        };
         // One line per attempt, however many changes an outage keeps back.
-        if let Some(error) = retry {
+        if let Some((_, error)) = retry.into_iter().find(kept) {
             work.failures = work.failures.saturating_add(1);
             let policy = self.config.failure.retry;
             let delay = backoff(&policy, work.failures, self.jitter.next_unit());
@@ -410,14 +467,14 @@ impl PartitionWorker {
     }
 
     /// Transform the chunk's changes that have no outputs yet, and settle those that have none to
-    /// send. Returns an error when a change must be transformed again after a backoff (a lookup or
+    /// send. Returns the first change that must be transformed again after a backoff (a lookup or
     /// a Python call failed); without `retries` such a change is rejected instead. A Python run cut
     /// short leaves changes for the next step.
     async fn replay_transform(
         &mut self,
         work: &mut Work,
         retries: bool,
-    ) -> Result<Option<SinkError>, Interrupt> {
+    ) -> Result<Option<(Offset, SinkError)>, Interrupt> {
         let raw: Vec<Offset> = (work.active.iter())
             .filter(|item| item.outputs.is_none())
             .map(|item| item.offset)
@@ -471,7 +528,7 @@ impl PartitionWorker {
                         work.reject(offset, "an enrichment lookup failed".into());
                         break;
                     }
-                    retry.get_or_insert(error);
+                    retry.get_or_insert((offset, error));
                 }
                 Err(error) => {
                     let item = &mut work.active[at];
@@ -486,7 +543,7 @@ impl PartitionWorker {
                         );
                         break;
                     }
-                    retry.get_or_insert(error);
+                    retry.get_or_insert((offset, error));
                 }
             }
         }
@@ -494,8 +551,11 @@ impl PartitionWorker {
     }
 
     /// `at_least_once`: send the outputs the sink has not taken, except those a change without
-    /// outputs yet of their key keeps back. Returns the first error when some must be sent again.
-    async fn replay_send(&mut self, work: &mut Work) -> Result<Option<SinkError>, Interrupt> {
+    /// outputs yet of their key keeps back. Returns the first change that must be sent again.
+    async fn replay_send(
+        &mut self,
+        work: &mut Work,
+    ) -> Result<Option<(Offset, SinkError)>, Interrupt> {
         let mut held: HashSet<&Bytes> = HashSet::new();
         let mut batch = Batch::default();
         for item in &work.active {
@@ -532,7 +592,7 @@ impl PartitionWorker {
                         rejected.get_or_insert((offset, error));
                     }
                     Attempt::Failed(error) => {
-                        retry.get_or_insert(error);
+                        retry.get_or_insert((offset, error));
                     }
                     Attempt::NotAttempted => {}
                 }
@@ -557,7 +617,7 @@ impl PartitionWorker {
             self.not_taken(offset, &error);
             work.reject(offset, self.sink_reason(error.status));
         }
-        Ok(retry.filter(|_| !work.active.is_empty()))
+        Ok(retry)
     }
 
     /// `at_most_once`: transform the chunk, commit past it, send it once.
@@ -568,11 +628,27 @@ impl PartitionWorker {
         while let Some(item) = work.active.pop_front_if(|item| item.outputs.is_some()) {
             batch.push(&item, item.outputs.as_deref().unwrap_or_default());
         }
+        if self.replay_stopping().is_some() {
+            // Nothing of it is committed: the next run's.
+            return Ok(());
+        }
+        let handover = (!batch.offsets.is_empty()).then(|| self.handover(job, work, &batch));
         // Until it is known to have landed: the batch is in no queue any more, so a step that
         // started over here would pass it by. Committing the same offset again is harmless.
         let mut errors = 0;
         while let Err(interrupt) = self.replay_commit(job, work).await {
+            if errors == 0
+                && matches!(interrupt, Interrupt::Stop(_))
+                && let Some(handover) = handover
+            {
+                // Refused, and no earlier attempt may have landed.
+                handover.done();
+                return Err(interrupt);
+            }
             self.replay_interrupted(interrupt, &mut errors).await?;
+            if self.shutdown.is_cancelled() {
+                return Ok(());
+            }
         }
         let Some(&first) = batch.offsets.first() else {
             return Ok(());
@@ -582,20 +658,32 @@ impl PartitionWorker {
             let error = self.wrong_length(first, outcome.len(), batch.changes.len());
             return Err(Interrupt::Stop(error));
         }
-        let mut lost = 0_u64;
+        if let Some(handover) = handover {
+            handover.done();
+        }
+        let (mut delivered, mut lost) = (0, 0_u64);
         let mut rejected = None;
-        for (offsets, results) in per_change(&batch.offsets, &outcome) {
-            match results.iter().find_map(|result| result.as_ref().err()) {
-                None => {
-                    // Already committed: counted now, not at the next commit.
-                    job.tally.lock().counters.delivered += 1;
-                }
-                Some(error) => {
-                    lost += 1;
-                    rejected.get_or_insert((offsets[0], error));
-                }
+        // After a key's first failure its later changes count as not delivered (`BatchOutcome`),
+        // whatever is reported for them.
+        let mut failed: HashSet<&Bytes> = HashSet::new();
+        let mut at = 0;
+        for offsets in batch.offsets.chunk_by(|a, b| a == b) {
+            let results = &outcome[at..at + offsets.len()];
+            let key = &batch.keys[at];
+            at += offsets.len();
+            let error = results.iter().find_map(|result| result.as_ref().err());
+            if let Some(error) = error {
+                failed.insert(key);
+                rejected.get_or_insert((offsets[0], error));
+            }
+            if failed.contains(key) {
+                lost += 1;
+            } else {
+                delivered += 1;
             }
         }
+        // Committed before it was sent: counted now, not at the next commit.
+        job.tally.lock().counters.delivered += delivered;
         let Some((offset, error)) = rejected else {
             return Ok(());
         };
@@ -612,6 +700,20 @@ impl PartitionWorker {
             offset: offset.0,
             reason,
         }))
+    }
+
+    fn handover(&self, job: &ReplayJob, work: &Work, batch: &Batch) -> Handover {
+        job.handing_over.store(true, Ordering::Relaxed);
+        Handover {
+            open: Arc::clone(&job.handing_over),
+            mark: Arc::clone(&job.mark),
+            pipeline: self.config.pipeline.clone(),
+            partition: self.partition,
+            from: work.cursor,
+            to: work.settled_to(),
+            changes: batch.offsets.chunk_by(|a, b| a == b).count(),
+            settled: false,
+        }
     }
 
     /// The sink's own message goes to the log only, as live delivery's does: it may quote what it
@@ -633,6 +735,61 @@ impl PartitionWorker {
     }
 }
 
+/// An `at_most_once` batch from the start of its commit until its sink call has answered. While it
+/// is open, a shutdown or a revoke waits for it. Dropped before it is [`done`](Self::done), by
+/// whatever ended the loop there (a cancel, a lost lease, the run's own future dropped), it says
+/// which changes may be lost: no later run delivers them.
+struct Handover {
+    open: Arc<AtomicBool>,
+    mark: Arc<ReplayMark>,
+    pipeline: String,
+    partition: u32,
+    from: Offset,
+    to: Offset,
+    changes: usize,
+    settled: bool,
+}
+
+impl Handover {
+    fn done(mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for Handover {
+    fn drop(&mut self) {
+        self.open.store(false, Ordering::Relaxed);
+        if !self.settled {
+            tracing::warn!(
+                replay = %self.mark.id,
+                pipeline = self.pipeline,
+                partition = self.partition,
+                from = self.from.0,
+                to = self.to.0,
+                changes = self.changes,
+                "at_most_once replay stopped with a batch that was, or may have been, committed: \
+                 its changes in [from, to) may not have been delivered"
+            );
+        }
+    }
+}
+
+/// Resolves when `guard` is lost; never without a guard.
+async fn lost(guard: Option<&LeaseGuard>) {
+    match guard {
+        Some(guard) => guard.lost().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolves when `guard` is revoked; never without a guard.
+async fn revoked(guard: Option<&LeaseGuard>) {
+    match guard {
+        Some(guard) => guard.revoked().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// A sink call's changes, each with its group key and log offset.
 #[derive(Default)]
 struct Batch {
@@ -649,19 +806,6 @@ impl Batch {
         self.offsets
             .extend(std::iter::repeat_n(item.offset, outputs.len()));
     }
-}
-
-/// `results` per change: its outputs are consecutive and share its offset.
-fn per_change<'a, T>(
-    offsets: &'a [Offset],
-    results: &'a [T],
-) -> impl Iterator<Item = (&'a [Offset], &'a [T])> {
-    let mut at = 0;
-    offsets.chunk_by(|a, b| a == b).map(move |run| {
-        let of = &results[at..at + run.len()];
-        at += run.len();
-        (run, of)
-    })
 }
 
 /// Names the stage only: the message may quote values.

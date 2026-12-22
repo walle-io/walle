@@ -544,7 +544,7 @@ impl FilteredCount {
     }
 }
 
-pub(crate) use replay::{ReplayJob, Tally};
+pub(crate) use replay::{PartitionEnd, ReplayJob, Tally};
 
 pub(crate) struct PartitionWorker {
     log: Arc<dyn LogStore>,

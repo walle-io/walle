@@ -2,7 +2,7 @@
 //! beside live delivery. The lsn of a change equals its offset. Time is paused in most tests, so
 //! a backoff or a rate costs nothing and is exact.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,11 +26,12 @@ use walle_core::replay::{
 use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
 use walle_core::sink::{BatchOutcome, Delivery, DeliveryGuarantee, Sink, SinkError};
 use walle_core::{
-    Change, EnrichError, EnrichErrorKind, Kill, Op, Origin, Position, PythonError, Row, SourceId,
-    Value,
+    Change, EnrichError, EnrichErrorKind, Enricher, Kill, Op, Origin, Position, PythonError, Row,
+    SourceId, Value,
 };
 use walle_telemetry::WorkerMetrics;
 use walle_telemetry::testing::MetricsCapture;
+use walle_testkit::logs::Capture;
 use walle_testkit::{
     FakePython, MemoryEnricher, MemoryLog, MemoryParking, MemoryReplays, MemorySchemaRegistry,
     change, python_out,
@@ -40,8 +41,8 @@ use walle_transform::{
     TransformConfig,
 };
 use walle_worker::{
-    FailurePolicy, ReplayContext, ReplayEnd, ReplayResult, RetryPolicy, Worker, WorkerConfig,
-    run_replay,
+    FailurePolicy, ReplayContext, ReplayEnd, ReplayResult, ReplayStop, RetryPolicy, Worker,
+    WorkerConfig, run_replay,
 };
 
 const PIPELINE: &str = "p";
@@ -156,6 +157,8 @@ enum Answer {
     Fatal,
     /// The whole call never returns.
     Hang,
+    /// Taken, once the call may return ([`TestSink::gate`]).
+    Wait,
 }
 
 /// `(partition, offset, output index)` of a sent output.
@@ -172,6 +175,26 @@ struct TestSink {
     at: Mutex<Vec<Instant>>,
     called: Notify,
     whole_batch: bool,
+    /// Breaks the contract: takes a key's later outputs after a failed one.
+    lax: bool,
+    gate: Gate,
+}
+
+/// Holds whoever waits at it until it is opened.
+struct Gate(watch::Sender<bool>);
+
+impl Gate {
+    fn new(open: bool) -> Self {
+        Self(watch::channel(open).0)
+    }
+
+    fn set(&self, open: bool) {
+        self.0.send_replace(open);
+    }
+
+    async fn pass(&self) {
+        self.0.subscribe().wait_for(|open| *open).await.unwrap();
+    }
 }
 
 impl TestSink {
@@ -183,6 +206,8 @@ impl TestSink {
             at: Mutex::default(),
             called: Notify::new(),
             whole_batch: false,
+            lax: false,
+            gate: Gate::new(false),
         })
     }
 
@@ -267,13 +292,16 @@ impl Sink for TestSink {
         if answers.contains(&Answer::Hang) {
             std::future::pending::<()>().await;
         }
+        if answers.contains(&Answer::Wait) {
+            self.gate.pass().await;
+        }
         let mut failed: HashSet<Bytes> = HashSet::new();
         let mut outcome: BatchOutcome = Vec::new();
         for (c, answer) in batch.iter().zip(answers) {
             let key = c.group_key();
             let result = match answer {
-                _ if failed.contains(&key) => Err(SinkError::retryable("held back")),
-                Answer::Take => Ok(()),
+                _ if failed.contains(&key) && !self.lax => Err(SinkError::retryable("held back")),
+                Answer::Take | Answer::Wait => Ok(()),
                 Answer::Retryable => Err(SinkError::retryable("SECRET down")),
                 Answer::Fatal => Err(SinkError::fatal("SECRET too large").with_status(413)),
                 Answer::Hang => unreachable!(),
@@ -308,6 +336,9 @@ struct ProbeLog {
     /// Backend errors the next commits return without committing.
     fail_commits: AtomicU32,
     hang_reads: AtomicBool,
+    /// Commits wait here, before they land.
+    commit_gate: Gate,
+    committing: Notify,
 }
 
 impl ProbeLog {
@@ -318,6 +349,8 @@ impl ProbeLog {
             commits: Mutex::default(),
             fail_commits: AtomicU32::new(0),
             hang_reads: AtomicBool::new(false),
+            commit_gate: Gate::new(true),
+            committing: Notify::new(),
         })
     }
 }
@@ -420,6 +453,8 @@ impl LogStore for ProbeLog {
         partition: u32,
         next: Offset,
     ) -> Result<(), LogError> {
+        self.committing.notify_one();
+        self.commit_gate.pass().await;
         let left = &self.fail_commits;
         if left
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -501,7 +536,7 @@ struct Fixture {
     probe: Arc<ProbeLog>,
     registry: Arc<MemorySchemaRegistry>,
     sink: Arc<TestSink>,
-    cancel: CancellationToken,
+    stop: ReplayStop,
     progress: Arc<Mutex<Vec<ReplayCounters>>>,
 }
 
@@ -513,7 +548,7 @@ impl Fixture {
             log,
             registry: registry().await,
             sink,
-            cancel: CancellationToken::new(),
+            stop: ReplayStop::default(),
             progress: Arc::default(),
         }
     }
@@ -545,15 +580,15 @@ impl Fixture {
     }
 
     async fn run_with(&self, replay: &Replay, ctx: ReplayContext) -> ReplayResult {
-        let run = run_replay(replay, ctx, self.cancel.clone());
+        let run = run_replay(replay, ctx, self.stop.clone());
         tokio::time::timeout(Duration::from_secs(3600), run)
             .await
             .expect("the run ends")
     }
 
     fn spawn(&self, replay: &Replay, ctx: ReplayContext) -> tokio::task::JoinHandle<ReplayResult> {
-        let (replay, cancel) = (replay.clone(), self.cancel.clone());
-        tokio::spawn(async move { run_replay(&replay, ctx, cancel).await })
+        let (replay, stop) = (replay.clone(), self.stop.clone());
+        tokio::spawn(async move { run_replay(&replay, ctx, stop).await })
     }
 
     async fn committed(&self, replay: &Replay, partition: u32) -> Option<u64> {
@@ -1527,19 +1562,21 @@ async fn forget(log: &MemoryLog, replay: &Replay) {
         .unwrap();
 }
 
+fn guard() -> (GuardControl, LeaseGuard) {
+    let clock: Arc<dyn GuardClock> = Arc::new(ManualClock::new());
+    let name = LeaseName::Partition {
+        pipeline: PIPELINE.into(),
+        partition: 0,
+    };
+    // Longer than any test sleeps: the clock follows tokio's.
+    let deadline = clock.now() + Duration::from_secs(100_000);
+    LeaseGuard::issue(name, EPOCH, deadline, clock)
+}
+
 /// Losing the lease, being asked for it and being fenced by a newer runner end the run, but do not
 /// fail the replay; the commits of the runner that lost are refused.
 #[tokio::test(start_paused = true)]
 async fn a_lost_lease_is_not_a_failure() {
-    let guard = || -> (GuardControl, LeaseGuard) {
-        let clock: Arc<dyn GuardClock> = Arc::new(ManualClock::new());
-        let name = LeaseName::Partition {
-            pipeline: PIPELINE.into(),
-            partition: 0,
-        };
-        let deadline = clock.now() + Duration::from_secs(60);
-        LeaseGuard::issue(name, EPOCH, deadline, clock)
-    };
     for revoke in [false, true] {
         let sink = TestSink::failing(&[5], Answer::Hang, 1);
         let f = Fixture::with_keys(&[1, 2, 3, 4, 5, 6, 7, 8], sink).await;
@@ -1554,7 +1591,12 @@ async fn a_lost_lease_is_not_a_failure() {
             control.mark_lost();
         }
         let result = running.await.unwrap();
-        f.ended(&replay, &result, &ReplayEnd::LeaseLost).await;
+        let end = if revoke {
+            ReplayEnd::Revoked
+        } else {
+            ReplayEnd::LeaseLost
+        };
+        f.ended(&replay, &result, &end).await;
         assert_eq!(result.cursors[&0], Offset(4));
     }
 
@@ -1571,8 +1613,8 @@ async fn a_lost_lease_is_not_a_failure() {
     assert_eq!(f.committed(&replay, 0).await, Some(0));
 }
 
-/// Cancelling ends the run at once from every wait, with nothing committed that was not
-/// delivered.
+/// A cancel, and under `at_least_once` a shutdown, ends the run at once from every wait, with
+/// nothing committed that was not delivered.
 #[tokio::test(start_paused = true)]
 async fn cancel_ends_every_wait() {
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1583,23 +1625,47 @@ async fn cancel_ends_every_wait() {
         SinkCall,
         Read,
         CommitBackoff,
+        Lookup,
     }
-    for wait in [
+    /// Never answers.
+    struct Silent;
+    #[async_trait]
+    impl Enricher for Silent {
+        async fn lookup(
+            &self,
+            _: &str,
+            _: &[String],
+        ) -> Result<HashMap<String, serde_json::Value>, EnrichError> {
+            std::future::pending().await
+        }
+    }
+    let waits = [
         Wait::Backoff,
         Wait::Rate,
         Wait::Pause,
         Wait::SinkCall,
         Wait::Read,
         Wait::CommitBackoff,
-    ] {
+        Wait::Lookup,
+    ];
+    let cases = waits.into_iter().flat_map(|w| [(w, false), (w, true)]);
+    for (wait, shutdown) in cases {
         let sink = TestSink::new(move |_, _| match wait {
             Wait::Backoff => Answer::Retryable,
             Wait::SinkCall => Answer::Hang,
             _ => Answer::Take,
         });
-        let f = Fixture::with_keys(&[1, 2, 3], sink).await;
+        let f = Fixture::new(1, sink).await;
+        let orders = (0..3).map(|lsn| order(lsn, 1, 1));
+        append(&*f.log, 0, orders.collect()).await;
         let mut replay = hold(&*f.log, &[range(0, 0, 3)]).await;
         let mut config = config();
+        if wait == Wait::Lookup {
+            config = WorkerConfig {
+                enricher: Some(Arc::new(Silent)),
+                ..enriching(config, false, &customers())
+            };
+        }
         config.failure.retry.initial = Duration::from_secs(3600);
         config.failure.retry.max = Duration::from_secs(3600);
         replay.rate = (wait == Wait::Rate).then_some(1);
@@ -1619,10 +1685,16 @@ async fn cancel_ends_every_wait() {
         tokio::time::sleep(Duration::from_millis(900)).await;
         assert!(!running.is_finished(), "{wait:?}");
         let cancelled = Instant::now();
-        f.cancel.cancel();
+        let end = if shutdown {
+            f.stop.shutdown.cancel();
+            ReplayEnd::Shutdown
+        } else {
+            f.stop.cancel.cancel();
+            ReplayEnd::Cancelled
+        };
         let result = running.await.unwrap();
         assert_eq!(cancelled.elapsed(), Duration::ZERO, "{wait:?}");
-        f.ended(&replay, &result, &ReplayEnd::Cancelled).await;
+        f.ended(&replay, &result, &end).await;
         assert_eq!(f.committed(&replay, 0).await, Some(0), "{wait:?}");
         assert_eq!(result.counters, counters(0, 0, 0), "{wait:?}");
     }
@@ -1770,9 +1842,365 @@ async fn a_replay_that_cannot_run_is_refused() {
         assert!(fatal(&result).contains(why), "{result:?}");
         assert!(result.cursors.is_empty());
     }
+    // A step for a pipeline whose current config has no functions.
+    let ctx = f.context(config()).with_python(Arc::new(python(0)));
+    let result = f.run_with(&replay, ctx).await;
+    assert!(fatal(&result).contains("no Python functions"), "{result:?}");
     assert!(f.sink.calls().is_empty());
     // Nothing was claimed: an older epoch still may.
     let older = consumer("o", 1);
     let claimed = f.log.claim_existing(&replay.group(), &older, 0).await;
     assert_eq!(claimed.unwrap(), Some(Offset(0)));
+}
+
+/// Cancelled while a Python call runs: the run does not wait for it.
+#[tokio::test]
+async fn cancel_ends_a_python_call() {
+    let f = Fixture::with_keys(&[1, 2], TestSink::ok()).await;
+    let replay = hold(&*f.log, &[range(0, 0, 2)]).await;
+    let (started, mut calling) = tokio::sync::mpsc::unbounded_channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let step = FakePython::new()
+        .function("f", Duration::from_secs(3600), move |c| {
+            started.send(()).unwrap();
+            // Returns when the test lets go of the sender.
+            let _ = released.lock().unwrap().recv();
+            Ok(vec![python_out(c.clone())])
+        })
+        .kills_on_timeout(true);
+    let (ctx, step) = with_python(&f, step, config());
+    let running = f.spawn(&replay, ctx);
+    calling.recv().await.unwrap();
+    f.stop.cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(10), running).await;
+    let result = result.expect("ends while the call runs").unwrap();
+    f.ended(&replay, &result, &ReplayEnd::Cancelled).await;
+    assert_eq!(f.committed(&replay, 0).await, Some(0));
+    assert_eq!(step.holds().last(), Some(&0));
+    assert!(f.sink.calls().is_empty());
+    drop(release);
+}
+
+/// The one WARN about a batch that was, or may have been, committed and not delivered.
+const GIVEN_UP: &str = "may not have been delivered";
+
+/// Asserts that `logs` give up exactly `[from, to)` of partition 0, or nothing.
+fn gave_up(logs: &Capture, range: Option<(u64, u64, usize)>) {
+    let text = logs.text();
+    let lines: Vec<&str> = text.lines().filter(|l| l.contains(GIVEN_UP)).collect();
+    let Some((from, to, changes)) = range else {
+        assert!(lines.is_empty(), "{text}");
+        return;
+    };
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains("WARN"), "{text}");
+    for field in [
+        "replay=rp-1".to_owned(),
+        format!("pipeline=\"{PIPELINE}\""),
+        "partition=0".to_owned(),
+        format!("from={from}"),
+        format!("to={to}"),
+        format!("changes={changes}"),
+    ] {
+        assert!(lines[0].contains(&field), "{field} in {text}");
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fire {
+    Shutdown,
+    Revoke,
+    Cancel,
+    Lose,
+}
+
+impl Fire {
+    fn at(self, f: &Fixture, control: &GuardControl) {
+        match self {
+            Self::Shutdown => f.stop.shutdown.cancel(),
+            Self::Revoke => control.request_revoke(),
+            Self::Cancel => f.stop.cancel.cancel(),
+            Self::Lose => control.mark_lost(),
+        }
+    }
+
+    fn end(self) -> ReplayEnd {
+        match self {
+            Self::Shutdown => ReplayEnd::Shutdown,
+            Self::Revoke => ReplayEnd::Revoked,
+            Self::Cancel => ReplayEnd::Cancelled,
+            Self::Lose => ReplayEnd::LeaseLost,
+        }
+    }
+}
+
+/// An `at_most_once` run of keys 1 to 8 (changes 1 and 6 filtered) that waits inside its first
+/// batch: in the commit, or in the sink call after it.
+async fn in_a_batch(
+    in_commit: bool,
+) -> (
+    Fixture,
+    Replay,
+    GuardControl,
+    tokio::task::JoinHandle<ReplayResult>,
+) {
+    let sink = TestSink::new(move |_, _| {
+        if in_commit {
+            Answer::Take
+        } else {
+            Answer::Wait
+        }
+    });
+    let f = Fixture::with_keys(&[1, 8, 3, 4, 5, 6, 8, 7], sink).await;
+    let replay = hold(&*f.log, &[range(0, 0, 8)]).await;
+    let config = WorkerConfig {
+        transform: failing_on_nine(OnTransformError::Dead),
+        ..at_most_once()
+    };
+    f.probe.commit_gate.set(!in_commit);
+    let (control, guard) = guard();
+    let running = f.spawn(&replay, f.context(config).with_guard(guard));
+    if in_commit {
+        f.probe.committing.notified().await;
+    } else {
+        f.sink.until_calls(1).await;
+    }
+    (f, replay, control, running)
+}
+
+/// P26: no later run delivers a batch that is committed, so a shutdown or a revoke that comes
+/// during its commit or its sink call finishes both, however long they take, and only then stops.
+#[tokio::test(start_paused = true)]
+async fn a_graceful_stop_finishes_a_committed_at_most_once_batch() {
+    for in_commit in [true, false] {
+        for fire in [Fire::Shutdown, Fire::Revoke] {
+            let logs = Capture::start();
+            let (f, replay, control, running) = in_a_batch(in_commit).await;
+            fire.at(&f, &control);
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            assert!(!running.is_finished(), "{fire:?}, in commit: {in_commit}");
+            f.probe.commit_gate.set(true);
+            f.sink.gate.set(true);
+            let result = running.await.unwrap();
+            f.ended(&replay, &result, &fire.end()).await;
+            assert_eq!(f.sink.offsets(0), [[0, 2, 3]]);
+            assert_eq!(f.sink.taken(0), [0, 2, 3]);
+            assert_eq!(result.cursors[&0], Offset(4));
+            assert_eq!(result.counters, counters(3, 1, 0));
+            assert_eq!(
+                f.probe.reads.lock().unwrap().len(),
+                1,
+                "nothing new is read"
+            );
+            gave_up(&logs, None);
+        }
+    }
+}
+
+/// An operator's cancel and a lost lease drop the batch at once, also while a graceful stop
+/// finishes it, and say what may be lost.
+#[tokio::test(start_paused = true)]
+async fn a_hard_stop_drops_an_at_most_once_batch_and_says_so() {
+    for in_commit in [true, false] {
+        for fire in [Fire::Cancel, Fire::Lose] {
+            for first in [None, Some(Fire::Shutdown), Some(Fire::Revoke)] {
+                let logs = Capture::start();
+                let (f, replay, control, running) = in_a_batch(in_commit).await;
+                if let Some(first) = first {
+                    first.at(&f, &control);
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                let fired = Instant::now();
+                fire.at(&f, &control);
+                let result = running.await.unwrap();
+                assert_eq!(fired.elapsed(), Duration::ZERO);
+                f.ended(&replay, &result, &fire.end()).await;
+                assert!(f.sink.taken(0).is_empty());
+                // The commit that did not return never landed here, which the run cannot know.
+                let (at, filtered) = if in_commit { (0, 0) } else { (4, 1) };
+                assert_eq!(result.cursors[&0], Offset(at));
+                assert_eq!(result.counters, counters(0, filtered, 0));
+                gave_up(&logs, Some((0, 4, 3)));
+            }
+        }
+    }
+}
+
+/// So does dropping the run.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_run_says_what_it_gave_up() {
+    let logs = Capture::start();
+    let (_f, _replay, _control, running) = in_a_batch(false).await;
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+    tokio::task::yield_now().await;
+    gave_up(&logs, Some((0, 4, 3)));
+}
+
+/// A commit that fails is tried again until it is known to have landed, except once the process
+/// stops, as in live delivery: its outcome is then unknown.
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_gives_up_an_at_most_once_commit_that_fails() {
+    let logs = Capture::start();
+    let f = Fixture::with_keys(&[1, 2, 3, 4, 5], TestSink::ok()).await;
+    let replay = hold(&*f.log, &[range(0, 0, 5)]).await;
+    f.probe.fail_commits.store(u32::MAX, Ordering::SeqCst);
+    let running = f.spawn(&replay, f.context(at_most_once()));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    f.stop.shutdown.cancel();
+    let result = running.await.unwrap();
+    f.ended(&replay, &result, &ReplayEnd::Shutdown).await;
+    assert_eq!(result.cursors[&0], Offset(0));
+    assert!(f.sink.calls().is_empty());
+    gave_up(&logs, Some((0, 4, 4)));
+}
+
+/// After a revoke the lease is still held, so a commit that fails is tried again as in live
+/// delivery, also when the other partitions have stopped.
+#[tokio::test(start_paused = true)]
+async fn a_revoke_does_not_give_up_an_at_most_once_commit_that_fails() {
+    let logs = Capture::start();
+    let f = Fixture::new(2, TestSink::ok()).await;
+    fill(&*f.log, 0, &[1, 2, 3, 4, 5]).await;
+    // Partition 1 has nothing selected and waits for its next read when the revoke comes.
+    let mut other = change("s", 0, 1);
+    other.table = "other".into();
+    append(&*f.log, 1, vec![other]).await;
+    let mut replay = hold(&*f.log, &[range(0, 0, 5), range(1, 0, 1)]).await;
+    replay.tables = vec!["public.t".into()];
+    f.probe.fail_commits.store(8, Ordering::SeqCst);
+    let (control, guard) = guard();
+    let running = f.spawn(&replay, f.context(at_most_once()).with_guard(guard));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    control.request_revoke();
+    let result = running.await.unwrap();
+    f.ended(&replay, &result, &ReplayEnd::Revoked).await;
+    assert_eq!(f.sink.offsets(0), [[0, 1, 2, 3]]);
+    assert_eq!(result.cursors[&0], Offset(4));
+    gave_up(&logs, None);
+}
+
+/// A commit that was refused moved nothing: another run delivers the batch.
+#[tokio::test(start_paused = true)]
+async fn a_refused_at_most_once_commit_gives_up_nothing() {
+    let logs = Capture::start();
+    let (f, replay, _control, running) = in_a_batch(true).await;
+    let newer = consumer("n", EPOCH + 1);
+    let claimed = f.log.claim_existing(&replay.group(), &newer, 0).await;
+    claimed.unwrap();
+    f.probe.commit_gate.set(true);
+    let result = running.await.unwrap();
+    f.ended(&replay, &result, &ReplayEnd::LeaseLost).await;
+    gave_up(&logs, None);
+}
+
+/// A batch finished during a stop can still fail the replay, which the stop must not hide: a
+/// resumed run would start past it.
+#[tokio::test(start_paused = true)]
+async fn a_batch_finished_during_a_stop_can_fail_the_replay() {
+    let sink = TestSink::new(|c, _| match lsn_of(c) {
+        0 => Answer::Wait,
+        2 => Answer::Fatal,
+        _ => Answer::Take,
+    });
+    let f = Fixture::with_keys(&[1, 2, 3, 4, 5], sink).await;
+    let replay = hold(&*f.log, &[range(0, 0, 5)]).await;
+    let running = f.spawn(&replay, f.context(at_most_once()));
+    f.sink.until_calls(1).await;
+    f.stop.shutdown.cancel();
+    tokio::time::sleep(BACKOFF).await;
+    f.sink.gate.set(true);
+    let result = running.await.unwrap();
+    rejected_at(&result, 0, 2);
+    assert_eq!(result.counters, counters(3, 0, 0));
+}
+
+/// When another partition fails, a partition finishes the batch it has committed.
+#[tokio::test(start_paused = true)]
+async fn a_failing_partition_lets_the_others_finish_their_batch() {
+    let logs = Capture::start();
+    let sink = TestSink::new(|c, _| match c.key.0[0] {
+        Value::Int(66) => Answer::Fatal,
+        Value::Int(55) => Answer::Wait,
+        _ => Answer::Take,
+    });
+    let f = Fixture::new(2, sink).await;
+    fill(&*f.log, 0, &[55, 2, 3, 4, 5]).await;
+    fill(&*f.log, 1, &[66]).await;
+    let replay = hold(&*f.log, &[range(0, 0, 5), range(1, 0, 1)]).await;
+    let running = f.spawn(&replay, f.context(at_most_once()));
+    f.sink.until_calls(2).await;
+    tokio::time::sleep(BACKOFF).await;
+    f.sink.gate.set(true);
+    let result = running.await.unwrap();
+    rejected_at(&result, 1, 0);
+    assert_eq!(f.sink.offsets(0), [[0, 1, 2, 3]]);
+    assert_eq!(result.cursors[&0], Offset(4));
+    assert_eq!(result.counters, counters(4, 0, 0));
+    gave_up(&logs, None);
+}
+
+/// After a key's first failure in a call its later changes count as not delivered, whatever the
+/// sink says of them.
+#[tokio::test(start_paused = true)]
+async fn at_most_once_counts_nothing_after_a_failure_of_the_key() {
+    let mut sink = TestSink::failing(&[1], Answer::Retryable, 1);
+    Arc::get_mut(&mut sink).unwrap().lax = true;
+    let f = Fixture::with_keys(&[1, 2, 2, 3], sink).await;
+    let replay = hold(&*f.log, &[range(0, 0, 4)]).await;
+    let result = f.run(&replay, at_most_once()).await;
+    rejected_at(&result, 0, 1);
+    assert_eq!(result.counters, counters(2, 0, 0));
+}
+
+/// A failed lookup after a rejected change needs no retry: the replay fails at once.
+#[tokio::test(start_paused = true)]
+async fn a_rejection_does_not_wait_out_a_backoff_for_what_it_drops() {
+    let logs = Capture::start();
+    let f = Fixture::new(1, TestSink::failing(&[1], Answer::Fatal, 1)).await;
+    let changes = vec![change("s", 0, 1), change("s", 1, 2), order(2, 10, 1)];
+    append(&*f.log, 0, changes).await;
+    let replay = hold(&*f.log, &[range(0, 0, 3)]).await;
+    let enricher = customers();
+    enricher.fail_next(lookup_error());
+    let started = Instant::now();
+    let result = f.run(&replay, enriching(config(), false, &enricher)).await;
+    rejected_at(&result, 0, 1);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert!(!logs.text().contains("retrying them"), "{}", logs.text());
+}
+
+/// One output of a fanned-out change fails: the change is not delivered, whatever became of its
+/// other outputs, and ends the replay.
+#[tokio::test(start_paused = true)]
+async fn a_partly_failed_fan_out_ends_the_replay() {
+    for (base, answer) in [
+        (config(), Answer::Fatal),
+        (at_most_once(), Answer::Fatal),
+        (at_most_once(), Answer::Retryable),
+    ] {
+        let sink = TestSink::new(move |c, _| {
+            if (lsn_of(c), c.output_index) == (1, 1) {
+                answer
+            } else {
+                Answer::Take
+            }
+        });
+        let f = Fixture::with_keys(&[1, 2, 3], sink).await;
+        let replay = hold(&*f.log, &[range(0, 0, 3)]).await;
+        let at_least_once = base.delivery == DeliveryGuarantee::AtLeastOnce;
+        let config = WorkerConfig {
+            transform: fanning(),
+            ..base
+        };
+        let result = f.run(&replay, config).await;
+        rejected_at(&result, 0, 1);
+        assert_eq!(f.sink.calls().len(), 1);
+        assert_eq!(f.sink.taken(0), [0, 0, 0, 1, 2, 2, 2]);
+        // Under at_most_once the change after it is committed, and was taken.
+        let (delivered, cursor) = if at_least_once { (1, 1) } else { (2, 3) };
+        assert_eq!(result.counters, counters(delivered, 0, 0));
+        assert_eq!(result.cursors[&0], Offset(cursor));
+    }
 }
