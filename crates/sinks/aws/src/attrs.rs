@@ -4,10 +4,10 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use walle_core::payload::{
-    HEADER_EPOCH, HEADER_IDEMPOTENCY_KEY, HEADER_OP, HEADER_PARTITION, HEADER_PAYLOAD_VERSION,
-    HEADER_PIPELINE, HEADER_SOURCE, HEADER_TRACEPARENT, hex,
+    HEADER_IDEMPOTENCY_KEY, HEADER_OP, HEADER_PAYLOAD_VERSION, HEADER_SOURCE, HEADER_TRACEPARENT,
+    hex,
 };
-use walle_core::sink::{Fencing, SinkError};
+use walle_core::sink::{Fencing, SinkError, fencing_headers};
 use walle_core::{Change, Op};
 
 use crate::body::valid_xml_chars;
@@ -48,6 +48,10 @@ fn op_name(op: Op) -> &'static str {
 /// The attributes walle sets, in this order: `walle-idempotency-key`, `walle-op`, `walle-source`,
 /// `walle-payload-version`; under a fenced delivery `walle-pipeline`, `walle-partition`,
 /// `walle-epoch`; and `traceparent` when the change is in a sampled trace.
+///
+/// A replayed change has `walle-replay-id` in `walle-epoch`'s place (alone when unfenced), so the
+/// count is the same; its `walle-replay-epoch` and `walle-replay-of` are in the payload's
+/// `replay` field only, to leave `route.attributes` its room.
 pub(crate) fn walle_attributes(
     c: &Change,
     fencing: Option<Fencing<'_>>,
@@ -59,15 +63,8 @@ pub(crate) fn walle_attributes(
         Attr::walle(HEADER_SOURCE, c.source_id.0.clone()),
         Attr::walle(HEADER_PAYLOAD_VERSION, "1".to_owned()),
     ];
-    if let Some(f) = fencing {
-        let [pipeline, partition, epoch] = f.headers();
-        debug_assert_eq!(
-            [pipeline.0, partition.0, epoch.0],
-            [HEADER_PIPELINE, HEADER_PARTITION, HEADER_EPOCH]
-        );
-        for (name, value) in [pipeline, partition, epoch] {
-            attrs.push(Attr::walle(name, value));
-        }
+    for (name, value) in fencing_headers(c, fencing) {
+        attrs.push(Attr::walle(name, value));
     }
     if let Some(tp) = traceparent {
         attrs.push(Attr::walle(HEADER_TRACEPARENT, tp.to_owned()));
@@ -290,5 +287,14 @@ mod tests {
             },
         ];
         assert_eq!(attributes_bytes(&attrs), (2 + 6 + 3) + (1 + 6 + 1));
+    }
+
+    #[test]
+    fn route_attributes_cannot_set_replay_names() {
+        for name in ["walle-replay-id", "Walle-Replay-Epoch", "WALLE-REPLAY-OF"] {
+            let mut attrs = Vec::new();
+            let e = add_route_attributes(&mut attrs, Some(&route(&[(name, "x")]))).unwrap_err();
+            assert!(e.message.contains("is reserved"), "{}", e.message);
+        }
     }
 }

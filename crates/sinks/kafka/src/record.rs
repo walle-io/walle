@@ -9,7 +9,7 @@ pub use walle_core::payload::{
     HEADER_BACKFILL_ID, HEADER_IDEMPOTENCY_KEY, HEADER_OP, HEADER_ORIGIN, HEADER_PAYLOAD_VERSION,
     HEADER_SCHEMA_VERSION, HEADER_SOURCE, HEADER_TRACEPARENT,
 };
-use walle_core::sink::{Fencing, SinkError};
+use walle_core::sink::{Fencing, SinkError, delivery_headers};
 use walle_core::{Change, Op, Origin};
 
 /// Kafka's topic name rule: 1 to 249 characters from `[A-Za-z0-9._-]`, not `.` or `..`.
@@ -174,8 +174,10 @@ fn op_name(op: Op) -> &'static str {
 /// the walle headers (the fencing headers `walle-pipeline`, `walle-partition` and `walle-epoch`
 /// and the payload's `offset` when `fencing` is given, then `walle-output-index` when above 0,
 /// then `traceparent` when given, then the
-/// route's headers). Without `fencing` the record is exactly what it was before fencing: no
-/// fencing headers and no `offset`.
+/// route's headers). Without `fencing` there are no fencing headers and no `offset`.
+///
+/// A replayed change carries `walle-replay-id` in place of `walle-epoch` (also without
+/// `fencing`), followed by `walle-replay-epoch` and `walle-replay-of` ([`delivery_headers`]).
 pub(crate) fn encode(
     template: &TopicTemplate,
     c: &Change,
@@ -223,10 +225,8 @@ pub(crate) fn encode(
         c.source_id.0.clone().into_bytes(),
     ));
     headers.push((Cow::Borrowed(HEADER_PAYLOAD_VERSION), b"1".to_vec()));
-    if let Some(f) = fencing {
-        for (name, value) in f.headers() {
-            headers.push((Cow::Borrowed(name), value.into_bytes()));
-        }
+    for (name, value) in delivery_headers(c, fencing) {
+        headers.push((Cow::Borrowed(name), value.into_bytes()));
     }
     if c.output_index > 0 {
         headers.push((
@@ -608,6 +608,26 @@ mod tests {
             let c = routed(&[("headers", headers_map(&[(name, "1")]))]);
             let msg = fatal_msg(encode(&t, &c, None, None).err().unwrap());
             assert_eq!(msg, format!("header {name} is set by walle"));
+        }
+    }
+
+    fn replayed(mut c: walle_core::Change) -> walle_core::Change {
+        c.replay = Some(std::sync::Arc::new(walle_core::replay::ReplayMark {
+            id: walle_core::replay::ReplayId("rp-7".into()),
+            epoch: 5,
+        }));
+        c
+    }
+
+    #[test]
+    fn route_headers_cannot_set_replay_names() {
+        let t = TopicTemplate::parse("cdc").unwrap();
+        for name in ["walle-replay-id", "Walle-Replay-Epoch", "WALLE-REPLAY-OF"] {
+            let c = routed(&[("headers", headers_map(&[(name, "x")]))]);
+            for c in [c.clone(), replayed(c)] {
+                let err = encode(&t, &c, None, None).err().expect(name);
+                assert_eq!(fatal_msg(err), format!("header {name} is set by walle"));
+            }
         }
     }
 }

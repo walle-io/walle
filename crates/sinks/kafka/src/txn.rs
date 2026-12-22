@@ -783,8 +783,8 @@ impl SinkSession for KafkaSession {
         self.write_with(batch, commit, None).await
     }
 
-    /// Like `write`, but the records carry `walle-pipeline`, `walle-partition`, `walle-epoch` and
-    /// their `offset` (the same shape as at_least_once), and the fence is checked before each
+    /// Like `write`, but the records carry `walle-pipeline`, `walle-partition`, `walle-epoch`
+    /// (a replayed change: the replay headers instead) and their `offset` (the same shape as at_least_once), and the fence is checked before each
     /// produce. A lost fence leaves the rest of the batch unproduced, so the transaction is
     /// aborted and `Retry` is returned: nothing becomes visible. `Retry` wins over `Rejected`:
     /// when the fence is invalid at the end of a failed batch, even a record that failed fatally

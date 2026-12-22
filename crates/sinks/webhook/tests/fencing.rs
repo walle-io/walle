@@ -811,3 +811,146 @@ async fn leased_worker_never_completes_a_delivery_after_losing_its_lease() {
         .await
         .expect("the worker stops");
 }
+
+fn replayed(mut c: Change) -> Change {
+    c.replay = Some(Arc::new(walle_core::replay::ReplayMark {
+        id: walle_core::replay::ReplayId("rp-7".into()),
+        epoch: 5,
+    }));
+    c
+}
+
+/// The header names of each request of one delivery, in wire order, and the values of the walle
+/// ones.
+async fn wire_headers(batch: &[Change], fenced: bool) -> Vec<(Vec<String>, Vec<String>)> {
+    let server = RawServer::start(false).await;
+    let sink = sink_for(&server.url);
+    let offsets: Vec<u64> = (0..batch.len() as u64).collect();
+    let outcome = if fenced {
+        let delivery = Delivery {
+            pipeline: "p",
+            partition: PARTITION,
+            epoch: EPOCH,
+            offsets: &offsets,
+            fence: &AlwaysValid,
+        };
+        sink.deliver_fenced(batch, delivery).await
+    } else {
+        sink.deliver(batch).await
+    };
+    assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
+    server
+        .finished(1)
+        .await
+        .iter()
+        .map(|r| {
+            let lines = r.head.lines().skip(1).filter_map(|l| l.split_once(": "));
+            let names = lines.clone().map(|(n, _)| n.to_owned()).collect();
+            let walle = lines
+                .filter(|(n, _)| n.starts_with("walle-"))
+                .map(|(n, v)| format!("{n}={v}"))
+                .collect();
+            (names, walle)
+        })
+        .collect()
+}
+
+/// One change per request and a batch get the same headers: the webhook never sends a change's
+/// own idempotency key as a header, so `walle-replay-of` is in the payload only.
+#[tokio::test]
+async fn replay_headers_never_carry_walle_epoch() {
+    let one = vec![replayed(change("s", 0, 1))];
+    let many = vec![replayed(change("s", 0, 1)), replayed(change("s", 1, 2))];
+    for batch in [one, many] {
+        let fenced = wire_headers(&batch, true).await;
+        assert_eq!(
+            fenced[0].0,
+            [
+                "idempotency-key",
+                "content-type",
+                "walle-pipeline",
+                "walle-partition",
+                "walle-replay-id",
+                "walle-replay-epoch",
+                "content-length",
+                "accept",
+                "host",
+            ]
+        );
+        assert_eq!(
+            fenced[0].1,
+            [
+                "walle-pipeline=p",
+                "walle-partition=3",
+                "walle-replay-id=rp-7",
+                "walle-replay-epoch=5",
+            ]
+        );
+        let plain = wire_headers(&batch, false).await;
+        assert_eq!(plain[0].1, ["walle-replay-id=rp-7", "walle-replay-epoch=5"]);
+    }
+}
+
+/// A live delivery's headers, names and order.
+#[tokio::test]
+async fn live_headers_are_unchanged() {
+    let batch = vec![change("s", 0, 1)];
+    let fenced = wire_headers(&batch, true).await;
+    assert_eq!(
+        fenced[0].0,
+        [
+            "idempotency-key",
+            "content-type",
+            "walle-pipeline",
+            "walle-partition",
+            "walle-epoch",
+            "content-length",
+            "accept",
+            "host",
+        ]
+    );
+    assert_eq!(
+        fenced[0].1,
+        ["walle-pipeline=p", "walle-partition=3", "walle-epoch=7"]
+    );
+    assert!(wire_headers(&batch, false).await[0].1.is_empty());
+}
+
+/// A request's headers speak for all of its changes, so a live change and a replayed one never
+/// share a POST.
+#[tokio::test]
+async fn a_replayed_change_never_shares_a_live_request() {
+    let server = server_with(200).await;
+    let sink = sink_for(&server.uri());
+    let batch = vec![change("s", 0, 1), replayed(change("s", 1, 2))];
+    let delivery = Delivery {
+        pipeline: "p",
+        partition: PARTITION,
+        epoch: EPOCH,
+        offsets: &[5, 6],
+        fence: &AlwaysValid,
+    };
+    let outcome = sink.deliver_fenced(&batch, delivery).await;
+    assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].headers["walle-epoch"], "7");
+    assert!(requests[0].headers.get("walle-replay-id").is_none());
+    assert_eq!(requests[1].headers["walle-replay-id"], "rp-7");
+    assert!(requests[1].headers.get("walle-epoch").is_none());
+}
+
+/// A route cannot set a replay header (any case).
+#[tokio::test]
+async fn route_headers_cannot_set_replay_names() {
+    let server = server_with(200).await;
+    let sink = sink_for(&server.uri());
+    for name in ["walle-replay-id", "Walle-Replay-Epoch", "WALLE-REPLAY-OF"] {
+        let c = replayed(routed(change("s", 0, 1), "/a", &[(name, "x")]));
+        let outcome = sink.deliver(&[c]).await;
+        let e = outcome[0].as_ref().unwrap_err();
+        assert_eq!(e.class, ErrorClass::Fatal);
+        assert!(e.message.contains("is set by walle"), "{}", e.message);
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

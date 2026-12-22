@@ -107,7 +107,7 @@ pub async fn deliver_in_waves<S: WaveSender>(
                 run.outcomes[index] = Some(Err(SinkError::retryable(EARLIER_KEY_FAILED)));
                 continue;
             }
-            let fencing = delivery.map(|d| d.fencing(index));
+            let fencing = delivery.map(|d| d.fencing(index, &batch[index]));
             match sender.entry(index, &batch[index], fencing) {
                 Ok(entry) => entries.push((index, entry)),
                 Err(e) => run.record(index, Err(e)),

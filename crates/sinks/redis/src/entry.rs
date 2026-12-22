@@ -9,7 +9,7 @@ use walle_core::payload::{
     HEADER_OUTPUT_INDEX, HEADER_PAYLOAD_VERSION, HEADER_SCHEMA_VERSION, HEADER_SOURCE,
     HEADER_TRACEPARENT, hex,
 };
-use walle_core::sink::{Fencing, SinkError};
+use walle_core::sink::{Fencing, SinkError, delivery_headers};
 use walle_core::template::NameTemplate;
 use walle_core::{Change, Op, Origin};
 
@@ -44,7 +44,8 @@ fn text(name: &'static str, value: impl Into<Bytes>) -> (Cow<'static, str>, Byte
 /// Map `c` to an entry: the stream from `route.stream` or `template`, then the fields `payload`,
 /// the Kafka header set, the fencing fields (and the payload's `offset`) when `fencing` is given,
 /// `walle-output-index` when above 0, `traceparent` when given, and the route's `fields`. Without `fencing` the entry has no
-/// fencing fields and no `offset`.
+/// fencing fields and no `offset`. A replayed change has `walle-replay-id` in place of
+/// `walle-epoch` (also without `fencing`), then `walle-replay-epoch` and `walle-replay-of`.
 ///
 /// `Fatal` (for this change only): a stream key that is empty or over 1024 bytes, a route field
 /// with an empty or reserved name (`payload`, `walle-*`, `traceparent`, case-insensitive).
@@ -89,10 +90,8 @@ pub(crate) fn encode(
     }
     fields.push(text(HEADER_SOURCE, c.source_id.0.clone().into_bytes()));
     fields.push(text(HEADER_PAYLOAD_VERSION, &b"1"[..]));
-    if let Some(f) = fencing {
-        for (name, value) in f.headers() {
-            fields.push(text(name, value.into_bytes()));
-        }
+    for (name, value) in delivery_headers(c, fencing) {
+        fields.push(text(name, value.into_bytes()));
     }
     if c.output_index > 0 {
         fields.push(text(
@@ -419,5 +418,78 @@ mod tests {
             resp(&["XADD", "k", "*", "payload", "{}", "walle-op", "insert"])
         );
         assert!(!packed(&e, None).contains("MAXLEN"));
+    }
+
+    fn replayed(mut c: walle_core::Change) -> walle_core::Change {
+        c.replay = Some(std::sync::Arc::new(walle_core::replay::ReplayMark {
+            id: walle_core::replay::ReplayId("rp-7".into()),
+            epoch: 5,
+        }));
+        c
+    }
+
+    #[test]
+    fn replay_headers_never_carry_walle_epoch() {
+        let live = change("main", 1, 7);
+        let mut c = replayed(live.clone());
+        let of = hex(&live.idempotency_key());
+        let mark = c.replay.clone();
+        let fencing = Fencing {
+            replay: mark.as_deref(),
+            pipeline: "hooks",
+            partition: 3,
+            epoch: 9,
+            offset: Some(41),
+        };
+        let expected = |c: &Change, of: &str, fencing: &[(&'static str, &str)]| {
+            let mut list = vec![
+                f(HEADER_IDEMPOTENCY_KEY, &hex(&c.idempotency_key())),
+                f(HEADER_SCHEMA_VERSION, "1"),
+                f(HEADER_OP, "insert"),
+                f(HEADER_ORIGIN, "stream"),
+                f(HEADER_SOURCE, "main"),
+                f(HEADER_PAYLOAD_VERSION, "1"),
+            ];
+            list.extend(fencing.iter().map(|(k, v)| f(k, v)));
+            list.push(f("walle-replay-epoch", "5"));
+            list.push(f("walle-replay-of", of));
+            list
+        };
+        let fenced = [
+            ("walle-pipeline", "hooks"),
+            ("walle-partition", "3"),
+            ("walle-replay-id", "rp-7"),
+        ];
+        let e = encode(&tpl("walle"), &c, Some(fencing), None).unwrap();
+        assert_eq!(e.fields[1..], expected(&c, &of, &fenced));
+        let e = encode(&tpl("walle"), &c, None, None).unwrap();
+        assert_eq!(
+            e.fields[1..],
+            expected(&c, &of, &[("walle-replay-id", "rp-7")])
+        );
+
+        // A fanned-out output has its own key and says which one it is; `walle-replay-of` is
+        // the key that output has live.
+        let mut live_fanned = live.clone();
+        live_fanned.output_index = 2;
+        let of = hex(&live_fanned.idempotency_key());
+        let key = c.idempotency_key();
+        c.output_index = 2;
+        assert_ne!(c.idempotency_key(), key);
+        let e = encode(&tpl("walle"), &c, Some(fencing), None).unwrap();
+        let mut want = expected(&c, &of, &fenced);
+        want.push(f(HEADER_OUTPUT_INDEX, "2"));
+        assert_eq!(e.fields[1..], want);
+    }
+
+    #[test]
+    fn route_fields_cannot_set_replay_names() {
+        for name in ["walle-replay-id", "Walle-Replay-Epoch", "WALLE-REPLAY-OF"] {
+            let c = replayed(routed(&[("fields", fields_route(&[(name, "x")]))]));
+            assert_eq!(
+                fatal(encode(&tpl("walle"), &c, None, None)),
+                format!("route field {name:?} is reserved by walle")
+            );
+        }
     }
 }

@@ -41,7 +41,7 @@ impl Sink for StdoutSink {
     async fn deliver_fenced(&self, batch: &[Change], delivery: Delivery<'_>) -> BatchOutcome {
         let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
         write_lines(&mut **out, batch, |i, c| {
-            encode_with_offset(c, delivery.fencing(i).offset)
+            encode_with_offset(c, delivery.fencing(i, c).offset)
         })
     }
 
@@ -218,5 +218,44 @@ mod tests {
         assert!(outcome.iter().all(Result::is_ok), "{outcome:?}");
         let plain: Vec<u8> = batch.iter().flat_map(|c| encode(c).unwrap()).collect();
         assert_eq!(*out.0.lock().unwrap(), plain);
+    }
+
+    fn replayed(mut c: walle_core::Change) -> walle_core::Change {
+        c.replay = Some(std::sync::Arc::new(walle_core::replay::ReplayMark {
+            id: walle_core::replay::ReplayId("rp-7".into()),
+            epoch: 5,
+        }));
+        c
+    }
+
+    /// stdout has no headers: a replay is told by payload v1's `replay` field, fenced or not.
+    #[tokio::test]
+    async fn replay_headers_never_carry_walle_epoch() {
+        use walle_core::payload::hex;
+        use walle_core::sink::{AlwaysValid, Delivery};
+        let live = change("s", 1, 1);
+        let batch = [replayed(live.clone())];
+        let want = serde_json::json!({
+            "id": "rp-7", "of": hex(&live.idempotency_key()), "epoch": 5
+        });
+        let out = Shared::default();
+        let sink = StdoutSink::new(Box::new(out.clone()));
+        let delivery = Delivery {
+            pipeline: "p",
+            partition: 3,
+            epoch: 9,
+            offsets: &[40],
+            fence: &AlwaysValid,
+        };
+        assert!(sink.deliver_fenced(&batch, delivery).await[0].is_ok());
+        assert!(sink.deliver(&batch).await[0].is_ok());
+        let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        assert!(!text.contains("walle-"), "{text}");
+        assert_eq!(text.lines().count(), 2);
+        for line in text.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["replay"], want);
+            assert_eq!(v["idempotency_key"], hex(&batch[0].idempotency_key()));
+        }
     }
 }

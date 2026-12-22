@@ -133,22 +133,27 @@ impl std::fmt::Debug for Delivery<'_> {
 }
 
 impl<'a> Delivery<'a> {
-    /// What this delivery adds to the change at `index` of its batch. A missing offset (an
-    /// `offsets` shorter than the batch, a caller bug) is `None` rather than a panic.
-    pub fn fencing(&self, index: usize) -> Fencing<'a> {
+    /// What this delivery adds to `change`, the one at `index` of its batch. A missing offset
+    /// (an `offsets` shorter than the batch, a caller bug) is `None` rather than a panic. The
+    /// replay mark is the change's own, so a replayed change can never be sent as a live one.
+    pub fn fencing<'c>(&self, index: usize, change: &'c Change) -> Fencing<'c>
+    where
+        'a: 'c,
+    {
         Fencing {
             pipeline: self.pipeline,
             partition: self.partition,
             epoch: self.epoch,
             offset: self.offsets.get(index).copied(),
-            replay: None,
+            replay: change.replay.as_deref(),
         }
     }
 }
 
 /// What a fenced delivery adds to one change on the wire: the `walle-pipeline`,
-/// `walle-partition` and `walle-epoch` headers ([`Self::headers`]) and the change's log `offset`
-/// in the payload (`None`: omitted).
+/// `walle-partition` and `walle-epoch` headers ([`Self::headers`]; a replayed change has
+/// `walle-replay-id` in place of `walle-epoch`) and the change's log `offset` in the payload
+/// (`None`: omitted).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fencing<'a> {
     pub pipeline: &'a str,
@@ -176,6 +181,34 @@ impl Fencing<'_> {
             third,
         ]
     }
+}
+
+/// The headers that say which delivery `change` belongs to: [`Fencing::headers`] for a fenced
+/// delivery; without one, `walle-replay-id` alone for a replayed change and nothing for a live
+/// one. SQS and SNS send only these; every other sink with headers sends [`delivery_headers`].
+pub fn fencing_headers(
+    change: &Change,
+    fencing: Option<Fencing<'_>>,
+) -> Vec<(&'static str, String)> {
+    match fencing {
+        Some(f) => f.headers().into(),
+        None => change
+            .replay
+            .iter()
+            .map(|mark| (crate::payload::HEADER_REPLAY_ID, mark.id.to_string()))
+            .collect(),
+    }
+}
+
+/// [`fencing_headers`], then the replay's [`replay_headers`](crate::payload::replay_headers)
+/// (none for a live change), in the order the sinks send them.
+pub fn delivery_headers(
+    change: &Change,
+    fencing: Option<Fencing<'_>>,
+) -> Vec<(&'static str, String)> {
+    let mut headers = fencing_headers(change, fencing);
+    headers.extend(crate::payload::replay_headers(change));
+    headers
 }
 
 #[async_trait]
@@ -845,7 +878,8 @@ mod tests {
             offsets: &[40, 41],
             fence: &AlwaysValid,
         };
-        let f = delivery.fencing(1);
+        let live = fenced_change();
+        let f = delivery.fencing(1, &live);
         assert_eq!(
             f,
             Fencing {
@@ -857,7 +891,7 @@ mod tests {
             }
         );
         assert_eq!(
-            delivery.fencing(2).offset,
+            delivery.fencing(2, &live).offset,
             None,
             "a missing offset is omitted"
         );
@@ -868,6 +902,71 @@ mod tests {
                 ("walle-partition", "3".to_owned()),
                 ("walle-epoch", "9".to_owned()),
             ]
+        );
+    }
+
+    fn fenced_change() -> Change {
+        Change {
+            replay: None,
+            output_index: 0,
+            enriched: None,
+            source_id: crate::SourceId::from("main"),
+            namespace: "public".into(),
+            table: "users".into(),
+            op: crate::Op::Delete,
+            key: crate::Row(vec![crate::Value::Int(1)]),
+            before: None,
+            after: None,
+            changed_cols: None,
+            position: crate::Position::postgres(1, 0),
+            txn: None,
+            schema_version: 1,
+            origin: crate::Origin::Stream,
+            message: None,
+            route: None,
+            schema: None,
+            trace: None,
+        }
+    }
+
+    #[test]
+    fn fencing_takes_the_replay_mark_from_the_change() {
+        let mut c = fenced_change();
+        c.replay = Some(Arc::new(crate::replay::ReplayMark {
+            id: crate::replay::ReplayId("rp-7".into()),
+            epoch: 5,
+        }));
+        let delivery = Delivery {
+            pipeline: "hooks",
+            partition: 3,
+            epoch: 9,
+            offsets: &[40],
+            fence: &AlwaysValid,
+        };
+        let f = delivery.fencing(0, &c);
+        assert_eq!(f.replay, c.replay.as_deref());
+        let names = |headers: Vec<(&'static str, String)>| {
+            headers.into_iter().map(|(n, _)| n).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(delivery_headers(&c, Some(f))),
+            [
+                "walle-pipeline",
+                "walle-partition",
+                "walle-replay-id",
+                "walle-replay-epoch",
+                "walle-replay-of",
+            ]
+        );
+        assert_eq!(
+            names(delivery_headers(&c, None)),
+            ["walle-replay-id", "walle-replay-epoch", "walle-replay-of"]
+        );
+        let live = fenced_change();
+        assert_eq!(delivery_headers(&live, None), []);
+        assert_eq!(
+            delivery_headers(&live, Some(delivery.fencing(0, &live))),
+            delivery.fencing(0, &live).headers()
         );
     }
 

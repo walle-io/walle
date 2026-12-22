@@ -186,7 +186,7 @@ pub(crate) async fn publish_all(
 /// - A change whose encode, publish or ack fails stops its key: its later changes in the batch are
 ///   not published and are `Retryable` ([`EARLIER_KEY_FAILED`]).
 /// - **Fencing.** With `opts.delivery`, each message carries `walle-pipeline`, `walle-partition`,
-///   `walle-epoch` and its offset, and the fence is checked immediately before each publish. The first invalid
+///   `walle-epoch` (a replayed change: the replay headers, never `walle-epoch`) and its offset, and the fence is checked immediately before each publish. The first invalid
 ///   answer stops the batch: that change and every change not published yet are `Retryable`
 ///   ([`FENCE_LOST`]); changes already sent keep their real ack outcomes. Residual: a message
 ///   already handed to async-nats (its write buffer, or a publish async-nats resends after a
@@ -299,7 +299,10 @@ impl<P: Publisher> Run<'_, P> {
 
     /// Encode and publish `index`; `None` when it failed (its outcome is set).
     async fn dispatch(&mut self, index: usize) -> Option<InFlight<P::Ack>> {
-        let fencing = self.opts.delivery.map(|d| d.fencing(index));
+        let fencing = self
+            .opts
+            .delivery
+            .map(|d| d.fencing(index, &self.batch[index]));
         let encoded = match encode(
             self.template,
             &self.batch[index],
@@ -892,5 +895,133 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    fn replayed(mut c: walle_core::Change) -> walle_core::Change {
+        c.replay = Some(std::sync::Arc::new(walle_core::replay::ReplayMark {
+            id: walle_core::replay::ReplayId("rp-7".into()),
+            epoch: 5,
+        }));
+        c
+    }
+
+    /// Every header of the only message published for `c`, sorted.
+    async fn headers_of(c: &Change, fenced: bool) -> Vec<(String, String)> {
+        let fake = Fake::default();
+        let (_c, m) = metrics();
+        let delivery = Delivery {
+            pipeline: "hooks",
+            partition: 3,
+            epoch: 9,
+            offsets: &[41],
+            fence: &walle_core::sink::AlwaysValid,
+        };
+        let delivery = fenced.then_some(delivery);
+        let got = run_with(&fake, std::slice::from_ref(c), 1, &m, delivery).await;
+        assert!(got[0].is_ok(), "{got:?}");
+        let sent = fake.sent.lock().unwrap();
+        let mut headers: Vec<(String, String)> = sent[0]
+            .0
+            .iter()
+            .flat_map(|(name, values)| {
+                let name = AsRef::<str>::as_ref(name).to_owned();
+                values
+                    .iter()
+                    .map(move |v| (name.clone(), v.as_str().to_owned()))
+            })
+            .collect();
+        headers.sort();
+        headers
+    }
+
+    fn sorted(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut list: Vec<(String, String)> = list
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        list.sort();
+        list
+    }
+
+    #[tokio::test]
+    async fn replay_headers_never_carry_walle_epoch() {
+        let live = change("main", 1, 7);
+        let c = replayed(live.clone());
+        let (key, of) = (id(&c), id(&live));
+        let base = |key: &str| {
+            vec![
+                ("Nats-Msg-Id", key.to_owned()),
+                ("walle-idempotency-key", key.to_owned()),
+                ("walle-schema-version", "1".to_owned()),
+                ("walle-op", "insert".to_owned()),
+                ("walle-origin", "stream".to_owned()),
+                ("walle-source", "main".to_owned()),
+                ("walle-payload-version", "1".to_owned()),
+            ]
+        };
+        let expected = |key: &str, extra: &[(&str, &str)]| {
+            let base = base(key);
+            let mut list: Vec<(&str, &str)> = base.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            list.extend_from_slice(extra);
+            sorted(&list)
+        };
+        let fencing = [("walle-pipeline", "hooks"), ("walle-partition", "3")];
+        let replay = [
+            ("walle-replay-id", "rp-7"),
+            ("walle-replay-epoch", "5"),
+            ("walle-replay-of", of.as_str()),
+        ];
+        assert_eq!(
+            headers_of(&c, true).await,
+            expected(&key, &[&fencing[..], &replay[..]].concat())
+        );
+        assert_eq!(headers_of(&c, false).await, expected(&key, &replay));
+        assert_eq!(
+            headers_of(&live, true).await,
+            expected(&of, &[&fencing[..], &[("walle-epoch", "9")]].concat())
+        );
+
+        // A fanned-out output has its own key and says which one it is; `walle-replay-of` is
+        // the key that output has live.
+        let mut fanned = c.clone();
+        fanned.output_index = 2;
+        let mut live_fanned = live.clone();
+        live_fanned.output_index = 2;
+        let fanned_of = id(&live_fanned);
+        assert_ne!(id(&fanned), key);
+        assert_eq!(
+            headers_of(&fanned, true).await,
+            expected(
+                &id(&fanned),
+                &[
+                    &fencing[..],
+                    &[
+                        ("walle-replay-id", "rp-7"),
+                        ("walle-replay-epoch", "5"),
+                        ("walle-replay-of", fanned_of.as_str()),
+                        ("walle-output-index", "2"),
+                    ],
+                ]
+                .concat()
+            )
+        );
+    }
+
+    /// `Nats-Msg-Id` follows the replay key: JetStream's duplicate window keeps a replay and
+    /// still drops a redelivery of it.
+    #[tokio::test]
+    async fn replay_msg_id_differs_from_live_and_repeats_on_redelivery() {
+        let live = change("main", 1, 7);
+        let c = replayed(live.clone());
+        let msg_id = |headers: Vec<(String, String)>| {
+            headers
+                .into_iter()
+                .find(|(k, _)| k == "Nats-Msg-Id")
+                .expect("msg id")
+                .1
+        };
+        let first = msg_id(headers_of(&c, true).await);
+        assert_ne!(first, msg_id(headers_of(&live, true).await));
+        assert_eq!(first, msg_id(headers_of(&c, true).await));
     }
 }

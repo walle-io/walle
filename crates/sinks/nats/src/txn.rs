@@ -518,7 +518,7 @@ impl NatsSession {
         let mut rejected = Vec::new();
         for (i, c) in batch.iter().enumerate() {
             let opts = EncodeOptions {
-                fencing: delivery.map(|d| d.fencing(i)),
+                fencing: delivery.map(|d| d.fencing(i, c)),
                 ..opts
             };
             match self.encode_one(c, traceparent.as_deref(), opts) {
@@ -570,8 +570,8 @@ impl SinkSession for NatsSession {
         self.write_with(batch, commit, None).await
     }
 
-    /// Like `write`, but the messages carry `walle-pipeline`, `walle-partition`, `walle-epoch` and
-    /// their `offset` (the same shape as at_least_once). The fence is checked once, right before the atomic
+    /// Like `write`, but the messages carry `walle-pipeline`, `walle-partition`, `walle-epoch`
+    /// (a replayed change: the replay headers instead) and their `offset` (the same shape as at_least_once). The fence is checked once, right before the atomic
     /// batch is sent: the batch is invisible until its commit message, so a lost fence before it
     /// returns `Retry` and nothing is stored. A batch already handed to async-nats when the
     /// fence turns invalid can still commit; the offset markers (`WrongLastSequence`) reject a

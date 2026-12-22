@@ -9,7 +9,7 @@ use walle_core::payload::{
     HEADER_OUTPUT_INDEX, HEADER_PAYLOAD_VERSION, HEADER_SCHEMA_VERSION, HEADER_SOURCE,
     HEADER_TRACEPARENT, hex,
 };
-use walle_core::sink::{Fencing, SinkError};
+use walle_core::sink::{Fencing, SinkError, delivery_headers};
 use walle_core::{Change, Op, Origin};
 
 use crate::subject::{SubjectTemplate, valid_subject};
@@ -34,8 +34,9 @@ pub(crate) struct EncodeOptions<'a> {
     /// The server's `max_payload`: the encoded message must not exceed it.
     pub max_payload: usize,
     /// The fencing headers (`walle-pipeline`, `walle-partition`, `walle-epoch`) and offset of a
-    /// fenced delivery. `None`: the message is exactly what it was before fencing (no fencing
-    /// headers, no `offset`).
+    /// fenced delivery. `None`: no fencing headers and no `offset`. A replayed change carries
+    /// `walle-replay-id` in place of `walle-epoch` (also with `None`), then
+    /// `walle-replay-epoch` and `walle-replay-of`.
     pub fencing: Option<Fencing<'a>>,
 }
 
@@ -142,10 +143,8 @@ pub(crate) fn encode(
     }
     add(&mut headers, HEADER_SOURCE, c.source_id.0.clone())?;
     add(&mut headers, HEADER_PAYLOAD_VERSION, "1".into())?;
-    if let Some(f) = opts.fencing {
-        for (name, value) in f.headers() {
-            add(&mut headers, name, value)?;
-        }
+    for (name, value) in delivery_headers(c, opts.fencing) {
+        add(&mut headers, name, value)?;
     }
     if c.output_index > 0 {
         add(
@@ -551,5 +550,12 @@ mod tests {
         }
         block.push_str("\r\n");
         assert_eq!(encoded_len(&e), block.len() + e.payload.len());
+    }
+
+    #[test]
+    fn route_headers_cannot_set_replay_names() {
+        for name in ["walle-replay-id", "Walle-Replay-Epoch", "WALLE-REPLAY-OF"] {
+            assert!(check_route_header_name(name).is_err(), "{name}");
+        }
     }
 }

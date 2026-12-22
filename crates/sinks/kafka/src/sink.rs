@@ -282,7 +282,8 @@ impl Sink for KafkaSink {
     /// Like `deliver`, but every record carries `walle-pipeline`, `walle-partition`, `walle-epoch`
     /// and its `offset`, and the fence is checked before each produce: once it is invalid the rest of the
     /// batch is not produced and is `Retryable`. Records already handed to librdkafka's queue
-    /// before the loss can still be sent afterwards (see [`produce_all`]).
+    /// before the loss can still be sent afterwards (see [`produce_all`]). A replayed change
+    /// carries the replay headers in place of `walle-epoch`.
     async fn deliver_fenced(&self, batch: &[Change], delivery: Delivery<'_>) -> BatchOutcome {
         self.produce(batch, Some(delivery)).await
     }

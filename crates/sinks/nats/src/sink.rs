@@ -93,7 +93,8 @@ impl Sink for NatsSink {
     /// Like `deliver`, but every message carries `walle-pipeline`, `walle-partition`, `walle-epoch`
     /// and its `offset`, and the fence is checked before each publish: once it is invalid the rest of the
     /// batch is not published and is `Retryable`. Messages already handed to async-nats before the
-    /// loss can still be stored afterwards (see [`crate::publish::publish_with`]).
+    /// loss can still be stored afterwards (see [`crate::publish::publish_with`]). A replayed
+    /// change carries the replay headers in place of `walle-epoch`.
     async fn deliver_fenced(&self, batch: &[Change], delivery: Delivery<'_>) -> BatchOutcome {
         self.publish(batch, Some(delivery)).await
     }

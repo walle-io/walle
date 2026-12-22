@@ -95,8 +95,8 @@ async fn report(
 /// encode, enqueue or delivery fails stops its key: its later changes in the batch are not
 /// produced and are `Retryable`.
 ///
-/// With a `delivery`, every record carries `walle-pipeline`, `walle-partition`, `walle-epoch` and
-/// its offset, and `delivery.fence` is checked immediately before each record is handed to the
+/// With a `delivery`, every record carries `walle-pipeline`, `walle-partition`, `walle-epoch`
+/// (a replayed change: the replay headers, never `walle-epoch`) and its offset, and `delivery.fence` is checked immediately before each record is handed to the
 /// producer. The first invalid answer stops the batch: that change and every change not produced
 /// yet are `Retryable` ([`FENCE_LOST`]); the changes produced before it keep their real outcomes.
 ///
@@ -187,7 +187,7 @@ pub(crate) async fn produce_all(
 
         let change = &batch[index];
         let key = &keys[index];
-        let fencing = delivery.map(|d| d.fencing(index));
+        let fencing = delivery.map(|d| d.fencing(index, change));
         let encoded = match encode(template, change, traceparent, fencing) {
             Ok(e) => e,
             Err(e) => {
@@ -586,6 +586,109 @@ mod tests {
                 // The first failure of k2 keeps its own error.
                 Err(SinkError::retryable("timed out")),
             ]
+        );
+    }
+
+    fn replayed(mut c: walle_core::Change) -> walle_core::Change {
+        c.replay = Some(std::sync::Arc::new(walle_core::replay::ReplayMark {
+            id: walle_core::replay::ReplayId("rp-7".into()),
+            epoch: 5,
+        }));
+        c
+    }
+
+    /// Keeps the headers of every record and refuses it, so nothing waits for a broker.
+    #[derive(Default)]
+    struct Headers(std::sync::Mutex<Vec<Vec<(String, String)>>>);
+
+    impl Enqueue for Headers {
+        fn enqueue<'a>(
+            &self,
+            record: Record<'a>,
+        ) -> Result<DeliveryFuture, (KafkaError, Record<'a>)> {
+            use rdkafka::message::Headers as _;
+            let headers = record.headers.as_ref().unwrap();
+            let headers = headers
+                .iter()
+                .map(|h| {
+                    let value = String::from_utf8_lossy(h.value.unwrap()).into_owned();
+                    (h.key.to_owned(), value)
+                })
+                .collect();
+            self.0.lock().unwrap().push(headers);
+            Err((KafkaError::Canceled, record))
+        }
+    }
+
+    async fn headers_of(c: &Change, fenced: bool) -> Vec<(String, String)> {
+        let producer = Headers::default();
+        let delivery = Delivery {
+            pipeline: "hooks",
+            partition: 3,
+            epoch: 9,
+            offsets: &[41],
+            fence: &AlwaysValid,
+        };
+        produce_all(
+            &producer,
+            &TopicTemplate::parse("cdc").unwrap(),
+            std::slice::from_ref(c),
+            None,
+            Duration::from_secs(1),
+            fenced.then_some(delivery),
+            KeyOrder::StopAndWait,
+        )
+        .await;
+        let mut sent = producer.0.lock().unwrap();
+        sent.pop().expect("one record")
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn replay_headers_never_carry_walle_epoch() {
+        use walle_core::payload::hex;
+        let live = change("main", 1, 7);
+        let mut c = replayed(live.clone());
+        let (key, of) = (hex(&c.idempotency_key()), hex(&live.idempotency_key()));
+        let expected = |fencing: &[(&str, &str)]| {
+            let mut list = vec![
+                ("walle-idempotency-key", key.as_str()),
+                ("walle-schema-version", "1"),
+                ("walle-op", "insert"),
+                ("walle-origin", "stream"),
+                ("walle-source", "main"),
+                ("walle-payload-version", "1"),
+            ];
+            list.extend_from_slice(fencing);
+            list.push(("walle-replay-epoch", "5"));
+            list.push(("walle-replay-of", of.as_str()));
+            pairs(&list)
+        };
+        assert_eq!(
+            headers_of(&c, true).await,
+            expected(&[
+                ("walle-pipeline", "hooks"),
+                ("walle-partition", "3"),
+                ("walle-replay-id", "rp-7"),
+            ])
+        );
+        assert_eq!(
+            headers_of(&c, false).await,
+            expected(&[("walle-replay-id", "rp-7")])
+        );
+        // A fanned-out output has its own key and says which one it is.
+        c.output_index = 2;
+        let fanned = headers_of(&c, true).await;
+        assert_ne!(fanned[0].1, key);
+        assert_eq!(fanned[0].1, hex(&c.idempotency_key()));
+        assert_eq!(
+            fanned.last(),
+            Some(&pairs(&[("walle-output-index", "2")])[0])
         );
     }
 }
