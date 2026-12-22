@@ -1100,6 +1100,105 @@ mod tests {
         assert_eq!(rejected(s.encode_all(&over, 1 << 20, None)), [1]);
     }
 
+    /// A replayed change in an atomic batch: the replay's idempotency key and headers, no
+    /// `walle-epoch` (a receiver would take it for the live lease's), and no `Nats-Msg-Id`, so the
+    /// stream's duplicate window, which has seen the live delivery, cannot drop it.
+    #[test]
+    fn a_replayed_change_is_marked_in_a_batch() {
+        use walle_core::payload::hex;
+        use walle_core::replay::{ReplayId, ReplayMark};
+        let s = offline_session();
+        let live = walle_testkit::change("src", 1, 1);
+        let mut replayed = live.clone();
+        replayed.replay = Some(Arc::new(ReplayMark {
+            id: ReplayId("rp-7".into()),
+            epoch: 5,
+        }));
+        let delivery = Delivery {
+            pipeline: "p",
+            partition: 3,
+            epoch: 5,
+            offsets: &[40, 41],
+            fence: &walle_core::sink::AlwaysValid,
+        };
+        let batch = [live.clone(), replayed.clone()];
+        let msgs = s.encode_all(&batch, 1 << 20, Some(delivery)).unwrap();
+        let headers = |m: &AtomicMsg| {
+            let mut headers: Vec<(String, String)> = (m.headers.iter())
+                .filter(|(name, _)| {
+                    let name = name.to_string();
+                    name.starts_with("walle-") || name.eq_ignore_ascii_case("Nats-Msg-Id")
+                })
+                .map(|(name, values)| (name.to_string(), values[0].to_string()))
+                .collect();
+            headers.sort();
+            headers
+        };
+        let live_key = hex(&live.idempotency_key());
+        let key = hex(&replayed.idempotency_key());
+        assert_ne!(key, live_key);
+        let expected = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+            let mut rows: Vec<_> = (rows.iter())
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect();
+            rows.sort();
+            rows
+        };
+        let common = headers(&msgs[0]);
+        let common: Vec<(&str, &str)> = (common.iter())
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .filter(|(name, _)| !["walle-idempotency-key", "walle-epoch"].contains(name))
+            .collect();
+        assert!(common.contains(&("walle-pipeline", "p")), "{common:?}");
+        assert!(common.contains(&("walle-partition", "3")), "{common:?}");
+        let mut of_live = common.clone();
+        of_live.extend([
+            ("walle-idempotency-key", live_key.as_str()),
+            ("walle-epoch", "5"),
+        ]);
+        assert_eq!(headers(&msgs[0]), expected(&of_live));
+        let mut of_replay = common;
+        of_replay.extend([
+            ("walle-idempotency-key", key.as_str()),
+            ("walle-replay-id", "rp-7"),
+            ("walle-replay-epoch", "5"),
+            ("walle-replay-of", live_key.as_str()),
+        ]);
+        assert_eq!(headers(&msgs[1]), expected(&of_replay));
+        let payload: serde_json::Value = serde_json::from_slice(&msgs[1].payload).unwrap();
+        assert_eq!(
+            payload["replay"],
+            serde_json::json!({"id": "rp-7", "of": live_key, "epoch": 5})
+        );
+        assert_eq!(payload["idempotency_key"], key);
+        assert_eq!(payload["offset"], 41);
+    }
+
+    /// The scope of a replay is one subject token, taken as it is: `~` is legal in one, and no
+    /// pipeline id holds it. So a replay's markers are not under the pipeline's subjects.
+    #[test]
+    fn a_replay_scope_names_markers_of_its_own() {
+        use crate::subject::valid_subject;
+        use walle_core::replay::{ReplayId, replay_scope};
+        let scope = replay_scope("orders", &ReplayId("rp-7".into()));
+        NatsTransactionalSink::new(&scope, config(serde_json::json!({}))).unwrap();
+        let marker = marker_subject("walle.offsets", &scope, 0);
+        assert_eq!(marker, "walle.offsets.orders~rp-7.0");
+        valid_subject(&marker).unwrap();
+        assert!(subject_matches("walle.offsets.>", &marker));
+        assert!(subject_matches("walle.offsets.orders~rp-7.*", &marker));
+        for other in ["walle.offsets.orders.*", "walle.offsets.orders~rp-70.*"] {
+            assert!(!subject_matches(other, &marker), "{other}");
+        }
+        // A replay's marker subject is at most 24 bytes longer than the pipeline's.
+        let long = "p".repeat(900);
+        let scope = replay_scope(&long, &ReplayId(format!("rp-{}", u64::MAX)));
+        let marker = marker_subject("walle.offsets", &scope, u32::MAX);
+        let live = marker_subject("walle.offsets", &long, u32::MAX);
+        assert_eq!(marker.len() - live.len(), 24);
+        valid_subject(&marker).unwrap();
+    }
+
     #[tokio::test]
     async fn open_without_a_server_is_retryable() {
         let sink = NatsTransactionalSink::new(
