@@ -60,6 +60,10 @@
 //! [`WorkerError::LogTruncated`]. Parked changes are untouched: a blocked key stays blocked, and
 //! its changes in the skipped range are skipped like the rest.
 //!
+//! **Replay** ([`replay`]). A replay's partition is a loop of its own over the steps above (the
+//! selection, the resolve, the transform with its lookups and Python functions, the sink call);
+//! it shares no tick, parking or skip with live delivery.
+//!
 //! Under `exactly_once` the tick is [`exactly_once`]'s: same phases, but every advance of the
 //! offset goes through a sink transaction.
 //!
@@ -98,6 +102,7 @@
 //! before leases existed.
 
 mod exactly_once;
+mod replay;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -437,6 +442,20 @@ enum Stages {
     Enriched(std::vec::IntoIter<Staged>),
 }
 
+impl Stages {
+    /// The changes (by index) an enrichment lookup failed: their decision is its error. Any other
+    /// change decided as an error failed retryably in its Python call.
+    fn lookup_failed(&self) -> HashSet<usize> {
+        match self {
+            Self::Plain(_) => HashSet::new(),
+            Self::Enriched(staged) => (staged.as_slice().iter().enumerate())
+                .filter(|(_, stage)| matches!(stage, Staged::Unsent(_)))
+                .map(|(i, _)| i)
+                .collect(),
+        }
+    }
+}
+
 impl Iterator for Stages {
     type Item = Staged;
 
@@ -524,6 +543,8 @@ impl FilteredCount {
         }
     }
 }
+
+pub(crate) use replay::{ReplayJob, Tally};
 
 pub(crate) struct PartitionWorker {
     log: Arc<dyn LogStore>,
@@ -1946,6 +1967,16 @@ impl PartitionWorker {
         first: Option<Offset>,
     ) -> Result<Decisions, Interrupt> {
         let stages = self.stage(changes, &blocked).await;
+        self.staged_decisions(stages, blocked, first).await
+    }
+
+    /// [`Self::decisions`] of changes staged already.
+    async fn staged_decisions(
+        &mut self,
+        stages: Stages,
+        blocked: impl Fn(usize) -> bool,
+        first: Option<Offset>,
+    ) -> Result<Decisions, Interrupt> {
         if self.config.python.is_none() {
             return Ok(Decisions::Lazy(stages));
         }

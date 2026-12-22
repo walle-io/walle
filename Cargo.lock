@@ -8091,6 +8091,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures",
+ "governor",
  "opentelemetry",
  "serde_json",
  "thiserror 2.0.21",

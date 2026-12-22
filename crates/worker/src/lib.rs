@@ -43,6 +43,10 @@
 //! boundaries, and one input whose fan-out exceeds `max_batch` outputs fails under
 //! `on_transform_error`.
 //!
+//! **Replay** ([`run_replay`]). A stored range of the log delivered again, under a consumer group
+//! of its own, through the same selection, transform and sink calls. It parks and tombstones
+//! nothing: a change that cannot be delivered ends it.
+//!
 //! **Python** (T5 step 5). A pipeline's Python functions ([`WorkerConfig::python`], a
 //! [`PythonStep`] so the worker needs no interpreter) run after the built-ins and before the
 //! route, on a blocking thread, each call under its function's timeout. A call past it is
@@ -52,10 +56,12 @@
 
 mod assignment;
 pub mod chain;
+mod no_parking;
 mod partition;
 mod policy;
 mod python;
 mod recorder;
+mod replay;
 pub mod schemas;
 
 use std::collections::BTreeMap;
@@ -88,6 +94,7 @@ pub use policy::{
 pub use python::PythonStatus;
 #[cfg(feature = "testing")]
 pub use python::python_jobs_on_this_thread;
+pub use replay::{OnProgress, ReplayContext, ReplayEnd, ReplayResult, run_replay};
 /// Re-exported from walle-core, where it lives so readers can use it too.
 pub use walle_core::cluster::LeaseHandback;
 
@@ -304,6 +311,20 @@ pub enum WorkerError {
     /// any more. Never returned by [`Worker::run`]: the partition hands the lease back.
     #[error("partition {partition}: the lease was lost")]
     LeaseLost { partition: u32 },
+    /// A replay met a change that cannot be delivered: the sink rejected it, its transform
+    /// failed under `on_transform_error: dead`, or (`at_most_once`) anything kept it from the
+    /// sink. `reason` has no row data. Never returned by [`Worker::run`].
+    #[error(
+        "replay: the change at offset {offset} of partition {partition} was not delivered: {reason}"
+    )]
+    ReplayRejected {
+        partition: u32,
+        offset: u64,
+        reason: String,
+    },
+    /// A replay cannot read its range as it was created. Never returned by [`Worker::run`].
+    #[error("replay: partition {partition}: {detail}")]
+    ReplayBroken { partition: u32, detail: String },
     /// [`Assignment::Leased`] only: the partition's task panicked. It halts like a fatal error
     /// (the member keeps the lease and restarts it with backoff) instead of ending the process.
     /// Never returned by [`Worker::run`]. In `cluster.mode: single` a panic still fails the run.

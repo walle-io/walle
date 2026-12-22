@@ -15,6 +15,7 @@ testing = []
 async-trait.workspace = true
 bytes.workspace = true
 futures.workspace = true
+governor.workspace = true
 opentelemetry.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
