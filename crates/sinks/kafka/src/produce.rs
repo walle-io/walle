@@ -683,12 +683,28 @@ mod tests {
         );
         // A fanned-out output has its own key and says which one it is.
         c.output_index = 2;
-        let fanned = headers_of(&c, true).await;
-        assert_ne!(fanned[0].1, key);
-        assert_eq!(fanned[0].1, hex(&c.idempotency_key()));
+        let fanned_key = hex(&c.idempotency_key());
+        assert_ne!(fanned_key, key);
+        let mut fanned = live;
+        fanned.output_index = 2;
+        let fanned_of = hex(&fanned.idempotency_key());
+        assert_ne!(fanned_of, of);
         assert_eq!(
-            fanned.last(),
-            Some(&pairs(&[("walle-output-index", "2")])[0])
+            headers_of(&c, true).await,
+            pairs(&[
+                ("walle-idempotency-key", fanned_key.as_str()),
+                ("walle-schema-version", "1"),
+                ("walle-op", "insert"),
+                ("walle-origin", "stream"),
+                ("walle-source", "main"),
+                ("walle-payload-version", "1"),
+                ("walle-pipeline", "hooks"),
+                ("walle-partition", "3"),
+                ("walle-replay-id", "rp-7"),
+                ("walle-replay-epoch", "5"),
+                ("walle-replay-of", fanned_of.as_str()),
+                ("walle-output-index", "2"),
+            ])
         );
     }
 }

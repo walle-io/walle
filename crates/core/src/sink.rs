@@ -185,13 +185,20 @@ impl Fencing<'_> {
 
 /// The headers that say which delivery `change` belongs to: [`Fencing::headers`] for a fenced
 /// delivery; without one, `walle-replay-id` alone for a replayed change and nothing for a live
-/// one. SQS and SNS send only these; every other sink with headers sends [`delivery_headers`].
+/// one. The mark is the change's own, whatever `fencing.replay` says, so a replayed change never
+/// carries `walle-epoch`. SQS and SNS send only these; every other sink with headers sends
+/// [`delivery_headers`].
 pub fn fencing_headers(
     change: &Change,
     fencing: Option<Fencing<'_>>,
 ) -> Vec<(&'static str, String)> {
     match fencing {
-        Some(f) => f.headers().into(),
+        Some(f) => Fencing {
+            replay: change.replay.as_deref().or(f.replay),
+            ..f
+        }
+        .headers()
+        .into(),
         None => change
             .replay
             .iter()
@@ -962,6 +969,13 @@ mod tests {
             names(delivery_headers(&c, None)),
             ["walle-replay-id", "walle-replay-epoch", "walle-replay-of"]
         );
+        // A `Fencing` built by hand without the mark cannot make a replayed change a live one.
+        let unmarked = Fencing { replay: None, ..f };
+        assert_eq!(
+            delivery_headers(&c, Some(unmarked)),
+            delivery_headers(&c, Some(f))
+        );
+        assert_eq!(fencing_headers(&c, Some(unmarked)), f.headers());
         let live = fenced_change();
         assert_eq!(delivery_headers(&live, None), []);
         assert_eq!(
