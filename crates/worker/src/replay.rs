@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use governor::clock::Clock as _;
@@ -49,6 +50,10 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 /// [`ReplayResult::counters`]. Must not block.
 pub type OnProgress = Arc<dyn Fn(ReplayCounters) + Send + Sync>;
 
+/// Receives why the replay fails, as soon as that is certain; see
+/// [`ReplayContext::with_on_failure`]. Must not block.
+pub type OnFailure = Arc<dyn Fn(&ReplayFailure) + Send + Sync>;
+
 /// Builds the target's transactional sink for the scope it is given, which names the sink's
 /// position and its fencing: `SinkRegistry::build_transactional(kind, scope, config)`. The
 /// message of an error is stored with the replay, so it must hold no secret.
@@ -77,6 +82,8 @@ pub struct ReplayContext {
     first_run: bool,
     parallelism: usize,
     on_progress: OnProgress,
+    on_failure: OnFailure,
+    remaining: Option<Arc<AtomicU64>>,
     jitter_seed: u64,
 }
 
@@ -136,6 +143,8 @@ impl ReplayContext {
             first_run: false,
             parallelism: Self::DEFAULT_PARALLELISM,
             on_progress: Arc::new(|_| {}),
+            on_failure: Arc::new(|_| {}),
+            remaining: None,
             jitter_seed,
         }
     }
@@ -179,6 +188,23 @@ impl ReplayContext {
     /// Report progress to `on_progress`.
     pub fn with_progress(mut self, on_progress: OnProgress) -> Self {
         self.on_progress = on_progress;
+        self
+    }
+
+    /// Tell `on_failure` of the replay's failure at once, at most one time per run. The run itself
+    /// ends only when its other partitions have: one that has committed an `at_most_once` batch
+    /// waits for its sink's answer, however long that takes. A process that dies meanwhile must not
+    /// lose the failure, because the next run would go on past the change that was not delivered.
+    pub fn with_on_failure(mut self, on_failure: OnFailure) -> Self {
+        self.on_failure = on_failure;
+        self
+    }
+
+    /// Keep `remaining` at the number of log entries between the committed cursors and the ends
+    /// of the ranges, selected or not: from the start of the run, about once a second, and at its
+    /// end.
+    pub fn with_remaining(mut self, remaining: Arc<AtomicU64>) -> Self {
+        self.remaining = Some(remaining);
         self
     }
 
@@ -253,6 +279,13 @@ pub struct ReplayResult {
 pub async fn run_replay(replay: &Replay, ctx: ReplayContext, stop: ReplayStop) -> ReplayResult {
     let tally = Arc::new(Tally::default());
     let on_progress = Arc::clone(&ctx.on_progress);
+    let remaining = ctx.remaining.clone();
+    let left = |tally: &Tally| {
+        if let Some(remaining) = &remaining {
+            remaining.store(tally.remaining(&replay.ranges), Ordering::Relaxed);
+        }
+    };
+    let on_failure = Arc::clone(&ctx.on_failure);
     let mut reported = ReplayCounters::default();
     let mut report = |tally: &Tally, last: bool| {
         let now = tally.counters();
@@ -269,17 +302,32 @@ pub async fn run_replay(replay: &Replay, ctx: ReplayContext, stop: ReplayStop) -
         Ok(run) => {
             let mut ticks = interval_at(Instant::now() + PROGRESS_INTERVAL, PROGRESS_INTERVAL);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            if remaining.is_some() {
+                tokio::select! {
+                    () = run.find_cursors(&replay.ranges, &tally) => {}
+                    () = stop.fired() => {}
+                }
+                left(&tally);
+            }
             let mut running = std::pin::pin!(run.run(&replay.ranges, &tally, &stop));
             loop {
                 tokio::select! {
                     end = &mut running => break end,
-                    _ = ticks.tick() => report(&tally, false),
+                    _ = ticks.tick() => {
+                        report(&tally, false);
+                        left(&tally);
+                    }
                 }
             }
         }
-        Err(refused) => ReplayEnd::Failed(ReplayFailure::Fatal(refused)),
+        Err(refused) => {
+            let failure = ReplayFailure::Fatal(refused);
+            on_failure(&failure);
+            ReplayEnd::Failed(failure)
+        }
     };
     report(&tally, true);
+    left(&tally);
     match &end {
         ReplayEnd::Failed(failure) => {
             let (error, partition, offset) = failure.to_columns();
@@ -304,6 +352,7 @@ struct Run {
     rate: Option<Arc<Rate>>,
     first_run: bool,
     parallelism: usize,
+    on_failure: OnFailure,
 }
 
 /// What `replay` runs with, or why it cannot.
@@ -391,6 +440,7 @@ fn prepare(replay: &Replay, ctx: ReplayContext) -> Result<Run, String> {
         rate,
         first_run: ctx.first_run,
         parallelism: ctx.parallelism,
+        on_failure: ctx.on_failure,
     })
 }
 
@@ -438,6 +488,10 @@ impl Run {
             // The first of the gravest ends says why the run ended: a batch finished during a
             // stop may still fail, and a stop must not hide that.
             if ended.as_ref().is_none_or(|e| gravity(&end) > gravity(e)) {
+                // Nothing outweighs a failure, so it is the run's end.
+                if let ReplayEnd::Failed(failure) = &end {
+                    (self.on_failure)(failure);
+                }
                 ended = Some(end);
             }
         }
@@ -450,6 +504,17 @@ impl Run {
             });
         }
         ended.unwrap_or(ReplayEnd::Completed)
+    }
+
+    /// Reads where the replay's group is, only to say how much is left: a partition that starts
+    /// reads its cursor again. One that cannot be read counts from its range's start until then.
+    async fn find_cursors(&self, ranges: &[ReplayRange], tally: &Tally) {
+        let PartitionFactory { log, config, .. } = &self.factory;
+        for range in ranges {
+            if let Ok(Some(cursor)) = log.committed(&config.group, range.partition).await {
+                tally.found(range.partition, cursor);
+            }
+        }
     }
 
     fn partition(

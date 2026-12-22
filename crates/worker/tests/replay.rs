@@ -625,6 +625,81 @@ fn counters(delivered: u64, filtered: u64, skipped: u64) -> ReplayCounters {
     }
 }
 
+/// The failure is told while a sibling's batch, committed under `at_most_once`, still waits for its
+/// sink: whoever records it need not wait for that answer.
+#[tokio::test(start_paused = true)]
+async fn a_failure_is_told_before_the_siblings_end() {
+    let sink = TestSink::new(|change, _| match lsn_of(change) {
+        1 => Answer::Fatal,
+        _ => Answer::Wait,
+    });
+    let f = Fixture::new(2, sink).await;
+    fill(&*f.log, 0, &[1, 2]).await;
+    fill(&*f.log, 1, &[3]).await;
+    let replay = hold(&*f.log, &[range(0, 1, 2), range(1, 0, 1)]).await;
+    let told: Arc<Mutex<Vec<ReplayFailure>>> = Arc::default();
+    let on_failure = {
+        let told = told.clone();
+        Arc::new(move |failure: &ReplayFailure| told.lock().unwrap().push(failure.clone()))
+    };
+    let config = WorkerConfig {
+        delivery: DeliveryGuarantee::AtMostOnce,
+        ..config()
+    };
+    let running = f.spawn(&replay, f.context(config).with_on_failure(on_failure));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!running.is_finished(), "the sibling waits for its sink");
+    let failure = told.lock().unwrap().clone();
+    assert!(
+        matches!(
+            &failure[..],
+            [ReplayFailure::Rejected {
+                partition: 0,
+                offset: Offset(1),
+                ..
+            }]
+        ),
+        "{failure:?}"
+    );
+    f.sink.gate.set(true);
+    let result = running.await.unwrap();
+    assert_eq!(result.end, ReplayEnd::Failed(failure[0].clone()));
+    assert_eq!(told.lock().unwrap().len(), 1, "told once");
+}
+
+/// What is left counts log entries, those that are filtered included, from the committed cursors:
+/// a resumed run does not start over at the whole range.
+#[tokio::test(start_paused = true)]
+async fn remaining_follows_the_cursors() {
+    let sink = TestSink::new(|change, _| match lsn_of(change) {
+        4.. => Answer::Wait,
+        _ => Answer::Take,
+    });
+    let f = Fixture::with_keys(&[1, 2, 3, 4, 5, 6, 7, 8], sink).await;
+    let replay = hold(&*f.log, &[range(0, 0, 8)]).await;
+    let config = WorkerConfig {
+        max_batch: 2,
+        ..config()
+    };
+    let remaining = Arc::new(AtomicU64::new(0));
+    let running = f.spawn(
+        &replay,
+        f.context(config.clone()).with_remaining(remaining.clone()),
+    );
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(f.committed(&replay, 0).await, Some(4));
+    assert_eq!(remaining.load(Ordering::Relaxed), 4);
+    running.abort();
+    // The next run, before its first report.
+    let remaining = Arc::new(AtomicU64::new(0));
+    let running = f.spawn(&replay, f.context(config).with_remaining(remaining.clone()));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(remaining.load(Ordering::Relaxed), 4);
+    f.sink.gate.set(true);
+    running.await.unwrap();
+    assert_eq!(remaining.load(Ordering::Relaxed), 0);
+}
+
 /// `result` failed at `offset` of `partition`; returns the reason, which has no row data.
 fn rejected_at(result: &ReplayResult, partition: u32, offset: u64) -> String {
     let ReplayEnd::Failed(ReplayFailure::Rejected {

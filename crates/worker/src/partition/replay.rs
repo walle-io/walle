@@ -106,6 +106,8 @@ pub(crate) struct Tally(Mutex<Committed>);
 struct Committed {
     counters: ReplayCounters,
     cursors: BTreeMap<u32, Offset>,
+    /// Where the run found the cursors, for the partitions that have not started yet.
+    found: BTreeMap<u32, Offset>,
 }
 
 impl Tally {
@@ -115,6 +117,23 @@ impl Tally {
 
     pub(crate) fn counters(&self) -> ReplayCounters {
         self.lock().counters
+    }
+
+    /// The committed offset of `partition` before its turn.
+    pub(crate) fn found(&self, partition: u32, cursor: Offset) {
+        self.lock().found.insert(partition, cursor);
+    }
+
+    /// The log entries of `ranges` that are not committed yet.
+    pub(crate) fn remaining(&self, ranges: &[ReplayRange]) -> u64 {
+        let committed = self.lock();
+        let left = ranges.iter().map(|range| {
+            let cursor = (committed.cursors.get(&range.partition))
+                .or(committed.found.get(&range.partition))
+                .unwrap_or(&range.from);
+            range.to.0.saturating_sub(cursor.0)
+        });
+        left.sum()
     }
 
     /// The last committed offset of each partition that was claimed.
