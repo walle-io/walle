@@ -594,6 +594,24 @@ pub(crate) async fn load_one_with(
     Ok(steps.remove(id))
 }
 
+/// The step of pipeline `id` for one replay of it, loaded as [`load_all`] loads the live one, but
+/// apart from it: a `process_pool` pipeline's has children of its own. `None` when it has no
+/// functions.
+pub(crate) async fn load_for_replay(
+    config: &Config,
+    registry: &dyn SchemaRegistry,
+    meter: &Meter,
+    id: &str,
+) -> Result<Option<Arc<dyn PythonStep>>, String> {
+    let env = Env {
+        venv: venv()?,
+        program: None,
+    };
+    let selected = |p: &PipelineConfig| p.id == id;
+    let mut steps = load_selected(config, registry, meter, env, &selected, PoolKind::Live).await?;
+    Ok(steps.remove(id))
+}
+
 /// Each pipeline's step, or why it did not load, by pipeline id.
 pub type Loads = BTreeMap<String, Result<Arc<dyn PythonStep>, String>>;
 

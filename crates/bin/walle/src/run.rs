@@ -43,7 +43,7 @@ use walle_source_postgres::{
     PostgresSourceConfig, RetentionBacklog, SlotStatsHandle, TakeoverPolicy,
 };
 use walle_telemetry::{
-    ClusterMetrics, LogMetrics, MeteredLog, SourceMetrics, Telemetry, WorkerMetrics,
+    ClusterMetrics, LogMetrics, MeteredLog, ReplayMetrics, SourceMetrics, Telemetry, WorkerMetrics,
 };
 use walle_transform::Transform;
 use walle_worker::chain::Chain;
@@ -59,6 +59,9 @@ use crate::heartbeat::ClusterProbe;
 use crate::janitor::{JanitorReport, JanitorSettings};
 use crate::reader_ha::{ReaderState, ReaderSupervisor, busy_limit, leased_emitter};
 use crate::registry::sink_registry;
+use crate::replay_runner::{
+    Leases, PipelineReplays, REPLAYS_SCOPE, ReplayRunner, ReplayWaker, target_items,
+};
 use crate::sampler::{self, SamplerContext, SlotSamplerContext, SlotTarget};
 use crate::system::{ControlsHandle, PoolRole, Purpose, SessionStores, SystemDb, lazy_pool};
 
@@ -508,9 +511,12 @@ async fn run_on(
     // and the workers of each pipeline read their source's. Each view is metered and wrapped by
     // the log layer.
     let mut logs: BTreeMap<String, Arc<dyn LogStore>> = BTreeMap::new();
+    // The same views unmetered: a replay's reads and commits are not live delivery's.
+    let mut replay_logs: BTreeMap<String, Arc<dyn LogStore>> = BTreeMap::new();
     for source in &config.sources {
         let id = SourceId(source.id.clone());
         let view = process_log.namespaces.open(&id).await?;
+        replay_logs.insert(source.id.clone(), Arc::clone(&view));
         let log: Arc<dyn LogStore> =
             Arc::new(MeteredLog::new(view, &source.id, log_metrics.clone()));
         let log = match &hooks.log_layer {
@@ -554,7 +560,7 @@ async fn run_on(
     } else {
         None
     };
-    // The janitor's, on the log's read pool.
+    // The janitor's and the replay runner's, on the log's read pool.
     let replays = system
         .replays(PoolRole::Worker)
         .await
@@ -614,7 +620,12 @@ async fn run_on(
     };
     let (janitor, janitor_report) = crate::janitor::spawn(
         process_log.retention,
-        JanitorSettings::from_config(config, Arc::clone(&instances), replays, sources),
+        JanitorSettings::from_config(
+            config,
+            Arc::clone(&instances),
+            Arc::clone(&replays),
+            sources,
+        ),
         crate::janitor::limits(config),
         block_tx,
         log_metrics.clone(),
@@ -792,6 +803,43 @@ async fn run_on(
         }
     }
 
+    // Best effort like the samplers: what happens to a replay never ends the process.
+    let replay_waker = ReplayWaker::default();
+    let replay_runner = (worker_schemas.as_ref())
+        .filter(|_| !config.pipelines.is_empty())
+        .map(|schemas| {
+            let pipelines = config.pipelines.iter().map(|p| p.id.clone());
+            let gate = |id: String| {
+                let gate = controls.as_ref().map(|c| c.gate(&id));
+                (id, gate.unwrap_or_else(PauseGate::never))
+            };
+            let deliver = PipelineReplays::new(
+                Arc::new(config.clone()),
+                replay_logs,
+                Arc::clone(schemas),
+                pipelines.clone().map(gate).collect(),
+            );
+            let leases = match &cluster {
+                None => Leases::Single { epoch },
+                Some(cluster) => Leases::Distributed {
+                    member: MemberId(instance.id),
+                    coordinator: cluster.handle.clone(),
+                },
+            };
+            let runner = ReplayRunner {
+                store: Arc::clone(&replays),
+                deliver: Arc::new(deliver),
+                leases,
+                pipelines: pipelines.clone().collect(),
+                max_running: config.log.replay.max_running,
+                drain: replay_drain(config),
+                metrics: ReplayMetrics::new(&meter, pipelines),
+                waker: replay_waker.clone(),
+                interpolated: Arc::clone(&config.interpolated),
+            };
+            crate::replay_runner::spawn(runner, stop.clone())
+        });
+
     let api_server = api
         .zip(api_state)
         .map(|(bound, state)| serve_api(config, bound, state, stop.clone()));
@@ -857,6 +905,9 @@ async fn run_on(
     }
     let result = supervise(tasks, stop.clone(), shutdown, &config.interpolated).await;
     stop.cancel();
+    if let Some(runner) = replay_runner {
+        let _ = runner.await;
+    }
     for task in background {
         let _ = task.await;
     }
@@ -1274,7 +1325,7 @@ pub(crate) fn enrich_slots(config: &Config) -> Vec<EnrichSlot> {
 
 /// One pipeline's view of the process's enricher: its enrichment names, scoped, and its error
 /// messages made safe to show before the worker sees them (they reach `last_error` and logs).
-struct PipelineEnricher {
+pub(crate) struct PipelineEnricher {
     /// Enrichment name to ([`scoped_name`], its index in the pipeline's `enrich`), built once so
     /// a lookup allocates nothing.
     names: HashMap<String, (String, usize)>,
@@ -1284,7 +1335,7 @@ struct PipelineEnricher {
 }
 
 impl PipelineEnricher {
-    fn of(pipeline: &PipelineConfig, inner: Arc<dyn Enricher>) -> Arc<dyn Enricher> {
+    pub fn of(pipeline: &PipelineConfig, inner: Arc<dyn Enricher>) -> Arc<dyn Enricher> {
         let names = pipeline
             .enrich
             .iter()
@@ -1694,8 +1745,16 @@ fn cluster_settings(config: &Config) -> ClusterSettings {
     }
 }
 
+/// How long the replays may take to end at a stop: seven tenths of `shutdown_timeout`, less than
+/// the coordinator's drain ([`cluster_settings`]), so that a replay that is then ended at once
+/// still hands its lease back itself.
+fn replay_drain(config: &Config) -> Duration {
+    config.shutdown_timeout.mul_f64(0.7)
+}
+
 /// The scopes this process takes part in: `readers` with its sources (when it runs readers and
-/// has any), and `workers:<pipeline>` with every partition per pipeline (when it runs workers).
+/// has any), and, when it runs workers, `workers:<pipeline>` with every partition per pipeline, and
+/// `replays` with what it can deliver replays to.
 /// Each membership carries the digest of the config it runs that scope with.
 fn cluster_scopes(config: &Config, run_readers: bool, run_workers: bool) -> Vec<ScopeSpec> {
     let mut scopes = Vec::new();
@@ -1716,6 +1775,14 @@ fn cluster_scopes(config: &Config, run_readers: bool, run_workers: bool) -> Vec<
                     pipeline: pipeline.id.clone(),
                 },
                 digest: crate::describe::pipeline_digest(config, pipeline),
+            });
+        }
+        if !config.pipelines.is_empty() {
+            scopes.push(ScopeSpec {
+                scope: REPLAYS_SCOPE.to_owned(),
+                items: target_items(config),
+                kind: ScopeKind::Replays,
+                digest: crate::describe::replays_digest(config),
             });
         }
     }
@@ -2060,7 +2127,7 @@ fn initial_snapshots(config: &Config, id: &str) -> Vec<InitialSnapshot> {
 }
 
 /// `pipeline`'s worker: its own consumer group, every partition, and only its source's changes.
-fn worker_config(
+pub(crate) fn worker_config(
     pipeline: &PipelineConfig,
     transform: Arc<Transform>,
     partitions: u32,
@@ -3324,7 +3391,12 @@ shutdown_timeout: 30s
         let config = distributed_config();
         let scopes = cluster_scopes(&config, true, true);
         let names: Vec<&str> = scopes.iter().map(|s| s.scope.as_str()).collect();
-        assert_eq!(names, ["readers", "workers:orders", "workers:audit"]);
+        assert_eq!(
+            names,
+            ["readers", "workers:orders", "workers:audit", "replays"]
+        );
+        assert_eq!(scopes[3].items, target_items(&config));
+        assert_eq!(scopes[3].kind, ScopeKind::Replays);
         assert_eq!(scopes[0].items, ["main", "other"]);
         assert_eq!(scopes[0].kind, ScopeKind::Readers);
         assert_eq!(scopes[1].items, ["0", "1", "2"]);
@@ -3344,7 +3416,10 @@ shutdown_timeout: 30s
                 .collect()
         };
         assert_eq!(names(true, false), ["readers"]);
-        assert_eq!(names(false, true), ["workers:orders", "workers:audit"]);
+        assert_eq!(
+            names(false, true),
+            ["workers:orders", "workers:audit", "replays"]
+        );
         assert!(names(false, false).is_empty());
     }
 

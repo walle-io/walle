@@ -243,10 +243,28 @@ Notes:
   `max`, never `sum`. The trim, vacuum, floor and forget counters count what each instance did,
   so those are summed.
 
+## Replay metrics
+
+Recorded by the processes with the `worker` role. The pipeline's other metrics
+(`walle.worker.*`, `walle.log.commit.duration`, `walle.transform.*` and the sinks' request metrics)
+count live delivery only. No metric names a single replay, because every replay has a new id.
+
+| Metric                           | Type, unit                                                                                                                                                                                             | Attributes                                                                                               |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| `walle.replay.changes`           | counter, `{change}` (changes a replay has delivered, filtered or skipped, counted once its cursor has passed them; `filtered` includes what the replay does not select)                                | `pipeline`, `target` (empty for the pipeline's own sink), `outcome` (`delivered`, `filtered`, `skipped`) |
+| `walle.replay.running`           | gauge, `{replay}` (replays this process runs now; 0 when none)                                                                                                                                         | `pipeline`                                                                                               |
+| `walle.replay.remaining.changes` | gauge, `{change}` (log entries between the cursors and the ends of those replays' ranges; it counts every entry, not only the selected changes, so with `tables` or `keys` far fewer may be delivered) | `pipeline`                                                                                               |
+| `walle.replay.finished`          | counter, `{replay}` (replays that ended while this process ran them; one cancelled or failed before it ever ran is not counted)                                                                        | `pipeline`, `state` (`completed`, `cancelled`, `failed`)                                                 |
+| `walle.replay.duration`          | histogram, `s` (from a replay's creation to its end, the time it waited included, for the replays `walle.replay.finished` counts)                                                                      | `pipeline`                                                                                               |
+
+Each instance reports the replays it runs, so all of these are summed across instances. What the
+replays hold in the log is in `walle.log.replay.held.*` above.
+
 ## Cluster metrics
 
 Only in `cluster.mode: distributed`; in single mode these series are never emitted. `scope` is
-`readers` or `workers:<pipeline>` (one scope per pipeline, plus `readers`).
+`readers`, `workers:<pipeline>` (one scope per pipeline) or `replays` (its members are the instances
+that can run replays, its leases the replays that run).
 
 | Metric                             | Type, unit                                                                                                                                            | Attributes                                                                       |
 | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |

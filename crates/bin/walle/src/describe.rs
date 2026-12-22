@@ -208,6 +208,24 @@ pub fn readers_digest(config: &Config) -> String {
     walle_api::catalog::digest(&json)
 }
 
+/// The digest a process publishes in its `replays` membership: the blake3 hex hash of what it can
+/// deliver replays to (each pipeline's sink and replay targets by kind and delivery) and of
+/// `log.replay`'s limits.
+pub fn replays_digest(config: &Config) -> String {
+    let mut sinks = Vec::new();
+    for pipeline in &config.pipelines {
+        let own = &pipeline.sink;
+        sinks.push((&pipeline.id, None, own.kind.clone(), own.delivery.as_str()));
+        for (name, targeted) in pipeline.replay_targets() {
+            let sink = targeted.sink;
+            sinks.push((&pipeline.id, Some(name), sink.kind, sink.delivery.as_str()));
+        }
+    }
+    let replay = &config.log.replay;
+    let json = serde_json::to_vec(&(sinks, replay.max_running, replay.parallelism));
+    walle_api::catalog::digest(&json.expect("a description encodes"))
+}
+
 /// The API's view of `config`: the offline description, each pipeline's compiled transform, and
 /// the digest of what offline `walle describe --json` prints.
 pub fn catalog(config: &Config) -> Result<Catalog, String> {
