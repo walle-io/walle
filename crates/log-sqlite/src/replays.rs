@@ -23,8 +23,8 @@ use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
 use walle_core::SourceId;
 use walle_core::log::{LogError, Offset, SHARED_NAMESPACE};
 use walle_core::replay::{
-    HOLD_MEMBER, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplaySpec,
-    ReplayState, ReplayStore, UndecodableKeys,
+    HOLD_MEMBER, NO_LIMIT, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId,
+    ReplaySpec, ReplayState, ReplayStore, UndecodableKeys,
 };
 
 use crate::db::SqliteDb;
@@ -375,12 +375,29 @@ impl ReplayStore for SqliteReplays {
         .collect()
     }
 
-    async fn claim_running(&self, id: &ReplayId, epoch: u64) -> Result<Replay, ReplayError> {
+    /// The write transaction serialises it with every other claim.
+    async fn claim_running(
+        &self,
+        id: &ReplayId,
+        epoch: u64,
+        max_running: u32,
+    ) -> Result<Replay, ReplayError> {
         let epoch_value = epoch_param(epoch)?;
         let mut tx = self.write().await?;
         let replay = existing(&mut tx, id).await?;
-        replay.check_open(Some(epoch))?;
-        replay.check_keys()?;
+        let running: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM replays WHERE pipeline = ?1 AND state = 'running' AND id <> ?2",
+        )
+        .bind(&replay.pipeline)
+        .bind(&id.0)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        replay.check_claim(
+            epoch,
+            u32::try_from(running).unwrap_or(NO_LIMIT),
+            max_running,
+        )?;
         let row = sqlx::query(concat!(
             "UPDATE replays SET state = 'running', epoch = ?2, updated_at = ?3 \
              WHERE id = ?1 RETURNING ",
@@ -451,6 +468,7 @@ impl ReplayStore for SqliteReplays {
         .await
         .map(|replay| replay.state)
     }
+
     /// Looks on the reader pool first, so the writer is taken only when there is something to
     /// delete; the write transaction decides again.
     async fn release_ended(&self) -> Result<Vec<String>, ReplayError> {

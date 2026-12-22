@@ -132,7 +132,9 @@
 //!   then deletes the group's `consumer_offsets`, `log_floors` and `log_orphans` rows, in a
 //!   forget's order. The limits lock is a forget's first lock too, so the two never delete one
 //!   group's rows at once, in two orders. Whoever holds the `replays` row otherwise (a runner's
-//!   claim or progress) takes nothing else. A commit or claim of the group holds one consumer row
+//!   claim or progress) takes nothing after it. A runner's claim takes its pipeline's replay start
+//!   lock (`REPLAY_START_LOCK_CLASS`) before the row, holding nothing while it waits for it, and
+//!   nobody else takes that lock. A commit or claim of the group holds one consumer row
 //!   and waits for nothing. An end waits for `log_starts` never, so it is in no cycle with
 //!   creations or trims.
 //! - *Releasing ended replays* (`release_ended`) is one statement that deletes the rows a late
@@ -316,6 +318,9 @@ pub(crate) const TRIM_LOCK_CLASS: i32 = 0x7774_726d; // "wtrm"
 /// First key of a consumer group's limits lock, `(LIMITS_LOCK_CLASS, hashtext(group))`: one floor
 /// raise (or forget) of a group at a time across processes.
 pub(crate) const LIMITS_LOCK_CLASS: i32 = 0x776c_696d; // "wlim"
+/// First key of a pipeline's replay start lock, `(REPLAY_START_LOCK_CLASS, hashtext(pipeline))`:
+/// the claims of its replays take turns, so they cannot start more than may run at once.
+pub(crate) const REPLAY_START_LOCK_CLASS: i32 = 0x7772_7374; // "wrst"
 /// The session-level advisory lock one process holds while it runs `VACUUM` on `log_batches`.
 /// Public (hidden) so tests can hold it.
 pub const VACUUM_LOCK_CLASS: i64 = 0x7761_6c6c_655f_7661; // "walle_va"

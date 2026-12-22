@@ -91,7 +91,8 @@ pub fn cluster_report(
                 .entry(pipeline)
                 .or_default()
                 .push(partition),
-            None => {}
+            // The replays' own records say who runs them.
+            Some(LeaseName::Replay { .. }) | None => {}
         }
     }
     for partitions in report.partitions.values_mut() {

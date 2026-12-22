@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use sqlx::Connection;
 use walle_core::log::{LogNamespaces, LogStore, Offset, WriterLease};
-use walle_core::replay::{ReplayError, ReplayId, ReplayRange, ReplaySpec, ReplayState, Selection};
+use walle_core::replay::{
+    NO_LIMIT, ReplayError, ReplayId, ReplayRange, ReplaySpec, ReplayState, Selection,
+};
 use walle_core::retention::{ForgetBy, LogRetention};
 use walle_core::{Change, SourceId};
 use walle_log_sql::testing::{seed_shared_range, trim_shared_unchecked};
@@ -65,6 +67,8 @@ conformance!(
     cancel_finished_replay_is_an_error,
     store_writes_are_epoch_fenced,
     finish_needs_a_failure_exactly_when_failed,
+    claims_respect_the_limit,
+    racing_claims_respect_the_limit,
     list_filters_by_pipeline_and_state,
     release_ended_deletes_late_rows_only,
     release_ended_races_create,
@@ -388,7 +392,10 @@ async fn ending_a_replay_races_forget_and_commit() {
             .create(&SourceId::from(SOURCE), spec(4, 0, 2), None)
             .await
             .unwrap();
-        f.store.claim_running(&replay.id, 1).await.unwrap();
+        f.store
+            .claim_running(&replay.id, 1, NO_LIMIT)
+            .await
+            .unwrap();
         let group = replay.group();
         let runner = walle_core::log::ConsumerLease {
             member: "r".into(),

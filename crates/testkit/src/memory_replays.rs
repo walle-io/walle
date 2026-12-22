@@ -6,8 +6,8 @@ use tokio::sync::Mutex;
 use walle_core::SourceId;
 use walle_core::log::ConsumerGroup;
 use walle_core::replay::{
-    Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplaySpec, ReplayState,
-    ReplayStore, UndecodableKeys, replay_group,
+    NO_LIMIT, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplaySpec,
+    ReplayState, ReplayStore, UndecodableKeys, replay_group,
 };
 
 use crate::MemoryLog;
@@ -129,11 +129,24 @@ impl ReplayStore for MemoryReplays {
             .collect())
     }
 
-    async fn claim_running(&self, id: &ReplayId, epoch: u64) -> Result<Replay, ReplayError> {
+    async fn claim_running(
+        &self,
+        id: &ReplayId,
+        epoch: u64,
+        max_running: u32,
+    ) -> Result<Replay, ReplayError> {
         let mut replays = self.replays.lock().await;
+        let pipeline = find(&mut replays, id)?.pipeline.clone();
+        let running = replays
+            .iter()
+            .filter(|r| r.pipeline == pipeline && r.state == ReplayState::Running && r.id != *id)
+            .count();
         let replay = find(&mut replays, id)?;
-        replay.check_open(Some(epoch))?;
-        replay.check_keys()?;
+        replay.check_claim(
+            epoch,
+            u32::try_from(running).unwrap_or(NO_LIMIT),
+            max_running,
+        )?;
         replay.state = ReplayState::Running;
         replay.epoch = epoch;
         replay.updated_at = now();
@@ -184,6 +197,7 @@ impl ReplayStore for MemoryReplays {
         .await
         .map(|replay| replay.state)
     }
+
     /// Holds the replays' lock, as `create` does while it adds a replay and its rows.
     async fn release_ended(&self) -> Result<Vec<String>, ReplayError> {
         let replays = self.replays.lock().await;

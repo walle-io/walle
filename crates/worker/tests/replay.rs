@@ -20,8 +20,8 @@ use walle_core::log::{
 };
 use walle_core::parking::{ParkedFilter, ParkingStore as _};
 use walle_core::replay::{
-    HOLD_MEMBER, Replay, ReplayCounters, ReplayFailure, ReplayId, ReplayRange, ReplaySpec,
-    ReplayState, ReplayStore as _, Selection, UndecodableKeys,
+    HOLD_MEMBER, NO_LIMIT, Replay, ReplayCounters, ReplayFailure, ReplayId, ReplayRange,
+    ReplaySpec, ReplayState, ReplayStore as _, Selection, UndecodableKeys,
 };
 use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
 use walle_core::sink::{BatchOutcome, Delivery, DeliveryGuarantee, Sink, SinkError};
@@ -1549,7 +1549,10 @@ async fn a_commit_after_a_cancel_recreates_nothing() {
         };
         let namespace = SourceId::from(MemoryLog::DEFAULT_NAMESPACE);
         let created = store.create(&namespace, spec, None).await.unwrap();
-        let replay = store.claim_running(&created.id, EPOCH).await.unwrap();
+        let replay = store
+            .claim_running(&created.id, EPOCH, NO_LIMIT)
+            .await
+            .unwrap();
         let running = f.spawn(&replay, f.context(config));
         // The second chunk waits for the rate.
         f.sink.until_calls(1).await;

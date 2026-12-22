@@ -91,6 +91,27 @@ impl PgLeases {
     }
 }
 
+impl PgLeases {
+    /// Deletes the leases of replays that have ended and that nobody holds: every renewal reads
+    /// every lease row, and there is a new one for each replay. Nothing is lost with a row: an
+    /// ended replay never runs again, and its epochs are in its record. A row somebody has locked
+    /// is left for the next call.
+    async fn forget_ended_replays(&self) -> Result<(), LeaseError> {
+        sqlx::query(
+            "DELETE FROM walle.leases WHERE name IN ( \
+                 SELECT l.name FROM walle.leases AS l \
+                 JOIN walle.replays AS r ON l.name = 'replay:' || r.id \
+                 WHERE r.state NOT IN ('pending', 'running') \
+                   AND (l.holder IS NULL OR l.expires_at < clock_timestamp()) \
+                 FOR UPDATE OF l SKIP LOCKED)",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(())
+    }
+}
+
 /// Every member and lease row of the system DB behind `pool`, read once and only read: the
 /// [`LeaseStore::list`] of a process that is not a member (`walle cluster status`, `walle check
 /// --connect`). Starts no listener, and its token is never newer than any change.
@@ -190,15 +211,18 @@ impl LeaseStore for PgLeases {
         ttl: Duration,
     ) -> Result<Option<Grant>, LeaseError> {
         // The floor is one scalar per fencing domain; the other parameters stay empty.
-        let (writers, group, partition): (Vec<String>, Option<String>, Option<i32>) =
-            match name.fencing_floor() {
-                FencingFloor::Writers(writers) => (writers, None, None),
-                FencingFloor::Consumer { group, partition } => (
-                    Vec::new(),
-                    Some(group),
-                    Some(i32::try_from(partition).map_err(backend)?),
-                ),
-            };
+        let (mut writers, mut group, mut partition, mut replay) = (Vec::new(), None, None, None);
+        match name.fencing_floor() {
+            FencingFloor::Writers(names) => writers = names,
+            FencingFloor::Consumer {
+                group: grp,
+                partition: p,
+            } => {
+                group = Some(grp);
+                partition = Some(i32::try_from(p).map_err(backend)?);
+            }
+            FencingFloor::Replay { id } => replay = Some(id),
+        }
         let epoch: Option<i64> = sqlx::query_scalar(
             "INSERT INTO walle.leases AS l (name, holder, epoch, acquired_at, expires_at) \
              SELECT $1, $2::uuid, \
@@ -207,7 +231,11 @@ impl LeaseStore for PgLeases {
                         coalesce((SELECT max(epoch) FROM walle.writer_epochs \
                                   WHERE writer = ANY($4)), 0) + 1, \
                         coalesce((SELECT epoch FROM walle.consumer_offsets \
-                                  WHERE grp = $5 AND partition = $6), 0) + 1), \
+                                  WHERE grp = $5 AND partition = $6), 0) + 1, \
+                        coalesce((SELECT greatest(r.epoch, \
+                                      (SELECT max(c.epoch) FROM walle.consumer_offsets AS c \
+                                       WHERE c.grp = r.pipeline || '~' || r.id)) \
+                                  FROM walle.replays AS r WHERE r.id = $7), 0) + 1), \
                     clock_timestamp(), \
                     clock_timestamp() + $3 * interval '1 microsecond' \
              ON CONFLICT (name) DO UPDATE SET \
@@ -224,6 +252,7 @@ impl LeaseStore for PgLeases {
         .bind(&writers)
         .bind(group)
         .bind(partition)
+        .bind(replay)
         .fetch_optional(&self.pool)
         .await
         .map_err(backend)?;
@@ -377,6 +406,9 @@ impl LeaseStore for PgLeases {
         .execute(&self.pool)
         .await
         .map_err(backend)?;
+        if matches!(name, LeaseName::Replay { .. }) {
+            self.forget_ended_replays().await?;
+        }
         Ok(())
     }
 

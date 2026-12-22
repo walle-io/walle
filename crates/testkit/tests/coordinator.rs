@@ -1137,3 +1137,107 @@ async fn acknowledging_a_lost_epoch_releases_its_row() {
     .await;
     assert!(lost_at.elapsed() < MARGIN, "{:?}", lost_at.elapsed());
 }
+
+const REPLAYS: &str = "replays";
+
+fn replays(items: &[&str]) -> ScopeSpec {
+    ScopeSpec {
+        scope: REPLAYS.into(),
+        items: items.iter().map(|s| (*s).to_string()).collect(),
+        kind: ScopeKind::Replays,
+        digest: "d".into(),
+    }
+}
+
+fn replay(id: &str) -> LeaseName {
+    LeaseName::Replay { id: id.into() }
+}
+
+/// A replay's lease is taken when its runner asks, by one member, and is renewed like any other
+/// until it is handed back; nothing takes it unasked.
+#[tokio::test(start_paused = true)]
+async fn a_replay_lease_is_taken_on_request_and_renewed() {
+    let store = store();
+    let a = Member::spawn(store.clone(), 0, replays(&["p"]), false);
+    let b = Member::spawn(store.clone(), 1, replays(&["p"]), false);
+    tokio::time::sleep(3 * RENEW).await;
+    assert!(a.held(REPLAYS).is_empty() && b.held(REPLAYS).is_empty());
+    // What each can run is there for the other to see.
+    let seen = a.handle.view().members;
+    let seen: Vec<_> = seen.iter().map(|m| (m.member, m.items.clone())).collect();
+    let items = vec!["p".to_owned()];
+    assert_eq!(seen, [(mid(0), items.clone()), (mid(1), items)]);
+
+    let name = replay("rp-1");
+    let (one, two) = tokio::join!(a.handle.acquire(&name), b.handle.acquire(&name));
+    assert_ne!(one.is_some(), two.is_some(), "one of them gets it");
+    let (a, b) = if one.is_some() { (a, b) } else { (b, a) };
+    let guard = one.or(two).unwrap();
+    assert!(guard.adopt());
+    tokio::time::sleep(3 * TTL).await;
+    assert!(guard.is_valid(), "renewed");
+    assert!(b.handle.acquire(&name).await.is_none());
+    assert!(a.handle.acquire(&name).await.is_none(), "held already");
+    a.handle.release(&name, guard.epoch());
+    wait_until(RENEW, || a.held(REPLAYS).is_empty()).await;
+    assert!(!guard.is_valid());
+    let next = b.handle.acquire(&name).await.expect("free");
+    assert!(next.epoch() > guard.epoch());
+}
+
+/// A relinquished replay is not taken again by the same member for a while; a dead member's is
+/// taken once it expired.
+#[tokio::test(start_paused = true)]
+async fn a_replay_lease_moves_on() {
+    let store = store();
+    let a = Member::spawn(store.clone(), 0, replays(&["p"]), false);
+    let b = Member::spawn(store.clone(), 1, replays(&["p"]), false);
+    let name = replay("rp-1");
+    let guard = a.handle.acquire(&name).await.expect("free");
+    assert!(guard.adopt());
+    a.handle.relinquish(&name, guard.epoch(), "fenced");
+    assert!(a.handle.acquire(&name).await.is_none(), "backs off");
+    let guard = b.handle.acquire(&name).await.expect("free for the other");
+    assert!(guard.adopt());
+    b.crash();
+    tokio::time::sleep(TTL / 2).await;
+    assert!(a.handle.acquire(&name).await.is_none(), "not expired");
+    tokio::time::sleep(TTL).await;
+    assert!(!guard.is_valid());
+    assert!(a.handle.acquire(&name).await.is_some());
+}
+
+/// A stop asks for the lease back and waits for its runner; then nothing is taken any more. What
+/// nobody waited for, or no task adopted, is handed back at once.
+#[tokio::test(start_paused = true)]
+async fn a_stop_waits_for_a_replay() {
+    let store = store();
+    let a = Member::spawn(store.clone(), 0, replays(&["p"]), false);
+    let (running, unwanted, idle) = (replay("rp-1"), replay("rp-2"), replay("rp-3"));
+    let guard = a.handle.acquire(&running).await.expect("free");
+    assert!(guard.adopt());
+    let _idle = a.handle.acquire(&idle).await.expect("free");
+    {
+        let acquire = a.handle.acquire(&unwanted);
+        tokio::pin!(acquire);
+        // Sent, and given up before the answer.
+        assert!(futures::poll!(&mut acquire).is_pending());
+    }
+    wait_until(RENEW, || a.held(REPLAYS).len() == 2).await;
+    a.stop.cancel();
+    guard.revoked().await;
+    let holder = async |name: &LeaseName| {
+        let leases = store.list().await.unwrap().leases;
+        let row = leases.into_iter().find(|l| l.name == name.as_key());
+        row.and_then(|l| l.holder)
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(holder(&running).await, Some(mid(0)));
+    assert_eq!(holder(&idle).await, None);
+    assert_eq!(holder(&unwanted).await, None);
+    assert!(a.handle.acquire(&unwanted).await.is_none());
+    assert!(!a.join.is_finished() && guard.is_valid());
+    a.handle.release(&running, guard.epoch());
+    wait_until(RENEW, || a.join.is_finished()).await;
+    assert_eq!(holder(&running).await, None);
+}

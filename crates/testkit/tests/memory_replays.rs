@@ -68,6 +68,16 @@ async fn store_writes_are_epoch_fenced() {
 }
 
 #[tokio::test]
+async fn claims_respect_the_limit() {
+    c::claims_respect_the_limit(make).await;
+}
+
+#[tokio::test]
+async fn racing_claims_respect_the_limit() {
+    c::racing_claims_respect_the_limit(make).await;
+}
+
+#[tokio::test]
 async fn finish_needs_a_failure_exactly_when_failed() {
     c::finish_needs_a_failure_exactly_when_failed(make).await;
 }

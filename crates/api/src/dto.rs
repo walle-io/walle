@@ -238,9 +238,9 @@ pub struct ClusterMember {
 /// One lease row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct ClusterLease {
-    /// `reader:<source>` or `partition:<pipeline>:<n>`.
+    /// `reader:<source>`, `partition:<pipeline>:<n>` or `replay:<replay id>`.
     pub name: String,
-    /// `reader` or `partition`.
+    /// `reader`, `partition` or `replay`.
     pub kind: String,
     #[schema(required = true)]
     pub source: Option<String>,

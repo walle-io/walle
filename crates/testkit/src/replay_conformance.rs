@@ -10,7 +10,7 @@ use walle_core::log::{
     ConsumerGroup, ConsumerLease, LogError, LogStore, Offset, SHARED_NAMESPACE, WriterLease,
 };
 use walle_core::replay::{
-    Forgotten, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplayRange,
+    Forgotten, NO_LIMIT, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplayRange,
     ReplaySpec, ReplayState, ReplayStore, Selection, UndecodableKeys, forget_pipeline,
     replay_group,
 };
@@ -500,7 +500,7 @@ pub async fn terminal_transition_stores_cursors_and_releases(
         let f = make(2).await;
         let replay = f.two_partitions().await;
         let (id, group) = (&replay.id, replay.group());
-        f.store.claim_running(id, 4).await.unwrap();
+        f.store.claim_running(id, 4, NO_LIMIT).await.unwrap();
         f.log.claim_existing(&group, &lease(4), 0).await.unwrap();
         for (p, at) in [(0, 3), (1, 2)] {
             f.log
@@ -576,14 +576,16 @@ pub async fn cancel_finished_replay_is_an_error(make: impl AsyncFn(u32) -> Repla
     let f = make(2).await;
     let replay = f.two_partitions().await;
     let id = &replay.id;
-    f.store.claim_running(id, 1).await.unwrap();
+    f.store.claim_running(id, 1, NO_LIMIT).await.unwrap();
     f.store
         .finish(id, 1, ReplayState::Completed, None)
         .await
         .unwrap();
     let finished = |e: ReplayError| matches!(e, ReplayError::Finished(ReplayState::Completed));
     assert!(finished(f.store.cancel(id).await.unwrap_err()));
-    assert!(finished(f.store.claim_running(id, 2).await.unwrap_err()));
+    assert!(finished(
+        f.store.claim_running(id, 2, NO_LIMIT).await.unwrap_err()
+    ));
     let delta = ReplayCounters::default();
     assert!(finished(f.store.progress(id, 2, delta).await.unwrap_err()));
     let again = f.store.finish(id, 2, ReplayState::Failed, None).await;
@@ -594,7 +596,9 @@ pub async fn cancel_finished_replay_is_an_error(make: impl AsyncFn(u32) -> Repla
         |e: ReplayError| matches!(&e, ReplayError::NotFound(id) if *id == ReplayId("rp-99".into()));
     assert!(f.store.get(&gone).await.unwrap().is_none());
     assert!(missing(f.store.cancel(&gone).await.unwrap_err()));
-    assert!(missing(f.store.claim_running(&gone, 1).await.unwrap_err()));
+    assert!(missing(
+        f.store.claim_running(&gone, 1, NO_LIMIT).await.unwrap_err()
+    ));
     assert!(missing(
         f.store.progress(&gone, 1, delta).await.unwrap_err()
     ));
@@ -631,11 +635,11 @@ pub async fn store_writes_are_epoch_fenced(make: impl AsyncFn(u32) -> ReplayFixt
             ..
         })
     ));
-    let claimed = f.store.claim_running(id, 3).await.unwrap();
+    let claimed = f.store.claim_running(id, 3, NO_LIMIT).await.unwrap();
     assert_eq!((claimed.state, claimed.epoch), (ReplayState::Running, 3));
     f.store.progress(id, 3, delta).await.unwrap();
     // A newer runner takes over; the older one is fenced from then on.
-    let taken = f.store.claim_running(id, 5).await.unwrap();
+    let taken = f.store.claim_running(id, 5, NO_LIMIT).await.unwrap();
     assert_eq!((taken.epoch, taken.counters), (5, delta));
     let fenced = |e: ReplayError| {
         matches!(
@@ -648,7 +652,9 @@ pub async fn store_writes_are_epoch_fenced(make: impl AsyncFn(u32) -> ReplayFixt
         )
     };
     let before = f.store.get(id).await.unwrap();
-    assert!(fenced(f.store.claim_running(id, 3).await.unwrap_err()));
+    assert!(fenced(
+        f.store.claim_running(id, 3, NO_LIMIT).await.unwrap_err()
+    ));
     assert!(fenced(f.store.progress(id, 3, delta).await.unwrap_err()));
     let done = f.store.finish(id, 3, ReplayState::Completed, None).await;
     assert!(fenced(done.unwrap_err()));
@@ -681,13 +687,90 @@ pub async fn store_writes_are_epoch_fenced(make: impl AsyncFn(u32) -> ReplayFixt
     );
 }
 
+/// Only so many replays of a pipeline start while others run; a Running one is taken over whatever
+/// runs, a refused one is left as it was, and other pipelines do not count.
+pub async fn claims_respect_the_limit(make: impl AsyncFn(u32) -> ReplayFixture) {
+    let f = make(1).await;
+    f.fill(0, 4).await;
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        ids.push(f.create(spec(&[(0, 0, 3)])).await.unwrap().id);
+    }
+    let other = ReplaySpec {
+        pipeline: "audit".into(),
+        ..spec(&[(0, 0, 3)])
+    };
+    let other = f.create(other).await.unwrap().id;
+    let at_limit = async |id: &ReplayId, max: u32| {
+        let before = f.store.get(id).await.unwrap();
+        let refused = f.store.claim_running(id, 9, max).await.unwrap_err();
+        assert!(
+            matches!(&refused, ReplayError::AtLimit { id: i, pipeline, .. }
+                if i == id && pipeline == PIPELINE),
+            "{refused:?}"
+        );
+        assert_eq!(f.store.get(id).await.unwrap(), before);
+    };
+    f.store.claim_running(&ids[0], 1, 1).await.unwrap();
+    at_limit(&ids[1], 1).await;
+    f.store.claim_running(&other, 1, 1).await.unwrap();
+    // Two may run: the second starts, the third does not.
+    f.store.claim_running(&ids[1], 1, 2).await.unwrap();
+    at_limit(&ids[2], 2).await;
+    // Both are taken over, also under a limit that was lowered meanwhile.
+    f.store.claim_running(&ids[0], 2, 1).await.unwrap();
+    f.store.claim_running(&ids[1], 2, 1).await.unwrap();
+    at_limit(&ids[2], 2).await;
+    // An end makes room.
+    let done = f
+        .store
+        .finish(&ids[0], 2, ReplayState::Completed, None)
+        .await;
+    done.unwrap();
+    at_limit(&ids[2], 1).await;
+    f.store.claim_running(&ids[2], 1, 2).await.unwrap();
+    f.store.claim_running(&ids[3], 1, NO_LIMIT).await.unwrap();
+}
+
+/// Runners that claim different replays of one pipeline at the same moment start no more than may
+/// run.
+pub async fn racing_claims_respect_the_limit(make: impl AsyncFn(u32) -> ReplayFixture) {
+    const REPLAYS: usize = 6;
+    let f = make(1).await;
+    f.fill(0, 4).await;
+    for _ in 0..10 {
+        let mut ids = Vec::new();
+        for _ in 0..REPLAYS {
+            ids.push(f.create(spec(&[(0, 0, 3)])).await.unwrap().id);
+        }
+        let mut claims = tokio::task::JoinSet::new();
+        for id in ids.clone() {
+            let store = Arc::clone(&f.store);
+            claims.spawn(async move { store.claim_running(&id, 1, 2).await });
+        }
+        let results = tokio::time::timeout(RACE, claims.join_all()).await;
+        let mut started = 0;
+        for result in results.expect("no claim waits for another for ever") {
+            match result {
+                Ok(_) => started += 1,
+                Err(ReplayError::AtLimit { running: 2, .. }) => {}
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+        assert_eq!(started, 2);
+        for id in &ids {
+            f.store.cancel(id).await.unwrap();
+        }
+    }
+}
+
 /// A runner's `finish` into Completed with a failure, or into Failed without one, is refused: the
 /// replay stays Running and keeps its hold.
 pub async fn finish_needs_a_failure_exactly_when_failed(make: impl AsyncFn(u32) -> ReplayFixture) {
     let f = make(2).await;
     let replay = f.two_partitions().await;
     let id = &replay.id;
-    let before = f.store.claim_running(id, 1).await.unwrap();
+    let before = f.store.claim_running(id, 1, NO_LIMIT).await.unwrap();
     let failure = ReplayFailure::Fatal("x".into());
     for (to, failure) in [
         (ReplayState::Completed, Some(failure.clone())),
@@ -746,10 +829,13 @@ pub async fn release_ended_deletes_late_rows_only(make: impl AsyncFn(u32) -> Rep
     f.helper(0, 0).await;
     let ended = f.two_partitions().await;
     let running = f.create(spec(&[(0, 1, 3)])).await.unwrap();
-    f.store.claim_running(&running.id, 2).await.unwrap();
+    f.store
+        .claim_running(&running.id, 2, NO_LIMIT)
+        .await
+        .unwrap();
     let pending = f.create(spec(&[(1, 2, 3)])).await.unwrap();
     assert_eq!(f.store.release_ended().await.unwrap(), [""; 0]);
-    f.store.claim_running(&ended.id, 4).await.unwrap();
+    f.store.claim_running(&ended.id, 4, NO_LIMIT).await.unwrap();
     f.store
         .finish(&ended.id, 4, ReplayState::Completed, None)
         .await
@@ -823,7 +909,10 @@ pub async fn forgetting_a_pipeline_fails_its_replays(make: impl AsyncFn(u32) -> 
     let mine = ConsumerGroup(PIPELINE.into());
     f.log.join(&mine, &lease(1), 0).await.unwrap();
     let running = f.two_partitions().await;
-    f.store.claim_running(&running.id, 1).await.unwrap();
+    f.store
+        .claim_running(&running.id, 1, NO_LIMIT)
+        .await
+        .unwrap();
     let pending = f.create(spec(&[(0, 1, 3)])).await.unwrap();
     let cancelled = f.create(spec(&[(0, 1, 3)])).await.unwrap();
     f.store.cancel(&cancelled.id).await.unwrap();
@@ -882,7 +971,10 @@ pub async fn undecodable_keys_do_not_hold_the_log(
         assert!(!format!("{listed:?}").contains("secret-key"));
         // Its hold is not a leftover: it is still open.
         assert_eq!(f.store.release_ended().await.unwrap(), [""; 0]);
-        f.store.claim_running(&bad.id, 1).await.unwrap_err();
+        f.store
+            .claim_running(&bad.id, 1, NO_LIMIT)
+            .await
+            .unwrap_err();
         let state = if fail {
             let failed = f.store.fail(&bad.id, failure.clone()).await.unwrap();
             assert_eq!(failed.failure, Some(failure.clone()));
@@ -910,7 +1002,10 @@ pub async fn undecodable_keys_are_not_quoted(
     corrupt(&replay.id, r#"["secret-key"]"#).await;
     let errors = [
         f.store.get(&replay.id).await.unwrap_err(),
-        f.store.claim_running(&replay.id, 1).await.unwrap_err(),
+        f.store
+            .claim_running(&replay.id, 1, NO_LIMIT)
+            .await
+            .unwrap_err(),
         f.store.list(None, &[]).await.unwrap()[0]
             .check_keys()
             .unwrap_err(),
@@ -941,7 +1036,7 @@ pub async fn list_filters_by_pipeline_and_state(make: impl AsyncFn(u32) -> Repla
         };
         ids.push(f.create(spec).await.unwrap().id);
     }
-    f.store.claim_running(&ids[1], 1).await.unwrap();
+    f.store.claim_running(&ids[1], 1, NO_LIMIT).await.unwrap();
     f.store.cancel(&ids[2]).await.unwrap();
     let list = async |pipeline: Option<&str>, states: &[ReplayState]| -> Vec<ReplayId> {
         let listed = f.store.list(pipeline, states).await.unwrap();
@@ -1009,6 +1104,8 @@ pub async fn run_all(make: impl AsyncFn(u32) -> ReplayFixture) {
     pending_replays_can_be_cancelled_or_failed(&make).await;
     cancel_finished_replay_is_an_error(&make).await;
     store_writes_are_epoch_fenced(&make).await;
+    claims_respect_the_limit(&make).await;
+    racing_claims_respect_the_limit(&make).await;
     finish_needs_a_failure_exactly_when_failed(&make).await;
     list_filters_by_pipeline_and_state(&make).await;
     release_ended_deletes_late_rows_only(&make).await;

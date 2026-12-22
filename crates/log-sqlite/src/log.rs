@@ -219,13 +219,14 @@ fn check_count(existing: i64, partitions: i64) -> Result<(), LogError> {
     }
 }
 
-/// The highest epoch recorded in `writer_epochs` and `consumer_offsets`, `0` when both are empty:
-/// the floor a `single` process's epoch must exceed (as `walle_log_sql::max_recorded_epoch`).
+/// The highest epoch recorded in `writer_epochs`, `consumer_offsets` and `replays`, `0` when all are
+/// empty: the floor a `single` process's epoch must exceed (as `walle_log_sql::max_recorded_epoch`).
 pub async fn max_recorded_epoch(db: &SqliteDb) -> Result<u64, LogError> {
     let max: i64 = sqlx::query_scalar(
         "SELECT max( \
              coalesce((SELECT max(epoch) FROM writer_epochs), 0), \
-             coalesce((SELECT max(epoch) FROM consumer_offsets), 0))",
+             coalesce((SELECT max(epoch) FROM consumer_offsets), 0), \
+             coalesce((SELECT max(epoch) FROM replays), 0))",
     )
     .fetch_one(db.reader())
     .await

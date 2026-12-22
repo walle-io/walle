@@ -522,6 +522,16 @@ async fn max_recorded_epoch_reads_writers_and_consumers() {
         .await
         .unwrap();
     assert_eq!(max_recorded_epoch(root.db()).await.unwrap(), 57);
+    // A runner that died between its claim of the replay and its first partition's.
+    sqlx::query(
+        "INSERT INTO replays (seq, id, pipeline, namespace, selection, ranges, tables, keys, state, \
+             epoch, created_at, updated_at) \
+         VALUES (1, 'rp-1-00000001', 'g', 'src', '\"offsets\"', '[]', '[]', '[]', 'running', 73, 0, 0)",
+    )
+    .execute(root.db().writer())
+    .await
+    .unwrap();
+    assert_eq!(max_recorded_epoch(root.db()).await.unwrap(), 73);
 }
 
 /// An append is durable in the file: drop every handle, reopen, and `end` and `read` are as they
@@ -1483,6 +1493,8 @@ conformance!(
     cancel_finished_replay_is_an_error,
     store_writes_are_epoch_fenced,
     finish_needs_a_failure_exactly_when_failed,
+    claims_respect_the_limit,
+    racing_claims_respect_the_limit,
     list_filters_by_pipeline_and_state,
     release_ended_deletes_late_rows_only,
     release_ended_races_create,

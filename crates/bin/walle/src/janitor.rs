@@ -2922,8 +2922,9 @@ mod tests {
             &self,
             id: &ReplayId,
             epoch: u64,
+            max_running: u32,
         ) -> Result<walle_core::replay::Replay, ReplayError> {
-            self.inner.claim_running(id, epoch).await
+            self.inner.claim_running(id, epoch, max_running).await
         }
 
         async fn progress(

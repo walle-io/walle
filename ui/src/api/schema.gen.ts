@@ -729,9 +729,9 @@ export interface components {
         };
         /** @description One lease row. */
         ClusterLease: {
-            /** @description `reader:<source>` or `partition:<pipeline>:<n>`. */
+            /** @description `reader:<source>`, `partition:<pipeline>:<n>` or `replay:<replay id>`. */
             name: string;
-            /** @description `reader` or `partition`. */
+            /** @description `reader`, `partition` or `replay`. */
             kind: string;
             source: string | null;
             pipeline: string | null;

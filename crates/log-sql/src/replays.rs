@@ -23,12 +23,14 @@ use sqlx::{Connection, PgConnection, Postgres, Row, Transaction};
 use walle_core::SourceId;
 use walle_core::log::{LogError, Offset, SHARED_NAMESPACE};
 use walle_core::replay::{
-    HOLD_MEMBER, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplaySpec,
-    ReplayState, ReplayStore, UndecodableKeys, replay_group,
+    HOLD_MEMBER, NO_LIMIT, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId,
+    ReplaySpec, ReplayState, ReplayStore, UndecodableKeys, replay_group,
 };
 
 use crate::namespace::stream_start;
-use crate::postgres::{BEGIN, LIMITS_LOCK_CLASS, epoch_param, migrate, offset, offset_param};
+use crate::postgres::{
+    BEGIN, LIMITS_LOCK_CLASS, REPLAY_START_LOCK_CLASS, epoch_param, migrate, offset, offset_param,
+};
 
 /// The `replays` columns `replay_row` decodes. `keys` is read and written as text: sqlx's `Json`
 /// binds as `jsonb`, which rewrites numbers (`1e16`), and a key matches by its number's text.
@@ -433,12 +435,40 @@ impl ReplayStore for PgReplays {
         .collect()
     }
 
-    async fn claim_running(&self, id: &ReplayId, epoch: u64) -> Result<Replay, ReplayError> {
+    /// The claims of one pipeline's replays take turns on its start lock, and the count is a
+    /// statement of its own after it, so it sees every claim that committed before this one.
+    async fn claim_running(
+        &self,
+        id: &ReplayId,
+        epoch: u64,
+        max_running: u32,
+    ) -> Result<Replay, ReplayError> {
         let epoch_value = epoch_param(epoch)?;
         let mut tx = self.begin().await?;
+        // A replay's pipeline never changes.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock($1, hashtext(pipeline)) FROM walle.replays WHERE id = $2",
+        )
+        .bind(REPLAY_START_LOCK_CLASS)
+        .bind(&id.0)
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
         let replay = locked(&mut tx, id).await?;
-        replay.check_open(Some(epoch))?;
-        replay.check_keys()?;
+        let running: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM walle.replays \
+             WHERE pipeline = $1 AND state = 'running' AND id <> $2",
+        )
+        .bind(&replay.pipeline)
+        .bind(&id.0)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        replay.check_claim(
+            epoch,
+            u32::try_from(running).unwrap_or(NO_LIMIT),
+            max_running,
+        )?;
         let row = sqlx::query(concat!(
             "UPDATE walle.replays SET state = 'running', epoch = $2, updated_at = $3 \
              WHERE id = $1 RETURNING ",
@@ -509,6 +539,7 @@ impl ReplayStore for PgReplays {
         .await
         .map(|replay| replay.state)
     }
+
     /// One statement, so one snapshot decides for every table, and it waits for no lock.
     async fn release_ended(&self) -> Result<Vec<String>, ReplayError> {
         sqlx::query_scalar(concat!(

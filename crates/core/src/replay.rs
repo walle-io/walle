@@ -431,6 +431,27 @@ impl Replay {
         }
     }
 
+    /// For a store, holding the replay's row and whatever serialises the claims of its pipeline's
+    /// replays, of which `running` others are Running: what
+    /// [`claim_running`](ReplayStore::claim_running) refuses.
+    pub fn check_claim(
+        &self,
+        epoch: u64,
+        running: u32,
+        max_running: u32,
+    ) -> Result<(), ReplayError> {
+        self.check_open(Some(epoch))?;
+        self.check_keys()?;
+        if self.state == ReplayState::Pending && running >= max_running {
+            return Err(ReplayError::AtLimit {
+                id: self.id.clone(),
+                pipeline: self.pipeline.clone(),
+                running,
+            });
+        }
+        Ok(())
+    }
+
     /// For a store, holding the replay's row: [`check_open`](Self::check_open), then
     /// [`ReplayError::InvalidTransition`] unless the replay is Running (what its runner may
     /// write progress to).
@@ -595,11 +616,22 @@ pub enum ReplayError {
         epoch: u64,
         current: u64,
     },
+    /// [`ReplayStore::claim_running`] of a Pending replay while as many of its pipeline's as may
+    /// run at once are Running. Nothing was changed.
+    #[error("replay {id} waits: {running} replay(s) of pipeline {pipeline} are running")]
+    AtLimit {
+        id: ReplayId,
+        pipeline: String,
+        running: u32,
+    },
     #[error(transparent)]
     Log(#[from] LogError),
     #[error("replay store: {0}")]
     Backend(Box<dyn std::error::Error + Send + Sync>),
 }
+
+/// [`ReplayStore::claim_running`] whatever else runs.
+pub const NO_LIMIT: u32 = u32::MAX;
 
 /// The durable record of replays (module docs), in the log's own database, so a replay and its
 /// hold on the log change together.
@@ -614,8 +646,8 @@ pub enum ReplayError {
 pub trait ReplayStore: Send + Sync {
     /// Create a Pending replay with the next number ([`ReplayId::generate`]) that reads `namespace`
     /// (the pipeline's source, which must have a log namespace) and hold its ranges, in one
-    /// transaction: a consumer row of its [`replay_group`] at each `from`, at epoch 0 by [`HOLD_MEMBER`],
-    /// recording the namespace as a join through its view does.
+    /// transaction: a consumer row of its [`replay_group`] at each `from`, at epoch 0 by
+    /// [`HOLD_MEMBER`], recording the namespace as a join through its view does.
     ///
     /// The ranges are checked by [`ReplaySpec::validate`] and [`ReplaySpec::place`] against the
     /// log starts, read under locks a trim conflicts with: a racing trim either moved a start
@@ -645,7 +677,16 @@ pub trait ReplayStore: Send + Sync {
     /// Pending → Running by a runner at `epoch`, which fences every older one; a Running replay
     /// stays Running (its new runner takes over). One whose stored keys do not decode is refused
     /// and left as it was: nobody can tell what it selects.
-    async fn claim_running(&self, id: &ReplayId, epoch: u64) -> Result<Replay, ReplayError>;
+    ///
+    /// A Pending replay is refused with [`ReplayError::AtLimit`] while `max_running` other replays
+    /// of its pipeline are Running ([`NO_LIMIT`]: never). Claims of one pipeline's replays are
+    /// serialised, so of any number that race, on any instances, no more than that start.
+    async fn claim_running(
+        &self,
+        id: &ReplayId,
+        epoch: u64,
+        max_running: u32,
+    ) -> Result<Replay, ReplayError>;
 
     /// Only while Running: add `delta` to the counters.
     async fn progress(

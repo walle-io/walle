@@ -20,7 +20,10 @@
 //!
 //! **Scope policy.** [`ScopeKind::Partitions`] rebalances to quotas: a held item targeted to
 //! another member is revoked. [`ScopeKind::Readers`] is sticky: a live holder is never asked to
-//! give a source back; only unheld sources are assigned.
+//! give a source back; only unheld sources are assigned. [`ScopeKind::Replays`] is not balanced:
+//! a replay exists only for a while, so its runner asks for its lease when it wants to run it
+//! ([`CoordinatorHandle::acquire`]). Everything else (renewal, guard, revoke at a stop, handback)
+//! is as for any lease.
 //!
 //! **Failures.** A renewal error leaves the guards running until their deadline (they fence
 //! themselves) and is retried after 100 ms, doubling up to `renew_interval`. A guard whose
@@ -46,7 +49,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -102,10 +105,13 @@ pub enum ScopeKind {
     /// Items are the partition numbers of `pipeline` as decimal strings (`partition:<pipeline>:<n>`
     /// leases); rebalanced to quotas (D5).
     Partitions { pipeline: String },
+    /// Leases of replays (`replay:<id>`), taken one by one on request. The scope's items are not
+    /// leases but what the member can run, for the others to see. At most one such scope.
+    Replays,
 }
 
 impl ScopeKind {
-    /// The lease of `item`; `None` for a partition item that is not a number.
+    /// The lease of `item`; `None` in a scope whose items are no leases, and for a partition item that is not a number.
     pub fn lease(&self, item: &str) -> Option<LeaseName> {
         match self {
             ScopeKind::Readers => Some(LeaseName::Reader {
@@ -117,6 +123,7 @@ impl ScopeKind {
                     partition,
                 })
             }
+            ScopeKind::Replays => None,
         }
     }
 }
@@ -200,6 +207,10 @@ enum Command {
         epoch: u64,
         reason: String,
     },
+    Acquire {
+        name: LeaseName,
+        reply: oneshot::Sender<Option<LeaseGuard>>,
+    },
 }
 
 type Guards = BTreeMap<String, LeaseGuard>;
@@ -246,6 +257,21 @@ impl CoordinatorHandle {
             Some(rx) => rx.clone(),
             None => watch::channel(Guards::new()).1,
         }
+    }
+
+    /// Take the lease of a replay now ([`ScopeKind::Replays`]): its guard, or `None` when another
+    /// member (or this one) holds it, when it was relinquished here a moment ago, when the store
+    /// cannot say, and once the coordinator stops. The caller [adopts](LeaseGuard::adopt) the
+    /// guard before it starts, and owes one [`release`](Self::release) or
+    /// [`relinquish`](Self::relinquish) for it, as for an assigned item.
+    pub async fn acquire(&self, name: &LeaseName) -> Option<LeaseGuard> {
+        let (reply, guard) = oneshot::channel();
+        let command = Command::Acquire {
+            name: name.clone(),
+            reply,
+        };
+        self.commands.send(command).ok()?;
+        guard.await.ok().flatten()
     }
 
     /// The item's task stopped at a boundary after a revoke: release the lease if still held at
@@ -695,6 +721,9 @@ impl Runner {
     }
 
     async fn balance(&mut self, index: usize, renewal: &Renewal) {
+        if self.scopes[index].spec.kind == ScopeKind::Replays {
+            return;
+        }
         let started = self.clock.now();
         let me = self.member;
         let scope = &self.scopes[index];
@@ -771,7 +800,7 @@ impl Runner {
                 .filter(|item| target.get(*item) == Some(&me))
                 .cloned()
                 .collect(),
-            ScopeKind::Readers => BTreeSet::new(),
+            ScopeKind::Readers | ScopeKind::Replays => BTreeSet::new(),
         };
         // The start of a rebalance: what is held already differs from the target.
         self.track_rebalance(index, &wanted_here, started);
@@ -780,53 +809,94 @@ impl Runner {
                 // Stopping: take nothing new (the stop hands everything back anyway).
                 break;
             }
-            let sent = self.clock.now();
-            match self
-                .store
-                .try_acquire(&me, &name, self.settings.lease_ttl)
-                .await
-            {
-                Ok(Some(grant)) => {
-                    let deadline = sent + self.settings.guard_span();
-                    if self.clock.now() >= deadline || self.stop.is_cancelled() {
-                        // Granted too late to act on, or after the stop: hand it back instead of
-                        // publishing it.
-                        if let Err(e) = self.store.release(&me, &grant.name, grant.epoch).await {
-                            self.record_error(&e);
-                        }
-                        continue;
-                    }
-                    let (control, guard) = LeaseGuard::issue(
-                        grant.name.clone(),
-                        grant.epoch,
-                        deadline,
-                        self.clock.clone(),
-                    );
-                    let event = if expired {
-                        LeaseEvent::ExpiredTaken
-                    } else {
-                        LeaseEvent::Acquired
-                    };
-                    self.observer
-                        .lease_event(&scope_name, event, &grant.name, grant.epoch);
-                    let scope = &mut self.scopes[index];
-                    scope.pending.remove(&item);
-                    scope.held.insert(
-                        item,
-                        Held {
-                            name: grant.name,
-                            epoch: grant.epoch,
-                            control,
-                            guard,
-                            since: sent,
-                        },
-                    );
-                }
-                Ok(None) => {}
-                Err(e) => self.record_error(&e),
-            }
+            self.take(index, item, name, expired).await;
         }
         self.track_rebalance(index, &wanted_here, started);
+    }
+
+    /// Acquires the lease `name` of `item` in scope `index`, if it is free or expired (`expired`:
+    /// it is known to name a holder still, which is reported). Returns the guard now held.
+    async fn take(
+        &mut self,
+        index: usize,
+        item: String,
+        name: LeaseName,
+        expired: bool,
+    ) -> Option<LeaseGuard> {
+        let me = self.member;
+        let sent = self.clock.now();
+        let acquired = self
+            .store
+            .try_acquire(&me, &name, self.settings.lease_ttl)
+            .await;
+        let grant = match acquired {
+            Ok(grant) => grant?,
+            Err(e) => {
+                self.record_error(&e);
+                return None;
+            }
+        };
+        let deadline = sent + self.settings.guard_span();
+        if self.clock.now() >= deadline || self.stop.is_cancelled() {
+            // Granted too late to act on, or after the stop: hand it back instead of publishing
+            // it.
+            if let Err(e) = self.store.release(&me, &grant.name, grant.epoch).await {
+                self.record_error(&e);
+            }
+            return None;
+        }
+        let (control, guard) = LeaseGuard::issue(
+            grant.name.clone(),
+            grant.epoch,
+            deadline,
+            self.clock.clone(),
+        );
+        let event = if expired {
+            LeaseEvent::ExpiredTaken
+        } else {
+            LeaseEvent::Acquired
+        };
+        let scope = &mut self.scopes[index];
+        self.observer
+            .lease_event(&scope.spec.scope, event, &grant.name, grant.epoch);
+        scope.pending.remove(&item);
+        scope.held.insert(
+            item,
+            Held {
+                name: grant.name,
+                epoch: grant.epoch,
+                control,
+                guard: guard.clone(),
+                since: sent,
+            },
+        );
+        Some(guard)
+    }
+
+    /// [`CoordinatorHandle::acquire`]: nothing during a stop, nor what is held, waits for its
+    /// task's stop or was relinquished a moment ago.
+    async fn acquire_on_demand(&mut self, name: LeaseName) -> Option<LeaseGuard> {
+        let LeaseName::Replay { id: item } = &name else {
+            return None;
+        };
+        if self.stop.is_cancelled() {
+            return None;
+        }
+        let index = (self.scopes.iter()).position(|s| s.spec.kind == ScopeKind::Replays)?;
+        let scope = &self.scopes[index];
+        let now = self.clock.now();
+        if scope.held.contains_key(item)
+            || scope.backoff.get(item).is_some_and(|b| now < b.until)
+            || scope.pending.get(item).is_some_and(|p| now < p.until)
+        {
+            return None;
+        }
+        let key = name.as_key();
+        let expired =
+            (self.view.borrow().leases.iter()).any(|row| row.name == key && row.holder.is_some());
+        let item = item.clone();
+        self.items.insert(name.clone(), (index, item.clone()));
+        self.take(index, item, name, expired).await
     }
 
     /// Times a partition scope's rebalance: from the first round where the items held differ
@@ -873,6 +943,27 @@ impl Runner {
                     self.record_error(&e);
                 }
                 self.lease_event(&name, LeaseEvent::Released, epoch);
+                if matches!(name, LeaseName::Replay { .. }) {
+                    // Known only from its acquisition; there is a new name for every replay.
+                    if let Some((index, item)) = self.items.remove(&name) {
+                        self.scopes[index].backoff.remove(&item);
+                    }
+                }
+            }
+            Command::Acquire { name, reply } => {
+                let guard = self.acquire_on_demand(name.clone()).await;
+                let taken = guard.as_ref().map(LeaseGuard::epoch);
+                // Nobody waits for it any more: nobody would hand it back either.
+                if reply.send(guard).is_err()
+                    && let Some(epoch) = taken
+                    && let Some(held) = self.take_held(&name, epoch)
+                {
+                    held.control.mark_lost();
+                    if let Err(e) = self.store.release(&self.member, &name, epoch).await {
+                        self.record_error(&e);
+                    }
+                    self.lease_event(&name, LeaseEvent::Released, epoch);
+                }
             }
             Command::Relinquish {
                 name,

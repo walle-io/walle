@@ -261,7 +261,10 @@ pub async fn grant_epoch_exceeds_fencing_floor<R: LeaseHarness>(make: impl Async
     let store = make().await;
     let (a, b) = (member(1), member(2));
     let floor = 1_000_000_000_000_000;
-    for name in [partition("orders", 0), reader("main")] {
+    let replay = LeaseName::Replay {
+        id: "rp-7-4f2a9c1e".into(),
+    };
+    for name in [partition("orders", 0), reader("main"), replay] {
         store.set_floor(&name, floor).await;
         let first = grant(&store, &a, &name).await;
         assert_eq!(first, floor + 1, "{name:?}");

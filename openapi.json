@@ -3480,11 +3480,11 @@
         "properties": {
           "name": {
             "type": "string",
-            "description": "`reader:<source>` or `partition:<pipeline>:<n>`."
+            "description": "`reader:<source>`, `partition:<pipeline>:<n>` or `replay:<replay id>`."
           },
           "kind": {
             "type": "string",
-            "description": "`reader` or `partition`."
+            "description": "`reader`, `partition` or `replay`."
           },
           "source": {
             "type": [

@@ -482,7 +482,10 @@ async fn a_replay_of_a_restored_log_does_not_meet_an_earlier_one() {
     let before = Eos::new(&keys).await;
     let store = MemoryReplays::new(before.f.log.clone());
     let created = store.create(&namespace, spec.clone(), None).await.unwrap();
-    let old = store.claim_running(&created.id, EPOCH).await.unwrap();
+    let old = store
+        .claim_running(&created.id, EPOCH, NO_LIMIT)
+        .await
+        .unwrap();
     let result = before.run(&old, config()).await;
     assert_eq!(result.end, ReplayEnd::Completed);
 
@@ -491,7 +494,10 @@ async fn a_replay_of_a_restored_log_does_not_meet_an_earlier_one() {
     restored.broker = before.broker.clone();
     let store = MemoryReplays::new(restored.f.log.clone());
     let created = store.create(&namespace, spec, None).await.unwrap();
-    let new = store.claim_running(&created.id, EPOCH).await.unwrap();
+    let new = store
+        .claim_running(&created.id, EPOCH, NO_LIMIT)
+        .await
+        .unwrap();
     let number = |id: &ReplayId| id.0.split('-').nth(1).map(str::to_owned);
     assert_eq!(number(&new.id), number(&old.id));
     let result = restored.run(&new, config()).await;

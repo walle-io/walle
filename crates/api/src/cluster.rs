@@ -86,6 +86,7 @@ pub fn body(mode: &str, view: &ClusterView, listing: &InstanceListing) -> Cluste
                     pipeline,
                     partition,
                 } => ("partition", None, Some(pipeline), Some(partition)),
+                LeaseName::Replay { .. } => ("replay", None, None, None),
             };
             Some(ClusterLease {
                 name: row.name.clone(),

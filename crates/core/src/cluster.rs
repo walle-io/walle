@@ -1,7 +1,7 @@
 //! Epoch-fenced leases and membership in the system DB (distributed mode, D3 and D4).
 //!
 //! A [`LeaseStore`] grants named leases (one reader per source, one holder per pipeline
-//! partition) with a TTL, and keeps the member registry the coordinator balances from.
+//! partition, one runner per replay) with a TTL, and keeps the member registry the coordinator balances from.
 //!
 //! **Time.** Every timestamp in a value type is `i64` unix microseconds on the store's clock (for
 //! Postgres the system DB's `clock_timestamp()`); callers never compare it with their own clock.
@@ -79,6 +79,8 @@ pub enum LeaseName {
     Reader { source: String },
     /// The holder of one partition of a pipeline's consumer group.
     Partition { pipeline: String, partition: u32 },
+    /// The runner of one replay.
+    Replay { id: String },
 }
 
 /// The fencing state that bounds the epochs of a lease.
@@ -89,11 +91,14 @@ pub enum FencingFloor {
     /// The epoch recorded for the consumer group and partition in `consumer_offsets`. A pipeline's
     /// consumer group is named by the pipeline id.
     Consumer { group: String, partition: u32 },
+    /// The highest epoch recorded for a replay: in its `replays` row, by its runner's claim and
+    /// progress, and in the `consumer_offsets` rows of its group, by its partitions.
+    Replay { id: String },
 }
 
 impl LeaseName {
-    /// The stable key stored in the lease table: `reader:<source>` or
-    /// `partition:<pipeline>:<partition>`.
+    /// The stable key stored in the lease table: `reader:<source>`,
+    /// `partition:<pipeline>:<partition>` or `replay:<id>`.
     pub fn as_key(&self) -> String {
         match self {
             LeaseName::Reader { source } => format!("reader:{source}"),
@@ -101,16 +106,20 @@ impl LeaseName {
                 pipeline,
                 partition,
             } => format!("partition:{pipeline}:{partition}"),
+            LeaseName::Replay { id } => format!("replay:{id}"),
         }
     }
 
     /// The lease a stored key names: the inverse of [`as_key`](Self::as_key). `None` for a key
-    /// of neither form or a partition that is not a number.
+    /// of no such form or a partition that is not a number.
     pub fn from_key(key: &str) -> Option<LeaseName> {
         if let Some(source) = key.strip_prefix("reader:") {
             return Some(LeaseName::Reader {
                 source: source.to_owned(),
             });
+        }
+        if let Some(id) = key.strip_prefix("replay:") {
+            return Some(LeaseName::Replay { id: id.to_owned() });
         }
         let (pipeline, partition) = key.strip_prefix("partition:")?.rsplit_once(':')?;
         Some(LeaseName::Partition {
@@ -133,6 +142,7 @@ impl LeaseName {
                 group: pipeline.clone(),
                 partition: *partition,
             },
+            LeaseName::Replay { id } => FencingFloor::Replay { id: id.clone() },
         }
     }
 }
@@ -356,6 +366,9 @@ mod tests {
                 pipeline: "a:b".into(),
                 partition: 3,
             },
+            LeaseName::Replay {
+                id: "rp-7-4f2a9c1e".into(),
+            },
         ] {
             assert_eq!(LeaseName::from_key(&name.as_key()), Some(name));
         }
@@ -385,6 +398,12 @@ mod tests {
                 group: "orders".into(),
                 partition: 3
             }
+        );
+        let replay = LeaseName::Replay { id: "rp-7".into() };
+        assert_eq!(replay.as_key(), "replay:rp-7");
+        assert_eq!(
+            replay.fencing_floor(),
+            FencingFloor::Replay { id: "rp-7".into() }
         );
     }
 }
