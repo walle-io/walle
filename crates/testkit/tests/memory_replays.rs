@@ -73,6 +73,43 @@ async fn list_filters_by_pipeline_and_state() {
 }
 
 #[tokio::test]
+async fn release_ended_deletes_late_rows_only() {
+    c::release_ended_deletes_late_rows_only(make).await;
+}
+
+#[tokio::test]
+async fn release_ended_races_create() {
+    c::release_ended_races_create(make).await;
+}
+
+#[tokio::test]
+async fn forgetting_a_pipeline_fails_its_replays() {
+    c::forgetting_a_pipeline_fails_its_replays(make).await;
+}
+
+#[tokio::test]
+async fn ending_removes_floors_and_orphan_records() {
+    let log = Arc::new(MemoryLog::new(2));
+    let f = fixture(Arc::clone(&log)).await;
+    c::ending_removes_floors_and_orphan_records(&f, async |group, p, at| {
+        log.test_set_floor(&group.0, p, at).await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn undecodable_keys_do_not_hold_the_log() {
+    let log = Arc::new(MemoryLog::new(2));
+    let store = Arc::new(MemoryReplays::new(Arc::clone(&log)));
+    let f = ReplayFixture {
+        store: Arc::clone(&store) as _,
+        ..fixture(log).await
+    };
+    let corrupt = async |id: &_, _| store.test_corrupt_keys(id).await;
+    c::undecodable_keys_do_not_hold_the_log(&f, corrupt).await;
+}
+
+#[tokio::test]
 async fn create_spans_the_shared_end() {
     c::create_spans_the_shared_end(
         async |partitions, entries: Vec<(u32, Change)>| {

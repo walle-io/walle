@@ -391,7 +391,7 @@ pub struct LogStatus {
     /// Consumer groups whose pipeline no running instance has.
     pub orphans: Vec<OrphanView>,
     /// Every consumer group in the log with its backlog, by group id, whether or not its
-    /// pipeline is configured anywhere.
+    /// pipeline is configured anywhere. A replay's group has `replay` set.
     pub groups: Vec<GroupBacklogView>,
     pub retention: RetentionView,
 }
@@ -410,7 +410,27 @@ pub struct GroupBacklogView {
     /// Whether a running instance's config has this pipeline (for `walle log status`, the
     /// local config counts too). An unconfigured group holds retention until it is forgotten
     /// (after `log.orphan_grace`, or by `walle log forget-group`), and never blocks a reader.
+    /// For a replay's group: whether one has the pipeline it replays.
     pub configured: bool,
+    /// Set when this is not a pipeline's group but a replay's: it holds the log until the replay
+    /// ends, has no backlog limits, never blocks a reader and is never orphaned.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay: Option<ReplayGroupView>,
+}
+
+/// The replay a consumer group belongs to, and what it alone holds in the log: changes every
+/// pipeline is past and that are older than `log.retention.keep`. Above
+/// `log.replay.max_backlog` the replay fails.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplayGroupView {
+    /// The replay's id.
+    pub id: String,
+    /// The pipeline it replays to.
+    pub pipeline: String,
+    /// Entries only it holds; those that other replays hold too count.
+    pub held_entries: u64,
+    /// Payload bytes of those entries.
+    pub held_bytes: u64,
 }
 
 /// One namespace of the log: the source's own partitions, or the shared range.

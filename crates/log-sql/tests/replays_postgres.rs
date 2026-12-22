@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use sqlx::Connection;
 use walle_core::log::{LogNamespaces, LogStore, Offset, WriterLease};
-use walle_core::replay::{ReplayError, ReplayRange, ReplaySpec, ReplayState, Selection};
+use walle_core::replay::{ReplayError, ReplayId, ReplayRange, ReplaySpec, ReplayState, Selection};
 use walle_core::retention::{ForgetBy, LogRetention};
 use walle_core::{Change, SourceId};
 use walle_log_sql::testing::{seed_shared_range, trim_shared_unchecked};
@@ -65,6 +65,9 @@ conformance!(
     store_writes_are_epoch_fenced,
     finish_needs_a_failure_exactly_when_failed,
     list_filters_by_pipeline_and_state,
+    release_ended_deletes_late_rows_only,
+    release_ended_races_create,
+    forgetting_a_pipeline_fails_its_replays,
 );
 
 #[tokio::test]
@@ -206,16 +209,101 @@ async fn a_trim_waits_for_a_create_in_flight() {
 async fn undecodable_keys_are_not_quoted() {
     let pg = PgContainer::start().await;
     let (f, log) = fixture(&fresh_url(&pg).await, 2).await;
-    c::undecodable_keys_are_not_quoted(&f, async |id, json| {
-        // Whatever the column's JSON type is.
-        sqlx::query("UPDATE walle.replays SET keys = $2::json WHERE id = $1")
-            .bind(&id.0)
-            .bind(json)
-            .execute(log.read_pool())
-            .await
-            .unwrap();
+    let corrupt = async |id: &ReplayId, json| corrupt_keys(&log, id, json).await;
+    c::undecodable_keys_are_not_quoted(&f, corrupt).await;
+}
+
+async fn corrupt_keys(log: &PgLog, id: &ReplayId, json: &str) {
+    // Whatever the column's JSON type is.
+    sqlx::query("UPDATE walle.replays SET keys = $2::json WHERE id = $1")
+        .bind(&id.0)
+        .bind(json)
+        .execute(log.read_pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn undecodable_keys_do_not_hold_the_log() {
+    let pg = PgContainer::start().await;
+    let (f, log) = fixture(&fresh_url(&pg).await, 2).await;
+    let corrupt = async |id: &ReplayId, json| corrupt_keys(&log, id, json).await;
+    c::undecodable_keys_do_not_hold_the_log(&f, corrupt).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn ending_removes_floors_and_orphan_records() {
+    let pg = PgContainer::start().await;
+    let (f, log) = fixture(&fresh_url(&pg).await, 2).await;
+    c::ending_removes_floors_and_orphan_records(&f, async |group, p, at| {
+        sqlx::query(
+            "INSERT INTO walle.log_floors (grp, partition, floor_offset, reason) \
+             VALUES ($1, $2, $3, 'max_bytes')",
+        )
+        .bind(&group.0)
+        .bind(p as i32)
+        .bind(at.0 as i64)
+        .execute(log.read_pool())
+        .await
+        .unwrap();
     })
     .await;
+}
+
+/// A replay whose creation has not committed: `release_ended` neither waits for it nor sees its
+/// rows, and once it commits the replay is there with them. Rows of an ended replay that another
+/// transaction has locked are left for the next call, not waited for.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn release_ended_waits_for_nobody() {
+    let pg = PgContainer::start().await;
+    let (f, log) = fixture(&fresh_url(&pg).await, 1).await;
+    fill(&*f.log, 0, 2).await;
+    let source = SourceId::from(SOURCE);
+    // What `create` writes, not committed: a copy of a real replay's rows under a new id.
+    let model = f.store.create(&source, spec(1, 0, 2), None).await.unwrap();
+    let mut creating = log.read_pool().begin().await.unwrap();
+    for copy in [
+        "INSERT INTO walle.replays (seq, id, pipeline, namespace, selection, ranges, state, \
+             created_at, updated_at) \
+         SELECT 50, 'rp-50', pipeline, namespace, selection, ranges, state, created_at, \
+             updated_at FROM walle.replays",
+        "INSERT INTO walle.consumer_offsets (grp, partition, next_offset, epoch, member, \
+             namespace) \
+         SELECT 'p~rp-50', partition, next_offset, epoch, member, namespace \
+         FROM walle.consumer_offsets",
+    ] {
+        sqlx::query(copy).execute(&mut *creating).await.unwrap();
+    }
+    f.store.cancel(&model.id).await.unwrap();
+    let late = walle_core::log::ConsumerLease {
+        member: "old".into(),
+        epoch: 1,
+    };
+    let ended = model.group();
+    f.log.commit(&ended, &late, 0, Offset(1)).await.unwrap();
+    let mut holding = log.read_pool().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM walle.consumer_offsets WHERE grp = $1 FOR UPDATE")
+        .bind(&ended.0)
+        .execute(&mut *holding)
+        .await
+        .unwrap();
+    let release = async || {
+        tokio::time::timeout(Duration::from_secs(20), f.store.release_ended())
+            .await
+            .expect("it waits for a lock")
+            .unwrap()
+    };
+    assert_eq!(release().await, [""; 0]);
+    holding.rollback().await.unwrap();
+    assert_eq!(release().await, [ended.0]);
+    creating.commit().await.unwrap();
+    assert_eq!(release().await, [""; 0]);
+    let groups = log.usage().await.unwrap().groups;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].group, "p~rp-50");
 }
 
 /// A `create` that meets a trim in flight (its `log_starts` row moved, not committed) waits for

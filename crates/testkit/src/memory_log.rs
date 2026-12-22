@@ -16,7 +16,7 @@ use walle_core::parking::OwnerFence;
 use walle_core::replay::{ReplayError, ReplayRange, ReplaySpec};
 use walle_core::retention::{
     BatchSpan, Discard, DiscardKind, FORGET_GROUP_ACTION, FloorRaise, ForgetBy, GroupUsage,
-    LogRetention, LogUsage, PartitionUsage, Trimmed, UnconsumedBound,
+    LogRetention, LogUsage, PartitionUsage, ReplayHold, Trimmed, UnconsumedBound, is_replay_group,
 };
 use walle_core::{Change, Position, SourceId};
 
@@ -33,6 +33,9 @@ use walle_core::{Change, Position, SourceId};
 /// covers every namespace and the shared range as `PgLog`'s does (decision N6): usage lists
 /// physical partitions, trims take one ([`MemoryLog::default_physical`] maps the default
 /// namespace's logical partitions).
+///
+/// A clone is the same log.
+#[derive(Clone)]
 pub struct MemoryLog {
     inner: Arc<Inner>,
 }
@@ -396,6 +399,18 @@ impl MemoryLog {
             .insert((ConsumerGroup(group.to_owned()), partition), None);
     }
 
+    /// Test hook: give `group` a floor whatever kind of group it is, as only another version of
+    /// walle would give a replay's.
+    pub async fn test_set_floor(&self, group: &str, partition: u32, offset: Offset) {
+        self.inner.state.lock().await.floors.insert(
+            (ConsumerGroup(group.to_owned()), partition),
+            Floor {
+                offset,
+                reason: walle_core::retention::LimitKind::Bytes,
+            },
+        );
+    }
+
     /// The audit rows `forget_group` wrote, oldest first.
     pub async fn audit_rows(&self) -> Vec<AuditEvent> {
         self.inner.state.lock().await.audit.clone()
@@ -446,8 +461,18 @@ impl MemoryLog {
         Ok(ranges)
     }
 
-    /// Delete `group`'s consumer rows, returning what they had committed: what a replay's end
-    /// does to the log.
+    /// The replay groups with a consumer row.
+    pub(crate) async fn replay_groups(&self) -> BTreeSet<String> {
+        let state = self.inner.state.lock().await;
+        let groups = state.commits.keys().map(|(group, _)| &group.0);
+        groups
+            .filter(|group| is_replay_group(group).is_some())
+            .cloned()
+            .collect()
+    }
+
+    /// Delete `group`'s consumer rows, floors and orphan record, returning what the rows had
+    /// committed: what a replay's end does to the log.
     pub(crate) async fn release(&self, group: &ConsumerGroup) -> Vec<(u32, Offset)> {
         let mut state = self.inner.state.lock().await;
         let committed = state
@@ -459,6 +484,8 @@ impl MemoryLog {
         state.commits.retain(|(g, _), _| g != group);
         state.consumer_namespaces.retain(|(g, _), _| g != group);
         state.consumer_epochs.retain(|(g, _), _| g != group);
+        state.floors.retain(|(g, _), _| g != group);
+        state.orphans.remove(&group.0);
         committed
     }
 
@@ -1194,6 +1221,57 @@ impl LogRetention for MemoryLog {
         })
     }
 
+    async fn replay_holds(&self, keep: Duration) -> Result<Vec<ReplayHold>, LogError> {
+        let state = self.inner.state.lock().await;
+        let cutoff = now().saturating_sub(i64::try_from(keep.as_micros()).unwrap_or(i64::MAX));
+        // What the pipelines' groups that read a segment still need, as a trim reads it.
+        let needed = |partition: u32, namespace: Option<&str>| {
+            state
+                .commits
+                .iter()
+                .filter(|(key, _)| {
+                    let reads = state.row_namespace(key);
+                    key.1 == partition
+                        && is_replay_group(&key.0.0).is_none()
+                        && namespace.is_none_or(|ns| reads.is_none_or(|id| id == ns))
+                })
+                .map(|((group, _), committed)| state.needs(group, partition, *committed).0)
+                .min()
+        };
+        let mut holds = Vec::new();
+        for (key, cursor) in &state.commits {
+            let (Some(_), Some(namespace)) = (is_replay_group(&key.0.0), state.row_namespace(key))
+            else {
+                continue;
+            };
+            let stream = state.stream(&state.namespaces[namespace], key.1);
+            // The shared range is frozen: with no pipeline's group a trim keeps it all.
+            let shared = (stream.shared, needed(key.1, None).unwrap_or(0));
+            let own = needed(key.1, Some(namespace)).unwrap_or(stream.own.end);
+            let mut hold = ReplayHold {
+                group: key.0.0.clone(),
+                namespace: namespace.to_owned(),
+                partition: key.1,
+                entries: 0,
+                bytes: 0,
+            };
+            for (segment, needed) in [shared, (stream.own, own)] {
+                let from = segment.batch_at(cursor.0);
+                for batch in segment
+                    .batches
+                    .range(from..)
+                    .take_while(|b| b.end() <= needed && (keep.is_zero() || b.created_at <= cutoff))
+                {
+                    hold.entries += batch.changes.len() as u64;
+                    hold.bytes += batch.bytes;
+                }
+            }
+            holds.push(hold);
+        }
+        holds.sort_by(|a, b| (&a.group, a.partition).cmp(&(&b.group, b.partition)));
+        Ok(holds)
+    }
+
     async fn trim(
         &self,
         physical: u32,
@@ -1294,6 +1372,10 @@ impl LogRetention for MemoryLog {
     ) -> Result<Option<Vec<Discard>>, LogError> {
         for raise in raises {
             self.check(raise.partition)?;
+        }
+        // A replay never skips.
+        if is_replay_group(group).is_some() {
+            return Ok(Some(Vec::new()));
         }
         let mut state = self.inner.state.lock().await;
         let g = ConsumerGroup(group.to_owned());

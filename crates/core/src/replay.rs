@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
 use crate::log::{ConsumerGroup, LogError, Offset, OldestRetained};
-use crate::retention::LimitKind;
+use crate::retention::{ForgetBy, LimitKind, LogRetention};
 use crate::schema::{Column, TableSchema};
 use crate::{Change, SourceId, Value};
 
@@ -313,6 +313,12 @@ impl ReplayFailure {
     }
 }
 
+/// The `keys` a store recorded for a replay do not decode. It says nothing of the value, which is
+/// row data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the stored keys do not decode")]
+pub struct UndecodableKeys;
+
 /// A replay as its store records it. Its `Debug` leaves out the `keys` (row data).
 #[derive(Clone, PartialEq)]
 pub struct Replay {
@@ -327,8 +333,9 @@ pub struct Replay {
     /// replay that has not ended has it in its group's consumer rows).
     pub ranges: Vec<ReplayRange>,
     pub tables: Vec<String>,
-    /// Row data: never log it.
-    pub keys: Vec<Map<String, Json>>,
+    /// Row data: never log it. An error when the stored value does not decode: such a replay is
+    /// still listed and can be cancelled or failed, but not run.
+    pub keys: Result<Vec<Map<String, Json>>, UndecodableKeys>,
     pub rate: Option<u32>,
     pub state: ReplayState,
     /// The highest runner epoch recorded; 0 until one claims the replay.
@@ -344,6 +351,11 @@ pub struct Replay {
 
 impl fmt::Debug for Replay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.keys.as_ref().map(|keys| Redacted(keys.len()));
+        let keys: &dyn fmt::Debug = match &count {
+            Ok(redacted) => redacted,
+            Err(error) => error,
+        };
         f.debug_struct("Replay")
             .field("id", &self.id)
             .field("pipeline", &self.pipeline)
@@ -352,7 +364,7 @@ impl fmt::Debug for Replay {
             .field("selection", &self.selection)
             .field("ranges", &self.ranges)
             .field("tables", &self.tables)
-            .field("keys", &Redacted(self.keys.len()))
+            .field("keys", keys)
             .field("rate", &self.rate)
             .field("state", &self.state)
             .field("epoch", &self.epoch)
@@ -370,6 +382,15 @@ impl Replay {
     /// The consumer group that holds and reads this replay's ranges.
     pub fn group(&self) -> ConsumerGroup {
         replay_group(&self.pipeline, &self.id)
+    }
+
+    /// For a store, before it hands out a replay to work with: an error, naming the replay, when
+    /// its [`keys`](Self::keys) do not decode.
+    pub fn check_keys(&self) -> Result<(), ReplayError> {
+        self.keys
+            .as_ref()
+            .map(|_| ())
+            .map_err(|error| ReplayError::Backend(format!("replay {}: {error}", self.id).into()))
     }
 
     /// For a store, holding the replay's row: whether it may still change, for a runner at
@@ -587,10 +608,13 @@ pub trait ReplayStore: Send + Sync {
         created_by: Option<&str>,
     ) -> Result<Replay, ReplayError>;
 
+    /// An error for a replay whose stored keys do not decode ([`UndecodableKeys`]);
+    /// [`list`](Self::list) returns it.
     async fn get(&self, id: &ReplayId) -> Result<Option<Replay>, ReplayError>;
 
     /// Replays of `pipeline` (every pipeline when `None`) in one of `states` (any state when
-    /// empty), in id order.
+    /// empty), in id order. One whose stored keys do not decode is among them, with the error as
+    /// its [`keys`](Replay::keys), so it does not hide the others and can be ended by its id.
     async fn list(
         &self,
         pipeline: Option<&str>,
@@ -598,7 +622,8 @@ pub trait ReplayStore: Send + Sync {
     ) -> Result<Vec<Replay>, ReplayError>;
 
     /// Pending → Running by a runner at `epoch`, which fences every older one; a Running replay
-    /// stays Running (its new runner takes over).
+    /// stays Running (its new runner takes over). One whose stored keys do not decode is refused
+    /// and left as it was: nobody can tell what it selects.
     async fn claim_running(&self, id: &ReplayId, epoch: u64) -> Result<Replay, ReplayError>;
 
     /// Only while Running: add `delta` to the counters.
@@ -612,7 +637,7 @@ pub trait ReplayStore: Send + Sync {
     /// Running → `state`: Completed without a `failure` or Failed with one, which is recorded
     /// (any other pair is [`ReplayError::BadFinish`]). Ends the hold: in the same
     /// transaction the group's committed offsets become the ranges' cursors and its consumer rows
-    /// are deleted.
+    /// are deleted, with any floor and orphan record of the group.
     async fn finish(
         &self,
         id: &ReplayId,
@@ -622,12 +647,64 @@ pub trait ReplayStore: Send + Sync {
     ) -> Result<Replay, ReplayError>;
 
     /// Pending | Running → Failed by a caller that is not the runner (the janitor), so unfenced.
-    /// Ends the hold as [`finish`](Self::finish) does.
+    /// Ends the hold as [`finish`](Self::finish) does. Works whether or not the stored keys decode,
+    /// as [`cancel`](Self::cancel) does.
     async fn fail(&self, id: &ReplayId, failure: ReplayFailure) -> Result<Replay, ReplayError>;
 
     /// Pending | Running → Cancelled, unfenced. Ends the hold as [`finish`](Self::finish) does.
     /// Returns the state the replay is now in (Cancelled).
     async fn cancel(&self, id: &ReplayId) -> Result<ReplayState, ReplayError>;
+
+    /// Delete the consumer rows (and any floor and orphan record) of every replay group whose
+    /// replay is terminal or does not exist, and return those groups by name. An end deletes them
+    /// itself; this is for a row that a commit of an old runner, late, wrote back after it. Rows
+    /// that another transaction holds may be left for the next call.
+    ///
+    /// It never releases a replay that may still run, one being created included. Which groups to
+    /// release is decided in the call, in one snapshot of the rows and the replays, never from
+    /// what the caller read before:
+    /// - `create` commits a replay and its rows together, so a snapshot with the rows has the
+    ///   replay, pending. Before that commit the snapshot has neither, and nothing is deleted.
+    /// - A replay without a record never had one: records are not deleted and ids not reused.
+    /// - No replay leaves a terminal state, so what the snapshot calls ended stays so.
+    async fn release_ended(&self) -> Result<Vec<String>, ReplayError>;
+}
+
+/// What [`forget_pipeline`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forgotten {
+    /// How many committed offsets (partitions) the pipeline's group held.
+    pub partitions: u32,
+    /// The replays it failed.
+    pub replays: Vec<ReplayId>,
+}
+
+/// Forget the consumer group of removed pipeline `pipeline` ([`LogRetention::forget_group`]) and
+/// fail its open replays, which nothing could run any more: they would only hold the log.
+///
+/// The replays go first. A crash in between leaves the group, so whoever forgets it next (the
+/// janitor, at its next tick) ends the replays that are left.
+pub async fn forget_pipeline(
+    log: &dyn LogRetention,
+    replays: &dyn ReplayStore,
+    pipeline: &str,
+    by: ForgetBy,
+) -> Result<Forgotten, ReplayError> {
+    let open = [ReplayState::Pending, ReplayState::Running];
+    let mut failed = Vec::new();
+    for replay in replays.list(Some(pipeline), &open).await? {
+        let reason = format!("pipeline {pipeline} was removed: its consumer group was forgotten");
+        match replays.fail(&replay.id, ReplayFailure::Fatal(reason)).await {
+            Ok(_) => failed.push(replay.id),
+            // It ended by itself since it was listed.
+            Err(ReplayError::Finished(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Forgotten {
+        partitions: log.forget_group(pipeline, by).await?,
+        replays: failed,
+    })
 }
 
 /// A replay's `tables`/`keys` selection. Its `Debug` leaves out the `keys` (row data).
@@ -991,7 +1068,7 @@ mod tests {
             selection: spec.selection,
             ranges: spec.ranges,
             tables: spec.tables,
-            keys: spec.keys,
+            keys: Ok(spec.keys),
             rate: None,
             state: ReplayState::Running,
             epoch: 5,

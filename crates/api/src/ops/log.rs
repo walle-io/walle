@@ -6,15 +6,16 @@ use std::time::Duration;
 use walle_core::SourceId;
 use walle_core::emit::{BlockMap, Blocked};
 use walle_core::instances::{Instance, InstanceListing};
-use walle_core::log::{SHARED_NAMESPACE, namespace_label};
+use walle_core::log::{LogError, SHARED_NAMESPACE, namespace_label};
 use walle_core::retention::{
-    BacklogDiscard, BacklogLimits, LogUsage, PartitionUsage, evaluate_unconsumed,
+    BacklogDiscard, BacklogLimits, LogRetention, LogUsage, PartitionUsage, ReplayHold,
+    evaluate_unconsumed, held_by_replay, is_replay_group,
 };
 
 use crate::catalog::LogSettings;
 use crate::dto::{
     BacklogState, BlockedView, GroupBacklogView, LimitsView, LogStatus, NamespaceView, OrphanView,
-    PartitionUsageView, RetentionView, UnconsumedView,
+    PartitionUsageView, ReplayGroupView, RetentionView, UnconsumedView,
 };
 use crate::routes::audit::rfc3339;
 use crate::routes::instances::is_stale;
@@ -94,9 +95,27 @@ pub fn configured_pipelines(
     known
 }
 
+/// What each replay alone holds in the log, read only when `usage` lists a replay's group.
+pub async fn replay_holds(
+    log: &dyn LogRetention,
+    usage: &LogUsage,
+    keep: Duration,
+) -> Result<Vec<ReplayHold>, LogError> {
+    match usage.has_replay_groups() {
+        true => log.replay_holds(keep).await,
+        false => Ok(Vec::new()),
+    }
+}
+
 /// Every group of `usage` with its backlog summed over the partitions, by group id; a group is
-/// `configured` when `configured` has it.
-pub fn group_backlogs(usage: &LogUsage, configured: &BTreeSet<String>) -> Vec<GroupBacklogView> {
+/// `configured` when `configured` has it (a replay's: when it has its pipeline). `holds` is what
+/// the replays among them alone hold ([`replay_holds`]).
+pub fn group_backlogs(
+    usage: &LogUsage,
+    holds: &[ReplayHold],
+    configured: &BTreeSet<String>,
+) -> Vec<GroupBacklogView> {
+    let held = held_by_replay(holds);
     let mut groups: BTreeMap<&str, (u64, u64, Option<i64>)> = BTreeMap::new();
     for g in &usage.groups {
         let (entries, bytes, oldest) = groups.entry(&g.group).or_default();
@@ -109,21 +128,35 @@ pub fn group_backlogs(usage: &LogUsage, configured: &BTreeSet<String>) -> Vec<Gr
     }
     groups
         .into_iter()
-        .map(|(group, (entries, bytes, oldest))| GroupBacklogView {
-            group: group.to_owned(),
-            entries,
-            bytes,
-            oldest_age_secs: oldest.map(|at| usage.now.saturating_sub(at).max(0) as f64 / 1e6),
-            configured: configured.contains(group),
+        .map(|(group, (entries, bytes, oldest))| {
+            let replay = is_replay_group(group);
+            GroupBacklogView {
+                group: group.to_owned(),
+                entries,
+                bytes,
+                oldest_age_secs: oldest.map(|at| usage.now.saturating_sub(at).max(0) as f64 / 1e6),
+                configured: configured.contains(replay.map_or(group, |(pipeline, _)| pipeline)),
+                replay: replay.map(|(pipeline, id)| {
+                    // A group that appeared between the two reads holds nothing yet.
+                    let held = held.get(group).copied().unwrap_or_default();
+                    ReplayGroupView {
+                        id: id.to_owned(),
+                        pipeline: pipeline.to_owned(),
+                        held_entries: held.entries,
+                        held_bytes: held.bytes,
+                    }
+                }),
+            }
         })
         .collect()
 }
 
-/// The status of the log: `usage` and `physical_bytes` as the store reports them, `orphans` as
-/// `LogRetention::orphans` lists them, and the blocked reasons of the live instances of
+/// The status of the log: `usage` and `physical_bytes` as the store reports them, `holds` as
+/// [`replay_holds`] reads them, `orphans` as `LogRetention::orphans` lists them, and the blocked reasons of the live instances of
 /// `listing`. A group is configured when a live instance's config has it, or `configured` does.
 pub fn log_status(
     usage: &LogUsage,
+    holds: &[ReplayHold],
     physical_bytes: u64,
     orphans: Vec<(String, i64)>,
     listing: &InstanceListing,
@@ -132,10 +165,12 @@ pub fn log_status(
 ) -> LogStatus {
     let age =
         |oldest: Option<i64>| oldest.map(|at| usage.now.saturating_sub(at).max(0) as f64 / 1e6);
-    let groups = group_backlogs(usage, &configured_pipelines(listing, configured));
+    let groups = group_backlogs(usage, holds, &configured_pipelines(listing, configured));
     let grace = settings.orphan_grace;
     let orphans = orphans
         .into_iter()
+        // A replay's group is never an orphan, whatever an older walle recorded.
+        .filter(|(group, _)| is_replay_group(group).is_none())
         .map(|(group, first_seen)| {
             let (entries, bytes) = usage
                 .groups

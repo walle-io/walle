@@ -997,8 +997,10 @@ export interface components {
              * @description Whether a running instance's config has this pipeline (for `walle log status`, the
              *     local config counts too). An unconfigured group holds retention until it is forgotten
              *     (after `log.orphan_grace`, or by `walle log forget-group`), and never blocks a reader.
+             *     For a replay's group: whether one has the pipeline it replays.
              */
             configured: boolean;
+            replay?: components["schemas"]["ReplayGroupView"] | null;
         };
         /** @description One running walle process, as its last heartbeat reported it. */
         InstanceEntry: {
@@ -1098,7 +1100,7 @@ export interface components {
             orphans: components["schemas"]["OrphanView"][];
             /**
              * @description Every consumer group in the log with its backlog, by group id, whether or not its
-             *     pipeline is configured anywhere.
+             *     pipeline is configured anywhere. A replay's group has `replay` set.
              */
             groups: components["schemas"]["GroupBacklogView"][];
             retention: components["schemas"]["RetentionView"];
@@ -1462,6 +1464,27 @@ export interface components {
             starting: boolean;
             shutting_down: boolean;
             components: components["schemas"]["Component"][];
+        };
+        /**
+         * @description The replay a consumer group belongs to, and what it alone holds in the log: changes every
+         *     pipeline is past and that are older than `log.retention.keep`. Above
+         *     `log.replay.max_backlog` the replay fails.
+         */
+        ReplayGroupView: {
+            /** @description The replay's id. */
+            id: string;
+            /** @description The pipeline it replays to. */
+            pipeline: string;
+            /**
+             * Format: int64
+             * @description Entries only it holds; those that other replays hold too count.
+             */
+            held_entries: number;
+            /**
+             * Format: int64
+             * @description Payload bytes of those entries.
+             */
+            held_bytes: number;
         };
         /** @description No members. */
         ResumeRequest: Record<string, never>;

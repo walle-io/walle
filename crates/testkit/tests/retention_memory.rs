@@ -34,6 +34,7 @@ namespaces!(
     shared_trim_waits_for_every_group,
     unconsumed_namespace_trims_to_the_given_bound,
     usage_splits_the_shared_remainder,
+    replay_holds_ignore_other_namespaces,
 );
 
 #[tokio::test]
@@ -44,6 +45,19 @@ async fn unadopted_group_holds_every_namespace() {
 #[tokio::test]
 async fn unadopted_group_below_the_shared_end_holds_it() {
     c::unadopted_group_below_the_shared_end_holds_it(seeded, unadopt).await;
+}
+
+#[tokio::test]
+async fn replay_holds_span_the_shared_range() {
+    c::replay_holds_span_the_shared_range(seeded, unadopt).await;
+}
+
+#[tokio::test]
+async fn replay_holds_stop_at_keep() {
+    c::replay_holds_stop_at_keep(rooted, async |log: &MemoryLog, p, start, at| {
+        log.test_set_append_time(p, start, at).await
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -77,6 +91,9 @@ conformance!(
     vacuum_succeeds,
     read_only_views_report_orphans_skips_and_size,
     record_skip_is_owner_fenced,
+    replay_group_holds_retention,
+    replay_holds_what_it_alone_holds,
+    replay_group_gets_no_floor,
 );
 
 #[tokio::test]

@@ -115,6 +115,9 @@ conformance!(
     vacuum_succeeds,
     read_only_views_report_orphans_skips_and_size,
     record_skip_is_owner_fenced,
+    replay_group_holds_retention,
+    replay_holds_what_it_alone_holds,
+    replay_group_gets_no_floor,
 );
 
 macro_rules! namespaces {
@@ -133,6 +136,7 @@ namespaces!(
     shared_trim_waits_for_every_group,
     unconsumed_namespace_trims_to_the_given_bound,
     usage_splits_the_shared_remainder,
+    replay_holds_ignore_other_namespaces,
 );
 
 #[tokio::test]
@@ -153,6 +157,38 @@ async fn unadopted_group_below_the_shared_end_holds_it() {
     c::unadopted_group_below_the_shared_end_holds_it(
         async |n, shared| seeded(&pg, n, shared).await,
         unadopt,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn replay_holds_span_the_shared_range() {
+    let pg = PgContainer::start().await;
+    c::replay_holds_span_the_shared_range(async |n, shared| seeded(&pg, n, shared).await, unadopt)
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn replay_holds_stop_at_keep() {
+    let pg = PgContainer::start().await;
+    c::replay_holds_stop_at_keep(
+        async |n| rooted(&pg, n).await,
+        async |log: &PgLog, physical, start, at| {
+            let set = sqlx::query(
+                "UPDATE walle.log_batches \
+                 SET created_at = 'epoch'::timestamptz + $3 * interval '1 microsecond' \
+                 WHERE partition = $1 AND start_offset = $2",
+            )
+            .bind(physical as i32)
+            .bind(start.0 as i64)
+            .bind(at)
+            .execute(log.read_pool())
+            .await
+            .unwrap();
+            assert_eq!(set.rows_affected(), 1);
+        },
     )
     .await;
 }

@@ -365,7 +365,7 @@ Usage: walle log [OPTIONS] <COMMAND>
 
 Commands:
   status        What the log holds per namespace, who blocks appends and which consumer groups are orphaned (the same as `GET /api/v1/log`)
-  forget-group  Forget a consumer group whose pipeline is no longer configured, so retention stops waiting for it. A pipeline that comes back later starts at the log start
+  forget-group  Forget a consumer group whose pipeline is no longer configured, so retention stops waiting for it, and fail its open replays. A pipeline that comes back later starts at the log start
   help          Print this message or the help of the given subcommand(s)
 
 Options:
@@ -436,10 +436,10 @@ Options:
 
 ## `walle log forget-group`
 
-Forget a consumer group whose pipeline is no longer configured, so retention stops waiting for it. A pipeline that comes back later starts at the log start
+Forget a consumer group whose pipeline is no longer configured, so retention stops waiting for it, and fail its open replays. A pipeline that comes back later starts at the log start
 
 ```text
-Forget a consumer group whose pipeline is no longer configured, so retention stops waiting for it. A pipeline that comes back later starts at the log start
+Forget a consumer group whose pipeline is no longer configured, so retention stops waiting for it, and fail its open replays. A pipeline that comes back later starts at the log start
 
 Usage: walle log forget-group [OPTIONS] <ID>
 

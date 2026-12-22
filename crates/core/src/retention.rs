@@ -21,6 +21,13 @@
 //! backlog ([`evaluate_backlogs`]); `discard: block` is judged on its namespace part alone and
 //! holds only the group's source ([`block_map`]). A namespace no group reads is measured from
 //! its log start against the default `log.backlog` ([`evaluate_unconsumed`]).
+//!
+//! **Replay groups.** A replay reads the log under a group of its own, `<pipeline>~<replay id>`
+//! ([`is_replay_group`]). Its rows hold the log and make its namespace a read one, like any
+//! group's, so no trim passes them. Everything else about it differs: it has no `log.backlog`
+//! limits, so it never blocks a source and never gets a floor (stores ignore a raise of one), and
+//! it is never an orphan. What bounds it is `log.replay.max_backlog` ([`ReplayLimits`]), on what
+//! it alone holds ([`ReplayHold`]); a replay over it is failed, never skipped forward.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -109,6 +116,128 @@ pub struct LogUsage {
     pub partitions: Vec<PartitionUsage>,
     /// Every `(group, partition)` with a committed offset, by group then partition.
     pub groups: Vec<GroupUsage>,
+}
+
+/// `(pipeline, replay id)` of a replay's consumer group `<pipeline>~<replay id>`
+/// ([`replay_group`](crate::replay::replay_group)), `None` for a pipeline's own group: no pipeline
+/// id contains `~`.
+pub fn is_replay_group(group: &str) -> Option<(&str, &str)> {
+    group.rsplit_once('~')
+}
+
+/// Whose group a consumer group is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupKind {
+    /// A pipeline's own (and an unconsumed namespace's pseudo-group).
+    Pipeline,
+    /// A replay's ([`is_replay_group`]).
+    Replay,
+}
+
+impl GroupKind {
+    pub fn of(group: &str) -> Self {
+        match is_replay_group(group) {
+            Some(_) => Self::Replay,
+            None => Self::Pipeline,
+        }
+    }
+}
+
+/// What one replay alone holds in one logical partition of its stream: the retained batches it
+/// needs (they end above its cursor) that every pipeline's group reading them is past
+/// (`max(committed, floor)`), up to the first one appended less than `keep` ago. A trim would
+/// delete them if no replay held them. Whole batches, like a trim, over the stream's shared
+/// segment and its namespace's.
+///
+/// - *Several replays holding the same batches* each count them in full: none of them is the one
+///   to blame, and if each left them to the others, they would hold the log without limit.
+/// - *No pipeline's group reads the partition.* In a namespace's partition everything from the
+///   cursor counts: the replay makes the namespace a read one, which suspends the `log.backlog`
+///   bound of unread namespaces, so its own limit is the only bound left. In the shared range
+///   nothing counts: it is frozen, and a trim keeps all of it when no group reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayHold {
+    /// The replay's group.
+    pub group: String,
+    /// The namespace it reads.
+    pub namespace: String,
+    /// The logical partition.
+    pub partition: u32,
+    pub entries: u64,
+    /// Payload bytes.
+    pub bytes: u64,
+}
+
+/// [`ReplayHold`]s added up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Held {
+    pub entries: u64,
+    pub bytes: u64,
+}
+
+/// What each replay group of `holds` alone holds, over its partitions.
+pub fn held_by_replay(holds: &[ReplayHold]) -> BTreeMap<&str, Held> {
+    let mut groups: BTreeMap<&str, Held> = BTreeMap::new();
+    for h in holds {
+        let held = groups.entry(&h.group).or_default();
+        held.entries += h.entries;
+        held.bytes += h.bytes;
+    }
+    groups
+}
+
+/// What the replays of each pipeline hold together, every batch counted once: replays of one
+/// stream hold from their cursors to the same end, so the largest hold of a partition covers the
+/// others.
+pub fn held_by_pipeline(holds: &[ReplayHold]) -> BTreeMap<&str, Held> {
+    let mut streams: BTreeMap<(&str, &str, u32), Held> = BTreeMap::new();
+    for h in holds {
+        let Some((pipeline, _)) = is_replay_group(&h.group) else {
+            continue;
+        };
+        let held = streams
+            .entry((pipeline, &h.namespace, h.partition))
+            .or_default();
+        held.entries = held.entries.max(h.entries);
+        held.bytes = held.bytes.max(h.bytes);
+    }
+    let mut pipelines: BTreeMap<&str, Held> = BTreeMap::new();
+    for ((pipeline, ..), h) in streams {
+        let held = pipelines.entry(pipeline).or_default();
+        held.entries += h.entries;
+        held.bytes += h.bytes;
+    }
+    pipelines
+}
+
+/// `log.replay.max_backlog`: the most one replay alone may hold ([`ReplayHold`]); `None` is no
+/// limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReplayLimits {
+    pub max_messages: Option<u64>,
+    pub max_bytes: Option<u64>,
+}
+
+impl ReplayLimits {
+    /// The limit `held` is above, `max_bytes` first.
+    pub fn exceeded(&self, held: Held) -> Option<LimitKind> {
+        if self.max_bytes.is_some_and(|max| held.bytes > max) {
+            Some(LimitKind::Bytes)
+        } else if self.max_messages.is_some_and(|max| held.entries > max) {
+            Some(LimitKind::Messages)
+        } else {
+            None
+        }
+    }
+}
+
+impl LogUsage {
+    /// Whether a replay's group ([`is_replay_group`]) has a consumer row.
+    pub fn has_replay_groups(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|g| is_replay_group(&g.group).is_some())
+    }
 }
 
 /// One retained batch: offsets `[start, end)`.
@@ -255,6 +384,12 @@ pub trait LogRetention: Send + Sync {
     /// Every partition's and every group's usage. One round trip on Postgres.
     async fn usage(&self) -> Result<LogUsage, LogError>;
 
+    /// What each replay group alone holds ([`ReplayHold`]) under `log.retention.keep` of `keep`:
+    /// one entry per consumer row of a replay group (zeros where it holds nothing alone), by group
+    /// then partition, read in one snapshot. For callers that saw a replay group in
+    /// [`usage`](Self::usage).
+    async fn replay_holds(&self, keep: Duration) -> Result<Vec<ReplayHold>, LogError>;
+
     /// Delete up to `max_batches` whole batches from the front of physical partition `physical`
     /// that every group reading it is past (`max(committed, floor)`, see "The retention floor")
     /// and that were appended at least `keep` ago, and move the log start past them. When no
@@ -291,7 +426,8 @@ pub trait LogRetention: Send + Sync {
     /// nothing. Each effective raise records one `floor_raised` discard whose `from` is
     /// `max(committed, old floor)` read in the same transaction and whose `entries` is
     /// `to - from`, unless that is not positive, and the namespace of the group's row. Returns
-    /// the records written.
+    /// the records written. Raises of a replay group ([`is_replay_group`]) are ignored: a replay
+    /// never skips.
     async fn raise_floors(
         &self,
         group: &str,
@@ -393,6 +529,8 @@ pub struct BacklogLimits {
 pub struct BacklogState {
     /// The group; empty for an unconsumed namespace's pseudo-state ([`evaluate_unconsumed`]).
     pub group: String,
+    /// Whose group it is. A replay's is measured, but against no limits.
+    pub kind: GroupKind,
     /// The source whose namespace the group reads and whose reader a `discard: block` holds
     /// (decision N7): its pipeline's source, else the namespace its rows record; `None` when
     /// neither is known (a group with no namespace yet and no configured pipeline). For an
@@ -422,9 +560,11 @@ pub struct BacklogState {
 
 impl BacklogState {
     /// Whether this backlog holds its source's reader: `discard: block` and its namespace part
-    /// at a limit. Orphans aside ([`block_map`]).
+    /// at a limit. Never a replay's. Orphans aside ([`block_map`]).
     pub fn blocks(&self) -> bool {
-        self.discard == BacklogDiscard::Block && !self.block_over.is_empty()
+        self.kind == GroupKind::Pipeline
+            && self.discard == BacklogDiscard::Block
+            && !self.block_over.is_empty()
     }
 }
 
@@ -500,7 +640,8 @@ fn namespace_part(usage: &LogUsage, g: &GroupUsage) -> (u64, u64, Option<i64>) {
 
 /// Every group of `usage` against `limits(group)`, by group name. `source_of(group)` is the
 /// source of the group's pipeline, if configured; a group it does not know reads the namespace
-/// its rows record.
+/// its rows record. A replay group is measured like any, but `limits` are not asked for it: it has
+/// none, so it is never over one.
 pub fn evaluate_backlogs(
     usage: &LogUsage,
     limits: &dyn Fn(&str) -> BacklogLimits,
@@ -531,11 +672,16 @@ pub fn evaluate_backlogs(
     groups
         .into_iter()
         .map(|(group, t)| {
-            let limits = limits(group);
+            let kind = GroupKind::of(group);
+            let limits = match kind {
+                GroupKind::Pipeline => limits(group),
+                GroupKind::Replay => BacklogLimits::default(),
+            };
             let age = t.oldest.map(|at| age_since(usage.now, at));
             let block_age = t.block_oldest.map(|at| age_since(usage.now, at));
             BacklogState {
                 group: group.to_owned(),
+                kind,
                 source: source_of(group).or_else(|| t.namespace.map(SourceId::from)),
                 entries: t.entries,
                 bytes: t.bytes,
@@ -653,6 +799,7 @@ pub fn block_map(states: &[BacklogState], orphans: &BTreeSet<String>) -> BlockMa
 /// partition touched, to the end of its last batch taken. `oldest` holds each partition's
 /// retained batches in offset order from the group's position. When the batches run out before
 /// the group is under its limits, the raises so far are returned and the next tick continues.
+/// None for a replay's group, which never skips.
 pub fn plan_discards(
     state: &BacklogState,
     limits: &BacklogLimits,
@@ -662,7 +809,7 @@ pub fn plan_discards(
     let Some(&reason) = state.over.first() else {
         return Vec::new();
     };
-    if limits.discard != BacklogDiscard::Old {
+    if limits.discard != BacklogDiscard::Old || state.kind == GroupKind::Replay {
         return Vec::new();
     }
     // Per partition: the group's position, the batches not yet taken, and the end of the last
@@ -819,6 +966,128 @@ mod tests {
             max_age: None,
             discard: BacklogDiscard::Old,
         }
+    }
+
+    #[test]
+    fn replay_groups_split_at_the_last_tilde() {
+        assert_eq!(is_replay_group("orders~rp-7"), Some(("orders", "rp-7")));
+        assert_eq!(is_replay_group("a~b~rp-7"), Some(("a~b", "rp-7")));
+        assert_eq!(is_replay_group("orders"), None);
+        assert_eq!(is_replay_group(""), None);
+        let id = crate::replay::ReplayId("rp-7".into());
+        let group = crate::replay::replay_group("orders", &id);
+        assert_eq!(is_replay_group(&group.0), Some(("orders", "rp-7")));
+    }
+
+    /// A replay group far over what `log.backlog` allows is measured, but over nothing: it holds
+    /// no source, whether its namespace is known or not, and gets no floor.
+    #[test]
+    fn replay_group_never_blocks() {
+        let mut u = usage(vec![
+            on("p~rp-1", "a", 150, 0, 1500),
+            on("p", "a", 150, 0, 1500),
+        ]);
+        u.partitions = vec![partition("a", 0, 0, 150, 1500)];
+        let at = |discard| BacklogLimits {
+            max_messages: Some(1),
+            max_bytes: Some(1),
+            max_age: Some(Duration::from_secs(1)),
+            discard,
+        };
+        let states = evaluate_backlogs(&u, &|_| at(BacklogDiscard::Block), &no_source);
+        let [pipeline, replay] = &states[..] else {
+            panic!("{states:?}")
+        };
+        assert_eq!(
+            (pipeline.kind, replay.kind),
+            (GroupKind::Pipeline, GroupKind::Replay)
+        );
+        assert_eq!((replay.entries, replay.bytes), (150, 1500), "measured");
+        assert!(replay.over.is_empty() && replay.block_over.is_empty());
+        assert!(pipeline.blocks() && !replay.blocks());
+        assert_eq!(block_map(&states[1..], &BTreeSet::new()), BlockMap::new());
+        // Whatever a state says is over, a replay's never blocks.
+        let over = BacklogState {
+            block_over: vec![LimitKind::Bytes],
+            over: vec![LimitKind::Bytes],
+            ..replay.clone()
+        };
+        assert_eq!(
+            block_map(std::slice::from_ref(&over), &BTreeSet::new()),
+            BlockMap::new()
+        );
+        let batches = BTreeMap::from([(0, vec![span(0, 150, 1500, 900)])]);
+        let old = at(BacklogDiscard::Old);
+        assert_eq!(plan_discards(&over, &old, &u, &batches), []);
+        assert_eq!(
+            plan_discards(
+                &evaluate_backlogs(&u, &|_| old, &no_source)[1],
+                &old,
+                &u,
+                &batches
+            ),
+            []
+        );
+    }
+
+    /// A namespace only a replay reads is a read one: the bound of unread namespaces, which would
+    /// trim it, does not apply.
+    #[test]
+    fn a_replay_group_reads_its_namespace() {
+        let mut u = usage(Vec::new());
+        u.partitions = vec![partition("a", 0, 0, 150, 1500)];
+        assert_eq!(unconsumed_namespaces(&u), BTreeSet::from(["a".to_owned()]));
+        u.groups = vec![on("p~rp-1", "a", 150, 0, 1500)];
+        assert_eq!(unconsumed_namespaces(&u), BTreeSet::new());
+        assert_eq!(evaluate_unconsumed(&u, &block(1)), []);
+    }
+
+    #[test]
+    fn holds_add_up_by_replay_and_once_per_batch_by_pipeline() {
+        let hold = |group: &str, partition, entries| ReplayHold {
+            group: group.into(),
+            namespace: "a".into(),
+            partition,
+            entries,
+            bytes: entries * 10,
+        };
+        let holds = [
+            hold("p~rp-1", 0, 5),
+            hold("p~rp-1", 1, 7),
+            // The same stream from a later cursor: its 3 are among the 5.
+            hold("p~rp-2", 0, 3),
+            hold("q~rp-3", 0, 2),
+        ];
+        let held = |entries| Held {
+            entries,
+            bytes: entries * 10,
+        };
+        assert_eq!(
+            held_by_replay(&holds),
+            BTreeMap::from([
+                ("p~rp-1", held(12)),
+                ("p~rp-2", held(3)),
+                ("q~rp-3", held(2))
+            ])
+        );
+        assert_eq!(
+            held_by_pipeline(&holds),
+            BTreeMap::from([("p", held(12)), ("q", held(2))])
+        );
+        let limits = |max_messages, max_bytes| ReplayLimits {
+            max_messages,
+            max_bytes,
+        };
+        assert_eq!(limits(None, None).exceeded(held(u64::MAX / 10)), None);
+        assert_eq!(limits(Some(12), Some(120)).exceeded(held(12)), None);
+        assert_eq!(
+            limits(Some(11), None).exceeded(held(12)),
+            Some(LimitKind::Messages)
+        );
+        assert_eq!(
+            limits(Some(11), Some(119)).exceeded(held(12)),
+            Some(LimitKind::Bytes)
+        );
     }
 
     #[test]

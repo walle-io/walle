@@ -128,12 +128,19 @@
 //!   besides (a join's or claim's `consumer_offsets` row, last) is held by nobody who waits for
 //!   a `log_starts` row; a trim's advisory lock is never waited for. Appends and commits take no
 //!   `log_starts` row, and no forget does.
-//! - A replay's *end* (finish, fail, cancel) takes its group's limits lock, then its `replays`
-//!   row, then deletes the group's `consumer_offsets` rows. The limits lock is a forget's first
-//!   lock too, so the two never delete one group's rows at once, in two orders. Whoever holds
-//!   the `replays` row otherwise (a runner's claim or progress) takes nothing else. A commit or
-//!   claim of the group holds one consumer row and waits for nothing. An end waits for
-//!   `log_starts` never, so it is in no cycle with creations or trims.
+//! - A replay's *end* (finish, fail, cancel) takes its group's limits lock, then its `replays` row,
+//!   then deletes the group's `consumer_offsets`, `log_floors` and `log_orphans` rows, in a
+//!   forget's order. The limits lock is a forget's first lock too, so the two never delete one
+//!   group's rows at once, in two orders. Whoever holds the `replays` row otherwise (a runner's
+//!   claim or progress) takes nothing else. A commit or claim of the group holds one consumer row
+//!   and waits for nothing. An end waits for `log_starts` never, so it is in no cycle with
+//!   creations or trims.
+//! - *Releasing ended replays* (`release_ended`) is one statement that deletes the rows a late
+//!   commit wrote back for a replay that ended. It locks them with `SKIP LOCKED` before it
+//!   deletes them, so it waits for nobody and is in no cycle; a row it skips is left for the
+//!   next janitor tick. It needs no lock against a creation: one snapshot reads the consumer rows
+//!   and the `replays` rows, a creation commits both together, and neither an end nor an id is
+//!   ever undone, so a row whose replay is not open in the snapshot belongs to none that may run.
 //! - A *trim* of a physical partition takes, in this order, the partition's trim lock
 //!   (`TRIM_LOCK_CLASS`, a transaction try-lock keyed by the physical partition, which never
 //!   waits), for a namespace partition its shared partition's `log_starts` row (shared), its own

@@ -10,10 +10,10 @@ use walle::janitor::{self, JanitorSettings, Limits};
 use walle_core::health::Readiness;
 use walle_core::instances::{Instance, InstanceRegistry, InstanceReport, Totals};
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogStore, Offset, WriterLease};
-use walle_core::retention::BacklogLimits;
+use walle_core::retention::{BacklogLimits, ReplayLimits};
 use walle_telemetry::LogMetrics;
 use walle_telemetry::testing::MetricsCapture;
-use walle_testkit::{MemoryInstances, MemoryLog};
+use walle_testkit::{MemoryInstances, MemoryLog, MemoryReplays};
 
 async fn commit(log: &MemoryLog, group: &str, at: u64) {
     let g = ConsumerGroup(group.into());
@@ -88,6 +88,8 @@ async fn orphan_and_block_warnings() {
             pipeline_sources: [("live".to_owned(), walle_core::SourceId::from("main"))].into(),
             sources: vec!["main".into()],
             registry,
+            replays: Arc::new(MemoryReplays::new(log.clone())),
+            replay_limits: ReplayLimits::default(),
         },
         limits,
         Some(block_tx),

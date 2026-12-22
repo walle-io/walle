@@ -4110,7 +4110,18 @@
           },
           "configured": {
             "type": "boolean",
-            "description": "Whether a running instance's config has this pipeline (for `walle log status`, the\nlocal config counts too). An unconfigured group holds retention until it is forgotten\n(after `log.orphan_grace`, or by `walle log forget-group`), and never blocks a reader."
+            "description": "Whether a running instance's config has this pipeline (for `walle log status`, the\nlocal config counts too). An unconfigured group holds retention until it is forgotten\n(after `log.orphan_grace`, or by `walle log forget-group`), and never blocks a reader.\nFor a replay's group: whether one has the pipeline it replays."
+          },
+          "replay": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReplayGroupView",
+                "description": "Set when this is not a pipeline's group but a replay's: it holds the log until the replay\nends, has no backlog limits, never blocks a reader and is never orphaned."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -4362,7 +4373,7 @@
             "items": {
               "$ref": "#/components/schemas/GroupBacklogView"
             },
-            "description": "Every consumer group in the log with its backlog, by group id, whether or not its\npipeline is configured anywhere."
+            "description": "Every consumer group in the log with its backlog, by group id, whether or not its\npipeline is configured anywhere. A replay's group has `replay` set."
           },
           "retention": {
             "$ref": "#/components/schemas/RetentionView"
@@ -5215,6 +5226,38 @@
             "items": {
               "$ref": "#/components/schemas/Component"
             }
+          }
+        }
+      },
+      "ReplayGroupView": {
+        "type": "object",
+        "description": "The replay a consumer group belongs to, and what it alone holds in the log: changes every\npipeline is past and that are older than `log.retention.keep`. Above\n`log.replay.max_backlog` the replay fails.",
+        "required": [
+          "id",
+          "pipeline",
+          "held_entries",
+          "held_bytes"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The replay's id."
+          },
+          "pipeline": {
+            "type": "string",
+            "description": "The pipeline it replays to."
+          },
+          "held_entries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Entries only it holds; those that other replays hold too count.",
+            "minimum": 0
+          },
+          "held_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Payload bytes of those entries.",
+            "minimum": 0
           }
         }
       },

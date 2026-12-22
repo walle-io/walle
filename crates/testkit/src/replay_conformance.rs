@@ -10,10 +10,11 @@ use walle_core::log::{
     ConsumerGroup, ConsumerLease, LogError, LogStore, Offset, SHARED_NAMESPACE, WriterLease,
 };
 use walle_core::replay::{
-    Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplayRange, ReplaySpec,
-    ReplayState, ReplayStore, Selection, replay_group,
+    Forgotten, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplayRange,
+    ReplaySpec, ReplayState, ReplayStore, Selection, UndecodableKeys, forget_pipeline,
+    replay_group,
 };
-use walle_core::retention::{GroupUsage, LimitKind, LogRetention};
+use walle_core::retention::{ForgetBy, GroupUsage, LimitKind, LogRetention};
 use walle_core::{Change, SourceId};
 
 use crate::change;
@@ -189,9 +190,9 @@ pub async fn create_records_the_replay_and_holds_its_ranges(
     assert_eq!(created.selection, full.selection);
     assert_eq!(created.ranges, full.ranges);
     assert_eq!(created.tables, full.tables);
-    assert_eq!(created.keys, full.keys);
+    assert_eq!(created.keys.as_ref(), Ok(&full.keys));
     // As text too, which is what the matcher compares.
-    let text = |r: &Replay| serde_json::to_string(&r.keys).unwrap();
+    let text = |r: &Replay| serde_json::to_string(r.keys.as_ref().unwrap()).unwrap();
     assert_eq!(text(&created), serde_json::to_string(&full.keys).unwrap());
     let stored = f.store.get(&created.id).await.unwrap().unwrap();
     assert_eq!(text(&stored), text(&created));
@@ -682,6 +683,198 @@ pub async fn finish_needs_a_failure_exactly_when_failed(make: impl AsyncFn(u32) 
         .unwrap();
 }
 
+/// Ending a replay removes the floors and the orphan record its group may have (from another
+/// version of walle: this one gives it none). `set_floor(group, partition, at)` gives it a floor.
+pub async fn ending_removes_floors_and_orphan_records(
+    f: &ReplayFixture,
+    set_floor: impl AsyncFn(&ConsumerGroup, u32, Offset),
+) {
+    for late in [false, true] {
+        let replay = f.two_partitions().await;
+        let group = replay.group();
+        if late {
+            f.store.cancel(&replay.id).await.unwrap();
+            let late = f.log.commit(&group, &lease(1), 0, Offset(1)).await;
+            late.unwrap();
+        }
+        set_floor(&group, 0, Offset(2)).await;
+        let floor = f.log.floor(&group, 0).await.unwrap();
+        assert_eq!(floor.unwrap().offset, Offset(2));
+        let orphans = [group.0.clone()].into();
+        f.root.mark_orphans(&orphans, &[].into()).await.unwrap();
+        assert_eq!(f.root.orphans().await.unwrap().len(), 1);
+        if late {
+            let released = f.store.release_ended().await.unwrap();
+            assert_eq!(released, std::slice::from_ref(&group.0));
+        } else {
+            f.store.cancel(&replay.id).await.unwrap();
+        }
+        assert_eq!(f.log.floor(&group, 0).await.unwrap(), None);
+        assert_eq!(f.root.orphans().await.unwrap(), []);
+    }
+}
+
+/// `release_ended` deletes the rows an old runner's late commit wrote back after the replay ended,
+/// and those of a replay that never was, and touches no open replay and no pipeline.
+pub async fn release_ended_deletes_late_rows_only(make: impl AsyncFn(u32) -> ReplayFixture) {
+    let f = make(2).await;
+    f.helper(0, 0).await;
+    let ended = f.two_partitions().await;
+    let running = f.create(spec(&[(0, 1, 3)])).await.unwrap();
+    f.store.claim_running(&running.id, 2).await.unwrap();
+    let pending = f.create(spec(&[(1, 2, 3)])).await.unwrap();
+    assert_eq!(f.store.release_ended().await.unwrap(), [""; 0]);
+    f.store.claim_running(&ended.id, 4).await.unwrap();
+    f.store
+        .finish(&ended.id, 4, ReplayState::Completed, None)
+        .await
+        .unwrap();
+    for p in 0..2 {
+        let late = f.log.commit(&ended.group(), &lease(4), p, Offset(3)).await;
+        late.unwrap();
+    }
+    let unknown = ConsumerGroup(format!("{PIPELINE}~rp-99"));
+    let joined = f.log.join_at(&unknown, &lease(1), 0, Offset(0)).await;
+    joined.unwrap();
+    assert_eq!(f.replay_rows().await.len(), 5);
+    assert_eq!(
+        f.store.release_ended().await.unwrap(),
+        [ended.group().0, unknown.0]
+    );
+    let left: Vec<_> = f
+        .replay_rows()
+        .await
+        .into_iter()
+        .map(|g| (g.group, g.partition, g.committed))
+        .collect();
+    assert_eq!(
+        left,
+        [
+            (running.group().0, 0, Offset(1)),
+            (pending.group().0, 1, Offset(2))
+        ]
+    );
+    let groups = f.root.usage().await.unwrap().groups;
+    assert!(groups.iter().any(|g| g.group == "helper"));
+    assert_eq!(f.store.release_ended().await.unwrap(), [""; 0]);
+    // The record keeps the cursors of the end, not of the late commit.
+    let ended = f.store.get(&ended.id).await.unwrap().unwrap();
+    assert_eq!(ended.ranges[0].cursor, Some(Offset(0)));
+}
+
+/// `release_ended` racing `create` never deletes the hold of the replay being created.
+pub async fn release_ended_races_create(make: impl AsyncFn(u32) -> ReplayFixture) {
+    let f = make(2).await;
+    for p in 0..2 {
+        f.fill(p, 4).await;
+    }
+    for _ in 0..50 {
+        let race = async {
+            tokio::join!(
+                f.create(spec(&[(0, 0, 3), (1, 0, 3)])),
+                f.store.release_ended(),
+                f.store.release_ended(),
+            )
+        };
+        let (created, a, b) = tokio::time::timeout(RACE, race).await.expect("a deadlock");
+        let (created, _, _) = (created.unwrap(), a.unwrap(), b.unwrap());
+        let mut rows = f.replay_rows().await;
+        rows.retain(|g| g.group == created.group().0);
+        assert_eq!(rows.len(), 2, "its hold is gone: {created:?}");
+        f.store.cancel(&created.id).await.unwrap();
+        // Something for the next round to release.
+        let late = f
+            .log
+            .commit(&created.group(), &lease(1), 0, Offset(1))
+            .await;
+        late.unwrap();
+    }
+}
+
+/// Forgetting a removed pipeline fails its open replays, naming it, and releases what they hold;
+/// ended replays and other pipelines' are left alone.
+pub async fn forgetting_a_pipeline_fails_its_replays(make: impl AsyncFn(u32) -> ReplayFixture) {
+    let f = make(2).await;
+    let mine = ConsumerGroup(PIPELINE.into());
+    f.log.join(&mine, &lease(1), 0).await.unwrap();
+    let running = f.two_partitions().await;
+    f.store.claim_running(&running.id, 1).await.unwrap();
+    let pending = f.create(spec(&[(0, 1, 3)])).await.unwrap();
+    let cancelled = f.create(spec(&[(0, 1, 3)])).await.unwrap();
+    f.store.cancel(&cancelled.id).await.unwrap();
+    let other = ReplaySpec {
+        pipeline: "other".into(),
+        ..spec(&[(0, 2, 3)])
+    };
+    let other = f.create(other).await.unwrap();
+
+    let forgotten = forget_pipeline(&*f.root, &*f.store, PIPELINE, ForgetBy::Grace).await;
+    assert_eq!(
+        forgotten.unwrap(),
+        Forgotten {
+            partitions: 1,
+            replays: vec![running.id.clone(), pending.id.clone()]
+        }
+    );
+    for id in [&running.id, &pending.id] {
+        let replay = f.store.get(id).await.unwrap().unwrap();
+        assert_eq!(replay.state, ReplayState::Failed);
+        let Some(ReplayFailure::Fatal(reason)) = &replay.failure else {
+            panic!("{replay:?}")
+        };
+        assert!(reason.contains("pipeline orders was removed"), "{reason}");
+    }
+    let state = async |id| f.store.get(id).await.unwrap().unwrap().state;
+    assert_eq!(state(&cancelled.id).await, ReplayState::Cancelled);
+    assert_eq!(state(&other.id).await, ReplayState::Pending);
+    let groups = f.root.usage().await.unwrap().groups;
+    let left: Vec<_> = groups.iter().map(|g| g.group.as_str()).collect();
+    assert_eq!(left, [other.group().0]);
+}
+
+/// A replay whose stored keys do not decode does not hide the others: `list` returns it with the
+/// error in place of its keys. It cannot run, but `cancel` and `fail` end it and release its hold.
+/// `corrupt(id, json)` stores `json` as the replay's keys.
+pub async fn undecodable_keys_do_not_hold_the_log(
+    f: &ReplayFixture,
+    corrupt: impl AsyncFn(&ReplayId, &'static str),
+) {
+    let good = f.two_partitions().await;
+    let failure = ReplayFailure::HoldExceeded {
+        limit: LimitKind::Bytes,
+    };
+    for fail in [false, true] {
+        let bad = f.create(spec(&[(0, 1, 3)])).await.unwrap();
+        corrupt(&bad.id, r#"["secret-key"]"#).await;
+        let open = [ReplayState::Pending, ReplayState::Running];
+        let listed = f.store.list(None, &open).await.unwrap();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert_eq!(listed[0], good);
+        assert_eq!(
+            (&listed[1].id, &listed[1].keys),
+            (&bad.id, &Err(UndecodableKeys))
+        );
+        assert!(!format!("{listed:?}").contains("secret-key"));
+        // Its hold is not a leftover: it is still open.
+        assert_eq!(f.store.release_ended().await.unwrap(), [""; 0]);
+        f.store.claim_running(&bad.id, 1).await.unwrap_err();
+        let state = if fail {
+            let failed = f.store.fail(&bad.id, failure.clone()).await.unwrap();
+            assert_eq!(failed.failure, Some(failure.clone()));
+            failed.state
+        } else {
+            f.store.cancel(&bad.id).await.unwrap()
+        };
+        let listed = f.store.list(None, &[state]).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].ranges[0].cursor, Some(Offset(1)));
+        let rows = f.replay_rows().await;
+        assert!(rows.iter().all(|g| g.group == good.group().0), "{rows:?}");
+        let again = f.store.cancel(&bad.id).await.unwrap_err();
+        assert!(matches!(again, ReplayError::Finished(s) if s == state));
+    }
+}
+
 /// A `keys` column that does not decode is an error that quotes none of it: keys are row data.
 /// `corrupt(id, json)` stores `json` as the replay's keys.
 pub async fn undecodable_keys_are_not_quoted(
@@ -692,9 +885,10 @@ pub async fn undecodable_keys_are_not_quoted(
     corrupt(&replay.id, r#"["secret-key"]"#).await;
     let errors = [
         f.store.get(&replay.id).await.unwrap_err(),
-        f.store.list(None, &[]).await.unwrap_err(),
         f.store.claim_running(&replay.id, 1).await.unwrap_err(),
-        f.store.cancel(&replay.id).await.unwrap_err(),
+        f.store.list(None, &[]).await.unwrap()[0]
+            .check_keys()
+            .unwrap_err(),
     ];
     for error in errors {
         assert_eq!(
@@ -788,4 +982,7 @@ pub async fn run_all(make: impl AsyncFn(u32) -> ReplayFixture) {
     store_writes_are_epoch_fenced(&make).await;
     finish_needs_a_failure_exactly_when_failed(&make).await;
     list_filters_by_pipeline_and_state(&make).await;
+    release_ended_deletes_late_rows_only(&make).await;
+    release_ended_races_create(&make).await;
+    forgetting_a_pipeline_fails_its_replays(&make).await;
 }

@@ -30,6 +30,7 @@ use walle_core::parking::{
     Blocking, NewParked, OwnerFence, ParkError, Parked, ParkedFilter, ParkedStatus, ParkingStore,
     PendingRedelivery,
 };
+use walle_core::replay::ReplayId;
 use walle_core::retention::{
     FORGET_GROUP_ACTION, FloorRaise, ForgetBy, LimitKind, LogRetention, Trimmed,
 };
@@ -1127,6 +1128,9 @@ conformance!(
     vacuum_succeeds,
     read_only_views_report_orphans_skips_and_size,
     record_skip_is_owner_fenced,
+    replay_group_holds_retention,
+    replay_holds_what_it_alone_holds,
+    replay_group_gets_no_floor,
 );
 
 impl Dirs {
@@ -1139,8 +1143,8 @@ impl Dirs {
     }
 }
 
-// `shared_trim_waits_for_every_group`, `usage_splits_the_shared_remainder`, the two
-// `unadopted_group_*` checks and `run_namespaces` seed the frozen shared range or clear a row's
+// `shared_trim_waits_for_every_group`, `usage_splits_the_shared_remainder`,
+// `replay_holds_span_the_shared_range`, the two `unadopted_group_*` checks and `run_namespaces` seed the frozen shared range or clear a row's
 // namespace, as only a log written before namespaces has them: they do not apply (S12).
 macro_rules! namespaces {
     ($($check:ident),+ $(,)?) => {$(
@@ -1155,7 +1159,14 @@ macro_rules! namespaces {
 namespaces!(
     namespace_trim_is_bounded_by_its_own_groups,
     unconsumed_namespace_trims_to_the_given_bound,
+    replay_holds_ignore_other_namespaces,
 );
+
+#[tokio::test]
+async fn replay_holds_stop_at_keep() {
+    let dirs = Dirs::default();
+    r::replay_holds_stop_at_keep(async |n| dirs.rooted(n).await, set_append_time).await;
+}
 
 #[tokio::test]
 async fn retention_run_all() {
@@ -1434,12 +1445,18 @@ async fn backlog_probes_start_at_the_log_start() {
 
 impl Dirs {
     async fn replays(&self, partitions: u32) -> ReplayFixture {
+        self.replays_and_db(partitions).await.0
+    }
+
+    async fn replays_and_db(&self, partitions: u32) -> (ReplayFixture, SqliteDb) {
         let log = self.log(partitions).await;
-        ReplayFixture {
+        let db = log.db().clone();
+        let fixture = ReplayFixture {
             log: log.open(&SourceId::from(replay_c::SOURCE)).await.unwrap(),
-            store: Arc::new(SqliteReplays::new(log.db().clone())),
+            store: Arc::new(SqliteReplays::new(db.clone())),
             root: Arc::new(log),
-        }
+        };
+        (fixture, db)
     }
 }
 
@@ -1457,24 +1474,51 @@ conformance!(
     store_writes_are_epoch_fenced,
     finish_needs_a_failure_exactly_when_failed,
     list_filters_by_pipeline_and_state,
+    release_ended_deletes_late_rows_only,
+    release_ended_races_create,
+    forgetting_a_pipeline_fails_its_replays,
 );
+
+async fn corrupt_keys(db: &SqliteDb, id: &ReplayId, json: &str) {
+    sqlx::query("UPDATE replays SET keys = ?2 WHERE id = ?1")
+        .bind(&id.0)
+        .bind(json)
+        .execute(db.writer())
+        .await
+        .unwrap();
+}
 
 #[tokio::test]
 async fn undecodable_keys_are_not_quoted() {
-    let (_dir, log) = fresh(2).await;
-    let db = log.db().clone();
-    let fixture = ReplayFixture {
-        log: open(&log).await,
-        store: Arc::new(SqliteReplays::new(db.clone())),
-        root: Arc::new(log),
-    };
-    replay_c::undecodable_keys_are_not_quoted(&fixture, async |id, json| {
-        sqlx::query("UPDATE replays SET keys = ?2 WHERE id = ?1")
-            .bind(&id.0)
-            .bind(json)
-            .execute(db.writer())
-            .await
-            .unwrap();
+    let dirs = Dirs::default();
+    let (f, db) = dirs.replays_and_db(2).await;
+    let corrupt = async |id: &ReplayId, json| corrupt_keys(&db, id, json).await;
+    replay_c::undecodable_keys_are_not_quoted(&f, corrupt).await;
+}
+
+#[tokio::test]
+async fn undecodable_keys_do_not_hold_the_log() {
+    let dirs = Dirs::default();
+    let (f, db) = dirs.replays_and_db(2).await;
+    let corrupt = async |id: &ReplayId, json| corrupt_keys(&db, id, json).await;
+    replay_c::undecodable_keys_do_not_hold_the_log(&f, corrupt).await;
+}
+
+#[tokio::test]
+async fn ending_removes_floors_and_orphan_records() {
+    let dirs = Dirs::default();
+    let (f, db) = dirs.replays_and_db(2).await;
+    replay_c::ending_removes_floors_and_orphan_records(&f, async |group, p, at| {
+        sqlx::query(
+            "INSERT INTO log_floors (grp, partition, floor_offset, raised_at, reason) \
+             VALUES (?1, ?2, ?3, 0, 'max_bytes')",
+        )
+        .bind(&group.0)
+        .bind(p)
+        .bind(at.0 as i64)
+        .execute(db.writer())
+        .await
+        .unwrap();
     })
     .await;
 }

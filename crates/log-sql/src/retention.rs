@@ -18,7 +18,8 @@ use walle_core::log::{LogError, Offset, SHARED_NAMESPACE};
 use walle_core::parking::OwnerFence;
 use walle_core::retention::{
     BatchSpan, Discard, DiscardKind, FORGET_GROUP_ACTION, FloorRaise, ForgetBy, GroupUsage,
-    LimitKind, LogRetention, LogUsage, PartitionUsage, Trimmed, UnconsumedBound,
+    LimitKind, LogRetention, LogUsage, PartitionUsage, ReplayHold, Trimmed, UnconsumedBound,
+    is_replay_group,
 };
 
 use crate::postgres::{
@@ -111,6 +112,65 @@ macro_rules! group_usage {
         )
     };
 }
+
+/// What each replay group alone holds ([`ReplayHold`]), a row per consumer row of one: group,
+/// logical partition, namespace, entries, bytes. `$1` is `keep` in microseconds.
+///
+/// `seg` is each of the two segments of a row's stream. In it, `first` is the batch the replay
+/// needs first: the one containing `max(cursor, log start)`, none when the segment ends before it.
+/// `needed` is where the pipelines' groups reading the segment are, by the rule of a trim (none:
+/// the head, or 0 in the shared range, which a trim then keeps). `stop` is where the run from
+/// `first` ends: at the batch containing `needed`, at the first one younger than `keep`, or at the
+/// head. Batches are gap-free, so the offsets and `start_byte`s at the two ends count what is
+/// between: with no `keep` these are index probes, else the run itself is scanned for its first
+/// young batch.
+const REPLAY_HOLDS: &str = "\
+    SELECT r.grp, r.partition, r.namespace, \
+           COALESCE(sum(held.entries), 0)::int8, COALESCE(sum(held.bytes), 0)::int8 \
+    FROM walle.consumer_offsets r \
+    JOIN walle.log_namespaces n ON n.namespace = r.namespace \
+    CROSS JOIN LATERAL ( \
+        VALUES (r.partition, true), (n.base + r.partition, false)) AS seg (p, shared) \
+    LEFT JOIN LATERAL ( \
+        SELECT stop.start_offset - first.start_offset AS entries, \
+               stop.start_byte - first.start_byte AS bytes \
+        FROM walle.log_heads h \
+        JOIN walle.log_starts s ON s.partition = h.partition \
+        CROSS JOIN LATERAL ( \
+            SELECT COALESCE(min(GREATEST(c.next_offset, COALESCE(f.floor_offset, 0))), \
+                            CASE WHEN seg.shared THEN 0 ELSE h.next_offset END) AS pos \
+            FROM walle.consumer_offsets c \
+            LEFT JOIN walle.log_floors f ON f.grp = c.grp AND f.partition = c.partition \
+            WHERE c.partition = r.partition AND c.grp NOT LIKE '%~%' \
+              AND (seg.shared OR c.namespace IS NULL OR c.namespace = r.namespace)) needed \
+        CROSS JOIN LATERAL ( \
+            SELECT start_offset, end_offset, start_byte FROM walle.log_batches \
+            WHERE partition = seg.p AND start_offset >= s.start_offset \
+              AND start_offset <= GREATEST(r.next_offset, s.start_offset) \
+            ORDER BY start_offset DESC LIMIT 1) first \
+        CROSS JOIN LATERAL ( \
+            SELECT start_offset, start_byte FROM ( \
+                (SELECT start_offset, start_byte FROM ( \
+                     SELECT start_offset, end_offset, start_byte FROM walle.log_batches \
+                     WHERE partition = seg.p AND start_offset >= first.start_offset \
+                       AND start_offset <= needed.pos \
+                     ORDER BY start_offset DESC LIMIT 1) containing \
+                 WHERE containing.end_offset > needed.pos) \
+                UNION ALL \
+                (SELECT start_offset, start_byte FROM walle.log_batches \
+                 WHERE $1 > 0 AND partition = seg.p AND start_offset >= first.start_offset \
+                   AND start_offset < needed.pos \
+                   AND created_at > now() - $1 * interval '1 microsecond' \
+                 ORDER BY start_offset LIMIT 1) \
+                UNION ALL \
+                SELECT h.next_offset, h.next_byte) stops \
+            ORDER BY start_offset LIMIT 1) stop \
+        WHERE h.partition = seg.p AND first.end_offset > r.next_offset \
+          AND needed.pos > first.start_offset \
+    ) held ON true \
+    WHERE r.grp LIKE '%~%' \
+    GROUP BY r.grp, r.partition, r.namespace \
+    ORDER BY r.grp COLLATE \"C\", r.partition";
 
 /// A row of [`PgLog::usage`]'s statement: kind 0 is a partition (`a` its start, `b` its end),
 /// kind 1 a group (`a` committed, `b` floor).
@@ -476,6 +536,26 @@ impl LogRetention for PgLog {
         Ok(usage)
     }
 
+    /// One statement, one snapshot.
+    async fn replay_holds(&self, keep: Duration) -> Result<Vec<ReplayHold>, LogError> {
+        let keep_micros = i64::try_from(keep.as_micros()).unwrap_or(i64::MAX);
+        let rows: Vec<(String, i32, String, i64, i64)> = sqlx::query_as(REPLAY_HOLDS)
+            .bind(keep_micros)
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(backend)?;
+        Ok(rows
+            .into_iter()
+            .map(|(group, partition, namespace, entries, bytes)| ReplayHold {
+                group,
+                namespace,
+                partition: partition as u32,
+                entries: entries as u64,
+                bytes: bytes as u64,
+            })
+            .collect())
+    }
+
     async fn trim(
         &self,
         physical: u32,
@@ -558,6 +638,10 @@ impl LogRetention for PgLog {
         group: &str,
         raises: &[FloorRaise],
     ) -> Result<Option<Vec<Discard>>, LogError> {
+        // A replay never skips.
+        if is_replay_group(group).is_some() {
+            return Ok(Some(Vec::new()));
+        }
         let partitions = raises
             .iter()
             .map(|r| self.check(r.partition))

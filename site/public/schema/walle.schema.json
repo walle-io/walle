@@ -1153,6 +1153,10 @@
           "minimum": 0,
           "type": "integer"
         },
+        "replay": {
+          "$ref": "#/$defs/ReplayConfig",
+          "description": "Replays of the log."
+        },
         "retention": {
           "$ref": "#/$defs/RetentionConfig",
           "description": "How the janitor trims the log."
@@ -1927,6 +1931,44 @@
             "string",
             "null"
           ]
+        }
+      },
+      "type": "object"
+    },
+    "ReplayBacklogConfig": {
+      "additionalProperties": false,
+      "description": "`log.replay.max_backlog`. `null` is no limit. Replays read old changes by design, so there is\nno age limit.",
+      "properties": {
+        "max_bytes": {
+          "default": "10GiB",
+          "description": "Most bytes one replay may hold on its own, at least 1MiB. `null`: no limit. A byte size,\ne.g. `512MiB`.",
+          "minimum": 0,
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ]
+        },
+        "max_messages": {
+          "default": null,
+          "description": "Most changes one replay may hold on its own, at least 1. `null`: no limit.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ReplayConfig": {
+      "additionalProperties": false,
+      "description": "`log.replay`: replays of the log.",
+      "properties": {
+        "max_backlog": {
+          "$ref": "#/$defs/ReplayBacklogConfig",
+          "description": "The most of the log one replay may hold on its own: changes that every pipeline is past\nand that are older than `log.retention.keep`, kept only for the replay. A replay above a\nlimit fails and releases them."
         }
       },
       "type": "object"

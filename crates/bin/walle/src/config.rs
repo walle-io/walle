@@ -10,7 +10,7 @@ use bytesize::ByteSize;
 use serde::{Deserialize, Deserializer};
 use walle_api::config::ApiConfig;
 use walle_core::cluster::ClusterMode;
-use walle_core::retention::{BacklogDiscard, BacklogLimits};
+use walle_core::retention::{BacklogDiscard, BacklogLimits, ReplayLimits};
 use walle_core::sink::{DeliveryGuarantee, SinkRegistry};
 use walle_core::{Op, RouteField};
 use walle_source_postgres::{BackfillConfig, PostgresSourceConfig, ThrottleConfig};
@@ -324,6 +324,9 @@ pub struct LogConfig {
     /// source's namespace no pipeline reads.
     #[serde(default)]
     pub backlog: BacklogConfig,
+    /// Replays of the log.
+    #[serde(default)]
+    pub replay: ReplayConfig,
 }
 
 impl LogConfig {
@@ -348,7 +351,8 @@ impl LogConfig {
             return Err("log.orphan_grace must be null or within 1m and 365d".into());
         }
         self.retention.validate()?;
-        self.backlog.validate("log.backlog")
+        self.backlog.validate("log.backlog")?;
+        self.replay.validate()
     }
 }
 
@@ -359,6 +363,7 @@ impl Default for LogConfig {
             orphan_grace: Self::default_orphan_grace(),
             retention: RetentionConfig::default(),
             backlog: BacklogConfig::default(),
+            replay: ReplayConfig::default(),
         }
     }
 }
@@ -462,6 +467,57 @@ impl Default for BacklogConfig {
             max_bytes: Some(ByteSize::gib(10)),
             max_age: None,
             discard: BacklogDiscard::Block,
+        }
+    }
+}
+
+/// `log.replay`: replays of the log.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct ReplayConfig {
+    /// The most of the log one replay may hold on its own: changes that every pipeline is past
+    /// and that are older than `log.retention.keep`, kept only for the replay. A replay above a
+    /// limit fails and releases them.
+    pub max_backlog: ReplayBacklogConfig,
+}
+
+impl ReplayConfig {
+    fn validate(&self) -> Result<(), String> {
+        let ReplayBacklogConfig {
+            max_messages,
+            max_bytes,
+        } = self.max_backlog;
+        check_backlog("log.replay.max_backlog", max_messages, max_bytes, None)
+    }
+
+    /// The limits the janitor holds every replay to.
+    pub fn limits(&self) -> ReplayLimits {
+        ReplayLimits {
+            max_messages: self.max_backlog.max_messages,
+            max_bytes: self.max_backlog.max_bytes.map(|bytes| bytes.as_u64()),
+        }
+    }
+}
+
+/// `log.replay.max_backlog`. `null` is no limit. Replays read old changes by design, so there is
+/// no age limit.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ReplayBacklogConfig {
+    /// Most changes one replay may hold on its own, at least 1. `null`: no limit.
+    pub max_messages: Option<u64>,
+    /// Most bytes one replay may hold on its own, at least 1MiB. `null`: no limit. A byte size,
+    /// e.g. `512MiB`.
+    #[serde(serialize_with = "ser_optional_byte_size")]
+    #[schemars(schema_with = "walle_core::config_schema::optional_byte_size")]
+    pub max_bytes: Option<ByteSize>,
+}
+
+impl Default for ReplayBacklogConfig {
+    fn default() -> Self {
+        Self {
+            max_messages: None,
+            max_bytes: Some(ByteSize::gib(10)),
         }
     }
 }
@@ -5122,6 +5178,41 @@ pipelines:
         ] {
             let err = parse(&with_backlog(backlog)).unwrap_err().to_string();
             assert!(err.contains(needle), "{backlog}: {err}");
+        }
+    }
+
+    #[test]
+    fn replay_max_backlog_defaults_parses_and_is_bounded() {
+        let limits = |log: &str| parse(&with_log(log)).map(|c| c.log.replay.limits());
+        let gib = |n: u64| Some(n << 30);
+        assert_eq!(
+            limits("{}").unwrap(),
+            ReplayLimits {
+                max_messages: None,
+                max_bytes: gib(10)
+            }
+        );
+        // A field left out keeps its default; `null` removes it.
+        assert_eq!(
+            limits("{ replay: { max_backlog: { max_messages: 5 } } }").unwrap(),
+            ReplayLimits {
+                max_messages: Some(5),
+                max_bytes: gib(10)
+            }
+        );
+        assert_eq!(
+            limits("{ replay: { max_backlog: { max_bytes: null } } }").unwrap(),
+            ReplayLimits::default()
+        );
+        for (max, error) in [
+            ("max_messages: 0", "log.replay.max_backlog.max_messages"),
+            ("max_bytes: 1023KiB", "log.replay.max_backlog.max_bytes"),
+            ("max_age: 1h", "max_age"),
+            ("discard: old", "discard"),
+        ] {
+            let log = format!("{{ replay: {{ max_backlog: {{ {max} }} }} }}");
+            let refused = limits(&log).unwrap_err().to_string();
+            assert!(refused.contains(error), "{max}: {refused}");
         }
     }
 

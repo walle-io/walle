@@ -5,8 +5,9 @@
 //! starts in it, so no trim (a write too) can move them before what it holds is committed; the
 //! other changes read the replay's row, check it in Rust ([`Replay::check_open`] and the checks
 //! built on it) and update it, so competing ones (a `cancel` against a `finish`) are serialized
-//! and exactly one wins. The ones that end a replay delete its group's consumer rows in the same
-//! transaction.
+//! and exactly one wins. The ones that end a replay delete its group's consumer rows, floors and
+//! orphan record in the same transaction. `release_ended` finds the rows written back after that
+//! in one write transaction too, so it sees a replay being created with its rows or not at all.
 //!
 //! **Ids.** `rp-<n>`, where `n` is the next value of `replays.seq` (AUTOINCREMENT), computed as
 //! `backfills.rs` does.
@@ -23,7 +24,7 @@ use walle_core::SourceId;
 use walle_core::log::{LogError, Offset, SHARED_NAMESPACE};
 use walle_core::replay::{
     HOLD_MEMBER, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplaySpec,
-    ReplayState, ReplayStore,
+    ReplayState, ReplayStore, UndecodableKeys,
 };
 
 use crate::db::SqliteDb;
@@ -52,6 +53,15 @@ macro_rules! from_json {
         $row.try_get::<String, _>($name)
             .map_err(backend)
             .and_then(|text| serde_json::from_str(&text).map_err(backend))
+    };
+}
+
+/// The condition that `grp` is a replay's group whose replay is not open: ended, or not there.
+macro_rules! ended {
+    () => {
+        "grp LIKE '%~%' AND NOT EXISTS ( \
+             SELECT 1 FROM replays r \
+             WHERE r.pipeline || '~' || r.id = grp AND r.state IN ('pending', 'running'))"
     };
 }
 
@@ -90,6 +100,16 @@ impl SqliteReplays {
         .fetch_all(&mut *tx)
         .await
         .map_err(backend)?;
+        for delete in [
+            "DELETE FROM log_floors WHERE grp = ?1",
+            "DELETE FROM log_orphans WHERE grp = ?1",
+        ] {
+            sqlx::query(delete)
+                .bind(replay.group().0)
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
+        }
         let committed: Vec<(u32, Offset)> = committed
             .into_iter()
             .map(|(partition, next)| (partition as u32, offset(next)))
@@ -211,9 +231,7 @@ fn replay_row(row: &SqliteRow) -> Result<Replay, ReplayError> {
     let keys: String = row.try_get("keys").map_err(backend)?;
     let id: String = row.try_get("id").map_err(backend)?;
     // Row data: neither the value nor serde's error, which can quote it, goes into the message.
-    let keys = serde_json::from_str(&keys)
-        .map_err(|_| format!("replay {id}: the stored keys do not decode"))
-        .map_err(|e| ReplayError::Backend(e.into()))?;
+    let keys = serde_json::from_str(&keys).map_err(|_| UndecodableKeys);
     Ok(Replay {
         id: ReplayId(id),
         pipeline: row.try_get("pipeline").map_err(backend)?,
@@ -318,6 +336,8 @@ impl ReplayStore for SqliteReplays {
             .map_err(backend)?
             .as_ref()
             .map(replay_row)
+            .transpose()?
+            .map(|replay| replay.check_keys().map(|()| replay))
             .transpose()
     }
 
@@ -348,7 +368,9 @@ impl ReplayStore for SqliteReplays {
     async fn claim_running(&self, id: &ReplayId, epoch: u64) -> Result<Replay, ReplayError> {
         let epoch_value = epoch_param(epoch)?;
         let mut tx = self.write().await?;
-        existing(&mut tx, id).await?.check_open(Some(epoch))?;
+        let replay = existing(&mut tx, id).await?;
+        replay.check_open(Some(epoch))?;
+        replay.check_keys()?;
         let row = sqlx::query(concat!(
             "UPDATE replays SET state = 'running', epoch = ?2, updated_at = ?3 \
              WHERE id = ?1 RETURNING ",
@@ -418,5 +440,42 @@ impl ReplayStore for SqliteReplays {
         })
         .await
         .map(|replay| replay.state)
+    }
+    /// Looks on the reader pool first, so the writer is taken only when there is something to
+    /// delete; the write transaction decides again.
+    async fn release_ended(&self) -> Result<Vec<String>, ReplayError> {
+        let any: bool = sqlx::query_scalar(concat!(
+            "SELECT EXISTS (SELECT 1 FROM consumer_offsets WHERE ",
+            ended!(),
+            ")"
+        ))
+        .fetch_one(self.db.reader())
+        .await
+        .map_err(backend)?;
+        if !any {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.write().await?;
+        let mut released: Vec<String> = sqlx::query_scalar(concat!(
+            "DELETE FROM consumer_offsets WHERE ",
+            ended!(),
+            " RETURNING grp"
+        ))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(backend)?;
+        for delete in [
+            concat!("DELETE FROM log_floors WHERE ", ended!()),
+            concat!("DELETE FROM log_orphans WHERE ", ended!()),
+        ] {
+            sqlx::query(delete)
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
+        }
+        tx.commit().await.map_err(backend)?;
+        released.sort_unstable();
+        released.dedup();
+        Ok(released)
     }
 }

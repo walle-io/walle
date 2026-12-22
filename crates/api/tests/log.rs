@@ -330,6 +330,39 @@ async fn log_status_lists_partitions_orphans_and_block() {
     );
 }
 
+/// A replay's group is listed as a replay, with what it alone holds, and is no orphan whatever
+/// was recorded of it; a pipeline's group has no `replay` at all.
+#[tokio::test]
+async fn log_status_shows_a_replay_group_as_a_replay() {
+    let (app, log) = app(None, false).await;
+    let group = ConsumerGroup("orders~rp-7".into());
+    let lease = ConsumerLease {
+        member: "create".into(),
+        epoch: 0,
+    };
+    log.join_at(&group, &lease, 1, Offset(0)).await.unwrap();
+    log.mark_orphans(&BTreeSet::from([group.0]), &BTreeSet::new())
+        .await
+        .unwrap();
+    let (status, body) = get(&app, "/api/v1/log").await;
+    assert_eq!(status, 200, "{body}");
+    let groups = body["groups"].as_array().unwrap();
+    let find = |name| groups.iter().find(|g| g["group"] == name).unwrap();
+    assert_eq!(find("orders").get("replay"), None);
+    let replay = find("orders~rp-7");
+    assert_eq!(replay["configured"], true, "its pipeline is");
+    assert_eq!(
+        replay["replay"],
+        // Everything appended is younger than `log.retention.keep`.
+        serde_json::json!({
+            "id": "rp-7", "pipeline": "orders", "held_entries": 0, "held_bytes": 0
+        })
+    );
+    let orphans = body["orphans"].as_array().unwrap();
+    assert_eq!(orphans.len(), 1, "{body}");
+    assert_eq!(orphans[0]["group"], "gone");
+}
+
 #[tokio::test]
 async fn log_status_has_no_forget_time_without_a_grace_and_no_block_when_free() {
     let (app, _) = app(None, false).await;

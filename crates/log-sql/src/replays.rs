@@ -7,8 +7,9 @@
 //! later change locks the replay's row first, checks it in Rust ([`Replay::check_open`] and the
 //! checks built on it) and updates it, so competing changes (a `cancel` against a `finish`) are
 //! serialised and exactly one wins. The ones that end a replay also take its group's limits lock,
-//! before the row, and delete the group's consumer rows. Their locks and order are in the module
-//! docs of `postgres.rs` ("Lock order").
+//! before the row, and delete the group's consumer rows, floors and orphan record. `release_ended`
+//! deletes what was written back after that. Their locks and order are in the module docs of
+//! `postgres.rs` ("Lock order").
 //!
 //! Timestamps are read from the process clock (unix microseconds), never from the database.
 
@@ -23,7 +24,7 @@ use walle_core::SourceId;
 use walle_core::log::{LogError, Offset, SHARED_NAMESPACE};
 use walle_core::replay::{
     HOLD_MEMBER, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplaySpec,
-    ReplayState, ReplayStore, replay_group,
+    ReplayState, ReplayStore, UndecodableKeys, replay_group,
 };
 
 use crate::namespace::stream_start;
@@ -36,6 +37,36 @@ macro_rules! columns {
         "id, pipeline, target, namespace, selection, ranges, tables, keys::text AS keys, rate, \
          state, epoch, delivered, filtered, skipped, error, error_partition, error_offset, created_by, \
          created_at, updated_at, finished_at"
+    };
+}
+
+/// CTEs `$locked` and `$deleted`: the rows of `$table` (alias `t`, key `$key`) whose `grp` is a
+/// replay's group with no open replay (ended, or not there), locked where no other transaction
+/// holds them, and their deletion, returning `grp`.
+macro_rules! delete_ended {
+    ($locked:literal, $deleted:literal, $table:literal, $key:literal) => {
+        concat!(
+            $locked,
+            " AS MATERIALIZED (SELECT ",
+            $key,
+            " FROM ",
+            $table,
+            " t WHERE grp LIKE '%~%' AND NOT EXISTS ( \
+                 SELECT 1 FROM walle.replays r \
+                 WHERE r.id = substring(t.grp FROM '[^~]*$') \
+                   AND r.pipeline || '~' || r.id = t.grp AND r.state IN ('pending', 'running')) \
+             FOR UPDATE OF t SKIP LOCKED), ",
+            $deleted,
+            " AS (DELETE FROM ",
+            $table,
+            " WHERE (",
+            $key,
+            ") IN (SELECT ",
+            $key,
+            " FROM ",
+            $locked,
+            ") RETURNING grp)"
+        )
     };
 }
 
@@ -98,6 +129,16 @@ impl PgReplays {
         .fetch_all(&mut *tx)
         .await
         .map_err(backend)?;
+        for delete in [
+            "DELETE FROM walle.log_floors WHERE grp = $1",
+            "DELETE FROM walle.log_orphans WHERE grp = $1",
+        ] {
+            sqlx::query(delete)
+                .bind(&group.0)
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
+        }
         let committed: Vec<(u32, Offset)> = committed
             .into_iter()
             .map(|(partition, next)| (partition as u32, offset(next)))
@@ -247,9 +288,7 @@ fn replay_row(row: &PgRow) -> Result<Replay, ReplayError> {
     let keys: String = row.try_get("keys").map_err(backend)?;
     let id: String = row.try_get("id").map_err(backend)?;
     // Row data: neither the value nor serde's error, which can quote it, goes into the message.
-    let keys = serde_json::from_str(&keys)
-        .map_err(|_| format!("replay {id}: the stored keys do not decode"))
-        .map_err(|e| ReplayError::Backend(e.into()))?;
+    let keys = serde_json::from_str(&keys).map_err(|_| UndecodableKeys);
     Ok(Replay {
         id: ReplayId(id),
         pipeline: row.try_get("pipeline").map_err(backend)?,
@@ -360,6 +399,8 @@ impl ReplayStore for PgReplays {
         .map_err(backend)?
         .as_ref()
         .map(replay_row)
+        .transpose()?
+        .map(|replay| replay.check_keys().map(|()| replay))
         .transpose()
     }
 
@@ -390,7 +431,9 @@ impl ReplayStore for PgReplays {
     async fn claim_running(&self, id: &ReplayId, epoch: u64) -> Result<Replay, ReplayError> {
         let epoch_value = epoch_param(epoch)?;
         let mut tx = self.begin().await?;
-        locked(&mut tx, id).await?.check_open(Some(epoch))?;
+        let replay = locked(&mut tx, id).await?;
+        replay.check_open(Some(epoch))?;
+        replay.check_keys()?;
         let row = sqlx::query(concat!(
             "UPDATE walle.replays SET state = 'running', epoch = $2, updated_at = $3 \
              WHERE id = $1 RETURNING ",
@@ -460,5 +503,25 @@ impl ReplayStore for PgReplays {
         })
         .await
         .map(|replay| replay.state)
+    }
+    /// One statement, so one snapshot decides for every table, and it waits for no lock.
+    async fn release_ended(&self) -> Result<Vec<String>, ReplayError> {
+        sqlx::query_scalar(concat!(
+            "WITH ",
+            delete_ended!(
+                "late",
+                "released",
+                "walle.consumer_offsets",
+                "grp, partition"
+            ),
+            ", ",
+            delete_ended!("floors", "no_floors", "walle.log_floors", "grp, partition"),
+            ", ",
+            delete_ended!("orphans", "no_orphans", "walle.log_orphans", "grp"),
+            " SELECT grp FROM released GROUP BY grp ORDER BY grp COLLATE \"C\""
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)
     }
 }

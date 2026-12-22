@@ -554,6 +554,11 @@ async fn run_on(
     } else {
         None
     };
+    // The janitor's, on the log's read pool.
+    let replays = system
+        .replays(PoolRole::Worker)
+        .await
+        .map_err(|e| LogError::Backend(Box::new(e)))?;
     // `distributed`: one coordinator holds this process's leases. It stops with `stop`: it asks
     // for every lease back, waits for the readers and workers to stop at a boundary and hand
     // theirs back, then leaves. Started after the last fallible step, so an error
@@ -609,7 +614,7 @@ async fn run_on(
     };
     let (janitor, janitor_report) = crate::janitor::spawn(
         process_log.retention,
-        JanitorSettings::from_config(config, Arc::clone(&instances), sources),
+        JanitorSettings::from_config(config, Arc::clone(&instances), replays, sources),
         crate::janitor::limits(config),
         block_tx,
         log_metrics.clone(),

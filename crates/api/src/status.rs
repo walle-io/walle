@@ -454,8 +454,13 @@ impl StatusService {
             .iter()
             .map(|p| p.description.id.clone())
             .collect();
+        let keep = self.catalog.log.keep;
+        let holds = crate::ops::log::replay_holds(self.retention.as_ref(), &usage, keep)
+            .await
+            .map_err(|e| unavailable("log")(&e))?;
         Ok(crate::ops::log::log_status(
             &usage,
+            &holds,
             physical_bytes,
             orphans,
             &listing,

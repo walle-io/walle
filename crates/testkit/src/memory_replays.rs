@@ -4,9 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 use walle_core::SourceId;
+use walle_core::log::ConsumerGroup;
 use walle_core::replay::{
     Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplaySpec, ReplayState,
-    ReplayStore, replay_group,
+    ReplayStore, UndecodableKeys, replay_group,
 };
 
 use crate::MemoryLog;
@@ -42,6 +43,12 @@ impl MemoryReplays {
             log,
             replays: Mutex::default(),
         }
+    }
+
+    /// Test hook: the replay's keys no longer decode.
+    pub async fn test_corrupt_keys(&self, id: &ReplayId) {
+        let mut replays = self.replays.lock().await;
+        find(&mut replays, id).expect("the replay exists").keys = Err(UndecodableKeys);
     }
 
     /// End replay `id` in `to`, if `check` allows it.
@@ -87,7 +94,7 @@ impl ReplayStore for MemoryReplays {
             selection: spec.selection,
             ranges,
             tables: spec.tables,
-            keys: spec.keys,
+            keys: Ok(spec.keys),
             rate: spec.rate,
             state: ReplayState::Pending,
             epoch: 0,
@@ -104,7 +111,8 @@ impl ReplayStore for MemoryReplays {
 
     async fn get(&self, id: &ReplayId) -> Result<Option<Replay>, ReplayError> {
         let replays = self.replays.lock().await;
-        Ok(replays.iter().find(|r| r.id == *id).cloned())
+        let found = replays.iter().find(|r| r.id == *id).cloned();
+        found.map(|r| r.check_keys().map(|()| r)).transpose()
     }
 
     async fn list(
@@ -125,6 +133,7 @@ impl ReplayStore for MemoryReplays {
         let mut replays = self.replays.lock().await;
         let replay = find(&mut replays, id)?;
         replay.check_open(Some(epoch))?;
+        replay.check_keys()?;
         replay.state = ReplayState::Running;
         replay.epoch = epoch;
         replay.updated_at = now();
@@ -174,5 +183,18 @@ impl ReplayStore for MemoryReplays {
         })
         .await
         .map(|replay| replay.state)
+    }
+    /// Holds the replays' lock, as `create` does while it adds a replay and its rows.
+    async fn release_ended(&self) -> Result<Vec<String>, ReplayError> {
+        let replays = self.replays.lock().await;
+        let mut released = Vec::new();
+        for group in self.log.replay_groups().await {
+            let open = |r: &Replay| !r.state.is_terminal() && r.group().0 == group;
+            if !replays.iter().any(open) {
+                self.log.release(&ConsumerGroup(group.clone())).await;
+                released.push(group);
+            }
+        }
+        Ok(released)
     }
 }

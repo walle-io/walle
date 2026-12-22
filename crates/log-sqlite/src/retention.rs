@@ -60,7 +60,8 @@ use walle_core::log::{LogError, Offset, SHARED_NAMESPACE};
 use walle_core::parking::OwnerFence;
 use walle_core::retention::{
     BatchSpan, Discard, DiscardKind, FORGET_GROUP_ACTION, FloorRaise, ForgetBy, GroupUsage,
-    LimitKind, LogRetention, LogUsage, PartitionUsage, Trimmed, UnconsumedBound,
+    LimitKind, LogRetention, LogUsage, PartitionUsage, ReplayHold, Trimmed, UnconsumedBound,
+    is_replay_group,
 };
 
 use crate::db::BUSY_TIMEOUT;
@@ -164,6 +165,67 @@ const PARTITION_USAGE: &str = "SELECT h.partition, n.namespace, s.start_offset, 
          WHERE partition = h.partition AND start_offset >= s.start_offset \
          ORDER BY start_offset LIMIT 1) \
      ORDER BY h.partition";
+
+/// What each replay group alone holds ([`ReplayHold`]), a row per consumer row of one: group,
+/// logical partition, namespace, entries, bytes. `?1` is `keep` and `?2` the time before which a
+/// batch is past it, in microseconds.
+///
+/// `seg` lists the two segments of each row's stream. In each, `first` is the batch the replay
+/// needs first: the one containing `max(cursor, log start)`, NULL when the segment ends before it.
+/// `need` is where the pipelines' groups reading the segment are, by the rule of a trim (none: the
+/// head, or 0 in the shared range, which a trim then keeps). `stop` is where the run from `first`
+/// ends: at the batch containing `need`, at the first one younger than `keep`, or at the head.
+/// Batches are gap-free, so offsets and `start_byte`s at the two ends count what is between.
+const REPLAY_HOLDS: &str = "\
+    WITH seg AS ( \
+        SELECT r.grp, r.partition AS lp, r.namespace, r.next_offset AS cursor, k.shared, \
+               CASE WHEN k.shared THEN r.partition ELSE n.base + r.partition END AS p \
+        FROM consumer_offsets r \
+        JOIN log_namespaces n ON n.namespace = r.namespace \
+        CROSS JOIN (SELECT 1 AS shared UNION ALL SELECT 0) k \
+        WHERE r.grp LIKE '%~%' \
+    ), needs AS ( \
+        SELECT seg.*, max(seg.cursor, s.start_offset) AS at, \
+               h.next_offset AS head, h.next_byte AS head_byte, \
+               coalesce( \
+                   (SELECT min(max(c.next_offset, coalesce(f.floor_offset, 0))) \
+                    FROM consumer_offsets c \
+                    LEFT JOIN log_floors f ON f.grp = c.grp AND f.partition = c.partition \
+                    WHERE c.partition = seg.lp AND c.grp NOT LIKE '%~%' \
+                      AND (seg.shared OR c.namespace IS NULL OR c.namespace = seg.namespace)), \
+                   CASE WHEN seg.shared THEN 0 ELSE h.next_offset END) AS need \
+        FROM seg \
+        JOIN log_heads h ON h.partition = seg.p \
+        JOIN log_starts s ON s.partition = seg.p \
+    ), firsts AS ( \
+        SELECT needs.*, \
+               (SELECT CASE WHEN end_offset > needs.at THEN start_offset END FROM log_batches \
+                WHERE partition = needs.p AND start_offset <= needs.at \
+                ORDER BY start_offset DESC LIMIT 1) AS first \
+        FROM needs \
+    ), runs AS ( \
+        SELECT firsts.*, \
+               min(head, \
+                   coalesce((SELECT CASE WHEN end_offset > firsts.need THEN start_offset END \
+                             FROM log_batches \
+                             WHERE partition = firsts.p AND start_offset <= firsts.need \
+                             ORDER BY start_offset DESC LIMIT 1), head), \
+                   coalesce((SELECT start_offset FROM log_batches \
+                             WHERE ?1 > 0 AND partition = firsts.p \
+                               AND start_offset >= firsts.first AND start_offset < firsts.need \
+                               AND created_at > ?2 \
+                             ORDER BY start_offset LIMIT 1), head)) AS stop \
+        FROM firsts \
+    ) \
+    SELECT runs.grp, runs.lp, runs.namespace, \
+           coalesce(sum(CASE WHEN runs.need > runs.first THEN runs.stop - runs.first END), 0), \
+           coalesce(sum(CASE WHEN runs.need > runs.first \
+                        THEN coalesce(e.start_byte, runs.head_byte) - b.start_byte END), 0) \
+    FROM runs \
+    LEFT JOIN log_batches b ON b.partition = runs.p AND b.start_offset = runs.first \
+    LEFT JOIN log_batches e ON e.partition = runs.p AND e.start_offset = runs.stop \
+    GROUP BY runs.grp, runs.lp, runs.namespace \
+    ORDER BY runs.grp, runs.lp";
 
 /// A `log_discards` row as [`discard_row`] decodes it.
 type DiscardRow = (
@@ -683,6 +745,27 @@ impl LogRetention for SqliteLog {
         })
     }
 
+    /// One statement, one snapshot.
+    async fn replay_holds(&self, keep: Duration) -> Result<Vec<ReplayHold>, LogError> {
+        let keep_micros = i64::try_from(keep.as_micros()).unwrap_or(i64::MAX);
+        let rows: Vec<(String, i64, String, i64, i64)> = sqlx::query_as(REPLAY_HOLDS)
+            .bind(keep_micros)
+            .bind(now_micros().saturating_sub(keep_micros))
+            .fetch_all(self.inner.db.reader())
+            .await
+            .map_err(backend)?;
+        Ok(rows
+            .into_iter()
+            .map(|(group, partition, namespace, entries, bytes)| ReplayHold {
+                group,
+                namespace,
+                partition: partition as u32,
+                entries: entries as u64,
+                bytes: bytes as u64,
+            })
+            .collect())
+    }
+
     /// Short write transactions of at most [`CHUNK_BATCHES`] batches or [`CHUNK_BYTES`] payload
     /// bytes each (see [`SqliteLog::trim_in_chunks`]). The trim lock is always acquired (module
     /// docs, "Locks").
@@ -771,6 +854,10 @@ impl LogRetention for SqliteLog {
         group: &str,
         raises: &[FloorRaise],
     ) -> Result<Option<Vec<Discard>>, LogError> {
+        // A replay never skips.
+        if is_replay_group(group).is_some() {
+            return Ok(Some(Vec::new()));
+        }
         let partitions = raises
             .iter()
             .map(|r| self.inner.check(r.partition))

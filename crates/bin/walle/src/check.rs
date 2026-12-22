@@ -10,7 +10,8 @@ use std::path::Path;
 use walle_core::migrations::MigrationStatus;
 use walle_core::preflight::{Finding, Severity};
 use walle_core::retention::{
-    BacklogDiscard, LimitKind, LogUsage, evaluate_backlogs, evaluate_unconsumed,
+    BacklogDiscard, LimitKind, LogUsage, ReplayHold, evaluate_backlogs, evaluate_unconsumed,
+    is_replay_group,
 };
 use walle_core::sink::SinkCheck;
 use walle_source_postgres::preflight::{SourceTarget, check_source};
@@ -478,8 +479,12 @@ async fn log_findings(config: &Config) -> Vec<Finding> {
             .await
             .map_err(|e| e.to_string())?;
         let usage = log.usage().await.map_err(|e| e.to_string())?;
+        let holds =
+            walle_api::ops::log::replay_holds(log.as_ref(), &usage, config.log.retention.keep)
+                .await
+                .map_err(|e| e.to_string())?;
         let orphans = log.orphans().await.map_err(|e| e.to_string())?;
-        Ok::<_, String>(Some((usage, orphans, configured)))
+        Ok::<_, String>(Some((usage, holds, orphans, configured)))
     };
     match tokio::time::timeout(LOG_TIMEOUT, read).await {
         Err(_) => vec![finding(
@@ -488,9 +493,9 @@ async fn log_findings(config: &Config) -> Vec<Finding> {
         )],
         Ok(Err(e)) => vec![finding(Severity::Fail, e)],
         Ok(Ok(None)) => Vec::new(),
-        Ok(Ok(Some((usage, orphans, configured)))) => {
+        Ok(Ok(Some((usage, holds, orphans, configured)))) => {
             let mut findings = namespace_findings(config, &usage);
-            findings.extend(backlog_findings(config, &usage, &configured));
+            findings.extend(backlog_findings(config, &usage, &holds, &configured));
             findings.extend(orphan_findings(config, &orphans));
             findings
         }
@@ -608,18 +613,28 @@ fn cluster_finding(
 /// One finding per consumer group in the log, with its backlog: at a `block` limit (Fail), at
 /// a `discard: old` limit or at or above 80 % of a limit (Warn), Ok otherwise. A group in no
 /// running instance's config nor in this one (`configured`) is a Warn whatever its backlog: it
-/// holds retention until forgotten, and never blocks (D4).
+/// holds retention until forgotten, and never blocks (D4). A replay's group is judged on what
+/// it alone holds (`holds`) against `log.replay.max_backlog` instead ([`replay_finding`]).
 fn backlog_findings(
     config: &Config,
     usage: &LogUsage,
+    holds: &[ReplayHold],
     configured: &std::collections::BTreeSet<String>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let groups = walle_api::ops::log::group_backlogs(usage, configured);
+    let groups = walle_api::ops::log::group_backlogs(usage, holds, configured);
     let sources = config.pipeline_sources();
     for state in evaluate_backlogs(usage, &|group| config.backlog_limits(group), &|group| {
         sources.get(group).cloned()
     }) {
+        if let Some(replay) = groups
+            .iter()
+            .find(|g| g.group == state.group)
+            .and_then(|g| g.replay.as_ref())
+        {
+            findings.push(replay_finding(config, replay));
+            continue;
+        }
         let limits = config.backlog_limits(&state.group);
         let configured = configured.contains(&state.group);
         let subject = match configured {
@@ -801,6 +816,42 @@ fn backlog_findings(
     findings
 }
 
+/// The finding of a replay's group: a Warn at or above 80 % of a `log.replay.max_backlog` limit
+/// (above it the replay fails), Ok otherwise. It never blocks a reader and is never an orphan.
+fn replay_finding(config: &Config, replay: &walle_api::dto::ReplayGroupView) -> Finding {
+    let limits = config.log.replay.limits();
+    let near = |value: u64, max: Option<u64>| {
+        max.is_some_and(|max| u128::from(value) * 100 >= u128::from(max) * NEAR_LIMIT_PERCENT)
+    };
+    let severity = match near(replay.held_bytes, limits.max_bytes)
+        || near(replay.held_entries, limits.max_messages)
+    {
+        true => Severity::Warn,
+        false => Severity::Ok,
+    };
+    let limit = match (limits.max_bytes, limits.max_messages) {
+        (None, None) => "with no limit".to_owned(),
+        (bytes, messages) => {
+            let bytes = bytes.map(|max| bytesize::ByteSize(max).to_string());
+            let messages = messages.map(|max| format!("{max} entries"));
+            let limits: Vec<String> = bytes.into_iter().chain(messages).collect();
+            format!("and fails above {}", limits.join(" or "))
+        }
+    };
+    Finding::new(
+        &format!("replay {}", replay.id),
+        "backlog",
+        severity,
+        format!(
+            "of pipeline {}: it alone holds {} entries, {} of the log, {limit} \
+             (log.replay.max_backlog)",
+            replay.pipeline,
+            replay.held_entries,
+            bytesize::ByteSize(replay.held_bytes),
+        ),
+    )
+}
+
 /// The namespaces of the log against this config (decisions N8, N9): a Fail per pipeline whose
 /// consumer group records another source's namespace (its workers refuse it,
 /// `NamespaceMismatch`), and a finding per namespace no group reads, held to `log.backlog`: a
@@ -873,6 +924,8 @@ fn namespace_findings(config: &Config, usage: &LogUsage) -> Vec<Finding> {
 fn orphan_findings(config: &Config, orphans: &[(String, i64)]) -> Vec<Finding> {
     orphans
         .iter()
+        // A replay's group is never an orphan, whatever an older walle recorded.
+        .filter(|(group, _)| is_replay_group(group).is_none())
         .map(|(group, first_seen)| {
             let at = |micros: i64| {
                 let at = std::time::UNIX_EPOCH
@@ -1347,6 +1400,49 @@ pipelines:
         let config = Config::load(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         config
+    }
+
+    /// The findings of a log without replays.
+    fn backlog_findings(
+        config: &Config,
+        usage: &LogUsage,
+        configured: &std::collections::BTreeSet<String>,
+    ) -> Vec<Finding> {
+        super::backlog_findings(config, usage, &[], configured)
+    }
+
+    /// A replay's group is judged on what it alone holds against `log.replay.max_backlog`: over
+    /// every `log.backlog` limit and in no config, it is neither a block nor an orphan.
+    #[test]
+    fn check_shows_a_replay_group_as_a_replay() {
+        let config = load(&format!(
+            "{MINIMAL}log: {{ backlog: {{ max_messages: 1 }}, \
+             replay: {{ max_backlog: {{ max_messages: 10 }} }} }}\n"
+        ));
+        let usage = usage(&[("gone~rp-7", 50, 5_000, 0)]);
+        for (entries, severity) in [(7, Severity::Ok), (8, Severity::Warn)] {
+            let hold = ReplayHold {
+                group: "gone~rp-7".into(),
+                namespace: "main".into(),
+                partition: 0,
+                entries,
+                bytes: 700,
+            };
+            let findings = super::backlog_findings(&config, &usage, &[hold], &ids(&config));
+            let [f] = &findings[..] else {
+                panic!("{findings:?}")
+            };
+            assert_eq!((f.subject.as_str(), f.severity), ("replay rp-7", severity));
+            assert!(
+                f.message.contains(&format!(
+                    "of pipeline gone: it alone holds {entries} entries"
+                )) && f.message.contains("fails above 10.0 GiB or 10 entries"),
+                "{}",
+                f.message
+            );
+            assert!(!f.message.contains("forget"), "{}", f.message);
+        }
+        assert!(orphan_findings(&config, &[("gone~rp-7".to_owned(), 0)]).is_empty());
     }
 
     fn usage(groups: &[(&str, u64, u64, i64)]) -> LogUsage {

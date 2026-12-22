@@ -26,6 +26,7 @@ The internal log: partitions, retention and default backlog limits.
 | `log.backlog` | object |  | The default backlog limits of every consumer group, configured or orphaned, and of a source's namespace no pipeline reads. |
 | `log.orphan_grace` | string or null | `1d` | Forget a consumer group whose pipeline no running instance has, after this (1m to 365d); `null`: never. A humantime duration, e.g. `30s`. |
 | `log.partitions` | integer | `16` | Partitions of each source's log namespace; greater than 0. Fixed when the log is created: a start with another count fails. |
+| `log.replay` | object |  | Replays of the log. |
 | `log.retention` | object |  | How the janitor trims the log. |
 
 ### `log.backlog`
@@ -38,6 +39,23 @@ The default backlog limits of every consumer group, configured or orphaned, and 
 | `log.backlog.max_age` | string or null | `null` | Oldest change in a backlog, above 0. `null`: no limit. A humantime duration, e.g. `30s`. |
 | `log.backlog.max_bytes` | string or integer or null | `10GiB` | Most bytes in a backlog, at least 1MiB. `null`: no limit. A byte size, e.g. `512MiB`. |
 | `log.backlog.max_messages` | integer or null | `null` | Most changes in a backlog, at least 1. `null`: no limit. |
+
+### `log.replay`
+
+Replays of the log.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `log.replay.max_backlog` | object |  | The most of the log one replay may hold on its own: changes that every pipeline is past and that are older than `log.retention.keep`, kept only for the replay. A replay above a limit fails and releases them. |
+
+### `log.replay.max_backlog`
+
+The most of the log one replay may hold on its own: changes that every pipeline is past and that are older than `log.retention.keep`, kept only for the replay. A replay above a limit fails and releases them.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `log.replay.max_backlog.max_bytes` | string or integer or null | `10GiB` | Most bytes one replay may hold on its own, at least 1MiB. `null`: no limit. A byte size, e.g. `512MiB`. |
+| `log.replay.max_backlog.max_messages` | integer or null | `null` | Most changes one replay may hold on its own, at least 1. `null`: no limit. |
 
 ### `log.retention`
 
