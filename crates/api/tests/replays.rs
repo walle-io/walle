@@ -1060,3 +1060,14 @@ fn a_keys_items_are_free_objects() {
         "{keys}"
     );
 }
+
+#[tokio::test]
+async fn a_replay_that_ends_under_a_filtered_list_is_left_out() {
+    let app = seeded().await;
+    let replay = ReplayId(started(&app).await);
+    app.replays.claim_running(&replay, 1, 9).await.unwrap();
+    app.replays.test_cancel_after_next_read();
+    let reply = app.get(VIEWER, &format!("{LIST}?state=running")).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body, json!([]));
+}

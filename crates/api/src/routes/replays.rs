@@ -393,6 +393,8 @@ pub async fn list(context: ApiContext, RawQuery(query): RawQuery) -> Result<Resp
         .map_err(op_error)?;
     let views: Vec<ReplayView> = read
         .into_iter()
+        // One can have ended since it was listed, and is returned as it ended.
+        .filter(|(replay, _)| states.is_empty() || states.contains(&replay.state))
         .map(|(replay, progress)| view(replay, progress, data))
         .collect();
     Ok(respond(StatusCode::OK, views, data, REDACTED))
