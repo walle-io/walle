@@ -264,15 +264,7 @@ impl ReplayRunner {
 
     /// The runs see the stop themselves: wait for them, then end them.
     async fn stop(&self, mut state: State, give_up: CancellationToken) {
-        let drain = |state: &mut State, limit| {
-            let all = async {
-                while let Some(joined) = state.tasks.join_next().await {
-                    state.settle(joined);
-                }
-            };
-            tokio::time::timeout(limit, all)
-        };
-        if drain(&mut state, self.drain).await.is_ok() {
+        if state.settle_all(self.drain).await {
             return;
         }
         for (id, active) in &state.active {
@@ -285,7 +277,7 @@ impl ReplayRunner {
         }
         give_up.cancel();
         // What is left then is aborted: its lease goes back as its task is dropped.
-        let _ = drain(&mut state, ABORT_WAIT).await;
+        state.settle_all(ABORT_WAIT).await;
     }
 
     /// Cancels the runs whose replays have ended, and starts what may start.
@@ -487,6 +479,16 @@ impl State {
             self.backoff.remove(&id);
         }
         Some(outcome)
+    }
+
+    /// Waits at most `limit` for every task to end; `true` once all have.
+    async fn settle_all(&mut self, limit: Duration) -> bool {
+        let all = async {
+            while let Some(joined) = self.tasks.join_next().await {
+                self.settle(joined);
+            }
+        };
+        tokio::time::timeout(limit, all).await.is_ok()
     }
 
     fn warn(&mut self, error: &ReplayError) {
@@ -764,12 +766,21 @@ impl Attempt {
                     return true;
                 }
                 Err(error) if refused(&error) => {
-                    tracing::info!(replay = %replay.id, %error, "a replay's end was not recorded: it is not this run's any more");
+                    tracing::info!(
+                        replay = %replay.id,
+                        %error,
+                        "a replay's end was not recorded: it is not this run's any more"
+                    );
                     self.recorded.store(true, Ordering::Relaxed);
                     return true;
                 }
                 Err(error) => {
-                    tracing::warn!(replay = %replay.id, %error, retry_in = ?wait, "cannot record a replay's end; retrying");
+                    tracing::warn!(
+                        replay = %replay.id,
+                        %error,
+                        retry_in = ?wait,
+                        "cannot record a replay's end; retrying"
+                    );
                 }
             }
             tokio::select! {

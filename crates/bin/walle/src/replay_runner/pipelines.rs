@@ -66,8 +66,9 @@ impl PipelineReplays {
         }
         let target = replay.target.as_deref();
         pipeline.for_replay(target).map_err(|_| {
+            // A member that has it would run the replay instead (see the runner's module docs).
             format!(
-                "the config has no replay target {} of pipeline {id} any more \
+                "no running instance has replay target {} of pipeline {id} in its config \
                  (pipelines[].replay.targets)",
                 target.unwrap_or_default()
             )

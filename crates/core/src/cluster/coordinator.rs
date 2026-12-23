@@ -111,7 +111,8 @@ pub enum ScopeKind {
 }
 
 impl ScopeKind {
-    /// The lease of `item`; `None` in a scope whose items are no leases, and for a partition item that is not a number.
+    /// The lease of `item`; `None` in a scope whose items are no leases, and for a partition item
+    /// that is not a number.
     pub fn lease(&self, item: &str) -> Option<LeaseName> {
         match self {
             ScopeKind::Readers => Some(LeaseName::Reader {

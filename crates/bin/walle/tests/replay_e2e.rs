@@ -5,6 +5,7 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,13 +63,20 @@ impl Got {
     }
 }
 
-/// Accepts and records everything.
-#[derive(Clone, Default)]
-struct Hook(Arc<Mutex<Vec<Got>>>);
+/// Records what it accepts: everything, or only so many changes ([`Hook::accept`]).
+#[derive(Clone)]
+struct Hook {
+    got: Arc<Mutex<Vec<Got>>>,
+    limit: Arc<AtomicUsize>,
+}
 
 impl Hook {
     async fn start() -> (MockServer, Hook) {
-        let (server, hook) = (MockServer::start().await, Hook::default());
+        let hook = Hook {
+            got: Arc::default(),
+            limit: Arc::new(AtomicUsize::new(usize::MAX)),
+        };
+        let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(hook.clone())
             .mount(&server)
@@ -77,7 +85,13 @@ impl Hook {
     }
 
     fn got(&self) -> Vec<Got> {
-        self.0.lock().unwrap().clone()
+        self.got.lock().unwrap().clone()
+    }
+
+    /// Answer 503 to what would make it more than `changes` in all, until the next call. However
+    /// slow the host is, a replay that needs more cannot end meanwhile.
+    fn accept(&self, changes: usize) {
+        self.limit.store(changes, Ordering::SeqCst);
     }
 
     /// Those of replay `id`.
@@ -102,7 +116,11 @@ impl Respond for Hook {
             headers: headers.clone(),
             change: change.clone(),
         });
-        self.0.lock().unwrap().extend(got);
+        let mut accepted = self.got.lock().unwrap();
+        if accepted.len() + changes.len() > self.limit.load(Ordering::SeqCst) {
+            return ResponseTemplate::new(503);
+        }
+        accepted.extend(got);
         ResponseTemplate::new(200)
     }
 }
@@ -168,6 +186,7 @@ pipelines:
   - id: {PIPELINE}
     source: e2e
     sink: {{ kind: webhook, config: {{ url: "{live}/hook" }} }}
+    on_failure: {{ retry: {{ initial: 50ms, max: 500ms }} }}
     replay:
       targets:
         side: {{ kind: webhook, config: {{ url: "{side}/side" }} }}
@@ -317,7 +336,7 @@ fn assert_in_order(got: &[Got]) {
     }
 }
 
-/// A replay to the target runs beside live delivery: each receiver gets exactly its own, with the
+/// A replay to the target runs beside live delivery, also while the target is down: each receiver gets exactly its own, with the
 /// headers and marks that tell which is which. Then one to the pipeline's own sink.
 async fn replay_beside_live(mode: Mode) {
     const OLD: i64 = 40;
@@ -330,9 +349,9 @@ async fn replay_beside_live(mode: Mode) {
     })
     .await;
 
-    // At this rate it takes about eight seconds, in which the other rows are inserted.
     let ranges = h.everything().await;
-    let id = h.replay(Some("side"), ranges.clone(), 5).await;
+    h.side.accept(OLD as usize / 2);
+    let id = h.replay(Some("side"), ranges.clone(), 10).await;
     until("the replay has begun", || !h.side.got().is_empty()).await;
     h.insert(OLD + 1..=ALL).await;
     until("live delivers beside it", || {
@@ -342,8 +361,9 @@ async fn replay_beside_live(mode: Mode) {
     assert_eq!(
         h.get(&id).await.state,
         ReplayState::Running,
-        "it still runs"
+        "it waits for its target"
     );
+    h.side.accept(usize::MAX);
     let replay = h.completed(&id, &mut walle).await;
 
     let (live, side) = (h.live.got(), h.side.got());
@@ -437,9 +457,14 @@ async fn replay_across_restarts(mode: Mode) {
     exec(&h.src, "update items set v = 1").await;
     let all = 2 * ROWS as usize;
     until("live delivers", || h.live.got().len() == all).await;
-    let id = h.replay(Some("side"), h.everything().await, 20).await;
+    // Until the last run the target takes less than all, so neither the stop nor the kill can come
+    // after the end. A call carries at most one second's allowance.
+    const RATE: u32 = 20;
+    const MORE: usize = 30;
+    h.side.accept(MORE + RATE as usize);
+    let id = h.replay(Some("side"), h.everything().await, RATE).await;
 
-    until("the replay is under way", || h.side.got().len() >= 30).await;
+    until("the replay is under way", || h.side.got().len() >= MORE).await;
     walle.terminate().await;
     let stopped = h.get(&id).await;
     assert_eq!(
@@ -451,14 +476,16 @@ async fn replay_across_restarts(mode: Mode) {
     let first = h.side.got().len();
     assert!(first < all, "stopped before its end");
 
+    h.side.accept(first + MORE + RATE as usize);
     let mut walle = h.start().await;
-    until("it is resumed", || h.side.got().len() >= first + 30).await;
+    until("it is resumed", || h.side.got().len() >= first + MORE).await;
     walle.child.kill().expect("kill -9");
     walle.child.wait().expect("it is gone");
     let killed = h.get(&id).await;
     assert_eq!(killed.state, ReplayState::Running);
     assert!(killed.epoch > stopped.epoch);
-    assert!(h.side.got().len() < 2 * all);
+    assert!(h.side.got().len() < all, "killed before its end");
+    h.side.accept(usize::MAX);
 
     let mut walle = h.start().await;
     let replay = h.completed(&id, &mut walle).await;

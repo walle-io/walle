@@ -193,6 +193,8 @@ struct Store {
     /// How many of the next `finish` and `progress` calls fail.
     fail_finish: AtomicUsize,
     fail_progress: AtomicUsize,
+    /// Another member claims this one just before the next claim gets through.
+    claimed_first: Mutex<Option<ReplayId>>,
     /// Cancels the replay before a `finish` gets through.
     cancel_first: AtomicBool,
 }
@@ -252,6 +254,10 @@ impl ReplayStore for Store {
         max_running: u32,
     ) -> Result<Replay, ReplayError> {
         self.called("claim_running");
+        let first = self.claimed_first.lock().unwrap().take();
+        if let Some(first) = first {
+            self.inner.claim_running(&first, 7, max_running).await?;
+        }
         self.inner.claim_running(id, epoch, max_running).await
     }
 
@@ -322,6 +328,7 @@ impl Fixture {
             calls: Mutex::default(),
             fail_finish: AtomicUsize::new(0),
             fail_progress: AtomicUsize::new(0),
+            claimed_first: Mutex::default(),
             cancel_first: AtomicBool::new(false),
         };
         Self {
@@ -598,7 +605,8 @@ async fn a_stop_waits_no_longer_than_the_drain() {
     let process = f.single(&deliver);
     f.until_state(&id, ReplayState::Running).await;
     let took = process.stop().await;
-    assert!(took >= DRAIN && took <= DRAIN + ABORT_WAIT, "{took:?}");
+    // It is told to end, and does: it is not aborted.
+    assert!(took >= DRAIN && took < DRAIN + ABORT_WAIT / 2, "{took:?}");
     assert_eq!(f.state(&id).await, ReplayState::Running);
     assert_eq!(deliver.load.lock().unwrap()[PIPELINE].0, 0);
 }
@@ -744,6 +752,8 @@ async fn runner_respects_max_running() {
         let mut order = deliver.ids();
         order.retain(|id| *id != other);
         assert_eq!(order, ids, "oldest first");
+        let claims = f.store.calls("claim_running");
+        assert_eq!(claims, ids.len() + 1, "none is claimed in vain");
     }
 }
 
@@ -759,6 +769,24 @@ async fn a_running_replay_is_resumed_before_a_pending_one_starts() {
     assert_eq!(deliver.ids(), [left, older]);
     assert_eq!(deliver.most(PIPELINE), 1);
     assert!(!deliver.runs()[0].first_run && deliver.runs()[1].first_run);
+}
+
+/// More are left Running than may run now, because the limit was lowered: they are resumed one after
+/// the other.
+#[tokio::test(start_paused = true)]
+async fn a_lowered_limit_holds_for_what_is_resumed() {
+    let f = Fixture::new().await;
+    let ids = [f.create().await, f.create().await, f.create().await];
+    for id in &ids {
+        f.store.inner.claim_running(id, 7, 3).await.unwrap();
+    }
+    let deliver = Arc::new(Scripted::new(|_, _| completes_after(2)));
+    let _process = f.single(&deliver);
+    for id in &ids {
+        f.until_state(id, ReplayState::Completed).await;
+    }
+    assert_eq!(deliver.ids(), ids);
+    assert_eq!(deliver.most(PIPELINE), 1);
 }
 
 /// What the config refuses fails the replay with the reason; what is only away does not.
@@ -933,11 +961,13 @@ impl Member {
         drop(self.process);
     }
 
+    /// Returns how long it took, until the coordinator has left: it waits for every lease.
     async fn stop(self) -> Duration {
+        let begun = Instant::now();
         self.stop.cancel();
-        let took = self.process.stop().await;
+        self.process.stop().await;
         self.coordinator.await.unwrap();
-        took
+        begun.elapsed()
     }
 }
 
@@ -965,15 +995,36 @@ async fn the_limit_holds_across_members() {
         }
         assert_eq!(deliver.most(PIPELINE), max as usize);
         assert_eq!(deliver.ids(), ids);
+        seconds(1).await;
+        for id in &ids {
+            assert_eq!(cluster.holder(id).await, None, "handed back at its end");
+        }
         let epochs = deliver.runs();
         assert!(epochs.iter().all(|r| r.epoch > EPOCH && r.first_run));
         for member in members {
             member.stop().await;
         }
-        for id in &ids {
-            assert_eq!(cluster.holder(id).await, None);
-        }
     }
+}
+
+/// Another member, which cannot run the older replay, starts the younger one between this member's
+/// look and its claim: the claim is refused, and the older one waits its turn.
+#[tokio::test(start_paused = true)]
+async fn a_claim_refused_at_the_limit_waits() {
+    let (f, cluster) = (Fixture::new().await, Cluster::new());
+    let (older, younger) = (f.create().await, f.create().await);
+    *f.store.claimed_first.lock().unwrap() = Some(younger.clone());
+    let deliver = Arc::new(Scripted::new(|_, _| completes_after(1)));
+    let _a = cluster.join(1, &f, &deliver);
+    f.until_state(&younger, ReplayState::Running).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(f.store.calls("claim_running"), 1);
+    assert_eq!(f.state(&older).await, ReplayState::Pending);
+    assert_eq!(deliver.runs(), []);
+    // Nobody runs the younger one, so it is resumed here, and then it is the older one's turn.
+    f.until_state(&older, ReplayState::Completed).await;
+    assert_eq!(deliver.ids(), [younger, older]);
+    assert_eq!(deliver.most(PIPELINE), 1);
 }
 
 /// Members with different limits, as in a rolling deploy: each keeps to its own, counting the
@@ -1096,7 +1147,7 @@ async fn a_replay_is_left_to_a_member_with_its_target() {
     let _new = cluster.join(2, &f, &new);
     f.until_state(&id, ReplayState::Running).await;
     seconds(2 * NO_TARGET_GRACE.as_secs()).await;
-    assert_eq!(new.ids(), [id.clone()]);
+    assert_eq!(new.ids(), std::slice::from_ref(&id));
     assert_eq!(old.ids(), [other]);
     assert_eq!(f.state(&id).await, ReplayState::Running);
 }
@@ -1239,7 +1290,7 @@ async fn a_config_that_lost_the_replay_refuses_it() {
         (of_main(None), None),
         (
             of_main(Some("nope")),
-            Some("the config has no replay target nope of pipeline orders any more"),
+            Some("no running instance has replay target nope of pipeline orders in its config"),
         ),
         (
             elsewhere,
