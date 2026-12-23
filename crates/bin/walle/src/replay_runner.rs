@@ -442,9 +442,9 @@ impl ReplayRunner {
                 coordinator,
             } => {
                 let name = LeaseName::Replay { id: id.0.clone() };
-                let guard = coordinator.acquire(&name).await?;
                 // Not when the coordinator stopped just now: it hands the lease back itself.
-                guard.adopt().then(|| Hold {
+                let guard = coordinator.acquire(&name).await?.adopt()?;
+                Some(Hold {
                     lease: ConsumerLease {
                         member: member.to_string(),
                         epoch: guard.epoch(),

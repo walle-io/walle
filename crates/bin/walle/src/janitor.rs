@@ -381,7 +381,13 @@ impl Janitor {
     /// ([`ReplayStore::release_ended`] decides which: a row in `usage` may be of a replay that was
     /// created or ended since, so nothing is deleted on its account). The next tick trims. A
     /// failing store is logged and does not hold up the rest of the tick.
+    ///
+    /// The lease of a replay that ended after its runner died is deleted in every tick: such a
+    /// replay has no group in the log any more.
     async fn end_replays(&mut self, usage: &LogUsage, holds: &[ReplayHold]) {
+        if let Err(error) = self.settings.replays.clear_ended_leases().await {
+            self.warn_replays(&error);
+        }
         if !usage.has_replay_groups() {
             return;
         }
@@ -2883,10 +2889,12 @@ mod tests {
         running.stop().await;
     }
 
-    /// A replay store whose `list` fails while `broken`.
+    /// A replay store whose `list` fails while `broken`, and that counts how often the leases of
+    /// ended replays were cleared.
     struct Unlistable {
         inner: Arc<MemoryReplays>,
         broken: AtomicBool,
+        cleared: AtomicUsize,
     }
 
     #[async_trait]
@@ -2961,6 +2969,34 @@ mod tests {
         async fn release_ended(&self) -> Result<Vec<String>, ReplayError> {
             self.inner.release_ended().await
         }
+
+        async fn clear_ended_leases(&self) -> Result<(), ReplayError> {
+            self.cleared.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// The lease of a replay whose runner died is cleared after the replay has ended, when none of
+    /// its rows are in the log any more.
+    #[tokio::test]
+    async fn leases_of_ended_replays_are_cleared_without_a_group_in_the_log() {
+        let log = Arc::new(MemoryLog::new(1));
+        fill(&log, 0, 2, 10).await;
+        commit(&log, "live", 0, 10).await;
+        let store = Arc::new(Unlistable {
+            inner: Arc::new(MemoryReplays::new(log.clone())),
+            broken: AtomicBool::new(false),
+            cleared: AtomicUsize::new(0),
+        });
+        let settings = JanitorSettings {
+            replays: store.clone(),
+            ..settings(&["live"], Fixed::with(&["live"]))
+        };
+        let limits: Limits = Arc::new(|_| BacklogLimits::default());
+        let mut running = start(log, settings, limits);
+        running.ticks(2).await;
+        assert!(store.cleared.load(Ordering::SeqCst) > 0);
+        running.stop().await;
     }
 
     /// An orphan that cannot be forgotten stays one, and the tick goes on: the block state is
@@ -2978,6 +3014,7 @@ mod tests {
         let store = Arc::new(Unlistable {
             inner: Arc::new(MemoryReplays::new(log.clone())),
             broken: AtomicBool::new(true),
+            cleared: AtomicUsize::new(0),
         });
         let configured = ["live", "old"];
         let settings = JanitorSettings {

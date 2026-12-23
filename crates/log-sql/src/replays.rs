@@ -72,6 +72,39 @@ macro_rules! delete_ended {
     };
 }
 
+/// The replays of pipeline `$1` (`NULL`: every one) in one of `$2` (empty: any state), in the order
+/// they were created.
+const LIST: &str = concat!(
+    "SELECT ",
+    columns!(),
+    " FROM walle.replays \
+     WHERE ($1::text IS NULL OR pipeline = $1) \
+       AND (cardinality($2::text[]) = 0 OR state = ANY($2)) \
+     ORDER BY seq"
+);
+
+/// [`LIST`] of states that are all open. It states so, for the partial index `replays_open`: no
+/// plan for `$2` alone can use that.
+const LIST_OPEN: &str = concat!(
+    "SELECT ",
+    columns!(),
+    " FROM walle.replays \
+     WHERE state IN ('pending', 'running') \
+       AND ($1::text IS NULL OR pipeline = $1) AND state = ANY($2::text[]) \
+     ORDER BY seq"
+);
+
+/// Deletes the leases of replays that have ended and that nobody holds. Every renewal reads every
+/// lease row, and there is a new one for each replay. Nothing is lost with a row: an ended replay
+/// never runs again, and its epochs are in its record. A row somebody has locked is left for the
+/// next time.
+pub(crate) const CLEAR_ENDED_LEASES: &str = "DELETE FROM walle.leases WHERE name IN ( \
+         SELECT l.name FROM walle.leases AS l \
+         JOIN walle.replays AS r ON l.name = 'replay:' || r.id \
+         WHERE r.state NOT IN ('pending', 'running') \
+           AND (l.holder IS NULL OR l.expires_at < clock_timestamp()) \
+         FOR UPDATE OF l SKIP LOCKED)";
+
 /// Postgres-backed `ReplayStore`.
 pub struct PgReplays {
     pool: PgPool,
@@ -416,23 +449,17 @@ impl ReplayStore for PgReplays {
         pipeline: Option<&str>,
         states: &[ReplayState],
     ) -> Result<Vec<Replay>, ReplayError> {
+        let open = !states.is_empty() && states.iter().all(|s| !s.is_terminal());
         let states: Vec<&str> = states.iter().map(|s| s.as_str()).collect();
-        sqlx::query(concat!(
-            "SELECT ",
-            columns!(),
-            " FROM walle.replays \
-             WHERE ($1::text IS NULL OR pipeline = $1) \
-               AND (cardinality($2::text[]) = 0 OR state = ANY($2)) \
-             ORDER BY seq"
-        ))
-        .bind(pipeline)
-        .bind(states)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(backend)?
-        .iter()
-        .map(replay_row)
-        .collect()
+        sqlx::query(if open { LIST_OPEN } else { LIST })
+            .bind(pipeline)
+            .bind(states)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(backend)?
+            .iter()
+            .map(replay_row)
+            .collect()
     }
 
     /// The claims of one pipeline's replays take turns on its start lock, and the count is a
@@ -559,5 +586,65 @@ impl ReplayStore for PgReplays {
         .fetch_all(&self.pool)
         .await
         .map_err(backend)
+    }
+
+    async fn clear_ended_leases(&self) -> Result<(), ReplayError> {
+        sqlx::query(CLEAR_ENDED_LEASES)
+            .execute(&self.pool)
+            .await
+            .map_err(backend)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::AssertSqlSafe;
+    use sqlx::postgres::PgPoolOptions;
+    use walle_testkit::pg::PgContainer;
+
+    use super::*;
+
+    /// The runners' query uses the index of open replays, also in a plan that does not know its
+    /// parameters, which a prepared statement gets after some calls.
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn open_replays_are_listed_by_their_index() {
+        let pg = PgContainer::start().await;
+        pg.create_db("open_replays").await;
+        // One connection: the settings and the prepared statement are the session's.
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&pg.url("open_replays"))
+            .await
+            .unwrap();
+        PgReplays::from_pool(pool.clone()).await.unwrap();
+        for sql in [
+            // What a replay leaves for good, and one that is open.
+            "INSERT INTO walle.replays \
+                 (seq, id, pipeline, namespace, selection, ranges, state, created_at, updated_at) \
+             SELECT n, 'rp-' || n, 'p', 's', '\"offsets\"', '[]', \
+                    CASE n WHEN 5000 THEN 'running' ELSE 'completed' END, 0, 0 \
+             FROM generate_series(1, 5000) AS n",
+            "ANALYZE walle.replays",
+            "SET plan_cache_mode = force_generic_plan",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let prepare = format!("PREPARE open_replays (text, text[]) AS {LIST_OPEN}");
+        sqlx::raw_sql(AssertSqlSafe(prepare))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let explain = "EXPLAIN EXECUTE open_replays (NULL, '{pending,running}')";
+        let plan: Vec<String> = sqlx::raw_sql(explain)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<String, _>(0))
+            .collect();
+        let plan = plan.join("\n");
+        assert!(plan.contains("replays_open"), "{plan}");
     }
 }

@@ -1172,8 +1172,7 @@ async fn a_replay_lease_is_taken_on_request_and_renewed() {
     let (one, two) = tokio::join!(a.handle.acquire(&name), b.handle.acquire(&name));
     assert_ne!(one.is_some(), two.is_some(), "one of them gets it");
     let (a, b) = if one.is_some() { (a, b) } else { (b, a) };
-    let guard = one.or(two).unwrap();
-    assert!(guard.adopt());
+    let guard = one.or(two).unwrap().adopt().expect("fresh");
     tokio::time::sleep(3 * TTL).await;
     assert!(guard.is_valid(), "renewed");
     assert!(b.handle.acquire(&name).await.is_none());
@@ -1182,6 +1181,7 @@ async fn a_replay_lease_is_taken_on_request_and_renewed() {
     wait_until(RENEW, || a.held(REPLAYS).is_empty()).await;
     assert!(!guard.is_valid());
     let next = b.handle.acquire(&name).await.expect("free");
+    let next = next.adopt().expect("fresh");
     assert!(next.epoch() > guard.epoch());
 }
 
@@ -1194,11 +1194,11 @@ async fn a_replay_lease_moves_on() {
     let b = Member::spawn(store.clone(), 1, replays(&["p"]), false);
     let name = replay("rp-1");
     let guard = a.handle.acquire(&name).await.expect("free");
-    assert!(guard.adopt());
+    let guard = guard.adopt().expect("fresh");
     a.handle.relinquish(&name, guard.epoch(), "fenced");
     assert!(a.handle.acquire(&name).await.is_none(), "backs off");
     let guard = b.handle.acquire(&name).await.expect("free for the other");
-    assert!(guard.adopt());
+    let guard = guard.adopt().expect("fresh");
     b.crash();
     tokio::time::sleep(TTL / 2).await;
     assert!(a.handle.acquire(&name).await.is_none(), "not expired");
@@ -1215,7 +1215,7 @@ async fn a_stop_waits_for_a_replay() {
     let a = Member::spawn(store.clone(), 0, replays(&["p"]), false);
     let (running, unwanted, idle) = (replay("rp-1"), replay("rp-2"), replay("rp-3"));
     let guard = a.handle.acquire(&running).await.expect("free");
-    assert!(guard.adopt());
+    let guard = guard.adopt().expect("fresh");
     let _idle = a.handle.acquire(&idle).await.expect("free");
     {
         let acquire = a.handle.acquire(&unwanted);
@@ -1240,4 +1240,35 @@ async fn a_stop_waits_for_a_replay() {
     a.handle.release(&running, guard.epoch());
     wait_until(RENEW, || a.join.is_finished()).await;
     assert_eq!(holder(&running).await, None);
+}
+
+/// Whoever asked for a replay's lease goes away before it adopts it: with the answer in hand, with
+/// the answer sent and not looked at, or before the answer. The lease goes back each time, so
+/// another member can take it, instead of being renewed for nobody.
+#[tokio::test(start_paused = true)]
+async fn a_replay_lease_nobody_adopts_goes_back() {
+    let store = store();
+    let a = Member::spawn(store.clone(), 0, replays(&["p"]), false);
+    let b = Member::spawn(store.clone(), 1, replays(&["p"]), false);
+    let name = replay("rp-1");
+    for answered in [None, Some(false), Some(true)] {
+        match answered {
+            Some(true) => drop(a.handle.acquire(&name).await.expect("free")),
+            answered => {
+                let acquire = a.handle.acquire(&name);
+                tokio::pin!(acquire);
+                assert!(futures::poll!(&mut acquire).is_pending());
+                if answered.is_some() {
+                    // The coordinator answers; the future is not polled again.
+                    wait_until(RENEW, || a.held(REPLAYS).len() == 1).await;
+                }
+            }
+        }
+        wait_until(RENEW, || a.held(REPLAYS).is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let lease = b.handle.acquire(&name).await.expect("free for the other");
+        let guard = lease.adopt().expect("fresh");
+        b.handle.release(&name, guard.epoch());
+        wait_until(RENEW, || b.held(REPLAYS).is_empty()).await;
+    }
 }

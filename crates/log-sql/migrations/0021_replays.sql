@@ -52,3 +52,6 @@ CREATE TABLE walle.replays (
 );
 
 CREATE INDEX replays_pipeline_state ON walle.replays (pipeline, state);
+-- For the runners, which list the replays that have not ended every second. Ended ones are kept, so
+-- the table grows and this index does not. A query uses it only if it has this condition as it is.
+CREATE INDEX replays_open ON walle.replays (seq) WHERE state IN ('pending', 'running');

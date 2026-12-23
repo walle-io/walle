@@ -13,7 +13,8 @@ use walle_core::cluster::{
     ChangeToken, ClusterView, FencingFloor, Grant, LeaseError, LeaseName, LeaseStore, MemberId,
     Membership, Renewal,
 };
-use walle_log_sql::PgLeases;
+use walle_core::replay::ReplayStore as _;
+use walle_log_sql::{PgLeases, PgReplays};
 use walle_testkit::lease_conformance::{self as c, LeaseHarness};
 use walle_testkit::pg::PgContainer;
 
@@ -277,4 +278,35 @@ async fn ended_replays_leave_no_lease_rows() {
         .unwrap()
         .unwrap();
     assert_eq!(grant.epoch, floor.unsigned_abs() + 1);
+}
+
+/// The runner of a replay died, and the replay was cancelled: nobody hands its lease back, so the
+/// store clears the row, but not before the lease has expired.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn the_lease_of_a_dead_runner_is_cleared_once_its_replay_ended() {
+    let pg = PgContainer::start().await;
+    let h = fresh_store(&pg).await;
+    let replays = PgReplays::from_pool(h.pool.clone()).await.unwrap();
+    let name = LeaseName::Replay {
+        id: "rp-1-a".into(),
+    };
+    h.set_floor(&name, 5).await;
+    let member = MemberId(uuid::Uuid::from_u128(1));
+    let ttl = Duration::from_secs(1);
+    let left = async || h.list().await.unwrap().leases.len();
+    h.try_acquire(&member, &name, ttl).await.unwrap().unwrap();
+    tokio::time::sleep(2 * ttl).await;
+    replays.clear_ended_leases().await.unwrap();
+    assert_eq!(left().await, 1, "it may be taken over");
+    h.try_acquire(&member, &name, ttl).await.unwrap().unwrap();
+    sqlx::query("UPDATE walle.replays SET state = 'cancelled'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    replays.clear_ended_leases().await.unwrap();
+    assert_eq!(left().await, 1, "it is still held");
+    tokio::time::sleep(2 * ttl).await;
+    replays.clear_ended_leases().await.unwrap();
+    assert_eq!(left().await, 0);
 }

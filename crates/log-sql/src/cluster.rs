@@ -28,6 +28,7 @@ use walle_core::cluster::{
 };
 
 use crate::postgres::migrate;
+use crate::replays::CLEAR_ENDED_LEASES;
 
 /// `LISTEN`/`NOTIFY` channel; the payload is the lease name or member scope (informational).
 pub const CLUSTER_CHANNEL: &str = "walle_cluster";
@@ -88,27 +89,6 @@ impl PgLeases {
             changes,
             listener,
         })
-    }
-}
-
-impl PgLeases {
-    /// Deletes the leases of replays that have ended and that nobody holds: every renewal reads
-    /// every lease row, and there is a new one for each replay. Nothing is lost with a row: an
-    /// ended replay never runs again, and its epochs are in its record. A row somebody has locked
-    /// is left for the next call.
-    async fn forget_ended_replays(&self) -> Result<(), LeaseError> {
-        sqlx::query(
-            "DELETE FROM walle.leases WHERE name IN ( \
-                 SELECT l.name FROM walle.leases AS l \
-                 JOIN walle.replays AS r ON l.name = 'replay:' || r.id \
-                 WHERE r.state NOT IN ('pending', 'running') \
-                   AND (l.holder IS NULL OR l.expires_at < clock_timestamp()) \
-                 FOR UPDATE OF l SKIP LOCKED)",
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(backend)?;
-        Ok(())
     }
 }
 
@@ -407,7 +387,11 @@ impl LeaseStore for PgLeases {
         .await
         .map_err(backend)?;
         if matches!(name, LeaseName::Replay { .. }) {
-            self.forget_ended_replays().await?;
+            // The janitor does the same, for a holder that died.
+            sqlx::query(CLEAR_ENDED_LEASES)
+                .execute(&self.pool)
+                .await
+                .map_err(backend)?;
         }
         Ok(())
     }

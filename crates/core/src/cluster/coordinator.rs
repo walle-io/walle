@@ -210,8 +210,40 @@ enum Command {
     },
     Acquire {
         name: LeaseName,
-        reply: oneshot::Sender<Option<LeaseGuard>>,
+        reply: oneshot::Sender<Option<AcquiredLease>>,
     },
+}
+
+/// A lease that [`CoordinatorHandle::acquire`] just took. Dropped before it is
+/// [adopted](Self::adopt), wherever that happens (also on its way to a caller that went away), it
+/// hands the lease back: nobody else would, and the coordinator would renew it for ever.
+#[derive(Debug)]
+pub struct AcquiredLease {
+    guard: LeaseGuard,
+    /// `None` once adopted.
+    commands: Option<mpsc::UnboundedSender<Command>>,
+}
+
+impl AcquiredLease {
+    /// Takes the lease for the task about to run its item, as [`LeaseGuard::adopt`]: `None` when
+    /// the coordinator stopped meanwhile and took it back. The caller then owes one
+    /// [`release`](CoordinatorHandle::release) or [`relinquish`](CoordinatorHandle::relinquish).
+    pub fn adopt(mut self) -> Option<LeaseGuard> {
+        self.commands = None;
+        self.guard.adopt().then(|| self.guard.clone())
+    }
+}
+
+impl Drop for AcquiredLease {
+    fn drop(&mut self) {
+        if let Some(commands) = self.commands.take() {
+            // An error means that the coordinator is gone, and released everything.
+            let _ = commands.send(Command::Release {
+                name: self.guard.name().clone(),
+                epoch: self.guard.epoch(),
+            });
+        }
+    }
 }
 
 type Guards = BTreeMap<String, LeaseGuard>;
@@ -260,19 +292,18 @@ impl CoordinatorHandle {
         }
     }
 
-    /// Take the lease of a replay now ([`ScopeKind::Replays`]): its guard, or `None` when another
-    /// member (or this one) holds it, when it was relinquished here a moment ago, when the store
-    /// cannot say, and once the coordinator stops. The caller [adopts](LeaseGuard::adopt) the
-    /// guard before it starts, and owes one [`release`](Self::release) or
-    /// [`relinquish`](Self::relinquish) for it, as for an assigned item.
-    pub async fn acquire(&self, name: &LeaseName) -> Option<LeaseGuard> {
-        let (reply, guard) = oneshot::channel();
+    /// Take the lease of a replay now ([`ScopeKind::Replays`]), or `None` when another member (or
+    /// this one) holds it, when it was relinquished here a moment ago, when the store cannot say,
+    /// and once the coordinator stops. The caller [adopts](AcquiredLease::adopt) it before it
+    /// starts.
+    pub async fn acquire(&self, name: &LeaseName) -> Option<AcquiredLease> {
+        let (reply, lease) = oneshot::channel();
         let command = Command::Acquire {
             name: name.clone(),
             reply,
         };
         self.commands.send(command).ok()?;
-        guard.await.ok().flatten()
+        lease.await.ok().flatten()
     }
 
     /// The item's task stopped at a boundary after a revoke: release the lease if still held at
@@ -361,6 +392,20 @@ impl Coordinator {
         clock: Arc<dyn GuardClock>,
         observer: Arc<dyn CoordinatorObserver>,
     ) -> Result<(CoordinatorHandle, JoinHandle<()>), LeaseError> {
+        let (handle, runner) = Self::build(store, member, settings, scopes, stop, clock, observer)?;
+        Ok((handle, tokio::spawn(runner.run())))
+    }
+
+    /// The coordinator, not running yet.
+    fn build(
+        store: Arc<dyn LeaseStore>,
+        member: MemberId,
+        settings: ClusterSettings,
+        scopes: Vec<ScopeSpec>,
+        stop: CancellationToken,
+        clock: Arc<dyn GuardClock>,
+        observer: Arc<dyn CoordinatorObserver>,
+    ) -> Result<(CoordinatorHandle, Runner), LeaseError> {
         check_scopes(&memberships(&scopes))?;
         let (commands_tx, commands) = mpsc::unbounded_channel();
         let (view_tx, view) = watch::channel(ClusterView {
@@ -406,7 +451,7 @@ impl Coordinator {
             scopes: states,
             items,
             commands,
-            _keep_open: commands_tx,
+            commands_tx,
             view: view_tx,
             status: status_tx,
             token: None,
@@ -414,7 +459,7 @@ impl Coordinator {
             stop,
             withdrawn: false,
         };
-        Ok((handle, tokio::spawn(runner.run())))
+        Ok((handle, runner))
     }
 }
 
@@ -471,8 +516,9 @@ struct Runner {
     /// Lease name to (scope index, item).
     items: BTreeMap<LeaseName, (usize, String)>,
     commands: mpsc::UnboundedReceiver<Command>,
-    /// Keeps `commands` open when every handle is dropped, so `recv` never spins on `None`.
-    _keep_open: mpsc::UnboundedSender<Command>,
+    /// For the leases handed out ([`AcquiredLease`]). It also keeps `commands` open when every
+    /// handle is dropped, so `recv` never spins on `None`.
+    commands_tx: mpsc::UnboundedSender<Command>,
     view: watch::Sender<ClusterView>,
     status: watch::Sender<CoordinatorStatus>,
     /// From the last renewal that succeeded.
@@ -883,8 +929,12 @@ impl Runner {
             return None;
         }
         let index = (self.scopes.iter()).position(|s| s.spec.kind == ScopeKind::Replays)?;
-        let scope = &self.scopes[index];
+        let scope = &mut self.scopes[index];
         let now = self.clock.now();
+        // One that has run out counts for the length of the next one for a while longer.
+        scope
+            .backoff
+            .retain(|_, b| now < b.until + RELINQUISH_BACKOFF_MAX);
         if scope.held.contains_key(item)
             || scope.backoff.get(item).is_some_and(|b| now < b.until)
             || scope.pending.get(item).is_some_and(|p| now < p.until)
@@ -895,8 +945,11 @@ impl Runner {
         let expired =
             (self.view.borrow().leases.iter()).any(|row| row.name == key && row.holder.is_some());
         let item = item.clone();
-        self.items.insert(name.clone(), (index, item.clone()));
-        self.take(index, item, name, expired).await
+        let guard = self
+            .take(index, item.clone(), name.clone(), expired)
+            .await?;
+        self.items.insert(name, (index, item));
+        Some(guard)
     }
 
     /// Times a partition scope's rebalance: from the first round where the items held differ
@@ -929,6 +982,30 @@ impl Runner {
     }
 
     async fn handle(&mut self, command: Command) {
+        let replay = match &command {
+            Command::Release { name, .. } | Command::Relinquish { name, .. } => {
+                matches!(name, LeaseName::Replay { .. }).then(|| name.clone())
+            }
+            Command::Acquire { .. } => None,
+        };
+        self.apply(command).await;
+        if let Some(name) = replay {
+            self.forget_replay(&name);
+        }
+    }
+
+    /// Drops the entry of a replay this member is done with. Replays are known only from their
+    /// acquisition, and there is a new name for each, so the entries would pile up.
+    fn forget_replay(&mut self, name: &LeaseName) {
+        if let Some((index, item)) = self.items.get(name) {
+            let scope = &self.scopes[*index];
+            if !scope.held.contains_key(item) && !scope.pending.contains_key(item) {
+                self.items.remove(name);
+            }
+        }
+    }
+
+    async fn apply(&mut self, command: Command) {
         match command {
             Command::Release { name, epoch } => {
                 let was_pending = self.acknowledge(&name, epoch);
@@ -943,27 +1020,15 @@ impl Runner {
                     self.record_error(&e);
                 }
                 self.lease_event(&name, LeaseEvent::Released, epoch);
-                if matches!(name, LeaseName::Replay { .. }) {
-                    // Known only from its acquisition; there is a new name for every replay.
-                    if let Some((index, item)) = self.items.remove(&name) {
-                        self.scopes[index].backoff.remove(&item);
-                    }
-                }
             }
             Command::Acquire { name, reply } => {
-                let guard = self.acquire_on_demand(name.clone()).await;
-                let taken = guard.as_ref().map(LeaseGuard::epoch);
-                // Nobody waits for it any more: nobody would hand it back either.
-                if reply.send(guard).is_err()
-                    && let Some(epoch) = taken
-                    && let Some(held) = self.take_held(&name, epoch)
-                {
-                    held.control.mark_lost();
-                    if let Err(e) = self.store.release(&self.member, &name, epoch).await {
-                        self.record_error(&e);
-                    }
-                    self.lease_event(&name, LeaseEvent::Released, epoch);
-                }
+                let guard = self.acquire_on_demand(name).await;
+                let lease = guard.map(|guard| AcquiredLease {
+                    guard,
+                    commands: Some(self.commands_tx.clone()),
+                });
+                // Nobody waits for it any more: it is dropped here, and so handed back.
+                let _ = reply.send(lease);
             }
             Command::Relinquish {
                 name,
@@ -1099,4 +1164,135 @@ async fn wait_change(store: &dyn LeaseStore, token: Option<ChangeToken>, wait: D
         return;
     }
     tokio::time::sleep_until(until).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use async_trait::async_trait;
+    use uuid::Uuid;
+
+    use super::super::{ChangeSignal, Grant};
+    use super::*;
+
+    /// Grants every lease, or none, at rising epochs.
+    #[derive(Default)]
+    struct Granting {
+        refuses: std::sync::atomic::AtomicBool,
+        epoch: AtomicU64,
+        changes: ChangeSignal,
+    }
+
+    #[async_trait]
+    impl LeaseStore for Granting {
+        async fn try_acquire(
+            &self,
+            _: &MemberId,
+            name: &LeaseName,
+            ttl: Duration,
+        ) -> Result<Option<Grant>, LeaseError> {
+            let granted = !self.refuses.load(Ordering::SeqCst);
+            Ok(granted.then(|| Grant {
+                name: name.clone(),
+                epoch: self.epoch.fetch_add(1, Ordering::SeqCst) + 1,
+                ttl,
+            }))
+        }
+
+        async fn renew(
+            &self,
+            _: &MemberId,
+            _: &[(LeaseName, u64)],
+            _: &[Membership],
+            _: Duration,
+        ) -> Result<Renewal, LeaseError> {
+            unreachable!("nothing runs the coordinator")
+        }
+
+        async fn release(&self, _: &MemberId, _: &LeaseName, _: u64) -> Result<(), LeaseError> {
+            Ok(())
+        }
+
+        async fn withdraw(&self, _: &MemberId) -> Result<(), LeaseError> {
+            Ok(())
+        }
+
+        async fn leave(&self, _: &MemberId) -> Result<(), LeaseError> {
+            Ok(())
+        }
+
+        async fn list(&self) -> Result<ClusterView, LeaseError> {
+            unreachable!("nothing lists")
+        }
+
+        fn change_token(&self) -> ChangeToken {
+            self.changes.token()
+        }
+
+        async fn wait_change(&self, _: ChangeToken, _: Duration) -> Result<bool, LeaseError> {
+            Ok(false)
+        }
+    }
+
+    /// There is a new name for every replay, so nothing is kept of one that was refused, handed
+    /// back, relinquished or lost once its task is done; the pause after a relinquish runs out.
+    #[tokio::test(start_paused = true)]
+    async fn replays_leave_nothing_behind() {
+        let store = Arc::new(Granting::default());
+        let (_handle, mut runner) = Coordinator::build(
+            store.clone(),
+            MemberId(Uuid::from_u128(1)),
+            ClusterSettings::default(),
+            vec![ScopeSpec {
+                scope: "replays".into(),
+                items: Vec::new(),
+                kind: ScopeKind::Replays,
+                digest: String::new(),
+            }],
+            CancellationToken::new(),
+            Arc::new(TokioClock),
+            Arc::new(NoObserver),
+        )
+        .unwrap();
+        let name = |n: u32| LeaseName::Replay {
+            id: format!("rp-{n}"),
+        };
+        store.refuses.store(true, Ordering::SeqCst);
+        assert!(runner.acquire_on_demand(name(1)).await.is_none());
+        assert!(runner.items.is_empty(), "refused");
+        store.refuses.store(false, Ordering::SeqCst);
+
+        let released = runner.acquire_on_demand(name(2)).await.unwrap();
+        assert_eq!(runner.items.len(), 1);
+        let command = Command::Release {
+            name: name(2),
+            epoch: released.epoch(),
+        };
+        runner.handle(command).await;
+        assert!(runner.items.is_empty(), "handed back");
+
+        let fenced = runner.acquire_on_demand(name(3)).await.unwrap();
+        let relinquish = |guard: &LeaseGuard| Command::Relinquish {
+            name: guard.name().clone(),
+            epoch: guard.epoch(),
+            reason: "fenced".into(),
+        };
+        runner.handle(relinquish(&fenced)).await;
+        assert!(runner.items.is_empty(), "relinquished");
+        assert!(runner.acquire_on_demand(name(3)).await.is_none(), "paused");
+
+        // Lost: the entry stays until its task says that it has stopped.
+        let lost = runner.acquire_on_demand(name(4)).await.unwrap();
+        runner.drop_lost(|_| true);
+        assert!(!lost.is_valid());
+        assert_eq!(runner.items.len(), 1);
+        runner.handle(relinquish(&lost)).await;
+        assert!(runner.items.is_empty(), "lost, and stopped");
+        assert!(runner.scopes[0].pending.is_empty());
+
+        tokio::time::advance(2 * RELINQUISH_BACKOFF_MAX).await;
+        let _held = runner.acquire_on_demand(name(5)).await.unwrap();
+        assert!(runner.scopes[0].backoff.is_empty(), "the pauses are over");
+    }
 }

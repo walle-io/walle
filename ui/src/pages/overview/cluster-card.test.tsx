@@ -89,6 +89,35 @@ describe("cluster card", () => {
     ).toHaveLength(2);
   });
 
+  it("raises no alarm for a replay's unheld lease", async () => {
+    const free = { kind: "replay", pipeline: null, partition: null };
+    const expired = lease("replay:rp-7-4f2a9c1e", {
+      ...free,
+      expires_in_ms: -5000,
+    });
+    const released = lease("replay:rp-8-0a1b2c3d", {
+      ...free,
+      holder: null,
+      hostname: null,
+    });
+    const cluster = {
+      ...distributed,
+      leases: [lease("partition:orders:0"), expired, released],
+    };
+    await renderApp({
+      me: operator,
+      routes: { "GET /api/v1/cluster": () => json(cluster) },
+    });
+    const card = within(await main().findByRole("region", { name: CLUSTER }));
+    expect(card.queryByRole("alert")).toBeNull();
+    const leases = within(card.getByRole("table", { name: "Leases" }));
+    for (const { name } of [expired, released]) {
+      const row = leases.getByText(name).closest("tr") as HTMLElement;
+      expect(within(row).getByText("unheld")).toBeInTheDocument();
+      expect(row.className).not.toContain("bg-failing-soft");
+    }
+  });
+
   it("single mode hides cluster card", async () => {
     await renderApp({ me: operator });
     await main().findByRole("heading", { name: "Overview" });

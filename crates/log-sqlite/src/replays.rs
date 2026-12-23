@@ -65,6 +65,27 @@ macro_rules! ended {
     };
 }
 
+/// The replays of pipeline `?1` (`NULL`: every one) in one of `?2` (a JSON array; empty: any
+/// state), in the order they were created.
+const LIST: &str = concat!(
+    "SELECT ",
+    columns!(),
+    " FROM replays \
+     WHERE (?1 IS NULL OR pipeline = ?1) \
+       AND (json_array_length(?2) = 0 OR state IN (SELECT value FROM json_each(?2))) \
+     ORDER BY seq"
+);
+
+/// [`LIST`] of states that are all open. It states so, for the partial index `replays_open`.
+const LIST_OPEN: &str = concat!(
+    "SELECT ",
+    columns!(),
+    " FROM replays \
+     WHERE state IN ('pending', 'running') \
+       AND (?1 IS NULL OR pipeline = ?1) AND state IN (SELECT value FROM json_each(?2)) \
+     ORDER BY seq"
+);
+
 /// SQLite-backed `ReplayStore`.
 #[derive(Clone, Debug)]
 pub struct SqliteReplays {
@@ -356,23 +377,17 @@ impl ReplayStore for SqliteReplays {
         pipeline: Option<&str>,
         states: &[ReplayState],
     ) -> Result<Vec<Replay>, ReplayError> {
+        let open = !states.is_empty() && states.iter().all(|s| !s.is_terminal());
         let states: Vec<&str> = states.iter().map(|s| s.as_str()).collect();
-        sqlx::query(concat!(
-            "SELECT ",
-            columns!(),
-            " FROM replays \
-             WHERE (?1 IS NULL OR pipeline = ?1) \
-               AND (json_array_length(?2) = 0 OR state IN (SELECT value FROM json_each(?2))) \
-             ORDER BY seq"
-        ))
-        .bind(pipeline)
-        .bind(json!(&states)?)
-        .fetch_all(self.db.reader())
-        .await
-        .map_err(backend)?
-        .iter()
-        .map(replay_row)
-        .collect()
+        sqlx::query(if open { LIST_OPEN } else { LIST })
+            .bind(pipeline)
+            .bind(json!(&states)?)
+            .fetch_all(self.db.reader())
+            .await
+            .map_err(backend)?
+            .iter()
+            .map(replay_row)
+            .collect()
     }
 
     /// The write transaction serialises it with every other claim.
@@ -505,5 +520,39 @@ impl ReplayStore for SqliteReplays {
         released.sort_unstable();
         released.dedup();
         Ok(released)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{OpenOptions, SqliteUrl, migrations};
+
+    /// The runner's query, made every second, reads the index of open replays and not the ended
+    /// ones, which pile up.
+    #[tokio::test]
+    async fn open_replays_are_listed_by_their_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = SqliteUrl {
+            path: dir.path().join("walle.db"),
+        };
+        let options = OpenOptions {
+            create: true,
+            readers: 1,
+        };
+        let db = SqliteDb::open(&url, options).await.unwrap();
+        migrations::apply(&db).await.unwrap();
+        let explain = format!("EXPLAIN QUERY PLAN {LIST_OPEN}");
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(explain))
+            .bind(None::<&str>)
+            .bind(r#"["pending","running"]"#)
+            .fetch_all(db.reader())
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        let plan = plan.join("\n");
+        assert!(plan.contains("USING INDEX replays_open"), "{plan}");
     }
 }

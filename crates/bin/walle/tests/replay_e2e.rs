@@ -304,6 +304,31 @@ pipelines:
         replay
     }
 
+    /// The committed cursor of each partition of a replay that has not ended.
+    async fn cursors(&self, replay: &Replay) -> BTreeMap<u32, u64> {
+        let mut cursors = BTreeMap::new();
+        for range in &replay.ranges {
+            let committed = self.log.committed(&replay.group(), range.partition).await;
+            let cursor = committed.expect("the log").expect("it holds the log");
+            cursors.insert(range.partition, cursor.0);
+        }
+        cursors
+    }
+
+    /// Returns once the target has got `changes` in all and the replay has committed more than
+    /// `before`: what a run does before it is stopped here.
+    async fn until_under_way(&self, id: &ReplayId, changes: usize, before: u64) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let committed: u64 = self.cursors(&self.get(id).await).await.values().sum();
+            if self.side.got().len() >= changes && committed > before {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the replay does not go on");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Whether any replay still holds the log.
     async fn held(&self, replay: &Replay) -> bool {
         for range in &replay.ranges {
@@ -336,26 +361,70 @@ fn assert_in_order(got: &[Got]) {
     }
 }
 
-/// A replay to the target runs beside live delivery, also while the target is down: each receiver gets exactly its own, with the
-/// headers and marks that tell which is which. Then one to the pipeline's own sink.
+/// The deliveries of a replay to `got` by run, oldest first: the epoch, and the changes.
+fn runs(got: &[Got]) -> Vec<(u64, Vec<(u32, u64)>)> {
+    let mut runs: BTreeMap<u64, Vec<(u32, u64)>> = BTreeMap::new();
+    for g in got {
+        let epoch = g.header("walle-replay-epoch").expect("a replay's epoch");
+        let epoch = epoch.parse().expect("a number");
+        runs.entry(epoch).or_default().push(g.at());
+    }
+    runs.into_iter().collect()
+}
+
+/// A run repeats at most one batch of each partition, the one that was under way when the run
+/// before it ended: no more than `batch` changes that the target had got from earlier runs.
+fn assert_repeats_a_batch_at_most(got: &[Got], batch: usize) {
+    let mut before: BTreeSet<(u32, u64)> = BTreeSet::new();
+    for (epoch, changes) in runs(got) {
+        for partition in 0..PARTITIONS {
+            let again = |at: &&(u32, u64)| at.0 == partition && before.contains(*at);
+            let again = changes.iter().filter(again).count();
+            assert!(
+                again <= batch,
+                "run {epoch} repeats {again} changes of partition {partition}, a batch has {batch}"
+            );
+        }
+        before.extend(changes);
+    }
+}
+
+/// Each change once, by its place in the log, in ascending order of the rows.
+fn once_each(got: &[Got]) -> Vec<i64> {
+    let mut seen = BTreeSet::new();
+    let first = got.iter().filter(|g| seen.insert(g.at()));
+    let mut ids: Vec<i64> = first.map(Got::id).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// A replay to the target runs beside live delivery, also while the target is down: each receiver
+/// gets exactly its own, with the headers and marks that tell which is which. Then one to the
+/// pipeline's own sink.
+///
+/// In a cluster a lease can expire on a slow host, and whoever takes it over may repeat what was
+/// under way. So there a change may come again, within the bound of a takeover; elsewhere each
+/// comes once.
 async fn replay_beside_live(mode: Mode) {
     const OLD: i64 = 40;
     const ALL: i64 = 80;
+    const RATE: u32 = 10;
+    let once = mode != Mode::Distributed;
     let h = Harness::new(mode).await;
     let mut walle = h.start().await;
     h.insert(1..=OLD).await;
     until("live delivers the first rows", || {
-        h.live.got().len() == OLD as usize
+        once_each(&h.live.got()).len() == OLD as usize
     })
     .await;
 
     let ranges = h.everything().await;
     h.side.accept(OLD as usize / 2);
-    let id = h.replay(Some("side"), ranges.clone(), 10).await;
+    let id = h.replay(Some("side"), ranges.clone(), RATE).await;
     until("the replay has begun", || !h.side.got().is_empty()).await;
     h.insert(OLD + 1..=ALL).await;
     until("live delivers beside it", || {
-        h.live.got().len() >= ALL as usize
+        once_each(&h.live.got()).len() >= ALL as usize
     })
     .await;
     assert_eq!(
@@ -367,24 +436,23 @@ async fn replay_beside_live(mode: Mode) {
     let replay = h.completed(&id, &mut walle).await;
 
     let (live, side) = (h.live.got(), h.side.got());
-    let ids = |got: &[Got]| {
-        let mut ids: Vec<i64> = got.iter().map(Got::id).collect();
-        ids.sort_unstable();
-        ids
-    };
-    assert_eq!(ids(&live), (1..=ALL).collect::<Vec<_>>());
-    assert_eq!(ids(&side), (1..=OLD).collect::<Vec<_>>());
+    assert_eq!(once_each(&live), (1..=ALL).collect::<Vec<_>>());
+    assert_eq!(once_each(&side), (1..=OLD).collect::<Vec<_>>());
+    assert!(!once || live.len() == ALL as usize, "{}", live.len());
+    assert!(!once || side.len() == OLD as usize, "{}", side.len());
+    assert_repeats_a_batch_at_most(&side, RATE as usize);
     let by_offset: BTreeMap<_, _> = live.iter().map(|g| (g.at(), g.key())).collect();
     for g in &live {
         assert_eq!(g.change.get("replay"), None);
         assert!(g.header("walle-epoch").is_some());
         assert_eq!(g.header("walle-replay-id"), None);
     }
-    let epoch = replay.epoch.to_string();
+    let epochs: Vec<u64> = runs(&side).into_iter().map(|(epoch, _)| epoch).collect();
+    assert!(!once || epochs == [replay.epoch], "{epochs:?}");
+    assert!(epochs.iter().all(|epoch| *epoch <= replay.epoch));
     for g in &side {
         assert_eq!(g.header("walle-pipeline"), Some(PIPELINE));
         assert_eq!(g.header("walle-replay-id"), Some(id.0.as_str()));
-        assert_eq!(g.header("walle-replay-epoch"), Some(epoch.as_str()));
         assert_eq!(g.header("walle-epoch"), None, "it would fence live");
         assert_eq!(g.change["replay"]["id"], id.0.as_str());
         assert_eq!(
@@ -395,15 +463,20 @@ async fn replay_beside_live(mode: Mode) {
         assert_ne!(Some(g.key()), g.replay_of());
     }
     let keys: BTreeSet<_> = side.iter().map(Got::key).collect();
-    assert_eq!(keys.len(), side.len());
     assert_eq!(
-        replay.counters,
-        ReplayCounters {
-            delivered: OLD as u64,
-            filtered: 0,
-            skipped: 0
-        }
+        keys.len(),
+        OLD as usize,
+        "a key per change, also when it comes again"
     );
+    let ReplayCounters {
+        delivered,
+        filtered,
+        skipped,
+    } = replay.counters;
+    assert_eq!((filtered, skipped), (0, 0));
+    // A run that loses its lease does not store what it counted last.
+    assert!(delivered <= OLD as u64, "{delivered}");
+    assert!(epochs.len() > 1 || delivered == OLD as u64, "{delivered}");
     for range in &replay.ranges {
         assert_eq!(range.cursor, Some(range.to));
     }
@@ -414,8 +487,9 @@ async fn replay_beside_live(mode: Mode) {
     let id = h.replay(None, ranges, 1000).await;
     h.completed(&id, &mut walle).await;
     let again = h.live.replayed(&id);
-    assert_eq!(ids(&again), (1..=OLD).collect::<Vec<_>>());
-    assert_eq!(h.side.got().len(), OLD as usize);
+    assert_eq!(once_each(&again), (1..=OLD).collect::<Vec<_>>());
+    assert!(!once || again.len() == OLD as usize, "{}", again.len());
+    assert_eq!(h.side.got().len(), side.len(), "nothing more to the target");
     h.insert(ALL + 1..=ALL + 1).await;
     until("live goes on", || {
         h.live.got().iter().any(|g| g.id() == ALL + 1)
@@ -464,7 +538,7 @@ async fn replay_across_restarts(mode: Mode) {
     h.side.accept(MORE + RATE as usize);
     let id = h.replay(Some("side"), h.everything().await, RATE).await;
 
-    until("the replay is under way", || h.side.got().len() >= MORE).await;
+    h.until_under_way(&id, MORE, 0).await;
     walle.terminate().await;
     let stopped = h.get(&id).await;
     assert_eq!(
@@ -472,18 +546,20 @@ async fn replay_across_restarts(mode: Mode) {
         ReplayState::Running,
         "a stop does not end it"
     );
-    assert!(h.held(&stopped).await);
+    let at_stop = h.cursors(&stopped).await;
     let first = h.side.got().len();
     assert!(first < all, "stopped before its end");
 
     h.side.accept(first + MORE + RATE as usize);
     let mut walle = h.start().await;
-    until("it is resumed", || h.side.got().len() >= first + MORE).await;
+    let committed = at_stop.values().sum();
+    h.until_under_way(&id, first + MORE, committed).await;
     walle.child.kill().expect("kill -9");
     walle.child.wait().expect("it is gone");
     let killed = h.get(&id).await;
     assert_eq!(killed.state, ReplayState::Running);
     assert!(killed.epoch > stopped.epoch);
+    let at_kill = h.cursors(&killed).await;
     assert!(h.side.got().len() < all, "killed before its end");
     h.side.accept(usize::MAX);
 
@@ -495,13 +571,22 @@ async fn replay_across_restarts(mode: Mode) {
     let delivered: BTreeSet<_> = side.iter().map(Got::at).collect();
     assert_eq!(delivered, expected, "every change, and none besides");
     assert_in_order(&side);
-    // Each run starts at the committed cursors: at most what was under way comes twice.
-    let runs: BTreeSet<_> = side
-        .iter()
-        .map(|g| g.header("walle-replay-epoch"))
-        .collect();
-    assert_eq!(runs.len(), 3);
-    assert!(side.len() < 2 * all, "{} deliveries", side.len());
+    // Each run goes on where the one before it committed, and repeats at most the batch that was
+    // under way in each partition. A batch is at most one second's allowance.
+    let runs = runs(&side);
+    let epochs: Vec<u64> = runs.iter().map(|(epoch, _)| *epoch).collect();
+    assert_eq!(epochs, [stopped.epoch, killed.epoch, replay.epoch]);
+    for ((epoch, changes), cursors) in runs[1..].iter().zip([&at_stop, &at_kill]) {
+        for (partition, offset) in changes {
+            let cursor = cursors[partition];
+            assert!(
+                *offset >= cursor,
+                "run {epoch} delivers {offset} of partition {partition} again, committed up to \
+                 {cursor}"
+            );
+        }
+    }
+    assert_repeats_a_batch_at_most(&side, RATE as usize);
     assert!(!h.held(&replay).await);
     assert_eq!(h.live.got().len(), all, "live delivery does not repeat");
     walle.terminate().await;

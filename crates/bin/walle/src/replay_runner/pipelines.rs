@@ -97,18 +97,18 @@ impl PipelineReplays {
         pipeline: &PipelineConfig,
         config: &mut WorkerConfig,
     ) -> Result<(), SetupError> {
+        use crate::python::ReplayLoadError;
         use opentelemetry::metrics::MeterProvider as _;
         if pipeline.functions.is_empty() {
             return Ok(());
         }
-        // The load reads the schemas too, and says of any error only its text.
-        let source = walle_core::SourceId::from(pipeline.source.as_str());
-        let schemas = self.schemas.history(&source).await;
-        schemas.map_err(|e| SetupError::Retry(format!("reading the schemas: {e}")))?;
         let meter = opentelemetry::metrics::noop::NoopMeterProvider::new().meter("walle");
         let load =
             crate::python::load_for_replay(&self.config, &*self.schemas, &meter, &pipeline.id);
-        config.python = load.await.map_err(SetupError::Refused)?;
+        config.python = load.await.map_err(|error| match error {
+            ReplayLoadError::Away(why) => SetupError::Retry(why),
+            ReplayLoadError::Failed(why) => SetupError::Refused(why),
+        })?;
         config.python_max_stuck_calls = self.config.python.max_stuck_calls;
         config.route_fields = (self.registry.route_fields(&pipeline.sink.kind)).unwrap_or(&[]);
         Ok(())

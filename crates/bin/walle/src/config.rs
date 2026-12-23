@@ -2003,27 +2003,40 @@ impl PipelineConfig {
             (name.as_str(), pipeline)
         })
     }
+}
 
-    /// The sink's kind and delivery, and the transform with the route fields the kind takes: what
-    /// the pipeline's own sink and each replay target must pass.
-    fn validate_sink(&self, registry: &SinkRegistry) -> Result<(), String> {
-        let SinkConfig { kind, delivery, .. } = &self.sink;
-        let Some(capabilities) = registry.capabilities(kind) else {
-            return Err(format!(
-                "unknown sink kind {kind:?} (known: {})",
-                registry.kinds().join(", ")
-            ));
-        };
-        if !capabilities.guarantees.contains(delivery) {
-            return Err(format!("sink {kind} does not support {delivery}"));
-        }
-        self.compile_transform(registry)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
+/// Why a sink's kind and delivery are refused.
+#[derive(Debug, thiserror::Error)]
+enum SinkInvalid {
+    #[error("unknown sink kind {kind:?} (known: {known})")]
+    UnknownKind { kind: String, known: String },
+    #[error("sink {kind} does not support {delivery}")]
+    Unsupported {
+        kind: String,
+        delivery: DeliveryGuarantee,
+    },
 }
 
 impl SinkConfig {
+    /// The kind is registered and supports the delivery: what a pipeline's own sink and each
+    /// replay target must pass. The transform, compiled with the route fields the kind takes
+    /// ([`PipelineConfig::compile_transform`]), is the other half.
+    fn validate(&self, registry: &SinkRegistry) -> Result<(), SinkInvalid> {
+        let Some(capabilities) = registry.capabilities(&self.kind) else {
+            return Err(SinkInvalid::UnknownKind {
+                kind: self.kind.clone(),
+                known: registry.kinds().join(", "),
+            });
+        };
+        if !capabilities.guarantees.contains(&self.delivery) {
+            return Err(SinkInvalid::Unsupported {
+                kind: self.kind.clone(),
+                delivery: self.delivery,
+            });
+        }
+        Ok(())
+    }
+
     fn default_delivery() -> DeliveryGuarantee {
         DeliveryGuarantee::AtLeastOnce
     }
@@ -2283,7 +2296,6 @@ impl Config {
                 ));
             }
         }
-        let kinds = registry.kinds();
         let mut pipeline_ids = HashSet::new();
         for pipeline in &self.pipelines {
             if !pipeline_ids.insert(pipeline.id.as_str()) {
@@ -2312,22 +2324,12 @@ impl Config {
                     pipeline.id, pipeline.source
                 ));
             }
-            if !kinds.contains(&pipeline.sink.kind.as_str()) {
-                return invalid(format!(
-                    "pipeline {:?}: unknown sink kind {:?} (known: {})",
-                    pipeline.id,
-                    pipeline.sink.kind,
-                    kinds.join(", ")
-                ));
-            }
-            let supported = registry
-                .capabilities(&pipeline.sink.kind)
-                .is_some_and(|caps| caps.guarantees.contains(&pipeline.sink.delivery));
-            if !supported {
-                return invalid(format!(
-                    "pipeline {}: sink {} does not support {}",
-                    pipeline.id, pipeline.sink.kind, pipeline.sink.delivery
-                ));
+            match pipeline.sink.validate(registry) {
+                Ok(()) => {}
+                Err(why @ SinkInvalid::UnknownKind { .. }) => {
+                    return invalid(format!("pipeline {:?}: {why}", pipeline.id));
+                }
+                Err(why) => return invalid(format!("pipeline {}: {why}", pipeline.id)),
             }
             if let Err(why) = pipeline.on_failure.validate() {
                 return invalid(format!("pipeline {}: {why}", pipeline.id));
@@ -2369,14 +2371,18 @@ impl Config {
                          contain no control characters"
                     )));
                 }
-                if let Err(why) = targeted.validate_sink(registry) {
-                    let inherited = pipeline.replay.targets[name].delivery.is_none();
-                    let unsupported = why.ends_with(&targeted.sink.delivery.to_string());
-                    return invalid(if inherited && unsupported {
-                        format!("{why}, the pipeline's delivery; set `delivery` of the target")
-                    } else {
-                        why
-                    });
+                let inherited = pipeline.replay.targets[name].delivery.is_none();
+                match targeted.sink.validate(registry) {
+                    Ok(()) => {}
+                    Err(why @ SinkInvalid::Unsupported { .. }) if inherited => {
+                        return invalid(format!(
+                            "{why}, the pipeline's delivery; set `delivery` of the target"
+                        ));
+                    }
+                    Err(why) => return invalid(why.to_string()),
+                }
+                if let Err(why) = targeted.compile_transform(registry) {
+                    return invalid(why.to_string());
                 }
             }
         }
@@ -5424,6 +5430,24 @@ pipelines:
             let refused = refused.to_string();
             assert!(refused.contains(&error), "{targets}: {refused}");
         }
+    }
+
+    /// A pipeline's own sink passes through the same check, under the messages it always had.
+    #[test]
+    fn a_pipelines_own_sink_is_checked_with_its_messages() {
+        let refused = |sink: &str| {
+            let yaml = MINIMAL.replace("sink: { kind: stdout }", sink);
+            parse(&yaml).unwrap_err().to_string()
+        };
+        let known = default_sink_registry().kinds().join(", ");
+        assert_eq!(
+            refused("sink: { kind: nope }"),
+            format!("invalid config: pipeline \"p1\": unknown sink kind \"nope\" (known: {known})")
+        );
+        assert_eq!(
+            refused("sink: { kind: stdout, delivery: exactly_once }"),
+            "invalid config: pipeline p1: sink stdout does not support exactly_once"
+        );
     }
 
     #[test]

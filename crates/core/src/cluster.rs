@@ -20,8 +20,8 @@ pub mod guard;
 
 pub use assign::{Candidate, assign};
 pub use coordinator::{
-    ClusterSettings, Coordinator, CoordinatorHandle, CoordinatorObserver, CoordinatorStatus,
-    LeaseEvent, LeaseHandback, ScopeKind, ScopeSpec,
+    AcquiredLease, ClusterSettings, Coordinator, CoordinatorHandle, CoordinatorObserver,
+    CoordinatorStatus, LeaseEvent, LeaseHandback, ScopeKind, ScopeSpec,
 };
 pub use guard::{GuardClock, GuardControl, LeaseGuard, ManualClock, TokioClock};
 

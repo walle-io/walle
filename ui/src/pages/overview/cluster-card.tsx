@@ -12,6 +12,14 @@ export function isUnheld(lease: ClusterLease): boolean {
   return lease.holder === null || lease.expires_in_ms <= 0;
 }
 
+/**
+ * Whether an unheld lease needs somebody. A replay's does not: nobody holds it while the replay
+ * waits its turn, and one that has ended leaves its last row until the janitor deletes it.
+ */
+export function needsHolder(lease: ClusterLease): boolean {
+  return isUnheld(lease) && lease.kind !== "replay";
+}
+
 function expiry(ms: number): string {
   return ms <= 0 ? "expired" : `in ${formatDuration(ms / 1000)}`;
 }
@@ -34,7 +42,7 @@ export function ClusterCard({ cluster }: { cluster: ClusterViewBody }) {
   if (cluster.mode === "single") {
     return null;
   }
-  const unheld = cluster.leases.filter(isUnheld);
+  const unheld = cluster.leases.filter(needsHolder);
   const roles = roleCounts(cluster.members);
   return (
     <Card
@@ -72,7 +80,7 @@ export function ClusterCard({ cluster }: { cluster: ClusterViewBody }) {
         <TBody>
           {cluster.leases.map((l) => (
             <Tr
-              className={isUnheld(l) ? "bg-failing-soft" : undefined}
+              className={needsHolder(l) ? "bg-failing-soft" : undefined}
               key={l.name}
             >
               <Td label="Lease">
@@ -80,7 +88,9 @@ export function ClusterCard({ cluster }: { cluster: ClusterViewBody }) {
               </Td>
               <Td label="Holder">
                 {isUnheld(l) ? (
-                  <Badge tone="failing">unheld</Badge>
+                  <Badge tone={needsHolder(l) ? "failing" : "neutral"}>
+                    unheld
+                  </Badge>
                 ) : (
                   (l.hostname ?? l.holder)
                 )}

@@ -730,6 +730,13 @@ pub trait ReplayStore: Send + Sync {
     /// - A replay without a record never had one: records are not deleted and ids not reused.
     /// - No replay leaves a terminal state, so what the snapshot calls ended stays so.
     async fn release_ended(&self) -> Result<Vec<String>, ReplayError>;
+
+    /// Delete the lease rows of replays that have ended and that nobody holds. A runner that hands
+    /// its lease back leaves none; this is for one that died. A store without leases, the default,
+    /// has nothing to do.
+    async fn clear_ended_leases(&self) -> Result<(), ReplayError> {
+        Ok(())
+    }
 }
 
 /// What [`forget_pipeline`] did.
