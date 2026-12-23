@@ -56,6 +56,7 @@ export function TargetFields({
             Target name
           </label>
           <input
+            aria-describedby={`${idBase}-target-hint`}
             autoCapitalize="off"
             autoComplete="off"
             className={`${FIELD} font-mono`}
@@ -70,7 +71,7 @@ export function TargetFields({
               <option key={n} value={n} />
             ))}
           </datalist>
-          <p className={HINT}>
+          <p className={HINT} id={`${idBase}-target-hint`}>
             A name under the pipeline's <code>replay.targets</code> in the
             config.
           </p>

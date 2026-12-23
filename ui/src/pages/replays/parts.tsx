@@ -1,36 +1,15 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useState } from "react";
+import { useCallback } from "react";
 import { api, unwrap } from "../../api/client";
-import type { Status } from "../../components/ui/badge";
-import { Badge, StatusBadge } from "../../components/ui/badge";
+import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
-import { formatAgo, formatNumber } from "../../components/ui/format";
+import { formatNumber } from "../../components/ui/format";
+import { problemText } from "../../components/ui/problem-text";
 import { RoleGate } from "../../components/ui/role-gate";
 import { useToast } from "../../components/ui/toast";
-import { problemText } from "../backfills/backfill-row";
-import type { ReplayState, ReplayView } from "./queries";
+import type { ReplayView } from "./queries";
 import { isOpen } from "./queries";
-
-const STATE_STATUS: Record<ReplayState, Status> = {
-  pending: "paused",
-  running: "healthy",
-  completed: "healthy",
-  cancelled: "paused",
-  failed: "failing",
-};
-
-export function ReplayStateBadge({ state }: { state: ReplayState }) {
-  return <StatusBadge label={state} status={STATE_STATUS[state]} />;
-}
-
-export function Stamp({ iso }: { iso: string }) {
-  return (
-    <time dateTime={iso} title={iso}>
-      {formatAgo(iso)}
-    </time>
-  );
-}
 
 export function NeedsDataRead() {
   return <Badge>Needs data:read</Badge>;
@@ -76,73 +55,81 @@ export function ReplayCounters({ replay: r }: { replay: ReplayView }) {
   );
 }
 
+/** Asks to cancel an open replay (operator); the page holds the question itself. */
+export function CancelButton({
+  replay: r,
+  onAsk,
+}: {
+  replay: ReplayView;
+  onAsk: (id: string) => void;
+}) {
+  const ask = useCallback(() => onAsk(r.id), [onAsk, r.id]);
+  return isOpen(r) ? (
+    <RoleGate mode="hide" op="POST /api/v1/replays/{id}/cancel">
+      <Button aria-label={`Cancel ${r.id}`} onClick={ask} size="sm">
+        Cancel
+      </Button>
+    </RoleGate>
+  ) : null;
+}
+
 /**
- * Cancel of an open replay (operator), asking first. It stays mounted when the replay ends, so
- * that an open question keeps its answer on screen.
+ * The question before a cancel, and its answer. It belongs to the page, not to a row: a poll or a
+ * state filter can take the row away while the question is open.
  */
-export function CancelReplay({ replay: r }: { replay: ReplayView }) {
+export function CancelDialog({
+  id,
+  onClose,
+}: {
+  id: string;
+  onClose: () => void;
+}) {
   const queryClient = useQueryClient();
   const toast = useToast();
-  const [asking, setAsking] = useState(false);
-  const refresh = useCallback(
-    () =>
-      Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["replays"] }),
-        queryClient.invalidateQueries({ queryKey: ["replay", r.id] }),
-      ]),
-    [queryClient, r.id]
-  );
+  // Not awaited: the answer is shown without waiting for the list.
+  const refresh = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ["replays"] });
+    queryClient.invalidateQueries({ queryKey: ["replay", id] });
+  }, [queryClient, id]);
   const cancel = useMutation({
+    // Offline it fails at once: it must not be queued and sent later.
+    networkMode: "always",
     mutationFn: async () =>
       unwrap(
         await api.POST("/api/v1/replays/{id}/cancel", {
-          params: { path: { id: r.id } },
+          params: { path: { id } },
         })
       ),
-    onSuccess: async () => {
-      setAsking(false);
+    onSuccess: () => {
+      onClose();
       // The same whether this call ended it or someone else's did.
-      toast({ title: `${r.id} is cancelled`, tone: "success" });
-      await refresh();
+      toast({ title: `${id} is cancelled`, tone: "success" });
+      refresh();
     },
     // It ended on its own, or the answer was lost: show how it stands now.
     onError: refresh,
   });
-  const { reset, mutate } = cancel;
-  const ask = useCallback(() => {
-    reset();
-    setAsking(true);
-  }, [reset]);
+  const { mutate } = cancel;
   const close = useCallback(
     (open: boolean) => {
       if (!open) {
-        setAsking(false);
-        reset();
+        onClose();
       }
     },
-    [reset]
+    [onClose]
   );
   const confirm = useCallback(() => mutate(), [mutate]);
   return (
-    <>
-      {isOpen(r) ? (
-        <RoleGate mode="hide" op="POST /api/v1/replays/{id}/cancel">
-          <Button aria-label={`Cancel ${r.id}`} onClick={ask} size="sm">
-            Cancel
-          </Button>
-        </RoleGate>
-      ) : null}
-      <ConfirmDialog
-        confirmLabel="Cancel replay"
-        description="Stops the replay. Changes already delivered stay delivered, and it cannot be resumed."
-        error={cancel.error ? problemText(cancel.error) : undefined}
-        onConfirm={confirm}
-        onOpenChange={close}
-        open={asking}
-        pending={cancel.isPending}
-        title={`Cancel ${r.id}?`}
-        tone="danger"
-      />
-    </>
+    <ConfirmDialog
+      confirmLabel="Cancel replay"
+      description="Stops the replay. Changes already delivered stay delivered, and it cannot be resumed."
+      error={cancel.error ? problemText(cancel.error) : undefined}
+      onConfirm={confirm}
+      onOpenChange={close}
+      open
+      pending={cancel.isPending}
+      title={`Cancel ${id}?`}
+      tone="danger"
+    />
   );
 }

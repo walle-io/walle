@@ -40,6 +40,10 @@ export function parseExact<T>(json: string): T {
   return JSON.parse(json.replace(STRING_OR_NUMBER, keepDigits)) as T;
 }
 
+/** A refusal (4xx) is not retried: the same request gets the same answer. */
+const retryServerErrors = (count: number, error: unknown) =>
+  !(error instanceof ApiProblem && error.status < 500) && count < 2;
+
 /** Replays, newest first; polled faster while one of them is open. */
 export const replaysQuery = (pipeline?: string, state?: ReplayState) =>
   queryOptions({
@@ -57,9 +61,10 @@ export const replaysQuery = (pipeline?: string, state?: ReplayState) =>
       ),
     refetchInterval: (query) =>
       query.state.data?.some(isOpen) ? OPEN_POLL_MS : IDLE_POLL_MS,
+    retry: retryServerErrors,
   });
 
-/** One replay, polled while it is open. A missing one (404) is not retried. */
+/** One replay, polled while it is open. A missing one (404) is asked for once. */
 export const replayQuery = (id: string) =>
   queryOptions({
     queryKey: ["replay", id],
@@ -73,9 +78,9 @@ export const replayQuery = (id: string) =>
         ) as unknown as string
       ),
     refetchInterval: (query) => {
-      const { data } = query.state;
-      return data && !isOpen(data) ? false : OPEN_POLL_MS;
+      const { data, error } = query.state;
+      const missing = error instanceof ApiProblem && error.status === 404;
+      return missing || (data && !isOpen(data)) ? false : OPEN_POLL_MS;
     },
-    retry: (count, error) =>
-      !(error instanceof ApiProblem && error.status < 500) && count < 2,
+    retry: retryServerErrors,
   });

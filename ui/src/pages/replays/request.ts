@@ -4,6 +4,7 @@ import { resolveLocal } from "./time";
 
 type StartReplayRequest = components["schemas"]["StartReplayRequest"];
 type RangeRequest = components["schemas"]["ReplayRangeRequest"];
+type Column = components["schemas"]["ColumnView"];
 
 export interface RangeRow {
   from: string;
@@ -22,6 +23,8 @@ export interface Form {
   asJson: boolean;
   /** Set only by the offer to replay what is left; any other change clears it. */
   fromLogStart: boolean;
+  /** The key columns the fields were filled under. */
+  keyColumns: Column[] | null;
   keyJson: string;
   keyRows: KeyRow[];
   /** The table the keys were typed for. */
@@ -46,6 +49,7 @@ export function emptyForm(pipeline: string): Form {
   return {
     asJson: false,
     fromLogStart: false,
+    keyColumns: null,
     keyJson: "",
     keyRows: [{ id: 0, values: {} }],
     keyTable: "",
@@ -144,23 +148,52 @@ function offsetSelection(form: Form): StartReplayRequest {
   return { ranges };
 }
 
-/** Whether any key was entered, in either way of entering them. */
-export function hasKeys(form: Form): boolean {
-  return form.keyJson.trim() !== "" || hasKeyFields(form);
+/** No key typed, in either way of entering them. */
+export const NO_KEYS = {
+  asJson: false,
+  keyColumns: null,
+  keyJson: "",
+  keyRows: [{ id: 0, values: {} }],
+  keyTable: "",
+} satisfies Partial<Form>;
+
+export const hasKeyFields = (form: Form) =>
+  form.keyRows.some((row) => Object.values(row.values).some((v) => v !== ""));
+
+/** Whether anything was typed for keys. */
+export const hasKeys = (form: Form) =>
+  form.keyJson.trim() !== "" || hasKeyFields(form);
+
+/** The key columns of the one table, as the schema history has them now. */
+export interface CurrentColumns {
+  /** `null` when keys can only be typed as JSON. */
+  columns: Column[] | null;
+  loading: boolean;
 }
 
-const hasKeyFields = (form: Form) =>
-  form.keyRows.some((row) => Object.values(row.values).some((v) => v !== ""));
+/** Whether the filled fields are still the table's key columns. */
+export function sameColumns(typed: Column[], now: Column[] | null): boolean {
+  return (
+    now !== null &&
+    typed.length === now.length &&
+    typed.every((c) => now.some((n) => n.name === c.name))
+  );
+}
 
 const isObject = (value: unknown) =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** The `keys` of a request as JSON text, and how many there are. */
+interface Keys {
+  count: number;
+  json: string;
+}
+
 /**
- * The `keys` of the request as JSON text. Typed JSON is checked and then sent as it was typed:
- * parsing it and writing it again would round a large integer. A field's value is sent as a
- * string, which the API reads by the column's type.
+ * The keys to send, or `null` when nothing was typed for them. Whatever was typed is either sent
+ * or refused: leaving it out would replay every row of the table.
  */
-function keysJson(form: Form, columns: string[] | null): string | null {
+function keysOf(form: Form, now: CurrentColumns): Keys | null {
   if (!hasKeys(form)) {
     return null;
   }
@@ -169,22 +202,35 @@ function keysJson(form: Form, columns: string[] | null): string | null {
       "Keys select changes of exactly one table: leave one table in the list, or clear the keys."
     );
   }
-  return columns === null || form.asJson
-    ? typedKeys(form)
-    : fieldKeys(form, columns);
+  if (form.tables[0] !== form.keyTable) {
+    throw new Invalid(
+      `The keys were typed for ${form.keyTable}: put it back in the list, or clear the keys.`
+    );
+  }
+  const json = form.keyJson.trim() !== "";
+  if (json && hasKeyFields(form)) {
+    throw new Invalid(
+      "Keys were typed both in the fields and as JSON, and only one is sent: clear the keys and type them once."
+    );
+  }
+  if (form.asJson) {
+    return typedKeys(form);
+  }
+  if (json) {
+    throw new Invalid(
+      'Keys were typed as JSON: tick "Enter keys as JSON", or clear the keys.'
+    );
+  }
+  return fieldKeys(form, now);
 }
 
-/** The keys typed as JSON, checked. */
-function typedKeys(form: Form): string | null {
+/** The keys typed as JSON: checked, and sent as typed, so that a large integer is not rounded. */
+function typedKeys(form: Form): Keys {
   const text = form.keyJson.trim();
   if (text === "") {
-    // Leaving the typed keys out would replay every row of the table.
-    if (hasKeyFields(form)) {
-      throw new Invalid(
-        "Enter the keys as JSON too, or untick the box: the key fields are not sent."
-      );
-    }
-    return null;
+    throw new Invalid(
+      "Enter the keys as JSON too, or untick the box: the key fields are not sent."
+    );
   }
   let parsed: unknown;
   try {
@@ -197,10 +243,28 @@ function typedKeys(form: Form): string | null {
       'Keys must be a JSON array of objects, such as [{"id": 42}].'
     );
   }
-  return parsed.length === 0 ? null : text;
+  if (parsed.length === 0) {
+    throw new Invalid(
+      "An empty list selects no key: add keys, or clear the keys to replay every key."
+    );
+  }
+  return { count: parsed.length, json: text };
 }
 
-function fieldKeys(form: Form, columns: string[]): string | null {
+/** The keys of the fields. A value is sent as a string, which the API reads by the column's type. */
+function fieldKeys(form: Form, now: CurrentColumns): Keys {
+  const typed = form.keyColumns ?? [];
+  if (now.loading) {
+    throw new Invalid(
+      `Still reading the key columns of ${form.keyTable}: try again in a moment.`
+    );
+  }
+  if (!sameColumns(typed, now.columns)) {
+    throw new Invalid(
+      `The key columns of ${form.keyTable} changed since the keys were typed: clear the keys and type them again.`
+    );
+  }
+  const columns = typed.map((c) => c.name);
   const keys: Record<string, string>[] = [];
   for (const [i, row] of form.keyRows.entries()) {
     const values = columns.map((c) => row.values[c] ?? "");
@@ -208,11 +272,13 @@ function fieldKeys(form: Form, columns: string[]): string | null {
       continue;
     }
     if (values.includes("")) {
-      throw new Invalid(`Key ${i + 1} needs a value for every key column.`);
+      throw new Invalid(
+        `Key ${i + 1} needs a value for every key column. An empty or NULL value needs JSON.`
+      );
     }
     keys.push(Object.fromEntries(columns.map((c, n) => [c, values[n] ?? ""])));
   }
-  return keys.length === 0 ? null : JSON.stringify(keys);
+  return { count: keys.length, json: JSON.stringify(keys) };
 }
 
 /** The named target and the rate, when given. */
@@ -237,15 +303,19 @@ function targetAndRate(form: Form): StartReplayRequest {
 
 const KEYS = "__keys__";
 
-/**
- * The start request of `form` as a JSON body, or why there is none. `columns` are the key columns
- * the form has a field for, `null` when keys are typed as JSON.
- */
+/** A start request as its JSON body, and what of the selection it holds. */
+export interface Built {
+  body: string;
+  keys: number;
+  tables: string[];
+}
+
+/** The start request of `form`, or why there is none. */
 export function startBody(
   form: Form,
-  columns: string[] | null,
+  now: CurrentColumns,
   dryRun: boolean
-): { body: string } | { problem: string } {
+): Built | { problem: string } {
   try {
     const request: Record<string, unknown> = {
       ...(form.mode === "time" ? timeSelection(form) : offsetSelection(form)),
@@ -259,7 +329,7 @@ export function startBody(
     if (form.tables.length > 0) {
       request.tables = form.tables;
     }
-    const keys = keysJson(form, columns);
+    const keys = keysOf(form, now);
     if (keys !== null) {
       request.keys = KEYS;
     }
@@ -276,7 +346,9 @@ export function startBody(
         keys === null
           ? body
           : // A function, so that `$` in a key is not read as a pattern.
-            body.replace(`"keys":"${KEYS}"`, () => `"keys":${keys}`),
+            body.replace(`"keys":"${KEYS}"`, () => `"keys":${keys.json}`),
+      keys: keys?.count ?? 0,
+      tables: form.tables,
     };
   } catch (error) {
     if (error instanceof Invalid) {
@@ -285,3 +357,9 @@ export function startBody(
     throw error;
   }
 }
+
+/** Whether the server takes some end of the selection when the replay starts. */
+export const openEnd = (form: Form) =>
+  form.mode === "time"
+    ? form.until === ""
+    : form.ranges.some((r) => r.to.trim() === "");

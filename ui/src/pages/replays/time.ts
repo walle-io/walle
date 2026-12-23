@@ -57,8 +57,7 @@ export function resolveLocal(local: string): Instant[] {
     }));
 }
 
-/** The browser's zone and its offset now, e.g. `Europe/Berlin (UTC+01:00 now)`. */
+/** The browser's zone, e.g. `Europe/Berlin`. Its offset depends on the date. */
 export function zoneLabel(): string {
-  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  return `${zone} (UTC${offsetText(offsetAt(Date.now()))} now)`;
+  return Intl.DateTimeFormat().resolvedOptions().timeZone;
 }

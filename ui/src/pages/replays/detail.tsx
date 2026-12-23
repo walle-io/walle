@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import type { ReactNode } from "react";
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import { ApiProblem } from "../../api/client";
 import { ErrorView } from "../../app/error-view";
 import { NotFoundBody } from "../../app/not-found";
@@ -9,15 +9,16 @@ import { hasDataRead } from "../../auth/can";
 import { useMe } from "../../auth/me";
 import { Card } from "../../components/ui/card";
 import { formatBytes, formatNumber } from "../../components/ui/format";
+import { JobStateBadge } from "../../components/ui/job-state";
 import { Skeleton } from "../../components/ui/skeleton";
+import { Stamp } from "../../components/ui/stamp";
 import { Table, TBody, Td, THead, Th, Tr } from "../../components/ui/table";
 import {
-  CancelReplay,
+  CancelButton,
+  CancelDialog,
   NeedsDataRead,
   ReplayCounters,
   ReplayProgress,
-  ReplayStateBadge,
-  Stamp,
   targetText,
 } from "./parts";
 import type { ReplayView } from "./queries";
@@ -36,9 +37,17 @@ function Facts({ children }: { children: ReactNode }) {
   return <dl className="grid gap-x-6 gap-y-3 sm:grid-cols-2">{children}</dl>;
 }
 
+/** One value of a key: a `timetz` is an object, shown as its JSON. */
+function valueText(value: unknown): string {
+  if (value === null) {
+    return "NULL";
+  }
+  return typeof value === "object" ? JSON.stringify(value) : String(value);
+}
+
 const keyText = (key: Record<string, unknown>) =>
   Object.entries(key)
-    .map(([column, value]) => `${column}=${value === null ? "NULL" : value}`)
+    .map(([column, value]) => `${column}=${valueText(value)}`)
     .join(", ");
 
 /** The selected keys: row data, so absent without `data:read`. */
@@ -205,6 +214,8 @@ function Status({ replay: r }: { replay: ReplayView }) {
 export function ReplayPage({ id }: { id: string }) {
   const q = useQuery(replayQuery(id));
   const retry = useCallback(() => q.refetch(), [q]);
+  const [cancelling, setCancelling] = useState<string | null>(null);
+  const closeCancel = useCallback(() => setCancelling(null), []);
   if (q.error instanceof ApiProblem && q.error.status === 404) {
     return <NotFoundBody className="flex flex-col gap-2 py-2" />;
   }
@@ -224,7 +235,7 @@ export function ReplayPage({ id }: { id: string }) {
     <div className="flex flex-col gap-4">
       <header className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <h1 className="font-mono text-2xl font-semibold break-all">{r.id}</h1>
-        <ReplayStateBadge state={r.state} />
+        <JobStateBadge state={r.state} />
         <Link
           className="text-accent text-sm underline"
           params={{ pipeline: r.pipeline }}
@@ -234,7 +245,7 @@ export function ReplayPage({ id }: { id: string }) {
           {r.pipeline}
         </Link>
         <div className="ml-auto">
-          <CancelReplay replay={r} />
+          <CancelButton onAsk={setCancelling} replay={r} />
         </div>
       </header>
       {q.isError ? (
@@ -251,6 +262,9 @@ export function ReplayPage({ id }: { id: string }) {
       <Status replay={r} />
       <Selection replay={r} />
       <Ranges replay={r} />
+      {cancelling ? (
+        <CancelDialog id={cancelling} onClose={closeCancel} />
+      ) : null}
     </div>
   );
 }

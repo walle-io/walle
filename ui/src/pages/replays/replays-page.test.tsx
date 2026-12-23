@@ -1,4 +1,5 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { onlineManager } from "@tanstack/react-query";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { json, operator, pipeline, reader, viewer } from "../../test/fixtures";
 import { renderApp } from "../../test/render-app";
@@ -21,6 +22,7 @@ const SOURCE_GONE =
   "source main of this replay is no longer in the config, so how far it is cannot be told";
 const NEEDS_DATA = /needs data:read/iu;
 const NOT_FOUND = /no page at this address/iu;
+const STALE = /showing them as last read/iu;
 
 function list(me: Principal, routes: Record<string, Handler> = {}, query = "") {
   return renderApp({
@@ -183,6 +185,139 @@ describe("replays page", () => {
     expect(await dialog.findByRole("alert")).toHaveTextContent(
       "replay already completed"
     );
+  });
+});
+
+const later = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+describe("a cancel's question", () => {
+  it("keeps its error when the replay leaves the filtered list", async () => {
+    let ended = false;
+    const { user } = await list(
+      operator,
+      {
+        "GET /api/v1/replays": () => json(ended ? [] : [replay("rp-1")]),
+        "POST /api/v1/replays/rp-1/cancel": () => {
+          ended = true;
+          return json(
+            {
+              title: "Conflict",
+              status: 409,
+              detail: "replay already completed",
+            },
+            409
+          );
+        },
+      },
+      "?state=running"
+    );
+    await user.click(await main().findByRole("button", { name: CANCEL_1 }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.click(dialog.getByRole("button", { name: CONFIRM }));
+    expect(
+      await main().findByText("No replay matches these filters.")
+    ).toBeInTheDocument();
+    expect(dialog.getByRole("alert")).toHaveTextContent(
+      "replay already completed"
+    );
+  });
+
+  it("stays when a poll drops the row under it", async () => {
+    const feed = { gone: false as boolean };
+    const { user, queryClient } = await list(
+      operator,
+      {
+        "GET /api/v1/replays": () => json(feed.gone ? [] : [replay("rp-1")]),
+      },
+      "?state=running"
+    );
+    await user.click(await main().findByRole("button", { name: CANCEL_1 }));
+    feed.gone = true;
+    await act(() => queryClient.invalidateQueries({ queryKey: ["replays"] }));
+    expect(screen.getByRole("dialog")).toHaveTextContent("Cancel rp-1?");
+  });
+
+  it("fails at once when offline", async () => {
+    const { user } = await list(operator, {
+      "POST /api/v1/replays/rp-1/cancel": () => {
+        throw new TypeError("Failed to fetch");
+      },
+    });
+    await user.click(await main().findByRole("button", { name: CANCEL_1 }));
+    const dialog = within(await screen.findByRole("dialog"));
+    act(() => onlineManager.setOnline(false));
+    try {
+      await user.click(dialog.getByRole("button", { name: CONFIRM }));
+      expect(await dialog.findByRole("alert")).toHaveTextContent(
+        "Failed to fetch"
+      );
+    } finally {
+      act(() => onlineManager.setOnline(true));
+    }
+  });
+});
+
+describe("loading and polling", () => {
+  it("says that the pipeline of the filter is unknown", async () => {
+    await list(
+      operator,
+      {
+        "GET /api/v1/replays": () =>
+          json({ title: "Not Found", status: 404 }, 404),
+      },
+      "?pipeline=ghost"
+    );
+    expect(
+      await main().findByText('No pipeline has the id "ghost".')
+    ).toBeInTheDocument();
+  });
+
+  it("says when a refresh fails, and keeps what it had", async () => {
+    const api = { failing: false as boolean };
+    const { queryClient } = await list(operator, {
+      "GET /api/v1/replays": () =>
+        api.failing
+          ? json({ title: "Unavailable", status: 503 }, 503)
+          : json([replay("rp-1")]),
+    });
+    await main().findByText("rp-1");
+    api.failing = true;
+    await act(() => queryClient.invalidateQueries({ queryKey: ["replays"] }));
+    expect(await main().findByText(STALE)).toBeInTheDocument();
+    expect(main().getByText("rp-1")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["an ended replay", () => json(replay("rp-1", { state: "completed" }))],
+    ["a missing one", () => json({ title: "Not Found", status: 404 }, 404)],
+  ])(
+    "stops polling %s",
+    async (_what, answer) => {
+      let calls = 0;
+      await detail(
+        operator,
+        {},
+        {
+          "GET /api/v1/replays/rp-1": () => {
+            calls += 1;
+            return answer();
+          },
+        }
+      );
+      await later(2500);
+      expect(calls).toBe(1);
+    },
+    8000
+  );
+
+  it("shows a key value that is an object as its JSON", async () => {
+    await detail(reader, {
+      keys: [{ at: { micros: 1, offset_secs: 3600 } }],
+      key_count: 1,
+    });
+    expect(
+      await main().findByText('at={"micros":1,"offset_secs":3600}')
+    ).toBeInTheDocument();
   });
 });
 

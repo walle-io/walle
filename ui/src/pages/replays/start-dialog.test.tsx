@@ -1,4 +1,11 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { onlineManager } from "@tanstack/react-query";
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { json, operator, pipeline, viewer } from "../../test/fixtures";
 import { renderApp } from "../../test/render-app";
@@ -283,6 +290,7 @@ describe("start replay dialog", () => {
       tables: ["public.orders"],
       keys: [{ id: "9007199254740993" }],
     });
+    type(dialog, "Key 1 id", "");
     await user.click(
       dialog.getByRole("checkbox", { name: "Enter keys as JSON" })
     );
@@ -591,3 +599,450 @@ async function dialogLabel(dialog: Opened["dialog"], label: string) {
   await dialog.findByLabelText(label);
   return label;
 }
+
+const TWO_COLUMNS = schema([
+  { name: "tenant_id", type_name: "uuid", key: true },
+  { name: "id", type_name: "int8", key: true },
+]);
+
+const alertText = (dialog: Opened["dialog"]) => dialog.getByRole("alert");
+
+async function withKey(view: Opened, value = "42") {
+  type(view.dialog, SINCE, "2026-01-02T00:00");
+  await addTable(view, "public.orders");
+  type(view.dialog, await dialogLabel(view.dialog, "Key 1 id"), value);
+}
+
+/** What a refetch of the schema history brings while the dialog is open. */
+const refetched = (view: Opened, versions: unknown) =>
+  act(() => {
+    view.queryClient.setQueryData(["replay-schemas", "main"], versions);
+  });
+
+describe("typed keys are sent or refused", () => {
+  it("keeps JSON keys typed before the schema was there", async () => {
+    const view = await open(undefined, {
+      "GET /api/v1/sources/main/schemas": () => json([]),
+    });
+    const { dialog, sent } = view;
+    type(dialog, SINCE, "2026-01-02T00:00");
+    await addTable(view, "public.orders");
+    type(dialog, await dialogLabel(dialog, "Keys (JSON)"), '[{"id": 7}]');
+    await refetched(
+      view,
+      schema([{ name: "id", type_name: "int8", key: true }])
+    );
+    expect(dialog.getByLabelText("Keys (JSON)")).toHaveValue('[{"id": 7}]');
+    await preview(view);
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]?.raw).toContain('"keys":[{"id": 7}]');
+  });
+
+  it("refuses filled fields whose key columns have changed", async () => {
+    const view = await open();
+    const { dialog, sent, user } = view;
+    await withKey(view);
+    await refetched(view, TWO_COLUMNS);
+    expect(dialog.getByLabelText("Key 1 id")).toHaveValue("42");
+    await preview(view);
+    expect(alertText(dialog)).toHaveTextContent("key columns");
+    expect(sent).toHaveLength(0);
+    await user.click(dialog.getByRole("button", { name: "Clear keys" }));
+    expect(dialog.getByLabelText("Key 1 tenant_id")).toHaveValue("");
+    await preview(view);
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]?.body.keys).toBeUndefined();
+  });
+
+  it("refuses an empty list typed as keys", async () => {
+    const view = await open(undefined, {
+      "GET /api/v1/sources/main/schemas": () => json([]),
+    });
+    const { dialog, sent } = view;
+    type(dialog, SINCE, "2026-01-02T00:00");
+    await addTable(view, "public.orders");
+    type(dialog, await dialogLabel(dialog, "Keys (JSON)"), "[]");
+    await preview(view);
+    expect(alertText(dialog)).toHaveTextContent("selects no key");
+    expect(sent).toHaveLength(0);
+  });
+
+  it("refuses keys after their table left the list", async () => {
+    const view = await open();
+    const { dialog, sent, user } = view;
+    await withKey(view);
+    await user.click(
+      dialog.getByRole("button", { name: "Remove public.orders" })
+    );
+    await preview(view);
+    expect(alertText(dialog)).toHaveTextContent("exactly one table");
+    await addTable(view, "public.users");
+    await preview(view);
+    expect(alertText(dialog)).toHaveTextContent("typed for public.orders");
+    expect(sent).toHaveLength(0);
+  });
+
+  it("refuses keys typed in one way while the other is shown", async () => {
+    const view = await open();
+    const { dialog, sent, user } = view;
+    type(dialog, SINCE, "2026-01-02T00:00");
+    await addTable(view, "public.orders");
+    await dialog.findByLabelText("Key 1 id");
+    const box = () =>
+      dialog.getByRole("checkbox", { name: "Enter keys as JSON" });
+    await user.click(box());
+    type(dialog, "Keys (JSON)", '[{"id": 7}]');
+    await user.click(box());
+    await preview(view);
+    expect(alertText(dialog)).toHaveTextContent("JSON");
+    type(dialog, "Key 1 id", "8");
+    await user.click(box());
+    await preview(view);
+    expect(alertText(dialog)).toHaveTextContent("both");
+    expect(sent).toHaveLength(0);
+  });
+
+  it("keeps tables and keys when the pipeline changes", async () => {
+    const view = await open(undefined, {
+      "GET /api/v1/pipelines": () =>
+        json([pipeline("orders"), pipeline("audit")]),
+    });
+    const { dialog, user } = view;
+    await withKey(view);
+    await user.selectOptions(dialog.getByLabelText("Pipeline"), "audit");
+    expect(
+      dialog.getByRole("button", { name: "Remove public.orders" })
+    ).toBeInTheDocument();
+    expect(dialog.getByLabelText("Key 1 id")).toHaveValue("42");
+  });
+
+  it("removes a key row, and says how to give an empty value", async () => {
+    const view = await open(undefined, {
+      "GET /api/v1/sources/main/schemas": () => json(TWO_COLUMNS),
+    });
+    const { dialog, user } = view;
+    type(dialog, SINCE, "2026-01-02T00:00");
+    await addTable(view, "public.orders");
+    type(dialog, await dialogLabel(dialog, "Key 1 id"), "1");
+    await preview(view);
+    expect(alertText(dialog)).toHaveTextContent("NULL value needs JSON");
+    await user.click(dialog.getByRole("button", { name: "Add key" }));
+    await user.click(dialog.getByRole("button", { name: "Remove key 1" }));
+    expect(dialog.getByLabelText("Key 1 id")).toHaveValue("");
+  });
+
+  it("shows the tables and the number of keys that will be sent", async () => {
+    const view = await open();
+    const { dialog } = view;
+    type(dialog, SINCE, "2026-01-02T00:00");
+    await preview(view);
+    const sending = () =>
+      dialog.findByRole("region", { name: "What would be replayed" });
+    expect(await sending()).toHaveTextContent(
+      "Tables: every table the pipeline selects"
+    );
+    expect(await sending()).toHaveTextContent("Keys: every key");
+    await addTable(view, "public.orders");
+    type(dialog, await dialogLabel(dialog, "Key 1 id"), "42");
+    await preview(view);
+    await waitFor(async () =>
+      expect(await sending()).toHaveTextContent("Tables: public.orders")
+    );
+    expect(await sending()).toHaveTextContent("Keys: 1 key");
+  });
+
+  it("sends a decimal and a large integer as they were typed", async () => {
+    const view = await open(undefined, {
+      "GET /api/v1/sources/main/schemas": () =>
+        json(
+          schema([
+            { name: "amount", type_name: "numeric", key: true },
+            { name: "id", type_name: "int8", key: true },
+          ])
+        ),
+    });
+    const { dialog, sent, user } = view;
+    type(dialog, SINCE, "2026-01-02T00:00");
+    await addTable(view, "public.orders");
+    type(dialog, await dialogLabel(dialog, "Key 1 amount"), "1.10");
+    type(dialog, "Key 1 id", "9007199254740993");
+    await preview(view);
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]?.raw).toContain(
+      '"keys":[{"amount":"1.10","id":"9007199254740993"}]'
+    );
+    await user.click(dialog.getByRole("button", { name: "Clear keys" }));
+    await user.click(
+      dialog.getByRole("checkbox", { name: "Enter keys as JSON" })
+    );
+    const typed = '[{"amount": 1.10, "id": 9007199254740993}]';
+    type(dialog, "Keys (JSON)", typed);
+    await preview(view);
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]?.raw).toContain(`"keys":${typed}`);
+  });
+});
+
+/** What a browser says of a date field with a missing part; its value stays empty. */
+function partly(input: HTMLElement) {
+  Object.defineProperty(input, "validity", {
+    configurable: true,
+    value: { badInput: true },
+  });
+}
+
+describe("a partly filled time", () => {
+  it("is refused at preview, for the end and for the start", async () => {
+    const view = await open();
+    const { dialog, sent } = view;
+    partly(dialog.getByLabelText(SINCE));
+    await preview(view);
+    expect(alertText(dialog)).toHaveTextContent(
+      "Complete the start time, or clear it"
+    );
+    type(dialog, SINCE, "2026-01-02T00:00");
+    Reflect.deleteProperty(dialog.getByLabelText(SINCE), "validity");
+    partly(dialog.getByLabelText(UNTIL));
+    await preview(view);
+    expect(alertText(dialog)).toHaveTextContent(
+      "Complete the end time, or clear it"
+    );
+    expect(sent).toHaveLength(0);
+  });
+
+  it("is refused at start when it was typed after the preview", async () => {
+    const view = await open();
+    const { dialog, sent, user } = view;
+    type(dialog, SINCE, "2026-01-02T00:00");
+    await preview(view);
+    await dialog.findByText(BEFORE_FILTERS);
+    partly(dialog.getByLabelText(UNTIL));
+    await user.click(dialog.getByRole("button", { name: START }));
+    expect(alertText(dialog)).toHaveTextContent(
+      "Complete the end time, or clear it"
+    );
+    expect(sent).toHaveLength(1);
+  });
+});
+
+describe("offline", () => {
+  afterEach(() => act(() => onlineManager.setOnline(true)));
+
+  const offline = () => act(() => onlineManager.setOnline(false));
+
+  it("fails a preview and a start at once, and sends nothing later", async () => {
+    const net = { gone: false as boolean };
+    const view = await open((body) => {
+      if (net.gone) {
+        throw new TypeError("Failed to fetch");
+      }
+      return body.dry_run ? json(PREVIEWED) : json(replay("rp-9"), 201);
+    });
+    const { dialog, sent, user } = view;
+    type(dialog, SINCE, "2026-01-02T00:00");
+    await preview(view);
+    await dialog.findByText(BEFORE_FILTERS);
+    net.gone = true;
+    offline();
+    await user.click(dialog.getByRole("button", { name: START }));
+    expect(await dialog.findByRole("alert")).toHaveTextContent(CHECK_LIST);
+    await preview(view);
+    expect(await dialog.findByText("Failed to fetch")).toBeInTheDocument();
+    net.gone = false;
+    act(() => onlineManager.setOnline(true));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(sent).toHaveLength(3);
+  });
+});
+
+describe("after a start", () => {
+  const held = () => {
+    let release: (r: Response) => void = () => undefined;
+    const answer = (body: Record<string, unknown>) =>
+      body.dry_run
+        ? json(PREVIEWED)
+        : new Promise<Response>((resolve) => {
+            release = resolve;
+          });
+    return { answer, release: (r: Response) => release(r) };
+  };
+
+  async function started(view: Opened) {
+    type(view.dialog, SINCE, "2026-01-02T00:00");
+    await preview(view);
+    await view.user.click(
+      await view.dialog.findByRole("button", { name: START })
+    );
+    await waitFor(() => expect(view.sent).toHaveLength(2));
+  }
+
+  it("stays on the page when the dialog was closed", async () => {
+    const { answer, release } = held();
+    const view = await open(answer);
+    await started(view);
+    await view.user.click(
+      view.dialog
+        .getAllByRole("button", { name: "Close" })
+        .at(-1) as HTMLElement
+    );
+    release(json(replay("rp-9"), 201));
+    expect((await screen.findAllByText("Started rp-9")).length).toBeGreaterThan(
+      0
+    );
+    expect(view.router.state.location.pathname).toBe("/replays");
+  });
+
+  it("opens the replay without waiting for the list", async () => {
+    let lists = 0;
+    const view = await open(undefined, {
+      "GET /api/v1/replays": () => {
+        lists += 1;
+        return lists === 1 ? json([]) : new Promise<Response>(() => undefined);
+      },
+    });
+    await started(view);
+    await waitFor(() =>
+      expect(view.router.state.location.pathname).toBe("/replays/rp-9")
+    );
+  });
+
+  it("drops a trimmed refusal of a start when the form changes", async () => {
+    const view = await open((body) =>
+      body.dry_run
+        ? json(PREVIEWED)
+        : json(
+            {
+              title: "Conflict",
+              status: 409,
+              code: "replay_range_trimmed",
+              detail: "trimmed, as the API words it",
+              partitions: [{ partition: 0, start: 2 }],
+            },
+            409
+          )
+    );
+    await started(view);
+    const trimmedTable = () =>
+      view.dialog.queryByRole("table", { name: "Trimmed partitions" });
+    await waitFor(() => expect(trimmedTable()).toBeInTheDocument());
+    expect(
+      view.dialog.getByText("trimmed, as the API words it")
+    ).toBeInTheDocument();
+    type(view.dialog, RATE, "5");
+    expect(trimmedTable()).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [403, "Forbidden", "the operator role is needed"],
+    [404, "Not Found", 'replay target "x" not found'],
+    [413, "Payload Too Large", "body over 64 KiB"],
+    [429, "Too Many Requests", "rate limit exceeded"],
+  ])(
+    "shows a %i refusal and keeps focus on it",
+    async (status, title, detail) => {
+      const view = await open((body) =>
+        body.dry_run ? json(PREVIEWED) : json({ title, status, detail }, status)
+      );
+      await started(view);
+      const alert = await view.dialog.findByRole("alert");
+      expect(alert).toHaveTextContent(detail);
+      expect(alert).not.toHaveTextContent(CHECK_LIST);
+      expect(alert).toHaveFocus();
+    }
+  );
+
+  it("puts focus on the warning of an unclear start", async () => {
+    const view = await open((body) =>
+      body.dry_run
+        ? json(PREVIEWED)
+        : json({ title: "Service Unavailable", status: 503 }, 503)
+    );
+    await started(view);
+    expect(await view.dialog.findByRole("alert")).toHaveFocus();
+  });
+});
+
+const MOVES = /taken again when you start/iu;
+const UP = /start may move up/iu;
+const UTC_AND_OFFSET = /2026-07-01T22:00:00Z.*UTC\+02:00/u;
+const NEEDS_SCHEMA = /needs a schema/u;
+
+describe("what the preview says", () => {
+  it("says an open end moves only when it is open", async () => {
+    const view = await open();
+    const { dialog } = view;
+    type(dialog, SINCE, "2026-01-02T00:00");
+    type(dialog, UNTIL, "2026-01-03T00:00");
+    await preview(view);
+    await dialog.findByText(BEFORE_FILTERS);
+    expect(dialog.queryByText(MOVES)).toBeNull();
+    type(dialog, UNTIL, "");
+    await preview(view);
+    expect(await dialog.findByText(MOVES)).toBeInTheDocument();
+    expect(dialog.queryByText(UP)).toBeNull();
+  });
+
+  it("says the start may move up with what is left", async () => {
+    const view = await open((body) =>
+      body.from_log_start
+        ? json(PREVIEWED)
+        : json(
+            {
+              title: "Conflict",
+              status: 409,
+              code: "replay_range_trimmed",
+              detail: "trimmed",
+              partitions: [{ partition: 0, start: 2 }],
+            },
+            409
+          )
+    );
+    const { dialog, user } = view;
+    type(dialog, SINCE, "2026-01-02T00:00");
+    await preview(view);
+    await user.click(await dialog.findByRole("button", { name: LEFT }));
+    expect(await dialog.findByText(UP)).toBeInTheDocument();
+  });
+
+  it("keeps the pipeline it previewed when the list changes order", async () => {
+    const view = await open(undefined, {
+      "GET /api/v1/pipelines": () =>
+        json([pipeline("orders"), pipeline("audit")]),
+    });
+    const { dialog, queryClient } = view;
+    type(dialog, SINCE, "2026-01-02T00:00");
+    await preview(view);
+    await dialog.findByText(BEFORE_FILTERS);
+    act(() => {
+      queryClient.setQueryData(
+        ["pipelines"],
+        [pipeline("audit"), pipeline("orders")]
+      );
+    });
+    expect(dialog.getByLabelText("Pipeline")).toHaveValue("orders");
+  });
+
+  it("links the hints and errors to their fields", async () => {
+    const view = await open();
+    const { dialog } = view;
+    type(dialog, SINCE, "2026-07-02T00:00");
+    expect(dialog.getByLabelText(SINCE)).toHaveAccessibleDescription(
+      UTC_AND_OFFSET
+    );
+    type(dialog, SINCE, "2026-03-29T02:30");
+    expect(dialog.getByLabelText(SINCE)).toHaveAccessibleDescription(
+      SKIPPED_HOUR
+    );
+    expect(dialog.getByLabelText(SINCE)).toBeInvalid();
+    expect(dialog.getByRole("status")).toHaveTextContent(SKIPPED_HOUR);
+    await addTable(view, "public.orders");
+    expect(
+      await dialog.findByLabelText("Key 1 id")
+    ).toHaveAccessibleDescription("int8");
+    type(dialog, TABLE, "users");
+    fireEvent.click(dialog.getByRole("button", { name: ADD }));
+    expect(dialog.getByLabelText(TABLE)).toHaveAccessibleDescription(
+      NEEDS_SCHEMA
+    );
+  });
+});

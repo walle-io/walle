@@ -38,14 +38,18 @@ function TimeField({
     [update, which]
   );
   const wall = text.slice(11);
+  const skipped = text !== "" && all.length === 0;
   return (
     <div className="flex min-w-0 flex-col gap-1">
       <label className={LABEL} htmlFor={`${idBase}-${which}`}>
         {which === "since" ? "Since" : "Until (optional)"}
       </label>
       <input
+        aria-describedby={text === "" ? undefined : `${idBase}-${which}-note`}
+        aria-invalid={skipped ? true : undefined}
         className={FIELD}
         id={`${idBase}-${which}`}
+        name={which}
         onChange={type}
         step={1}
         type="datetime-local"
@@ -66,12 +70,12 @@ function TimeField({
         </select>
       ) : null}
       {chosen ? (
-        <p className={HINT}>
-          UTC: <code>{chosen.utc}</code>
+        <p className={HINT} id={`${idBase}-${which}-note`}>
+          UTC: <code>{chosen.utc}</code>, sent as UTC{chosen.offset}
         </p>
       ) : null}
-      {text !== "" && all.length === 0 ? (
-        <p className="text-failing text-xs">
+      {skipped ? (
+        <p className="text-failing text-xs" id={`${idBase}-${which}-note`}>
           This time does not exist in your zone.
         </p>
       ) : null}
@@ -81,8 +85,8 @@ function TimeField({
 
 const RANGE_FIELDS = [
   ["partition", "Partition", "partition"],
-  ["from", "From offset", "first offset"],
-  ["to", "To (optional)", "end offset"],
+  ["from", "First offset", "first offset"],
+  ["to", "End offset (optional)", "end offset"],
 ] as const;
 
 function RangeFields({
@@ -138,7 +142,7 @@ function RangeFields({
           Add range
         </Button>
       </div>
-      <p className={HINT}>
+      <p className={HINT} id={`${idBase}-ranges-hint`}>
         One range per partition. The end offset is not included; empty takes the
         partition's end at the start.
       </p>
@@ -173,6 +177,7 @@ function RangeInputs({
             {label}
           </label>
           <input
+            aria-describedby={`${idBase}-ranges-hint`}
             aria-label={`Range ${index + 1} ${spoken}`}
             autoComplete="off"
             className={`${FIELD} w-full font-mono`}
@@ -209,6 +214,9 @@ export function SelectionFields({
 }) {
   const byTime = useCallback(() => update({ mode: "time" }), [update]);
   const byOffsets = useCallback(() => update({ mode: "offsets" }), [update]);
+  const skipped = (["since", "until"] as const).filter(
+    (which) => form[which] !== "" && resolveLocal(form[which]).length === 0
+  );
   return (
     <fieldset className="flex flex-col gap-2">
       <legend className={`${LABEL} mb-1`}>What to replay</legend>
@@ -237,6 +245,12 @@ export function SelectionFields({
           <p className={HINT}>
             When the changes were appended to walle's log, in your browser's
             zone: {zoneLabel()}.
+          </p>
+          {/* Always there, so that a new message in it is announced. */}
+          <p className="sr-only" role="status">
+            {skipped
+              .map((w) => `The ${w} time does not exist in your zone.`)
+              .join(" ")}
           </p>
           <div className="grid gap-3 sm:grid-cols-2">
             <TimeField

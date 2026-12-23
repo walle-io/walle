@@ -3,12 +3,13 @@ import { Link } from "@tanstack/react-router";
 import { useCallback, useState } from "react";
 import { Button } from "../../components/ui/button";
 import { Card } from "../../components/ui/card";
+import { JobStateBadge } from "../../components/ui/job-state";
 import { RoleGate } from "../../components/ui/role-gate";
+import { Stamp } from "../../components/ui/stamp";
 import {
-  CancelReplay,
+  CancelButton,
+  CancelDialog,
   ReplayProgress,
-  ReplayStateBadge,
-  Stamp,
   targetText,
 } from "../replays/parts";
 import { isOpen, replaysQuery } from "../replays/queries";
@@ -21,6 +22,8 @@ const RECENT = 3;
 export function ReplaysPanel({ pipeline }: { pipeline: string }) {
   const q = useQuery(replaysQuery(pipeline));
   const [starting, setStarting] = useState(false);
+  const [cancelling, setCancelling] = useState<string | null>(null);
+  const closeCancel = useCallback(() => setCancelling(null), []);
   const openStart = useCallback(() => setStarting(true), []);
   const closeStart = useCallback(() => setStarting(false), []);
   const all = q.data ?? [];
@@ -43,7 +46,12 @@ export function ReplaysPanel({ pipeline }: { pipeline: string }) {
             Could not load the replays.
           </p>
         ) : null}
-        {q.isSuccess && rows.length === 0 ? (
+        {q.isError && q.data ? (
+          <p className="text-failing" role="alert">
+            Could not refresh the replays; showing them as last read.
+          </p>
+        ) : null}
+        {q.data && rows.length === 0 ? (
           <p className="text-muted">No replays of this pipeline.</p>
         ) : null}
         {rows.length > 0 ? (
@@ -57,14 +65,14 @@ export function ReplaysPanel({ pipeline }: { pipeline: string }) {
                 >
                   {r.id}
                 </Link>
-                <ReplayStateBadge state={r.state} />
+                <JobStateBadge state={r.state} />
                 <span className="text-muted">to {targetText(r.target)}</span>
                 <span className="text-faint">
                   <Stamp iso={r.created_at} />
                 </span>
                 {isOpen(r) ? <ReplayProgress replay={r} /> : null}
                 <span className="ml-auto">
-                  <CancelReplay replay={r} />
+                  <CancelButton onAsk={setCancelling} replay={r} />
                 </span>
               </li>
             ))}
@@ -78,6 +86,9 @@ export function ReplaysPanel({ pipeline }: { pipeline: string }) {
           All replays
         </Link>
       </div>
+      {cancelling ? (
+        <CancelDialog id={cancelling} onClose={closeCancel} />
+      ) : null}
       {starting ? (
         <StartReplayDialog initialPipeline={pipeline} onClose={closeStart} />
       ) : null}

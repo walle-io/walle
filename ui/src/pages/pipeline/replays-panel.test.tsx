@@ -1,11 +1,12 @@
-import { screen, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { act, screen, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import { json, operator, pipeline, viewer } from "../../test/fixtures";
 import { renderApp } from "../../test/render-app";
 import { replay } from "../replays/fixtures";
 
 const START = /^start replay$/iu;
 const NONE = /no replays of this pipeline/iu;
+const STALE = /showing them as last read/iu;
 
 function open(me: typeof operator, replays: unknown[], seen: string[] = []) {
   return renderApp({
@@ -53,6 +54,27 @@ describe("pipeline replays panel", () => {
     const dialog = within(await screen.findByRole("dialog"));
     await dialog.findByRole("option", { name: "audit" });
     expect(dialog.getByLabelText("Pipeline")).toHaveValue("orders");
+  });
+
+  it("says when a refresh fails", async () => {
+    const { queryClient } = await open(operator, [replay("rp-1")]);
+    const p = await panel();
+    await p.findByText("rp-1");
+    vi.stubGlobal("fetch", () => Promise.reject(new TypeError("offline")));
+    await act(() => queryClient.invalidateQueries({ queryKey: ["replays"] }));
+    expect(await p.findByText(STALE)).toBeInTheDocument();
+    expect(p.getByText("rp-1")).toBeInTheDocument();
+  });
+
+  it("keeps a cancel's question when its row is gone", async () => {
+    const replays = [replay("rp-1")];
+    const { user, queryClient } = await open(operator, replays);
+    const p = await panel();
+    await user.click(await p.findByRole("button", { name: "Cancel rp-1" }));
+    replays.length = 0;
+    await act(() => queryClient.invalidateQueries({ queryKey: ["replays"] }));
+    expect(await p.findByText(NONE)).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toHaveTextContent("Cancel rp-1?");
   });
 
   it("offers a viewer no start", async () => {

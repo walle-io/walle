@@ -1,18 +1,18 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import type { ChangeEvent, FormEvent } from "react";
-import { useCallback, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { ApiProblem, api, unwrap } from "../../api/client";
 import type { components } from "../../api/schema.gen";
 import { pipelinesQuery } from "../../app/queries";
 import { Button } from "../../components/ui/button";
 import { Dialog } from "../../components/ui/dialog";
+import { problemText } from "../../components/ui/problem-text";
 import { useToast } from "../../components/ui/toast";
-import { problemText } from "../backfills/backfill-row";
 import { FIELD, HINT, LABEL } from "./fields";
-import { PreviewResult, Trimmed } from "./preview";
-import type { Form } from "./request";
-import { emptyForm, instant, startBody } from "./request";
+import { focusIt, PreviewResult, Trimmed } from "./preview";
+import type { Built, Form } from "./request";
+import { emptyForm, instant, openEnd, startBody } from "./request";
 import { SelectionFields } from "./selection-fields";
 import { KeyFields, TableFields, useKeyColumns } from "./table-fields";
 import { ReplayWarning, TargetFields } from "./target-fields";
@@ -31,9 +31,9 @@ interface Request {
  * preview keeps the request it was made from, without `dry_run`, which is what a start sends.
  */
 type Result = { form: Form } & (
-  | { kind: "preview"; preview: ReplayPreview; start: Request }
+  | { kind: "preview"; preview: ReplayPreview; start: Request; sent: Built }
   | { kind: "invalid"; message: string }
-  | { kind: "failed"; error: unknown; ofStart?: boolean }
+  | { kind: "failed"; error: unknown }
   /** A start whose answer says nothing about whether the replay was made. */
   | { kind: "unknown"; error: unknown }
 );
@@ -58,6 +58,22 @@ async function post({ pipeline, body }: Request) {
   );
 }
 
+/** A date field with a missing part has an empty value, which would read as "not given". */
+function partlyFilled(form: HTMLFormElement | null): string | null {
+  for (const [name, what] of [
+    ["since", "start"],
+    ["until", "end"],
+  ]) {
+    const input = form?.querySelector<HTMLInputElement>(
+      `input[name="${name}"]`
+    );
+    if (input?.validity.badInput) {
+      return `Complete the ${what} time, or clear it.`;
+    }
+  }
+  return null;
+}
+
 /**
  * Starts a replay (operator). It always previews first: "Start replay" sends what the preview
  * shown was made from, and any change drops the preview.
@@ -77,14 +93,23 @@ export function StartReplayDialog({
   const [state, setState] = useState(() => emptyForm(initialPipeline ?? ""));
   const [result, setResult] = useState<Result | null>(null);
   const sending = useRef<boolean>(false);
+  const formElement = useRef<HTMLFormElement>(null);
+  // Whether the dialog is still there when a start answers.
+  const onScreen = useRef<boolean>(true);
+  useEffect(() => {
+    onScreen.current = true;
+    return () => {
+      onScreen.current = false;
+    };
+  }, []);
   const pipelineId = state.pipeline || pipelines?.[0]?.id || "";
   const pipeline = pipelines?.find((p) => p.id === pipelineId);
   const keys = useKeyColumns(pipeline?.source ?? "", state);
-  const columns = keys.columns?.map((c) => c.name) ?? null;
-  // What came of a start stays on screen even if a field changed while it was sent.
-  const ofStart =
-    result?.kind === "unknown" || (result?.kind === "failed" && result.ofStart);
-  const shown = result && (ofStart || result.form === state) ? result : null;
+  // Of what came of an earlier form, only an unclear start is worth keeping.
+  const shown =
+    result && (result.kind === "unknown" || result.form === state)
+      ? result
+      : null;
 
   const update = useCallback(
     (patch: Partial<Form>) =>
@@ -92,32 +117,41 @@ export function StartReplayDialog({
     []
   );
 
+  // `networkMode`: offline they fail at once. A queued start would be sent on reconnect.
   const dryRun = useMutation({
-    mutationFn: async (from: { dry: Request; start: Request; form: Form }) =>
-      (await post(from.dry)) as unknown as ReplayPreview,
-    onSuccess: (answer, { start: request, form }) =>
-      setResult({ form, kind: "preview", preview: answer, start: request }),
+    networkMode: "always",
+    mutationFn: async (from: {
+      dry: Request;
+      start: Request;
+      sent: Built;
+      form: Form;
+    }) => (await post(from.dry)) as unknown as ReplayPreview,
+    onSuccess: (answer, { start: request, sent, form }) =>
+      setResult({
+        form,
+        kind: "preview",
+        preview: answer,
+        start: request,
+        sent,
+      }),
     onError: (error, { form }) => setResult({ form, kind: "failed", error }),
   });
   const start = useMutation({
+    networkMode: "always",
     mutationFn: async (from: { request: Request; form: Form }) =>
       (await post(from.request)) as unknown as ReplayView,
-    onSuccess: async (replay) => {
+    onSuccess: (replay) => {
       toast({ title: `Started ${replay.id}`, tone: "success" });
-      onClose();
-      await queryClient.invalidateQueries({ queryKey: ["replays"] });
-      await navigate({
-        to: "/replays/$replay",
-        params: { replay: replay.id },
-      });
+      queryClient.invalidateQueries({ queryKey: ["replays"] });
+      // Someone who closed the dialog has moved on: leave them where they are.
+      if (onScreen.current) {
+        onClose();
+        navigate({ to: "/replays/$replay", params: { replay: replay.id } });
+      }
     },
-    onError: async (error, { form }) => {
+    onError: (error, { form }) => {
       const unknown = outcomeUnknown(error);
-      setResult(
-        unknown
-          ? { form, kind: "unknown", error }
-          : { form, kind: "failed", error, ofStart: true }
-      );
+      setResult({ form, kind: unknown ? "unknown" : "failed", error });
       // A toast too: the dialog may have been closed while this was sent.
       toast({
         title: unknown
@@ -128,7 +162,7 @@ export function StartReplayDialog({
           : problemText(error),
         tone: "error",
       });
-      await queryClient.invalidateQueries({ queryKey: ["replays"] });
+      queryClient.invalidateQueries({ queryKey: ["replays"] });
     },
     onSettled: () => {
       sending.current = false;
@@ -136,9 +170,19 @@ export function StartReplayDialog({
   });
 
   const preview = useCallback(
-    (form: Form) => {
-      const dry = startBody(form, columns, true);
-      const real = startBody(form, columns, false);
+    (from: Form) => {
+      // Pin the pipeline: the preview is of this one, whatever the list shows first later.
+      const form = from.pipeline ? from : { ...from, pipeline: pipelineId };
+      if (form !== from) {
+        setState(form);
+      }
+      const incomplete = partlyFilled(formElement.current);
+      if (incomplete) {
+        setResult({ form, kind: "invalid", message: incomplete });
+        return;
+      }
+      const dry = startBody(form, keys, true);
+      const real = startBody(form, keys, false);
       if ("problem" in dry || "problem" in real) {
         const message = "problem" in dry ? dry.problem : "";
         setResult({ form, kind: "invalid", message });
@@ -146,12 +190,13 @@ export function StartReplayDialog({
       }
       setResult(null);
       dryRun.mutate({
-        dry: { pipeline: pipelineId, body: dry.body },
-        start: { pipeline: pipelineId, body: real.body },
+        dry: { pipeline: form.pipeline, body: dry.body },
+        start: { pipeline: form.pipeline, body: real.body },
+        sent: real,
         form,
       });
     },
-    [columns, dryRun, pipelineId]
+    [keys, dryRun, pipelineId]
   );
   const submit = useCallback(
     (event: FormEvent) => {
@@ -170,21 +215,22 @@ export function StartReplayDialog({
     if (sending.current || shown?.kind !== "preview") {
       return;
     }
+    // Typing part of a time changes no value, so the preview is still here.
+    const incomplete = partlyFilled(formElement.current);
+    if (incomplete) {
+      setResult({ form: shown.form, kind: "invalid", message: incomplete });
+      return;
+    }
     sending.current = true;
     start.mutate({ request: shown.start, form: shown.form });
   }, [shown, start]);
 
+  // Only the pipeline changes: nothing that was typed is dropped. The API refuses a table it
+  // does not have, and the key fields refuse columns that are not the ones they were filled for.
   const pickPipeline = useCallback(
     (event: ChangeEvent<HTMLSelectElement>) =>
-      setState((form) => ({
-        ...emptyForm(event.target.value),
-        mode: form.mode,
-        since: form.since,
-        sinceOffset: form.sinceOffset,
-        until: form.until,
-        untilOffset: form.untilOffset,
-      })),
-    []
+      update({ pipeline: event.target.value }),
+    [update]
   );
   const typeRate = useCallback(
     (event: ChangeEvent<HTMLInputElement>) =>
@@ -233,6 +279,7 @@ export function StartReplayDialog({
         id={formId}
         noValidate
         onSubmit={submit}
+        ref={formElement}
       >
         <div className="flex flex-col gap-1">
           <label className={LABEL} htmlFor={`${formId}-pipeline`}>
@@ -270,6 +317,7 @@ export function StartReplayDialog({
             Rate (changes per second, optional)
           </label>
           <input
+            aria-describedby={`${formId}-rate-hint`}
             autoComplete="off"
             className={`${FIELD} w-40`}
             id={`${formId}-rate`}
@@ -277,7 +325,9 @@ export function StartReplayDialog({
             onChange={typeRate}
             value={state.rate}
           />
-          <p className={HINT}>Empty is no limit.</p>
+          <p className={HINT} id={`${formId}-rate-hint`}>
+            Empty is no limit.
+          </p>
         </div>
         <ReplayWarning form={state} pipeline={pipeline} />
         <Outcome
@@ -307,14 +357,12 @@ function Outcome({
   }
   if (result.kind === "preview") {
     return (
-      <>
-        {result.form.fromLogStart ? (
-          <p className="text-lagging text-sm">
-            Trimmed entries are left out: this replays only what is left.
-          </p>
-        ) : null}
-        <PreviewResult preview={result.preview} />
-      </>
+      <PreviewResult
+        open={openEnd(result.form)}
+        preview={result.preview}
+        sent={result.sent}
+        whatIsLeft={result.form.fromLogStart}
+      />
     );
   }
   if (result.kind === "invalid") {
@@ -326,7 +374,12 @@ function Outcome({
   }
   if (result.kind === "unknown") {
     return (
-      <div className="text-failing flex flex-col gap-1 text-sm" role="alert">
+      <div
+        className="text-failing flex flex-col gap-1 rounded-md text-sm"
+        ref={focusIt}
+        role="alert"
+        tabIndex={-1}
+      >
         <p>
           The replay may have been created: check the list of replays before
           trying again. It was not sent again.
@@ -358,7 +411,12 @@ function Outcome({
     );
   }
   return (
-    <p className="text-failing text-sm" role="alert">
+    <p
+      className="text-failing rounded-md text-sm"
+      ref={focusIt}
+      role="alert"
+      tabIndex={-1}
+    >
       {problemText(result.error)}
     </p>
   );

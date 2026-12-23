@@ -3,27 +3,35 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { History } from "lucide-react";
 import type { ChangeEvent } from "react";
 import { useCallback, useState } from "react";
+import { ApiProblem } from "../../api/client";
 import { pipelinesQuery } from "../../app/queries";
 import { Button } from "../../components/ui/button";
 import { Card } from "../../components/ui/card";
 import { EmptyState } from "../../components/ui/empty-state";
+import { JobStateBadge } from "../../components/ui/job-state";
 import { RoleGate } from "../../components/ui/role-gate";
 import { Skeleton } from "../../components/ui/skeleton";
+import { Stamp } from "../../components/ui/stamp";
 import { Table, TBody, Td, THead, Th, Tr } from "../../components/ui/table";
 import { FIELD, LABEL } from "./fields";
 import {
-  CancelReplay,
+  CancelButton,
+  CancelDialog,
   ReplayCounters,
   ReplayProgress,
-  ReplayStateBadge,
-  Stamp,
   targetText,
 } from "./parts";
 import type { ReplayState, ReplayView } from "./queries";
 import { REPLAY_STATES, replaysQuery } from "./queries";
 import { StartReplayDialog } from "./start-dialog";
 
-function Row({ replay: r }: { replay: ReplayView }) {
+function Row({
+  replay: r,
+  onCancel,
+}: {
+  replay: ReplayView;
+  onCancel: (id: string) => void;
+}) {
   return (
     <Tr>
       <Td label="Replay">
@@ -42,7 +50,7 @@ function Row({ replay: r }: { replay: ReplayView }) {
       </Td>
       <Td label="State">
         <div className="flex flex-col items-start gap-1 py-1">
-          <ReplayStateBadge state={r.state} />
+          <JobStateBadge state={r.state} />
           {r.warning ? (
             <span className="text-lagging max-w-72 text-xs break-words">
               {r.warning}
@@ -70,7 +78,7 @@ function Row({ replay: r }: { replay: ReplayView }) {
         </div>
       </Td>
       <Td className="text-right">
-        <CancelReplay replay={r} />
+        <CancelButton onAsk={onCancel} replay={r} />
       </Td>
     </Tr>
   );
@@ -99,6 +107,8 @@ export function ReplaysPage({
 }) {
   const navigate = useNavigate();
   const [starting, setStarting] = useState(false);
+  const [cancelling, setCancelling] = useState<string | null>(null);
+  const closeCancel = useCallback(() => setCancelling(null), []);
   const pipelines = useQuery(pipelinesQuery).data;
   const q = useQuery(replaysQuery(pipeline, state));
 
@@ -146,7 +156,7 @@ export function ReplaysPage({
           </THead>
           <TBody>
             {q.data.map((r) => (
-              <Row key={r.id} replay={r} />
+              <Row key={r.id} onCancel={setCancelling} replay={r} />
             ))}
           </TBody>
         </Table>
@@ -160,6 +170,16 @@ export function ReplaysPage({
     } else {
       body = <NoReplays />;
     }
+  } else if (
+    pipeline &&
+    q.error instanceof ApiProblem &&
+    q.error.status === 404
+  ) {
+    body = (
+      <p className="text-failing p-4 text-sm" role="alert">
+        No pipeline has the id "{pipeline}".
+      </p>
+    );
   } else if (q.isError) {
     body = (
       <p className="text-failing p-4 text-sm" role="alert">
@@ -223,9 +243,17 @@ export function ReplaysPage({
           </select>
         </div>
       </div>
+      {q.isError && q.data ? (
+        <p className="text-failing text-sm" role="alert">
+          Could not refresh the replays; showing them as last read.
+        </p>
+      ) : null}
       <Card bodyClassName="p-0 md:p-0" title="Replays">
         {body}
       </Card>
+      {cancelling ? (
+        <CancelDialog id={cancelling} onClose={closeCancel} />
+      ) : null}
       {starting ? (
         <StartReplayDialog initialPipeline={pipeline} onClose={closeStart} />
       ) : null}
