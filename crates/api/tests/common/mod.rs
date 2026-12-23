@@ -48,6 +48,8 @@ pub struct App {
     pub replays: Arc<MemoryReplays>,
     /// Each source's view of the log.
     pub views: BTreeMap<SourceId, Arc<dyn LogStore>>,
+    /// The turns of replay resolves.
+    pub resolves: Arc<tokio::sync::Semaphore>,
     /// How often the replay runner was woken.
     pub wakes: Arc<std::sync::atomic::AtomicUsize>,
     tokens: BTreeMap<&'static str, String>,
@@ -233,6 +235,7 @@ async fn build(fail_on: Option<usize>, replay: Option<std::time::Duration>) -> A
         &state.sensitive_headers,
     );
     App {
+        resolves: state.replay_resolves.clone(),
         router,
         backfills,
         schemas,

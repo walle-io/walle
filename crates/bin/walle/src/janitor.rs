@@ -2962,7 +2962,7 @@ mod tests {
             self.inner.fail(id, failure).await
         }
 
-        async fn cancel(&self, id: &ReplayId) -> Result<ReplayState, ReplayError> {
+        async fn cancel(&self, id: &ReplayId) -> Result<walle_core::replay::Replay, ReplayError> {
             self.inner.cancel(id).await
         }
 

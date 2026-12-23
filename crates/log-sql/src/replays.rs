@@ -563,12 +563,11 @@ impl ReplayStore for PgReplays {
         .await
     }
 
-    async fn cancel(&self, id: &ReplayId) -> Result<ReplayState, ReplayError> {
+    async fn cancel(&self, id: &ReplayId) -> Result<Replay, ReplayError> {
         self.end(id, ReplayState::Cancelled, None, |replay, _| {
             replay.check_open(None)
         })
         .await
-        .map(|replay| replay.state)
     }
 
     /// One statement, so one snapshot decides for every table, and it waits for no lock.

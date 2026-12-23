@@ -374,7 +374,11 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Start a replay of a pipeline (operator), or with `dry_run` answer what it would replay. */
+        /**
+         * Start a replay of a pipeline (operator), or with `dry_run` answer what it would replay.
+         * @description A `503`, or a request that timed out, does not say whether the replay was created: check the
+         *     list of replays before trying again.
+         */
         post: operations["start_replay"];
         delete?: never;
         options?: never;
@@ -1690,8 +1694,9 @@ export interface components {
             /**
              * Format: int64
              * @description Log entries from the cursors to the ends of the ranges: an upper bound of what is left.
+             *     `null` when a cursor is not known.
              */
-            entries_left: number;
+            entries_left: number | null;
             /**
              * Format: int64
              * @description Log entries that only this replay keeps from being trimmed; `null` when not read.
@@ -1703,7 +1708,10 @@ export interface components {
              */
             held_bytes: number | null;
             error: components["schemas"]["ReplayErrorView"] | null;
-            /** @description Something to tell the operator about a replay that ended without an error. */
+            /**
+             * @description Something to tell the operator: a replay that ended without an error but may not have
+             *     done what was asked, or why its progress is not shown.
+             */
             warning: string | null;
             /**
              * Format: int64
@@ -1904,7 +1912,9 @@ export interface components {
              * @description Only the changes with these keys, of the one table in `tables`: each an object of exactly
              *     its key columns.
              */
-            keys?: Record<string, never>[];
+            keys?: {
+                [key: string]: unknown;
+            }[];
             /** @description A `replay.targets` name of the pipeline; absent is its own sink. */
             target?: string | null;
             /**

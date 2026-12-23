@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -10,6 +11,8 @@ use walle_core::audit::{
 /// In-memory `AuditStore` for tests. Not durable.
 pub struct MemoryAudit {
     state: Mutex<State>,
+    fail_begin: AtomicBool,
+    fail_finish: AtomicBool,
 }
 
 struct State {
@@ -25,7 +28,19 @@ impl MemoryAudit {
                 next: 1,
                 rows: BTreeMap::new(),
             }),
+            fail_begin: AtomicBool::new(false),
+            fail_finish: AtomicBool::new(false),
         }
+    }
+
+    /// Test hook: from now on `begin` fails and stores nothing.
+    pub fn test_fail_begin(&self) {
+        self.fail_begin.store(true, Ordering::SeqCst);
+    }
+
+    /// Test hook: from now on `finish` fails and changes nothing.
+    pub fn test_fail_finish(&self) {
+        self.fail_finish.store(true, Ordering::SeqCst);
     }
 }
 
@@ -68,6 +83,9 @@ fn insert(state: &mut State, e: NewAuditEvent, result: AuditResult, detail: Opti
 #[async_trait]
 impl AuditStore for MemoryAudit {
     async fn begin(&self, e: NewAuditEvent) -> Result<i64, AuditError> {
+        if self.fail_begin.load(Ordering::SeqCst) {
+            return Err(AuditError::Backend("begin fails (test)".into()));
+        }
         Ok(insert(
             &mut *self.state.lock().await,
             e,
@@ -83,6 +101,9 @@ impl AuditStore for MemoryAudit {
         status: u16,
         detail: Option<&str>,
     ) -> Result<(), AuditError> {
+        if self.fail_finish.load(Ordering::SeqCst) {
+            return Err(AuditError::Backend("finish fails (test)".into()));
+        }
         let mut state = self.state.lock().await;
         match state.rows.get_mut(&id) {
             Some(event) if event.result == AuditResult::Started => {

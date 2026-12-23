@@ -86,9 +86,8 @@ pub struct ApiState {
     /// Tells this process's replay runner to look at the replays now, not at its next poll. Does
     /// nothing until the binary sets it.
     pub wake_replays: Arc<dyn Fn() + Send + Sync>,
-    /// Taken by a replay's cancellation from before it reads the replay until it has ended it, so
-    /// two at once in this process leave one audit record.
-    pub replay_cancels: Arc<tokio::sync::Mutex<()>>,
+    /// The turns of replay resolves ([`crate::ops::replay::MAX_CONCURRENT_RESOLVES`]).
+    pub replay_resolves: Arc<tokio::sync::Semaphore>,
     /// Every pipeline's pause state (D19), which the API sets.
     pub controls: Arc<dyn ControlStore>,
     /// The status of the sources and pipelines, from the stores above. Its rate sampler is
@@ -276,7 +275,9 @@ impl ApiState {
             replays: stores.replays,
             retention: stores.retention,
             wake_replays: Arc::new(|| {}),
-            replay_cancels: Arc::default(),
+            replay_resolves: Arc::new(tokio::sync::Semaphore::new(
+                crate::ops::replay::MAX_CONCURRENT_RESOLVES,
+            )),
             controls: stores.controls,
             status,
             limits: Arc::new(Limits::new(&config.rate_limit)?),

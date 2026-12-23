@@ -706,60 +706,6 @@ pub struct Logout {
     pub redirect: String,
 }
 
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::*;
-
-    fn limits(discard: BacklogDiscard) -> BacklogLimits {
-        BacklogLimits {
-            max_messages: None,
-            max_bytes: Some(10 << 30),
-            max_age: None,
-            discard,
-        }
-    }
-
-    #[test]
-    fn pause_warning_names_the_limit_and_policy() {
-        assert_eq!(
-            pause_growth_warning(&limits(BacklogDiscard::Block)),
-            "while paused the backlog grows by the source's change rate; at 10 GiB \
-             (backlog.max_bytes) its source stops reading and the WAL is retained on it (discard: block)"
-        );
-        let old = BacklogLimits {
-            max_bytes: Some(1 << 30),
-            ..limits(BacklogDiscard::Old)
-        };
-        assert_eq!(
-            pause_growth_warning(&old),
-            "while paused the backlog grows by the source's change rate; past 1 GiB \
-             (backlog.max_bytes) the oldest changes are discarded and recorded (discard: old)"
-        );
-    }
-
-    #[test]
-    fn pause_warning_lists_every_limit_and_handles_none() {
-        let all = BacklogLimits {
-            max_messages: Some(1000),
-            max_bytes: Some(1536 << 20),
-            max_age: Some(Duration::from_secs(3600)),
-            discard: BacklogDiscard::Block,
-        };
-        assert_eq!(
-            pause_growth_warning(&all),
-            "while paused the backlog grows by the source's change rate; at 1.5 GiB \
-             (backlog.max_bytes) or 1000 messages (backlog.max_messages) or 1h \
-             (backlog.max_age) its source stops reading and the WAL is retained on it (discard: block)"
-        );
-        let none = BacklogLimits::default();
-        let text = pause_growth_warning(&none);
-        assert!(text.contains("has no limit"), "{text}");
-        assert!(!text.contains("discard:"), "{text}");
-    }
-}
-
 /// Where a replay is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -861,7 +807,9 @@ pub struct ReplayView {
     /// Changes dropped by a transform failure under `on_transform_error: skip`.
     pub skipped: u64,
     /// Log entries from the cursors to the ends of the ranges: an upper bound of what is left.
-    pub entries_left: u64,
+    /// `null` when a cursor is not known.
+    #[schema(required = true)]
+    pub entries_left: Option<u64>,
     /// Log entries that only this replay keeps from being trimmed; `null` when not read.
     #[schema(required = true)]
     pub held_entries: Option<u64>,
@@ -870,7 +818,8 @@ pub struct ReplayView {
     pub held_bytes: Option<u64>,
     #[schema(required = true)]
     pub error: Option<ReplayErrorView>,
-    /// Something to tell the operator about a replay that ended without an error.
+    /// Something to tell the operator: a replay that ended without an error but may not have
+    /// done what was asked, or why its progress is not shown.
     #[schema(required = true)]
     pub warning: Option<String>,
     /// The epoch of the latest runner; 0 before the first.
@@ -885,4 +834,58 @@ pub struct ReplayView {
     /// When it completed, was cancelled or failed (RFC 3339, UTC); `null` until then.
     #[schema(required = true)]
     pub finished_at: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn limits(discard: BacklogDiscard) -> BacklogLimits {
+        BacklogLimits {
+            max_messages: None,
+            max_bytes: Some(10 << 30),
+            max_age: None,
+            discard,
+        }
+    }
+
+    #[test]
+    fn pause_warning_names_the_limit_and_policy() {
+        assert_eq!(
+            pause_growth_warning(&limits(BacklogDiscard::Block)),
+            "while paused the backlog grows by the source's change rate; at 10 GiB \
+             (backlog.max_bytes) its source stops reading and the WAL is retained on it (discard: block)"
+        );
+        let old = BacklogLimits {
+            max_bytes: Some(1 << 30),
+            ..limits(BacklogDiscard::Old)
+        };
+        assert_eq!(
+            pause_growth_warning(&old),
+            "while paused the backlog grows by the source's change rate; past 1 GiB \
+             (backlog.max_bytes) the oldest changes are discarded and recorded (discard: old)"
+        );
+    }
+
+    #[test]
+    fn pause_warning_lists_every_limit_and_handles_none() {
+        let all = BacklogLimits {
+            max_messages: Some(1000),
+            max_bytes: Some(1536 << 20),
+            max_age: Some(Duration::from_secs(3600)),
+            discard: BacklogDiscard::Block,
+        };
+        assert_eq!(
+            pause_growth_warning(&all),
+            "while paused the backlog grows by the source's change rate; at 1.5 GiB \
+             (backlog.max_bytes) or 1000 messages (backlog.max_messages) or 1h \
+             (backlog.max_age) its source stops reading and the WAL is retained on it (discard: block)"
+        );
+        let none = BacklogLimits::default();
+        let text = pause_growth_warning(&none);
+        assert!(text.contains("has no limit"), "{text}");
+        assert!(!text.contains("discard:"), "{text}");
+    }
 }

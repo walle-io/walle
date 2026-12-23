@@ -142,3 +142,8 @@ async fn create_spans_the_shared_end() {
 async fn run_all() {
     c::run_all(make).await;
 }
+
+#[tokio::test]
+async fn of_two_cancels_one_gets_the_ended_replay() {
+    c::of_two_cancels_one_gets_the_ended_replay(make).await;
+}

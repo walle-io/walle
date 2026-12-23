@@ -476,12 +476,11 @@ impl ReplayStore for SqliteReplays {
         .await
     }
 
-    async fn cancel(&self, id: &ReplayId) -> Result<ReplayState, ReplayError> {
+    async fn cancel(&self, id: &ReplayId) -> Result<Replay, ReplayError> {
         self.end(id, ReplayState::Cancelled, None, |replay, _| {
             replay.check_open(None)
         })
         .await
-        .map(|replay| replay.state)
     }
 
     /// Looks on the reader pool first, so the writer is taken only when there is something to

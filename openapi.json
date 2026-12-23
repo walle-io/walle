@@ -2267,6 +2267,7 @@
           "replays"
         ],
         "summary": "Start a replay of a pipeline (operator), or with `dry_run` answer what it would replay.",
+        "description": "A `503`, or a request that timed out, does not say whether the replay was created: check the\nlist of replays before trying again.",
         "operationId": "start_replay",
         "parameters": [
           {
@@ -6096,9 +6097,12 @@
             "minimum": 0
           },
           "entries_left": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64",
-            "description": "Log entries from the cursors to the ends of the ranges: an upper bound of what is left.",
+            "description": "Log entries from the cursors to the ends of the ranges: an upper bound of what is left.\n`null` when a cursor is not known.",
             "minimum": 0
           },
           "held_entries": {
@@ -6134,7 +6138,7 @@
               "string",
               "null"
             ],
-            "description": "Something to tell the operator about a replay that ended without an error."
+            "description": "Something to tell the operator: a replay that ended without an error but may not have\ndone what was asked, or why its progress is not shown."
           },
           "epoch": {
             "type": "integer",
@@ -6626,7 +6630,11 @@
           "keys": {
             "type": "array",
             "items": {
-              "type": "object"
+              "type": "object",
+              "additionalProperties": {},
+              "propertyNames": {
+                "type": "string"
+              }
             },
             "description": "Only the changes with these keys, of the one table in `tables`: each an object of exactly\nits key columns.",
             "maxItems": 1000
@@ -6645,6 +6653,7 @@
             ],
             "format": "int32",
             "description": "Most changes per second; absent is no limit.",
+            "maximum": 2147483647,
             "minimum": 1
           },
           "from_log_start": {

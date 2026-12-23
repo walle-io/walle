@@ -730,8 +730,10 @@ pub trait ReplayStore: Send + Sync {
     async fn fail(&self, id: &ReplayId, failure: ReplayFailure) -> Result<Replay, ReplayError>;
 
     /// Pending | Running → Cancelled, unfenced. Ends the hold as [`finish`](Self::finish) does.
-    /// Returns the state the replay is now in (Cancelled).
-    async fn cancel(&self, id: &ReplayId) -> Result<ReplayState, ReplayError>;
+    /// Returns the replay as that transaction ended it, so the caller needs no read that could
+    /// fail after the change. Of any number of calls that race, on any instances, one is answered
+    /// so; the others get [`ReplayError::Finished`] with Cancelled.
+    async fn cancel(&self, id: &ReplayId) -> Result<Replay, ReplayError>;
 
     /// Delete the consumer rows (and any floor and orphan record) of every replay group whose
     /// replay is terminal or does not exist, and return those groups by name. An end deletes them

@@ -1491,6 +1491,7 @@ conformance!(
     terminal_transition_stores_cursors_and_releases,
     pending_replays_can_be_cancelled_or_failed,
     cancel_finished_replay_is_an_error,
+    of_two_cancels_one_gets_the_ended_replay,
     store_writes_are_epoch_fenced,
     finish_needs_a_failure_exactly_when_failed,
     claims_respect_the_limit,

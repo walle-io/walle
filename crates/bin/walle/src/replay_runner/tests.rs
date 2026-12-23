@@ -292,7 +292,7 @@ impl ReplayStore for Store {
         self.inner.fail(id, failure).await
     }
 
-    async fn cancel(&self, id: &ReplayId) -> Result<ReplayState, ReplayError> {
+    async fn cancel(&self, id: &ReplayId) -> Result<Replay, ReplayError> {
         self.inner.cancel(id).await
     }
 

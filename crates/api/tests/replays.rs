@@ -313,6 +313,10 @@ async fn a_bad_request_is_400_invalid_replay() {
         ),
         (json!({ "since": LONG_AGO, "rate": 0 }), "rate"),
         (
+            json!({ "since": LONG_AGO, "rate": 2_147_483_648_u32 }),
+            "rate must be at most 2147483647",
+        ),
+        (
             json!({ "since": LONG_AGO, "tables": ["orders"] }),
             "schema.table",
         ),
@@ -745,7 +749,7 @@ async fn cancel_is_audited_once_and_idempotent() {
 }
 
 #[tokio::test]
-async fn two_cancels_at_once_leave_one_audit_record() {
+async fn of_two_cancels_at_once_only_one_is_recorded_as_done() {
     let app = seeded().await;
     let replay = started(&app).await;
     let path = cancel_path(&replay);
@@ -758,8 +762,28 @@ async fn two_cancels_at_once_leave_one_audit_record() {
         assert_eq!(reply.body["state"], "cancelled");
     }
     let rows = app.audit_rows().await;
-    let cancels = rows.iter().filter(|r| r.action == "replay.cancel").count();
-    assert_eq!(cancels, 1, "{rows:?}");
+    let mut cancels: Vec<_> = rows
+        .iter()
+        .filter(|r| r.action == "replay.cancel")
+        .collect();
+    cancels.sort_by_key(|r| r.status);
+    let outcomes: Vec<_> = cancels.iter().map(|r| (r.result, r.status)).collect();
+    assert_eq!(
+        outcomes,
+        [
+            (AuditResult::Ok, Some(200)),
+            (AuditResult::Error, Some(409))
+        ],
+        "{rows:?}"
+    );
+    assert!(
+        cancels[1]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("already cancelled"),
+        "{rows:?}"
+    );
 }
 
 #[tokio::test]
@@ -819,4 +843,220 @@ async fn a_viewer_reads_but_cannot_start_or_cancel() {
     app.post(OPERATOR, &cancel_path(&replay), "{}").await;
     let reply = app.post(VIEWER, &cancel_path(&replay), "{}").await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+}
+
+#[tokio::test]
+async fn a_dry_run_is_refused_as_a_start_is() {
+    for (body, expected) in [
+        (
+            json!({ "since": LONG_AGO, "tables": ["public.orders"], "keys": [{ "id": "x987654" }] }),
+            "bad replay keys",
+        ),
+        (
+            json!({ "since": LONG_AGO, "keys": [{ "id": 987654 }] }),
+            "bad replay keys",
+        ),
+        (
+            json!({ "since": LONG_AGO, "tables": ["public.nope"] }),
+            "has shown no change",
+        ),
+        (
+            json!({ "since": LONG_AGO, "tables": ["public.secret"] }),
+            "does not select",
+        ),
+    ] {
+        let app = seeded().await;
+        let mut answers = Vec::new();
+        for dry_run in [false, true] {
+            let mut body = body.clone();
+            body["dry_run"] = dry_run.into();
+            let reply = start(&app, body).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+            assert_eq!(reply.body["code"], "invalid_replay");
+            assert!(!reply.body.to_string().contains("987654"), "{}", reply.body);
+            answers.push(reply.body["detail"].as_str().unwrap().to_owned());
+        }
+        assert!(answers[0].contains(expected), "{answers:?}");
+        assert_eq!(answers[0], answers[1]);
+        assert!(stored(&app).await.is_empty());
+        assert!(holds_nothing(&app).await);
+    }
+}
+
+/// A refusal for too many tables or ranges does not fill the audit log with them.
+#[tokio::test]
+async fn an_oversized_list_is_audited_as_its_count() {
+    let app = seeded().await;
+    let tables = vec![json!("public.items"); 101];
+    start(&app, json!({ "since": LONG_AGO, "tables": tables })).await;
+    let ranges = vec![json!({ "partition": 0, "from": 0 }); 1025];
+    start(&app, json!({ "ranges": ranges })).await;
+    let rows = app.audit_rows().await;
+    assert_eq!(rows[1].params["tables"], json!({ "count": 101 }));
+    assert_eq!(rows[0].params["ranges"], json!({ "count": 1025 }));
+}
+
+#[tokio::test]
+async fn a_start_whose_answer_is_lost_says_to_check_the_list() {
+    let app = seeded().await;
+    app.replays.test_lose_create_answers();
+    let reply = start(&app, json!({ "since": LONG_AGO })).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    let detail = reply.body["detail"].as_str().unwrap();
+    assert!(detail.contains("may have been created"), "{detail}");
+    assert!(detail.contains("list of replays"), "{detail}");
+    assert_eq!(
+        app.get(VIEWER, LIST).await.body.as_array().unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_create_stands_when_its_progress_cannot_be_read() {
+    let app = seeded().await;
+    app.log.test_fail_usage();
+    let reply = start(&app, json!({ "since": LONG_AGO })).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    assert_eq!(reply.body["held_entries"], Json::Null);
+    assert_eq!(reply.body["held_bytes"], Json::Null);
+    assert_eq!(stored(&app).await.len(), 1);
+    assert_eq!(app.audit_rows().await[0].result, AuditResult::Ok);
+    // A read that has nothing but the progress to give says it cannot.
+    let reply = app.get(VIEWER, &one(&stored(&app).await[0].id.0)).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+}
+
+#[tokio::test]
+async fn an_audit_write_that_fails() {
+    // Before the change: nothing is done.
+    let app = seeded().await;
+    app.audit.test_fail_begin();
+    let reply = start(&app, json!({ "since": LONG_AGO })).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    assert_eq!(reply.body["detail"], "audit log unavailable");
+    assert!(stored(&app).await.is_empty());
+    assert!(holds_nothing(&app).await);
+    // After it: the change stands, and so does its answer.
+    let app = seeded().await;
+    app.audit.test_fail_finish();
+    let replay = started(&app).await;
+    let reply = app.post(OPERATOR, &cancel_path(&replay), "{}").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let rows = app.audit_rows().await;
+    assert!(
+        rows.iter().all(|r| r.result == AuditResult::Started),
+        "{rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_needs_no_read_once_it_has_committed() {
+    let app = seeded().await;
+    let replay = started(&app).await;
+    let woken = app.wakes.load(Ordering::SeqCst);
+    app.replays.test_fail_reads_after_cancel();
+    let reply = app.post(OPERATOR, &cancel_path(&replay), "{}").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["state"], "cancelled");
+    assert_eq!(reply.body["ranges"][0]["cursor"], 0);
+    assert_eq!(app.wakes.load(Ordering::SeqCst), woken + 1);
+    let row = &app.audit_rows().await[0];
+    assert_eq!((row.result, row.status), (AuditResult::Ok, Some(200)));
+}
+
+#[tokio::test]
+async fn a_repeated_cancel_counts_against_the_rate_limit() {
+    let app = seeded().await;
+    let replay = started(&app).await;
+    let path = cancel_path(&replay);
+    let mut limited = false;
+    for _ in 0..200 {
+        let reply = app.post(OPERATOR, &path, "{}").await;
+        match reply.status {
+            StatusCode::OK => {}
+            StatusCode::TOO_MANY_REQUESTS => {
+                limited = true;
+                break;
+            }
+            other => panic!("{other}: {}", reply.body),
+        }
+    }
+    assert!(limited);
+    let rows = app.audit_rows().await;
+    assert_eq!(
+        rows.iter().filter(|r| r.action == "replay.cancel").count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_replay_that_ends_under_a_read_is_shown_ended() {
+    for list in [false, true] {
+        let app = seeded().await;
+        let replay = started(&app).await;
+        app.replays.test_cancel_after_next_read();
+        let reply = match list {
+            true => app.get(VIEWER, LIST).await,
+            false => app.get(VIEWER, &one(&replay)).await,
+        };
+        let body = if list { &reply.body[0] } else { &reply.body };
+        assert_eq!(body["state"], "cancelled", "{body}");
+        assert_eq!(body["ranges"][0]["cursor"], 0, "{body}");
+        assert_eq!(body["held_entries"], 0);
+    }
+}
+
+#[tokio::test]
+async fn resolves_take_turns_and_a_dry_run_ends_with_its_request() {
+    let app = seeded().await;
+    let permits = app.resolves.available_permits();
+    assert!((1..=4).contains(&permits), "{permits}");
+    let taken = app
+        .resolves
+        .clone()
+        .acquire_many_owned(permits as u32)
+        .await
+        .unwrap();
+    let body = json!({ "since": LONG_AGO, "dry_run": true });
+    let waiting = tokio::time::timeout(Duration::from_millis(200), start(&app, body.clone()));
+    assert!(waiting.await.is_err(), "it waits for its turn");
+    // The request is gone, so the dry run ends without its turn.
+    let mut row = app.audit_rows().await.remove(0);
+    for _ in 0..100 {
+        if row.result != AuditResult::Started {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        row = app.audit_rows().await.remove(0);
+    }
+    assert_eq!((row.result, row.status), (AuditResult::Error, Some(503)));
+    drop(taken);
+    assert_eq!(start(&app, body).await.status, StatusCode::OK);
+}
+
+/// The web UI's types come from this: a key is an object of any values.
+#[test]
+fn a_keys_items_are_free_objects() {
+    let document = serde_json::to_value(walle_api::openapi::document()).unwrap();
+    let keys = &document["components"]["schemas"]["StartReplayRequest"]["properties"]["keys"];
+    assert_eq!(keys["items"]["type"], "object", "{keys}");
+    assert!(
+        keys["items"].get("additionalProperties").is_some(),
+        "{keys}"
+    );
 }

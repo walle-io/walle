@@ -143,7 +143,7 @@ impl ReplayFixture {
     }
 
     /// A replay of `[0, 3)` of partitions 0 and 1, which hold four batches each.
-    async fn two_partitions(&self) -> Replay {
+    pub async fn two_partitions(&self) -> Replay {
         for p in 0..2 {
             self.fill(p, 4).await;
         }
@@ -524,7 +524,8 @@ pub async fn terminal_transition_stores_cursors_and_releases(
             }
             End::Cancel => {
                 let now = f.store.cancel(id).await.unwrap();
-                assert_eq!(now, ReplayState::Cancelled);
+                assert_eq!(now.state, ReplayState::Cancelled);
+                assert_eq!(f.store.get(id).await.unwrap().unwrap(), now);
                 (ReplayState::Cancelled, None)
             }
             End::Fail => {
@@ -980,7 +981,7 @@ pub async fn undecodable_keys_do_not_hold_the_log(
             assert_eq!(failed.failure, Some(failure.clone()));
             failed.state
         } else {
-            f.store.cancel(&bad.id).await.unwrap()
+            f.store.cancel(&bad.id).await.unwrap().state
         };
         let listed = f.store.list(None, &[state]).await.unwrap();
         assert_eq!(listed.len(), 1);
@@ -1092,6 +1093,36 @@ pub async fn create_spans_the_shared_end<T>(
         .unwrap();
 }
 
+/// Of two cancels of one replay at once, one ends it and is answered the ended replay, with its
+/// cursors; the other is told that it was cancelled already.
+pub async fn of_two_cancels_one_gets_the_ended_replay(make: impl AsyncFn(u32) -> ReplayFixture) {
+    let f = make(2).await;
+    let replay = f.two_partitions().await;
+    let (a, b) = tokio::join!(f.store.cancel(&replay.id), f.store.cancel(&replay.id));
+    one_ended_it(&f, &replay.id, a, b).await;
+}
+
+/// What two cancels of replay `id` of [`ReplayFixture`] `f` answered: one the ended replay, one
+/// [`ReplayError::Finished`].
+pub async fn one_ended_it(
+    f: &ReplayFixture,
+    id: &ReplayId,
+    a: Result<Replay, ReplayError>,
+    b: Result<Replay, ReplayError>,
+) {
+    let (won, lost) = match (a, b) {
+        (Ok(won), Err(lost)) | (Err(lost), Ok(won)) => (won, lost),
+        other => panic!("one cancel ends the replay: {other:?}"),
+    };
+    assert!(
+        matches!(lost, ReplayError::Finished(ReplayState::Cancelled)),
+        "{lost:?}"
+    );
+    assert_eq!(won.state, ReplayState::Cancelled);
+    assert!(won.ranges.iter().all(|r| r.cursor.is_some()), "{won:?}");
+    assert_eq!(f.store.get(id).await.unwrap().unwrap(), won);
+}
+
 /// Run every check that needs no shared range.
 pub async fn run_all(make: impl AsyncFn(u32) -> ReplayFixture) {
     create_records_the_replay_and_holds_its_ranges(&make).await;
@@ -1103,6 +1134,7 @@ pub async fn run_all(make: impl AsyncFn(u32) -> ReplayFixture) {
     terminal_transition_stores_cursors_and_releases(&make).await;
     pending_replays_can_be_cancelled_or_failed(&make).await;
     cancel_finished_replay_is_an_error(&make).await;
+    of_two_cancels_one_gets_the_ended_replay(&make).await;
     store_writes_are_epoch_fenced(&make).await;
     claims_respect_the_limit(&make).await;
     racing_claims_respect_the_limit(&make).await;

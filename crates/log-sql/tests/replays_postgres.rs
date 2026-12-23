@@ -65,6 +65,7 @@ conformance!(
     terminal_transition_stores_cursors_and_releases,
     pending_replays_can_be_cancelled_or_failed,
     cancel_finished_replay_is_an_error,
+    of_two_cancels_one_gets_the_ended_replay,
     store_writes_are_epoch_fenced,
     finish_needs_a_failure_exactly_when_failed,
     claims_respect_the_limit,
@@ -426,5 +427,23 @@ async fn ending_a_replay_races_forget_and_commit() {
         b.unwrap();
         // A commit that came last recreated its row, as a zombie runner's would.
         log.forget_group(&group.0, ForgetBy::Grace).await.unwrap();
+    }
+}
+
+/// As two API instances cancel: each with a pool of its own, at the same moment.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn two_cancels_on_separate_pools_have_one_winner() {
+    let pg = PgContainer::start().await;
+    let url = fresh_url(&pg).await;
+    let (first, _) = fixture(&url, 2).await;
+    let (second, _) = fixture(&url, 2).await;
+    for _ in 0..5 {
+        let replay = first.two_partitions().await;
+        let (a, b) = tokio::join!(
+            first.store.cancel(&replay.id),
+            second.store.cancel(&replay.id)
+        );
+        c::one_ended_it(&first, &replay.id, a, b).await;
     }
 }

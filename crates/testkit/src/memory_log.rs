@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -48,6 +48,8 @@ struct Inner {
     id: LogId,
     /// The groups whose unidentified sink positions the log accepts; `None`: every group.
     legacy_groups: Option<BTreeSet<String>>,
+    /// Test hook: [`LogRetention::usage`] fails.
+    fail_usage: AtomicBool,
 }
 
 /// The view of one namespace of a [`MemoryLog`].
@@ -315,6 +317,7 @@ impl MemoryLog {
         }
         Self {
             inner: Arc::new(Inner {
+                fail_usage: AtomicBool::new(false),
                 partitions,
                 state: Mutex::new(state),
                 replay_warnings: ReplayWarnings::default(),
@@ -342,6 +345,12 @@ impl MemoryLog {
             inner: Arc::clone(&self.inner),
             namespace: Self::DEFAULT_NAMESPACE.to_owned(),
         }
+    }
+
+    /// Test hook: from now on [`LogRetention::usage`] fails.
+    #[doc(hidden)]
+    pub fn test_fail_usage(&self) {
+        self.inner.fail_usage.store(true, Ordering::SeqCst);
     }
 
     /// Delete the whole batches of the default namespace's `partition` that end at or before `to`
@@ -1209,6 +1218,9 @@ impl LogStore for MemoryLog {
 #[async_trait]
 impl LogRetention for MemoryLog {
     async fn usage(&self) -> Result<LogUsage, LogError> {
+        if self.inner.fail_usage.load(Ordering::SeqCst) {
+            return Err(LogError::Backend("usage fails (test)".into()));
+        }
         let state = self.inner.state.lock().await;
         let mut namespaces: Vec<&Namespace> = state.namespaces.values().collect();
         namespaces.sort_by_key(|ns| ns.base);

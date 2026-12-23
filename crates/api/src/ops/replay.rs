@@ -7,12 +7,13 @@
 //! resource and parameters. Nothing here connects to a source or a sink: a replay is created
 //! Pending, and a runner picks it up.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use serde_json::{Map, Value as Json, json};
+use tokio::sync::Semaphore;
 use walle_core::SourceId;
 use walle_core::audit::{AuditResult, AuditStore, NewAuditEvent};
 use walle_core::instances::InstanceRegistry;
@@ -38,6 +39,10 @@ pub const MAX_KEYS: usize = 1000;
 /// The most offset ranges a request gives (a partition takes one).
 pub const MAX_RANGES: usize = 1024;
 
+/// How many replays' ranges a process looks up at once: finding a time in the log scans its
+/// batches.
+pub const MAX_CONCURRENT_RESOLVES: usize = 2;
+
 /// What the operations read and write.
 #[derive(Clone, Copy)]
 pub struct Deps<'a> {
@@ -49,6 +54,8 @@ pub struct Deps<'a> {
     /// For the system DB's clock, which append times are on.
     pub instances: &'a dyn InstanceRegistry,
     pub retention: &'a dyn LogRetention,
+    /// The process's turns at resolving ranges, [`MAX_CONCURRENT_RESOLVES`] of them.
+    pub resolves: &'a Semaphore,
 }
 
 /// A replay to start, as the API's body and the command line give it. Its `Debug` leaves out the
@@ -198,6 +205,9 @@ fn unavailable(what: &'static str, error: &dyn fmt::Display) -> OpError {
 
 const STORE: &str = "replay store unavailable";
 const LOG: &str = "log unavailable";
+/// A failed create: the store may have committed it and lost the answer.
+const START_UNKNOWN: &str = "replay store unavailable: the replay may have been created, so \
+     check the list of replays before trying again";
 
 fn refused(deps: Deps<'_>, error: ReplayError) -> OpError {
     match error {
@@ -260,6 +270,16 @@ async fn plan<'a>(
     if request.rate == Some(0) {
         return Err(OpError::Invalid("rate must be at least 1".into()));
     }
+    // The stores keep it as a 32-bit integer.
+    if request
+        .rate
+        .is_some_and(|rate| rate > i32::MAX.unsigned_abs())
+    {
+        return Err(OpError::Invalid(format!(
+            "rate must be at most {}",
+            i32::MAX
+        )));
+    }
     // Append times are on the system DB's clock, so "now" is too.
     let now = deps
         .instances
@@ -300,6 +320,8 @@ async fn plan<'a>(
         .get(&source)
         .ok_or(OpError::Unavailable(LOG))?
         .as_ref();
+    let turn = deps.resolves.acquire().await;
+    let _turn = turn.map_err(|e| unavailable(LOG, &e))?;
     let ranges = resolve(log, &selection_request, now)
         .await
         .map_err(|e| refused(deps, e))?;
@@ -390,7 +412,10 @@ pub async fn start(
     deps.replays
         .create(&plan.source, plan.spec, created_by)
         .await
-        .map_err(|e| refused(deps, e))
+        .map_err(|e| match refused(deps, e) {
+            OpError::Unavailable(_) => OpError::Unavailable(START_UNKNOWN),
+            refusal => refusal,
+        })
 }
 
 /// What [`start`] would hold now, or the error it would give. Creates and holds nothing.
@@ -427,14 +452,34 @@ pub async fn find(replays: &dyn ReplayStore, id: &str) -> Result<Replay, OpError
     found.ok_or_else(|| OpError::NotFound(id.to_owned()))
 }
 
-/// Cancel replay `id` and return it. One that is cancelled already is returned as it is; one
-/// that completed or failed is [`OpError::Finished`].
-pub async fn cancel(deps: Deps<'_>, id: &str) -> Result<Replay, OpError> {
-    match deps.replays.cancel(&ReplayId(id.to_owned())).await {
-        Ok(_) | Err(ReplayError::Finished(ReplayState::Cancelled)) => {}
-        Err(e) => return Err(refused(deps, e)),
+/// What a cancel did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cancelled {
+    /// This call ended the replay, as it is returned.
+    Now(Replay),
+    /// It was cancelled already, by an earlier call or one that ran at the same moment: this
+    /// call changed nothing.
+    Already(Replay),
+}
+
+impl Cancelled {
+    pub fn replay(&self) -> &Replay {
+        match self {
+            Self::Now(replay) | Self::Already(replay) => replay,
+        }
     }
-    find(deps.replays, id).await
+}
+
+/// Cancel replay `id`. One that completed or failed is [`OpError::Finished`].
+pub async fn cancel(deps: Deps<'_>, id: &str) -> Result<Cancelled, OpError> {
+    match deps.replays.cancel(&ReplayId(id.to_owned())).await {
+        // As the transaction that ended it left it: nothing that can fail is read after it.
+        Ok(replay) => Ok(Cancelled::Now(replay)),
+        Err(ReplayError::Finished(ReplayState::Cancelled)) => {
+            find(deps.replays, id).await.map(Cancelled::Already)
+        }
+        Err(e) => Err(refused(deps, e)),
+    }
 }
 
 /// How far a replay is, beyond what its record says.
@@ -445,10 +490,12 @@ pub struct Progress {
     pub ranges: Vec<ReplayRange>,
     /// The delivery guarantee of its sink by this config; `None` when the config lost it.
     pub delivery: Option<String>,
-    /// Entries from the cursors to the ends of the ranges.
-    pub entries_left: u64,
+    /// Entries from the cursors to the ends of the ranges; `None` when a cursor is not known.
+    pub entries_left: Option<u64>,
     /// What it alone keeps from being trimmed; `None` when not read.
     pub held: Option<Held>,
+    /// Why numbers are missing, to show where [`Replay::warning`] is shown.
+    pub note: Option<String>,
 }
 
 /// [`Progress`] from the record alone: what a caller shows when [`progress`] cannot be read.
@@ -462,10 +509,11 @@ pub fn recorded_progress(catalog: &Catalog, replay: &Replay) -> Progress {
             Some(target) => p.replay_targets.get(target).cloned(),
         });
     Progress {
-        entries_left: entries_left(&replay.ranges),
+        entries_left: Some(entries_left(&replay.ranges)),
         ranges: replay.ranges.clone(),
         delivery,
         held: replay.state.is_terminal().then(Held::default),
+        note: None,
     }
 }
 
@@ -474,43 +522,66 @@ fn entries_left(ranges: &[ReplayRange]) -> u64 {
     ranges.iter().map(left).sum()
 }
 
-/// The [`Progress`] of each of `replays`, in their order.
-pub async fn progress(deps: Deps<'_>, replays: &[Replay]) -> Result<Vec<Progress>, OpError> {
+/// Each of `replays` with its [`Progress`], in their order. One that ended since it was read is
+/// returned as it ended.
+pub async fn progress(
+    deps: Deps<'_>,
+    replays: Vec<Replay>,
+) -> Result<Vec<(Replay, Progress)>, OpError> {
+    if replays.iter().all(|r| r.state.is_terminal()) {
+        let recorded = |r: Replay| {
+            let progress = recorded_progress(deps.catalog, &r);
+            (r, progress)
+        };
+        return Ok(replays.into_iter().map(recorded).collect());
+    }
+    // One read has every group's committed offsets.
     let log_error = |e| unavailable(LOG, &e);
-    let holds = match replays.iter().any(|r| !r.state.is_terminal()) {
-        true => {
-            let usage = deps.retention.usage().await.map_err(log_error)?;
-            replay_holds(deps.retention, &usage, deps.catalog.log.keep)
-                .await
-                .map_err(log_error)?
-        }
-        false => Vec::new(),
-    };
+    let usage = deps.retention.usage().await.map_err(log_error)?;
+    let holds = replay_holds(deps.retention, &usage, deps.catalog.log.keep)
+        .await
+        .map_err(log_error)?;
     let held = held_by_replay(&holds);
+    let committed: HashMap<(&str, u32), Offset> = usage
+        .groups
+        .iter()
+        .map(|g| ((g.group.as_str(), g.partition), g.committed))
+        .collect();
     let mut all = Vec::with_capacity(replays.len());
-    for replay in replays {
-        let mut progress = recorded_progress(deps.catalog, replay);
-        if !replay.state.is_terminal() {
-            let group = replay.group();
-            if let Some(log) = deps.logs.get(&replay.namespace) {
-                for range in &mut progress.ranges {
-                    let committed: Option<Offset> = log
-                        .committed(&group, range.partition)
-                        .await
-                        .map_err(log_error)?;
-                    range.cursor = committed.or(range.cursor);
-                }
-            }
-            progress.entries_left = entries_left(&progress.ranges);
-            progress.held = Some(held.get(group.0.as_str()).copied().unwrap_or_default());
+    for mut replay in replays {
+        let group = replay.group();
+        let at = |partition| committed.get(&(group.0.as_str(), partition)).copied();
+        // An end deletes the group's rows with the record's change, so a missing row usually
+        // means that it ended after its record was read.
+        if !replay.state.is_terminal() && replay.ranges.iter().any(|r| at(r.partition).is_none()) {
+            replay = find(deps.replays, &replay.id.0).await?;
         }
-        all.push(progress);
+        let mut progress = recorded_progress(deps.catalog, &replay);
+        if !replay.state.is_terminal() {
+            if deps.logs.contains_key(&replay.namespace) {
+                for range in &mut progress.ranges {
+                    range.cursor = at(range.partition);
+                }
+                let known = progress.ranges.iter().all(|r| r.cursor.is_some());
+                progress.entries_left = known.then(|| entries_left(&progress.ranges));
+                progress.held = Some(held.get(group.0.as_str()).copied().unwrap_or_default());
+            } else {
+                progress.entries_left = None;
+                progress.held = None;
+                progress.note = Some(format!(
+                    "source {} of this replay is no longer in the config, so how far it is \
+                     cannot be told",
+                    replay.namespace.0
+                ));
+            }
+        }
+        all.push((replay, progress));
     }
     Ok(all)
 }
 
 /// The parameters of a start or a dry run as the audit log keeps them: what was asked, with how
-/// many keys and of which table, never a key.
+/// many keys and of which table, never a key. A list over its limit is kept as its count.
 pub fn audit_params(pipeline: &str, request: &StartRequest, dry_run: bool) -> Json {
     let mut params = json!({ "pipeline": pipeline });
     if let Some(since) = &request.since {
@@ -527,10 +598,16 @@ pub fn audit_params(pipeline: &str, request: &StartRequest, dry_run: bool) -> Js
             }
             range
         };
-        params["ranges"] = request.ranges.iter().map(range).collect();
+        params["ranges"] = match request.ranges.len() > MAX_RANGES {
+            true => json!({ "count": request.ranges.len() }),
+            false => request.ranges.iter().map(range).collect(),
+        };
     }
     if !request.tables.is_empty() {
-        params["tables"] = json!(request.tables);
+        params["tables"] = match request.tables.len() > MAX_TABLES {
+            true => json!({ "count": request.tables.len() }),
+            false => json!(request.tables),
+        };
     }
     if !request.keys.is_empty() {
         let table = match request.tables.as_slice() {
@@ -595,15 +672,18 @@ pub async fn dry_run_audited(
 }
 
 /// [`cancel`] as the command-line user `actor`, audited. A replay that is cancelled already is
-/// returned without a record.
+/// returned without a record; one that another call cancels at the same moment leaves a record
+/// that says this one did not.
 pub async fn cancel_audited(
     deps: Deps<'_>,
     audit: &dyn AuditStore,
     actor: &str,
     id: &str,
-) -> Result<Replay, OpError> {
+) -> Result<Cancelled, OpError> {
     match find(deps.replays, id).await {
-        Ok(replay) if replay.state == ReplayState::Cancelled => return Ok(replay),
+        Ok(replay) if replay.state == ReplayState::Cancelled => {
+            return Ok(Cancelled::Already(replay));
+        }
         // Anything else is the cancel's to report, on record.
         _ => {}
     }
@@ -613,7 +693,21 @@ pub async fn cancel_audited(
         Resource::Replay(id.to_owned()),
         json!({ "id": id }),
     );
-    audited(audit, event, 200, cancel(deps, id)).await
+    let mut lost = None;
+    let op = async {
+        match cancel(deps, id).await? {
+            Cancelled::Now(replay) => Ok(replay),
+            Cancelled::Already(replay) => {
+                lost = Some(replay);
+                Err(OpError::Finished(ReplayState::Cancelled))
+            }
+        }
+    };
+    let outcome = audited(audit, event, 200, op).await;
+    match lost {
+        Some(replay) => Ok(Cancelled::Already(replay)),
+        None => outcome.map(Cancelled::Now),
+    }
 }
 
 fn cli_event(actor: &str, action: Action, resource: Resource, params: Json) -> NewAuditEvent {
@@ -652,7 +746,7 @@ async fn audited<T>(
 
 #[cfg(test)]
 mod tests {
-    use walle_core::audit::AuditFilter;
+    use walle_core::audit::{AuditError, AuditEvent, AuditFilter};
     use walle_core::log::{LogNamespaces as _, WriterLease};
     use walle_testkit::{
         MemoryAudit, MemoryInstances, MemoryLog, MemoryReplays, MemorySchemaRegistry,
@@ -707,34 +801,76 @@ mod tests {
         )
     }
 
+    /// A source `main` with one entry, and the stores over its log.
+    struct Fixture {
+        catalog: Catalog,
+        log: Arc<MemoryLog>,
+        logs: BTreeMap<SourceId, Arc<dyn LogStore>>,
+        replays: MemoryReplays,
+        schemas: MemorySchemaRegistry,
+        instances: MemoryInstances,
+        resolves: Semaphore,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let log = Arc::new(MemoryLog::new(1));
+            let view = log.open(&"main".into()).await.unwrap();
+            let lease = WriterLease {
+                writer: "reader:main".into(),
+                epoch: 1,
+            };
+            view.append(&lease, 0, vec![walle_testkit::change("main", 1, 1)])
+                .await
+                .unwrap();
+            Self {
+                catalog: catalog(),
+                logs: BTreeMap::from([("main".into(), view)]),
+                replays: MemoryReplays::new(log.clone()),
+                schemas: MemorySchemaRegistry::new(),
+                instances: MemoryInstances::new(),
+                resolves: Semaphore::new(MAX_CONCURRENT_RESOLVES),
+                log,
+            }
+        }
+
+        fn deps(&self) -> Deps<'_> {
+            Deps {
+                catalog: &self.catalog,
+                logs: &self.logs,
+                replays: &self.replays,
+                schemas: &self.schemas,
+                instances: &self.instances,
+                retention: self.log.as_ref(),
+                resolves: &self.resolves,
+            }
+        }
+    }
+
+    fn everything() -> StartRequest {
+        StartRequest {
+            since: Some("2000-01-01T00:00:00Z".into()),
+            ..StartRequest::default()
+        }
+    }
+
+    async fn rows(audit: &MemoryAudit) -> Vec<AuditEvent> {
+        let filter = AuditFilter {
+            after: None,
+            limit: 10,
+            actor: None,
+            action: None,
+        };
+        let mut rows = audit.list(filter).await.unwrap();
+        rows.reverse();
+        rows
+    }
+
     /// The command line's start and cancel leave the records the API's do, as `cli`.
     #[tokio::test]
     async fn the_command_lines_operations_are_audited() {
-        let log = Arc::new(MemoryLog::new(1));
-        let view = log.open(&"main".into()).await.unwrap();
-        let lease = WriterLease {
-            writer: "reader:main".into(),
-            epoch: 1,
-        };
-        view.append(&lease, 0, vec![walle_testkit::change("main", 1, 1)])
-            .await
-            .unwrap();
-        let (catalog, logs) = (catalog(), BTreeMap::from([("main".into(), view)]));
-        let replays = MemoryReplays::new(log.clone());
-        let (schemas, instances) = (MemorySchemaRegistry::new(), MemoryInstances::new());
-        let deps = Deps {
-            catalog: &catalog,
-            logs: &logs,
-            replays: &replays,
-            schemas: &schemas,
-            instances: &instances,
-            retention: log.as_ref(),
-        };
-        let audit = MemoryAudit::new();
-        let request = StartRequest {
-            since: Some("2000-01-01T00:00:00Z".into()),
-            ..StartRequest::default()
-        };
+        let fixture = Fixture::new().await;
+        let (deps, audit, request) = (fixture.deps(), MemoryAudit::new(), everything());
 
         let preview = dry_run_audited(deps, &audit, "alice", "orders", &request)
             .await
@@ -744,11 +880,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(replay.created_by.as_deref(), Some("alice"));
-        for _ in 0..2 {
+        for first in [true, false] {
             let cancelled = cancel_audited(deps, &audit, "alice", &replay.id.0)
                 .await
                 .unwrap();
-            assert_eq!(cancelled.state, ReplayState::Cancelled);
+            assert_eq!(matches!(cancelled, Cancelled::Now(_)), first);
+            assert_eq!(cancelled.replay().state, ReplayState::Cancelled);
         }
         let refused = start_audited(deps, &audit, "alice", "ghost", &request).await;
         assert!(
@@ -756,16 +893,9 @@ mod tests {
             "{refused:?}"
         );
 
-        let filter = AuditFilter {
-            after: None,
-            limit: 10,
-            actor: None,
-            action: None,
-        };
-        let rows = audit.list(filter).await.unwrap();
+        let rows = rows(&audit).await;
         let seen: Vec<_> = rows
             .iter()
-            .rev()
             .map(|r| (r.action.as_str(), r.resource.as_str(), r.status))
             .collect();
         let resource = format!("replay:{}", replay.id);
@@ -782,6 +912,101 @@ mod tests {
             rows.iter()
                 .all(|r| r.actor == "alice" && r.actor_kind == "cli")
         );
+    }
+
+    /// An audit store whose `begin` lets another caller in, so two cancels both pass the check
+    /// for an earlier one.
+    struct Yielding(MemoryAudit);
+
+    #[async_trait::async_trait]
+    impl AuditStore for Yielding {
+        async fn begin(&self, e: NewAuditEvent) -> Result<i64, AuditError> {
+            tokio::task::yield_now().await;
+            self.0.begin(e).await
+        }
+
+        async fn finish(
+            &self,
+            id: i64,
+            result: AuditResult,
+            status: u16,
+            detail: Option<&str>,
+        ) -> Result<(), AuditError> {
+            self.0.finish(id, result, status, detail).await
+        }
+
+        async fn record_denied(&self, e: NewAuditEvent, detail: &str) -> Result<i64, AuditError> {
+            self.0.record_denied(e, detail).await
+        }
+
+        async fn list(&self, filter: AuditFilter) -> Result<Vec<AuditEvent>, AuditError> {
+            self.0.list(filter).await
+        }
+
+        async fn prune(&self, before_us: i64) -> Result<u64, AuditError> {
+            self.0.prune(before_us).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_line_that_loses_a_cancel_is_not_recorded_as_having_done_it() {
+        let fixture = Fixture::new().await;
+        let deps = fixture.deps();
+        let replay = start(deps, "orders", &everything(), None).await.unwrap();
+        let audit = Yielding(MemoryAudit::new());
+        let (a, b) = tokio::join!(
+            cancel_audited(deps, &audit, "alice", &replay.id.0),
+            cancel_audited(deps, &audit, "bob", &replay.id.0)
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_ne!(
+            matches!(a, Cancelled::Now(_)),
+            matches!(b, Cancelled::Now(_)),
+            "{a:?} {b:?}"
+        );
+        let rows = rows(&audit.0).await;
+        let mut outcomes: Vec<_> = rows.iter().map(|r| (r.status, r.result)).collect();
+        outcomes.sort_by_key(|o| o.0);
+        assert_eq!(
+            outcomes,
+            [
+                (Some(200), AuditResult::Ok),
+                (Some(409), AuditResult::Error)
+            ]
+        );
+    }
+
+    /// The cursors come from the one read of the log's usage, not a read per range.
+    #[tokio::test]
+    async fn progress_takes_the_committed_offsets_from_the_usage() {
+        let mut fixture = Fixture::new().await;
+        let replay = start(fixture.deps(), "orders", &everything(), None)
+            .await
+            .unwrap();
+        // Views that know nothing of the group.
+        let empty = Arc::new(MemoryLog::new(1));
+        let view = empty.open(&"main".into()).await.unwrap();
+        fixture.logs.insert("main".into(), view);
+        let read = progress(fixture.deps(), vec![replay]).await.unwrap();
+        assert_eq!(read[0].1.ranges[0].cursor, Some(Offset(0)));
+        assert_eq!(read[0].1.entries_left, Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_replay_of_a_source_the_config_lost_says_so() {
+        let mut fixture = Fixture::new().await;
+        let replay = start(fixture.deps(), "orders", &everything(), None)
+            .await
+            .unwrap();
+        fixture.logs.clear();
+        let read = progress(fixture.deps(), vec![replay]).await.unwrap();
+        let progress = &read[0].1;
+        assert_eq!(progress.entries_left, None);
+        assert_eq!(progress.held, None);
+        assert_eq!(progress.ranges[0].cursor, None);
+        let note = progress.note.as_deref().unwrap();
+        assert!(note.contains("source main"), "{note}");
+        assert!(note.contains("no longer in the config"), "{note}");
     }
 
     #[test]
