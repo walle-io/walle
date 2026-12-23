@@ -1458,31 +1458,35 @@ mod tests {
             id: &str,
             estimated_rows: Option<u64>,
             plan: walle_core::backfill::StartPlan,
+            fence: Option<&WriterLease>,
         ) -> Result<walle_core::backfill::Backfill, walle_core::backfill::BackfillError> {
-            self.0.start(id, estimated_rows, plan).await
+            self.0.start(id, estimated_rows, plan, fence).await
         }
         async fn chunk_done(
             &self,
             id: &str,
             range: u32,
             done: walle_core::backfill::ChunkDone,
+            fence: Option<&WriterLease>,
         ) -> Result<walle_core::backfill::Backfill, walle_core::backfill::BackfillError> {
-            self.0.chunk_done(id, range, done).await
+            self.0.chunk_done(id, range, done, fence).await
         }
         async fn record_key(
             &self,
             id: &str,
             key_source: walle_core::backfill::KeySource,
             key_columns: Vec<String>,
+            fence: Option<&WriterLease>,
         ) -> Result<walle_core::backfill::Backfill, walle_core::backfill::BackfillError> {
-            self.0.record_key(id, key_source, key_columns).await
+            self.0.record_key(id, key_source, key_columns, fence).await
         }
         async fn note_error(
             &self,
             id: &str,
             error: &str,
+            fence: Option<&WriterLease>,
         ) -> Result<walle_core::backfill::Backfill, walle_core::backfill::BackfillError> {
-            self.0.note_error(id, error).await
+            self.0.note_error(id, error, fence).await
         }
         async fn fail(
             &self,
@@ -1502,8 +1506,9 @@ mod tests {
             &self,
             source: &SourceId,
             view: &walle_core::backfill::ThrottleView,
+            fence: Option<&WriterLease>,
         ) -> Result<(), walle_core::backfill::BackfillError> {
-            self.0.record_throttle(source, view).await
+            self.0.record_throttle(source, view, fence).await
         }
         async fn throttle(
             &self,

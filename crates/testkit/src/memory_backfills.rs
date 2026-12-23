@@ -110,6 +110,25 @@ fn invalid(b: &Backfill, to: BackfillState) -> BackfillError {
     }
 }
 
+/// `Fenced` once a newer epoch than `fence`'s is recorded for its writer.
+fn check_fence(state: &State, id: &str, fence: Option<&WriterLease>) -> Result<(), BackfillError> {
+    match fence {
+        Some(fence)
+            if state
+                .writer_epochs
+                .get(&fence.writer)
+                .is_some_and(|recorded| *recorded > fence.epoch) =>
+        {
+            Err(BackfillError::Fenced {
+                id: id.into(),
+                writer: fence.writer.clone(),
+                epoch: fence.epoch,
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 fn finish(b: &mut Backfill, to: BackfillState, at: i64) {
     b.state = to;
     b.updated_at = at;
@@ -178,15 +197,18 @@ impl BackfillStore for MemoryBackfills {
         id: &str,
         estimated_rows: Option<u64>,
         plan: StartPlan,
+        fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError> {
         if plan.ranges.is_empty() {
             return Err(BackfillError::EmptyPlan(id.to_owned()));
         }
         let mut state = self.state.lock().await;
+        let fenced = check_fence(&state, id, fence);
         let b = find(&mut state, id)?;
         if !matches!(b.state, BackfillState::Pending | BackfillState::Running) {
             return Err(invalid(b, BackfillState::Running));
         }
+        fenced?;
         b.state = BackfillState::Running;
         if estimated_rows.is_some() {
             b.estimated_rows = estimated_rows;
@@ -205,8 +227,10 @@ impl BackfillStore for MemoryBackfills {
         id: &str,
         range: u32,
         done: ChunkDone,
+        fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError> {
         let mut state = self.state.lock().await;
+        let fenced = check_fence(&state, id, fence);
         let b = find(&mut state, id)?;
         let settled_to = if done.last {
             BackfillState::Completed
@@ -216,6 +240,7 @@ impl BackfillStore for MemoryBackfills {
         if b.state != BackfillState::Running {
             return Err(invalid(b, settled_to));
         }
+        fenced?;
         let Some(r) = b.ranges.iter_mut().find(|r| r.spec.no == range) else {
             return Err(BackfillError::NotFound(format!("{id} range {range}")));
         };
@@ -241,12 +266,15 @@ impl BackfillStore for MemoryBackfills {
         id: &str,
         key_source: KeySource,
         key_columns: Vec<String>,
+        fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError> {
         let mut state = self.state.lock().await;
+        let fenced = check_fence(&state, id, fence);
         let b = find(&mut state, id)?;
         if b.state.is_terminal() {
             return Err(invalid(b, BackfillState::Running));
         }
+        fenced?;
         if b.key_columns.is_none() && !key_columns.is_empty() {
             b.key_source = Some(key_source);
             b.key_columns = Some(key_columns);
@@ -255,12 +283,19 @@ impl BackfillStore for MemoryBackfills {
         Ok(b.clone())
     }
 
-    async fn note_error(&self, id: &str, error: &str) -> Result<Backfill, BackfillError> {
+    async fn note_error(
+        &self,
+        id: &str,
+        error: &str,
+        fence: Option<&WriterLease>,
+    ) -> Result<Backfill, BackfillError> {
         let mut state = self.state.lock().await;
+        let fenced = check_fence(&state, id, fence);
         let b = find(&mut state, id)?;
         if b.state.is_terminal() {
             return Err(invalid(b, BackfillState::Running));
         }
+        fenced?;
         b.error = Some(error.into());
         b.updated_at = now();
         Ok(b.clone())
@@ -273,20 +308,12 @@ impl BackfillStore for MemoryBackfills {
         fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError> {
         let mut state = self.state.lock().await;
-        let recorded = fence.map(|f| state.writer_epochs.get(&f.writer).copied().unwrap_or(0));
+        let fenced = check_fence(&state, id, fence);
         let b = find(&mut state, id)?;
         if b.state.is_terminal() {
             return Err(invalid(b, BackfillState::Failed));
         }
-        if let (Some(fence), Some(recorded)) = (fence, recorded)
-            && recorded > fence.epoch
-        {
-            return Err(BackfillError::Fenced {
-                id: id.into(),
-                writer: fence.writer.clone(),
-                epoch: fence.epoch,
-            });
-        }
+        fenced?;
         b.error = Some(error.into());
         finish(b, BackfillState::Failed, now());
         Ok(b.clone())
@@ -306,8 +333,10 @@ impl BackfillStore for MemoryBackfills {
         &self,
         source: &SourceId,
         view: &ThrottleView,
+        fence: Option<&WriterLease>,
     ) -> Result<(), BackfillError> {
         let mut state = self.state.lock().await;
+        check_fence(&state, &source.0, fence)?;
         if state
             .throttles
             .get(source)

@@ -21,6 +21,16 @@
 //!
 //! **Error.** The reason a Failed backfill failed; while Pending or Running, the last transient
 //! failure recorded by [`BackfillStore::note_error`] since the last durable chunk.
+//!
+//! **Fencing.** The writes of the process that reads a source (`start`, `chunk_done`, `record_key`,
+//! `note_error`, `fail`, `record_throttle`) take a fence: in distributed mode `backfill:<source>`
+//! at the reader leader's epoch, `None` in single mode and for operators. A fenced write happens
+//! only while the writer's recorded epoch (`walle.writer_epochs`, 0 if absent) is at most the
+//! fence's; otherwise it changes nothing and returns [`BackfillError::Fenced`]. A store must also
+//! hold this against a newer epoch recorded while the write waits for a lock: it reads the epoch
+//! after it holds the row it changes, until it commits. A new leader records its epoch first and
+//! only then takes a backfill over with `start`, which locks the same row. So an older leader's
+//! write either commits before that `start` reads the ranges, or is refused.
 
 use std::collections::{HashMap, HashSet};
 
@@ -367,7 +377,8 @@ pub enum BackfillError {
         to: BackfillState,
     },
     /// A fenced write (distributed mode) was refused: `writer` has a newer epoch than `epoch` in
-    /// `walle.writer_epochs`, so a newer reader leader owns the source. Nothing was changed.
+    /// `walle.writer_epochs`, so a newer reader leader owns the source. Nothing was changed. `id`
+    /// is the source's for [`BackfillStore::record_throttle`].
     #[error("backfill {id}: writer {writer} at epoch {epoch} is fenced by a newer epoch")]
     Fenced {
         id: String,
@@ -416,46 +427,54 @@ pub trait BackfillStore: Send + Sync {
     /// writer's plan wins. The key source and key columns are recorded only with the
     /// ranges. A plan with no ranges is refused with `Err(EmptyPlan)`, changing nothing, so the
     /// first plan recorded always has a range.
+    ///
+    /// Fenced (module docs). It locks the backfill before it reads the ranges it returns.
     async fn start(
         &self,
         id: &str,
         estimated_rows: Option<u64>,
         plan: StartPlan,
+        fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError>;
 
     /// Only while Running, in one transaction: applies `done` to range `range` (see
     /// [`RangeState::apply`]), adds its counts to the backfill and clears `error`. The backfill
     /// becomes Completed when every range is settled. `Err(InvalidTransition)` otherwise, leaving
-    /// the backfill unchanged; `Err(NotFound)` for a range the plan does not have.
+    /// the backfill unchanged; `Err(NotFound)` for a range the plan does not have. Fenced (module
+    /// docs).
     async fn chunk_done(
         &self,
         id: &str,
         range: u32,
         done: ChunkDone,
+        fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError>;
 
     /// Only while Pending | Running: records the key a chunk resolved (`key_source`,
     /// `key_columns`) when the backfill's key columns are unset (a backfill planned before key
     /// strategies existed) and `key_columns` is not empty; otherwise changes nothing. Returns the
-    /// backfill. `Err(InvalidTransition)` (with `to` Running) from a terminal state.
+    /// backfill. `Err(InvalidTransition)` (with `to` Running) from a terminal state. Fenced (module
+    /// docs).
     async fn record_key(
         &self,
         id: &str,
         key_source: KeySource,
         key_columns: Vec<String>,
+        fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError>;
 
     /// Only while Pending | Running: records `error` as the last failure the backfill retries,
     /// without changing its state; the next `chunk_done` clears it. `Err(InvalidTransition)`
-    /// (with `to` Running) from a terminal state, leaving the backfill unchanged.
-    async fn note_error(&self, id: &str, error: &str) -> Result<Backfill, BackfillError>;
+    /// (with `to` Running) from a terminal state, leaving the backfill unchanged. Fenced (module
+    /// docs).
+    async fn note_error(
+        &self,
+        id: &str,
+        error: &str,
+        fence: Option<&WriterLease>,
+    ) -> Result<Backfill, BackfillError>;
 
-    /// Pending | Running → Failed, recording `error`.
-    ///
-    /// With `fence` (a distributed-mode reader leader: `backfill:<source>` at its epoch), only
-    /// while the writer's recorded epoch (`walle.writer_epochs`, 0 if absent) is at most
-    /// `fence.epoch`, in the same statement: otherwise `Err(Fenced)`, leaving the backfill
-    /// unchanged. `None` (single mode, operators) is unconditional.
+    /// Pending | Running → Failed, recording `error`. Fenced (module docs).
     async fn fail(
         &self,
         id: &str,
@@ -469,11 +488,12 @@ pub trait BackfillStore: Send + Sync {
     /// Records `view` as `source`'s throttle (one record per source), stamping `updated_at` with
     /// the store's clock; `view.updated_at` is ignored. A view equal to the recorded one in
     /// everything but `updated_at` changes nothing, so `updated_at` is when the state last
-    /// changed.
+    /// changed. Fenced (module docs).
     async fn record_throttle(
         &self,
         source: &SourceId,
         view: &ThrottleView,
+        fence: Option<&WriterLease>,
     ) -> Result<(), BackfillError>;
 
     /// `source`'s throttle as last recorded; `None` before its first record.

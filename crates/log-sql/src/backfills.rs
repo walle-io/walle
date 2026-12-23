@@ -12,6 +12,25 @@
 //! transactions that lock the backfill row first, so they serialise with each other and with
 //! `cancel`.
 //!
+//! **Fencing.** A fenced write (`start`, `chunk_done`, `record_key`, `note_error`, `fail`,
+//! `record_throttle`) is a transaction of its own that first writes, and so locks, its
+//! `walle.backfills` (or `walle.backfill_throttle`) row, and only then reads its writer's row of
+//! `walle.writer_epochs`, in a second statement. A newer epoch there rolls everything back. Why no
+//! write of an older leader lands after a newer one took the backfill over:
+//!
+//! - A new leader commits its epoch first (`PgLog`'s bump, awaited before its backfill manager
+//!   starts), and then takes each backfill over with `start`, which locks the backfill row and
+//!   reads the ranges in later statements.
+//! - If the old write reads the epoch before that commit, it holds the row by then and keeps it to
+//!   its own commit. The new leader's `start` comes later, waits for the row, and reads what the
+//!   old write left.
+//! - Otherwise it reads the new epoch, however long it waited for the row, and is refused.
+//!
+//! The order and the second statement both matter. Under READ COMMITTED (asked for explicitly) a
+//! statement that waited for a row re-tests its `WHERE` against the new version of that row only: a
+//! subquery on `writer_epochs` in it still answers from the snapshot taken before the wait. The
+//! epoch row is not locked, so a write never delays a takeover's bump.
+//!
 //! `walle.backfill_ranges.filenode` (migration 0018) is unused: it was for page-range backfills
 //! of tables without a key, which were dropped before release. It stays NULL.
 //!
@@ -23,7 +42,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::types::Json;
-use sqlx::{Connection, PgExecutor, Row};
+use sqlx::{Connection, PgConnection, PgExecutor, Postgres, Row, Transaction};
 use walle_core::SourceId;
 use walle_core::backfill::{
     Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, FollowUp, KeySource,
@@ -32,7 +51,7 @@ use walle_core::backfill::{
 };
 use walle_core::log::WriterLease;
 
-use crate::postgres::migrate;
+use crate::postgres::{BEGIN, migrate};
 
 /// The `backfills` columns `backfill_row` decodes (`table_name` is aliased to `table`). The
 /// legacy `cursor` column is not read: the cursor comes from the ranges.
@@ -84,6 +103,35 @@ impl PgBackfills {
         Ok(PgBackfills { pool })
     }
 
+    /// A transaction for a write that may be fenced (module docs, "Fencing").
+    async fn begin(&self) -> Result<Transaction<'static, Postgres>, BackfillError> {
+        self.pool.begin_with(BEGIN).await.map_err(backend)
+    }
+
+    /// Run a transition of backfill `id` to `to`: `update`, an `UPDATE … RETURNING` of
+    /// [`columns!`], in a transaction. The updated backfill with its ranges, or, when it matched
+    /// nothing, the error [`refused`](Self::refused) gives. `Fenced`, with nothing changed, when
+    /// `fence` is out of date.
+    async fn transition(
+        &self,
+        id: &str,
+        to: BackfillState,
+        fence: Option<&WriterLease>,
+        update: sqlx::query::Query<'_, Postgres, sqlx::postgres::PgArguments>,
+    ) -> Result<Backfill, BackfillError> {
+        let mut tx = self.begin().await?;
+        let row = update.fetch_optional(&mut *tx).await.map_err(backend)?;
+        let Some(row) = row else {
+            drop(tx);
+            return Err(self.refused(id, to).await);
+        };
+        // Dropping `tx` rolls the update back.
+        check_fence(&mut tx, id, fence).await?;
+        let updated = with_range(&mut *tx, &row).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(updated)
+    }
+
     /// The row after an `UPDATE` matched nothing: `NotFound`, or `InvalidTransition` from the
     /// state the row is in now.
     async fn refused(&self, id: &str, to: BackfillState) -> BackfillError {
@@ -104,6 +152,34 @@ impl PgBackfills {
             Err(e) => backend(e),
         }
     }
+}
+
+/// `Fenced` once a newer epoch than `fence`'s is recorded for its writer. Called in the
+/// transaction it guards, after the statement that locked the row that transaction writes (module
+/// docs, "Fencing"); the caller drops (rolls back) the transaction on an error.
+async fn check_fence(
+    conn: &mut PgConnection,
+    id: &str,
+    fence: Option<&WriterLease>,
+) -> Result<(), BackfillError> {
+    let Some(fence) = fence else {
+        return Ok(());
+    };
+    let recorded: Option<i64> =
+        sqlx::query_scalar("SELECT epoch FROM walle.writer_epochs WHERE writer = $1")
+            .bind(&fence.writer)
+            .fetch_optional(conn)
+            .await
+            .map_err(backend)?;
+    // Epochs are written from u64, so they are >= 0.
+    if recorded.is_some_and(|epoch| u64::try_from(epoch).unwrap_or(0) > fence.epoch) {
+        return Err(BackfillError::Fenced {
+            id: id.into(),
+            writer: fence.writer.clone(),
+            epoch: fence.epoch,
+        });
+    }
+    Ok(())
 }
 
 fn backend(e: impl std::error::Error + Send + Sync + 'static) -> BackfillError {
@@ -377,11 +453,12 @@ impl BackfillStore for PgBackfills {
         id: &str,
         estimated_rows: Option<u64>,
         plan: StartPlan,
+        fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError> {
         if plan.ranges.is_empty() {
             return Err(BackfillError::EmptyPlan(id.to_owned()));
         }
-        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let mut tx = self.begin().await?;
         // The row lock serialises concurrent starts: the first writer's plan is the only one
         // that finds no ranges.
         let row = sqlx::query(concat!(
@@ -401,6 +478,8 @@ impl BackfillStore for PgBackfills {
             drop(tx);
             return Err(self.refused(id, BackfillState::Running).await);
         }
+        // Dropping `tx` rolls the update back.
+        check_fence(&mut tx, id, fence).await?;
         // All or nothing: the plan is recorded only when the backfill has no ranges yet.
         let has_ranges: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM walle.backfill_ranges WHERE backfill_id = $1)",
@@ -453,6 +532,7 @@ impl BackfillStore for PgBackfills {
         id: &str,
         range: u32,
         done: ChunkDone,
+        fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError> {
         let at = now();
         let to = if done.last {
@@ -461,9 +541,9 @@ impl BackfillStore for PgBackfills {
             BackfillState::Running
         };
         let range_no = i32::try_from(range).map_err(backend)?;
-        let mut tx = self.pool.begin().await.map_err(backend)?;
-        // Lock the backfill row first: a competing `cancel` or `chunk_done` waits here and
-        // re-tests the state.
+        let mut tx = self.begin().await?;
+        // Lock the backfill row first: a competing `cancel` or `chunk_done`, and a new leader's
+        // `start`, wait here and re-test the state.
         let locked = sqlx::query(
             "UPDATE walle.backfills SET updated_at = $2, error = NULL \
              WHERE id = $1 AND state = 'running' RETURNING gave_up_keys",
@@ -477,6 +557,8 @@ impl BackfillStore for PgBackfills {
             drop(tx);
             return Err(self.refused(id, to).await);
         };
+        // Only now that the row is locked; dropping `tx` rolls the update back.
+        check_fence(&mut tx, id, fence).await?;
         let mut kept: Vec<Vec<Option<String>>> = locked
             .try_get::<Json<_>, _>("gave_up_keys")
             .map_err(backend)?
@@ -548,9 +630,10 @@ impl BackfillStore for PgBackfills {
         id: &str,
         key_source: KeySource,
         key_columns: Vec<String>,
+        fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError> {
         // Only the first resolution is recorded: a set key is left alone.
-        let row = sqlx::query(concat!(
+        let update = sqlx::query(concat!(
             "UPDATE walle.backfills \
              SET key_source = CASE WHEN key_columns IS NULL AND cardinality($3::text[]) > 0 \
                                    THEN $2 ELSE key_source END, \
@@ -565,18 +648,18 @@ impl BackfillStore for PgBackfills {
         .bind(id)
         .bind(key_source.as_str())
         .bind(&key_columns)
-        .bind(now())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(backend)?;
-        match row {
-            Some(row) => with_range(&self.pool, &row).await,
-            None => Err(self.refused(id, BackfillState::Running).await),
-        }
+        .bind(now());
+        self.transition(id, BackfillState::Running, fence, update)
+            .await
     }
 
-    async fn note_error(&self, id: &str, error: &str) -> Result<Backfill, BackfillError> {
-        let row = sqlx::query(concat!(
+    async fn note_error(
+        &self,
+        id: &str,
+        error: &str,
+        fence: Option<&WriterLease>,
+    ) -> Result<Backfill, BackfillError> {
+        let update = sqlx::query(concat!(
             "UPDATE walle.backfills SET error = $2, updated_at = $3 \
              WHERE id = $1 AND state = ANY(ARRAY['pending', 'running']) \
              RETURNING ",
@@ -584,14 +667,9 @@ impl BackfillStore for PgBackfills {
         ))
         .bind(id)
         .bind(error)
-        .bind(now())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(backend)?;
-        match row {
-            Some(row) => with_range(&self.pool, &row).await,
-            None => Err(self.refused(id, BackfillState::Running).await),
-        }
+        .bind(now());
+        self.transition(id, BackfillState::Running, fence, update)
+            .await
     }
 
     async fn fail(
@@ -600,61 +678,22 @@ impl BackfillStore for PgBackfills {
         error: &str,
         fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError> {
-        let at = now();
-        let row = match fence {
-            None => {
-                sqlx::query(concat!(
-                    "UPDATE walle.backfills \
-                     SET state = 'failed', error = $2, updated_at = $3, finished_at = $3 \
-                     WHERE id = $1 AND state = ANY(ARRAY['pending', 'running']) \
-                     RETURNING ",
-                    columns!()
-                ))
-                .bind(id)
-                .bind(error)
-                .bind(at)
-                .fetch_optional(&self.pool)
-                .await
-            }
-            Some(fence) => {
-                let epoch = i64::try_from(fence.epoch).map_err(|_| {
-                    BackfillError::Backend(format!("epoch {} exceeds i64", fence.epoch).into())
-                })?;
-                sqlx::query(concat!(
-                    "UPDATE walle.backfills \
-                     SET state = 'failed', error = $2, updated_at = $3, finished_at = $3 \
-                     WHERE id = $1 AND state = ANY(ARRAY['pending', 'running']) \
-                     AND COALESCE((SELECT epoch FROM walle.writer_epochs WHERE writer = $4), 0) \
-                         <= $5 \
-                     RETURNING ",
-                    columns!()
-                ))
-                .bind(id)
-                .bind(error)
-                .bind(at)
-                .bind(&fence.writer)
-                .bind(epoch)
-                .fetch_optional(&self.pool)
-                .await
-            }
-        }
-        .map_err(backend)?;
-        match row {
-            Some(row) => with_range(&self.pool, &row).await,
-            None => match (fence, self.refused(id, BackfillState::Failed).await) {
-                // Still Pending/Running: the fence refused it.
-                (Some(fence), BackfillError::InvalidTransition { from, .. })
-                    if !from.is_terminal() =>
-                {
-                    Err(BackfillError::Fenced {
-                        id: id.into(),
-                        writer: fence.writer.clone(),
-                        epoch: fence.epoch,
-                    })
-                }
-                (_, other) => Err(other),
-            },
-        }
+        self.transition(
+            id,
+            BackfillState::Failed,
+            fence,
+            sqlx::query(concat!(
+                "UPDATE walle.backfills \
+                 SET state = 'failed', error = $2, updated_at = $3, finished_at = $3 \
+                 WHERE id = $1 AND state = ANY(ARRAY['pending', 'running']) \
+                 RETURNING ",
+                columns!()
+            ))
+            .bind(id)
+            .bind(error)
+            .bind(now()),
+        )
+        .await
     }
 
     async fn cancel(&self, id: &str) -> Result<Backfill, BackfillError> {
@@ -681,8 +720,10 @@ impl BackfillStore for PgBackfills {
         &self,
         source: &SourceId,
         view: &ThrottleView,
+        fence: Option<&WriterLease>,
     ) -> Result<(), BackfillError> {
-        // The `WHERE` leaves an unchanged row (and its `updated_at`) alone.
+        let mut tx = self.begin().await?;
+        // The `WHERE` leaves an unchanged row (and its `updated_at`) alone, but locks it.
         sqlx::query(
             "INSERT INTO walle.backfill_throttle AS t \
                  (source_id, state, reasons, \"limit\", max, updated_at) \
@@ -701,10 +742,12 @@ impl BackfillStore for PgBackfills {
         .bind(clamp_u32(view.limit))
         .bind(clamp_u32(view.max))
         .bind(now())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(backend)?;
-        Ok(())
+        // Dropping `tx` rolls the write back.
+        check_fence(&mut tx, &source.0, fence).await?;
+        tx.commit().await.map_err(backend)
     }
 
     async fn throttle(&self, source: &SourceId) -> Result<Option<ThrottleView>, BackfillError> {

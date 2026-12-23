@@ -17,8 +17,9 @@
 //! throttle reasons) are TEXT holding JSON written by `serde_json`, decoded in Rust. Timestamps
 //! are read from the process clock (unix microseconds), never from the database.
 //!
-//! **Fencing.** A fenced `fail` compares against `writer_epochs` (Task 2's log tables), in the
-//! same statement as the transition.
+//! **Fencing.** A fenced write reads its writer's row of `writer_epochs` in its own transaction,
+//! under the write lock, and rolls back when a newer epoch is there (`check_fence`). Recording
+//! an epoch needs the write lock too, so none is recorded between the check and the commit.
 
 use async_trait::async_trait;
 use sqlx::sqlite::SqliteRow;
@@ -87,11 +88,13 @@ impl SqliteBackfills {
 
     /// Run a transition: `update` (an `UPDATE … RETURNING` of [`columns!`] that binds `id` as
     /// `?1`, its own arguments bound by `bind`) in a write transaction. The updated backfill with
-    /// its ranges, or, when it matched nothing, the error [`refused`] gives for `to`.
+    /// its ranges, or, when it matched nothing, the error [`refused`] gives for `to`. `Fenced`,
+    /// with nothing changed, when `fence` is out of date.
     async fn transition<'q>(
         &self,
         id: &'q str,
         to: BackfillState,
+        fence: Option<&WriterLease>,
         update: &'static str,
         bind: impl FnOnce(
             sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments>,
@@ -105,6 +108,8 @@ impl SqliteBackfills {
         let Some(row) = row else {
             return Err(refused(&mut tx, id, to).await);
         };
+        // Dropping `tx` rolls the update back.
+        check_fence(&mut tx, id, fence).await?;
         let updated = with_range(&mut tx, &row).await?;
         tx.commit().await.map_err(backend)?;
         Ok(updated)
@@ -171,6 +176,33 @@ fn state(text: &str) -> Result<BackfillState, BackfillError> {
             format!("unknown backfill state {other:?}").into(),
         )),
     }
+}
+
+/// `Fenced` once a newer epoch than `fence`'s is recorded for its writer. Called in the write
+/// transaction it guards, which the caller drops (rolls back) on an error.
+async fn check_fence(
+    conn: &mut SqliteConnection,
+    id: &str,
+    fence: Option<&WriterLease>,
+) -> Result<(), BackfillError> {
+    let Some(fence) = fence else {
+        return Ok(());
+    };
+    let recorded: Option<i64> =
+        sqlx::query_scalar("SELECT epoch FROM writer_epochs WHERE writer = ?1")
+            .bind(&fence.writer)
+            .fetch_optional(conn)
+            .await
+            .map_err(backend)?;
+    // Epochs are written from u64, so they are >= 0.
+    if recorded.is_some_and(|epoch| u64::try_from(epoch).unwrap_or(0) > fence.epoch) {
+        return Err(BackfillError::Fenced {
+            id: id.into(),
+            writer: fence.writer.clone(),
+            epoch: fence.epoch,
+        });
+    }
+    Ok(())
 }
 
 /// The error for a transition to `to` whose `UPDATE` matched nothing: `NotFound`, or
@@ -420,6 +452,7 @@ impl BackfillStore for SqliteBackfills {
         id: &str,
         estimated_rows: Option<u64>,
         plan: StartPlan,
+        fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError> {
         if plan.ranges.is_empty() {
             return Err(BackfillError::EmptyPlan(id.to_owned()));
@@ -440,6 +473,8 @@ impl BackfillStore for SqliteBackfills {
         if started.rows_affected() == 0 {
             return Err(refused(&mut tx, id, BackfillState::Running).await);
         }
+        // Dropping `tx` rolls the update back.
+        check_fence(&mut tx, id, fence).await?;
         // All or nothing: the plan is recorded only when the backfill has no ranges yet; starts
         // are serialized by the write lock, so the first writer's plan is the only one that
         // finds none.
@@ -490,6 +525,7 @@ impl BackfillStore for SqliteBackfills {
         id: &str,
         range: u32,
         done: ChunkDone,
+        fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError> {
         let at = now_micros();
         let to = if done.last {
@@ -512,6 +548,8 @@ impl BackfillStore for SqliteBackfills {
         let Some(kept) = kept else {
             return Err(refused(&mut tx, id, to).await);
         };
+        // Dropping `tx` rolls the update back.
+        check_fence(&mut tx, id, fence).await?;
         let mut kept: Vec<Vec<Option<String>>> = from_json!(&kept)?;
         let row = sqlx::query(concat!(
             "SELECT ",
@@ -591,6 +629,7 @@ impl BackfillStore for SqliteBackfills {
         id: &str,
         key_source: KeySource,
         key_columns: Vec<String>,
+        fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError> {
         // Only the first resolution is recorded: a set key is left alone.
         let has_columns = !key_columns.is_empty();
@@ -598,6 +637,7 @@ impl BackfillStore for SqliteBackfills {
         self.transition(
             id,
             BackfillState::Running,
+            fence,
             concat!(
                 "UPDATE backfills \
                  SET key_source = CASE WHEN key_columns IS NULL AND ?3 THEN ?2 \
@@ -620,10 +660,16 @@ impl BackfillStore for SqliteBackfills {
         .await
     }
 
-    async fn note_error(&self, id: &str, error: &str) -> Result<Backfill, BackfillError> {
+    async fn note_error(
+        &self,
+        id: &str,
+        error: &str,
+        fence: Option<&WriterLease>,
+    ) -> Result<Backfill, BackfillError> {
         self.transition(
             id,
             BackfillState::Running,
+            fence,
             concat!(
                 "UPDATE backfills SET error = ?2, updated_at = ?3 \
                  WHERE id = ?1 AND state IN ('pending', 'running') \
@@ -642,58 +688,27 @@ impl BackfillStore for SqliteBackfills {
         fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError> {
         let at = now_micros();
-        let Some(fence) = fence else {
-            return self
-                .transition(
-                    id,
-                    BackfillState::Failed,
-                    concat!(
-                        "UPDATE backfills \
-                         SET state = 'failed', error = ?2, updated_at = ?3, finished_at = ?3 \
-                         WHERE id = ?1 AND state IN ('pending', 'running') \
-                         RETURNING ",
-                        columns!()
-                    ),
-                    |q| q.bind(error).bind(at),
-                )
-                .await;
-        };
-        let epoch = i64::try_from(fence.epoch).map_err(|_| {
-            BackfillError::Backend(format!("epoch {} exceeds i64", fence.epoch).into())
-        })?;
-        let result = self
-            .transition(
-                id,
-                BackfillState::Failed,
-                concat!(
-                    "UPDATE backfills \
-                     SET state = 'failed', error = ?2, updated_at = ?3, finished_at = ?3 \
-                     WHERE id = ?1 AND state IN ('pending', 'running') \
-                       AND coalesce((SELECT epoch FROM writer_epochs WHERE writer = ?4), 0) \
-                           <= ?5 \
-                     RETURNING ",
-                    columns!()
-                ),
-                |q| q.bind(error).bind(at).bind(&fence.writer).bind(epoch),
-            )
-            .await;
-        match result {
-            // Still Pending/Running: the fence refused it.
-            Err(BackfillError::InvalidTransition { from, .. }) if !from.is_terminal() => {
-                Err(BackfillError::Fenced {
-                    id: id.into(),
-                    writer: fence.writer.clone(),
-                    epoch: fence.epoch,
-                })
-            }
-            other => other,
-        }
+        self.transition(
+            id,
+            BackfillState::Failed,
+            fence,
+            concat!(
+                "UPDATE backfills \
+                 SET state = 'failed', error = ?2, updated_at = ?3, finished_at = ?3 \
+                 WHERE id = ?1 AND state IN ('pending', 'running') \
+                 RETURNING ",
+                columns!()
+            ),
+            |q| q.bind(error).bind(at),
+        )
+        .await
     }
 
     async fn cancel(&self, id: &str) -> Result<Backfill, BackfillError> {
         self.transition(
             id,
             BackfillState::Cancelled,
+            None,
             concat!(
                 "UPDATE backfills \
                  SET state = 'cancelled', updated_at = ?2, finished_at = ?2 \
@@ -710,9 +725,11 @@ impl BackfillStore for SqliteBackfills {
         &self,
         source: &SourceId,
         view: &ThrottleView,
+        fence: Option<&WriterLease>,
     ) -> Result<(), BackfillError> {
         let reasons = json!(&view.reasons)?;
         let mut tx = self.write().await?;
+        check_fence(&mut tx, &source.0, fence).await?;
         // The `WHERE` leaves an unchanged row (and its `updated_at`) alone.
         sqlx::query(
             "INSERT INTO backfill_throttle AS t \

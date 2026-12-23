@@ -344,27 +344,37 @@ impl BackfillStore for FailingCreate {
         id: &str,
         e: Option<u64>,
         plan: StartPlan,
+        fence: Option<&walle_core::log::WriterLease>,
     ) -> Result<Backfill, BackfillError> {
-        self.inner.start(id, e, plan).await
+        self.inner.start(id, e, plan, fence).await
     }
     async fn chunk_done(
         &self,
         id: &str,
         range: u32,
         d: ChunkDone,
+        fence: Option<&walle_core::log::WriterLease>,
     ) -> Result<Backfill, BackfillError> {
-        self.inner.chunk_done(id, range, d).await
+        self.inner.chunk_done(id, range, d, fence).await
     }
     async fn record_key(
         &self,
         id: &str,
         key_source: walle_core::backfill::KeySource,
         key_columns: Vec<String>,
+        fence: Option<&walle_core::log::WriterLease>,
     ) -> Result<Backfill, BackfillError> {
-        self.inner.record_key(id, key_source, key_columns).await
+        self.inner
+            .record_key(id, key_source, key_columns, fence)
+            .await
     }
-    async fn note_error(&self, id: &str, e: &str) -> Result<Backfill, BackfillError> {
-        self.inner.note_error(id, e).await
+    async fn note_error(
+        &self,
+        id: &str,
+        e: &str,
+        fence: Option<&walle_core::log::WriterLease>,
+    ) -> Result<Backfill, BackfillError> {
+        self.inner.note_error(id, e, fence).await
     }
     async fn fail(
         &self,
@@ -381,8 +391,9 @@ impl BackfillStore for FailingCreate {
         &self,
         source: &SourceId,
         view: &walle_core::backfill::ThrottleView,
+        fence: Option<&walle_core::log::WriterLease>,
     ) -> Result<(), BackfillError> {
-        self.inner.record_throttle(source, view).await
+        self.inner.record_throttle(source, view, fence).await
     }
     async fn throttle(
         &self,

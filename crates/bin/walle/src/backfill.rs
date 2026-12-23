@@ -642,7 +642,7 @@ mod tests {
                 hi: None,
             }],
         };
-        store.start("bf-1", Some(200), plan).await.unwrap();
+        store.start("bf-1", Some(200), plan, None).await.unwrap();
         store
             .chunk_done(
                 "bf-1",
@@ -657,6 +657,7 @@ mod tests {
                     gave_up: 0,
                     gave_up_keys: Vec::new(),
                 },
+                None,
             )
             .await
             .unwrap();
@@ -731,11 +732,12 @@ mod tests {
                 "bf-1",
                 Some(2000),
                 plan(vec![(None, Some("1000")), (Some("1000"), None)]),
+                None,
             )
             .await
             .unwrap();
         store
-            .start("bf-2", Some(10), plan(vec![(None, None)]))
+            .start("bf-2", Some(10), plan(vec![(None, None)]), None)
             .await
             .unwrap();
         let chunk = |cursor: &str, rows, last, requeue: Vec<FollowUp>| ChunkDone {
@@ -753,11 +755,11 @@ mod tests {
             attempts: 1,
         };
         store
-            .chunk_done("bf-1", 0, chunk("999", 900, true, vec![follow]))
+            .chunk_done("bf-1", 0, chunk("999", 900, true, vec![follow]), None)
             .await
             .unwrap();
         store
-            .chunk_done("bf-1", 1, chunk("1500", 500, false, Vec::new()))
+            .chunk_done("bf-1", 1, chunk("1500", 500, false, Vec::new()), None)
             .await
             .unwrap();
         let status = |id: &str, json| BackfillAction::Status {
@@ -791,7 +793,7 @@ mod tests {
         };
         let source = SourceId::from("pg");
         store
-            .record_throttle(&source, &throttle(ThrottleMode::Running, &[], 4))
+            .record_throttle(&source, &throttle(ThrottleMode::Running, &[], 4), None)
             .await
             .unwrap();
         assert!(
@@ -803,6 +805,7 @@ mod tests {
             .record_throttle(
                 &source,
                 &throttle(ThrottleMode::Throttled, &["slot_lag"], 2),
+                None,
             )
             .await
             .unwrap();
@@ -815,6 +818,7 @@ mod tests {
             .record_throttle(
                 &source,
                 &throttle(ThrottleMode::Paused, &["log_blocked", "source_load"], 0),
+                None,
             )
             .await
             .unwrap();
@@ -861,7 +865,7 @@ mod tests {
                 hi: None,
             }],
         };
-        store.start("bf-1", Some(200), plan).await.unwrap();
+        store.start("bf-1", Some(200), plan, None).await.unwrap();
         let chunk = |keys: Vec<Vec<Option<String>>>| ChunkDone {
             cursor: None,
             rows: 0,
@@ -877,6 +881,7 @@ mod tests {
                 "bf-1",
                 0,
                 chunk(vec![vec![Some("7".into())], vec![Some("ada".into()), None]]),
+                None,
             )
             .await
             .unwrap();
@@ -893,7 +898,10 @@ mod tests {
 
         // 120 more: the list holds the last 100 and says so.
         let many: Vec<_> = (0..120).map(|i| vec![Some(format!("k{i}"))]).collect();
-        store.chunk_done("bf-1", 0, chunk(many)).await.unwrap();
+        store
+            .chunk_done("bf-1", 0, chunk(many), None)
+            .await
+            .unwrap();
         let out = run(&store, status(false)).await;
         assert!(out.contains("gave up: 122\n"), "{out}");
         assert!(out.contains("gave up keys (last 100 of 122):\n"), "{out}");
@@ -1057,27 +1065,37 @@ mod tests {
             id: &str,
             e: Option<u64>,
             plan: StartPlan,
+            fence: Option<&walle_core::log::WriterLease>,
         ) -> Result<Backfill, BackfillError> {
-            self.inner.start(id, e, plan).await
+            self.inner.start(id, e, plan, fence).await
         }
         async fn chunk_done(
             &self,
             id: &str,
             range: u32,
             d: ChunkDone,
+            fence: Option<&walle_core::log::WriterLease>,
         ) -> Result<Backfill, BackfillError> {
-            self.inner.chunk_done(id, range, d).await
+            self.inner.chunk_done(id, range, d, fence).await
         }
         async fn record_key(
             &self,
             id: &str,
             key_source: walle_core::backfill::KeySource,
             key_columns: Vec<String>,
+            fence: Option<&walle_core::log::WriterLease>,
         ) -> Result<Backfill, BackfillError> {
-            self.inner.record_key(id, key_source, key_columns).await
+            self.inner
+                .record_key(id, key_source, key_columns, fence)
+                .await
         }
-        async fn note_error(&self, id: &str, e: &str) -> Result<Backfill, BackfillError> {
-            self.inner.note_error(id, e).await
+        async fn note_error(
+            &self,
+            id: &str,
+            e: &str,
+            fence: Option<&walle_core::log::WriterLease>,
+        ) -> Result<Backfill, BackfillError> {
+            self.inner.note_error(id, e, fence).await
         }
         async fn fail(
             &self,
@@ -1094,8 +1112,9 @@ mod tests {
             &self,
             source: &SourceId,
             view: &walle_core::backfill::ThrottleView,
+            fence: Option<&walle_core::log::WriterLease>,
         ) -> Result<(), BackfillError> {
-            self.inner.record_throttle(source, view).await
+            self.inner.record_throttle(source, view, fence).await
         }
         async fn throttle(
             &self,

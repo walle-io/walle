@@ -18,7 +18,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use walle_core::audit::{AuditEvent, AuditFilter, AuditStore};
 use walle_core::backfill::{
-    BackfillState, BackfillStore, ChunkDone, KeySource, NewBackfill, RangeSpec, StartPlan,
+    BackfillError, BackfillState, BackfillStore, ChunkDone, KeySource, NewBackfill, RangeSpec,
+    StartPlan,
 };
 use walle_core::control::{ControlStore, PauseGate};
 use walle_core::instances::{InstanceListing, InstanceRegistry};
@@ -1960,6 +1961,7 @@ async fn cancel_races_chunk_done_consistently() {
                         hi: None,
                     }],
                 },
+                None,
             )
             .await
             .unwrap();
@@ -1978,6 +1980,7 @@ async fn cancel_races_chunk_done_consistently() {
                     gave_up: 0,
                     gave_up_keys: Vec::new(),
                 },
+                None,
             )
             .await
             .is_ok()
@@ -1996,33 +1999,109 @@ async fn cancel_races_chunk_done_consistently() {
     }
 }
 
-/// The fenced `fail` against the file's `writer_epochs`, where epochs are recorded the way a
+/// The fence checks against the file's `writer_epochs`, where epochs are recorded the way a
 /// reader's fence records them (an empty append to the log).
+macro_rules! fenced_backfills {
+    ($($check:ident),+ $(,)?) => {$(
+        #[tokio::test]
+        async fn $check() {
+            let dirs = Dirs::default();
+            let db = Mutex::new(None::<SqliteDb>);
+            backfill_c::$check(
+                async || {
+                    let fresh = dirs.db().await;
+                    *db.lock().unwrap() = Some(fresh.clone());
+                    SqliteBackfills::new(fresh)
+                },
+                async |_: &SqliteBackfills, writer: &str, epoch: u64| {
+                    let fresh = db.lock().unwrap().clone().expect("a store was made");
+                    let log = SqliteLog::open(fresh, 1).await.expect("log");
+                    let lease = WriterLease {
+                        writer: writer.into(),
+                        epoch,
+                    };
+                    open(&log)
+                        .await
+                        .append(&lease, 0, Vec::new())
+                        .await
+                        .expect("fence");
+                },
+            )
+            .await;
+        }
+    )+};
+}
+
+fenced_backfills!(
+    fenced_fail_is_refused_once_a_newer_epoch_is_recorded,
+    stale_progress_is_refused_after_a_takeover,
+    stale_writes_are_refused_after_a_takeover,
+);
+
+/// A `chunk_done` that waits for a takeover in flight in another handle on the file (an open
+/// `BEGIN IMMEDIATE` transaction that has recorded the new epoch) sees it: `Fenced`, nothing
+/// changed. Had the takeover rolled back, the chunk is recorded.
 #[tokio::test]
-async fn fenced_fail_is_refused_once_a_newer_epoch_is_recorded() {
-    let dirs = Dirs::default();
-    let db = Mutex::new(None::<SqliteDb>);
-    backfill_c::fenced_fail_is_refused_once_a_newer_epoch_is_recorded(
-        async || {
-            let fresh = dirs.db().await;
-            *db.lock().unwrap() = Some(fresh.clone());
-            SqliteBackfills::new(fresh)
-        },
-        async |_: &SqliteBackfills, writer: &str, epoch: u64| {
-            let fresh = db.lock().unwrap().clone().expect("a store was made");
-            let log = SqliteLog::open(fresh, 1).await.expect("log");
-            let lease = WriterLease {
-                writer: writer.into(),
-                epoch,
-            };
-            open(&log)
-                .await
-                .append(&lease, 0, Vec::new())
-                .await
-                .expect("fence");
-        },
-    )
-    .await;
+async fn chunk_done_waits_for_an_in_flight_takeover_and_sees_it() {
+    let (dir, root) = fresh(1).await;
+    let store = Arc::new(SqliteBackfills::new(root.db().clone()));
+    let old = WriterLease {
+        writer: "backfill:s".into(),
+        epoch: 4,
+    };
+    let b = store.create(backfill_spec()).await.unwrap();
+    let plan = StartPlan {
+        key_source: KeySource::PrimaryKey,
+        key_columns: Vec::new(),
+        ranges: vec![RangeSpec {
+            no: 0,
+            lo: None,
+            hi: None,
+        }],
+    };
+    store.start(&b.id, None, plan, Some(&old)).await.unwrap();
+    // A second handle on the file: another process, as far as SQLite is concerned.
+    let other = open_db(&url_in(&dir), false).await;
+
+    for (commit, key) in [(false, "1"), (true, "2")] {
+        let before = store.get(&b.id).await.unwrap().unwrap();
+        let mut takeover = other.writer().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("INSERT INTO writer_epochs (writer, epoch) VALUES ('backfill:s', 5)")
+            .execute(&mut *takeover)
+            .await
+            .unwrap();
+        let late = tokio::spawn({
+            let (store, id, old) = (store.clone(), b.id.clone(), old.clone());
+            async move {
+                let done = ChunkDone {
+                    cursor: Some(vec![Some(key.into())]),
+                    rows: 3,
+                    evicted: 0,
+                    last: false,
+                    requeue: Vec::new(),
+                    settled: Vec::new(),
+                    gave_up: 0,
+                    gave_up_keys: Vec::new(),
+                };
+                store.chunk_done(&id, 0, done, Some(&old)).await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!late.is_finished(), "the chunk waits for the takeover");
+        if commit {
+            takeover.commit().await.unwrap();
+            let r = late.await.unwrap();
+            assert!(
+                matches!(&r, Err(BackfillError::Fenced { epoch: 4, .. })),
+                "{r:?}"
+            );
+            assert_eq!(store.get(&b.id).await.unwrap().unwrap(), before);
+        } else {
+            takeover.rollback().await.unwrap();
+            let recorded = late.await.unwrap().unwrap();
+            assert_eq!(recorded.cursor, Some(vec![Some("1".to_string())]));
+        }
+    }
 }
 
 /// What `due` must return, computed from every entry of `partition` (the trait's definition).

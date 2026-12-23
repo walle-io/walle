@@ -153,12 +153,12 @@
 //!   reason.
 //! - Distributed mode: once the reader's lease is gone ([`Reconciler::holds_lease`]) a table task
 //!   records neither a cursor nor a failure and ends, with every range of it; the new leader owns
-//!   the backfill. A failure
-//!   is also fenced in the store ([`BackfillStore::fail`] with `backfill:<source>` at the
-//!   reader's epoch), so a stale leader can never fail a backfill a newer leader runs. The cursor
-//!   is guarded by the check alone, which runs right before the write: only a write stalled past
-//!   the guard's safety margin can land after a takeover, a cursor behind the new leader's, which
-//!   re-copies rows (never skips one).
+//!   the backfill. That check is only the cheap one: a leader can stall after it. So every write to
+//!   the store is also fenced there (`backfill:<source>` at the reader's epoch, see "Fencing" in
+//!   [`walle_core::backfill`]): the start and its plan, a chunk's progress, the key, a retry
+//!   reason, a failure and the throttle's record. Once a newer leader took the source over, the
+//!   store refuses them ([`BackfillError::Fenced`]) and changes nothing, and the table task ends
+//!   as if it had seen its lease go.
 //!
 //! The manager never holds the reconciler's lock across an `.await` (every reconciler call is
 //! synchronous) and never waits for the stream: stream dispatch only ever takes that lock.
@@ -1318,8 +1318,17 @@ impl Scheduler {
         {
             return;
         }
-        match parts.store.record_throttle(&parts.source_id, &view).await {
+        let fence = parts.reconciler.backfill_fence();
+        match parts
+            .store
+            .record_throttle(&parts.source_id, &view, fence.as_ref())
+            .await
+        {
             Ok(()) => self.throttle.recorded = Some(view),
+            Err(e @ BackfillError::Fenced { .. }) => {
+                tracing::debug!(source = %parts.source_id, error = %e, "backfill throttle state not recorded: a newer reader leads the source");
+                self.throttle.recorded = None;
+            }
             Err(e) => {
                 tracing::warn!(source = %parts.source_id, error = %e, "recording the backfill throttle state failed; retrying at the next interval");
                 self.throttle.recorded = None;
@@ -1553,10 +1562,18 @@ impl TableRun {
             key_columns: probed.key_columns,
             ranges: probed.ranges,
         };
-        let started = match parts.store.start(&b.id, estimate, plan).await {
+        let fence = parts.reconciler.backfill_fence();
+        let started = match parts
+            .store
+            .start(&b.id, estimate, plan, fence.as_ref())
+            .await
+        {
             Ok(started) if started.state == BackfillState::Running => started,
             Ok(_) | Err(BackfillError::InvalidTransition { .. } | BackfillError::NotFound(_)) => {
                 return Err(TableEnd::Stopped);
+            }
+            Err(e @ BackfillError::Fenced { .. }) => {
+                return Err(fenced_out(&b.id, &e));
             }
             Err(e) => {
                 tracing::warn!(backfill = %b.id, error = %e, "starting the backfill failed");
@@ -1716,6 +1733,13 @@ fn failure_class(e: &sqlx::Error) -> Option<String> {
     }
 }
 
+/// How a table ends when the store refused a write of it as [`Fenced`](BackfillError::Fenced): a
+/// newer reader leads the source and owns the backfill, so nothing more is recorded.
+fn fenced_out(id: &str, e: &BackfillError) -> TableEnd {
+    tracing::warn!(backfill = %id, error = %e, "backfill write refused: a newer reader leads the source");
+    TableEnd::Shutdown
+}
+
 /// A table that could not start (its probe or planning failed transiently) is retried at the next
 /// poll: records `reason` on the backfill, so `walle backfill status` shows why it stays pending.
 /// A stale leader (distributed mode) records nothing; a backfill no longer pending or running
@@ -1724,8 +1748,10 @@ async fn note_retry(parts: &ManagerParts, id: &str, reason: &str) -> TableEnd {
     if !parts.reconciler.holds_lease() {
         return TableEnd::Retry;
     }
-    match parts.store.note_error(id, reason).await {
+    let fence = parts.reconciler.backfill_fence();
+    match parts.store.note_error(id, reason, fence.as_ref()).await {
         Ok(_) => TableEnd::Retry,
+        Err(e @ BackfillError::Fenced { .. }) => fenced_out(id, &e),
         Err(BackfillError::InvalidTransition { .. } | BackfillError::NotFound(_)) => {
             TableEnd::Stopped
         }
@@ -1748,10 +1774,7 @@ async fn fail(parts: &ManagerParts, id: &str, reason: &str) -> TableEnd {
     let fence = parts.reconciler.backfill_fence();
     match parts.store.fail(id, reason, fence.as_ref()).await {
         Ok(_) => TableEnd::Failed,
-        Err(e @ BackfillError::Fenced { .. }) => {
-            tracing::warn!(backfill = %id, error = %e, "backfill failure not recorded: a newer reader leads the source");
-            TableEnd::Shutdown
-        }
+        Err(e @ BackfillError::Fenced { .. }) => fenced_out(id, &e),
         Err(BackfillError::InvalidTransition { .. } | BackfillError::NotFound(_)) => {
             TableEnd::Stopped
         }
@@ -2205,8 +2228,17 @@ impl RangeRun {
                     }
                 }
                 // So `walle backfill status` shows why a running backfill makes no progress.
-                match parts.store.note_error(&self.backfill.id, &message).await {
+                let fence = parts.reconciler.backfill_fence();
+                match parts
+                    .store
+                    .note_error(&self.backfill.id, &message, fence.as_ref())
+                    .await
+                {
                     Ok(_) => {}
+                    Err(e @ BackfillError::Fenced { .. }) => {
+                        self.drop_pending().await;
+                        return Some(fenced_out(&self.backfill.id, &e));
+                    }
                     Err(BackfillError::InvalidTransition { .. } | BackfillError::NotFound(_)) => {
                         self.drop_pending().await;
                         return Some(TableEnd::Stopped);
@@ -2228,9 +2260,15 @@ impl RangeRun {
         if !parts.reconciler.holds_lease() {
             return None;
         }
+        let fence = parts.reconciler.backfill_fence();
         match parts
             .store
-            .record_key(&self.backfill.id, read.key_source, read.key_columns.clone())
+            .record_key(
+                &self.backfill.id,
+                read.key_source,
+                read.key_columns.clone(),
+                fence.as_ref(),
+            )
             .await
         {
             Ok(backfill) => {
@@ -2242,6 +2280,10 @@ impl RangeRun {
             Err(BackfillError::InvalidTransition { .. } | BackfillError::NotFound(_)) => {
                 self.drop_pending().await;
                 Some(TableEnd::Stopped)
+            }
+            Err(e @ BackfillError::Fenced { .. }) => {
+                self.drop_pending().await;
+                Some(fenced_out(&self.backfill.id, &e))
             }
             Err(e) => {
                 tracing::warn!(backfill = %self.backfill.id, error = %e, "recording the backfill key failed; retrying at the next chunk");
@@ -2380,18 +2422,20 @@ impl RangeRun {
             let durable = head.outcome.flatten().expect("checked above");
             let (done, mut counts) = self.chunk_done(head.kind, durable);
             if !self.ctx.parts.reconciler.holds_lease() {
-                // A stale leader (distributed mode): its emits were durable, but recording the
-                // cursor now could move the new leader's cursor back under it (D6 audit).
+                // A stale leader (distributed mode): its emits were durable, but the new leader
+                // records the progress now (D6 audit). The store's fence refuses what stalls
+                // after this check.
                 tracing::warn!(backfill = %self.backfill.id, "cursor not recorded: the reader lost its lease");
                 self.drop_pending().await;
                 return Some(TableEnd::Shutdown);
             }
             let no = self.range.spec.no;
+            let fence = self.ctx.parts.reconciler.backfill_fence();
             match self
                 .ctx
                 .parts
                 .store
-                .chunk_done(&self.backfill.id, no, done.clone())
+                .chunk_done(&self.backfill.id, no, done.clone(), fence.as_ref())
                 .await
             {
                 Ok(mut backfill) => {
@@ -2456,6 +2500,10 @@ impl RangeRun {
                 Err(BackfillError::InvalidTransition { .. } | BackfillError::NotFound(_)) => {
                     self.drop_pending().await;
                     return Some(TableEnd::Stopped);
+                }
+                Err(e @ BackfillError::Fenced { .. }) => {
+                    self.drop_pending().await;
+                    return Some(fenced_out(&self.backfill.id, &e));
                 }
                 Err(e) => {
                     tracing::warn!(backfill = %self.backfill.id, error = %e, "persisting the cursor failed; redoing from the last one");
