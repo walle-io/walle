@@ -135,7 +135,8 @@ the stream in memory. A new leader resumes them from their stored progress, as a
 The `backfiller` role is a name only for now: it adds nothing to a process on its own. What a
 stale leader still writes about a backfill after a takeover (progress, a failure, a retry reason) is
 rejected in SQL by its epoch, so it can neither move the new leader's progress back nor end its
-backfill.
+backfill. During a rolling upgrade, a process still on an older version is not fenced for these
+writes, except for a failure.
 
 ## Fatal errors halt, they do not cascade
 

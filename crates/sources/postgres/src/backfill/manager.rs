@@ -1319,11 +1319,14 @@ impl Scheduler {
             return;
         }
         let fence = parts.reconciler.backfill_fence();
-        match parts
-            .store
-            .record_throttle(&parts.source_id, &view, fence.as_ref())
-            .await
-        {
+        // This runs outside the scheduler's select (at its start even before it), so a write that
+        // waits must not hold up a stop. Dropping it rolls it back.
+        let written = tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => return,
+            written = parts.store.record_throttle(&parts.source_id, &view, fence.as_ref()) => written,
+        };
+        match written {
             Ok(()) => self.throttle.recorded = Some(view),
             Err(e @ BackfillError::Fenced { .. }) => {
                 tracing::debug!(source = %parts.source_id, error = %e, "backfill throttle state not recorded: a newer reader leads the source");

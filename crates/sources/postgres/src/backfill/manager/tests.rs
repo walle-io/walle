@@ -721,6 +721,8 @@ struct Recording {
     write_fences: Mutex<Vec<(Write, Option<WriterLease>)>>,
     /// Refuse (with a backend error) the next `chunk_done` that gives up a key.
     fail_next_gave_up: std::sync::atomic::AtomicBool,
+    /// `record_throttle` waits for ever (its row is locked).
+    hold_throttle: std::sync::atomic::AtomicBool,
     /// Every `record_throttle`, in order.
     throttles: Mutex<Vec<ThrottleView>>,
 }
@@ -889,6 +891,9 @@ impl BackfillStore for Recording {
     ) -> Result<(), BackfillError> {
         self.throttles.lock().unwrap().push(view.clone());
         self.before(Write::Throttle, fence).await;
+        if self.hold_throttle.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         self.inner.record_throttle(source, view, fence).await
     }
 
@@ -2030,7 +2035,10 @@ async fn a_fenced_chunk_done_ends_every_range() {
     assert_eq!(h.store.done_of(1).len(), 1);
     assert!(h.store.done_of(0).is_empty(), "{:?}", h.store.done());
     let b = h.backfill().await;
-    assert_eq!((b.state, b.error), (BackfillState::Running, None));
+    assert_eq!(
+        (b.state, b.error.as_deref()),
+        (BackfillState::Running, None)
+    );
     assert!(b.ranges.iter().all(|r| r.cursor.is_none()), "{b:?}");
     h.stop().await;
 }
@@ -2077,6 +2085,32 @@ async fn a_fenced_retry_reason_is_not_recorded() {
     let b = h.backfill().await;
     assert_eq!((b.state, b.error), (BackfillState::Pending, None));
     h.stop().await;
+}
+
+/// The first throttle record, written before the scheduler's loop, waits for a lock: a stop does
+/// not wait for it.
+#[tokio::test(start_paused = true)]
+async fn a_stop_does_not_wait_for_the_first_throttle_record() {
+    let h = start_with(
+        config(),
+        10,
+        |_| {},
+        |_| {},
+        None,
+        |s| {
+            s.hold_throttle
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        },
+    )
+    .await;
+    until("the first record", || {
+        !h.store.fences_of(Write::Throttle).is_empty()
+    })
+    .await;
+    assert!(h.store.fences_of(Write::Start).is_empty(), "still waiting");
+    tokio::time::timeout(Duration::from_secs(60), h.stop())
+        .await
+        .expect("the manager stops");
 }
 
 /// The fence of the harness's emitter.

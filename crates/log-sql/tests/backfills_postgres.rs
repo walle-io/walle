@@ -12,7 +12,7 @@ use sqlx::PgPool;
 use walle_core::SourceId;
 use walle_core::backfill::{
     BackfillError, BackfillState, BackfillStore, ChunkDone, KeySource, NewBackfill, RangeSpec,
-    StartPlan,
+    StartPlan, ThrottleMode, ThrottleView,
 };
 use walle_core::log::{LogNamespaces, WriterLease};
 use walle_log_sql::{PgBackfills, PgLog};
@@ -271,6 +271,17 @@ fn chunk_to(key: &str) -> ChunkDone {
     }
 }
 
+/// A throttled source's record, with this limit.
+fn throttled(limit: u32) -> ThrottleView {
+    ThrottleView {
+        state: ThrottleMode::Throttled,
+        reasons: vec!["slot_lag".into()],
+        limit,
+        max: 4,
+        updated_at: 0,
+    }
+}
+
 /// Wait until exactly `n` sessions of the database wait for a lock.
 async fn until_waiting(pool: &PgPool, n: i64) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -303,26 +314,46 @@ async fn a_takeover_while_a_write_waits_for_its_row_fences_it() {
     let url = fresh_db(&pg).await;
     let store = Arc::new(PgBackfills::connect(&url).await.expect("connect"));
     let pool = PgPool::connect(&url).await.unwrap();
-    let mut epoch = 4;
-    for write in ["chunk_done", "start", "record_key", "note_error", "fail"] {
+    let source = SourceId::from("s");
+    let writes = [
+        "chunk_done",
+        "start",
+        "record_key",
+        "note_error",
+        "fail",
+        "record_throttle",
+    ];
+    for (epoch, write) in (4u64..).zip(writes) {
         record_epoch(&url, "backfill:s", epoch).await;
         let b = store.create(spec()).await.unwrap();
         let before = store
             .start(&b.id, None, one_range(), Some(&leader(epoch)))
             .await
             .unwrap();
+        store
+            .record_throttle(&source, &throttled(4), Some(&leader(epoch)))
+            .await
+            .unwrap();
+        let throttle = store.throttle(&source).await.unwrap();
 
+        // Both rows a write may lock first; each write takes one of them.
         let mut holder = pool.begin().await.unwrap();
         sqlx::query("SELECT 1 FROM walle.backfills WHERE id = $1 FOR UPDATE")
             .bind(&b.id)
             .execute(&mut *holder)
             .await
             .unwrap();
+        sqlx::query("SELECT 1 FROM walle.backfill_throttle WHERE source_id = $1 FOR UPDATE")
+            .bind(&source.0)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
         let late = tokio::spawn({
             let (store, id, old) = (store.clone(), b.id.clone(), leader(epoch));
+            let source = source.clone();
             async move {
                 let fence = Some(&old);
-                match write {
+                let written = match write {
                     "chunk_done" => store.chunk_done(&id, 0, chunk_to("5"), fence).await,
                     "start" => store.start(&id, Some(9), one_range(), fence).await,
                     "record_key" => {
@@ -331,8 +362,12 @@ async fn a_takeover_while_a_write_waits_for_its_row_fences_it() {
                             .await
                     }
                     "note_error" => store.note_error(&id, "stale", fence).await,
-                    _ => store.fail(&id, "stale", fence).await,
-                }
+                    "fail" => store.fail(&id, "stale", fence).await,
+                    _ => {
+                        return store.record_throttle(&source, &throttled(0), fence).await;
+                    }
+                };
+                written.map(drop)
             }
         });
         until_waiting(&pool, 1).await;
@@ -350,7 +385,7 @@ async fn a_takeover_while_a_write_waits_for_its_row_fences_it() {
             before,
             "{write} changed nothing"
         );
-        epoch += 1;
+        assert_eq!(store.throttle(&source).await.unwrap(), throttle, "{write}");
     }
 }
 
@@ -399,4 +434,63 @@ async fn a_new_leaders_start_waits_for_progress_that_passed_its_fence() {
     let taken = takeover.await.unwrap().expect("the takeover");
     assert_eq!(taken.ranges[0].cursor, Some(vec![Some("5".to_string())]));
     assert_eq!((taken.rows, taken.chunks), (3, 1));
+}
+
+/// Every fenced write bounds how long its transaction may sit idle: a trigger notes the setting in
+/// force when the write locks its row.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn every_fenced_write_is_bounded_when_its_process_freezes() {
+    let pg = PgContainer::start().await;
+    let url = fresh_db(&pg).await;
+    let store = PgBackfills::connect(&url).await.expect("connect");
+    let pool = PgPool::connect(&url).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE public.seen (timeout text NOT NULL); \
+         CREATE FUNCTION public.note_timeout() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             INSERT INTO public.seen \
+             VALUES (current_setting('idle_in_transaction_session_timeout')); \
+             RETURN NEW; \
+         END $$; \
+         CREATE TRIGGER note_timeout BEFORE UPDATE ON walle.backfills \
+             FOR EACH ROW EXECUTE FUNCTION public.note_timeout(); \
+         CREATE TRIGGER note_timeout BEFORE INSERT ON walle.backfill_throttle \
+             FOR EACH ROW EXECUTE FUNCTION public.note_timeout();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let bounded = async |write: &str| {
+        let seen: Vec<String> = sqlx::query_scalar("DELETE FROM public.seen RETURNING timeout")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(
+            !seen.is_empty() && seen.iter().all(|t| t == "2s"),
+            "{write}: {seen:?}"
+        );
+    };
+
+    let b = store.create(spec()).await.unwrap();
+    let (id, old) = (b.id.as_str(), leader(4));
+    let fence = Some(&old);
+    store.start(id, None, one_range(), fence).await.unwrap();
+    bounded("start").await;
+    store.chunk_done(id, 0, chunk_to("5"), fence).await.unwrap();
+    bounded("chunk_done").await;
+    store
+        .record_key(id, KeySource::PrimaryKey, vec!["id".into()], fence)
+        .await
+        .unwrap();
+    bounded("record_key").await;
+    store.note_error(id, "x", fence).await.unwrap();
+    bounded("note_error").await;
+    store
+        .record_throttle(&SourceId::from("s"), &throttled(2), fence)
+        .await
+        .unwrap();
+    bounded("record_throttle").await;
+    store.fail(id, "x", fence).await.unwrap();
+    bounded("fail").await;
 }
