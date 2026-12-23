@@ -90,6 +90,9 @@ pub struct PipelineEntry {
     pub limits: BacklogLimits,
     /// The compiled transform (the table selection decides what a pipeline reads).
     pub transform: Arc<Transform>,
+    /// The sinks a replay can deliver to besides the pipeline's own (`replay.targets`), each with
+    /// its delivery guarantee. Not part of the description, so not of the config digest.
+    pub replay_targets: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

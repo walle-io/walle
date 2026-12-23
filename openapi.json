@@ -2261,6 +2261,166 @@
         "x-walle-data-read": "none"
       }
     },
+    "/api/v1/pipelines/{pipeline}/replays": {
+      "post": {
+        "tags": [
+          "replays"
+        ],
+        "summary": "Start a replay of a pipeline (operator), or with `dry_run` answer what it would replay.",
+        "operationId": "start_replay",
+        "parameters": [
+          {
+            "name": "pipeline",
+            "in": "path",
+            "description": "The pipeline id from the config",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartReplayRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "With `dry_run`: what a start would replay now; nothing is created or held",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplayPreview"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The replay created, `pending`",
+            "headers": {
+              "x-walle-redacted": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Without data:read: `keys,error.message`, the fields left out"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplayView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid_replay`: not exactly one of a time range and offset ranges, a time that is not RFC 3339 with an offset, a bad range, table, key or rate, or too many of them",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No pipeline has this id, or it has no such replay target",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`replay_range_trimmed`: entries of the selection were trimmed; `partitions` lists them",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`replay_empty`: nothing in the log matches",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Over the caller's mutation rate limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-walle-role": "operator",
+        "x-walle-data-read": "none"
+      }
+    },
     "/api/v1/pipelines/{pipeline}/resume": {
       "post": {
         "tags": [
@@ -2712,6 +2872,353 @@
         "x-walle-data-read": "required"
       }
     },
+    "/api/v1/replays": {
+      "get": {
+        "tags": [
+          "replays"
+        ],
+        "summary": "Replays, newest first, optionally of one pipeline or some states.",
+        "operationId": "list_replays",
+        "parameters": [
+          {
+            "name": "pipeline",
+            "in": "query",
+            "description": "Only this pipeline's replays.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "Only replays in one of these states: `pending`, `running`, `completed`, `cancelled` or\n`failed`.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "style": "form",
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The replays, newest first",
+            "headers": {
+              "x-walle-redacted": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Without data:read: `keys,error.message`, the fields left out"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ReplayView"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter is not valid",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No pipeline has the id in `pipeline`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "optional"
+      }
+    },
+    "/api/v1/replays/{id}": {
+      "get": {
+        "tags": [
+          "replays"
+        ],
+        "summary": "One replay with its progress.",
+        "operationId": "get_replay",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The replay id, `rp-<n>-<random>`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The replay",
+            "headers": {
+              "x-walle-redacted": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Without data:read: `keys,error.message`, the fields left out"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplayView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No replay has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-walle-role": "viewer",
+        "x-walle-data-read": "optional"
+      }
+    },
+    "/api/v1/replays/{id}/cancel": {
+      "post": {
+        "tags": [
+          "replays"
+        ],
+        "summary": "Stop a pending or running replay (operator). Changes already delivered stay delivered. A\nreplay that is cancelled already is answered as it is.",
+        "operationId": "cancel_replay",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The replay id, `rp-<n>-<random>`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The cancelled replay",
+            "headers": {
+              "x-walle-redacted": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Without data:read: `keys,error.message`, the fields left out"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplayView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated: no credentials, or credentials that are not valid",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `Bearer realm=\"walle\"`"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed: the caller lacks the role or permission, or a browser protection refused the request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No replay has this id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The replay already completed or failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Over the caller's mutation rate limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error; the details are logged",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable, or the request took longer than 30 s",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-walle-role": "operator",
+        "x-walle-data-read": "none"
+      }
+    },
     "/api/v1/sources": {
       "get": {
         "tags": [
@@ -3042,7 +3549,7 @@
           },
           "resource": {
             "type": "string",
-            "description": "`global`, `source:<id>`, `pipeline:<id>` or `backfill:<id>`."
+            "description": "`global`, `source:<id>`, `pipeline:<id>`, `backfill:<id>` or `replay:<id>`."
           },
           "request_id": {
             "type": "string"
@@ -5130,6 +5637,23 @@
               "null"
             ],
             "description": "On a `404`: the id that was not found."
+          },
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What kind of refusal it is, where a client has to tell them apart: `invalid_replay`,\n`replay_empty` or `replay_range_trimmed`."
+          },
+          "partitions": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/TrimmedPartition"
+            },
+            "description": "With `replay_range_trimmed`: the partitions whose entries are gone."
           }
         }
       },
@@ -5229,6 +5753,36 @@
           }
         }
       },
+      "ReplayErrorView": {
+        "type": "object",
+        "description": "Why a replay failed.",
+        "properties": {
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What went wrong. When the change at `offset` was refused it can quote row values, and is\nshown only with `data:read`."
+          },
+          "partition": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Where the refused change is; absent when the failure was not one change's.",
+            "minimum": 0
+          },
+          "offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "ReplayGroupView": {
         "type": "object",
         "description": "The replay a consumer group belongs to, and what it alone holds in the log: changes every\npipeline is past and that are older than `log.retention.keep`. Above\n`log.replay.max_backlog` the replay fails.",
@@ -5258,6 +5812,357 @@
             "format": "int64",
             "description": "Payload bytes of those entries.",
             "minimum": 0
+          }
+        }
+      },
+      "ReplayPreview": {
+        "type": "object",
+        "description": "What a start would replay now.",
+        "required": [
+          "ranges",
+          "max_entries"
+        ],
+        "properties": {
+          "ranges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReplayPreviewRange"
+            }
+          },
+          "max_entries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The log entries in the ranges: an upper bound of the deliveries, counted before the\ntable, key and pipeline filters.",
+            "minimum": 0
+          }
+        }
+      },
+      "ReplayPreviewRange": {
+        "type": "object",
+        "description": "One partition's range of a dry run.",
+        "required": [
+          "partition",
+          "from",
+          "to"
+        ],
+        "properties": {
+          "partition": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "from": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "to": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ReplayRangeRequest": {
+        "type": "object",
+        "description": "One partition's offsets to replay, `[from, to)`.",
+        "required": [
+          "partition",
+          "from"
+        ],
+        "properties": {
+          "partition": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "from": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "to": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Absent: the partition's end now.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReplayRangeView": {
+        "type": "object",
+        "description": "One partition's range of a replay, `[from, to)`.",
+        "required": [
+          "partition",
+          "from",
+          "to",
+          "cursor"
+        ],
+        "properties": {
+          "partition": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "from": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "to": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "cursor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The next offset to deliver; `null` when none was recorded.",
+            "minimum": 0
+          }
+        }
+      },
+      "ReplaySelectionView": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "By append time, `since` inclusive and `until` exclusive (RFC 3339, UTC).",
+            "required": [
+              "since",
+              "until",
+              "kind"
+            ],
+            "properties": {
+              "since": {
+                "type": "string"
+              },
+              "until": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "time"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "By the offset ranges given.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "offsets"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "How a replay's ranges were chosen."
+      },
+      "ReplayState": {
+        "type": "string",
+        "description": "Where a replay is in its life.",
+        "enum": [
+          "pending",
+          "running",
+          "completed",
+          "cancelled",
+          "failed"
+        ]
+      },
+      "ReplayView": {
+        "type": "object",
+        "description": "One replay of the log.",
+        "required": [
+          "id",
+          "pipeline",
+          "source",
+          "target",
+          "delivery",
+          "state",
+          "selection",
+          "ranges",
+          "tables",
+          "key_count",
+          "rate",
+          "delivered",
+          "filtered",
+          "skipped",
+          "entries_left",
+          "held_entries",
+          "held_bytes",
+          "error",
+          "warning",
+          "epoch",
+          "created_by",
+          "created_at",
+          "updated_at",
+          "finished_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "`rp-<n>-<random>`."
+          },
+          "pipeline": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "The source whose log it reads."
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The replay target; `null` for the pipeline's own sink."
+          },
+          "delivery": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The delivery guarantee of that sink as this instance is configured; `null` when its\nconfig no longer has the pipeline or the target."
+          },
+          "state": {
+            "$ref": "#/components/schemas/ReplayState"
+          },
+          "selection": {
+            "$ref": "#/components/schemas/ReplaySelectionView"
+          },
+          "ranges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReplayRangeView"
+            }
+          },
+          "tables": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The selected tables, as `schema.table`; empty for every table."
+          },
+          "keys": {
+            "description": "The selected keys, an array of key objects: row data, so only with `data:read`. A string\nthat says so when the stored keys do not decode."
+          },
+          "key_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How many keys are selected (0: every key); `null` when the stored keys do not decode.",
+            "minimum": 0
+          },
+          "rate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Changes per second; `null` for no limit.",
+            "minimum": 0
+          },
+          "delivered": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "filtered": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Changes the selection or the pipeline's current config left out.",
+            "minimum": 0
+          },
+          "skipped": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Changes dropped by a transform failure under `on_transform_error: skip`.",
+            "minimum": 0
+          },
+          "entries_left": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Log entries from the cursors to the ends of the ranges: an upper bound of what is left.",
+            "minimum": 0
+          },
+          "held_entries": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Log entries that only this replay keeps from being trimmed; `null` when not read.",
+            "minimum": 0
+          },
+          "held_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Their payload bytes.",
+            "minimum": 0
+          },
+          "error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReplayErrorView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "warning": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Something to tell the operator about a replay that ended without an error."
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The epoch of the latest runner; 0 before the first.",
+            "minimum": 0
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who started it."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "RFC 3339, UTC."
+          },
+          "updated_at": {
+            "type": "string",
+            "description": "RFC 3339, UTC."
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it completed, was cancelled or failed (RFC 3339, UTC); `null` until then."
           }
         }
       },
@@ -5684,6 +6589,75 @@
         },
         "additionalProperties": false
       },
+      "StartReplayRequest": {
+        "type": "object",
+        "description": "A replay to start: a time range (`since`, `until`) or offset `ranges`, not both.",
+        "properties": {
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Replay what was appended to the log from this time on: RFC 3339 with an offset."
+          },
+          "until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Up to this time, exclusive: RFC 3339 with an offset. Absent: now."
+          },
+          "ranges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReplayRangeRequest"
+            },
+            "description": "Offsets to replay, at most one range per partition.",
+            "maxItems": 1024
+          },
+          "tables": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Only these tables, as `schema.table`; absent or empty is every table the pipeline selects.",
+            "maxItems": 100
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Only the changes with these keys, of the one table in `tables`: each an object of exactly\nits key columns.",
+            "maxItems": 1000
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A `replay.targets` name of the pipeline; absent is its own sink."
+          },
+          "rate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Most changes per second; absent is no limit.",
+            "minimum": 1
+          },
+          "from_log_start": {
+            "type": "boolean",
+            "description": "Where part of the selection was trimmed, replay what is left instead of refusing."
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Only answer what would be replayed, or why not."
+          }
+        },
+        "additionalProperties": false
+      },
       "TablesView": {
         "type": "object",
         "description": "The tables a pipeline selects.",
@@ -5744,6 +6718,43 @@
               "null"
             ],
             "description": "The group key, hex. Only with `data:read`."
+          }
+        }
+      },
+      "TrimmedPartition": {
+        "type": "object",
+        "description": "One partition of a `replay_range_trimmed` refusal.",
+        "required": [
+          "partition",
+          "start"
+        ],
+        "properties": {
+          "partition": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "from": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The first offset asked for; absent for a time range.",
+            "minimum": 0
+          },
+          "start": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Where the log starts now.",
+            "minimum": 0
+          },
+          "oldest_append_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a time range: when the oldest retained batch was appended (RFC 3339, UTC); absent\nwhen nothing is retained."
           }
         }
       },
@@ -5808,6 +6819,10 @@
     {
       "name": "backfills",
       "description": "Table backfills"
+    },
+    {
+      "name": "replays",
+      "description": "Replays of the log"
     },
     {
       "name": "schemas",

@@ -253,6 +253,10 @@ pub fn catalog(config: &Config) -> Result<Catalog, String> {
                 exhausted_skip: pipeline.on_failure.exhausted == ExhaustedConfig::Skip,
                 limits: config.backlog_limits(&pipeline.id),
                 transform: std::sync::Arc::new(transform),
+                replay_targets: pipeline
+                    .replay_targets()
+                    .map(|(name, to)| (name.to_owned(), to.sink.delivery.as_str().to_owned()))
+                    .collect(),
             })
         })
         .collect::<Result<_, String>>()?;
@@ -1154,6 +1158,9 @@ pipelines:
                 backfills: std::sync::Arc::new(walle_testkit::MemoryBackfills::new()),
                 schemas: std::sync::Arc::new(walle_testkit::MemorySchemaRegistry::new()),
                 controls: std::sync::Arc::new(walle_testkit::MemoryControls::new()),
+                replays: std::sync::Arc::new(walle_testkit::MemoryReplays::new(
+                    std::sync::Arc::new(walle_testkit::MemoryLog::new(1)),
+                )),
                 cluster: None,
                 sessions: None,
             },

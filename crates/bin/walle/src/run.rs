@@ -840,6 +840,11 @@ async fn run_on(
             crate::replay_runner::spawn(runner, stop.clone())
         });
 
+    // A replay the API creates or cancels is looked at now, not at the runner's next poll.
+    if let Some((state, _)) = &mut api_state {
+        let waker = replay_waker.clone();
+        state.wake_replays = Arc::new(move || waker.wake());
+    }
     let api_server = api
         .zip(api_state)
         .map(|(bound, state)| serve_api(config, bound, state, stop.clone()));
@@ -969,6 +974,10 @@ async fn api_state(
         retention,
         logs,
         backfills: system.backfills(PoolRole::Api).await?,
+        replays: system
+            .replays(PoolRole::Api)
+            .await
+            .map_err(|e| LogError::Backend(Box::new(e)))?,
         controls: system.controls_store(PoolRole::Api).await?,
         schemas: system.schemas(PoolRole::Api).await?,
         parking: system.parking(PoolRole::Api).await?,

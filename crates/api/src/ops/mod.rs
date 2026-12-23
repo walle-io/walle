@@ -3,4 +3,5 @@
 pub mod backfill;
 pub mod dlq;
 pub mod log;
+pub mod replay;
 pub mod samples;

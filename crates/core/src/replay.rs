@@ -496,6 +496,15 @@ impl Replay {
         }
     }
 
+    /// What an operator should be told about a replay that looks finished but may not have done
+    /// what was asked: the API, the CLI and the UI all show this text. A replay with `keys` that
+    /// completed with nothing delivered and nothing skipped may have keys that match no change.
+    pub fn warning(&self) -> Option<&'static str> {
+        let keyed = self.keys.as_ref().is_ok_and(|keys| !keys.is_empty());
+        let nothing = self.counters.delivered == 0 && self.counters.skipped == 0;
+        (self.state == ReplayState::Completed && keyed && nothing).then_some(NOTHING_MATCHED)
+    }
+
     /// Record the group's committed offsets as the cursors of its ranges. A range with no
     /// committed offset keeps the cursor it has.
     pub fn set_cursors(&mut self, committed: &[(u32, Offset)]) {
@@ -507,7 +516,14 @@ impl Replay {
     }
 }
 
-const FROM_LOG_START_HINT: &str = "pass --from-log-start to replay what is left";
+/// What the text of [`ReplayError::RangeTrimmed`] and [`ReplayError::TimeTrimmed`] ends with: a
+/// caller whose users have no `--from-log-start` flag replaces it.
+pub const FROM_LOG_START_HINT: &str = "pass --from-log-start to replay what is left";
+
+/// [`Replay::warning`] of a replay whose keys selected nothing.
+const NOTHING_MATCHED: &str = "no change was delivered: the keys may not match how the table's \
+     values are logged (a key of an enum, domain or extension type must be spelled as Postgres \
+     prints it)";
 
 /// Unix microseconds as RFC 3339, or as a number outside the years 1970 to 9999.
 struct At(i64);

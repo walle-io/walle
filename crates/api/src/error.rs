@@ -44,6 +44,15 @@ pub enum ApiError {
     TooManyRequests { retry_after: Duration },
     #[error("{0}")]
     Unavailable(String),
+    /// A refusal that a client can tell apart by its `code`.
+    #[error("{detail}")]
+    Coded {
+        status: StatusCode,
+        code: &'static str,
+        detail: String,
+        /// With `replay_range_trimmed`: the partitions whose entries are gone.
+        partitions: Vec<TrimmedPartition>,
+    },
     #[error("internal error")]
     Internal,
 }
@@ -74,6 +83,7 @@ impl ApiError {
             Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Coded { status, .. } => *status,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -85,6 +95,13 @@ impl IntoResponse for ApiError {
         if let Self::NotFound { kind, id } = &self {
             problem.resource_kind = Some((*kind).to_owned());
             problem.id = Some(id.clone());
+        }
+        if let Self::Coded {
+            code, partitions, ..
+        } = &self
+        {
+            problem.code = Some((*code).to_owned());
+            problem.partitions = (!partitions.is_empty()).then(|| partitions.clone());
         }
         let mut response = problem.into_response();
         if let Self::TooManyRequests { retry_after } = self {
@@ -118,6 +135,28 @@ pub struct Problem {
     /// On a `404`: the id that was not found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// What kind of refusal it is, where a client has to tell them apart: `invalid_replay`,
+    /// `replay_empty` or `replay_range_trimmed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// With `replay_range_trimmed`: the partitions whose entries are gone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partitions: Option<Vec<TrimmedPartition>>,
+}
+
+/// One partition of a `replay_range_trimmed` refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct TrimmedPartition {
+    pub partition: u32,
+    /// The first offset asked for; absent for a time range.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<u64>,
+    /// Where the log starts now.
+    pub start: u64,
+    /// For a time range: when the oldest retained batch was appended (RFC 3339, UTC); absent
+    /// when nothing is retained.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oldest_append_at: Option<String>,
 }
 
 impl Problem {
@@ -131,6 +170,8 @@ impl Problem {
             request_id: REQUEST_ID.try_with(Clone::clone).unwrap_or_default(),
             resource_kind: None,
             id: None,
+            code: None,
+            partitions: None,
         }
     }
 }

@@ -1,0 +1,798 @@
+//! Replays of the log: the one operation that validates, resolves, canonicalizes, creates and
+//! audits them, shared by `POST /api/v1/pipelines/{pipeline}/replays` and `walle replay`.
+//!
+//! [`start`] and [`dry_run`] do the work. Who audits them depends on the caller: the API runs
+//! them inside [`crate::context::ApiContext::mutate`] with [`audit_params`]; a command line calls
+//! [`start_audited`], [`dry_run_audited`] and [`cancel_audited`], which record the same action,
+//! resource and parameters. Nothing here connects to a source or a sink: a replay is created
+//! Pending, and a runner picks it up.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+
+use serde_json::{Map, Value as Json, json};
+use walle_core::SourceId;
+use walle_core::audit::{AuditResult, AuditStore, NewAuditEvent};
+use walle_core::instances::InstanceRegistry;
+use walle_core::log::{LogStore, Offset};
+use walle_core::replay::{
+    FROM_LOG_START_HINT, KeyMatcher, Replay, ReplayError, ReplayId, ReplayRange, ReplayRequest,
+    ReplaySpec, ReplayState, ReplayStore, RequestedRange, canonical_keys, check_retained, resolve,
+};
+use walle_core::retention::{Held, LogRetention, held_by_replay};
+use walle_core::schema::{SchemaRegistry, TableSchema};
+
+use crate::authz::{Action, Resource};
+use crate::catalog::{Catalog, PipelineEntry};
+use crate::error::TrimmedPartition;
+use crate::ops::backfill::parse_table;
+use crate::ops::log::replay_holds;
+use crate::routes::audit::rfc3339;
+
+/// The most tables one replay selects.
+pub const MAX_TABLES: usize = 100;
+/// The most keys one replay selects.
+pub const MAX_KEYS: usize = 1000;
+/// The most offset ranges a request gives (a partition takes one).
+pub const MAX_RANGES: usize = 1024;
+
+/// What the operations read and write.
+#[derive(Clone, Copy)]
+pub struct Deps<'a> {
+    pub catalog: &'a Catalog,
+    /// Each source's view of the log (its namespace).
+    pub logs: &'a BTreeMap<SourceId, Arc<dyn LogStore>>,
+    pub replays: &'a dyn ReplayStore,
+    pub schemas: &'a dyn SchemaRegistry,
+    /// For the system DB's clock, which append times are on.
+    pub instances: &'a dyn InstanceRegistry,
+    pub retention: &'a dyn LogRetention,
+}
+
+/// A replay to start, as the API's body and the command line give it. Its `Debug` leaves out the
+/// `keys` (row data).
+#[derive(Clone, Default, PartialEq)]
+pub struct StartRequest {
+    /// RFC 3339 with an offset.
+    pub since: Option<String>,
+    /// RFC 3339 with an offset; exclusive. `None` is now.
+    pub until: Option<String>,
+    pub ranges: Vec<RequestedRange>,
+    /// `schema.table`; empty is every table.
+    pub tables: Vec<String>,
+    /// Key objects of the one table in `tables`; empty is every key.
+    pub keys: Vec<Map<String, Json>>,
+    /// A `replay.targets` name of the pipeline; `None` is its own sink.
+    pub target: Option<String>,
+    /// Changes per second; `None` is no limit.
+    pub rate: Option<u32>,
+    pub from_log_start: bool,
+}
+
+impl fmt::Debug for StartRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StartRequest")
+            .field("since", &self.since)
+            .field("until", &self.until)
+            .field("ranges", &self.ranges)
+            .field("tables", &self.tables)
+            .field("keys", &format_args!("<{} redacted>", self.keys.len()))
+            .field("target", &self.target)
+            .field("rate", &self.rate)
+            .field("from_log_start", &self.from_log_start)
+            .finish()
+    }
+}
+
+/// What a dry run found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preview {
+    /// The ranges a start would hold now.
+    pub ranges: Vec<ReplayRange>,
+    /// The entries in them: an upper bound of the deliveries, counted before the table, key and
+    /// pipeline filters.
+    pub max_entries: u64,
+}
+
+/// Why an operation was refused. Its text never quotes a key.
+#[derive(Debug, thiserror::Error)]
+pub enum OpError {
+    #[error("unknown pipeline {0:?}")]
+    UnknownPipeline(String),
+    #[error("unknown replay target {0:?}")]
+    UnknownTarget(String),
+    #[error("replay {0:?} not found")]
+    NotFound(String),
+    /// The request is not valid (`invalid_replay`).
+    #[error("{0}")]
+    Invalid(String),
+    /// Entries of the selection are gone (`replay_range_trimmed`).
+    #[error("{}", trimmed_text(error, *keep_is_zero, FROM_LOG_START_HINT))]
+    Trimmed {
+        error: ReplayError,
+        /// `log.retention.keep` is 0.
+        keep_is_zero: bool,
+    },
+    /// Nothing to replay (`replay_empty`).
+    #[error("{0}")]
+    Empty(String),
+    #[error("replay already {0}")]
+    Finished(ReplayState),
+    #[error("{0}")]
+    Unavailable(&'static str),
+}
+
+/// `error` with `hint` in place of the core's, and what `keep: 0` means for the operator.
+fn trimmed_text(error: &ReplayError, keep_is_zero: bool, hint: &str) -> String {
+    let text = error.to_string();
+    let text = text.strip_suffix(FROM_LOG_START_HINT).unwrap_or(&text);
+    let keep = match keep_is_zero {
+        true => {
+            "; log.retention.keep is 0, so delivered entries are deleted at once: it must be set \
+             before the changes to replay are delivered"
+        }
+        false => "",
+    };
+    format!("{text}{hint}{keep}")
+}
+
+impl OpError {
+    /// The HTTP status the API answers, which the audit record holds.
+    pub fn status(&self) -> u16 {
+        match self {
+            Self::UnknownPipeline(_) | Self::UnknownTarget(_) | Self::NotFound(_) => 404,
+            Self::Invalid(_) => 400,
+            Self::Trimmed { .. } | Self::Finished(_) => 409,
+            Self::Empty(_) => 422,
+            Self::Unavailable(_) => 503,
+        }
+    }
+
+    /// The text of [`Self::Trimmed`] with `hint` saying how to replay what is left, for a caller
+    /// with no `--from-log-start`; the text of every other error as it is.
+    pub fn message(&self, hint: &str) -> String {
+        match self {
+            Self::Trimmed {
+                error,
+                keep_is_zero,
+            } => trimmed_text(error, *keep_is_zero, hint),
+            other => other.to_string(),
+        }
+    }
+
+    /// The trimmed partitions of [`Self::Trimmed`].
+    pub fn partitions(&self) -> Vec<TrimmedPartition> {
+        let Self::Trimmed { error, .. } = self else {
+            return Vec::new();
+        };
+        match error {
+            ReplayError::RangeTrimmed { partitions } => partitions
+                .iter()
+                .map(|&(partition, from, start)| TrimmedPartition {
+                    partition,
+                    from: Some(from.0),
+                    start: start.0,
+                    oldest_append_at: None,
+                })
+                .collect(),
+            ReplayError::TimeTrimmed { partitions, .. } => partitions
+                .iter()
+                .map(|&(partition, oldest)| TrimmedPartition {
+                    partition,
+                    from: None,
+                    start: oldest.start.0,
+                    oldest_append_at: oldest.append_us.map(rfc3339),
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn unavailable(what: &'static str, error: &dyn fmt::Display) -> OpError {
+    tracing::error!(%error, "{what}");
+    OpError::Unavailable(what)
+}
+
+const STORE: &str = "replay store unavailable";
+const LOG: &str = "log unavailable";
+
+fn refused(deps: Deps<'_>, error: ReplayError) -> OpError {
+    match error {
+        ReplayError::RangeTrimmed { .. } | ReplayError::TimeTrimmed { .. } => OpError::Trimmed {
+            error,
+            keep_is_zero: deps.catalog.log.keep.is_zero(),
+        },
+        ReplayError::Empty { .. } => OpError::Empty(error.to_string()),
+        ReplayError::BadSelection(_)
+        | ReplayError::BadRange { .. }
+        | ReplayError::NoSuchPartition(_)
+        | ReplayError::KeyColumns(_) => OpError::Invalid(error.to_string()),
+        ReplayError::UnknownTarget(target) => OpError::UnknownTarget(target),
+        ReplayError::Finished(state) => OpError::Finished(state),
+        ReplayError::NotFound(id) => OpError::NotFound(id.0),
+        ReplayError::Log(e) => unavailable(LOG, &e),
+        other => unavailable(STORE, &other),
+    }
+}
+
+fn pipeline<'a>(catalog: &'a Catalog, id: &str) -> Result<&'a PipelineEntry, OpError> {
+    catalog
+        .pipelines
+        .iter()
+        .find(|p| p.description.id == id)
+        .ok_or_else(|| OpError::UnknownPipeline(id.to_owned()))
+}
+
+/// What a start would create, checked: the pipeline's source, its spec, and its log.
+struct Plan<'a> {
+    source: SourceId,
+    spec: ReplaySpec,
+    log: &'a dyn LogStore,
+}
+
+/// Every check of a start, in this order: the pipeline, the target, the bounds, the selection,
+/// the tables, the keys, then the ranges.
+async fn plan<'a>(
+    deps: Deps<'a>,
+    pipeline_id: &str,
+    request: &StartRequest,
+) -> Result<Plan<'a>, OpError> {
+    let entry = pipeline(deps.catalog, pipeline_id)?;
+    if let Some(target) = &request.target
+        && !entry.replay_targets.contains_key(target)
+    {
+        return Err(OpError::UnknownTarget(target.clone()));
+    }
+    for (count, max, what) in [
+        (request.ranges.len(), MAX_RANGES, "ranges"),
+        (request.tables.len(), MAX_TABLES, "tables"),
+        (request.keys.len(), MAX_KEYS, "keys"),
+    ] {
+        if count > max {
+            return Err(OpError::Invalid(format!(
+                "a replay takes at most {max} {what}"
+            )));
+        }
+    }
+    if request.rate == Some(0) {
+        return Err(OpError::Invalid("rate must be at least 1".into()));
+    }
+    // Append times are on the system DB's clock, so "now" is too.
+    let now = deps
+        .instances
+        .list()
+        .await
+        .map_err(|e| unavailable("instance registry unavailable", &e))?
+        .now;
+    let selection_request = ReplayRequest {
+        since: request
+            .since
+            .as_deref()
+            .map(|t| time("since", t))
+            .transpose()?,
+        until: request
+            .until
+            .as_deref()
+            .map(|t| time("until", t))
+            .transpose()?,
+        ranges: request.ranges.clone(),
+        from_log_start: request.from_log_start,
+    };
+    let selection = selection_request
+        .selection(now)
+        .map_err(|e| refused(deps, e))?;
+    let source = SourceId(entry.description.source.clone());
+    let schema = check_tables(deps, entry, &source, &request.tables).await?;
+    let keys = match request.keys.is_empty() {
+        true => Vec::new(),
+        false => {
+            // The shape first: one table, and the same columns in every key.
+            KeyMatcher::new(&request.tables, &request.keys).map_err(|e| refused(deps, e))?;
+            let schema = schema.ok_or(OpError::Unavailable("schema registry unavailable"))?;
+            canonical_keys(&schema, &request.keys).map_err(|e| refused(deps, e))?
+        }
+    };
+    let log = deps
+        .logs
+        .get(&source)
+        .ok_or(OpError::Unavailable(LOG))?
+        .as_ref();
+    let ranges = resolve(log, &selection_request, now)
+        .await
+        .map_err(|e| refused(deps, e))?;
+    let spec = ReplaySpec {
+        pipeline: pipeline_id.to_owned(),
+        target: request.target.clone(),
+        selection,
+        ranges,
+        tables: request.tables.clone(),
+        keys,
+        rate: request.rate,
+        from_log_start: request.from_log_start,
+    };
+    spec.validate().map_err(|e| refused(deps, e))?;
+    Ok(Plan { source, spec, log })
+}
+
+/// `text`, the request's `field`, in unix microseconds.
+fn time(field: &str, text: &str) -> Result<i64, OpError> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .map(|at| at.timestamp_micros())
+        .map_err(|_| {
+            OpError::Invalid(format!(
+                "{field}: not an RFC 3339 time with an offset, such as 2026-01-02T03:04:05Z"
+            ))
+        })
+}
+
+/// Each of `tables` is a `schema.table`, given once, that the source has shown a change of and
+/// the pipeline selects: a replay of any other would complete having delivered nothing, which
+/// must not look like a replay that found nothing. Returns the latest schema of the last one.
+async fn check_tables(
+    deps: Deps<'_>,
+    entry: &PipelineEntry,
+    source: &SourceId,
+    tables: &[String],
+) -> Result<Option<TableSchema>, OpError> {
+    if tables.is_empty() {
+        return Ok(None);
+    }
+    let mut parsed = Vec::with_capacity(tables.len());
+    let mut seen = HashSet::new();
+    for table in tables {
+        let name = parse_table(table).map_err(|e| OpError::Invalid(e.to_string()))?;
+        if !seen.insert(name) {
+            return Err(OpError::Invalid(format!(
+                "table {table:?} is given more than once"
+            )));
+        }
+        parsed.push(name);
+    }
+    let history = deps
+        .schemas
+        .history(source)
+        .await
+        .map_err(|e| unavailable("schema registry unavailable", &e))?;
+    let mut latest = None;
+    for (namespace, table) in parsed {
+        latest = history
+            .iter()
+            .filter(|s| s.namespace == namespace && s.table == table)
+            .max_by_key(|s| (&s.last_position, s.version));
+        if latest.is_none() {
+            return Err(OpError::Invalid(format!(
+                "source {} has shown no change of {namespace}.{table} (or its schema history was \
+                 forgotten)",
+                source.0
+            )));
+        }
+        if !entry.transform.selects_table(namespace, table) {
+            return Err(OpError::Invalid(format!(
+                "pipeline {} does not select {namespace}.{table}",
+                entry.description.id
+            )));
+        }
+    }
+    Ok(latest.cloned())
+}
+
+/// Create a replay of `pipeline` as `created_by`, holding its ranges.
+pub async fn start(
+    deps: Deps<'_>,
+    pipeline: &str,
+    request: &StartRequest,
+    created_by: Option<&str>,
+) -> Result<Replay, OpError> {
+    let plan = plan(deps, pipeline, request).await?;
+    deps.replays
+        .create(&plan.source, plan.spec, created_by)
+        .await
+        .map_err(|e| refused(deps, e))
+}
+
+/// What [`start`] would hold now, or the error it would give. Creates and holds nothing.
+pub async fn dry_run(
+    deps: Deps<'_>,
+    pipeline: &str,
+    request: &StartRequest,
+) -> Result<Preview, OpError> {
+    let plan = plan(deps, pipeline, request).await?;
+    check_retained(plan.log, &plan.spec.ranges)
+        .await
+        .map_err(|e| refused(deps, e))?;
+    let ranges = plan.spec.ranges;
+    let max_entries = ranges.iter().map(|r| r.to.0.saturating_sub(r.from.0)).sum();
+    Ok(Preview {
+        ranges,
+        max_entries,
+    })
+}
+
+/// Replay `id`, also one whose stored keys do not decode.
+pub async fn find(replays: &dyn ReplayStore, id: &str) -> Result<Replay, OpError> {
+    let found = match replays.get(&ReplayId(id.to_owned())).await {
+        Ok(found) => found,
+        // `get` refuses undecodable keys; the list has such a replay all the same.
+        Err(ReplayError::Backend(_)) => replays
+            .list(None, &[])
+            .await
+            .map_err(|e| unavailable(STORE, &e))?
+            .into_iter()
+            .find(|r| r.id.0 == id),
+        Err(e) => return Err(unavailable(STORE, &e)),
+    };
+    found.ok_or_else(|| OpError::NotFound(id.to_owned()))
+}
+
+/// Cancel replay `id` and return it. One that is cancelled already is returned as it is; one
+/// that completed or failed is [`OpError::Finished`].
+pub async fn cancel(deps: Deps<'_>, id: &str) -> Result<Replay, OpError> {
+    match deps.replays.cancel(&ReplayId(id.to_owned())).await {
+        Ok(_) | Err(ReplayError::Finished(ReplayState::Cancelled)) => {}
+        Err(e) => return Err(refused(deps, e)),
+    }
+    find(deps.replays, id).await
+}
+
+/// How far a replay is, beyond what its record says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Progress {
+    /// The replay's ranges; a replay that has not ended has its group's committed offsets as
+    /// their cursors.
+    pub ranges: Vec<ReplayRange>,
+    /// The delivery guarantee of its sink by this config; `None` when the config lost it.
+    pub delivery: Option<String>,
+    /// Entries from the cursors to the ends of the ranges.
+    pub entries_left: u64,
+    /// What it alone keeps from being trimmed; `None` when not read.
+    pub held: Option<Held>,
+}
+
+/// [`Progress`] from the record alone: what a caller shows when [`progress`] cannot be read.
+pub fn recorded_progress(catalog: &Catalog, replay: &Replay) -> Progress {
+    let delivery = catalog
+        .pipelines
+        .iter()
+        .find(|p| p.description.id == replay.pipeline)
+        .and_then(|p| match &replay.target {
+            None => Some(p.description.delivery.clone()),
+            Some(target) => p.replay_targets.get(target).cloned(),
+        });
+    Progress {
+        entries_left: entries_left(&replay.ranges),
+        ranges: replay.ranges.clone(),
+        delivery,
+        held: replay.state.is_terminal().then(Held::default),
+    }
+}
+
+fn entries_left(ranges: &[ReplayRange]) -> u64 {
+    let left = |r: &ReplayRange| r.to.0.saturating_sub(r.cursor.unwrap_or(r.from).0);
+    ranges.iter().map(left).sum()
+}
+
+/// The [`Progress`] of each of `replays`, in their order.
+pub async fn progress(deps: Deps<'_>, replays: &[Replay]) -> Result<Vec<Progress>, OpError> {
+    let log_error = |e| unavailable(LOG, &e);
+    let holds = match replays.iter().any(|r| !r.state.is_terminal()) {
+        true => {
+            let usage = deps.retention.usage().await.map_err(log_error)?;
+            replay_holds(deps.retention, &usage, deps.catalog.log.keep)
+                .await
+                .map_err(log_error)?
+        }
+        false => Vec::new(),
+    };
+    let held = held_by_replay(&holds);
+    let mut all = Vec::with_capacity(replays.len());
+    for replay in replays {
+        let mut progress = recorded_progress(deps.catalog, replay);
+        if !replay.state.is_terminal() {
+            let group = replay.group();
+            if let Some(log) = deps.logs.get(&replay.namespace) {
+                for range in &mut progress.ranges {
+                    let committed: Option<Offset> = log
+                        .committed(&group, range.partition)
+                        .await
+                        .map_err(log_error)?;
+                    range.cursor = committed.or(range.cursor);
+                }
+            }
+            progress.entries_left = entries_left(&progress.ranges);
+            progress.held = Some(held.get(group.0.as_str()).copied().unwrap_or_default());
+        }
+        all.push(progress);
+    }
+    Ok(all)
+}
+
+/// The parameters of a start or a dry run as the audit log keeps them: what was asked, with how
+/// many keys and of which table, never a key.
+pub fn audit_params(pipeline: &str, request: &StartRequest, dry_run: bool) -> Json {
+    let mut params = json!({ "pipeline": pipeline });
+    if let Some(since) = &request.since {
+        params["since"] = json!(since);
+    }
+    if let Some(until) = &request.until {
+        params["until"] = json!(until);
+    }
+    if !request.ranges.is_empty() {
+        let range = |r: &RequestedRange| {
+            let mut range = json!({ "partition": r.partition, "from": r.from.0 });
+            if let Some(to) = r.to {
+                range["to"] = json!(to.0);
+            }
+            range
+        };
+        params["ranges"] = request.ranges.iter().map(range).collect();
+    }
+    if !request.tables.is_empty() {
+        params["tables"] = json!(request.tables);
+    }
+    if !request.keys.is_empty() {
+        let table = match request.tables.as_slice() {
+            [table] => Some(table),
+            _ => None,
+        };
+        params["keys"] = json!({ "count": request.keys.len(), "table": table });
+    }
+    if let Some(target) = &request.target {
+        params["target"] = json!(target);
+    }
+    if let Some(rate) = request.rate {
+        params["rate"] = json!(rate);
+    }
+    if request.from_log_start {
+        params["from_log_start"] = json!(true);
+    }
+    if dry_run {
+        params["dry_run"] = json!(true);
+    }
+    params
+}
+
+/// [`start`] as the command-line user `actor`, audited.
+pub async fn start_audited(
+    deps: Deps<'_>,
+    audit: &dyn AuditStore,
+    actor: &str,
+    pipeline: &str,
+    request: &StartRequest,
+) -> Result<Replay, OpError> {
+    let event = cli_event(
+        actor,
+        Action::StartReplay,
+        Resource::Pipeline(pipeline.to_owned()),
+        audit_params(pipeline, request, false),
+    );
+    audited(
+        audit,
+        event,
+        201,
+        start(deps, pipeline, request, Some(actor)),
+    )
+    .await
+}
+
+/// [`dry_run`] as the command-line user `actor`, audited.
+pub async fn dry_run_audited(
+    deps: Deps<'_>,
+    audit: &dyn AuditStore,
+    actor: &str,
+    pipeline: &str,
+    request: &StartRequest,
+) -> Result<Preview, OpError> {
+    let event = cli_event(
+        actor,
+        Action::StartReplay,
+        Resource::Pipeline(pipeline.to_owned()),
+        audit_params(pipeline, request, true),
+    );
+    audited(audit, event, 200, dry_run(deps, pipeline, request)).await
+}
+
+/// [`cancel`] as the command-line user `actor`, audited. A replay that is cancelled already is
+/// returned without a record.
+pub async fn cancel_audited(
+    deps: Deps<'_>,
+    audit: &dyn AuditStore,
+    actor: &str,
+    id: &str,
+) -> Result<Replay, OpError> {
+    match find(deps.replays, id).await {
+        Ok(replay) if replay.state == ReplayState::Cancelled => return Ok(replay),
+        // Anything else is the cancel's to report, on record.
+        _ => {}
+    }
+    let event = cli_event(
+        actor,
+        Action::CancelReplay,
+        Resource::Replay(id.to_owned()),
+        json!({ "id": id }),
+    );
+    audited(audit, event, 200, cancel(deps, id)).await
+}
+
+fn cli_event(actor: &str, action: Action, resource: Resource, params: Json) -> NewAuditEvent {
+    NewAuditEvent {
+        actor: actor.to_owned(),
+        actor_kind: "cli".into(),
+        action: action.as_str().into(),
+        resource: resource.to_string(),
+        request_id: uuid::Uuid::now_v7().to_string(),
+        source_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        params,
+    }
+}
+
+/// `op` between the two writes of its audit record. It is not run when the first fails.
+async fn audited<T>(
+    audit: &dyn AuditStore,
+    event: NewAuditEvent,
+    success: u16,
+    op: impl Future<Output = Result<T, OpError>>,
+) -> Result<T, OpError> {
+    let id = audit
+        .begin(event)
+        .await
+        .map_err(|e| unavailable(crate::audit::UNAVAILABLE, &e))?;
+    let outcome = op.await;
+    let (result, status, detail) = match &outcome {
+        Ok(_) => (AuditResult::Ok, success, None),
+        Err(e) => (AuditResult::Error, e.status(), Some(e.to_string())),
+    };
+    if let Err(error) = audit.finish(id, result, status, detail.as_deref()).await {
+        tracing::error!(%error, audit_id = id, "cannot record the outcome in the audit log");
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use walle_core::audit::AuditFilter;
+    use walle_core::log::{LogNamespaces as _, WriterLease};
+    use walle_testkit::{
+        MemoryAudit, MemoryInstances, MemoryLog, MemoryReplays, MemorySchemaRegistry,
+    };
+    use walle_transform::Transform;
+
+    use super::*;
+    use crate::catalog::{PipelineDescription, SourceDescription, SourceEntry};
+
+    fn catalog() -> Catalog {
+        let source = SourceDescription {
+            id: "main".into(),
+            connection: "postgres://db/app".into(),
+            publication: "walle".into(),
+            slot: "walle".into(),
+            initial_snapshot: false,
+            published_tables: None,
+            namespace: None,
+        };
+        let description = PipelineDescription {
+            id: "orders".into(),
+            source: "main".into(),
+            sink_kind: "webhook".into(),
+            delivery: "at_least_once".into(),
+            tables_include: None,
+            tables_exclude: Vec::new(),
+            ops: Vec::new(),
+            filter: None,
+            route: BTreeMap::new(),
+            columns: Vec::new(),
+            enrich: Vec::new(),
+            functions: Vec::new(),
+            on_failure: String::new(),
+            backlog: String::new(),
+            on_transform_error: "dead".into(),
+            initial_snapshot: false,
+            selected_tables: None,
+        };
+        let pipeline = PipelineEntry {
+            description,
+            exhausted_skip: false,
+            limits: Default::default(),
+            transform: Arc::new(Transform::identity()),
+            replay_targets: BTreeMap::new(),
+        };
+        Catalog::new(
+            vec![SourceEntry {
+                description: source,
+            }],
+            vec![pipeline],
+            b"{}",
+        )
+    }
+
+    /// The command line's start and cancel leave the records the API's do, as `cli`.
+    #[tokio::test]
+    async fn the_command_lines_operations_are_audited() {
+        let log = Arc::new(MemoryLog::new(1));
+        let view = log.open(&"main".into()).await.unwrap();
+        let lease = WriterLease {
+            writer: "reader:main".into(),
+            epoch: 1,
+        };
+        view.append(&lease, 0, vec![walle_testkit::change("main", 1, 1)])
+            .await
+            .unwrap();
+        let (catalog, logs) = (catalog(), BTreeMap::from([("main".into(), view)]));
+        let replays = MemoryReplays::new(log.clone());
+        let (schemas, instances) = (MemorySchemaRegistry::new(), MemoryInstances::new());
+        let deps = Deps {
+            catalog: &catalog,
+            logs: &logs,
+            replays: &replays,
+            schemas: &schemas,
+            instances: &instances,
+            retention: log.as_ref(),
+        };
+        let audit = MemoryAudit::new();
+        let request = StartRequest {
+            since: Some("2000-01-01T00:00:00Z".into()),
+            ..StartRequest::default()
+        };
+
+        let preview = dry_run_audited(deps, &audit, "alice", "orders", &request)
+            .await
+            .unwrap();
+        assert_eq!(preview.max_entries, 1);
+        let replay = start_audited(deps, &audit, "alice", "orders", &request)
+            .await
+            .unwrap();
+        assert_eq!(replay.created_by.as_deref(), Some("alice"));
+        for _ in 0..2 {
+            let cancelled = cancel_audited(deps, &audit, "alice", &replay.id.0)
+                .await
+                .unwrap();
+            assert_eq!(cancelled.state, ReplayState::Cancelled);
+        }
+        let refused = start_audited(deps, &audit, "alice", "ghost", &request).await;
+        assert!(
+            matches!(refused, Err(OpError::UnknownPipeline(_))),
+            "{refused:?}"
+        );
+
+        let filter = AuditFilter {
+            after: None,
+            limit: 10,
+            actor: None,
+            action: None,
+        };
+        let rows = audit.list(filter).await.unwrap();
+        let seen: Vec<_> = rows
+            .iter()
+            .rev()
+            .map(|r| (r.action.as_str(), r.resource.as_str(), r.status))
+            .collect();
+        let resource = format!("replay:{}", replay.id);
+        assert_eq!(
+            seen,
+            [
+                ("replay.start", "pipeline:orders", Some(200)),
+                ("replay.start", "pipeline:orders", Some(201)),
+                ("replay.cancel", resource.as_str(), Some(200)),
+                ("replay.start", "pipeline:ghost", Some(404)),
+            ]
+        );
+        assert!(
+            rows.iter()
+                .all(|r| r.actor == "alice" && r.actor_kind == "cli")
+        );
+    }
+
+    #[test]
+    fn a_requests_debug_leaves_out_the_keys() {
+        let key = Map::from_iter([("id".to_owned(), json!("secret-row-value"))]);
+        let request = StartRequest {
+            tables: vec!["public.orders".into()],
+            keys: vec![key],
+            ..StartRequest::default()
+        };
+        let shown = format!("{request:?} {}", audit_params("orders", &request, false));
+        assert!(!shown.contains("secret-row-value"), "{shown}");
+    }
+}

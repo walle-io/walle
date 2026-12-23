@@ -11,6 +11,7 @@ pub mod instances;
 pub mod log;
 pub mod meta;
 pub mod pipelines;
+pub mod replays;
 pub mod schemas;
 pub mod sources;
 pub mod tail;

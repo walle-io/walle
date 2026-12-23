@@ -22,6 +22,10 @@ pub enum Action {
     ReadBackfillData,
     StartBackfill,
     CancelBackfill,
+    ReadReplays,
+    ReadReplayData,
+    StartReplay,
+    CancelReplay,
     PausePipeline,
     ResumePipeline,
     Tail,
@@ -44,6 +48,10 @@ impl Action {
         Self::ReadBackfillData,
         Self::StartBackfill,
         Self::CancelBackfill,
+        Self::ReadReplays,
+        Self::ReadReplayData,
+        Self::StartReplay,
+        Self::CancelReplay,
         Self::PausePipeline,
         Self::ResumePipeline,
         Self::Tail,
@@ -52,7 +60,8 @@ impl Action {
         Self::ReadAudit,
     ];
 
-    /// The snake_case name, for messages, logs and the audit log.
+    /// The name, for messages, logs and the audit log: snake_case, but `replay.start` and
+    /// `replay.cancel`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ReadMeta => "read_meta",
@@ -67,6 +76,10 @@ impl Action {
             Self::ReadBackfillData => "read_backfill_data",
             Self::StartBackfill => "start_backfill",
             Self::CancelBackfill => "cancel_backfill",
+            Self::ReadReplays => "read_replays",
+            Self::ReadReplayData => "read_replay_data",
+            Self::StartReplay => "replay.start",
+            Self::CancelReplay => "replay.cancel",
             Self::PausePipeline => "pause_pipeline",
             Self::ResumePipeline => "resume_pipeline",
             Self::Tail => "tail",
@@ -90,9 +103,11 @@ pub enum Resource {
     Source(String),
     Pipeline(String),
     Backfill(String),
+    Replay(String),
 }
 
-/// `global`, `source:<id>`, `pipeline:<id>` or `backfill:<id>`, as the audit log records it.
+/// `global`, `source:<id>`, `pipeline:<id>`, `backfill:<id>` or `replay:<id>`, as the audit log
+/// records it.
 impl fmt::Display for Resource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -100,6 +115,7 @@ impl fmt::Display for Resource {
             Self::Source(id) => write!(f, "source:{id}"),
             Self::Pipeline(id) => write!(f, "pipeline:{id}"),
             Self::Backfill(id) => write!(f, "backfill:{id}"),
+            Self::Replay(id) => write!(f, "replay:{id}"),
         }
     }
 }
@@ -108,10 +124,14 @@ impl fmt::Display for Resource {
 pub fn required(action: Action) -> (Role, bool) {
     use Action::*;
     match action {
-        ReadMeta | ReadStatus | ReadSchemas | ReadDlq | ReadBackfills => (Role::Viewer, false),
-        ReadDlqData | ReadBackfillData | Tail | ExportSamples => (Role::Viewer, true),
-        RetryDlq | SkipDlq | DiscardDlq | StartBackfill | CancelBackfill | PausePipeline
-        | ResumePipeline => (Role::Operator, false),
+        ReadMeta | ReadStatus | ReadSchemas | ReadDlq | ReadBackfills | ReadReplays => {
+            (Role::Viewer, false)
+        }
+        ReadDlqData | ReadBackfillData | ReadReplayData | Tail | ExportSamples => {
+            (Role::Viewer, true)
+        }
+        RetryDlq | SkipDlq | DiscardDlq | StartBackfill | CancelBackfill | StartReplay
+        | CancelReplay | PausePipeline | ResumePipeline => (Role::Operator, false),
         DryRunPipeline => (Role::Operator, true),
         ReadAudit => (Role::Admin, false),
     }
@@ -123,6 +143,7 @@ pub fn data_variant(action: Action) -> Option<Action> {
     match action {
         Action::ReadDlq => Some(Action::ReadDlqData),
         Action::ReadBackfills => Some(Action::ReadBackfillData),
+        Action::ReadReplays => Some(Action::ReadReplayData),
         _ => None,
     }
 }
@@ -239,6 +260,14 @@ pub const ROUTES: &[(&str, &str, Action)] = &[
         "/api/v1/backfills/{id}/cancel",
         Action::CancelBackfill,
     ),
+    ("GET", "/api/v1/replays", Action::ReadReplays),
+    ("GET", "/api/v1/replays/{id}", Action::ReadReplays),
+    (
+        "POST",
+        "/api/v1/pipelines/{pipeline}/replays",
+        Action::StartReplay,
+    ),
+    ("POST", "/api/v1/replays/{id}/cancel", Action::CancelReplay),
     (
         "GET",
         "/api/v1/sources/{source}/schemas",
@@ -278,6 +307,10 @@ mod tests {
         (Action::ReadBackfillData, Role::Viewer, true),
         (Action::StartBackfill, Role::Operator, false),
         (Action::CancelBackfill, Role::Operator, false),
+        (Action::ReadReplays, Role::Viewer, false),
+        (Action::ReadReplayData, Role::Viewer, true),
+        (Action::StartReplay, Role::Operator, false),
+        (Action::CancelReplay, Role::Operator, false),
         (Action::PausePipeline, Role::Operator, false),
         (Action::ResumePipeline, Role::Operator, false),
         (Action::Tail, Role::Viewer, true),
@@ -350,6 +383,10 @@ mod tests {
         assert_eq!(
             Resource::Backfill("bf-42".into()).to_string(),
             "backfill:bf-42"
+        );
+        assert_eq!(
+            Resource::Replay("rp-1-a".into()).to_string(),
+            "replay:rp-1-a"
         );
     }
 

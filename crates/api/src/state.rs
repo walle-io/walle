@@ -13,6 +13,7 @@ use walle_core::control::ControlStore;
 use walle_core::instances::InstanceRegistry;
 use walle_core::log::LogStore;
 use walle_core::parking::ParkingStore;
+use walle_core::replay::ReplayStore;
 use walle_core::retention::LogRetention;
 use walle_core::schema::SchemaRegistry;
 use walle_telemetry::DevloopMetrics;
@@ -78,6 +79,16 @@ pub struct ApiState {
     pub backfills: Arc<dyn BackfillStore>,
     /// The table schema history, read only.
     pub schemas: Arc<dyn SchemaRegistry>,
+    /// Replays of the log, which the API lists, starts and cancels.
+    pub replays: Arc<dyn ReplayStore>,
+    /// The log's usage, read for what replays hold.
+    pub retention: Arc<dyn LogRetention>,
+    /// Tells this process's replay runner to look at the replays now, not at its next poll. Does
+    /// nothing until the binary sets it.
+    pub wake_replays: Arc<dyn Fn() + Send + Sync>,
+    /// Taken by a replay's cancellation from before it reads the replay until it has ended it, so
+    /// two at once in this process leave one audit record.
+    pub replay_cancels: Arc<tokio::sync::Mutex<()>>,
     /// Every pipeline's pause state (D19), which the API sets.
     pub controls: Arc<dyn ControlStore>,
     /// The status of the sources and pipelines, from the stores above. Its rate sampler is
@@ -112,6 +123,7 @@ pub struct Stores {
     pub parking: Arc<dyn ParkingStore>,
     pub backfills: Arc<dyn BackfillStore>,
     pub schemas: Arc<dyn SchemaRegistry>,
+    pub replays: Arc<dyn ReplayStore>,
     pub controls: Arc<dyn ControlStore>,
     /// The member and lease tables, read only; `Some` exactly when `cluster.mode` is
     /// `distributed` (D11).
@@ -261,6 +273,10 @@ impl ApiState {
             parking: stores.parking,
             backfills: stores.backfills,
             schemas: stores.schemas,
+            replays: stores.replays,
+            retention: stores.retention,
+            wake_replays: Arc::new(|| {}),
+            replay_cancels: Arc::default(),
             controls: stores.controls,
             status,
             limits: Arc::new(Limits::new(&config.rate_limit)?),
@@ -336,6 +352,7 @@ impl Stores {
         Self {
             audit: Arc::new(walle_testkit::MemoryAudit::new()),
             instances: Arc::new(walle_testkit::MemoryInstances::new()),
+            replays: Arc::new(walle_testkit::MemoryReplays::new(log.clone())),
             retention: log.clone(),
             logs: Self::log_of("main", log),
             parking: Arc::new(walle_testkit::MemoryParking::new()),

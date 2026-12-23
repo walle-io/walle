@@ -82,6 +82,7 @@ fn pipeline(id: &str, source: &str, transform: Transform) -> PipelineEntry {
             selected_tables: None,
         },
         exhausted_skip: false,
+        replay_targets: Default::default(),
         limits: walle_core::retention::BacklogLimits::default(),
         transform: Arc::new(transform),
     }

@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
+use walle_core::replay::ReplayState;
 use walle_core::retention::{BacklogDiscard, BacklogLimits};
 
 /// Who manages a resource. Sources and pipelines come from the YAML config, so the API only
@@ -757,4 +758,131 @@ mod tests {
         assert!(text.contains("has no limit"), "{text}");
         assert!(!text.contains("discard:"), "{text}");
     }
+}
+
+/// Where a replay is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = ReplayState)]
+pub enum ReplayStateDto {
+    /// Waiting for a runner.
+    Pending,
+    /// A runner is delivering it.
+    Running,
+    /// Every selected change was delivered, filtered or skipped.
+    Completed,
+    /// Stopped by an operator; changes already delivered stay delivered.
+    Cancelled,
+    /// Stopped by an error, in `error`.
+    Failed,
+}
+
+impl From<ReplayState> for ReplayStateDto {
+    fn from(state: ReplayState) -> Self {
+        match state {
+            ReplayState::Pending => Self::Pending,
+            ReplayState::Running => Self::Running,
+            ReplayState::Completed => Self::Completed,
+            ReplayState::Cancelled => Self::Cancelled,
+            ReplayState::Failed => Self::Failed,
+        }
+    }
+}
+
+/// How a replay's ranges were chosen.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReplaySelectionView {
+    /// By append time, `since` inclusive and `until` exclusive (RFC 3339, UTC).
+    Time { since: String, until: String },
+    /// By the offset ranges given.
+    Offsets,
+}
+
+/// One partition's range of a replay, `[from, to)`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplayRangeView {
+    pub partition: u32,
+    pub from: u64,
+    pub to: u64,
+    /// The next offset to deliver; `null` when none was recorded.
+    #[schema(required = true)]
+    pub cursor: Option<u64>,
+}
+
+/// Why a replay failed.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplayErrorView {
+    /// What went wrong. When the change at `offset` was refused it can quote row values, and is
+    /// shown only with `data:read`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Where the refused change is; absent when the failure was not one change's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partition: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+}
+
+/// One replay of the log.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplayView {
+    /// `rp-<n>-<random>`.
+    pub id: String,
+    pub pipeline: String,
+    /// The source whose log it reads.
+    pub source: String,
+    /// The replay target; `null` for the pipeline's own sink.
+    #[schema(required = true)]
+    pub target: Option<String>,
+    /// The delivery guarantee of that sink as this instance is configured; `null` when its
+    /// config no longer has the pipeline or the target.
+    #[schema(required = true)]
+    pub delivery: Option<String>,
+    pub state: ReplayStateDto,
+    pub selection: ReplaySelectionView,
+    pub ranges: Vec<ReplayRangeView>,
+    /// The selected tables, as `schema.table`; empty for every table.
+    pub tables: Vec<String>,
+    /// The selected keys, an array of key objects: row data, so only with `data:read`. A string
+    /// that says so when the stored keys do not decode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = serde_json::Value)]
+    pub keys: Option<serde_json::Value>,
+    /// How many keys are selected (0: every key); `null` when the stored keys do not decode.
+    #[schema(required = true)]
+    pub key_count: Option<u64>,
+    /// Changes per second; `null` for no limit.
+    #[schema(required = true)]
+    pub rate: Option<u32>,
+    pub delivered: u64,
+    /// Changes the selection or the pipeline's current config left out.
+    pub filtered: u64,
+    /// Changes dropped by a transform failure under `on_transform_error: skip`.
+    pub skipped: u64,
+    /// Log entries from the cursors to the ends of the ranges: an upper bound of what is left.
+    pub entries_left: u64,
+    /// Log entries that only this replay keeps from being trimmed; `null` when not read.
+    #[schema(required = true)]
+    pub held_entries: Option<u64>,
+    /// Their payload bytes.
+    #[schema(required = true)]
+    pub held_bytes: Option<u64>,
+    #[schema(required = true)]
+    pub error: Option<ReplayErrorView>,
+    /// Something to tell the operator about a replay that ended without an error.
+    #[schema(required = true)]
+    pub warning: Option<String>,
+    /// The epoch of the latest runner; 0 before the first.
+    pub epoch: u64,
+    /// Who started it.
+    #[schema(required = true)]
+    pub created_by: Option<String>,
+    /// RFC 3339, UTC.
+    pub created_at: String,
+    /// RFC 3339, UTC.
+    pub updated_at: String,
+    /// When it completed, was cancelled or failed (RFC 3339, UTC); `null` until then.
+    #[schema(required = true)]
+    pub finished_at: Option<String>,
 }

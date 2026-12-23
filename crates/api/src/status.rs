@@ -859,6 +859,7 @@ mod tests {
                 selected_tables: None,
             },
             exhausted_skip: false,
+            replay_targets: Default::default(),
             limits: walle_core::retention::BacklogLimits::default(),
             transform: Arc::new(walle_transform::Transform::identity()),
         };
@@ -984,6 +985,7 @@ mod tests {
                 ..base.pipelines[0].description.clone()
             },
             exhausted_skip: false,
+            replay_targets: Default::default(),
             limits: BacklogLimits::default(),
             transform: Arc::clone(&base.pipelines[0].transform),
         };
