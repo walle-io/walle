@@ -299,14 +299,19 @@ async fn the_lease_of_a_dead_runner_is_cleared_once_its_replay_ended() {
     tokio::time::sleep(2 * ttl).await;
     replays.clear_ended_leases().await.unwrap();
     assert_eq!(left().await, 1, "it may be taken over");
-    h.try_acquire(&member, &name, ttl).await.unwrap().unwrap();
+    // A lease that outlasts a slow host: it is ended below, not waited for.
+    let long = 600 * ttl;
+    h.try_acquire(&member, &name, long).await.unwrap().unwrap();
     sqlx::query("UPDATE walle.replays SET state = 'cancelled'")
         .execute(&h.pool)
         .await
         .unwrap();
     replays.clear_ended_leases().await.unwrap();
     assert_eq!(left().await, 1, "it is still held");
-    tokio::time::sleep(2 * ttl).await;
+    sqlx::query("UPDATE walle.leases SET expires_at = clock_timestamp() - interval '1 second'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
     replays.clear_ended_leases().await.unwrap();
     assert_eq!(left().await, 0);
 }

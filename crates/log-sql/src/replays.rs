@@ -98,10 +98,14 @@ const LIST_OPEN: &str = concat!(
 /// lease row, and there is a new one for each replay. Nothing is lost with a row: an ended replay
 /// never runs again, and its epochs are in its record. A row somebody has locked is left for the
 /// next time.
+///
+/// The join is on the id taken out of the lease's name (after `replay:`), so it reads only the
+/// replays that have a lease, by their unique index, and not every ended one.
 pub(crate) const CLEAR_ENDED_LEASES: &str = "DELETE FROM walle.leases WHERE name IN ( \
          SELECT l.name FROM walle.leases AS l \
-         JOIN walle.replays AS r ON l.name = 'replay:' || r.id \
-         WHERE r.state NOT IN ('pending', 'running') \
+         JOIN walle.replays AS r ON r.id = substring(l.name FROM 8) \
+         WHERE l.name LIKE 'replay:%' \
+           AND r.state NOT IN ('pending', 'running') \
            AND (l.holder IS NULL OR l.expires_at < clock_timestamp()) \
          FOR UPDATE OF l SKIP LOCKED)";
 
