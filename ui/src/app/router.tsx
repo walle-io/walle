@@ -12,6 +12,8 @@ import { ME_KEY } from "../auth/me";
 import type { BackfillStateFilter } from "../pages/backfills/states";
 import { BACKFILL_STATES } from "../pages/backfills/states";
 import { OverviewPage } from "../pages/overview/overview-page";
+import type { ReplayState } from "../pages/replays/queries";
+import { REPLAY_STATES } from "../pages/replays/queries";
 import { ErrorView } from "./error-view";
 import { Layout } from "./layout";
 import { NotFound } from "./not-found";
@@ -74,6 +76,29 @@ export function parseBackfillsSearch(
     (BACKFILL_STATES as readonly string[]).includes(state)
   ) {
     out.state = state as BackfillStateFilter;
+  }
+  return out;
+}
+
+export interface ReplaysSearch {
+  pipeline?: string;
+  state?: ReplayState;
+}
+
+/** `?pipeline=` and `?state=` of the replays page; unknown or empty values are dropped. */
+export function parseReplaysSearch(
+  search: Record<string, unknown>
+): ReplaysSearch {
+  const { pipeline, state } = search;
+  const out: ReplaysSearch = {};
+  if (typeof pipeline === "string" && pipeline !== "") {
+    out.pipeline = pipeline;
+  }
+  if (
+    typeof state === "string" &&
+    (REPLAY_STATES as readonly string[]).includes(state)
+  ) {
+    out.state = state as ReplayState;
   }
   return out;
 }
@@ -143,6 +168,17 @@ const backfillsRoute = createRoute({
   validateSearch: parseBackfillsSearch,
 }).lazy(() => import("./routes/backfills.lazy").then((m) => m.Route));
 
+const replaysRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/replays",
+  validateSearch: parseReplaysSearch,
+}).lazy(() => import("./routes/replays.lazy").then((m) => m.Route));
+
+const replayRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/replays/$replay",
+}).lazy(() => import("./routes/replay.lazy").then((m) => m.Route));
+
 const schemasRoute = createRoute({
   getParentRoute: () => appRoute,
   path: "/sources/$source/schemas",
@@ -165,6 +201,8 @@ export const routeTree = rootRoute.addChildren([
     overviewRoute,
     pipelineRoute,
     backfillsRoute,
+    replaysRoute,
+    replayRoute,
     schemasRoute,
   ]),
   signInRoute,

@@ -1,8 +1,9 @@
 import type { Client, Middleware } from "openapi-fetch";
 import createClient from "openapi-fetch";
-import type { paths } from "./schema.gen";
+import type { components, paths } from "./schema.gen";
 
 export type Paths = paths;
+export type TrimmedPartition = components["schemas"]["TrimmedPartition"];
 
 /** An RFC 9457 problem answered by the walle API (or a bare HTTP failure). */
 export class ApiProblem extends Error {
@@ -10,6 +11,10 @@ export class ApiProblem extends Error {
   title: string;
   detail?: string;
   requestId?: string;
+  /** What kind of refusal it is, where a client has to tell them apart. */
+  code?: string;
+  /** With `replay_range_trimmed`: the partitions whose entries are gone. */
+  partitions?: TrimmedPartition[];
   /** The `Retry-After` header of the answer, when present. */
   retryAfter?: string;
 
@@ -18,6 +23,8 @@ export class ApiProblem extends Error {
     title: string;
     detail?: string;
     requestId?: string;
+    code?: string;
+    partitions?: TrimmedPartition[];
   }) {
     super(init.detail ? `${init.title}: ${init.detail}` : init.title);
     this.name = "ApiProblem";
@@ -25,6 +32,8 @@ export class ApiProblem extends Error {
     this.title = init.title;
     this.detail = init.detail;
     this.requestId = init.requestId;
+    this.code = init.code;
+    this.partitions = init.partitions;
   }
 }
 
@@ -102,6 +111,10 @@ export function problemFrom(error: unknown, response: Response): ApiProblem {
     title: text(body.title) ?? (response.statusText || "Request failed"),
     detail: text(body.detail),
     requestId: text(body.request_id),
+    code: text(body.code),
+    partitions: Array.isArray(body.partitions)
+      ? (body.partitions as TrimmedPartition[])
+      : undefined,
   });
 }
 

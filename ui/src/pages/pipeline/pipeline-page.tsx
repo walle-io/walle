@@ -24,6 +24,7 @@ import { LagTable } from "./lag-table";
 import { PauseControl } from "./pause-control";
 import { PauseObserved } from "./pause-observed";
 import { PipelineConfig } from "./pipeline-config";
+import { ReplaysPanel } from "./replays-panel";
 import { TailTab } from "./tail/tail-tab";
 import { TryTab } from "./try/try-tab";
 import { WorkersTable } from "./workers-table";
@@ -107,6 +108,9 @@ export function PipelinePage({
               <LagTable lag={p.lag} paused={p.state === "paused"} />
               <BacklogPanel backlog={p.backlog} />
             </div>
+          </div>
+          <div className="mt-4">
+            <ReplaysPanel pipeline={p.id} />
           </div>
           <div className="mt-4">
             <DiscardsTable pipeline={p.id} />
