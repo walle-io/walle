@@ -252,10 +252,15 @@ impl ReplayStore for MemoryReplays {
     }
 
     async fn cancel(&self, id: &ReplayId) -> Result<Replay, ReplayError> {
-        self.end(id, ReplayState::Cancelled, None, |replay, _| {
-            replay.check_open(None)
-        })
-        .await
+        let ended = self
+            .end(id, ReplayState::Cancelled, None, |replay, _| {
+                replay.check_open(None)
+            })
+            .await?;
+        if self.faults.fail_reads_after_cancel.load(Ordering::SeqCst) {
+            self.faults.broken.store(true, Ordering::SeqCst);
+        }
+        Ok(ended)
     }
 
     /// Holds the replays' lock, as `create` does while it adds a replay and its rows.
