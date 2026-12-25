@@ -204,7 +204,7 @@ async fn replay_commands_run_as_a_process() {
     let mut stray = with(&["--table", "public.orders", "--key", "{\"id\":"]);
     let tail = format!("{KEY}}}");
     stray.push(&tail);
-    let err = failed(stack.walle(&stray, ""), 1);
+    let err = failed(stack.walle(&stray, ""), 2);
     assert!(err.contains("--key"), "{err}");
 
     let mut args = with(&["--table", "public.orders", "--keys-file", "-", "--yes"]);

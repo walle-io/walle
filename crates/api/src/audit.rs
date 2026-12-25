@@ -311,7 +311,7 @@ impl ApiContext {
                     Err(error) => (
                         AuditResult::Error,
                         error.status().as_u16(),
-                        Some(error.audit_detail()),
+                        Some(error.audit_detail(action)),
                     ),
                 };
                 let detail = detail.as_deref();

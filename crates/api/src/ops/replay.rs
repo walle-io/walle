@@ -114,8 +114,8 @@ pub enum Field {
     Rate,
 }
 
-/// What stands in an audit record for a table or a target that is none: it may be row data typed
-/// into the wrong field.
+/// What stands in an audit record for a value that is not what its field takes, such as a table,
+/// a time or an id: it may be row data typed into the wrong field.
 const INVALID: &str = "<invalid>";
 
 /// Why an operation was refused. Its text never quotes a key.
@@ -196,9 +196,12 @@ impl OpError {
         }
     }
 
-    /// The text the audit record keeps: an unknown target is not quoted.
+    /// The text the audit record keeps: it quotes no unknown pipeline or target, and no id
+    /// that is no replay id.
     fn audit_detail(&self) -> String {
         match self {
+            Self::UnknownPipeline(_) => "unknown pipeline".to_owned(),
+            Self::NotFound(id) if !is_replay_id(id) => "replay not found".to_owned(),
             Self::UnknownTarget(_) => "unknown replay target".to_owned(),
             other => other.to_string(),
         }
@@ -239,6 +242,9 @@ fn unavailable(what: &'static str, error: &dyn fmt::Display) -> OpError {
 }
 
 const STORE: &str = "replay store unavailable";
+/// A failed cancel: the store may have committed it and lost the answer.
+pub const CANCEL_UNKNOWN: &str = "replay store unavailable: whether the replay was cancelled is \
+     unknown; cancelling it again is safe";
 const LOG: &str = "log unavailable";
 /// A failed create: the store may have committed it and lost the answer, so the outcome of the
 /// start is unknown.
@@ -471,8 +477,9 @@ async fn check_tables(
     Ok(latest.cloned())
 }
 
-/// Whether `table` reads as `schema.table`, so that it may be quoted and recorded. A key typed in
-/// its place has braces, whatever dots it holds.
+/// Whether `table` reads as `schema.table`, so that it may be quoted and recorded. A key object
+/// typed in its place has braces, whatever dots it holds, and is refused here. This does not catch
+/// everything: a bare value with one dot, such as `jane.doe`, reads as a table name.
 fn recordable(table: &str) -> bool {
     parse_table(table).is_ok() && !table.contains(['{', '}'])
 }
@@ -554,7 +561,10 @@ pub async fn cancel(deps: Deps<'_>, id: &str) -> Result<Cancelled, OpError> {
         Err(ReplayError::Finished(ReplayState::Cancelled)) => {
             find(deps.replays, id).await.map(Cancelled::Already)
         }
-        Err(e) => Err(refused(deps, e)),
+        Err(e) => Err(match refused(deps, e) {
+            OpError::Unavailable(_) => OpError::Unavailable(CANCEL_UNKNOWN),
+            refusal => refusal,
+        }),
     }
 }
 
@@ -656,10 +666,56 @@ pub async fn progress(
     Ok(all)
 }
 
+/// Whether `id` has the form of a replay id, `rp-<n>-<random>`: only then may it be quoted and
+/// recorded.
+pub fn is_replay_id(id: &str) -> bool {
+    let number = |text: &str| !text.is_empty() && text.len() <= 20;
+    id.strip_prefix("rp-")
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(seq, random)| {
+            number(seq)
+                && seq.bytes().all(|b| b.is_ascii_digit())
+                && (1..=8).contains(&random.len())
+                && random.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
+/// The most characters of an unknown pipeline id, or of an id that is no replay id, that a
+/// record's resource keeps.
+const MAX_UNKNOWN_NAME: usize = 32;
+
+/// `asked`, which names nothing walle has, as a record's resource holds it. It has to hold it:
+/// the resource is what says what a refused or denied call went at, and the parameters and the
+/// detail do not quote it. Bounded, as it is whatever the caller sent.
+fn asked_for(asked: &str) -> String {
+    asked.chars().take(MAX_UNKNOWN_NAME).collect()
+}
+
+/// The resource a start of `pipeline_id` is recorded on.
+pub fn audit_pipeline(catalog: &Catalog, pipeline_id: &str) -> Resource {
+    Resource::Pipeline(match pipeline(catalog, pipeline_id) {
+        Ok(_) => pipeline_id.to_owned(),
+        Err(_) => asked_for(pipeline_id),
+    })
+}
+
+/// The resource a cancel of replay `id` is recorded on.
+pub fn audit_replay(id: &str) -> Resource {
+    Resource::Replay(match is_replay_id(id) {
+        true => id.to_owned(),
+        false => asked_for(id),
+    })
+}
+
+/// The parameters of a cancel as the audit log keeps them.
+pub fn cancel_params(id: &str) -> Json {
+    json!({ "id": if is_replay_id(id) { id } else { INVALID } })
+}
+
 /// The parameters of a start or a dry run as the audit log keeps them: what was asked, with how
 /// many keys and of which table, never a key. A list over its limit is kept as its count. A table
-/// that does not read as `schema.table`, and a target the config does not have, are kept as
-/// `<invalid>`.
+/// that does not read as `schema.table`, a pipeline or target the config does not have, and a
+/// time that is not RFC 3339 are kept as `<invalid>`.
 pub fn audit_params(
     catalog: &Catalog,
     pipeline_id: &str,
@@ -670,12 +726,17 @@ pub fn audit_params(
         true => table.clone(),
         false => INVALID.to_owned(),
     };
-    let mut params = json!({ "pipeline": pipeline_id });
+    let time = |text: &String| match chrono::DateTime::parse_from_rfc3339(text) {
+        Ok(_) => text.clone(),
+        Err(_) => INVALID.to_owned(),
+    };
+    let known = pipeline(catalog, pipeline_id).is_ok();
+    let mut params = json!({ "pipeline": if known { pipeline_id } else { INVALID } });
     if let Some(since) = &request.since {
-        params["since"] = json!(since);
+        params["since"] = json!(time(since));
     }
     if let Some(until) = &request.until {
-        params["until"] = json!(until);
+        params["until"] = json!(time(until));
     }
     if !request.ranges.is_empty() {
         let range = |r: &RequestedRange| {
@@ -731,7 +792,7 @@ pub async fn start_audited(
     let event = cli_event(
         actor,
         Action::StartReplay,
-        Resource::Pipeline(pipeline.to_owned()),
+        audit_pipeline(deps.catalog, pipeline),
         audit_params(deps.catalog, pipeline, request, false),
     );
     audited(
@@ -754,7 +815,7 @@ pub async fn dry_run_audited(
     let event = cli_event(
         actor,
         Action::StartReplay,
-        Resource::Pipeline(pipeline.to_owned()),
+        audit_pipeline(deps.catalog, pipeline),
         audit_params(deps.catalog, pipeline, request, true),
     );
     audited(audit, event, 200, dry_run(deps, pipeline, request)).await
@@ -779,8 +840,8 @@ pub async fn cancel_audited(
     let event = cli_event(
         actor,
         Action::CancelReplay,
-        Resource::Replay(id.to_owned()),
-        json!({ "id": id }),
+        audit_replay(id),
+        cancel_params(id),
     );
     let mut lost = None;
     let op = async {

@@ -3,6 +3,8 @@
 //! Every error response carries the request's id (`request_id`, the `x-request-id` header).
 //! Bodies never hold an internal error chain: those can contain URLs and are logged instead.
 
+use crate::authz::Action;
+use crate::ops::replay::is_replay_id;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -73,14 +75,18 @@ pub(crate) fn with_request_id_for_tests<F: Future>(
 }
 
 impl ApiError {
-    /// The text the audit record keeps: an unknown replay target is not quoted, as it can be row
-    /// data typed into the wrong field.
-    pub(crate) fn audit_detail(&self) -> String {
+    /// The text the audit record of `action` keeps: a replay's refusals quote no unknown
+    /// pipeline or target and no id that is no replay id, as each can be row data typed into the
+    /// wrong field.
+    pub(crate) fn audit_detail(&self, action: Action) -> String {
+        let replay = matches!(action, Action::StartReplay | Action::CancelReplay);
         match self {
-            Self::NotFound {
-                kind: "replay target",
-                ..
-            } => "unknown replay target".to_owned(),
+            Self::NotFound { kind, id } if replay => match *kind {
+                "pipeline" => "unknown pipeline".to_owned(),
+                "replay target" => "unknown replay target".to_owned(),
+                "replay" if !is_replay_id(id) => "replay not found".to_owned(),
+                _ => self.to_string(),
+            },
             other => other.to_string(),
         }
     }

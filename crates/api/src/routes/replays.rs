@@ -284,7 +284,7 @@ pub async fn start(
     let dry_run = body.dry_run;
     let request = StartRequest::from(body);
     let params = ops::audit_params(&context.state.catalog, &pipeline, &request, dry_run);
-    let resource = Resource::Pipeline(pipeline.clone());
+    let resource = ops::audit_pipeline(&context.state.catalog, &pipeline);
     let data = data_access(&context, Action::ReadReplayData, resource.clone());
     let state = context.state.clone();
     if dry_run {
@@ -455,7 +455,7 @@ pub async fn get(context: ApiContext, Path(id): Path<String>) -> Result<Response
     ),
 )]
 pub async fn cancel(context: ApiContext, Path(id): Path<String>) -> Result<Response, ApiError> {
-    let resource = Resource::Replay(id.clone());
+    let resource = ops::audit_replay(&id);
     let data = data_access(&context, Action::ReadReplayData, resource.clone());
     let state = context.state.clone();
     // One that is cancelled already changes nothing, so it leaves no record. A caller who may
@@ -470,7 +470,7 @@ pub async fn cancel(context: ApiContext, Path(id): Path<String>) -> Result<Respo
         let view = changed(&state, replay, data).await;
         return Ok(respond(StatusCode::OK, view, data, REDACTED));
     }
-    let params = serde_json::json!({ "id": id });
+    let params = ops::cancel_params(&id);
     // Filled when another call cancelled it at the same moment: this one's record says that it
     // did not, and the caller is answered the replay all the same.
     let lost = Arc::new(OnceLock::new());

@@ -29,6 +29,8 @@ pub struct MemoryReplays {
 struct Faults {
     /// `create` stores the replay and then fails.
     lose_create: AtomicBool,
+    /// `cancel` ends the replay and then fails.
+    lose_cancel: AtomicBool,
     /// A `cancel` that ends a replay makes every later read fail.
     fail_reads_after_cancel: AtomicBool,
     broken: AtomicBool,
@@ -73,6 +75,12 @@ impl MemoryReplays {
     /// to a commit is lost.
     pub fn test_lose_create_answers(&self) {
         self.faults.lose_create.store(true, Ordering::SeqCst);
+    }
+
+    /// Test hook: from now on `cancel` ends the replay and answers an error, as when the answer
+    /// to a commit is lost.
+    pub fn test_lose_cancel_answers(&self) {
+        self.faults.lose_cancel.store(true, Ordering::SeqCst);
     }
 
     /// Test hook: once a `cancel` has ended a replay, `get` and `list` fail.
@@ -257,6 +265,9 @@ impl ReplayStore for MemoryReplays {
                 replay.check_open(None)
             })
             .await?;
+        if self.faults.lose_cancel.load(Ordering::SeqCst) {
+            return Err(ReplayError::Backend("the answer was lost (test)".into()));
+        }
         if self.faults.fail_reads_after_cancel.load(Ordering::SeqCst) {
             self.faults.broken.store(true, Ordering::SeqCst);
         }

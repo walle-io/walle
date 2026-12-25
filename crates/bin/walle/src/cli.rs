@@ -194,8 +194,13 @@ pub fn redacted_usage_error(args: &[std::ffi::OsString], error: &clap::Error) ->
         ErrorKind::InvalidValue if text(ContextKind::InvalidValue) == Some("") => return None,
         ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
             let flag = text(ContextKind::InvalidArg).unwrap_or("an argument");
-            // Why `parse_range` or a number's parser refused it: neither quotes it.
-            let why = error.source().map(|e| format!(": {e}")).unwrap_or_default();
+            // Only a reason of a fixed text: clap's for a number out of range quotes it.
+            let why = match flag.split_whitespace().next() {
+                // `parse_range` has one message, which quotes nothing.
+                Some("--range") => error.source().map(|e| format!(": {e}")).unwrap_or_default(),
+                Some("--rate") => format!(": expected a whole number from 1 to {}", i32::MAX),
+                _ => String::new(),
+            };
             format!("invalid value (not shown) for '{flag}'{why}")
         }
         _ => "unexpected argument (not shown, it may be part of a key): quote each --key value \
@@ -665,6 +670,43 @@ mod tests {
         assert_eq!(refused_text(&["replay", "start", "--since", "t"]), None);
         assert_eq!(refused_text(&["replay", "list", "--stat"]), None);
         assert_eq!(refused_text(&["backfill", "start", "--nope"]), None);
+    }
+
+    /// Clap's own reason for a number out of range quotes it, and a key can be a number.
+    #[test]
+    fn replay_start_numbers_out_of_range_are_not_repeated() {
+        let base = ["replay", "start", "--pipeline", "p"];
+        let since = ["--since", "t"];
+        for (more, secret, expected) in [
+            (
+                &["--rate", "9007199254740993"][..],
+                "9007199254740993",
+                "from 1 to 2147483647",
+            ),
+            (&["--rate=-5"], "-5", "from 1 to 2147483647"),
+            (&["--rate=4294967296"], "4294967296", "from 1 to 2147483647"),
+            (&["--range", "4294967296:1..2"], "4294967296", "P:FROM..TO"),
+            (
+                &["--range", "0:18446744073709551616.."],
+                "18446744073709551616",
+                "P:FROM..TO",
+            ),
+            (
+                &["--range", "0:1..99999999999999999999"],
+                "99999999999999999999",
+                "P:FROM..TO",
+            ),
+        ] {
+            let selection: &[&str] = match more[0] {
+                "--range" => &[],
+                _ => &since,
+            };
+            let args: Vec<&str> = base.iter().chain(selection).chain(more).copied().collect();
+            let text = refused_text(&args).unwrap_or_else(|| panic!("clap's text: {more:?}"));
+            assert!(!text.contains(secret), "{text}");
+            assert!(text.contains(expected), "{text}");
+            assert!(text.contains(&more[0][..6]), "{text}");
+        }
     }
 
     #[test]

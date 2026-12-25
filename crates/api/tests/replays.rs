@@ -1108,3 +1108,65 @@ async fn an_invalid_table_or_target_is_not_recorded() {
     let recorded = format!("{rows:?}");
     assert!(!recorded.contains("s3cretkey"), "{recorded}");
 }
+
+/// Neither a time that does not parse, an unknown pipeline nor an id that is no replay id is
+/// kept in the parameters or the detail: a key can be typed in any of them. The resource keeps
+/// the start of the two names.
+#[tokio::test]
+async fn what_is_typed_in_the_wrong_place_is_not_recorded() {
+    let app = seeded().await;
+    let long = "s3cretkey".repeat(5);
+    let kept = &long[..32];
+    let body = json!({ "since": long, "until": long });
+    let reply = start(&app, body).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    let body = json!({ "since": LONG_AGO }).to_string();
+    let reply = app
+        .post(
+            OPERATOR,
+            &format!("/api/v1/pipelines/{long}/replays"),
+            &body,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    assert_eq!(reply.body["id"], long, "the caller is told what it asked");
+    let reply = app.post(OPERATOR, &cancel_path(&long), "{}").await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    let reply = app.post(VIEWER, &cancel_path(&long), "{}").await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+    let mut rows = app.audit_rows().await;
+    rows.reverse();
+    assert_eq!(rows.len(), 4);
+    for row in &rows {
+        let mut row = row.clone();
+        row.resource.clear();
+        let recorded = format!("{row:?}");
+        assert!(!recorded.contains("s3cretkey"), "{recorded}");
+    }
+    assert_eq!(rows[0].params["since"], "<invalid>");
+    assert_eq!(rows[0].params["until"], "<invalid>");
+    assert_eq!(rows[1].resource, format!("pipeline:{kept}"));
+    assert_eq!(rows[1].params["pipeline"], "<invalid>");
+    assert_eq!(rows[2].resource, format!("replay:{kept}"));
+    assert_eq!(rows[2].params["id"], "<invalid>");
+    assert_eq!(rows[3].resource, format!("replay:{kept}"));
+}
+
+#[tokio::test]
+async fn a_cancel_the_store_could_not_answer_says_so() {
+    let app = seeded().await;
+    let id = started(&app).await;
+    app.replays.test_lose_cancel_answers();
+    let reply = app.post(OPERATOR, &cancel_path(&id), "{}").await;
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    let detail = reply.body["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("whether the replay was cancelled is unknown"),
+        "{detail}"
+    );
+}

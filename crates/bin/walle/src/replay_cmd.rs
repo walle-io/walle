@@ -30,6 +30,9 @@ use crate::config::Config;
 use crate::run::RunError;
 use crate::system::{PoolRole, Purpose, SystemDb};
 
+/// The exit code of an argument that cannot be used, as clap's.
+pub const USAGE_EXIT: u8 = 2;
+
 /// The exit code of a selection with nothing in it. 3 and 4 are `walle dev`'s.
 pub const NOTHING_EXIT: u8 = 5;
 
@@ -285,6 +288,7 @@ impl ReplayCliError {
                 OpError::Unavailable(what) if what == ops::START_UNKNOWN => UNKNOWN_EXIT,
                 _ => 1,
             },
+            Self::Usage(_) => USAGE_EXIT,
             Self::Unreported { .. } => UNREPORTED_EXIT,
             _ => 1,
         }
@@ -411,11 +415,20 @@ fn refused(error: OpError, pipeline: &str, config: &Path) -> ReplayCliError {
 
 /// [`refused`] where the keys came from `keys`.
 fn refused_keys(error: OpError, pipeline: &str, config: &Path, keys: &str) -> ReplayCliError {
+    // What is no replay id is not repeated, nor kept in the error: it can be row data.
+    let error = match error {
+        OpError::NotFound(id) if !ops::is_replay_id(&id) => OpError::NotFound(String::new()),
+        other => other,
+    };
     let message = match &error {
         OpError::UnknownPipeline(id) => format!(
             "--pipeline: pipeline {id:?} is not in the config {}",
             config.display()
         ),
+        OpError::NotFound(id) if id.is_empty() => {
+            "replay not found: what was given is not a replay id, rp-<n>-<random> (not shown)"
+                .to_owned()
+        }
         OpError::UnknownTarget(target) => {
             format!("--target: pipeline {pipeline} has no replay target {target:?}")
         }

@@ -1025,3 +1025,110 @@ async fn a_keys_file_has_a_size_limit() {
     std::fs::remove_file(&file).unwrap();
     assert!(fixture.stored().await.is_empty());
 }
+
+#[tokio::test]
+async fn usage_errors_found_after_clap_exit_2() {
+    let fixture = Fixture::new().await;
+    let base = || StartArgs {
+        table: vec!["public.orders".into()],
+        ..yes()
+    };
+    for args in [
+        StartArgs {
+            key: vec!["nope".into()],
+            ..base()
+        },
+        StartArgs {
+            keys_file: Some("/nonexistent/keys".into()),
+            ..base()
+        },
+        StartArgs {
+            extra: vec!["x".into()],
+            ..base()
+        },
+    ] {
+        let ran = fixture.run(start(args)).await;
+        assert_eq!(
+            ran.result.as_ref().unwrap_err().exit_code(),
+            2,
+            "{}",
+            ran.error()
+        );
+    }
+    assert!(fixture.stored().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_id_that_is_no_replay_id_is_not_repeated() {
+    let fixture = Fixture::new().await;
+    for action in [
+        status(SECRET, false),
+        status(SECRET, true),
+        cancel(SECRET, true),
+        cancel("rp-1-s3cretkey", false),
+    ] {
+        let ran = fixture.run(action).await;
+        let error = ran.error();
+        assert!(error.contains("not a replay id"), "{error}");
+        assert!(!ran.everything().contains(SECRET), "{}", ran.error());
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_the_store_could_not_answer_says_its_outcome_is_unknown() {
+    let fixture = Fixture::new().await;
+    let id = fixture.started().await;
+    fixture.replays.test_lose_cancel_answers();
+    let ran = fixture.run(cancel(&id, true)).await;
+    let error = ran.error();
+    assert!(
+        error.contains("whether the replay was cancelled is unknown"),
+        "{error}"
+    );
+    assert!(error.contains("cancelling it again is safe"), "{error}");
+    assert_eq!(ran.result.unwrap_err().exit_code(), 1);
+}
+
+#[tokio::test]
+async fn what_is_typed_in_the_wrong_place_is_not_audited() {
+    let fixture = Fixture::new().await;
+    // Longer than what a resource keeps of a name walle does not have.
+    let long = SECRET.repeat(5);
+    let kept: String = long.chars().take(32).collect();
+    let request = StartArgs {
+        since: Some(long.clone()),
+        until: Some(long.clone()),
+        ..yes()
+    };
+    fixture.run(start(request)).await.result.unwrap_err();
+    let request = StartArgs {
+        pipeline: long.clone(),
+        ..yes()
+    };
+    fixture.run(start(request)).await.result.unwrap_err();
+    ops::cancel_audited(fixture.env().deps, &fixture.audit, "alice", &long)
+        .await
+        .unwrap_err();
+    let filter = AuditFilter {
+        after: None,
+        limit: 100,
+        actor: None,
+        action: None,
+    };
+    let mut rows = fixture.audit.list(filter).await.unwrap();
+    rows.reverse();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for row in &rows {
+        // The resource alone says what was asked for, cut short.
+        let mut row = row.clone();
+        row.resource.clear();
+        let recorded = format!("{row:?}");
+        assert!(!recorded.contains(SECRET), "{recorded}");
+    }
+    assert_eq!(rows[0].params["since"], "<invalid>");
+    assert_eq!(rows[0].params["until"], "<invalid>");
+    assert_eq!(rows[1].params["pipeline"], "<invalid>");
+    assert_eq!(rows[1].resource, format!("pipeline:{kept}"));
+    assert_eq!(rows[2].params["id"], "<invalid>");
+    assert_eq!(rows[2].resource, format!("replay:{kept}"));
+}
