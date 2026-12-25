@@ -19,6 +19,7 @@ use walle_core::SourceId;
 use walle_core::log::Offset;
 use walle_core::replay::{
     Replay, ReplayCounters, ReplayId, ReplayRange, ReplaySpec, ReplayState, ReplayStore, Selection,
+    WaitReason,
 };
 use walle_testkit::pg::PgContainer;
 use wiremock::matchers::method;
@@ -438,8 +439,22 @@ async fn replay_beside_live(mode: Mode) {
         ReplayState::Running,
         "it waits for its target"
     );
+    let deadline = Instant::now() + WAIT;
+    let waiting = loop {
+        if let Some(waiting) = h.get(&id).await.waiting {
+            break waiting;
+        }
+        assert!(Instant::now() < deadline, "it does not say why it waits");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(waiting.reason, WaitReason::Sink, "{waiting:?}");
+    assert!(waiting.attempts > Some(0), "{waiting:?}");
+    let detail = waiting.detail.as_deref();
+    assert_eq!(detail, Some("webhook, retryable, status 503"));
     h.side.accept(usize::MAX);
     let replay = h.completed(&id, &mut walle).await;
+    assert_eq!(replay.waiting, None);
+    assert_eq!(replay.undelivered, []);
 
     let (live, side) = (h.live.got(), h.side.got());
     assert_eq!(once_each(&live), (1..=ALL).collect::<Vec<_>>());

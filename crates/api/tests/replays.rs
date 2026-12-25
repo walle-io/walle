@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use common::{App, DATA_VIEWER, OPERATOR, Reply, VIEWER, replay_app};
 use serde_json::{Value as Json, json};
 use walle_core::audit::AuditResult;
+use walle_core::control::ControlStore as _;
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogNamespaces as _, Offset, WriterLease};
 use walle_core::replay::{
     LossReport, ReplayCounters, ReplayFailure, ReplayId, ReplayState, ReplayStore as _, Undelivered,
@@ -727,6 +728,31 @@ async fn undelivered_changes_are_shown_and_warned_of() {
         );
         assert!(warning.contains("A new replay"), "{warning}");
     }
+}
+
+/// Why a replay does not move is said to every viewer, since it holds no row data.
+#[tokio::test]
+async fn a_replay_that_waits_says_why() {
+    let app = seeded().await;
+    let replay = started(&app).await;
+    let paused = app.controls.set_paused("orders", true, None, "op").await;
+    let at = u64::try_from(paused.unwrap().changed_at).unwrap();
+    let at = std::time::UNIX_EPOCH + Duration::from_micros(at);
+    for path in [one(&replay), LIST.to_owned()] {
+        let body = app.get(VIEWER, &path).await.body;
+        let shown = if path == LIST { &body[0] } else { &body };
+        assert_eq!(
+            shown["waiting"],
+            json!({
+                "reason": "paused",
+                "message": "its pipeline is paused: it goes on when the pipeline is resumed",
+                "since": humantime::format_rfc3339_micros(at).to_string(),
+                "attempts": null,
+            })
+        );
+    }
+    let cancelled = app.post(OPERATOR, &cancel_path(&replay), "{}").await;
+    assert_eq!(cancelled.body["waiting"], Json::Null);
 }
 
 /// Keys that matched, and whose change was lost, did not match nothing.

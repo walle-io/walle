@@ -96,8 +96,8 @@ pub use python::PythonStatus;
 #[cfg(feature = "testing")]
 pub use python::python_jobs_on_this_thread;
 pub use replay::{
-    BuildTransactional, OnFailure, OnLoss, OnProgress, ReplayContext, ReplayEnd, ReplayResult,
-    ReplayStop, run_replay,
+    BuildTransactional, OnFailure, OnLoss, OnProgress, OnWaiting, ReplayContext, ReplayEnd,
+    ReplayResult, ReplayStop, run_replay,
 };
 /// Re-exported from walle-core, where it lives so readers can use it too.
 pub use walle_core::cluster::LeaseHandback;

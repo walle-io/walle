@@ -24,7 +24,7 @@ use walle_core::SourceId;
 use walle_core::log::{LogError, Offset, SHARED_NAMESPACE};
 use walle_core::replay::{
     HOLD_MEMBER, LossReport, NO_LIMIT, Replay, ReplayCounters, ReplayError, ReplayFailure,
-    ReplayId, ReplaySpec, ReplayState, ReplayStore, UndecodableKeys,
+    ReplayId, ReplaySpec, ReplayState, ReplayStore, UndecodableKeys, Waiting,
 };
 
 use crate::db::SqliteDb;
@@ -35,7 +35,7 @@ use crate::namespace::{head_in, stream_start};
 macro_rules! columns {
     () => {
         "id, pipeline, target, namespace, selection, ranges, tables, keys, rate, state, epoch, \
-         delivered, filtered, skipped, undelivered, error, error_partition, error_offset, created_by, \
+         delivered, filtered, skipped, undelivered, waiting, error, error_partition, error_offset, created_by, \
          created_at, updated_at, finished_at"
     };
 }
@@ -146,6 +146,7 @@ impl SqliteReplays {
         let row = sqlx::query(concat!(
             "UPDATE replays \
              SET state = ?2, ranges = ?3, error = ?4, error_partition = ?5, error_offset = ?6, \
+                 waiting = NULL, \
                  updated_at = ?7, finished_at = ?7 \
              WHERE id = ?1 RETURNING ",
             columns!()
@@ -249,6 +250,7 @@ fn replay_row(row: &SqliteRow) -> Result<Replay, ReplayError> {
     let error: Option<String> = row.try_get("error").map_err(backend)?;
     let error_partition: Option<i64> = row.try_get("error_partition").map_err(backend)?;
     let error_offset: Option<i64> = row.try_get("error_offset").map_err(backend)?;
+    let waiting: Option<String> = row.try_get("waiting").map_err(backend)?;
     let keys: String = row.try_get("keys").map_err(backend)?;
     let id: String = row.try_get("id").map_err(backend)?;
     // Row data: neither the value nor serde's error, which can quote it, goes into the message.
@@ -271,6 +273,9 @@ fn replay_row(row: &SqliteRow) -> Result<Replay, ReplayError> {
             skipped: count("skipped")?,
         },
         undelivered: from_json!(row, "undelivered")?,
+        // Only for show: one that does not decode (written by a newer walle) is no reason to
+        // refuse the row.
+        waiting: waiting.and_then(|text| serde_json::from_str(&text).ok()),
         failure: error.map(|error| {
             ReplayFailure::from_columns(
                 error,
@@ -415,7 +420,7 @@ impl ReplayStore for SqliteReplays {
             max_running,
         )?;
         let row = sqlx::query(concat!(
-            "UPDATE replays SET state = 'running', epoch = ?2, updated_at = ?3 \
+            "UPDATE replays SET state = 'running', epoch = ?2, waiting = NULL, updated_at = ?3 \
              WHERE id = ?1 RETURNING ",
             columns!()
         ))
@@ -454,6 +459,27 @@ impl ReplayStore for SqliteReplays {
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
+        tx.commit().await.map_err(backend)
+    }
+
+    async fn set_waiting(
+        &self,
+        id: &ReplayId,
+        epoch: u64,
+        waiting: Option<&Waiting>,
+    ) -> Result<(), ReplayError> {
+        let epoch_value = epoch_param(epoch)?;
+        let waiting = waiting.map(serde_json::to_string).transpose();
+        let mut tx = self.write().await?;
+        existing(&mut tx, id).await?.check_running(epoch)?;
+        sqlx::query("UPDATE replays SET waiting = ?3, epoch = ?2, updated_at = ?4 WHERE id = ?1")
+            .bind(&id.0)
+            .bind(epoch_value)
+            .bind(waiting.map_err(backend)?)
+            .bind(now_micros())
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
         tx.commit().await.map_err(backend)
     }
 

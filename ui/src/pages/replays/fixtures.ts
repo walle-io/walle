@@ -28,6 +28,7 @@ export function replay(id: string, over: Partial<ReplayView> = {}): ReplayView {
     entries_left: 1200,
     held_entries: 0,
     held_bytes: 0,
+    waiting: null,
     error: null,
     warning: null,
     epoch: 1,

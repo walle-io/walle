@@ -6069,6 +6069,7 @@
           "entries_left",
           "held_entries",
           "held_bytes",
+          "waiting",
           "error",
           "warning",
           "epoch",
@@ -6200,6 +6201,17 @@
             "description": "Their payload bytes.",
             "minimum": 0
           },
+          "waiting": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReplayWaitingView",
+                "description": "Why it does not move; `null` when it does, when it has ended, or when it is not known."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "error": {
             "oneOf": [
               {
@@ -6244,6 +6256,52 @@
               "null"
             ],
             "description": "When it completed, was cancelled or failed (RFC 3339, UTC); `null` until then."
+          }
+        }
+      },
+      "ReplayWaitReason": {
+        "type": "string",
+        "description": "What a replay that does not move waits for.",
+        "enum": [
+          "paused",
+          "sink",
+          "lookup",
+          "python",
+          "log",
+          "setup",
+          "max_running",
+          "no_instance"
+        ]
+      },
+      "ReplayWaitingView": {
+        "type": "object",
+        "description": "Why an open replay does not move.",
+        "required": [
+          "reason",
+          "message",
+          "since",
+          "attempts"
+        ],
+        "properties": {
+          "reason": {
+            "$ref": "#/components/schemas/ReplayWaitReason"
+          },
+          "message": {
+            "type": "string",
+            "description": "The reason in full. It never quotes an error's own message, which can hold row data and is\nin walle's log."
+          },
+          "since": {
+            "type": "string",
+            "description": "Since when, as far as is known (RFC 3339, UTC)."
+          },
+          "attempts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How often in a row it was tried in vain; `null` when nothing was tried again.",
+            "minimum": 0
           }
         }
       },

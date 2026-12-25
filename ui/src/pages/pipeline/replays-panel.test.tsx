@@ -46,6 +46,17 @@ describe("pipeline replays panel", () => {
     );
   });
 
+  it("says in short why a replay waits", async () => {
+    const waiting = {
+      reason: "no_instance" as const,
+      message: "no running instance can deliver it",
+      since: "2026-12-01T10:00:00Z",
+      attempts: null,
+    };
+    await open(operator, [replay("rp-1", { waiting })]);
+    expect(await screen.findByText("no instance can run it")).toBeVisible();
+  });
+
   it("starts a replay of this pipeline", async () => {
     const { user } = await open(operator, []);
     const p = await panel();

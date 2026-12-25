@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
-use walle_core::replay::ReplayState;
+use walle_core::replay::{ReplayState, WaitReason};
 use walle_core::retention::{BacklogDiscard, BacklogLimits};
 
 /// Who manages a resource. Sources and pipelines come from the YAML config, so the API only
@@ -779,6 +779,58 @@ pub struct ReplayUndeliveredView {
     pub changes: u64,
 }
 
+/// What a replay that does not move waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = ReplayWaitReason)]
+pub enum ReplayWaitReasonDto {
+    /// Its pipeline is paused.
+    Paused,
+    /// The sink fails, or does not answer.
+    Sink,
+    /// An enrichment lookup fails, or does not answer.
+    Lookup,
+    /// A Python call does not finish.
+    Python,
+    /// The log cannot be read or written.
+    Log,
+    /// Something that is needed to prepare its run is away.
+    Setup,
+    /// As many replays of its pipeline run as may at once (`log.replay.max_running`).
+    MaxRunning,
+    /// No live instance can run it.
+    NoInstance,
+}
+
+impl From<WaitReason> for ReplayWaitReasonDto {
+    fn from(reason: WaitReason) -> Self {
+        match reason {
+            WaitReason::Paused => Self::Paused,
+            WaitReason::Sink => Self::Sink,
+            WaitReason::Lookup => Self::Lookup,
+            WaitReason::Python => Self::Python,
+            WaitReason::Log => Self::Log,
+            WaitReason::Setup => Self::Setup,
+            WaitReason::MaxRunning => Self::MaxRunning,
+            WaitReason::NoInstance => Self::NoInstance,
+        }
+    }
+}
+
+/// Why an open replay does not move.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplayWaitingView {
+    pub reason: ReplayWaitReasonDto,
+    /// The reason in full. It never quotes an error's own message, which can hold row data and is
+    /// in walle's log.
+    pub message: String,
+    /// Since when, as far as is known (RFC 3339, UTC).
+    pub since: String,
+    /// How often in a row it was tried in vain; `null` when nothing was tried again.
+    #[schema(required = true)]
+    pub attempts: Option<u32>,
+}
+
 /// Why a replay failed.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ReplayErrorView {
@@ -845,6 +897,9 @@ pub struct ReplayView {
     /// Their payload bytes.
     #[schema(required = true)]
     pub held_bytes: Option<u64>,
+    /// Why it does not move; `null` when it does, when it has ended, or when it is not known.
+    #[schema(required = true)]
+    pub waiting: Option<ReplayWaitingView>,
     #[schema(required = true)]
     pub error: Option<ReplayErrorView>,
     /// Something to tell the operator: a replay that may not have done what was asked (changes

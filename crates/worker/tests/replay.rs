@@ -22,7 +22,7 @@ use walle_core::parking::{ParkedFilter, ParkingStore as _};
 use walle_core::replay::{
     HOLD_MEMBER, LossReport, NO_LIMIT, Replay, ReplayCounters, ReplayFailure, ReplayId,
     ReplayRange, ReplaySpec, ReplayState, ReplayStore as _, Selection, UndecodableKeys,
-    Undelivered,
+    Undelivered, WaitReason, Waiting,
 };
 use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
 use walle_core::sink::{BatchOutcome, Delivery, DeliveryGuarantee, Sink, SinkError};
@@ -137,6 +137,7 @@ async fn hold(log: &dyn LogStore, ranges: &[ReplayRange]) -> Replay {
         epoch: 0,
         counters: ReplayCounters::default(),
         undelivered: vec![],
+        waiting: None,
         failure: None,
         created_by: None,
         created_at: 0,
@@ -160,6 +161,8 @@ enum Answer {
     Take,
     Retryable,
     Fatal,
+    /// As [`Self::Retryable`], with a status.
+    Busy,
     /// The whole call never returns.
     Hang,
     /// Taken, once the call may return ([`TestSink::gate`]).
@@ -313,6 +316,7 @@ impl Sink for TestSink {
                 _ if failed.contains(&key) && !self.lax => Err(SinkError::retryable("held back")),
                 Answer::Take | Answer::Wait => Ok(()),
                 Answer::Retryable | Answer::WaitAndFail => Err(SinkError::retryable("SECRET down")),
+                Answer::Busy => Err(SinkError::retryable("SECRET busy").with_status(503)),
                 Answer::Fatal => Err(SinkError::fatal("SECRET too large").with_status(413)),
                 Answer::Hang => unreachable!(),
             };
@@ -561,6 +565,8 @@ struct Fixture {
     stop: ReplayStop,
     progress: Arc<Mutex<Vec<ReplayCounters>>>,
     losses: Arc<Mutex<Vec<LossReport>>>,
+    /// What it was told that the replay waits for, each time.
+    waits: Arc<Mutex<Vec<Option<Waiting>>>>,
 }
 
 impl Fixture {
@@ -574,6 +580,7 @@ impl Fixture {
             stop: ReplayStop::default(),
             progress: Arc::default(),
             losses: Arc::default(),
+            waits: Arc::default(),
         }
     }
 
@@ -589,6 +596,7 @@ impl Fixture {
     fn context(&self, config: WorkerConfig) -> ReplayContext {
         let progress = Arc::clone(&self.progress);
         let losses = Arc::clone(&self.losses);
+        let waits = Arc::clone(&self.waits);
         ReplayContext::new(
             self.probe.clone(),
             self.registry.clone(),
@@ -599,6 +607,12 @@ impl Fixture {
         .with_jitter_seed(1)
         .with_progress(Arc::new(move |delta| progress.lock().unwrap().push(delta)))
         .with_on_loss(Arc::new(move |loss| losses.lock().unwrap().push(loss)))
+        .with_on_waiting(Arc::new(move |w| waits.lock().unwrap().push(w)))
+    }
+
+    /// What it waits for now, as last told.
+    fn waits_now(&self) -> Option<Waiting> {
+        self.waits.lock().unwrap().last().cloned().flatten()
     }
 
     /// What a record that had `before` holds once it has every report of the runs since.
@@ -2481,4 +2495,226 @@ async fn a_takeover_settles_a_commit_of_unknown_outcome() {
         );
         assert_eq!(result.undelivered, []);
     }
+}
+
+/// The reason, partition, attempts and detail of a wait; it quotes nothing.
+fn told(waiting: Option<Waiting>) -> (WaitReason, u32, Option<u32>, String) {
+    let w = waiting.expect("it waits");
+    let shown = format!("{w:?} {}", w.message());
+    assert!(!shown.contains("SECRET"), "{shown}");
+    let detail = w.detail.unwrap_or_default();
+    (
+        w.reason,
+        w.partition.expect("a partition"),
+        w.attempts,
+        detail,
+    )
+}
+
+/// A sink that keeps failing is the reason, with its class and status, since when, and how often
+/// it was tried; nothing is told twice, and it is gone once the sink takes the change.
+#[tokio::test(start_paused = true)]
+async fn a_failing_sink_is_why_a_replay_waits() {
+    let sink = TestSink::failing(&[5], Answer::Busy, 60);
+    let f = Fixture::with_keys(&[1, 2, 3, 4, 5, 6, 7, 8], sink).await;
+    let replay = hold(&*f.log, &[range(0, 0, 8)]).await;
+    let slow = WorkerConfig {
+        failure: FailurePolicy {
+            retry: RetryPolicy {
+                initial: Duration::from_secs(20),
+                max: Duration::from_secs(20),
+                max_attempts: None,
+                jitter: 0.0,
+            },
+            ..FailurePolicy::default()
+        },
+        ..config()
+    };
+    let running = f.spawn(&replay, f.context(slow));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let first = f.waits_now();
+    let detail = "test, retryable, status 503".to_owned();
+    assert_eq!(
+        told(first.clone()),
+        (WaitReason::Sink, 0, Some(1), detail.clone())
+    );
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    let later = f.waits_now();
+    assert_eq!(told(later.clone()), (WaitReason::Sink, 0, Some(6), detail));
+    assert_eq!(first.unwrap().since, later.unwrap().since);
+    // Once per attempt, however many seconds pass between them.
+    assert_eq!(f.waits.lock().unwrap().len(), 6);
+    let result = running.await.unwrap();
+    assert_eq!(result.end, ReplayEnd::Completed);
+    let waits = f.waits.lock().unwrap().clone();
+    assert_eq!(waits.last(), Some(&None));
+    assert_eq!(waits.iter().filter(|w| w.is_none()).count(), 1);
+}
+
+/// Told once a run goes on, although it has not ended.
+#[tokio::test(start_paused = true)]
+async fn a_reason_is_cleared_when_the_replay_goes_on() {
+    let sink = TestSink::failing(&[0], Answer::Retryable, 3);
+    let keys: Vec<i64> = (1..=100).collect();
+    let f = Fixture::with_keys(&keys, sink).await;
+    let mut replay = hold(&*f.log, &[range(0, 0, 100)]).await;
+    replay.rate = Some(1);
+    let running = f.spawn(&replay, f.context(config()));
+    until(|| f.waits_now().is_some()).await;
+    until(|| f.waits_now().is_none()).await;
+    assert!(!running.is_finished());
+    assert!(!f.sink.taken(0).is_empty());
+    // It waits for its rate, which is no reason to look into.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(f.waits_now(), None);
+}
+
+async fn until(done: impl Fn() -> bool) {
+    for _ in 0..3_000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("it never happens");
+}
+
+/// A call that does not return is the reason after a while, under each guarantee; a cancel ends it.
+#[tokio::test(start_paused = true)]
+async fn a_sink_that_does_not_answer_is_why_a_replay_waits() {
+    for config in [config(), at_most_once()] {
+        let sink = TestSink::failing(&[1], Answer::Hang, 1);
+        let f = Fixture::with_keys(&[1, 2, 3], sink).await;
+        let replay = hold(&*f.log, &[range(0, 0, 3)]).await;
+        let running = f.spawn(&replay, f.context(config));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(f.waits_now(), None, "an answer may take a while");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let expected = (WaitReason::Sink, 0, None, "test".to_owned());
+        assert_eq!(told(f.waits_now()), expected);
+        f.stop.cancel.cancel();
+        running.await.unwrap();
+        assert_eq!(f.waits_now(), None);
+    }
+}
+
+/// Of the partitions that wait, the one that has the longest is told, and the next once that one
+/// goes on. One that ended is not told.
+#[tokio::test(start_paused = true)]
+async fn the_longest_wait_is_told() {
+    let sink = TestSink::new(|c, sent| match c.key.0[0] {
+        Value::Int(1) if sent < 20 => Answer::Busy,
+        Value::Int(2) if sent < 40 => Answer::Retryable,
+        _ => Answer::Take,
+    });
+    let f = Fixture::new(2, sink).await;
+    fill(&*f.log, 0, &[1]).await;
+    // Real time tells the two apart: `since` is of the wall clock.
+    fill(&*f.log, 1, &[2]).await;
+    let replay = hold(&*f.log, &[range(0, 0, 1), range(1, 0, 1)]).await;
+    let running = f.spawn(&replay, f.context(config()));
+    let result = running.await.unwrap();
+    assert_eq!(result.end, ReplayEnd::Completed);
+    let waits = f.waits.lock().unwrap().clone();
+    let partitions: Vec<_> = waits.iter().flatten().map(|w| w.partition).collect();
+    assert_eq!(partitions.last(), Some(&Some(1)));
+    assert_eq!(waits.last(), Some(&None));
+    // It changes from one to the other at most once.
+    let turns = partitions.windows(2).filter(|two| two[0] != two[1]);
+    assert!(turns.count() <= 1, "{partitions:?}");
+}
+
+/// A failed lookup and a Python call that does not finish are told apart, and from the sink.
+#[tokio::test(start_paused = true)]
+async fn a_failing_lookup_is_why_a_replay_waits() {
+    let f = Fixture::new(1, TestSink::ok()).await;
+    append(&*f.log, 0, vec![order(0, 10, 1)]).await;
+    let replay = hold(&*f.log, &[range(0, 0, 1)]).await;
+    let enricher = customers();
+    for _ in 0..5 {
+        enricher.fail_next(EnrichError {
+            message: "SECRET".into(),
+            ..lookup_error()
+        });
+    }
+    let running = f.spawn(&replay, f.context(enriching(config(), false, &enricher)));
+    until(|| f.waits_now().is_some()).await;
+    let (reason, _, attempts, detail) = told(f.waits_now());
+    assert_eq!((reason, &detail[..]), (WaitReason::Lookup, "retryable"));
+    assert!(attempts >= Some(1));
+    assert_eq!(running.await.unwrap().end, ReplayEnd::Completed);
+    assert_eq!(f.waits_now(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_python_call_that_times_out_is_why_a_replay_waits() {
+    let f = Fixture::with_keys(&[1, 7, 2], TestSink::ok()).await;
+    let replay = hold(&*f.log, &[range(0, 0, 3)]).await;
+    let (ctx, _) = with_python(&f, python(6), config());
+    let running = f.spawn(&replay, ctx);
+    until(|| f.waits_now().is_some()).await;
+    let (reason, _, attempts, _) = told(f.waits_now());
+    assert_eq!(reason, WaitReason::Python);
+    assert!(attempts >= Some(1));
+    assert_eq!(running.await.unwrap().end, ReplayEnd::Completed);
+    assert_eq!(f.waits_now(), None);
+}
+
+/// In process, a call that never returns holds the pipeline's place for stuck calls. No further
+/// call is made, so there are no attempts to count. In real time: tokio's clock does not advance by
+/// itself while a call blocks a thread.
+#[tokio::test]
+async fn a_python_call_that_never_returns_is_why_a_replay_waits() {
+    let f = Fixture::with_keys(&[1], TestSink::ok()).await;
+    let replay = hold(&*f.log, &[range(0, 0, 1)]).await;
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let step = FakePython::new().function("f", Duration::from_millis(50), move |c| {
+        let _ = released.lock().unwrap().recv();
+        Ok(vec![python_out(c.clone())])
+    });
+    let (ctx, _) = with_python(&f, step, config());
+    let running = f.spawn(&replay, ctx);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !f.waits_now().is_some_and(|w| w.attempts.is_none()) {
+        assert!(Instant::now() < deadline, "it is never told");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (reason, partition, _, _) = told(f.waits_now());
+    assert_eq!((reason, partition), (WaitReason::Python, 0));
+    f.stop.cancel.cancel();
+    assert_eq!(running.await.unwrap().end, ReplayEnd::Cancelled);
+    assert_eq!(f.waits_now(), None);
+    drop(release);
+}
+
+/// The log is away.
+#[tokio::test(start_paused = true)]
+async fn a_failing_log_is_why_a_replay_waits() {
+    let f = Fixture::with_keys(&[1, 2], TestSink::ok()).await;
+    let replay = hold(&*f.log, &[range(0, 0, 2)]).await;
+    f.probe.fail_commits.store(10, Ordering::SeqCst);
+    let running = f.spawn(&replay, f.context(at_most_once()));
+    until(|| f.waits_now().is_some()).await;
+    assert_eq!(told(f.waits_now()).0, WaitReason::Log);
+    assert_eq!(running.await.unwrap().end, ReplayEnd::Completed);
+    assert_eq!(f.waits_now(), None);
+}
+
+/// A pause is for the pipeline's control row to tell: what failed before it is not told meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_pause_ends_what_was_waited_for() {
+    let sink = TestSink::failing(&[0], Answer::Retryable, usize::MAX);
+    let f = Fixture::with_keys(&[1], sink).await;
+    let replay = hold(&*f.log, &[range(0, 0, 1)]).await;
+    let (pause, gate) = watch::channel(false);
+    let ctx = f.context(config()).with_pause(PauseGate::new(gate));
+    let _running = f.spawn(&replay, ctx);
+    until(|| f.waits_now().is_some()).await;
+    pause.send(true).unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(f.waits_now(), None);
+    pause.send(false).unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(told(f.waits_now()).0, WaitReason::Sink);
 }

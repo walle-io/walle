@@ -7,6 +7,8 @@
 //! resource and parameters. Nothing here connects to a source or a sink: a replay is created
 //! Pending, and a runner picks it up.
 
+mod waiting;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
@@ -16,17 +18,20 @@ use serde_json::{Map, Value as Json, json};
 use tokio::sync::Semaphore;
 use walle_core::SourceId;
 use walle_core::audit::{AuditResult, AuditStore, NewAuditEvent};
+use walle_core::control::ControlStore;
 use walle_core::instances::InstanceRegistry;
 use walle_core::log::{LogStore, Offset};
 use walle_core::replay::{
     FROM_LOG_START_HINT, KeyMatcher, Replay, ReplayError, ReplayId, ReplayRange, ReplayRequest,
-    ReplaySpec, ReplayState, ReplayStore, RequestedRange, canonical_keys, check_retained, resolve,
+    ReplaySpec, ReplayState, ReplayStore, RequestedRange, Waiting, canonical_keys, check_retained,
+    resolve,
 };
 use walle_core::retention::{Held, LogRetention, held_by_replay};
 use walle_core::schema::{SchemaRegistry, TableSchema};
 
 use crate::authz::{Action, Resource};
 use crate::catalog::{Catalog, PipelineEntry};
+use crate::cluster::ClusterSource;
 use crate::error::TrimmedPartition;
 use crate::ops::backfill::parse_table;
 use crate::ops::log::replay_holds;
@@ -51,8 +56,12 @@ pub struct Deps<'a> {
     pub logs: &'a BTreeMap<SourceId, Arc<dyn LogStore>>,
     pub replays: &'a dyn ReplayStore,
     pub schemas: &'a dyn SchemaRegistry,
-    /// For the system DB's clock, which append times are on.
+    /// For the system DB's clock, which append times are on, and for who can run a replay.
     pub instances: &'a dyn InstanceRegistry,
+    /// Which pipelines are paused.
+    pub controls: &'a dyn ControlStore,
+    /// Who holds the replays' leases; `Some` exactly in distributed mode.
+    pub cluster: Option<&'a dyn ClusterSource>,
     pub retention: &'a dyn LogRetention,
     /// The process's turns at resolving ranges, [`MAX_CONCURRENT_RESOLVES`] of them.
     pub resolves: &'a Semaphore,
@@ -580,6 +589,8 @@ pub struct Progress {
     pub entries_left: Option<u64>,
     /// What it alone keeps from being trimmed; `None` when not read.
     pub held: Option<Held>,
+    /// Why it does not move, if that is known; `None` once it has ended.
+    pub waiting: Option<Waiting>,
     /// Why numbers are missing; part of the [`warning`].
     pub note: Option<String>,
 }
@@ -606,6 +617,8 @@ pub fn recorded_progress(catalog: &Catalog, replay: &Replay) -> Progress {
         ranges: replay.ranges.clone(),
         delivery,
         held: replay.state.is_terminal().then(Held::default),
+        // Not what the record says: whether its runner lives is not read here.
+        waiting: None,
         note: None,
     }
 }
@@ -640,6 +653,7 @@ pub async fn progress(
         .iter()
         .map(|g| ((g.group.as_str(), g.partition), g.committed))
         .collect();
+    let causes = waiting::Causes::read(deps).await?;
     let mut all = Vec::with_capacity(replays.len());
     for mut replay in replays {
         let group = replay.group();
@@ -650,6 +664,7 @@ pub async fn progress(
             replay = find(deps.replays, &replay.id.0).await?;
         }
         let mut progress = recorded_progress(deps.catalog, &replay);
+        progress.waiting = causes.of(&replay);
         if !replay.state.is_terminal() {
             if deps.logs.contains_key(&replay.namespace) {
                 for range in &mut progress.ranges {
@@ -904,9 +919,13 @@ async fn audited<T>(
 #[cfg(test)]
 mod tests {
     use walle_core::audit::{AuditError, AuditEvent, AuditFilter};
+    use walle_core::cluster::{LeaseName, LeaseStore as _, MemberId, Membership};
+    use walle_core::instances::Instance;
     use walle_core::log::{LogNamespaces as _, WriterLease};
+    use walle_core::replay::{REPLAYS_SCOPE, WaitReason};
     use walle_testkit::{
-        MemoryAudit, MemoryInstances, MemoryLog, MemoryReplays, MemorySchemaRegistry,
+        MemoryAudit, MemoryControls, MemoryInstances, MemoryLeases, MemoryLog, MemoryReplays,
+        MemorySchemaRegistry,
     };
     use walle_transform::Transform;
 
@@ -966,6 +985,7 @@ mod tests {
         replays: MemoryReplays,
         schemas: MemorySchemaRegistry,
         instances: MemoryInstances,
+        controls: MemoryControls,
         resolves: Semaphore,
     }
 
@@ -986,6 +1006,7 @@ mod tests {
                 replays: MemoryReplays::new(log.clone()),
                 schemas: MemorySchemaRegistry::new(),
                 instances: MemoryInstances::new(),
+                controls: MemoryControls::new(),
                 resolves: Semaphore::new(MAX_CONCURRENT_RESOLVES),
                 log,
             }
@@ -998,6 +1019,8 @@ mod tests {
                 replays: &self.replays,
                 schemas: &self.schemas,
                 instances: &self.instances,
+                controls: &self.controls,
+                cluster: None,
                 retention: self.log.as_ref(),
                 resolves: &self.resolves,
             }
@@ -1164,6 +1187,165 @@ mod tests {
         let note = progress.note.as_deref().unwrap();
         assert!(note.contains("source main"), "{note}");
         assert!(note.contains("no longer in the config"), "{note}");
+    }
+
+    /// A live worker of `orders` that started at `started_at`.
+    fn worker(started_at: i64) -> Instance {
+        let report = serde_json::from_value(json!({
+            "readiness": walle_core::health::Readiness::new().report(),
+            "totals": walle_core::instances::Totals::default(),
+            "slots": [], "paused": {}, "pipelines": ["orders"],
+        }));
+        Instance {
+            id: uuid::Uuid::from_u128(u128::from(started_at.unsigned_abs())),
+            hostname: "host".into(),
+            version: "0".into(),
+            roles: vec!["worker".into()],
+            started_at,
+            last_seen: 0,
+            config_digest: String::new(),
+            report: report.unwrap(),
+        }
+    }
+
+    /// What a run that began to wait at `since` stores.
+    fn sink_away(since: i64) -> Waiting {
+        Waiting {
+            reason: WaitReason::Sink,
+            since,
+            attempts: Some(2),
+            partition: Some(0),
+            detail: Some("webhook, retryable, status 503".into()),
+        }
+    }
+
+    impl Fixture {
+        async fn started(&self) -> Replay {
+            let started = start(self.deps(), "orders", &everything(), None).await;
+            started.unwrap()
+        }
+
+        async fn waits(&self, id: &ReplayId, cluster: Option<&dyn ClusterSource>) -> Shown {
+            let deps = Deps {
+                cluster,
+                ..self.deps()
+            };
+            let replay = find(&self.replays, &id.0).await.unwrap();
+            let read = progress(deps, vec![replay]).await.unwrap();
+            read[0].1.waiting.as_ref().map(|w| (w.reason, w.since))
+        }
+    }
+
+    type Shown = Option<(WaitReason, i64)>;
+
+    /// In single mode: nothing while it goes on; the runner's reason while that process lives; the
+    /// limit, a missing worker and a pause are read, not stored, and the pause goes first.
+    #[tokio::test]
+    async fn why_a_replay_waits_in_single_mode() {
+        let fixture = Fixture::new().await;
+        let (first, second) = (fixture.started().await, fixture.started().await);
+        let created = |r: &Replay| r.created_at;
+        let waits = async |r: &Replay| fixture.waits(&r.id, None).await;
+        let no_instance = Some((WaitReason::NoInstance, created(&first)));
+        assert_eq!(waits(&first).await, no_instance);
+        // An instance without the worker role, or without the pipeline, does not run it.
+        let mut other = worker(1);
+        other.roles = vec!["api".into()];
+        fixture.instances.heartbeat(&other).await.unwrap();
+        let mut other = worker(2);
+        other.report.pipelines = vec!["audit".into()];
+        fixture.instances.heartbeat(&other).await.unwrap();
+        assert_eq!(waits(&first).await, no_instance);
+
+        let old = worker(100);
+        fixture.instances.heartbeat(&old).await.unwrap();
+        assert_eq!(waits(&first).await, None);
+        let claimed = fixture.replays.claim_running(&first.id, 1, 1).await;
+        claimed.unwrap();
+        assert_eq!(waits(&first).await, None);
+        let limit = Some((WaitReason::MaxRunning, created(&second)));
+        assert_eq!(waits(&second).await, limit);
+
+        let away = sink_away(200);
+        let stored = fixture.replays.set_waiting(&first.id, 1, Some(&away)).await;
+        stored.unwrap();
+        assert_eq!(waits(&first).await, Some((WaitReason::Sink, 200)));
+        // That process died, and another took its place: the reason is not the new one's.
+        fixture.instances.remove(old.id).await.unwrap();
+        let (reason, _) = waits(&first).await.unwrap();
+        assert_eq!(reason, WaitReason::NoInstance);
+        fixture.instances.heartbeat(&worker(300)).await.unwrap();
+        assert_eq!(waits(&first).await, None);
+
+        let paused = fixture
+            .controls
+            .set_paused("orders", true, None, "op")
+            .await;
+        let paused = paused.unwrap();
+        for replay in [&first, &second] {
+            let since = Some((WaitReason::Paused, paused.changed_at));
+            assert_eq!(waits(replay).await, since);
+        }
+        // Created during the pause, it has waited since then.
+        let third = fixture.started().await;
+        let (reason, since) = waits(&third).await.unwrap();
+        assert_eq!(reason, WaitReason::Paused);
+        assert_eq!(since, created(&third).max(paused.changed_at));
+        let resumed = fixture
+            .controls
+            .set_paused("orders", false, None, "op")
+            .await;
+        resumed.unwrap();
+        assert_eq!(waits(&second).await, limit);
+        fixture.replays.cancel(&first.id).await.unwrap();
+        assert_eq!(waits(&first).await, None);
+        assert_eq!(waits(&second).await, None, "it is its turn");
+    }
+
+    /// In a cluster the lease says whether the run that gave a reason still lives, and the members
+    /// say whether any can take the replay.
+    #[tokio::test]
+    async fn why_a_replay_waits_in_a_cluster() {
+        let fixture = Fixture::new().await;
+        let leases = MemoryLeases::new();
+        let replay = fixture.started().await;
+        let waits = async || fixture.waits(&replay.id, Some(&leases)).await;
+        // A worker of single mode is none here.
+        fixture.instances.heartbeat(&worker(1)).await.unwrap();
+        let (reason, since) = waits().await.unwrap();
+        assert_eq!((reason, since), (WaitReason::NoInstance, replay.created_at));
+        let member = MemberId(uuid::Uuid::from_u128(1));
+        let ttl = std::time::Duration::from_secs(60);
+        let join = async |item: &str| {
+            let membership = Membership {
+                scope: REPLAYS_SCOPE.into(),
+                items: vec![item.into()],
+                digest: String::new(),
+            };
+            let renewed = leases.renew(&member, &[], &[membership], ttl).await;
+            renewed.unwrap();
+        };
+        join("main/orders~side").await;
+        assert_eq!(waits().await.unwrap().0, WaitReason::NoInstance);
+        join("main/orders").await;
+        assert_eq!(waits().await, None);
+
+        let name = LeaseName::Replay {
+            id: replay.id.0.clone(),
+        };
+        let grant = leases.try_acquire(&member, &name, ttl).await.unwrap();
+        let epoch = grant.unwrap().epoch;
+        let store = &fixture.replays;
+        store.claim_running(&replay.id, epoch, 1).await.unwrap();
+        let away = sink_away(200);
+        let stored = store.set_waiting(&replay.id, epoch, Some(&away)).await;
+        stored.unwrap();
+        assert_eq!(waits().await, Some((WaitReason::Sink, 200)));
+        // The run is gone, and the next has the lease but has not claimed the replay yet.
+        leases.release(&member, &name, epoch).await.unwrap();
+        assert_eq!(waits().await, None);
+        leases.try_acquire(&member, &name, ttl).await.unwrap();
+        assert_eq!(waits().await, None);
     }
 
     #[test]

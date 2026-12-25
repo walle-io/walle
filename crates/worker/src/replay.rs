@@ -30,7 +30,7 @@ use walle_core::health::ReadyFlag;
 use walle_core::log::{ConsumerLease, LogError, LogStore, Offset};
 use walle_core::replay::{
     KeyMatcher, LossReport, Replay, ReplayCounters, ReplayFailure, ReplayMark, ReplayRange,
-    Undelivered, replay_scope,
+    Undelivered, Waiting, replay_scope,
 };
 use walle_core::schema::SchemaRegistry;
 use walle_core::sink::{DeliveryGuarantee, Sink, SinkError, TransactionalSink};
@@ -54,6 +54,11 @@ pub type OnProgress = Arc<dyn Fn(ReplayCounters) + Send + Sync>;
 /// Receives what an `at_most_once` replay lost ([`LossReport`]), as soon as it is known and also
 /// when [`run_replay`]'s future is dropped; see [`ReplayContext::with_on_loss`]. Must not block.
 pub type OnLoss = Arc<dyn Fn(LossReport) + Send + Sync>;
+
+/// Receives what the replay waits for from now on, or `None` when it goes on: at the first report of
+/// a run, then when it changes, at most once a second; see [`ReplayContext::with_on_waiting`]. Must
+/// not block.
+pub type OnWaiting = Arc<dyn Fn(Option<Waiting>) + Send + Sync>;
 
 /// Receives why the replay fails, as soon as that is certain; see
 /// [`ReplayContext::with_on_failure`]. Must not block.
@@ -89,6 +94,7 @@ pub struct ReplayContext {
     on_progress: OnProgress,
     on_failure: OnFailure,
     on_loss: OnLoss,
+    on_waiting: OnWaiting,
     remaining: Option<Arc<AtomicU64>>,
     jitter_seed: u64,
 }
@@ -151,6 +157,7 @@ impl ReplayContext {
             on_progress: Arc::new(|_| {}),
             on_failure: Arc::new(|_| {}),
             on_loss: Arc::new(|_| {}),
+            on_waiting: Arc::new(|_| {}),
             remaining: None,
             jitter_seed,
         }
@@ -212,6 +219,15 @@ impl ReplayContext {
     /// into the replay's record ([`walle_core::replay::ReplayStore::record_losses`]).
     pub fn with_on_loss(mut self, on_loss: OnLoss) -> Self {
         self.on_loss = on_loss;
+        self
+    }
+
+    /// Tell `on_waiting` why the replay does not go on, while it does not: something fails and is
+    /// tried again, or a call has not returned for a while. It is told `None` before
+    /// [`run_replay`] returns. A pause is not told: the pipeline's control row says so. No message
+    /// of an error is, since it can quote row data.
+    pub fn with_on_waiting(mut self, on_waiting: OnWaiting) -> Self {
+        self.on_waiting = on_waiting;
         self
     }
 
@@ -307,6 +323,14 @@ pub async fn run_replay(replay: &Replay, ctx: ReplayContext, stop: ReplayStop) -
         }
     };
     let on_failure = Arc::clone(&ctx.on_failure);
+    let on_waiting = Arc::clone(&ctx.on_waiting);
+    let mut told = None;
+    let mut waits = |waiting: Option<Waiting>| {
+        if told.as_ref() != Some(&waiting) {
+            on_waiting(waiting.clone());
+            told = Some(waiting);
+        }
+    };
     let mut reported = ReplayCounters::default();
     let mut report = |tally: &Tally, last: bool| {
         let now = tally.counters();
@@ -337,6 +361,7 @@ pub async fn run_replay(replay: &Replay, ctx: ReplayContext, stop: ReplayStop) -
                     _ = ticks.tick() => {
                         report(&tally, false);
                         left(&tally);
+                        waits(tally.waiting());
                     }
                 }
             }
@@ -349,6 +374,7 @@ pub async fn run_replay(replay: &Replay, ctx: ReplayContext, stop: ReplayStop) -
     };
     report(&tally, true);
     left(&tally);
+    waits(None);
     match &end {
         ReplayEnd::Failed(failure) => {
             let (error, partition, offset) = failure.to_columns();

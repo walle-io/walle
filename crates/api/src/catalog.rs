@@ -23,7 +23,7 @@ pub struct Catalog {
     pub log: LogSettings,
 }
 
-/// The `log.*` settings the API reports (D12).
+/// The `log.*` settings the API reports (D12) or goes by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogSettings {
     /// `log.retention.keep`.
@@ -34,6 +34,8 @@ pub struct LogSettings {
     pub orphan_grace: Option<Duration>,
     /// `log.backlog`: the limits a namespace no pipeline reads is held to (decision N8).
     pub backlog: BacklogLimits,
+    /// `log.replay.max_running`: how many replays of one pipeline run at once.
+    pub replay_max_running: u32,
 }
 
 impl Default for LogSettings {
@@ -43,6 +45,7 @@ impl Default for LogSettings {
             interval: Duration::from_secs(60),
             orphan_grace: Some(Duration::from_secs(24 * 3600)),
             backlog: BacklogLimits::default(),
+            replay_max_running: 1,
         }
     }
 }

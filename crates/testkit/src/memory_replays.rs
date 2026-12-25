@@ -8,7 +8,7 @@ use walle_core::SourceId;
 use walle_core::log::ConsumerGroup;
 use walle_core::replay::{
     LossReport, NO_LIMIT, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplaySpec,
-    ReplayState, ReplayStore, UndecodableKeys, replay_group,
+    ReplayState, ReplayStore, UndecodableKeys, Waiting, replay_group,
 };
 
 use crate::MemoryLog;
@@ -125,6 +125,7 @@ impl MemoryReplays {
         replay.set_cursors(&committed);
         replay.state = to;
         replay.failure = failure;
+        replay.waiting = None;
         replay.updated_at = now();
         replay.finished_at = Some(replay.updated_at);
         Ok(replay.clone())
@@ -159,6 +160,7 @@ impl ReplayStore for MemoryReplays {
             epoch: 0,
             counters: ReplayCounters::default(),
             undelivered: Vec::new(),
+            waiting: None,
             failure: None,
             created_by: created_by.map(str::to_owned),
             created_at: at,
@@ -219,6 +221,7 @@ impl ReplayStore for MemoryReplays {
         )?;
         replay.state = ReplayState::Running;
         replay.epoch = epoch;
+        replay.waiting = None;
         replay.updated_at = now();
         Ok(replay.clone())
     }
@@ -236,6 +239,21 @@ impl ReplayStore for MemoryReplays {
         replay.counters.delivered += delta.delivered;
         replay.counters.filtered += delta.filtered;
         replay.counters.skipped += delta.skipped;
+        replay.updated_at = now();
+        Ok(())
+    }
+
+    async fn set_waiting(
+        &self,
+        id: &ReplayId,
+        epoch: u64,
+        waiting: Option<&Waiting>,
+    ) -> Result<(), ReplayError> {
+        let mut replays = self.replays.lock().await;
+        let replay = find(&mut replays, id)?;
+        replay.check_running(epoch)?;
+        replay.epoch = epoch;
+        replay.waiting = waiting.cloned();
         replay.updated_at = now();
         Ok(())
     }

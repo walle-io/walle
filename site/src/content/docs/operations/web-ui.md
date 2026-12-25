@@ -33,7 +33,8 @@ backfill of several ranges to a table of their progress, and shows each source's
 the same badge. See [Backfills](/walle/operations/backfills/).
 
 The replays page lists every pipeline's [replays](/walle/operations/replay/), newest first, with their
-progress; a replay's own page adds its ranges and cursors, what it holds in the log, and why it failed.
+progress and, for one that does not move, what it waits for; a replay's own page adds its ranges and
+cursors, what it holds in the log, any undelivered changes, and why it waits or failed.
 A pipeline's page shows its open replays and the last three that ended. **Start replay** opens a
 dialog that previews first: nothing is created until you press **Start replay** there, and any change
 to the form takes the preview away. Viewers do not see the start and cancel buttons.

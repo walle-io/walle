@@ -12,7 +12,7 @@ use walle_core::log::{
 use walle_core::replay::{
     Forgotten, LossReport, NO_LIMIT, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId,
     ReplayRange, ReplaySpec, ReplayState, ReplayStore, Selection, UndecodableKeys, Undelivered,
-    forget_pipeline, replay_group,
+    WaitReason, Waiting, forget_pipeline, replay_group,
 };
 use walle_core::retention::{ForgetBy, GroupUsage, LimitKind, LogRetention};
 use walle_core::{Change, SourceId};
@@ -762,6 +762,53 @@ pub async fn losses_are_kept_through_takeovers_and_ends(make: impl AsyncFn(u32) 
     assert!(matches!(missing, Err(ReplayError::NotFound(id)) if id == gone));
 }
 
+/// Why a replay waits is its runner's to say, reads back whole, and never outlives the run: a newer
+/// claim and every end clear it.
+pub async fn a_waiting_reason_ends_with_its_run(make: impl AsyncFn(u32) -> ReplayFixture) {
+    let f = make(2).await;
+    let id = f.two_partitions().await.id;
+    let get = async |id: &ReplayId| f.store.get(id).await.unwrap().unwrap();
+    let waiting = Waiting {
+        reason: WaitReason::Sink,
+        since: 1_700_000_000_000_001,
+        attempts: Some(4),
+        partition: Some(1),
+        detail: Some("webhook, retryable, status 503".into()),
+    };
+    let pending = f.store.set_waiting(&id, 3, Some(&waiting)).await;
+    assert!(matches!(
+        pending,
+        Err(ReplayError::InvalidTransition { .. })
+    ));
+    f.store.claim_running(&id, 3, NO_LIMIT).await.unwrap();
+    f.store.set_waiting(&id, 3, Some(&waiting)).await.unwrap();
+    assert_eq!(get(&id).await.waiting.as_ref(), Some(&waiting));
+    f.store.set_waiting(&id, 3, None).await.unwrap();
+    assert_eq!(get(&id).await.waiting, None);
+
+    f.store.set_waiting(&id, 3, Some(&waiting)).await.unwrap();
+    let taken = f.store.claim_running(&id, 5, NO_LIMIT).await.unwrap();
+    assert_eq!(taken.waiting, None);
+    let fenced = f.store.set_waiting(&id, 3, Some(&waiting)).await;
+    assert!(matches!(fenced, Err(ReplayError::Fenced { .. })));
+    f.store.set_waiting(&id, 5, Some(&waiting)).await.unwrap();
+    let done = f.store.finish(&id, 5, ReplayState::Completed, None).await;
+    assert_eq!(done.unwrap().waiting, None);
+    let ended = f.store.set_waiting(&id, 5, Some(&waiting)).await;
+    assert!(matches!(ended, Err(ReplayError::Finished(_))));
+
+    for cancel in [true, false] {
+        let id = f.create(spec(&[(0, 0, 1)])).await.unwrap().id;
+        f.store.claim_running(&id, 1, NO_LIMIT).await.unwrap();
+        f.store.set_waiting(&id, 1, Some(&waiting)).await.unwrap();
+        let ended = match cancel {
+            true => f.store.cancel(&id).await,
+            false => f.store.fail(&id, ReplayFailure::Fatal("x".into())).await,
+        };
+        assert_eq!(ended.unwrap().waiting, None);
+    }
+}
+
 /// Only so many replays of a pipeline start while others run; a Running one is taken over whatever
 /// runs, a refused one is left as it was, and other pipelines do not count.
 pub async fn claims_respect_the_limit(make: impl AsyncFn(u32) -> ReplayFixture) {
@@ -1211,6 +1258,7 @@ pub async fn run_all(make: impl AsyncFn(u32) -> ReplayFixture) {
     of_two_cancels_one_gets_the_ended_replay(&make).await;
     store_writes_are_epoch_fenced(&make).await;
     losses_are_kept_through_takeovers_and_ends(&make).await;
+    a_waiting_reason_ends_with_its_run(&make).await;
     claims_respect_the_limit(&make).await;
     racing_claims_respect_the_limit(&make).await;
     finish_needs_a_failure_exactly_when_failed(&make).await;

@@ -73,6 +73,11 @@ async fn losses_are_kept_through_takeovers_and_ends() {
 }
 
 #[tokio::test]
+async fn a_waiting_reason_ends_with_its_run() {
+    c::a_waiting_reason_ends_with_its_run(make).await;
+}
+
+#[tokio::test]
 async fn claims_respect_the_limit() {
     c::claims_respect_the_limit(make).await;
 }

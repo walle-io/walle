@@ -42,6 +42,10 @@
 //! **Fail closed.** A missing group row, a cursor outside the range, any floor of the group and a
 //! read that finds less than the range holds all end the partition, at the start and in mid-run.
 //!
+//! **Waits.** What keeps a partition from going on (a failing sink, lookup, Python call or log, or
+//! a call that has not returned for [`SLOW_CALL`]) is kept in the [`Tally`], for whoever says why
+//! the replay stands still. The messages of the errors stay in the log: they can quote row data.
+//!
 //! **Ends.** A cancel and a lost lease drop the loop where it waits, a sink call included. So do a
 //! shutdown and a revoke, except under `at_most_once` once a batch's commit has started
 //! ([`Handover`]): no later run would deliver that batch, so its commit and its one sink call are
@@ -52,13 +56,16 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use walle_core::Change;
 use walle_core::cluster::LeaseGuard;
 use walle_core::log::{LogError, Offset};
 use walle_core::replay::{
-    KeyMatcher, LossReport, ReplayCounters, ReplayMark, ReplayRange, Undelivered,
+    KeyMatcher, LossReport, ReplayCounters, ReplayMark, ReplayRange, Undelivered, WaitReason,
+    Waiting,
 };
 use walle_core::sink::{DeliveryGuarantee, ErrorClass, SinkError};
 use walle_transform::{OnTransformError, TransformError, Verdict};
@@ -67,6 +74,10 @@ use super::exactly_once::Sent;
 use super::{Arc, Attempt, Bytes, Interrupt, PartitionWorker, Wanted, backoff};
 use crate::replay::{OnLoss, Rate};
 use crate::{SinkHandle, WorkerError};
+
+/// How long a call (to the sink, for a lookup, to Python) may take before the replay is said to
+/// wait for it.
+const SLOW_CALL: Duration = Duration::from_secs(10);
 
 /// The remedy for a sink position that is not the replay's own.
 const NEW_ID: &str = "create the replay again: a new one has a position of its own";
@@ -115,6 +126,21 @@ struct Committed {
     /// Where the run found the cursors, for the partitions that have not started yet.
     found: BTreeMap<u32, Offset>,
     undelivered: Vec<Undelivered>,
+    waits: BTreeMap<u32, Waits>,
+}
+
+/// What a partition waits for.
+#[derive(Default)]
+struct Waits {
+    /// What failed since it last went on.
+    failing: Option<Waiting>,
+    /// The call it is in, and when that began.
+    call: Option<(Instant, Waiting)>,
+}
+
+fn unix_micros() -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
 }
 
 impl Tally {
@@ -143,6 +169,74 @@ impl Tally {
                 lost: Vec::new(),
             });
         }
+    }
+
+    /// Something keeps `partition` from going on, for the `attempts`th time in a row (`None`: it
+    /// was not tried).
+    fn fails(
+        &self,
+        partition: u32,
+        reason: WaitReason,
+        attempts: Option<u32>,
+        detail: Option<String>,
+    ) {
+        let mut committed = self.lock();
+        let failing = &mut committed.waits.entry(partition).or_default().failing;
+        let earlier = failing.as_ref().filter(|w| w.reason == reason);
+        *failing = Some(Waiting {
+            reason,
+            since: earlier.map_or_else(unix_micros, |w| w.since),
+            attempts,
+            partition: Some(partition),
+            detail,
+        });
+    }
+
+    /// `partition` got further: what failed before does not keep it any more.
+    fn goes_on(&self, partition: u32) {
+        if let Some(waits) = self.lock().waits.get_mut(&partition) {
+            waits.failing = None;
+        }
+    }
+
+    /// `call`, which `partition` waits for.
+    async fn calling<T>(
+        &self,
+        partition: u32,
+        reason: WaitReason,
+        detail: Option<String>,
+        call: impl Future<Output = T>,
+    ) -> T {
+        let waiting = Waiting {
+            reason,
+            since: unix_micros(),
+            attempts: None,
+            partition: Some(partition),
+            detail,
+        };
+        let began = (Instant::now(), waiting);
+        self.lock().waits.entry(partition).or_default().call = Some(began);
+        let returned = call.await;
+        if let Some(waits) = self.lock().waits.get_mut(&partition) {
+            waits.call = None;
+        }
+        returned
+    }
+
+    /// `partition` waits for nothing any more: it has ended.
+    fn left(&self, partition: u32) {
+        self.lock().waits.remove(&partition);
+    }
+
+    /// What the replay waits for: of its partitions that do, the one that has the longest.
+    pub(crate) fn waiting(&self) -> Option<Waiting> {
+        let committed = self.lock();
+        let waits = committed.waits.values().filter_map(|waits| {
+            let call = waits.call.as_ref();
+            let slow = call.filter(|(began, _)| began.elapsed() >= SLOW_CALL);
+            waits.failing.as_ref().or(slow.map(|(_, waiting)| waiting))
+        });
+        waits.min_by_key(|waiting| waiting.since).cloned()
     }
 
     /// Everything this run lost.
@@ -204,6 +298,15 @@ struct Unready {
     error: SinkError,
     /// An enrichment lookup failed; otherwise a Python call did.
     lookup: bool,
+}
+
+impl Unready {
+    fn reason(&self) -> WaitReason {
+        match self.lookup {
+            true => WaitReason::Lookup,
+            false => WaitReason::Python,
+        }
+    }
 }
 
 /// Why a change ends the replay, at the offset where the work was cut.
@@ -288,6 +391,7 @@ impl PartitionWorker {
             } => Ok(end),
             result = self.replay_range(&job) => result,
         };
+        job.tally.left(partition);
         match result {
             // Whatever it found, this member no longer speaks for the replay.
             Err(_) | Ok(PartitionEnd::Done | PartitionEnd::Revoked)
@@ -318,10 +422,16 @@ impl PartitionWorker {
                 return Ok(end);
             }
             match self.replay_start(job).await {
-                Ok(Some(work)) => break work,
+                Ok(Some(work)) => {
+                    job.tally.goes_on(self.partition);
+                    break work;
+                }
                 // It stopped for a shutdown or a revoke.
                 Ok(None) => {}
-                Err(interrupt) => self.replay_interrupted(interrupt, &mut errors).await?,
+                Err(interrupt) => {
+                    self.replay_interrupted(&job.tally, interrupt, &mut errors)
+                        .await?;
+                }
             }
         };
         loop {
@@ -329,13 +439,23 @@ impl PartitionWorker {
                 return Ok(end);
             }
             if self.pause.is_paused() {
+                // Whatever failed before is not tried meanwhile.
+                job.tally.goes_on(self.partition);
                 self.paused().await;
                 continue;
             }
             match self.replay_step(job, &mut work).await {
                 Ok(true) => return Ok(PartitionEnd::Done),
-                Ok(false) => errors = 0,
-                Err(interrupt) => self.replay_interrupted(interrupt, &mut errors).await?,
+                Ok(false) => {
+                    errors = 0;
+                    if work.failures == 0 {
+                        job.tally.goes_on(self.partition);
+                    }
+                }
+                Err(interrupt) => {
+                    self.replay_interrupted(&job.tally, interrupt, &mut errors)
+                        .await?;
+                }
             }
         }
     }
@@ -343,18 +463,23 @@ impl PartitionWorker {
     /// Wait before the step that was interrupted runs again, or give up.
     async fn replay_interrupted(
         &mut self,
+        tally: &Tally,
         interrupt: Interrupt,
         errors: &mut u32,
     ) -> Result<(), WorkerError> {
-        let error = match interrupt {
+        let (reason, error) = match interrupt {
             Interrupt::Stop(error) => return Err(error),
             Interrupt::Halted => {
+                tally.fails(self.partition, WaitReason::Python, None, None);
                 self.python_halted().await;
                 return Ok(());
             }
-            Interrupt::Transient(error) | Interrupt::Retry(error) => error,
+            Interrupt::Transient(error) => (WaitReason::Log, error),
+            // Only a batch of Python calls that timed out as a whole.
+            Interrupt::Retry(error) => (WaitReason::Python, error),
         };
         *errors = errors.saturating_add(1);
+        tally.fails(self.partition, reason, Some(*errors), None);
         let delay = self.infra_delay(*errors);
         tracing::warn!(partition = self.partition, %error, retry_in = ?delay, "replay held back, retrying");
         self.sleep(delay).await;
@@ -393,7 +518,11 @@ impl PartitionWorker {
         }
         // Only now: opening the sink fences whoever has it open.
         let first = job.first_run && cursor == from;
-        let opened = self.eos_open_replay(cursor, first).await;
+        let kind = Some(self.sink.kind().to_owned());
+        let opening = self.eos_open_replay(cursor, first);
+        let opened = (job.tally)
+            .calling(partition, WaitReason::Sink, kind, opening)
+            .await;
         let Some(stored) = opened.map_err(|e| self.replay_unopened(cursor, e))? else {
             return Ok(None);
         };
@@ -410,7 +539,8 @@ impl PartitionWorker {
             .commit_existing(&self.config.group, self.lease()?, partition, stored)
             .await
         {
-            self.replay_interrupted(error.into(), &mut errors).await?;
+            self.replay_interrupted(&job.tally, error.into(), &mut errors)
+                .await?;
             if self.replay_stopping().is_some() {
                 return Ok(None);
             }
@@ -618,22 +748,25 @@ impl PartitionWorker {
     /// when something must be tried again.
     async fn replay_attempt(&mut self, job: &ReplayJob, work: &mut Work) -> Result<(), Interrupt> {
         let before = work.active.len();
-        let transform = self.replay_transform(work, true).await?;
-        let send = self.replay_send(work).await?;
+        let transform = self.replay_transform(job, work, true).await?;
+        let send = self.replay_send(job, work).await?;
         self.replay_commit(job, work).await?;
         if work.active.len() < before {
             work.failures = 0;
+            job.tally.goes_on(self.partition);
         }
         // A rejection may have dropped what failed: then there is nothing to wait for.
-        let transform = transform.map(|unready| (unready.offset, unready.error));
+        let send = send.map(|(offset, error)| (offset, WaitReason::Sink, error));
+        let transform = transform.map(|u| (u.offset, u.reason(), u.error));
         let retry = [send, transform].into_iter().flatten();
-        let kept = |(offset, _): &(Offset, SinkError)| {
+        let kept = |(offset, _, _): &(Offset, WaitReason, SinkError)| {
             let mut active = work.active.iter();
             active.any(|item| item.offset == *offset)
         };
         // One line per attempt, however many changes an outage keeps back.
-        if let Some((_, error)) = retry.into_iter().find(kept) {
+        if let Some((_, reason, error)) = retry.into_iter().find(kept) {
             work.failures = work.failures.saturating_add(1);
+            self.replay_waits(job, work, reason, &error);
             let policy = self.config.failure.retry;
             let delay = backoff(&policy, work.failures, self.jitter.next_unit());
             tracing::warn!(
@@ -659,14 +792,14 @@ impl PartitionWorker {
     ) -> Result<bool, Interrupt> {
         // *W* first, if an earlier commit of it failed.
         self.replay_commit(job, work).await?;
-        let mut unready = self.replay_transform(work, true).await?;
+        let mut unready = self.replay_transform(job, work, true).await?;
         let max = self.config.max_batch.max(1);
         let mut batch = Batch::default();
         let mut taken = 0;
         for item in &work.active {
             let Some(outputs) = &item.outputs else {
                 if let Some(failed) = unready.take_if(|u| u.lookup && u.offset == item.offset) {
-                    self.replay_back_off(work, &failed.error).await;
+                    self.replay_back_off(job, work, &failed).await;
                     return Ok(false);
                 }
                 break;
@@ -681,12 +814,19 @@ impl PartitionWorker {
         let next = after.map_or(work.end, |item| item.offset);
         if self.eos_stored().is_some_and(|stored| next > stored) {
             let commit = self.eos_next(next);
-            let sent = self.eos_send(&batch.changes, &batch.offsets, commit).await;
+            let kind = Some(self.sink.kind().to_owned());
+            let partition = self.partition;
+            let send = self.eos_send(&batch.changes, &batch.offsets, commit);
+            let sent = (job.tally)
+                .calling(partition, WaitReason::Sink, kind.clone(), send)
+                .await;
             match sent.map_err(|e| self.replay_sink_error(e))? {
                 Sent::Committed => self.eos_moved(commit),
                 Sent::NotCommitted => {
                     // Already logged.
                     work.failures = work.failures.saturating_add(1);
+                    let attempts = Some(work.failures);
+                    (job.tally).fails(partition, WaitReason::Sink, attempts, kind);
                     let delay = self.infra_delay(work.failures);
                     self.sleep(delay).await;
                     return Ok(false);
@@ -720,10 +860,11 @@ impl PartitionWorker {
                 work.settled.insert(item.offset, Settled::Delivered);
             }
             work.failures = 0;
+            job.tally.goes_on(self.partition);
             self.replay_commit(job, work).await?;
         }
         if let Some(failed) = unready {
-            self.replay_back_off(work, &failed.error).await;
+            self.replay_back_off(job, work, &failed).await;
             return Ok(false);
         }
         Ok(work.active.is_empty())
@@ -731,8 +872,10 @@ impl PartitionWorker {
 
     /// `exactly_once`: the changes from the cursor on are not ready to be written; wait as live
     /// waits before it repeats a transaction.
-    async fn replay_back_off(&mut self, work: &mut Work, error: &SinkError) {
+    async fn replay_back_off(&mut self, job: &ReplayJob, work: &mut Work, unready: &Unready) {
+        let error = &unready.error;
         work.failures = work.failures.saturating_add(1);
+        self.replay_waits(job, work, unready.reason(), error);
         let delay = self.infra_delay(work.failures);
         tracing::warn!(
             partition = self.partition,
@@ -745,12 +888,26 @@ impl PartitionWorker {
         self.sleep(delay).await;
     }
 
+    /// `error` keeps the chunk from being settled. Only its class and status are told.
+    fn replay_waits(&self, job: &ReplayJob, work: &Work, reason: WaitReason, error: &SinkError) {
+        let class = match error.class {
+            ErrorClass::Retryable => "retryable",
+            ErrorClass::Fatal => "fatal",
+        };
+        let kind = (reason == WaitReason::Sink).then(|| self.sink.kind().to_owned());
+        let status = error.status.map(|status| format!("status {status}"));
+        let about = kind.into_iter().chain([class.to_owned()]).chain(status);
+        let detail = about.collect::<Vec<_>>().join(", ");
+        (job.tally).fails(self.partition, reason, Some(work.failures), Some(detail));
+    }
+
     /// Transform the chunk's changes that have no outputs yet, and settle those that have none to
     /// send. Returns the first change that must be transformed again after a backoff (a lookup or
     /// a Python call failed); without `retries` such a change is rejected instead. A Python run cut
     /// short leaves changes for the next step.
     async fn replay_transform(
         &mut self,
+        job: &ReplayJob,
         work: &mut Work,
         retries: bool,
     ) -> Result<Option<Unready>, Interrupt> {
@@ -771,11 +928,13 @@ impl PartitionWorker {
             }
             return Ok(None);
         }
-        let stages = self.stage(changes, &|_| false).await;
+        let (tally, partition) = (&job.tally, self.partition);
+        let stage = self.stage(changes, &|_| false);
+        let stages = (tally.calling(partition, WaitReason::Lookup, None, stage)).await;
         let lookups = stages.lookup_failed();
-        let mut decisions = self
-            .staged_decisions(stages, |_| false, Some(first))
-            .await?;
+        // Only the functions take time here.
+        let decisions = self.staged_decisions(stages, |_| false, Some(first));
+        let mut decisions = (tally.calling(partition, WaitReason::Python, None, decisions)).await?;
         let mut retry = None;
         for (i, offset) in raw.into_iter().enumerate() {
             let Some((decision, _)) = self.next_decision(&mut decisions) else {
@@ -841,6 +1000,7 @@ impl PartitionWorker {
     /// outputs yet of their key keeps back. Returns the first change that must be sent again.
     async fn replay_send(
         &mut self,
+        job: &ReplayJob,
         work: &mut Work,
     ) -> Result<Option<(Offset, SinkError)>, Interrupt> {
         let mut held: HashSet<&Bytes> = HashSet::new();
@@ -857,8 +1017,10 @@ impl PartitionWorker {
         if batch.changes.is_empty() {
             return Ok(None);
         }
-        let attempts = self
-            .deliver(&batch.changes, &batch.keys, &batch.offsets)
+        let kind = Some(self.sink.kind().to_owned());
+        let deliver = self.deliver(&batch.changes, &batch.keys, &batch.offsets);
+        let attempts = (job.tally)
+            .calling(self.partition, WaitReason::Sink, kind, deliver)
             .await?;
         let mut sent: HashSet<Offset> = HashSet::new();
         let mut left: BTreeMap<Offset, Vec<Change>> = BTreeMap::new();
@@ -909,7 +1071,7 @@ impl PartitionWorker {
 
     /// `at_most_once`: transform the chunk, commit past it, send it once.
     async fn replay_once(&mut self, job: &ReplayJob, work: &mut Work) -> Result<(), Interrupt> {
-        self.replay_transform(work, false).await?;
+        self.replay_transform(job, work, false).await?;
         let mut batch = Batch::default();
         // A Python run cut short leaves a tail without outputs, for the next step.
         while let Some(item) = work.active.pop_front_if(|item| item.outputs.is_some()) {
@@ -932,15 +1094,21 @@ impl PartitionWorker {
                 handover.done();
                 return Err(interrupt);
             }
-            self.replay_interrupted(interrupt, &mut errors).await?;
+            self.replay_interrupted(&job.tally, interrupt, &mut errors)
+                .await?;
             if self.shutdown.is_cancelled() {
                 return Ok(());
             }
         }
+        job.tally.goes_on(self.partition);
         let Some(&first) = batch.offsets.first() else {
             return Ok(());
         };
-        let outcome = self.call_sink(&batch.changes, &batch.offsets).await?;
+        let kind = Some(self.sink.kind().to_owned());
+        let call = self.call_sink(&batch.changes, &batch.offsets);
+        let outcome = (job.tally)
+            .calling(self.partition, WaitReason::Sink, kind, call)
+            .await?;
         if outcome.len() != batch.changes.len() {
             let error = self.wrong_length(first, outcome.len(), batch.changes.len());
             return Err(Interrupt::Stop(error));
@@ -1074,11 +1242,12 @@ impl Handover {
             changes = lost.changes,
             "{why}"
         );
-        self.tally.lock().undelivered.push(lost);
-        (self.tally.on_loss)(LossReport {
+        let report = LossReport {
             resent: Vec::new(),
             lost: vec![lost],
-        });
+        };
+        report.apply(&mut self.tally.lock().undelivered);
+        (self.tally.on_loss)(report);
     }
 }
 

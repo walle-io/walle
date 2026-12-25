@@ -80,6 +80,27 @@ function Keys({ replay: r }: { replay: ReplayView }) {
   );
 }
 
+/** Why it does not move, since when, and how often that was tried. */
+function Waiting({
+  waiting: w,
+}: {
+  waiting: NonNullable<ReplayView["waiting"]>;
+}) {
+  return (
+    <div className="border-line bg-lagging-soft flex flex-col gap-1 rounded-md border px-3 py-2 text-sm">
+      <p>
+        <strong>It waits:</strong> {w.message}
+      </p>
+      <p className="text-muted">
+        Since <Stamp iso={w.since} />
+        {w.attempts === null
+          ? ""
+          : `, ${formatNumber(w.attempts)} attempt${w.attempts === 1 ? "" : "s"} in a row`}
+      </p>
+    </div>
+  );
+}
+
 function Failure({ error }: { error: NonNullable<ReplayView["error"]> }) {
   const at = error.partition !== null && error.partition !== undefined;
   return (
@@ -293,6 +314,7 @@ export function ReplayPage({ id }: { id: string }) {
           Could not refresh this replay; showing it as last read.
         </p>
       ) : null}
+      {r.waiting ? <Waiting waiting={r.waiting} /> : null}
       {r.warning ? (
         <p className="border-line bg-lagging-soft rounded-md border px-3 py-2 text-sm">
           {r.warning}

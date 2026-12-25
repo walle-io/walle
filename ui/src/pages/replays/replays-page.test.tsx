@@ -81,6 +81,28 @@ describe("replays page", () => {
     ).toHaveAttribute("value", "60");
   });
 
+  it("labels a replay that waits, and only that one", async () => {
+    await list(operator, {
+      "GET /api/v1/replays": () =>
+        json([
+          replay("rp-2", {
+            state: "pending",
+            waiting: {
+              reason: "max_running",
+              message: "as many replays of its pipeline run as may at once",
+              since: "2026-12-01T10:00:00Z",
+              attempts: null,
+            },
+          }),
+          replay("rp-1"),
+        ]),
+    });
+    await main().findByText("rp-1");
+    const rows = main().getAllByRole("row");
+    expect(rows[1]).toHaveTextContent("waits for its turn");
+    expect(rows[2]).not.toHaveTextContent("wait");
+  });
+
   it("shows a replay whose progress is not known", async () => {
     await list(operator, {
       "GET /api/v1/replays": () =>
@@ -413,6 +435,41 @@ describe("replay detail", () => {
       "no change was delivered: the keys may not match how the table's values are logged";
     await detail(operator, { state: "completed", warning });
     expect(await main().findByText(warning)).toBeInTheDocument();
+  });
+
+  it("says in full why a replay waits, since when, and how often it tried", async () => {
+    const message =
+      "the sink does not take its changes: they are sent again until it does (partition 0, kafka, retryable)";
+    await detail(operator, {
+      waiting: {
+        reason: "sink",
+        message,
+        since: "2026-12-01T10:01:00Z",
+        attempts: 7,
+      },
+    });
+    const shown = await main().findByText(message, { exact: false });
+    expect(shown.parentElement).toHaveTextContent("7 attempts in a row");
+    expect(shown.parentElement?.querySelector("time")).toHaveAttribute(
+      "datetime",
+      "2026-12-01T10:01:00Z"
+    );
+  });
+
+  it("shows no count of attempts when nothing was tried again", async () => {
+    await detail(operator, {
+      waiting: {
+        reason: "paused",
+        message: "its pipeline is paused",
+        since: "2026-12-01T10:01:00Z",
+        attempts: null,
+      },
+    });
+    const shown = await main().findByText("its pipeline is paused", {
+      exact: false,
+    });
+    expect(shown.parentElement).not.toHaveTextContent("attempt");
+    expect(screen.getByRole("main")).not.toHaveTextContent("null");
   });
 
   it("shows what an at_most_once replay lost, and where", async () => {

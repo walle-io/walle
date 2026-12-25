@@ -999,7 +999,7 @@ async fn api_state(
 }
 
 /// [`walle_log_sql::cluster_view`] on the API's pool.
-struct PoolClusterView(sqlx::PgPool);
+pub(crate) struct PoolClusterView(pub(crate) sqlx::PgPool);
 
 #[async_trait::async_trait]
 impl walle_api::cluster::ClusterSource for PoolClusterView {

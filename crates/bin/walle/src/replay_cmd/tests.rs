@@ -2,13 +2,18 @@ use super::*;
 use walle_api::catalog::Catalog;
 use walle_core::Position;
 use walle_core::audit::{AuditFilter, AuditResult};
+use walle_core::control::ControlStore as _;
+use walle_core::instances::{Instance, InstanceRegistry as _};
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogNamespaces as _, WriterLease};
 use walle_core::replay::{
-    LossReport, ReplayCounters, ReplayFailure, ReplayId, ReplayStore as _, Undelivered,
+    LossReport, ReplayCounters, ReplayFailure, ReplayId, ReplayStore as _, Undelivered, WaitReason,
+    Waiting,
 };
 use walle_core::retention::LogRetention as _;
 use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
-use walle_testkit::{MemoryAudit, MemoryInstances, MemoryLog, MemoryReplays, MemorySchemaRegistry};
+use walle_testkit::{
+    MemoryAudit, MemoryControls, MemoryInstances, MemoryLog, MemoryReplays, MemorySchemaRegistry,
+};
 
 const LONG_AGO: &str = "2000-01-01T00:00:00Z";
 /// Key values no output may hold.
@@ -52,6 +57,7 @@ struct Fixture {
     replays: MemoryReplays,
     schemas: MemorySchemaRegistry,
     instances: MemoryInstances,
+    controls: MemoryControls,
     audit: MemoryAudit,
     resolves: Semaphore,
 }
@@ -117,12 +123,31 @@ impl Fixture {
                 .await
                 .unwrap();
         }
+        let instances = MemoryInstances::new();
+        let report = serde_json::json!({
+            "readiness": walle_core::health::Readiness::new().report(),
+            "totals": walle_core::instances::Totals::default(),
+            "slots": [], "paused": {}, "pipelines": ["orders"],
+        });
+        // A walle that runs the replays, in single mode.
+        let worker = Instance {
+            id: uuid::Uuid::from_u128(1),
+            hostname: "host".into(),
+            version: "0".into(),
+            roles: vec!["worker".into()],
+            started_at: 1,
+            last_seen: 0,
+            config_digest: String::new(),
+            report: serde_json::from_value(report).unwrap(),
+        };
+        instances.heartbeat(&worker).await.unwrap();
         let fixture = Self {
             catalog: crate::describe::catalog(&config).unwrap(),
             logs: BTreeMap::from([("main".into(), view)]),
             replays: MemoryReplays::new(log.clone()),
             schemas,
-            instances: MemoryInstances::new(),
+            instances,
+            controls: MemoryControls::new(),
             audit: MemoryAudit::new(),
             resolves: Semaphore::new(ops::MAX_CONCURRENT_RESOLVES),
             log,
@@ -171,6 +196,8 @@ impl Fixture {
                 replays: &self.replays,
                 schemas: &self.schemas,
                 instances: &self.instances,
+                controls: &self.controls,
+                cluster: None,
                 retention: self.log.as_ref(),
                 resolves: &self.resolves,
             },
@@ -436,6 +463,7 @@ async fn a_start_as_json_is_the_apis_replay_alone_on_stdout() {
             "undelivered",
             "undelivered_ranges",
             "updated_at",
+            "waiting",
             "warning",
         ]
     );
@@ -803,6 +831,46 @@ async fn status_shows_why_a_replay_failed() {
     );
     let (out, _) = fixture.run(status(&id.0, true)).await.ok();
     assert_eq!(json(&out)["error"]["message"], "message too large");
+}
+
+#[tokio::test]
+async fn list_and_status_show_why_a_replay_waits() {
+    let fixture = Fixture::new().await;
+    let id = ReplayId(fixture.started().await);
+    let next = fixture.started().await;
+    let (out, _) = fixture.run(status(&id.0, false)).await.ok();
+    assert!(!out.contains("waiting"), "{out}");
+    fixture.replays.claim_running(&id, 1, 1).await.unwrap();
+    let waiting = Waiting {
+        reason: WaitReason::Sink,
+        since: 1_767_322_800_000_000,
+        attempts: Some(12),
+        partition: Some(1),
+        detail: Some("webhook, retryable, status 503".into()),
+    };
+    let store = &fixture.replays;
+    store.set_waiting(&id, 1, Some(&waiting)).await.unwrap();
+    let (out, _) = fixture.run(status(&id.0, false)).await.ok();
+    assert!(
+        out.contains(
+            "waiting: the sink does not take its changes: they are sent again until it does \
+             (partition 1, webhook, retryable, status 503) (since 2026-01-02T03:00:00.000000Z, 12 \
+             attempts)\n"
+        ),
+        "{out}"
+    );
+    let (out, _) = fixture.run(list(Vec::new(), false)).await.ok();
+    assert_eq!(
+        out,
+        format!(
+            "{next}\torders\tpending\t-\t0\t6\twaiting: max_running\n\
+             {id}\torders\trunning\t-\t0\t6\twaiting: sink\n"
+        )
+    );
+    let paused = fixture.controls.set_paused("orders", true, None, "op");
+    paused.await.unwrap();
+    let (out, _) = fixture.run(status(&id.0, true)).await.ok();
+    assert_eq!(json(&out)["waiting"]["reason"], "paused");
 }
 
 #[tokio::test]

@@ -1747,6 +1747,7 @@ export interface components {
              * @description Their payload bytes.
              */
             held_bytes: number | null;
+            waiting: components["schemas"]["ReplayWaitingView"] | null;
             error: components["schemas"]["ReplayErrorView"] | null;
             /**
              * @description Something to tell the operator: a replay that may not have done what was asked (changes
@@ -1767,6 +1768,27 @@ export interface components {
             updated_at: string;
             /** @description When it completed, was cancelled or failed (RFC 3339, UTC); `null` until then. */
             finished_at: string | null;
+        };
+        /**
+         * @description What a replay that does not move waits for.
+         * @enum {string}
+         */
+        ReplayWaitReason: "paused" | "sink" | "lookup" | "python" | "log" | "setup" | "max_running" | "no_instance";
+        /** @description Why an open replay does not move. */
+        ReplayWaitingView: {
+            reason: components["schemas"]["ReplayWaitReason"];
+            /**
+             * @description The reason in full. It never quotes an error's own message, which can hold row data and is
+             *     in walle's log.
+             */
+            message: string;
+            /** @description Since when, as far as is known (RFC 3339, UTC). */
+            since: string;
+            /**
+             * Format: int32
+             * @description How often in a row it was tried in vain; `null` when nothing was tried again.
+             */
+            attempts: number | null;
         };
         /** @description No members. */
         ResumeRequest: Record<string, never>;

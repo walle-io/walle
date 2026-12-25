@@ -45,6 +45,8 @@ CREATE TABLE walle.replays (
     -- What an at_most_once replay committed and may not have delivered: jsonb array of
     -- {"partition", "from", "to", "changes"}.
     undelivered jsonb NOT NULL DEFAULT '[]',
+    -- What the run at `epoch` waits for, as JSON; NULL while it goes on, and unless running.
+    waiting text,
     error text,
     error_partition int,
     error_offset bigint,

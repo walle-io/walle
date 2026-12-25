@@ -58,6 +58,7 @@ impl Eos {
                 stop: ReplayStop::default(),
                 progress: Arc::default(),
                 losses: Arc::default(),
+                waits: Arc::default(),
             },
             sink: broker.scope(SCOPE),
             broker,
@@ -82,6 +83,7 @@ impl Eos {
         epoch: u64,
     ) -> ReplayContext {
         let progress = Arc::clone(&self.f.progress);
+        let waits = Arc::clone(&self.f.waits);
         ReplayContext::exactly_once(
             self.f.probe.clone(),
             self.f.registry.clone(),
@@ -91,6 +93,7 @@ impl Eos {
         )
         .with_jitter_seed(1)
         .with_progress(Arc::new(move |delta| progress.lock().unwrap().push(delta)))
+        .with_on_waiting(Arc::new(move |w| waits.lock().unwrap().push(w)))
     }
 
     async fn run(&self, replay: &Replay, config: WorkerConfig) -> ReplayResult {
@@ -919,4 +922,31 @@ async fn a_sink_that_does_not_fit_is_refused() {
         assert!(result.cursors.is_empty());
     }
     assert_eq!(e.sink.opens(0), 0);
+}
+
+/// A transaction that does not commit, and a sink that cannot be opened, are why it waits.
+#[tokio::test(start_paused = true)]
+async fn a_failing_transactional_sink_is_why_a_replay_waits() {
+    let e = Eos::new(&[1, 2]).await;
+    e.sink
+        .script(std::iter::repeat_n(TxnScript::Retry("SECRET".into()), 100));
+    let replay = hold(&*e.f.log, &[range(0, 0, 2)]).await;
+    let running = e.f.spawn(&replay, e.context(config(), EPOCH));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let (reason, partition, attempts, detail) = told(e.f.waits_now());
+    assert_eq!((reason, partition), (WaitReason::Sink, 0));
+    assert_eq!(detail, e.sink.kind());
+    assert!(attempts > Some(1), "{attempts:?}");
+    e.f.stop.cancel.cancel();
+    running.await.unwrap();
+    assert_eq!(e.f.waits_now(), None);
+
+    let e = Eos::new(&[1, 2]).await;
+    e.sink
+        .fail_opens(usize::MAX, SinkError::retryable("SECRET"));
+    let replay = hold(&*e.f.log, &[range(0, 0, 2)]).await;
+    let _running = e.f.spawn(&replay, e.context(config(), EPOCH));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let (reason, _, attempts, _) = told(e.f.waits_now());
+    assert_eq!((reason, attempts), (WaitReason::Sink, None));
 }

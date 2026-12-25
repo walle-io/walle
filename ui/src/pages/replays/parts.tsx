@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useCallback } from "react";
 import { api, unwrap } from "../../api/client";
+import type { components } from "../../api/schema.gen";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
@@ -13,6 +14,26 @@ import { isOpen } from "./queries";
 
 export function NeedsDataRead() {
   return <Badge>Needs data:read</Badge>;
+}
+
+type WaitReason = components["schemas"]["ReplayWaitReason"];
+
+const WAITS: Record<WaitReason, string> = {
+  paused: "pipeline paused",
+  sink: "waits for the sink",
+  lookup: "waits for a lookup",
+  python: "waits for a Python call",
+  log: "waits for the log",
+  setup: "cannot start its run yet",
+  max_running: "waits for its turn",
+  no_instance: "no instance can run it",
+};
+
+/** Why an open replay does not move, in short; the detail page has the reason in full. */
+export function WaitingLabel({ replay: r }: { replay: ReplayView }) {
+  return r.waiting ? (
+    <span className="text-lagging text-xs">{WAITS[r.waiting.reason]}</span>
+  ) : null;
 }
 
 /** The sink a replay goes to. */

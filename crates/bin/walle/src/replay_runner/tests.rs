@@ -35,6 +35,10 @@ enum Act {
     FailsAndHangs(ReplayFailure),
     /// Says that it fails, if it does, and after a while that it lost [`batch`]; then ends so.
     Loses(Option<ReplayFailure>, Duration, ReplayEnd),
+    /// Waits for its sink from the first second on, in a new attempt every 10 s, until the 30th.
+    Waits,
+    /// Waits for its sink until it is stopped, and does not say that it ends.
+    WaitsUntilStopped,
     /// Runs until it is stopped, and loses [`batch`] by that.
     LosesWhenStopped,
     Panic,
@@ -124,6 +128,17 @@ fn batch() -> Undelivered {
     }
 }
 
+/// What a run that waits says, with a part of a secret in it.
+fn waits(attempt: u32) -> Waiting {
+    Waiting {
+        reason: WaitReason::Sink,
+        since: 1_700_000_000_000_000,
+        attempts: Some(attempt),
+        partition: Some(0),
+        detail: Some("s3cretvalue".into()),
+    }
+}
+
 fn lost_batch() -> LossReport {
     LossReport {
         resent: vec![],
@@ -165,6 +180,7 @@ impl Deliver for Scripted {
                 on_progress,
                 on_failure,
                 on_loss,
+                on_waiting,
                 ..
             } = request;
             let counting = async {
@@ -181,7 +197,11 @@ impl Deliver for Scripted {
                         tokio::time::sleep(after).await;
                         end
                     }
-                    Act::UntilStopped => stopped(&stop, guard, Duration::MAX).await.unwrap(),
+                    Act::UntilStopped => {
+                        // As a run does at its first report.
+                        on_waiting(None);
+                        stopped(&stop, guard, Duration::MAX).await.unwrap()
+                    }
                     Act::Stuck => {
                         stop.cancel.cancelled().await;
                         ReplayEnd::Cancelled
@@ -198,6 +218,18 @@ impl Deliver for Scripted {
                         tokio::time::sleep(after).await;
                         on_loss(lost_batch());
                         end
+                    }
+                    Act::Waits => {
+                        for attempt in 1..=3 {
+                            on_waiting(Some(waits(attempt)));
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                        }
+                        on_waiting(None);
+                        stopped(&stop, guard, Duration::MAX).await.unwrap()
+                    }
+                    Act::WaitsUntilStopped => {
+                        on_waiting(Some(waits(1)));
+                        stopped(&stop, guard, Duration::MAX).await.unwrap()
                     }
                     Act::LosesWhenStopped => {
                         let end = stopped(&stop, guard, Duration::MAX).await.unwrap();
@@ -230,6 +262,7 @@ struct Store {
     fail_finish: AtomicUsize,
     fail_progress: AtomicUsize,
     fail_losses: AtomicUsize,
+    fail_waiting: AtomicUsize,
     /// Another member claims this one just before the next claim gets through.
     claimed_first: Mutex<Option<ReplayId>>,
     /// Cancels the replay before a `finish` gets through.
@@ -309,6 +342,17 @@ impl ReplayStore for Store {
         self.inner.progress(id, epoch, delta).await
     }
 
+    async fn set_waiting(
+        &self,
+        id: &ReplayId,
+        epoch: u64,
+        waiting: Option<&Waiting>,
+    ) -> Result<(), ReplayError> {
+        self.called("set_waiting");
+        self.fails(&self.fail_waiting)?;
+        self.inner.set_waiting(id, epoch, waiting).await
+    }
+
     async fn record_losses(&self, id: &ReplayId, report: &LossReport) -> Result<(), ReplayError> {
         self.called("record_losses");
         self.fails(&self.fail_losses)?;
@@ -372,6 +416,7 @@ impl Fixture {
             fail_finish: AtomicUsize::new(0),
             fail_progress: AtomicUsize::new(0),
             fail_losses: AtomicUsize::new(0),
+            fail_waiting: AtomicUsize::new(0),
             claimed_first: Mutex::default(),
             cancel_first: AtomicBool::new(false),
         };
@@ -816,6 +861,80 @@ async fn a_stop_stores_what_was_lost_or_gives_up() {
         assert_eq!(undelivered.is_empty(), away);
         assert_eq!(logs.text().contains("counts too few"), away);
     }
+}
+
+/// Why a run waits is in the record while it does, written when it changes and not every second,
+/// tried again when the store is away, and masked. It is gone when the replay goes on.
+#[tokio::test(start_paused = true)]
+async fn why_a_run_waits_is_stored_until_it_goes_on() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    f.store.fail_waiting.store(2, Ordering::SeqCst);
+    let deliver = Arc::new(Scripted::new(|_, _| Act::Waits));
+    let config = Config::parse_with_env(
+        "system_db: postgres://u:${TOKEN}@db/sys\nsources: []\npipelines: []\n",
+        |name| (name == "TOKEN").then(|| "s3cretvalue".into()),
+    )
+    .unwrap();
+    let runner = ReplayRunner {
+        interpolated: Arc::clone(&config.interpolated),
+        ..f.runner(deliver, Leases::Single { epoch: EPOCH })
+    };
+    let _process = Process::start(runner);
+    let masked = |attempt| {
+        Some(Waiting {
+            detail: Some("${TOKEN}".into()),
+            ..waits(attempt)
+        })
+    };
+    for attempt in 1..=3 {
+        until(async || f.replay(&id).await.waiting == masked(attempt)).await;
+    }
+    until(async || f.replay(&id).await.waiting.is_none()).await;
+    seconds(30).await;
+    assert_eq!(f.state(&id).await, ReplayState::Running);
+    assert_eq!(f.store.calls("set_waiting"), 2 + 3 + 1);
+}
+
+/// A run that is stopped while it waits takes the reason with it: nobody runs the replay then.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_run_leaves_no_reason() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let deliver = Arc::new(Scripted::new(|_, _| Act::WaitsUntilStopped));
+    let process = f.single(&deliver);
+    until(async || f.replay(&id).await.waiting.is_some()).await;
+    process.stop().await;
+    let replay = f.replay(&id).await;
+    assert_eq!(replay.state, ReplayState::Running);
+    assert_eq!(replay.waiting, None);
+}
+
+/// A run that cannot be prepared says so, with how often it was tried.
+#[tokio::test(start_paused = true)]
+async fn a_run_that_cannot_be_prepared_says_so() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let deliver = Arc::new(Scripted::new(|_, earlier| match earlier {
+        0..5 => Act::Retry,
+        _ => Act::UntilStopped,
+    }));
+    let _process = f.single(&deliver);
+    let mut seen = BTreeSet::new();
+    until(async || {
+        let waiting = f.replay(&id).await.waiting;
+        if let Some(waiting) = &waiting {
+            assert_eq!(waiting.reason, WaitReason::Setup);
+            seen.insert((waiting.since, waiting.attempts));
+        }
+        deliver.runs().len() > 5 && waiting.is_none()
+    })
+    .await;
+    let attempts: Vec<_> = seen.iter().map(|(_, n)| n.unwrap()).collect();
+    assert_eq!(attempts, [1, 2, 3, 4, 5]);
+    let since: BTreeSet<_> = seen.iter().map(|(since, _)| since).collect();
+    assert_eq!(since.len(), 1);
+    assert_eq!(f.state(&id).await, ReplayState::Running);
 }
 
 /// A panic fails its replay, wherever it is, and nothing else: the next replay runs.
@@ -1404,6 +1523,7 @@ fn request(replay: Replay) -> RunRequest {
         on_progress: Arc::new(|_| {}),
         on_failure: Arc::new(|_| {}),
         on_loss: Arc::new(|_| {}),
+        on_waiting: Arc::new(|_| {}),
         remaining: Arc::default(),
     }
 }

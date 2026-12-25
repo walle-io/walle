@@ -293,9 +293,25 @@ The last three are final. A replay cannot be resumed after one of them, but you 
 - **Restarts and crashes** do not end a replay. The process goes on at the last recorded position
   when it is back; in distributed mode another instance with the `worker` role takes over once the
   lease has expired.
-- **A running replay that does not move** has a paused pipeline or a sink that is away. The status
-  does not say which: look at the pipeline, and in walle's log for `replayed changes not delivered,
-retrying them`.
+- **A replay that does not move says why**, since when, and how many times in a row it tried:
+  `waiting: the sink does not take its changes: they are sent again until it does (partition 0, kafka,
+  retryable) (since 2026-01-02T10:12:07.120934Z, 14 attempts)`. The list shows the reason alone:
+
+  | Reason        | It waits for                                                                      |
+  | ------------- | --------------------------------------------------------------------------------- |
+  | `paused`      | its pipeline to be resumed                                                        |
+  | `sink`        | the sink, which refuses its changes for now or has not answered for 10 s          |
+  | `lookup`      | an enrichment lookup that fails or does not answer                                |
+  | `python`      | a Python call that does not finish                                                |
+  | `log`         | the system DB, which fails                                                        |
+  | `setup`       | something its run needs at the start, such as the table schemas for its functions |
+  | `max_running` | its turn: `log.replay.max_running` replays of the pipeline run (`pending`)        |
+  | `no_instance` | an instance with the `worker` role and with its pipeline and target in the config |
+
+  It never shows the error's own message, which can quote row data: walle's log has that. When
+  several partitions wait, it names the one that has waited longest. A replay held back by its
+  `--rate` is not waiting. `max_running` and `no_instance` count from when the replay was created, or,
+  if it ran before, from the last change of its status.
 - **Counts.** `delivered`, `filtered` and `skipped` count changes read from the log, not the
   messages a [fan-out](/walle/concepts/transforms/#fan-out) makes of them. `filtered` includes what
   the selection left out; `skipped` are changes whose transform failed under
@@ -338,7 +354,8 @@ refuses one, changes of other keys in the same batch may have arrived already, s
 can have delivered up to one batch per partition past its cursor. A new replay from the cursor
 sends them again.
 
-**A Python call that never returns** does not fail the replay: it waits, as live delivery does.
+**A Python call that never returns** does not fail the replay: it waits, as live delivery does, and
+the status says so.
 Cancel it, or restart the process.
 
 ### Go on after a failure
@@ -464,7 +481,7 @@ needs the config file and no running API. A replay is delivered by a running wal
 
 ```sh
 walle replay list --pipeline orders --state running pending   # newest first
-# id, pipeline, state, target or -, delivered, entries left, and a warning if there is one
+# id, pipeline, state, target or -, delivered, entries left; why it waits and a warning, if any
 walle replay status rp-7-4f2a9c1e --json
 walle replay cancel rp-7-4f2a9c1e --yes
 walle describe --connect                                      # each pipeline's open replays

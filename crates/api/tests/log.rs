@@ -99,6 +99,7 @@ fn catalog(grace: Option<Duration>) -> Catalog {
         interval: Duration::from_secs(30),
         orphan_grace: grace,
         backlog: BacklogLimits::default(),
+        replay_max_running: 1,
     })
 }
 

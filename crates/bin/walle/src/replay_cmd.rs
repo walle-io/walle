@@ -18,16 +18,18 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Map, Value as Json};
 use tokio::sync::Semaphore;
+use walle_api::cluster::ClusterSource;
 use walle_api::ops::replay::{self as ops, Cancelled, Deps, Field, OpError, Preview, StartRequest};
 use walle_api::routes::replays::{ReplayPreview, view};
 use walle_core::SourceId;
 use walle_core::audit::{AuditError, AuditStore};
+use walle_core::cluster::ClusterMode;
 use walle_core::log::{LogError, LogStore, Offset};
 use walle_core::replay::{Replay, ReplayError, ReplayState, RequestedRange, Selection};
 use walle_core::schema::SchemaError;
 
 use crate::config::Config;
-use crate::run::RunError;
+use crate::run::{PoolClusterView, RunError};
 use crate::system::{PoolRole, Purpose, SystemDb};
 
 /// The exit code of an argument that cannot be used, as clap's.
@@ -262,6 +264,8 @@ pub enum ReplayCliError {
     #[error(transparent)]
     Audit(#[from] AuditError),
     #[error(transparent)]
+    Controls(#[from] walle_core::control::ControlError),
+    #[error(transparent)]
     Instances(#[from] walle_core::instances::InstanceError),
     /// The replay is as the command meant to leave it, whatever could be said of it.
     #[error(
@@ -363,6 +367,13 @@ pub async fn connect_and_run_replay(
     let schemas = system.schemas(PoolRole::Api).await?;
     let instances = system.instances(PoolRole::Api).await?;
     let retention = system.retention(PoolRole::Api).await?;
+    let controls = system.controls_store(PoolRole::Api).await?;
+    let cluster = match system.pg_pool(PoolRole::Api) {
+        Some(pool) if config.cluster_mode() == ClusterMode::Distributed => {
+            Some(PoolClusterView(pool?))
+        }
+        _ => None,
+    };
     let audit = system.audit(PoolRole::Api).await?;
     let resolves = Semaphore::new(ops::MAX_CONCURRENT_RESOLVES);
     let actor = crate::log_cmd::actor();
@@ -373,6 +384,8 @@ pub async fn connect_and_run_replay(
             replays: replays.as_ref(),
             schemas: schemas.as_ref(),
             instances: instances.as_ref(),
+            controls: controls.as_ref(),
+            cluster: cluster.as_ref().map(|c| c as &dyn ClusterSource),
             retention: retention.as_ref(),
             resolves: &resolves,
         },
@@ -829,6 +842,9 @@ async fn list(
             replay.counters.delivered,
             number(progress.entries_left),
         )?;
+        if let Some(waiting) = &progress.waiting {
+            write!(out, "\twaiting: {}", waiting.reason)?;
+        }
         if let Some(warning) = ops::warning(&replay, &progress) {
             write!(out, "\twarning: {warning}")?;
         }
@@ -887,6 +903,18 @@ fn describe(r: &Replay, p: &ops::Progress) -> String {
         p.delivery.clone().unwrap_or_else(|| "unknown".to_owned()),
     );
     line("state", r.state.to_string());
+    if let Some(waiting) = &p.waiting {
+        let attempts = match waiting.attempts {
+            None => String::new(),
+            Some(1) => ", 1 attempt".to_owned(),
+            Some(n) => format!(", {n} attempts"),
+        };
+        let since = rfc3339(waiting.since);
+        line(
+            "waiting",
+            format!("{} (since {since}{attempts})", waiting.message()),
+        );
+    }
     line(
         "selection",
         match r.selection {

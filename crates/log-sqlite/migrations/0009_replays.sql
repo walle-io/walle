@@ -25,7 +25,8 @@ DROP TABLE replays_guard;
 -- `ranges` a JSON array of {"partition", "from", "to", "cursor"} (the cursor is set when it ends),
 -- `tables` a JSON array of strings, `keys` a JSON array of key objects (row data). `undelivered` is
 -- what an at_most_once replay committed and may not have delivered: a JSON array of
--- {"partition", "from", "to", "changes"}.
+-- {"partition", "from", "to", "changes"}. `waiting` is what the run at `epoch` waits for, a JSON
+-- document; NULL while it goes on, and unless running.
 CREATE TABLE replays (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
@@ -44,6 +45,7 @@ CREATE TABLE replays (
     filtered INTEGER NOT NULL DEFAULT 0,
     skipped INTEGER NOT NULL DEFAULT 0,
     undelivered TEXT NOT NULL DEFAULT '[]',
+    waiting TEXT,
     error TEXT,
     error_partition INTEGER,
     error_offset INTEGER,

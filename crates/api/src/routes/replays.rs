@@ -24,6 +24,7 @@ use crate::authz::{Action, Resource};
 use crate::context::ApiContext;
 use crate::dto::{
     ReplayErrorView, ReplayRangeView, ReplaySelectionView, ReplayUndeliveredView, ReplayView,
+    ReplayWaitingView,
 };
 use crate::error::{ApiError, JsonBody, ProblemResponses};
 use crate::ops::replay::{self as ops, Cancelled, Deps, OpError, Preview, Progress, StartRequest};
@@ -211,6 +212,12 @@ pub fn view(replay: Replay, progress: Progress, data: bool) -> ReplayView {
         entries_left: progress.entries_left,
         held_entries: progress.held.map(|h| h.entries),
         held_bytes: progress.held.map(|h| h.bytes),
+        waiting: progress.waiting.map(|waiting| ReplayWaitingView {
+            message: waiting.message(),
+            reason: waiting.reason.into(),
+            since: rfc3339(waiting.since),
+            attempts: waiting.attempts,
+        }),
         error,
         warning,
         epoch: replay.epoch,
@@ -228,6 +235,8 @@ fn deps(state: &ApiState) -> Deps<'_> {
         replays: state.replays.as_ref(),
         schemas: state.schemas.as_ref(),
         instances: state.instances.as_ref(),
+        controls: state.controls.as_ref(),
+        cluster: state.cluster.as_deref(),
         retention: state.retention.as_ref(),
         resolves: &state.replay_resolves,
     }

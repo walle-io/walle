@@ -11,6 +11,7 @@ import {
   CancelDialog,
   ReplayProgress,
   targetText,
+  WaitingLabel,
 } from "../replays/parts";
 import { isOpen, replaysQuery } from "../replays/queries";
 import { StartReplayDialog } from "../replays/start-dialog";
@@ -70,6 +71,7 @@ export function ReplaysPanel({ pipeline }: { pipeline: string }) {
                   {r.id}
                 </Link>
                 <JobStateBadge state={r.state} />
+                <WaitingLabel replay={r} />
                 <span className="text-muted">to {targetText(r.target)}</span>
                 <span className="text-faint">
                   <Stamp iso={r.created_at} />

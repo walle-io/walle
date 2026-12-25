@@ -20,6 +20,7 @@ import {
   ReplayCounters,
   ReplayProgress,
   targetText,
+  WaitingLabel,
 } from "./parts";
 import type { ReplayState, ReplayView } from "./queries";
 import { REPLAY_STATES, replaysQuery } from "./queries";
@@ -51,6 +52,7 @@ function Row({
       <Td label="State">
         <div className="flex flex-col items-start gap-1 py-1">
           <JobStateBadge state={r.state} />
+          <WaitingLabel replay={r} />
           {r.warning ? (
             <span className="text-lagging max-w-72 text-xs break-words">
               {r.warning}

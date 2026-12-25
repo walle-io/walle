@@ -90,6 +90,8 @@ pub struct ApiState {
     pub replay_resolves: Arc<tokio::sync::Semaphore>,
     /// Every pipeline's pause state (D19), which the API sets.
     pub controls: Arc<dyn ControlStore>,
+    /// The member and lease tables; `Some` exactly in distributed mode.
+    pub cluster: Option<Arc<dyn ClusterSource>>,
     /// The status of the sources and pipelines, from the stores above. Its rate sampler is
     /// started by whoever serves the API ([`StatusService::spawn_sampler`]).
     pub status: Arc<StatusService>,
@@ -279,6 +281,7 @@ impl ApiState {
                 crate::ops::replay::MAX_CONCURRENT_RESOLVES,
             )),
             controls: stores.controls,
+            cluster: stores.cluster,
             status,
             limits: Arc::new(Limits::new(&config.rate_limit)?),
             audit_events: crate::audit::events_counter(&meter),

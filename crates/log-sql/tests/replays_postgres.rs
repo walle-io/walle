@@ -68,6 +68,7 @@ conformance!(
     of_two_cancels_one_gets_the_ended_replay,
     store_writes_are_epoch_fenced,
     losses_are_kept_through_takeovers_and_ends,
+    a_waiting_reason_ends_with_its_run,
     finish_needs_a_failure_exactly_when_failed,
     claims_respect_the_limit,
     racing_claims_respect_the_limit,

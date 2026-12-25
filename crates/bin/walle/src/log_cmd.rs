@@ -86,6 +86,7 @@ pub fn log_settings(config: &Config) -> LogSettings {
         interval: config.log.retention.interval,
         orphan_grace: config.log.orphan_grace,
         backlog: config.backlog_limits_default(),
+        replay_max_running: config.log.replay.max_running,
     }
 }
 
@@ -678,6 +679,7 @@ pipelines:
                 max_age: None,
                 discard: walle_core::retention::BacklogDiscard::Old,
             },
+            replay_max_running: 1,
         };
         log_status(
             &usage,

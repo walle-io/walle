@@ -34,6 +34,11 @@
 //! after that until this process stops. A process that dies takes with it what it has not stored,
 //! and nobody can count the batches it was sending.
 //!
+//! **Waits.** What a run waits for is stored with its progress, when it changes
+//! ([`ReplayStore::set_waiting`]), and cleared when the run ends while its replay does not. A pause,
+//! a full `max_running` and a target nobody has are not stored: whoever shows a replay reads them
+//! where they are decided, so they need no runner that lives and are never out of date.
+//!
 //! **Isolation.** A run has its own sink, Python step, enrichment connections and metrics, and
 //! shares the pipeline's pause. Each run is a task of its own: one that panics fails its replay.
 //! Nothing here ends the process or touches its readiness.
@@ -51,12 +56,13 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use walle_core::cluster::{ClusterView, CoordinatorHandle, LeaseGuard, LeaseName, MemberId};
 use walle_core::log::ConsumerLease;
+pub use walle_core::replay::REPLAYS_SCOPE;
 use walle_core::replay::{
     LossReport, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplayState,
-    ReplayStore,
+    ReplayStore, WaitReason, Waiting, target_item,
 };
 use walle_telemetry::ReplayMetrics;
-use walle_worker::{OnFailure, OnLoss, OnProgress, ReplayEnd, ReplayResult, ReplayStop};
+use walle_worker::{OnFailure, OnLoss, OnProgress, OnWaiting, ReplayEnd, ReplayResult, ReplayStop};
 
 use crate::config::{Config, Interpolated};
 
@@ -78,18 +84,6 @@ const RETRY_MAX: Duration = Duration::from_secs(30);
 const ABORT_WAIT: Duration = Duration::from_secs(1);
 /// Minimum time between two warnings about a store that cannot be read.
 const WARN_EVERY: Duration = Duration::from_secs(60);
-
-/// The membership scope of the processes that run replays; its items are [`target_item`]s.
-pub const REPLAYS_SCOPE: &str = "replays";
-
-/// What a member that can deliver replays of `pipeline`, which reads `source`, to `target` lists. A
-/// source id has no `/` and a pipeline id no `~`.
-fn target_item(source: &str, pipeline: &str, target: Option<&str>) -> String {
-    match target {
-        None => format!("{source}/{pipeline}"),
-        Some(target) => format!("{source}/{pipeline}~{target}"),
-    }
-}
 
 /// Everything `config` can deliver replays to, as this process tells the other members.
 pub(crate) fn target_items(config: &Config) -> Vec<String> {
@@ -138,6 +132,7 @@ pub(crate) struct RunRequest {
     pub on_progress: OnProgress,
     pub on_failure: OnFailure,
     pub on_loss: OnLoss,
+    pub on_waiting: OnWaiting,
     pub remaining: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -422,6 +417,7 @@ impl ReplayRunner {
             recorded: Arc::clone(&recorded),
             uncounted: Arc::default(),
             losses: Arc::default(),
+            waiting: Arc::default(),
         };
         let replay = replay.clone();
         let task = state.tasks.spawn(async move {
@@ -560,6 +556,19 @@ fn add(to: &mut ReplayCounters, delta: ReplayCounters) {
     to.skipped += delta.skipped;
 }
 
+/// Why the run waits.
+#[derive(Default)]
+struct Wait {
+    now: Option<Waiting>,
+    /// What the store has: nothing, once the replay is claimed.
+    stored: Option<Waiting>,
+}
+
+fn unix_micros() -> i64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+}
+
 /// Whether the store refused a runner's call, as opposed to not having done it.
 fn refused(error: &ReplayError) -> bool {
     !matches!(error, ReplayError::Backend(_) | ReplayError::Log(_))
@@ -573,6 +582,7 @@ struct Attempt {
     recorded: Arc<AtomicBool>,
     uncounted: Uncounted,
     losses: Losses,
+    waiting: Arc<Mutex<Wait>>,
 }
 
 impl Attempt {
@@ -617,6 +627,10 @@ impl Attempt {
         let end = self.run_claimed(&replay, &hold, first_run).await;
         // Whatever ended it, and before the lease goes back: the next run must find it.
         self.store_losses(id).await;
+        if !matches!(end, ReplayEnd::Completed | ReplayEnd::Failed(_)) {
+            self.waits(None);
+            self.store_waiting(id, epoch).await;
+        }
         let lost = end == ReplayEnd::LeaseLost;
         let outcome = match end {
             ReplayEnd::Completed | ReplayEnd::Failed(_) => {
@@ -691,6 +705,13 @@ impl Attempt {
                 (losses.lock().unwrap_or_else(PoisonError::into_inner)).extend(report);
             })
         };
+        let on_waiting: OnWaiting = {
+            let waiting = Arc::clone(&self.waiting);
+            Arc::new(move |now| {
+                waiting.lock().unwrap_or_else(PoisonError::into_inner).now = now;
+            })
+        };
+        let mut setup: Option<Waiting> = None;
         let on_failure: OnFailure = Arc::new(move |why| {
             failed.send_replace(Some(why.clone()));
         });
@@ -705,6 +726,7 @@ impl Attempt {
                 on_progress: Arc::clone(&on_progress),
                 on_failure: Arc::clone(&on_failure),
                 on_loss: Arc::clone(&on_loss),
+                on_waiting: Arc::clone(&on_waiting),
                 remaining: running.remaining(),
             };
             let deliver = Arc::clone(&self.runner.deliver);
@@ -740,6 +762,17 @@ impl Attempt {
                 Err(_) => return ReplayEnd::Shutdown,
             };
             tracing::warn!(replay = %replay.id, error = why, retry_in = ?wait, "cannot start a replay's run");
+            // Until a run says otherwise, which it does within a second.
+            let failed = setup.get_or_insert_with(|| Waiting {
+                reason: WaitReason::Setup,
+                since: unix_micros(),
+                attempts: Some(0),
+                partition: None,
+                detail: None,
+            });
+            failed.attempts = failed.attempts.map(|n| n.saturating_add(1));
+            self.waits(setup.clone());
+            self.store_waiting(&replay.id, hold.lease.epoch).await;
             if let Some(end) = stopped(&self.stop, hold.guard().cloned(), wait).await {
                 return end;
             }
@@ -747,10 +780,42 @@ impl Attempt {
         }
     }
 
+    fn waits(&self, now: Option<Waiting>) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting.now = now;
+    }
+
+    /// Stores why the run waits, if that is not what the record says. What cannot be stored now is
+    /// tried the next time; a refusal means that the record is not this run's any more, or has no
+    /// reason any more because the replay ended.
+    async fn store_waiting(&self, id: &ReplayId, epoch: u64) {
+        let slot = || self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = {
+            let waiting = slot();
+            if waiting.now == waiting.stored {
+                return;
+            }
+            waiting.now.clone()
+        };
+        let masked = now.clone().map(|mut waiting| {
+            let mask = |detail| self.runner.interpolated.mask(detail);
+            waiting.detail = waiting.detail.map(mask);
+            waiting
+        });
+        let stored = self.runner.store.set_waiting(id, epoch, masked.as_ref());
+        match stored.await {
+            Err(error) if !refused(&error) => {
+                tracing::warn!(replay = %id, %error, "cannot store why a replay waits; retrying");
+            }
+            _ => slot().stored = now,
+        }
+    }
+
     /// Adds what was counted and lost since the last time to the replay's record. What cannot be
-    /// stored now is added the next time.
+    /// stored now is added the next time. Then why it waits, if that changed.
     async fn store_progress(&self, replay: &Replay, epoch: u64) {
         self.store_losses(&replay.id).await;
+        self.store_waiting(&replay.id, epoch).await;
         if let Err(error) = self.count(replay, epoch).await {
             tracing::warn!(replay = %replay.id, %error, "cannot store a replay's progress; retrying");
         }

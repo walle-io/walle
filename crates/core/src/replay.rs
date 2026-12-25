@@ -34,10 +34,12 @@ use crate::{Change, SourceId, Value};
 mod keys;
 mod resolve;
 mod undelivered;
+mod waiting;
 
 pub use keys::canonical_keys;
 pub use resolve::{ReplayRequest, RequestedRange, check_retained, resolve};
 pub use undelivered::{LossReport, Undelivered};
+pub use waiting::{WaitReason, Waiting};
 
 /// Identifier of one replay: `rp-<seq>-<random>`, for example `rp-7-4f2a9c1e`.
 ///
@@ -80,6 +82,18 @@ pub fn replay_group(pipeline: &str, id: &ReplayId) -> ConsumerGroup {
 /// as [`replay_group`].
 pub fn replay_scope(pipeline: &str, id: &ReplayId) -> String {
     format!("{pipeline}~{id}")
+}
+
+/// The membership scope of the processes that run replays; its items are [`target_item`]s.
+pub const REPLAYS_SCOPE: &str = "replays";
+
+/// What a member that can deliver replays of `pipeline`, which reads `source`, to `target` lists. A
+/// source id has no `/` and a pipeline id no `~`.
+pub fn target_item(source: &str, pipeline: &str, target: Option<&str>) -> String {
+    match target {
+        None => format!("{source}/{pipeline}"),
+        Some(target) => format!("{source}/{pipeline}~{target}"),
+    }
 }
 
 /// One partition's range of a replay: `[from, to)`, with `cursor` the next offset to deliver once
@@ -367,6 +381,9 @@ pub struct Replay {
     /// What it committed under `at_most_once` and may not have delivered, by partition and offset;
     /// always empty under the other guarantees.
     pub undelivered: Vec<Undelivered>,
+    /// What the run at `epoch` waited for when it last said so; `None` unless Running. Only the
+    /// reasons a run knows, and not whether that run still lives.
+    pub waiting: Option<Waiting>,
     /// Why it failed.
     pub failure: Option<ReplayFailure>,
     pub created_by: Option<String>,
@@ -396,6 +413,7 @@ impl fmt::Debug for Replay {
             .field("epoch", &self.epoch)
             .field("counters", &self.counters)
             .field("undelivered", &self.undelivered)
+            .field("waiting", &self.waiting)
             .field("failure", &self.failure)
             .field("created_by", &self.created_by)
             .field("created_at", &self.created_at)
@@ -680,8 +698,8 @@ pub const NO_LIMIT: u32 = u32::MAX;
 /// hold on the log change together.
 ///
 /// The runner's calls ([`claim_running`](Self::claim_running), [`progress`](Self::progress),
-/// [`finish`](Self::finish)) are fenced like a consumer's commits: an epoch below the recorded
-/// one is [`ReplayError::Fenced`], and `claim_running` and `progress` record any other. Every call
+/// [`set_waiting`](Self::set_waiting), [`finish`](Self::finish)) are fenced like a consumer's commits: an epoch below the recorded
+/// one is [`ReplayError::Fenced`], and all but `finish` record any other. Every call
 /// on an unknown id is
 /// [`ReplayError::NotFound`], every change to a replay in a terminal state
 /// [`ReplayError::Finished`] ([`record_losses`](Self::record_losses) is the exception); a refused
@@ -738,6 +756,16 @@ pub trait ReplayStore: Send + Sync {
         id: &ReplayId,
         epoch: u64,
         delta: ReplayCounters,
+    ) -> Result<(), ReplayError>;
+
+    /// Only while Running: what the replay waits for from now on, `None` when it goes on.
+    /// [`claim_running`](Self::claim_running) and every end clear it, so that no reason outlives
+    /// the run that gave it.
+    async fn set_waiting(
+        &self,
+        id: &ReplayId,
+        epoch: u64,
+        waiting: Option<&Waiting>,
     ) -> Result<(), ReplayError>;
 
     /// Store what a run lost ([`LossReport::apply`]). Unfenced, and the one change a replay in a
@@ -1211,6 +1239,7 @@ mod tests {
             epoch: 5,
             counters: ReplayCounters::default(),
             undelivered: vec![],
+            waiting: None,
             failure: None,
             created_by: None,
             created_at: 0,
