@@ -183,6 +183,10 @@ impl SinkFactory for NatsSinkFactory {
         generator.subschema_for::<NatsConfig>()
     }
 
+    fn address_fields(&self) -> &'static [&'static str] {
+        &["subject"]
+    }
+
     fn route_fields(&self) -> &'static [RouteField] {
         &[
             RouteField {

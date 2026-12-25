@@ -1599,6 +1599,12 @@ export interface components {
              *     table, key and pipeline filters.
              */
             max_entries: number;
+            /**
+             * @description With a `target`: the fields of the pipeline's `route`, such as `topic`, that take the place
+             *     of the target's own address, so that the changes may go to the same place as live ones.
+             *     Empty when they go where the target's config says.
+             */
+            routed_by: string[];
         };
         /** @description One partition's range of a dry run. */
         ReplayPreviewRange: {

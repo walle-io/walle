@@ -80,8 +80,9 @@ export function ReplayWarning({
     <div className="border-line bg-lagging-soft text-ink flex flex-col gap-1 rounded-md border px-3 py-2 text-sm">
       <p>
         Replayed changes go out beside live ones: a consumer that applies state
-        may see an old value after a newer one. Order by <code>position</code>{" "}
-        or <code>offset</code> where that matters.
+        may see an old value after a newer one. Order by <code>offset</code>{" "}
+        where that matters, and by <code>output_index</code> within one change
+        that the transform turned into several.
       </p>
       <p data-testid="replay-destination">
         They go to <strong>{destination(form, pipeline)}</strong>.

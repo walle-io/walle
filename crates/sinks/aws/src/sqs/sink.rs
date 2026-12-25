@@ -412,6 +412,10 @@ impl SinkFactory for SqsSinkFactory {
         generator.subschema_for::<SqsConfig>()
     }
 
+    fn address_fields(&self) -> &'static [&'static str] {
+        &["queue_url"]
+    }
+
     fn route_fields(&self) -> &'static [RouteField] {
         &[
             RouteField {

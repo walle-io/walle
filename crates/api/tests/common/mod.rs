@@ -154,8 +154,15 @@ fn replay_catalog(keep: std::time::Duration) -> Catalog {
     let warehouse = ReplayTarget {
         kind: "kafka".into(),
         delivery: "exactly_once".into(),
+        routed_by: Vec::new(),
     };
-    orders.replay_targets = BTreeMap::from([("warehouse".into(), warehouse)]);
+    // The pipeline's route sets its topic.
+    let routed = ReplayTarget {
+        routed_by: vec!["topic".into()],
+        ..warehouse.clone()
+    };
+    orders.replay_targets =
+        BTreeMap::from([("warehouse".into(), warehouse), ("routed".into(), routed)]);
     let mut config = TransformConfig::default();
     config.tables.exclude = vec!["public.secret".into()];
     orders.transform = Arc::new(Transform::compile(&config, &[]).unwrap());

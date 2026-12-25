@@ -374,6 +374,13 @@ pub trait SinkFactory: Send + Sync {
         &[]
     }
 
+    /// Those of [`route_fields`](Self::route_fields) that take the place of the address in
+    /// `sink.config` (a topic, a queue), so that a routed change does not go where the config says.
+    /// Not one that only adds to that address, nor one that changes the record and not where it goes.
+    fn address_fields(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// The JSON Schema of this kind's `sink.config`, for the generated config schema and
     /// reference (D4); `generator` collects the definitions it refers to. Default: any value.
     fn config_schema(&self, _generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
@@ -449,6 +456,12 @@ impl SinkRegistry {
     /// Route fields of a registered kind; `None` if the kind is unknown.
     pub fn route_fields(&self, kind: &str) -> Option<&'static [crate::RouteField]> {
         self.factories.get(kind).map(|f| f.route_fields())
+    }
+
+    /// The route fields of a registered kind that replace its configured address
+    /// ([`SinkFactory::address_fields`]); none if the kind is unknown.
+    pub fn address_fields(&self, kind: &str) -> &'static [&'static str] {
+        self.factories.get(kind).map_or(&[], |f| f.address_fields())
     }
 
     /// The `sink.config` schema of a registered kind; `None` if the kind is unknown.

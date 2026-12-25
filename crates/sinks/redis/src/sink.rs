@@ -476,6 +476,10 @@ impl SinkFactory for RedisSinkFactory {
         generator.subschema_for::<RedisConfig>()
     }
 
+    fn address_fields(&self) -> &'static [&'static str] {
+        &["stream"]
+    }
+
     fn route_fields(&self) -> &'static [RouteField] {
         &[
             RouteField {

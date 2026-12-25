@@ -312,6 +312,10 @@ impl SinkFactory for KafkaSinkFactory {
         generator.subschema_for::<KafkaConfig>()
     }
 
+    fn address_fields(&self) -> &'static [&'static str] {
+        &["topic"]
+    }
+
     fn route_fields(&self) -> &'static [RouteField] {
         &[
             RouteField {

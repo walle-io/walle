@@ -639,11 +639,15 @@ async fn start(env: Env<'_>, args: StartArgs, io: Io<'_>) -> Result<(), ReplayCl
     let preview = ops::dry_run_audited(deps, audit, actor, &args.pipeline, &request)
         .await
         .map_err(fail)?;
+    let routed = preview.routed().map(|text| format!("warning: {text}"));
     let shown = preview_text(deps, config, &args.pipeline, &request, &preview);
     if args.dry_run {
         if args.json {
             serde_json::to_writer(&mut *out, &ReplayPreview::from(preview))?;
             writeln!(out)?;
+            if let Some(routed) = &routed {
+                writeln!(err, "{routed}")?;
+            }
             writeln!(err, "{BESIDE_LIVE}")?;
         } else {
             writeln!(out, "{shown}{BESIDE_LIVE}")?;
@@ -735,6 +739,9 @@ fn preview_text(
         destination.unwrap_or_default(),
         config.display()
     );
+    if let Some(routed) = preview.routed() {
+        let _ = writeln!(s, "warning: {routed}");
+    }
     let selection = match &request.since {
         Some(since) => format!(
             "appended since {since} until {}",

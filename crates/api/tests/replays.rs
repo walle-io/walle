@@ -254,6 +254,7 @@ async fn a_dry_run_answers_the_ranges_and_leaves_nothing() {
                 { "partition": 1, "from": 0, "to": 2 },
             ],
             "max_entries": 6,
+            "routed_by": [],
         })
     );
     assert!(stored(&app).await.is_empty());
@@ -263,6 +264,20 @@ async fn a_dry_run_answers_the_ranges_and_leaves_nothing() {
     assert_eq!(row.action, "replay.start");
     assert_eq!(row.status, Some(200));
     assert_eq!(row.params["dry_run"], true);
+}
+
+/// Where the pipeline's route names the topic, a target's own does not count: the preview says so,
+/// and only for that target.
+#[tokio::test]
+async fn a_dry_run_says_when_the_route_decides_where_changes_go() {
+    let app = seeded().await;
+    let dry = async |target: Option<&str>| {
+        let body = json!({ "since": LONG_AGO, "target": target, "dry_run": true });
+        start(&app, body).await.body["routed_by"].clone()
+    };
+    assert_eq!(dry(Some("routed")).await, json!(["topic"]));
+    assert_eq!(dry(Some("warehouse")).await, json!([]));
+    assert_eq!(dry(None).await, json!([]));
 }
 
 #[tokio::test]

@@ -116,6 +116,36 @@ mod tests {
         }
     }
 
+    /// Every route field of every kind, and whether it replaces the address in the sink's config.
+    /// A new field has to be decided here: whoever starts a replay to a target is told by it when
+    /// the target's address does not count.
+    #[test]
+    fn every_route_field_is_an_address_or_not() {
+        let registry = default_sink_registry();
+        for kind in registry.kinds() {
+            let (addresses, others): (&[&str], &[&str]) = match kind {
+                "stdout" => (&[], &[]),
+                // Appended to the configured URL, so the change goes to that receiver.
+                "webhook" => (&[], &["path", "headers"]),
+                "kafka" => (&["topic"], &["headers", "key"]),
+                "nats" => (&["subject"], &["headers"]),
+                "redis" => (&["stream"], &["fields"]),
+                "sqs" => (&["queue_url"], &["message_group_id", "attributes"]),
+                "sns" => (&["topic_arn"], &["message_group_id", "attributes"]),
+                other => panic!("decide the route fields of {other}"),
+            };
+            assert_eq!(registry.address_fields(kind), addresses, "{kind}");
+            let mut declared: Vec<&str> = (registry.route_fields(kind).unwrap().iter())
+                .map(|field| field.name)
+                .collect();
+            let mut decided = [addresses, others].concat();
+            declared.sort_unstable();
+            decided.sort_unstable();
+            assert_eq!(declared, decided, "{kind}");
+        }
+        assert!(registry.address_fields("nope").is_empty());
+    }
+
     /// A minimal valid config of `kind`, for kinds that list `exactly_once`.
     fn minimal_config(kind: &str) -> serde_json::Value {
         match kind {

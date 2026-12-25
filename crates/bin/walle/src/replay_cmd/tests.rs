@@ -379,9 +379,59 @@ async fn a_dry_run_as_json_is_the_apis_preview_alone_on_stdout() {
                 { "partition": 1, "from": 0, "to": 2 },
             ],
             "max_entries": 6,
+            "routed_by": [],
         })
     );
     assert!(err.contains("go out beside live ones"), "{err}");
+}
+
+/// The route's topic takes the place of the target's: whoever previews or starts a replay to the
+/// target is told, before the question. The pipeline's own sink is what it is, and a route that
+/// sets headers changes nothing.
+#[cfg(feature = "kafka")]
+#[tokio::test]
+async fn a_route_that_replaces_the_targets_address_is_told() {
+    const TOLD: &str = "warning: the pipeline's route sets topic, which takes the place of the \
+                        target's own: replayed changes may go to the same place as live ones\n";
+    let routed = |route: &str| {
+        yaml("1h")
+            .replace(
+                "kind: stdout",
+                "kind: kafka, config: { brokers: 'b:1', topic: side }",
+            )
+            .replace(
+                "kind: webhook, config: { url: 'http://x' }",
+                "kind: kafka, config: { brokers: 'b:1', topic: live }",
+            )
+            + &format!("    route: {{ {route} }}\n")
+    };
+    let mut fixture = Fixture::new().await;
+    let catalog = |route: &str| {
+        let config = Config::parse_with_env(&routed(route), |_| None).unwrap();
+        crate::describe::catalog(&config).unwrap()
+    };
+    fixture.catalog = catalog("topic: \"'live'\"");
+    let to_side = || StartArgs {
+        target: Some("side".into()),
+        ..args()
+    };
+    let (out, _) = fixture.run(dry(to_side())).await.ok();
+    assert!(out.contains(TOLD), "{out}");
+    let ran = fixture.run_with(start(to_side()), "n\n", true).await;
+    let (told, asked) = (ran.out.find(TOLD), ran.out.find("Start this replay?"));
+    assert!(told.is_some() && told < asked, "{}", ran.out);
+    let as_json = StartArgs {
+        json: true,
+        ..to_side()
+    };
+    let (out, err) = fixture.run(dry(as_json)).await.ok();
+    assert_eq!(json(&out)["routed_by"], serde_json::json!(["topic"]));
+    assert!(err.contains(TOLD), "{err}");
+    let (out, _) = fixture.run(dry(args())).await.ok();
+    assert!(!out.contains("warning"), "{out}");
+    fixture.catalog = catalog("headers: \"{'a': 'b'}\"");
+    let (out, _) = fixture.run(dry(to_side())).await.ok();
+    assert!(!out.contains("warning"), "{out}");
 }
 
 #[tokio::test]

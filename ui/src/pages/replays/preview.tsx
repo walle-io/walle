@@ -45,6 +45,13 @@ export function PreviewResult({
         </strong>
         .
       </p>
+      {preview.routed_by.length > 0 ? (
+        <p className="text-lagging text-sm" data-testid="replay-routed">
+          The pipeline's route sets <code>{preview.routed_by.join(", ")}</code>,
+          which takes the place of the target's own: replayed changes may go to
+          the same place as live ones.
+        </p>
+      ) : null}
       {whatIsLeft ? (
         <p className="text-lagging text-sm">
           Trimmed entries are left out: this replays only what is left. Entries

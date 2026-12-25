@@ -419,6 +419,10 @@ impl SinkFactory for SnsSinkFactory {
         generator.subschema_for::<SnsConfig>()
     }
 
+    fn address_fields(&self) -> &'static [&'static str] {
+        &["topic_arn"]
+    }
+
     fn route_fields(&self) -> &'static [RouteField] {
         &[
             RouteField {

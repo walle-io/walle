@@ -67,6 +67,7 @@ fn catalog() -> Catalog {
             let target = ReplayTarget {
                 kind: kind.into(),
                 delivery: "exactly_once".into(),
+                routed_by: Vec::new(),
             };
             (name.into(), target)
         })

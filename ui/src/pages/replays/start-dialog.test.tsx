@@ -50,6 +50,7 @@ const PREVIEWED = {
     { partition: 1, from: 2, to: 4 },
   ],
   max_entries: 6,
+  routed_by: [] as string[],
 };
 
 function schema(over: { name: string; type_name: string; key: boolean }[]) {
@@ -149,6 +150,32 @@ describe("start replay dialog", () => {
     await user.selectOptions(dialog.getByLabelText(TARGET), "warehouse");
     expect(dialog.getByTestId("replay-destination")).toHaveTextContent(
       'the replay target "warehouse"'
+    );
+  });
+
+  it("advises to order by offset, never by position", async () => {
+    const { dialog } = await open();
+    const advice = dialog.getByText(ORDERING);
+    expect(advice).toHaveTextContent("Order by offset");
+    expect(advice).toHaveTextContent("output_index");
+    expect(advice).not.toHaveTextContent("position");
+  });
+
+  it("says before the start when the route decides where changes go", async () => {
+    let routed_by = ["topic"];
+    const view = await open(() => json({ ...PREVIEWED, routed_by }), TARGETS);
+    const { dialog, user } = view;
+    await user.selectOptions(dialog.getByLabelText(TARGET), "archive");
+    type(dialog, SINCE, "2026-01-02T00:00");
+    await preview(view);
+    const told = await dialog.findByTestId("replay-routed");
+    expect(told).toHaveTextContent("route sets topic");
+    expect(told).toHaveTextContent("same place as live ones");
+    expect(startButton(dialog)).toBeInTheDocument();
+    routed_by = [];
+    await preview(view);
+    await waitFor(() =>
+      expect(dialog.queryByTestId("replay-routed")).toBeNull()
     );
   });
 

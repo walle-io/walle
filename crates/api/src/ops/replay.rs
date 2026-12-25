@@ -110,6 +110,22 @@ pub struct Preview {
     /// The entries in them: an upper bound of the deliveries, counted before the table, key and
     /// pipeline filters.
     pub max_entries: u64,
+    /// The fields of the pipeline's `route` that decide where the changes go instead of the named
+    /// target's own address ([`crate::catalog::ReplayTarget::routed_by`]); empty without a target.
+    pub routed_by: Vec<String>,
+}
+
+impl Preview {
+    /// What an operator should know about where the replay goes, when the target does not say.
+    pub fn routed(&self) -> Option<String> {
+        let fields = self.routed_by.join(", ");
+        (!fields.is_empty()).then(|| {
+            format!(
+                "the pipeline's route sets {fields}, which takes the place of the target's own: \
+                 replayed changes may go to the same place as live ones"
+            )
+        })
+    }
 }
 
 /// The field of a [`StartRequest`] that an [`OpError::Invalid`] is about.
@@ -293,6 +309,7 @@ fn pipeline<'a>(catalog: &'a Catalog, id: &str) -> Result<&'a PipelineEntry, OpE
 
 /// What a start would create, checked: the pipeline's source, its spec, and its log.
 struct Plan<'a> {
+    entry: &'a PipelineEntry,
     source: SourceId,
     spec: ReplaySpec,
     log: &'a dyn LogStore,
@@ -404,7 +421,12 @@ async fn plan<'a>(
         from_log_start: request.from_log_start,
     };
     spec.validate().map_err(|e| refused(deps, e))?;
-    Ok(Plan { source, spec, log })
+    Ok(Plan {
+        entry,
+        source,
+        spec,
+        log,
+    })
 }
 
 /// `text`, the request's `name`, in unix microseconds.
@@ -522,9 +544,12 @@ pub async fn dry_run(
         .map_err(|e| refused(deps, e))?;
     let ranges = plan.spec.ranges;
     let max_entries = ranges.iter().map(|r| r.to.0.saturating_sub(r.from.0)).sum();
+    let target = request.target.as_ref();
+    let target = target.and_then(|name| plan.entry.replay_targets.get(name));
     Ok(Preview {
         ranges,
         max_entries,
+        routed_by: target.map_or_else(Vec::new, |target| target.routed_by.clone()),
     })
 }
 

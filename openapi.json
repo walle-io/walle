@@ -5829,7 +5829,8 @@
         "description": "What a start would replay now.",
         "required": [
           "ranges",
-          "max_entries"
+          "max_entries",
+          "routed_by"
         ],
         "properties": {
           "ranges": {
@@ -5843,6 +5844,13 @@
             "format": "int64",
             "description": "The log entries in the ranges: an upper bound of the deliveries, counted before the\ntable, key and pipeline filters.",
             "minimum": 0
+          },
+          "routed_by": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "With a `target`: the fields of the pipeline's `route`, such as `topic`, that take the place\nof the target's own address, so that the changes may go to the same place as live ones.\nEmpty when they go where the target's config says."
           }
         }
       },

@@ -104,6 +104,9 @@ pub struct ReplayTarget {
     pub kind: String,
     /// `at_most_once`, `at_least_once` or `exactly_once`.
     pub delivery: String,
+    /// The fields the pipeline's `route` sets that take the place of this sink's own address
+    /// (topic, subject, stream, queue): with any, a replay may go where live changes go.
+    pub routed_by: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

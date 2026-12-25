@@ -275,6 +275,7 @@ pub fn catalog(config: &Config) -> Result<Catalog, String> {
                         let target = ReplayTarget {
                             kind: to.sink.kind.clone(),
                             delivery: to.sink.delivery.as_str().to_owned(),
+                            routed_by: to.routed_address(&registry),
                         };
                         (name.to_owned(), target)
                     })

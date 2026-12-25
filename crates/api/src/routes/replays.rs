@@ -125,6 +125,10 @@ pub struct ReplayPreview {
     /// The log entries in the ranges: an upper bound of the deliveries, counted before the
     /// table, key and pipeline filters.
     pub max_entries: u64,
+    /// With a `target`: the fields of the pipeline's `route`, such as `topic`, that take the place
+    /// of the target's own address, so that the changes may go to the same place as live ones.
+    /// Empty when they go where the target's config says.
+    pub routed_by: Vec<String>,
 }
 
 impl From<Preview> for ReplayPreview {
@@ -140,6 +144,7 @@ impl From<Preview> for ReplayPreview {
                 })
                 .collect(),
             max_entries: preview.max_entries,
+            routed_by: preview.routed_by,
         }
     }
 }

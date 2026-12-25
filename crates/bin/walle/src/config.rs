@@ -1657,6 +1657,13 @@ impl PipelineConfig {
         self.route.contains_key("key")
     }
 
+    /// The fields `route` sets that take the place of the address in the sink's config.
+    pub fn routed_address(&self, registry: &SinkRegistry) -> Vec<String> {
+        let fields = registry.address_fields(&self.sink.kind).iter();
+        let set = fields.filter(|field| self.route.contains_key(**field));
+        set.map(|field| (*field).to_owned()).collect()
+    }
+
     /// Compile the transform against the route fields `registry` declares for the sink kind (a
     /// kind it does not know declares none). An error on an expression always quotes it, as
     /// written: never an interpolated value.

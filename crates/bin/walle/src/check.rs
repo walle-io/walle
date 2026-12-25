@@ -14,7 +14,7 @@ use walle_core::retention::{
     BacklogDiscard, LimitKind, LogUsage, ReplayHold, evaluate_backlogs, evaluate_unconsumed,
     is_replay_group,
 };
-use walle_core::sink::{DeliveryGuarantee, SinkCheck};
+use walle_core::sink::{DeliveryGuarantee, SinkCheck, SinkRegistry};
 use walle_source_postgres::preflight::{SourceTarget, check_source};
 use walle_source_postgres::{EnrichStartError, PgEnricher};
 
@@ -118,7 +118,7 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
              until `walle log forget-group <id>` is run",
         ));
     }
-    findings.extend(replay_config_findings(config));
+    findings.extend(replay_config_findings(config, &registry));
     // Decision N8: a source no pipeline reads has a namespace nothing consumes.
     for source in &config.sources {
         if config.pipelines.iter().any(|p| p.source == source.id) {
@@ -189,8 +189,9 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
 }
 
 /// What the config alone says of replays: a `log.replay.max_backlog` limit above its
-/// `log.backlog` one, and replay targets while nothing is retained.
-fn replay_config_findings(config: &Config) -> Vec<Finding> {
+/// `log.backlog` one, replay targets while nothing is retained, and targets whose address the
+/// pipeline's `route` replaces.
+fn replay_config_findings(config: &Config, registry: &SinkRegistry) -> Vec<Finding> {
     let mut findings = Vec::new();
     let backlog = &config.log.backlog;
     let replay = &config.log.replay.max_backlog;
@@ -234,6 +235,28 @@ fn replay_config_findings(config: &Config) -> Vec<Finding> {
                  deleted at once, so there would be nothing to replay",
             ));
         }
+    }
+    for pipeline in &config.pipelines {
+        // Between two kinds, one's address is no other's.
+        let same = |(_, to): &(&str, PipelineConfig)| to.sink.kind == pipeline.sink.kind;
+        let targets: Vec<&str> = (pipeline.replay_targets().filter(same))
+            .map(|(name, _)| name)
+            .collect();
+        let routed = pipeline.routed_address(registry);
+        if targets.is_empty() || routed.is_empty() {
+            continue;
+        }
+        findings.push(Finding::new(
+            &format!("pipeline {}", pipeline.id),
+            "replay",
+            Severity::Warn,
+            format!(
+                "its route sets {}, which takes the place of the address of its replay targets \
+                 too ({}): changes replayed to them may go to the same place as live ones",
+                routed.join(", "),
+                targets.join(", ")
+            ),
+        ));
     }
     findings
 }
@@ -1203,6 +1226,32 @@ pipelines:
         assert!(!out.contains(hint), "{out}");
         let (_, out) = check_yaml(MINIMAL, false, false).await;
         assert!(!out.contains(hint), "{out}");
+    }
+
+    /// A route that names the topic names it for a replay target of the same kind too: a hint. One
+    /// that sets headers or the key does not, nor is there one without targets or for another kind.
+    #[cfg(feature = "kafka")]
+    #[tokio::test]
+    async fn check_hints_at_a_route_that_replaces_a_targets_address() {
+        let yaml = |route: &str, target: &str| {
+            let sink = "kind: kafka, config: { brokers: 'b:9092', topic: live }";
+            let sink = format!(
+                "sink: {{ {sink} }}, route: {{ {route} }}, \
+                 replay: {{ targets: {{ side: {{ {target} }} }} }}"
+            );
+            let kept = MINIMAL.replace("sources:", "log: { retention: { keep: 1h } }\nsources:");
+            kept.replace("sink: { kind: stdout }", &sink)
+        };
+        let side = "kind: kafka, config: { brokers: 'b:9092', topic: side }";
+        let hint = "warn  pipeline p1: replay: its route sets topic, which takes the place of the \
+                    address of its replay targets too (side)";
+        let (ok, out) = check_yaml(&yaml("topic: \"'live'\"", side), false, false).await;
+        assert!(ok, "{out}");
+        assert!(out.contains(hint), "{out}");
+        let harmless = "key: \"'k'\", headers: \"{'a': 'b'}\"";
+        let (_, out) = check_yaml(&yaml(harmless, side), false, false).await;
+        assert!(out.contains("replay target side: sink"), "{out}");
+        assert!(!out.contains("its route sets"), "{out}");
     }
 
     /// A replay target is checked like a pipeline's sink, under its own name.
