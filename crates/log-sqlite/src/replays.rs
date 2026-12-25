@@ -483,13 +483,18 @@ impl ReplayStore for SqliteReplays {
         tx.commit().await.map_err(backend)
     }
 
-    async fn record_losses(&self, id: &ReplayId, report: &LossReport) -> Result<(), ReplayError> {
+    async fn record_losses(
+        &self,
+        id: &ReplayId,
+        epoch: u64,
+        report: &LossReport,
+    ) -> Result<(), ReplayError> {
         let mut tx = self.write().await?;
-        let mut undelivered = existing(&mut tx, id).await?.undelivered;
-        report.apply(&mut undelivered);
+        let mut replay = existing(&mut tx, id).await?;
+        replay.add_losses(epoch, report);
         sqlx::query("UPDATE replays SET undelivered = ?2, updated_at = ?3 WHERE id = ?1")
             .bind(&id.0)
-            .bind(json!(&undelivered)?)
+            .bind(json!(&replay.undelivered)?)
             .bind(now_micros())
             .execute(&mut *tx)
             .await

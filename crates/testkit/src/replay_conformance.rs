@@ -715,13 +715,13 @@ pub async fn losses_are_kept_through_takeovers_and_ends(make: impl AsyncFn(u32) 
         resent: vec![],
         lost: vec![lost(1, 0, 2, 2), lost(0, 0, 1, 1)],
     };
-    f.store.record_losses(&id, &first).await.unwrap();
+    f.store.record_losses(&id, 3, &first).await.unwrap();
     let both = [lost(0, 0, 1, 1), lost(1, 0, 2, 2)];
     let taken = f.store.claim_running(&id, 5, NO_LIMIT).await.unwrap();
     assert_eq!(taken.undelivered, both);
     assert_eq!((taken.counters, taken.epoch), (delta, 5));
     // The answer was lost, so the run that was replaced tells it again.
-    f.store.record_losses(&id, &first).await.unwrap();
+    f.store.record_losses(&id, 3, &first).await.unwrap();
     f.store.progress(&id, 5, delta).await.unwrap();
     let running = get().await;
     assert_eq!((&running.undelivered[..], running.epoch), (&both[..], 5));
@@ -731,8 +731,16 @@ pub async fn losses_are_kept_through_takeovers_and_ends(make: impl AsyncFn(u32) 
         resent: vec![(1, Offset(0))],
         lost: vec![lost(0, 1, 3, 2)],
     };
-    f.store.record_losses(&id, &resent).await.unwrap();
+    f.store.record_losses(&id, 5, &resent).await.unwrap();
     let now = [lost(0, 0, 1, 1), lost(0, 1, 3, 2)];
+    // The run that was replaced says late where it went on: it cannot take back what a newer one
+    // lost since, but what it lost itself counts.
+    let replaced = LossReport {
+        resent: vec![(0, Offset(0))],
+        lost: vec![lost(0, 0, 1, 1)],
+    };
+    f.store.record_losses(&id, 3, &replaced).await.unwrap();
+    assert_eq!(get().await.undelivered, now);
     let failure = ReplayFailure::Fatal("x".into());
     let failed = f
         .store
@@ -746,7 +754,7 @@ pub async fn losses_are_kept_through_takeovers_and_ends(make: impl AsyncFn(u32) 
         resent: vec![],
         lost: vec![lost(1, 0, 3, 3)],
     };
-    f.store.record_losses(&id, &late).await.unwrap();
+    f.store.record_losses(&id, 5, &late).await.unwrap();
     let after = get().await;
     assert_eq!(after.undelivered_changes(), 6);
     let as_failed = Replay {
@@ -758,7 +766,7 @@ pub async fn losses_are_kept_through_takeovers_and_ends(make: impl AsyncFn(u32) 
     assert!(f.replay_rows().await.is_empty());
 
     let gone = ReplayId("rp-9".into());
-    let missing = f.store.record_losses(&gone, &late).await;
+    let missing = f.store.record_losses(&gone, 5, &late).await;
     assert!(matches!(missing, Err(ReplayError::NotFound(id)) if id == gone));
 }
 

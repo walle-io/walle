@@ -2956,9 +2956,10 @@ mod tests {
         async fn record_losses(
             &self,
             id: &ReplayId,
+            epoch: u64,
             report: &walle_core::replay::LossReport,
         ) -> Result<(), ReplayError> {
-            self.inner.record_losses(id, report).await
+            self.inner.record_losses(id, epoch, report).await
         }
 
         async fn finish(

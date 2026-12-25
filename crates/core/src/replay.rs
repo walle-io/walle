@@ -520,6 +520,19 @@ impl Replay {
         }
     }
 
+    /// For a store, holding the replay's row: [`undelivered`](Self::undelivered) with what a run at
+    /// `epoch` tells. A run that was replaced may tell it late, when a newer one has gone on from
+    /// further back and lost some of it: only the newest run knows what is sent again.
+    pub fn add_losses(&mut self, epoch: u64, report: &LossReport) {
+        if epoch < self.epoch {
+            let lost = report.lost.clone();
+            let resent = Vec::new();
+            LossReport { resent, lost }.apply(&mut self.undelivered);
+        } else {
+            report.apply(&mut self.undelivered);
+        }
+    }
+
     /// How many changes were committed under `at_most_once` and may not have reached the target.
     pub fn undelivered_changes(&self) -> u64 {
         self.undelivered.iter().map(|u| u.changes).sum()
@@ -772,7 +785,14 @@ pub trait ReplayStore: Send + Sync {
     /// terminal state still takes: a run learns of a loss when it is cancelled, when its lease is
     /// gone or after another of its partitions has failed the replay, and what it lost stays lost
     /// whoever has the replay by then. It changes nothing else but `updated_at`.
-    async fn record_losses(&self, id: &ReplayId, report: &LossReport) -> Result<(), ReplayError>;
+    /// `epoch` is that of the run that tells: one below the recorded epoch adds what it lost and
+    /// takes nothing back ([`Replay::add_losses`]).
+    async fn record_losses(
+        &self,
+        id: &ReplayId,
+        epoch: u64,
+        report: &LossReport,
+    ) -> Result<(), ReplayError>;
 
     /// Running → `state`: Completed without a `failure` or Failed with one, which is recorded
     /// (any other pair is [`ReplayError::BadFinish`]). Ends the hold: in the same

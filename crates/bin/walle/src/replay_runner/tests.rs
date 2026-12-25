@@ -353,10 +353,15 @@ impl ReplayStore for Store {
         self.inner.set_waiting(id, epoch, waiting).await
     }
 
-    async fn record_losses(&self, id: &ReplayId, report: &LossReport) -> Result<(), ReplayError> {
+    async fn record_losses(
+        &self,
+        id: &ReplayId,
+        epoch: u64,
+        report: &LossReport,
+    ) -> Result<(), ReplayError> {
         self.called("record_losses");
         self.fails(&self.fail_losses)?;
-        self.inner.record_losses(id, report).await
+        self.inner.record_losses(id, epoch, report).await
     }
 
     async fn finish(

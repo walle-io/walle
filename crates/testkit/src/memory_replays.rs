@@ -258,10 +258,15 @@ impl ReplayStore for MemoryReplays {
         Ok(())
     }
 
-    async fn record_losses(&self, id: &ReplayId, report: &LossReport) -> Result<(), ReplayError> {
+    async fn record_losses(
+        &self,
+        id: &ReplayId,
+        epoch: u64,
+        report: &LossReport,
+    ) -> Result<(), ReplayError> {
         let mut replays = self.replays.lock().await;
         let replay = find(&mut replays, id)?;
-        report.apply(&mut replay.undelivered);
+        replay.add_losses(epoch, report);
         replay.updated_at = now();
         Ok(())
     }

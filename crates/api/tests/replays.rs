@@ -725,7 +725,10 @@ async fn undelivered_changes_are_shown_and_warned_of() {
                 done.unwrap();
             }
         }
-        app.replays.record_losses(&replay, &report).await.unwrap();
+        app.replays
+            .record_losses(&replay, 1, &report)
+            .await
+            .unwrap();
         let body = app.get(VIEWER, &one(&replay.0)).await.body;
         assert_eq!(body["state"], end.as_str());
         assert_eq!(body["undelivered"], 3);
@@ -783,7 +786,10 @@ async fn a_lost_keyed_change_is_not_blamed_on_the_keys() {
         resent: vec![],
         lost: vec![lost(0, 1, 2, 1)],
     };
-    app.replays.record_losses(&replay, &report).await.unwrap();
+    app.replays
+        .record_losses(&replay, 1, &report)
+        .await
+        .unwrap();
     let done = app.replays.finish(&replay, 1, ReplayState::Completed, None);
     done.await.unwrap();
     let body = app.get(VIEWER, &one(&replay.0)).await.body;

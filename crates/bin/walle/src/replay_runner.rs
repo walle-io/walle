@@ -626,7 +626,7 @@ impl Attempt {
         );
         let end = self.run_claimed(&replay, &hold, first_run).await;
         // Whatever ended it, and before the lease goes back: the next run must find it.
-        self.store_losses(id).await;
+        self.store_losses(id, epoch).await;
         if !matches!(end, ReplayEnd::Completed | ReplayEnd::Failed(_)) {
             self.waits(None);
             self.store_waiting(id, epoch).await;
@@ -662,7 +662,7 @@ impl Attempt {
         }
         // The store was away. Until it has them, this process does not take the replay again.
         let mut wait = RETRY_MIN;
-        while !self.store_losses(id).await {
+        while !self.store_losses(id, epoch).await {
             tokio::select! {
                 () = tokio::time::sleep(wait) => {}
                 () = self.give_up.cancelled() => {
@@ -814,7 +814,7 @@ impl Attempt {
     /// Adds what was counted and lost since the last time to the replay's record. What cannot be
     /// stored now is added the next time. Then why it waits, if that changed.
     async fn store_progress(&self, replay: &Replay, epoch: u64) {
-        self.store_losses(&replay.id).await;
+        self.store_losses(&replay.id, epoch).await;
         self.store_waiting(&replay.id, epoch).await;
         if let Err(error) = self.count(replay, epoch).await {
             tracing::warn!(replay = %replay.id, %error, "cannot store a replay's progress; retrying");
@@ -823,13 +823,13 @@ impl Attempt {
 
     /// Adds what was lost since the last time to the replay's record, also when that has ended or is
     /// another runner's. `false` when it could not be stored: it is kept.
-    async fn store_losses(&self, id: &ReplayId) -> bool {
+    async fn store_losses(&self, id: &ReplayId, epoch: u64) -> bool {
         let losses = || self.losses.lock().unwrap_or_else(PoisonError::into_inner);
         let mut report = std::mem::take(&mut *losses());
         if report.is_empty() {
             return true;
         }
-        match self.runner.store.record_losses(id, &report).await {
+        match self.runner.store.record_losses(id, epoch, &report).await {
             Ok(()) => true,
             Err(error) if refused(&error) => {
                 tracing::error!(replay = %id, %error, "the store refused what a replay lost");
@@ -845,8 +845,8 @@ impl Attempt {
         }
     }
 
-    /// The counts of [`store_progress`](Self::store_progress), or why it could not be done. A refusal is final,
-    /// so not an error: the record is not this run's any more.
+    /// The counts of [`store_progress`](Self::store_progress), or why it could not
+    /// be done. A refusal is final, so not an error: the record is not this run's any more.
     async fn count(&self, replay: &Replay, epoch: u64) -> Result<(), ReplayError> {
         let uncounted = || {
             self.uncounted
@@ -881,7 +881,7 @@ impl Attempt {
         while hold.is_valid() {
             let store = &self.runner.store;
             // The losses first: whoever sees the end sees them too.
-            let stored = self.store_losses(&replay.id).await;
+            let stored = self.store_losses(&replay.id, epoch).await;
             let recorded = match self.count(replay, epoch).await {
                 Ok(()) if !stored => Err(ReplayError::Backend("its losses are not stored".into())),
                 Ok(()) => {

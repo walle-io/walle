@@ -939,7 +939,11 @@ async fn status_shows_what_an_at_most_once_replay_lost() {
     };
     fixture.replays.claim_running(&id, 1, 1).await.unwrap();
     fixture.replays.cancel(&id).await.unwrap();
-    fixture.replays.record_losses(&id, &report).await.unwrap();
+    fixture
+        .replays
+        .record_losses(&id, 1, &report)
+        .await
+        .unwrap();
     let (out, _) = fixture.run(status(&id.0, false)).await.ok();
     for expected in [
         "undelivered: 4\n",
@@ -956,7 +960,11 @@ async fn status_shows_what_an_at_most_once_replay_lost() {
 
     // It does not hide why the progress of another one is not known, nor the other way round.
     let open = ReplayId(fixture.started().await);
-    fixture.replays.record_losses(&open, &report).await.unwrap();
+    fixture
+        .replays
+        .record_losses(&open, 1, &report)
+        .await
+        .unwrap();
     fixture.logs.clear();
     let (out, _) = fixture.run(status(&open.0, false)).await.ok();
     assert!(out.contains("warning: 4 changes may not"), "{out}");

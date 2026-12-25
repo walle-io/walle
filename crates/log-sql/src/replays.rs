@@ -572,13 +572,18 @@ impl ReplayStore for PgReplays {
         tx.commit().await.map_err(backend)
     }
 
-    async fn record_losses(&self, id: &ReplayId, report: &LossReport) -> Result<(), ReplayError> {
+    async fn record_losses(
+        &self,
+        id: &ReplayId,
+        epoch: u64,
+        report: &LossReport,
+    ) -> Result<(), ReplayError> {
         let mut tx = self.begin().await?;
-        let mut undelivered = locked(&mut tx, id).await?.undelivered;
-        report.apply(&mut undelivered);
+        let mut replay = locked(&mut tx, id).await?;
+        replay.add_losses(epoch, report);
         sqlx::query("UPDATE walle.replays SET undelivered = $2, updated_at = $3 WHERE id = $1")
             .bind(&id.0)
-            .bind(Json(&undelivered))
+            .bind(Json(&replay.undelivered))
             .bind(now())
             .execute(&mut *tx)
             .await
