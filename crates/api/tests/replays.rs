@@ -1071,3 +1071,40 @@ async fn a_replay_that_ends_under_a_filtered_list_is_left_out() {
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     assert_eq!(reply.body, json!([]));
 }
+
+/// A key typed into `tables` or `target` is not kept: the audit log records only tables that read
+/// as `schema.table` and targets the config has.
+#[tokio::test]
+async fn an_invalid_table_or_target_is_not_recorded() {
+    let app = seeded().await;
+    let body = json!({
+        "since": LONG_AGO,
+        "tables": ["public.orders", "s3cretkey", "{\"id\":\"s3cretkey.5\"}"],
+        "keys": [{ "id": 1 }],
+    });
+    let reply = start(&app, body).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    let reply = start(
+        &app,
+        json!({ "since": LONG_AGO, "tables": ["s3cretkey"], "keys": [{}] }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    let reply = start(&app, json!({ "since": LONG_AGO, "target": "s3cretkey" })).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    // Newest first.
+    let mut rows = app.audit_rows().await;
+    rows.reverse();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        rows[0].params["tables"],
+        json!(["public.orders", "<invalid>", "<invalid>"])
+    );
+    assert_eq!(
+        rows[1].params["keys"],
+        json!({ "count": 1, "table": "<invalid>" })
+    );
+    assert_eq!(rows[2].params["target"], "<invalid>");
+    let recorded = format!("{rows:?}");
+    assert!(!recorded.contains("s3cretkey"), "{recorded}");
+}

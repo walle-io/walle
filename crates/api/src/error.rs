@@ -73,6 +73,18 @@ pub(crate) fn with_request_id_for_tests<F: Future>(
 }
 
 impl ApiError {
+    /// The text the audit record keeps: an unknown replay target is not quoted, as it can be row
+    /// data typed into the wrong field.
+    pub(crate) fn audit_detail(&self) -> String {
+        match self {
+            Self::NotFound {
+                kind: "replay target",
+                ..
+            } => "unknown replay target".to_owned(),
+            other => other.to_string(),
+        }
+    }
+
     pub fn status(&self) -> StatusCode {
         match self {
             Self::Unauthenticated => StatusCode::UNAUTHORIZED,

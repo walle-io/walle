@@ -231,7 +231,7 @@ fn op_error(error: OpError) -> ApiError {
         OpError::UnknownPipeline(id) => not_found("pipeline", id),
         OpError::UnknownTarget(id) => not_found("replay target", id),
         OpError::NotFound(id) => not_found("replay", id),
-        OpError::Invalid(_) => coded("invalid_replay", &error),
+        OpError::Invalid { .. } => coded("invalid_replay", &error),
         OpError::Trimmed { .. } => coded("replay_range_trimmed", &error),
         OpError::Empty(_) => coded("replay_empty", &error),
         OpError::Finished(_) => ApiError::Conflict(error.to_string()),
@@ -283,7 +283,7 @@ pub async fn start(
 ) -> Result<Response, ApiError> {
     let dry_run = body.dry_run;
     let request = StartRequest::from(body);
-    let params = ops::audit_params(&pipeline, &request, dry_run);
+    let params = ops::audit_params(&context.state.catalog, &pipeline, &request, dry_run);
     let resource = Resource::Pipeline(pipeline.clone());
     let data = data_access(&context, Action::ReadReplayData, resource.clone());
     let state = context.state.clone();

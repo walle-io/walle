@@ -677,6 +677,18 @@ fn list(items: &[String]) -> String {
     }
 }
 
+/// `id (state, sink)` of each of `replays`.
+fn replay_list(replays: &[RunningReplay]) -> String {
+    let one = |r: &RunningReplay| {
+        let to = match &r.target {
+            None => "own sink".to_owned(),
+            Some(name) => format!("to {name}"),
+        };
+        format!("{} ({}, {to})", r.id, r.state)
+    };
+    list(&replays.iter().map(one).collect::<Vec<_>>())
+}
+
 /// The text form: top-level `key: value` lines, then a block per source and per pipeline with
 /// two-space indented `key: value` lines in the field order of the structs.
 fn render(d: &Description) -> String {
@@ -787,18 +799,14 @@ fn render(d: &Description) -> String {
             line("  ", "selected_tables", &list(tables));
         }
         if let Some(replays) = d.running_replays.as_ref().and_then(|r| r.get(&p.id)) {
-            let replays: Vec<String> = replays
-                .iter()
-                .map(|r| {
-                    let to = match &r.target {
-                        None => "own sink".to_owned(),
-                        Some(name) => format!("to {name}"),
-                    };
-                    format!("{} ({}, {to})", r.id, r.state)
-                })
-                .collect();
-            line("  ", "replays", &list(&replays));
+            line("  ", "replays", &replay_list(replays));
         }
+    }
+    // A replay outlives its pipeline's removal until the janitor ends it.
+    let running = d.running_replays.iter().flatten();
+    for (id, replays) in running.filter(|(id, _)| d.pipelines.iter().all(|p| p.id != **id)) {
+        line("", "pipeline", &format!("{id} (not in the config)"));
+        line("  ", "replays", &replay_list(replays));
     }
     out
 }
@@ -1452,6 +1460,9 @@ pipelines:
             .unwrap();
         let ended = replays.create(&source, spec(None), None).await.unwrap();
         replays.cancel(&ended.id).await.unwrap();
+        let mut gone = spec(None);
+        gone.pipeline = "removed".into();
+        let gone = replays.create(&source, gone, None).await.unwrap();
         system.close().await;
 
         let mut described = describe(&config);
@@ -1462,7 +1473,13 @@ pipelines:
             first.id, second.id
         );
         assert!(out.contains(&expected), "{out}");
-        assert_eq!(out.matches("  replays: ").count(), 1, "{out}");
+        // An open replay of a pipeline the config lost is shown too.
+        let removed = format!(
+            "pipeline: removed (not in the config)\n  replays: {} (pending, own sink)\n",
+            gone.id
+        );
+        assert!(out.contains(&removed), "{out}");
+        assert_eq!(out.matches("  replays: ").count(), 2, "{out}");
         assert!(!out.contains(&ended.id.0), "{out}");
         assert!(
             !json_text(&describe(&config))

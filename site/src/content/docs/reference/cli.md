@@ -918,6 +918,14 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+
+Exit codes:
+  0  done, also when a replay to cancel was cancelled already
+  1  any other refusal or failure; no replay was created, and a cancel may be run again
+  2  usage error
+  5  nothing to replay: the selection holds nothing
+  6  unknown whether the replay was created: check `walle replay list` before trying again
+  7  the replay was created or cancelled but could not be reported: check `walle replay status`
 ```
 
 ## `walle replay start`
@@ -997,6 +1005,14 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+
+Exit codes:
+  0  done, also when a replay to cancel was cancelled already
+  1  any other refusal or failure; no replay was created, and a cancel may be run again
+  2  usage error
+  5  nothing to replay: the selection holds nothing
+  6  unknown whether the replay was created: check `walle replay list` before trying again
+  7  the replay was created or cancelled but could not be reported: check `walle replay status`
 ```
 
 ## `walle replay list`
@@ -1130,6 +1146,14 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+
+Exit codes:
+  0  done, also when a replay to cancel was cancelled already
+  1  any other refusal or failure; no replay was created, and a cancel may be run again
+  2  usage error
+  5  nothing to replay: the selection holds nothing
+  6  unknown whether the replay was created: check `walle replay list` before trying again
+  7  the replay was created or cancelled but could not be reported: check `walle replay status`
 ```
 
 ## `walle dev`

@@ -53,7 +53,38 @@ pipelines:
 
     fn walle(&self, args: &[&str], stdin: &str) -> Output {
         use std::io::Write as _;
-        let mut child = Command::new(env!("CARGO_BIN_EXE_walle"))
+        let mut child = self.spawn(args);
+        // A command that reads nothing may have exited by now.
+        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        child.wait_with_output().unwrap()
+    }
+
+    /// As [`Stack::walle`], with nobody reading standard output.
+    fn walle_unread(&self, args: &[&str]) -> Output {
+        let mut child = self.spawn(args);
+        drop(child.stdout.take());
+        child.wait_with_output().unwrap()
+    }
+
+    /// Every insert of a replay fails, as a store whose answer to a create is lost.
+    async fn break_creates(&self) {
+        let yaml = std::fs::read_to_string(self.config()).unwrap();
+        let config = Config::parse_with_env(&yaml, |_| None).unwrap();
+        let system = SystemDb::connect(&config, Purpose::Cli).await.unwrap();
+        let SystemDb::Sqlite { db, .. } = &system else {
+            panic!("a SQLite system DB");
+        };
+        sqlx::query(
+            "CREATE TRIGGER broken BEFORE INSERT ON replays BEGIN SELECT RAISE(ABORT, 'no'); END",
+        )
+        .execute(db.writer())
+        .await
+        .unwrap();
+        system.close().await;
+    }
+
+    fn spawn(&self, args: &[&str]) -> std::process::Child {
+        Command::new(env!("CARGO_BIN_EXE_walle"))
             .args(args)
             .arg("--config")
             .arg(self.config())
@@ -63,10 +94,7 @@ pipelines:
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("start walle");
-        // A command that reads nothing may have exited by now.
-        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
-        child.wait_with_output().unwrap()
+            .expect("start walle")
     }
 
     /// What a reader would have left: three entries in partition 0 and `public.orders` in the
@@ -113,10 +141,12 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// stdout of a command that succeeded.
+/// stdout of a command that succeeded, neither of whose streams holds the key.
 fn ok(output: Output) -> String {
-    assert!(output.status.success(), "{}", text(&output.stderr));
-    text(&output.stdout)
+    let (out, err) = (text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "{err}");
+    assert!(!out.contains(KEY) && !err.contains(KEY), "{out}{err}");
+    out
 }
 
 /// stderr of a command that ended with `code`, having printed nothing that holds the key.
@@ -203,4 +233,31 @@ async fn replay_commands_run_as_a_process() {
     assert_eq!(out, format!("{id}\talready cancelled\n"));
     let err = failed(stack.walle(&["replay", "status", "rp-9-0"], ""), 1);
     assert!(err.contains("replay \"rp-9-0\" not found"), "{err}");
+
+    // An unquoted key whose second word looks like a flag: clap's refusal does not repeat it.
+    let flag = format!("--{KEY}}}");
+    let mut stray = with(&["--table", "public.orders", "--key", "{\"id\":"]);
+    stray.push(&flag);
+    let err = failed(stack.walle(&stray, ""), 2);
+    assert!(err.contains("not shown"), "{err}");
+
+    // Exit codes: nothing to replay, created but not reported, outcome unknown.
+    let empty = [
+        "replay",
+        "start",
+        "--pipeline",
+        "orders",
+        "--range",
+        "0:1..1",
+    ];
+    let err = failed(stack.walle(&empty, ""), 5);
+    assert!(err.contains("nothing to replay"), "{err}");
+    let err = failed(stack.walle_unread(&with(&["--yes", "--json"])), 7);
+    assert!(err.contains("was created"), "{err}");
+    assert!(err.contains("walle replay status rp-"), "{err}");
+    let out = ok(stack.walle(&["replay", "list", "--state", "pending"], ""));
+    assert_eq!(out.lines().count(), 1, "{out}");
+    stack.break_creates().await;
+    let err = failed(stack.walle(&with(&["--yes"]), ""), 6);
+    assert!(err.contains("may have been created"), "{err}");
 }

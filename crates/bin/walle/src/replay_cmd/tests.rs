@@ -290,7 +290,8 @@ async fn a_dry_run_prints_ranges_bound_and_destination_and_stores_nothing() {
     assert_eq!(
         out,
         "pipeline: orders\n\
-         destination: the pipeline's own sink (webhook, at_least_once)\n\
+         destination: the pipeline's own sink (webhook, at_least_once), as configured in \
+         walle.yaml\n\
          selection: appended since 2000-01-01T00:00:00Z until now\n\
          tables: every table\n\
          keys: every key\n\
@@ -846,4 +847,181 @@ async fn cancel_asks_first_and_tells_the_outcomes_apart() {
         fixture.audited().await.last().unwrap(),
         &("replay.cancel".to_owned(), AuditResult::Error)
     );
+}
+
+/// Takes what a command writes until `fail` says so of what it has taken, then fails.
+struct Failing {
+    taken: Vec<u8>,
+    fail: fn(&str) -> bool,
+}
+
+impl Write for Failing {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if (self.fail)(&String::from_utf8_lossy(&self.taken)) {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        self.taken.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn after_the_preview(taken: &str) -> bool {
+    taken.ends_with("order the two.\n")
+}
+
+fn at_once(_: &str) -> bool {
+    true
+}
+
+impl Fixture {
+    /// Run with a standard output that fails as `fail` says.
+    async fn run_failing(&self, action: ReplayAction, fail: fn(&str) -> bool) -> ReplayCliError {
+        let mut out = Failing {
+            taken: Vec::new(),
+            fail,
+        };
+        let (mut err, mut input) = (Vec::new(), &b""[..]);
+        let io = Io {
+            input: &mut input,
+            interactive: false,
+            out: &mut out,
+            err: &mut err,
+        };
+        run_replay(self.env(), action, io)
+            .await
+            .expect_err("the output fails")
+    }
+}
+
+#[tokio::test]
+async fn a_created_or_cancelled_replay_is_never_reported_as_a_plain_failure() {
+    for (json, fail) in [
+        (false, after_the_preview as fn(&str) -> bool),
+        (true, at_once),
+    ] {
+        let fixture = Fixture::new().await;
+        let request = StartArgs { json, ..yes() };
+        let error = fixture.run_failing(start(request), fail).await;
+        let stored = fixture.stored().await;
+        assert_eq!(stored.len(), 1);
+        let id = &stored[0].id;
+        assert_eq!(error.exit_code(), 7, "{error}");
+        let text = error.to_string();
+        assert!(
+            text.starts_with(&format!("replay {id} was created")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("`walle replay status {id}`")),
+            "{text}"
+        );
+
+        let error = fixture.run_failing(cancel(&id.0, true), at_once).await;
+        assert_eq!(fixture.stored().await[0].state, ReplayState::Cancelled);
+        assert_eq!(error.exit_code(), 7, "{error}");
+        let text = error.to_string();
+        assert!(
+            text.starts_with(&format!("replay {id} is cancelled")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("`walle replay status {id}`")),
+            "{text}"
+        );
+    }
+    // Before the create nothing happened: a plain failure.
+    let fixture = Fixture::new().await;
+    let error = fixture.run_failing(start(yes()), at_once).await;
+    assert_eq!(error.exit_code(), 1, "{error}");
+    assert!(fixture.stored().await.is_empty());
+}
+
+#[tokio::test]
+async fn exit_codes_tell_what_happened() {
+    let fixture = Fixture::new().await;
+    let code = |ran: Ran| ran.result.expect_err("fails").exit_code();
+    let empty = StartArgs {
+        since: None,
+        range: vec![parse_range("0:1..1").unwrap()],
+        ..yes()
+    };
+    assert_eq!(code(fixture.run(dry(empty.clone())).await), 5);
+    assert_eq!(code(fixture.run(start(empty)).await), 5);
+    assert_eq!(code(fixture.run(start(args())).await), 1);
+    assert_eq!(code(fixture.run_with(start(args()), "n\n", true).await), 1);
+    assert_eq!(code(fixture.run(status("rp-9-0", false)).await), 1);
+    fixture.replays.test_lose_create_answers();
+    assert_eq!(code(fixture.run(start(yes())).await), 6);
+}
+
+#[tokio::test]
+async fn a_key_in_the_wrong_flag_reaches_neither_the_audit_log_nor_a_table_error() {
+    let fixture = Fixture::new().await;
+    for table in [SECRET, "{\"id\":\"s3cretkey.5\"}"] {
+        let request = StartArgs {
+            table: vec![table.into()],
+            ..yes()
+        };
+        let ran = fixture.run(start(request)).await;
+        assert!(ran.error().starts_with("--table: "), "{}", ran.error());
+        assert!(!ran.everything().contains(SECRET), "{}", ran.everything());
+    }
+    let request = StartArgs {
+        target: Some(SECRET.into()),
+        ..yes()
+    };
+    fixture.run(start(request)).await.result.unwrap_err();
+    let filter = AuditFilter {
+        after: None,
+        limit: 100,
+        actor: None,
+        action: None,
+    };
+    let rows = fixture.audit.list(filter).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    let recorded = format!("{rows:?}");
+    assert!(!recorded.contains(SECRET), "{recorded}");
+    assert!(recorded.contains("<invalid>"), "{recorded}");
+}
+
+#[tokio::test]
+async fn key_refusals_name_the_flag_the_keys_came_from() {
+    let fixture = Fixture::new().await;
+    let file = std::env::temp_dir().join(format!("walle-replay-keys-{}", uuid::Uuid::now_v7()));
+    std::fs::write(&file, "{\"wrong\": 1}\n").unwrap();
+    let request = |key: &[&str]| StartArgs {
+        table: vec!["public.orders".into()],
+        key: key.iter().map(|k| (*k).to_owned()).collect(),
+        keys_file: Some(file.clone()),
+        ..yes()
+    };
+    let error = fixture.run(start(request(&[]))).await.error();
+    assert!(error.starts_with("--keys-file: "), "{error}");
+    let error = fixture.run(start(request(&["{\"id\": 1}"]))).await.error();
+    assert!(error.starts_with("--key, --keys-file: "), "{error}");
+    std::fs::remove_file(&file).unwrap();
+}
+
+#[tokio::test]
+async fn a_keys_file_has_a_size_limit() {
+    let fixture = Fixture::new().await;
+    let file = std::env::temp_dir().join(format!("walle-replay-keys-{}", uuid::Uuid::now_v7()));
+    // One key and a lot of space: refused by its size, before it is parsed.
+    let text = format!("{{\"id\": 1}}{}", " ".repeat(1 << 20));
+    std::fs::write(&file, &text).unwrap();
+    for (path, stdin) in [(file.as_path(), ""), (Path::new("-"), text.as_str())] {
+        let request = StartArgs {
+            table: vec!["public.orders".into()],
+            keys_file: Some(path.to_owned()),
+            ..yes()
+        };
+        let ran = fixture.run_with(start(request), stdin, false).await;
+        assert_eq!(ran.error(), "--keys-file: larger than 1 MiB");
+    }
+    std::fs::remove_file(&file).unwrap();
+    assert!(fixture.stored().await.is_empty());
 }

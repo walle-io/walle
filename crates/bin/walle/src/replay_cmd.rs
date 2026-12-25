@@ -11,14 +11,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
-use std::io::{BufRead, IsTerminal as _, Write};
+use std::io::{BufRead, IsTerminal as _, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Map, Value as Json};
 use tokio::sync::Semaphore;
-use walle_api::ops::replay::{self as ops, Cancelled, Deps, OpError, Preview, StartRequest};
+use walle_api::ops::replay::{self as ops, Cancelled, Deps, Field, OpError, Preview, StartRequest};
 use walle_api::routes::replays::{ReplayPreview, view};
 use walle_core::SourceId;
 use walle_core::audit::{AuditError, AuditStore};
@@ -29,6 +29,27 @@ use walle_core::schema::SchemaError;
 use crate::config::Config;
 use crate::run::RunError;
 use crate::system::{PoolRole, Purpose, SystemDb};
+
+/// The exit code of a selection with nothing in it. 3 and 4 are `walle dev`'s.
+pub const NOTHING_EXIT: u8 = 5;
+
+/// The exit code of a start that may or may not have created its replay.
+pub const UNKNOWN_EXIT: u8 = 6;
+
+/// The exit code of a replay that was created or cancelled and could not be reported.
+pub const UNREPORTED_EXIT: u8 = 7;
+
+/// The exit codes, as the help states them.
+pub const EXIT_CODES: &str = "Exit codes:
+  0  done, also when a replay to cancel was cancelled already
+  1  any other refusal or failure; no replay was created, and a cancel may be run again
+  2  usage error
+  5  nothing to replay: the selection holds nothing
+  6  unknown whether the replay was created: check `walle replay list` before trying again
+  7  the replay was created or cancelled but could not be reported: check `walle replay status`";
+
+/// The most `--keys-file` may hold: far more than the most keys of a replay need.
+const MAX_KEYS_FILE: u64 = 1 << 20;
 
 const BESIDE_LIVE: &str = "Replayed changes go out beside live ones: walle does not pause live \
      delivery or order the two.";
@@ -48,6 +69,7 @@ pub enum ReplayAction {
     ///
     /// Command-line arguments are visible in the process list and in shell history. Keys are row
     /// data: give them with `--keys-file` (`-` reads standard input) to keep them out of both.
+    #[command(after_help = EXIT_CODES)]
     Start(StartArgs),
     /// Show replays, newest first.
     List {
@@ -70,6 +92,7 @@ pub enum ReplayAction {
         json: bool,
     },
     /// Stop a pending or running replay. Changes already delivered stay delivered.
+    #[command(after_help = EXIT_CODES)]
     Cancel {
         /// The replay's id, `rp-<n>-<random>`.
         id: String,
@@ -237,10 +260,35 @@ pub enum ReplayCliError {
     Audit(#[from] AuditError),
     #[error(transparent)]
     Instances(#[from] walle_core::instances::InstanceError),
+    /// The replay is as the command meant to leave it, whatever could be said of it.
+    #[error(
+        "replay {id} {done}, but its output could not be written ({cause}): see `walle replay \
+         status {id}`"
+    )]
+    Unreported {
+        id: String,
+        done: &'static str,
+        cause: Box<ReplayCliError>,
+    },
     #[error("cannot write output: {0}")]
     Io(#[from] std::io::Error),
     #[error("cannot encode output: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl ReplayCliError {
+    /// The process's exit code.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Op { error, .. } => match **error {
+                OpError::Empty(_) => NOTHING_EXIT,
+                OpError::Unavailable(what) if what == ops::START_UNKNOWN => UNKNOWN_EXIT,
+                _ => 1,
+            },
+            Self::Unreported { .. } => UNREPORTED_EXIT,
+            _ => 1,
+        }
+    }
 }
 
 /// What the commands work with.
@@ -358,6 +406,11 @@ pub async fn run_replay(
 /// `error` with the flag it is about, in the words of the command line. `pipeline` is the one
 /// asked for.
 fn refused(error: OpError, pipeline: &str, config: &Path) -> ReplayCliError {
+    refused_keys(error, pipeline, config, "--key")
+}
+
+/// [`refused`] where the keys came from `keys`.
+fn refused_keys(error: OpError, pipeline: &str, config: &Path, keys: &str) -> ReplayCliError {
     let message = match &error {
         OpError::UnknownPipeline(id) => format!(
             "--pipeline: pipeline {id:?} is not in the config {}",
@@ -366,7 +419,7 @@ fn refused(error: OpError, pipeline: &str, config: &Path) -> ReplayCliError {
         OpError::UnknownTarget(target) => {
             format!("--target: pipeline {pipeline} has no replay target {target:?}")
         }
-        OpError::Invalid(text) => name_flag(text),
+        OpError::Invalid { field, message } => with_flag(*field, message, keys),
         OpError::Unavailable(what) if *what == ops::START_UNKNOWN => {
             "replay store unavailable: the replay may have been created; check `walle replay \
              list` before trying again"
@@ -381,32 +434,23 @@ fn refused(error: OpError, pipeline: &str, config: &Path) -> ReplayCliError {
     }
 }
 
-/// A refusal of [`ops`], which speaks of request fields, with the flag it is about.
-fn name_flag(text: &str) -> String {
-    for (start, flag) in [
-        ("since:", "--since:"),
-        ("until:", "--until:"),
-        ("rate ", "--rate "),
-    ] {
-        if let Some(rest) = text.strip_prefix(start) {
-            return format!("{flag}{rest}");
-        }
-    }
-    let flag = if text.ends_with("until must be after since") {
-        "--until"
-    } else if text.starts_with("bad range") {
-        "--range"
-    } else if text.starts_with("bad replay keys") {
-        "--key"
-    } else if text.starts_with("table ")
-        || text.contains("has shown no change of")
-        || text.contains("does not select")
-    {
-        "--table"
-    } else {
-        return text.to_owned();
+/// `message` with the flag of the request's `field`; `keys` names where the keys came from.
+fn with_flag(field: Option<Field>, message: &str, keys: &str) -> String {
+    let flag = match field {
+        None => return message.to_owned(),
+        Some(Field::Since) => "--since",
+        Some(Field::Until) => "--until",
+        Some(Field::Ranges) => "--range",
+        Some(Field::Tables) => "--table",
+        Some(Field::Keys) => keys,
+        Some(Field::Rate) => "--rate",
     };
-    format!("{flag}: {text}")
+    // These fields' messages begin with their names: they take the dashes, not the name twice.
+    let named = matches!(field, Some(Field::Since | Field::Until | Field::Rate));
+    match named && message.starts_with(&flag[2..]) {
+        true => format!("--{message}"),
+        false => format!("{flag}: {message}"),
+    }
 }
 
 /// The trimmed selection, one line per partition with what was asked for and where the log
@@ -456,16 +500,7 @@ fn keys(
     let Some(path) = &args.keys_file else {
         return Ok(keys);
     };
-    let text = if path.as_os_str() == "-" {
-        let mut text = String::new();
-        input
-            .read_to_string(&mut text)
-            .map_err(|e| usage(format!("--keys-file: cannot read standard input: {e}")))?;
-        text
-    } else {
-        std::fs::read_to_string(path)
-            .map_err(|e| usage(format!("--keys-file: cannot read {}: {e}", path.display())))?
-    };
+    let text = read_keys_file(path, input)?;
     let before = keys.len();
     for value in serde_json::Deserializer::from_str(&text).into_iter::<Json>() {
         let value =
@@ -489,6 +524,27 @@ fn keys(
         return Err(usage("--keys-file: there is no key in it".to_owned()));
     }
     Ok(keys)
+}
+
+/// The text of `--keys-file`, at most [`MAX_KEYS_FILE`] bytes of it.
+fn read_keys_file(path: &Path, input: &mut dyn BufRead) -> Result<String, ReplayCliError> {
+    let usage = |text: String| ReplayCliError::Usage(text);
+    let mut bytes = Vec::new();
+    let limit = MAX_KEYS_FILE + 1;
+    if path.as_os_str() == "-" {
+        input
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|e| usage(format!("--keys-file: cannot read standard input: {e}")))?;
+    } else {
+        std::fs::File::open(path)
+            .and_then(|file| file.take(limit).read_to_end(&mut bytes))
+            .map_err(|e| usage(format!("--keys-file: cannot read {}: {e}", path.display())))?;
+    }
+    if bytes.len() as u64 > MAX_KEYS_FILE {
+        return Err(usage("--keys-file: larger than 1 MiB".to_owned()));
+    }
+    String::from_utf8(bytes).map_err(|_| usage("--keys-file: not UTF-8".to_owned()))
 }
 
 /// Asks `question` on `to`; anything but yes aborts.
@@ -542,17 +598,22 @@ async fn start(env: Env<'_>, args: StartArgs, io: Io<'_>) -> Result<(), ReplayCl
         actor,
         config,
     } = env;
+    let keys_from = match (args.keys_file.is_some(), args.key.is_empty()) {
+        (true, true) => "--keys-file",
+        (true, false) => "--key, --keys-file",
+        (false, _) => "--key",
+    };
     let fail = |error: OpError| match trimmed(&error, request.since.as_deref()) {
         Some(message) => ReplayCliError::Op {
             message,
             error: Box::new(error),
         },
-        None => refused(error, &args.pipeline, config),
+        None => refused_keys(error, &args.pipeline, config, keys_from),
     };
     let preview = ops::dry_run_audited(deps, audit, actor, &args.pipeline, &request)
         .await
         .map_err(fail)?;
-    let shown = preview_text(deps, &args.pipeline, &request, &preview);
+    let shown = preview_text(deps, config, &args.pipeline, &request, &preview);
     if args.dry_run {
         if args.json {
             serde_json::to_writer(&mut *out, &ReplayPreview::from(preview))?;
@@ -573,42 +634,53 @@ async fn start(env: Env<'_>, args: StartArgs, io: Io<'_>) -> Result<(), ReplayCl
         .await
         .map_err(fail)?;
     // The replay exists whatever can be read or written from here on.
-    if args.json {
-        let read = ops::progress(deps, vec![replay.clone()]).await;
-        let (replay, progress) = read
-            .ok()
-            .and_then(|mut read| read.pop())
-            .unwrap_or_else(|| {
-                let progress = ops::recorded_progress(deps.catalog, &replay);
-                (replay, progress)
-            });
-        serde_json::to_writer(&mut *out, &shown_view(replay, progress))?;
-        writeln!(out)?;
-        return Ok(());
-    }
-    writeln!(out, "{}\t{}\t{}", replay.id, replay.pipeline, replay.state)?;
-    let held: Vec<_> = replay
-        .ranges
-        .iter()
-        .map(|r| (r.partition, r.from, r.to))
-        .collect();
-    let previewed: Vec<_> = preview
-        .ranges
-        .iter()
-        .map(|r| (r.partition, r.from, r.to))
-        .collect();
-    if held != previewed {
-        writeln!(err, "the ranges moved since they were shown; it holds:")?;
-        for (partition, from, to) in held {
-            writeln!(err, "  partition {partition}: offsets {}..{}", from.0, to.0)?;
+    let id = replay.id.0.clone();
+    let report = async {
+        if args.json {
+            let read = ops::progress(deps, vec![replay.clone()]).await;
+            let (replay, progress) =
+                read.ok()
+                    .and_then(|mut read| read.pop())
+                    .unwrap_or_else(|| {
+                        let progress = ops::recorded_progress(deps.catalog, &replay);
+                        (replay, progress)
+                    });
+            serde_json::to_writer(&mut *out, &shown_view(replay, progress))?;
+            writeln!(out)?;
+        } else {
+            writeln!(out, "{}\t{}\t{}", replay.id, replay.pipeline, replay.state)?;
+            let held: Vec<_> = replay
+                .ranges
+                .iter()
+                .map(|r| (r.partition, r.from, r.to))
+                .collect();
+            let previewed: Vec<_> = preview
+                .ranges
+                .iter()
+                .map(|r| (r.partition, r.from, r.to))
+                .collect();
+            if held != previewed {
+                writeln!(err, "the ranges moved since they were shown; it holds:")?;
+                for (partition, from, to) in held {
+                    writeln!(err, "  partition {partition}: offsets {}..{}", from.0, to.0)?;
+                }
+            }
         }
-    }
-    Ok(())
+        out.flush()?;
+        Ok(())
+    };
+    let written: Result<(), ReplayCliError> = report.await;
+    written.map_err(|cause| ReplayCliError::Unreported {
+        id,
+        done: "was created",
+        cause: Box::new(cause),
+    })
 }
 
 /// What a start would replay, and where to.
 fn preview_text(
     deps: Deps<'_>,
+    config: &Path,
     pipeline: &str,
     request: &StartRequest,
     preview: &Preview,
@@ -630,7 +702,13 @@ fn preview_text(
             .map(|t| format!("replay target {name} ({}, {})", t.kind, t.delivery)),
     });
     let _ = writeln!(s, "pipeline: {pipeline}");
-    let _ = writeln!(s, "destination: {}", destination.unwrap_or_default());
+    // A running instance may have another config than the one read here.
+    let _ = writeln!(
+        s,
+        "destination: {}, as configured in {}",
+        destination.unwrap_or_default(),
+        config.display()
+    );
     let selection = match &request.since {
         Some(since) => format!(
             "appended since {since} until {}",
@@ -885,19 +963,22 @@ async fn cancel(env: Env<'_>, id: &str, yes: bool, io: Io<'_>) -> Result<(), Rep
         )?;
         confirm("Cancel this replay?", "cancel", interactive, input, out)?;
     }
-    match ops::cancel_audited(deps, audit, actor, id).await {
-        Ok(Cancelled::Now(replay)) => writeln!(
-            out,
+    let line = match ops::cancel_audited(deps, audit, actor, id).await {
+        Ok(Cancelled::Now(replay)) => format!(
             "{}\tcancelled now, {} delivered",
             replay.id, replay.counters.delivered
-        )?,
-        Ok(Cancelled::Already(replay)) => {
-            writeln!(out, "{}\talready cancelled", replay.id)?;
-        }
+        ),
+        Ok(Cancelled::Already(replay)) => format!("{}\talready cancelled", replay.id),
         Err(OpError::Finished(state)) => return Err(ReplayCliError::Ended(state)),
         Err(e) => return Err(fail(e)),
-    }
-    Ok(())
+    };
+    writeln!(out, "{line}")
+        .and_then(|()| out.flush())
+        .map_err(|cause| ReplayCliError::Unreported {
+            id: id.to_owned(),
+            done: "is cancelled",
+            cause: Box::new(cause.into()),
+        })
 }
 
 #[cfg(test)]

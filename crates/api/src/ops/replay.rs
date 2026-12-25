@@ -103,6 +103,21 @@ pub struct Preview {
     pub max_entries: u64,
 }
 
+/// The field of a [`StartRequest`] that an [`OpError::Invalid`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Since,
+    Until,
+    Ranges,
+    Tables,
+    Keys,
+    Rate,
+}
+
+/// What stands in an audit record for a table or a target that is none: it may be row data typed
+/// into the wrong field.
+const INVALID: &str = "<invalid>";
+
 /// Why an operation was refused. Its text never quotes a key.
 #[derive(Debug, thiserror::Error)]
 pub enum OpError {
@@ -113,8 +128,12 @@ pub enum OpError {
     #[error("replay {0:?} not found")]
     NotFound(String),
     /// The request is not valid (`invalid_replay`).
-    #[error("{0}")]
-    Invalid(String),
+    #[error("{message}")]
+    Invalid {
+        /// The field it is about; `None` when it is about more than one.
+        field: Option<Field>,
+        message: String,
+    },
     /// Entries of the selection are gone (`replay_range_trimmed`).
     #[error("{}", trimmed_text(error, *keep_is_zero, FROM_LOG_START_HINT))]
     Trimmed {
@@ -146,12 +165,19 @@ fn trimmed_text(error: &ReplayError, keep_is_zero: bool, hint: &str) -> String {
     text
 }
 
+fn invalid(field: Field, message: impl Into<String>) -> OpError {
+    OpError::Invalid {
+        field: Some(field),
+        message: message.into(),
+    }
+}
+
 impl OpError {
     /// The HTTP status the API answers, which the audit record holds.
     pub fn status(&self) -> u16 {
         match self {
             Self::UnknownPipeline(_) | Self::UnknownTarget(_) | Self::NotFound(_) => 404,
-            Self::Invalid(_) => 400,
+            Self::Invalid { .. } => 400,
             Self::Trimmed { .. } | Self::Finished(_) => 409,
             Self::Empty(_) => 422,
             Self::Unavailable(_) => 503,
@@ -166,6 +192,14 @@ impl OpError {
                 error,
                 keep_is_zero,
             } => trimmed_text(error, *keep_is_zero, hint),
+            other => other.to_string(),
+        }
+    }
+
+    /// The text the audit record keeps: an unknown target is not quoted.
+    fn audit_detail(&self) -> String {
+        match self {
+            Self::UnknownTarget(_) => "unknown replay target".to_owned(),
             other => other.to_string(),
         }
     }
@@ -218,10 +252,14 @@ fn refused(deps: Deps<'_>, error: ReplayError) -> OpError {
             keep_is_zero: deps.catalog.log.keep.is_zero(),
         },
         ReplayError::Empty { .. } => OpError::Empty(error.to_string()),
-        ReplayError::BadSelection(_)
-        | ReplayError::BadRange { .. }
-        | ReplayError::NoSuchPartition(_)
-        | ReplayError::KeyColumns(_) => OpError::Invalid(error.to_string()),
+        ReplayError::BadSelection(_) => OpError::Invalid {
+            field: None,
+            message: error.to_string(),
+        },
+        ReplayError::BadRange { .. } | ReplayError::NoSuchPartition(_) => {
+            invalid(Field::Ranges, error.to_string())
+        }
+        ReplayError::KeyColumns(_) => invalid(Field::Keys, error.to_string()),
         ReplayError::UnknownTarget(target) => OpError::UnknownTarget(target),
         ReplayError::Finished(state) => OpError::Finished(state),
         ReplayError::NotFound(id) => OpError::NotFound(id.0),
@@ -258,29 +296,30 @@ async fn plan<'a>(
     {
         return Err(OpError::UnknownTarget(target.clone()));
     }
-    for (count, max, what) in [
-        (request.ranges.len(), MAX_RANGES, "ranges"),
-        (request.tables.len(), MAX_TABLES, "tables"),
-        (request.keys.len(), MAX_KEYS, "keys"),
+    for (count, max, what, field) in [
+        (request.ranges.len(), MAX_RANGES, "ranges", Field::Ranges),
+        (request.tables.len(), MAX_TABLES, "tables", Field::Tables),
+        (request.keys.len(), MAX_KEYS, "keys", Field::Keys),
     ] {
         if count > max {
-            return Err(OpError::Invalid(format!(
-                "a replay takes at most {max} {what}"
-            )));
+            return Err(invalid(
+                field,
+                format!("a replay takes at most {max} {what}"),
+            ));
         }
     }
     if request.rate == Some(0) {
-        return Err(OpError::Invalid("rate must be at least 1".into()));
+        return Err(invalid(Field::Rate, "rate must be at least 1"));
     }
     // The stores keep it as a 32-bit integer.
     if request
         .rate
         .is_some_and(|rate| rate > i32::MAX.unsigned_abs())
     {
-        return Err(OpError::Invalid(format!(
-            "rate must be at most {}",
-            i32::MAX
-        )));
+        return Err(invalid(
+            Field::Rate,
+            format!("rate must be at most {}", i32::MAX),
+        ));
     }
     // Append times are on the system DB's clock, so "now" is too.
     let now = deps
@@ -293,19 +332,31 @@ async fn plan<'a>(
         since: request
             .since
             .as_deref()
-            .map(|t| time("since", t))
+            .map(|t| time(Field::Since, "since", t))
             .transpose()?,
         until: request
             .until
             .as_deref()
-            .map(|t| time("until", t))
+            .map(|t| time(Field::Until, "until", t))
             .transpose()?,
         ranges: request.ranges.clone(),
         from_log_start: request.from_log_start,
     };
     let selection = selection_request
         .selection(now)
-        .map_err(|e| refused(deps, e))?;
+        .map_err(|e| match refused(deps, e) {
+            // With a time and no ranges, only the bounds can be wrong: `until` when it is given,
+            // else a `since` that is not in the past.
+            OpError::Invalid { message, .. } => OpError::Invalid {
+                field: match (&request.since, &request.until, request.ranges.is_empty()) {
+                    (_, Some(_), true) => Some(Field::Until),
+                    (Some(_), None, true) => Some(Field::Since),
+                    _ => None,
+                },
+                message,
+            },
+            other => other,
+        })?;
     let source = SourceId(entry.description.source.clone());
     let schema = check_tables(deps, entry, &source, &request.tables).await?;
     let keys = match request.keys.is_empty() {
@@ -341,14 +392,17 @@ async fn plan<'a>(
     Ok(Plan { source, spec, log })
 }
 
-/// `text`, the request's `field`, in unix microseconds.
-fn time(field: &str, text: &str) -> Result<i64, OpError> {
+/// `text`, the request's `name`, in unix microseconds.
+fn time(field: Field, name: &str, text: &str) -> Result<i64, OpError> {
     chrono::DateTime::parse_from_rfc3339(text)
         .map(|at| at.timestamp_micros())
         .map_err(|_| {
-            OpError::Invalid(format!(
-                "{field}: not an RFC 3339 time with an offset, such as 2026-01-02T03:04:05Z"
-            ))
+            invalid(
+                field,
+                format!(
+                    "{name}: not an RFC 3339 time with an offset, such as 2026-01-02T03:04:05Z"
+                ),
+            )
         })
 }
 
@@ -366,14 +420,25 @@ async fn check_tables(
     }
     let mut parsed = Vec::with_capacity(tables.len());
     let mut seen = HashSet::new();
-    for table in tables {
-        let name = parse_table(table).map_err(|e| OpError::Invalid(e.to_string()))?;
+    for (table, nth) in tables.iter().zip(1..) {
+        // What is not a table name is not quoted, here or below.
+        let shown = match recordable(table) {
+            true => table.clone(),
+            false => format!("table {nth} of the list"),
+        };
+        let name = parse_table(table).map_err(|_| {
+            invalid(
+                Field::Tables,
+                format!("table {nth} of the list is not schema.table"),
+            )
+        })?;
         if !seen.insert(name) {
-            return Err(OpError::Invalid(format!(
-                "table {table:?} is given more than once"
-            )));
+            return Err(invalid(
+                Field::Tables,
+                format!("table {nth} of the list is given more than once"),
+            ));
         }
-        parsed.push(name);
+        parsed.push((name, shown));
     }
     let history = deps
         .schemas
@@ -381,26 +446,35 @@ async fn check_tables(
         .await
         .map_err(|e| unavailable("schema registry unavailable", &e))?;
     let mut latest = None;
-    for (namespace, table) in parsed {
+    for ((namespace, table), shown) in parsed {
         latest = history
             .iter()
             .filter(|s| s.namespace == namespace && s.table == table)
             .max_by_key(|s| (&s.last_position, s.version));
         if latest.is_none() {
-            return Err(OpError::Invalid(format!(
-                "source {} has shown no change of {namespace}.{table} (or its schema history was \
-                 forgotten)",
-                source.0
-            )));
+            return Err(invalid(
+                Field::Tables,
+                format!(
+                    "source {} has shown no change of {shown} (or its schema history was \
+                     forgotten)",
+                    source.0
+                ),
+            ));
         }
         if !entry.transform.selects_table(namespace, table) {
-            return Err(OpError::Invalid(format!(
-                "pipeline {} does not select {namespace}.{table}",
-                entry.description.id
-            )));
+            return Err(invalid(
+                Field::Tables,
+                format!("pipeline {} does not select {shown}", entry.description.id),
+            ));
         }
     }
     Ok(latest.cloned())
+}
+
+/// Whether `table` reads as `schema.table`, so that it may be quoted and recorded. A key typed in
+/// its place has braces, whatever dots it holds.
+fn recordable(table: &str) -> bool {
+    parse_table(table).is_ok() && !table.contains(['{', '}'])
 }
 
 /// Create a replay of `pipeline` as `created_by`, holding its ranges.
@@ -583,9 +657,20 @@ pub async fn progress(
 }
 
 /// The parameters of a start or a dry run as the audit log keeps them: what was asked, with how
-/// many keys and of which table, never a key. A list over its limit is kept as its count.
-pub fn audit_params(pipeline: &str, request: &StartRequest, dry_run: bool) -> Json {
-    let mut params = json!({ "pipeline": pipeline });
+/// many keys and of which table, never a key. A list over its limit is kept as its count. A table
+/// that does not read as `schema.table`, and a target the config does not have, are kept as
+/// `<invalid>`.
+pub fn audit_params(
+    catalog: &Catalog,
+    pipeline_id: &str,
+    request: &StartRequest,
+    dry_run: bool,
+) -> Json {
+    let recorded = |table: &String| match recordable(table) {
+        true => table.clone(),
+        false => INVALID.to_owned(),
+    };
+    let mut params = json!({ "pipeline": pipeline_id });
     if let Some(since) = &request.since {
         params["since"] = json!(since);
     }
@@ -608,18 +693,20 @@ pub fn audit_params(pipeline: &str, request: &StartRequest, dry_run: bool) -> Js
     if !request.tables.is_empty() {
         params["tables"] = match request.tables.len() > MAX_TABLES {
             true => json!({ "count": request.tables.len() }),
-            false => json!(request.tables),
+            false => request.tables.iter().map(recorded).collect(),
         };
     }
     if !request.keys.is_empty() {
         let table = match request.tables.as_slice() {
-            [table] => Some(table),
+            [table] => Some(recorded(table)),
             _ => None,
         };
         params["keys"] = json!({ "count": request.keys.len(), "table": table });
     }
     if let Some(target) = &request.target {
-        params["target"] = json!(target);
+        let known = pipeline(catalog, pipeline_id)
+            .is_ok_and(|entry| entry.replay_targets.contains_key(target));
+        params["target"] = json!(if known { target.as_str() } else { INVALID });
     }
     if let Some(rate) = request.rate {
         params["rate"] = json!(rate);
@@ -645,7 +732,7 @@ pub async fn start_audited(
         actor,
         Action::StartReplay,
         Resource::Pipeline(pipeline.to_owned()),
-        audit_params(pipeline, request, false),
+        audit_params(deps.catalog, pipeline, request, false),
     );
     audited(
         audit,
@@ -668,7 +755,7 @@ pub async fn dry_run_audited(
         actor,
         Action::StartReplay,
         Resource::Pipeline(pipeline.to_owned()),
-        audit_params(pipeline, request, true),
+        audit_params(deps.catalog, pipeline, request, true),
     );
     audited(audit, event, 200, dry_run(deps, pipeline, request)).await
 }
@@ -738,7 +825,7 @@ async fn audited<T>(
     let outcome = op.await;
     let (result, status, detail) = match &outcome {
         Ok(_) => (AuditResult::Ok, success, None),
-        Err(e) => (AuditResult::Error, e.status(), Some(e.to_string())),
+        Err(e) => (AuditResult::Error, e.status(), Some(e.audit_detail())),
     };
     if let Err(error) = audit.finish(id, result, status, detail.as_deref()).await {
         tracing::error!(%error, audit_id = id, "cannot record the outcome in the audit log");
@@ -1019,7 +1106,10 @@ mod tests {
             keys: vec![key],
             ..StartRequest::default()
         };
-        let shown = format!("{request:?} {}", audit_params("orders", &request, false));
+        let shown = format!(
+            "{request:?} {}",
+            audit_params(&catalog(), "orders", &request, false)
+        );
         assert!(!shown.contains("secret-row-value"), "{shown}");
     }
 }

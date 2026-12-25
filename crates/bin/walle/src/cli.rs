@@ -111,6 +111,7 @@ pub enum Command {
     Backfill(BackfillArgs),
     /// Re-deliver a stored range of the log to a pipeline's sink, or to one of its replay
     /// targets, and watch or cancel those replays.
+    #[command(after_help = crate::replay_cmd::EXIT_CODES)]
     Replay(ReplayArgs),
     /// Try this config's transforms on the newest changes the log retains for a pipeline, or
     /// export those changes as JSON Lines for the Python SDK's tests; delivers nothing.
@@ -164,6 +165,46 @@ pub enum Command {
     #[cfg(feature = "python")]
     #[command(hide = true)]
     PythonWorker,
+}
+
+/// What to print instead of clap's `error` for `args`, when clap's text could repeat part of a
+/// key; `None` to print clap's.
+pub fn redacted_usage_error(args: &[std::ffi::OsString], error: &clap::Error) -> Option<String> {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    use std::error::Error as _;
+
+    // `walle [flags] replay [flags] start`: matching too much only hides more.
+    let mut words = args.iter().skip(1);
+    if !(words.any(|word| word == "replay") && words.any(|word| word == "start")) {
+        return None;
+    }
+    let text = |kind| match error.get(kind) {
+        Some(ContextValue::String(text)) => Some(text.as_str()),
+        _ => None,
+    };
+    let message = match error.kind() {
+        // These name flags only.
+        ErrorKind::DisplayHelp
+        | ErrorKind::DisplayVersion
+        | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+        | ErrorKind::MissingSubcommand
+        | ErrorKind::MissingRequiredArgument
+        | ErrorKind::ArgumentConflict => return None,
+        // No value was given, so none is there to repeat.
+        ErrorKind::InvalidValue if text(ContextKind::InvalidValue) == Some("") => return None,
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
+            let flag = text(ContextKind::InvalidArg).unwrap_or("an argument");
+            // Why `parse_range` or a number's parser refused it: neither quotes it.
+            let why = error.source().map(|e| format!(": {e}")).unwrap_or_default();
+            format!("invalid value (not shown) for '{flag}'{why}")
+        }
+        _ => "unexpected argument (not shown, it may be part of a key): quote each --key value \
+              whole, and repeat --key for each key"
+            .to_owned(),
+    };
+    Some(format!(
+        "error: {message}\n\nFor more information, try '--help'."
+    ))
 }
 
 impl Cli {
@@ -575,6 +616,79 @@ mod tests {
         };
         assert_eq!(args.extra, ["s3cret}"]);
         assert!(!format!("{args:?}").contains("s3cret"));
+    }
+
+    fn refused_text(args: &[&str]) -> Option<String> {
+        let args: Vec<std::ffi::OsString> = std::iter::once("walle")
+            .chain(args.iter().copied())
+            .map(Into::into)
+            .collect();
+        let error = Cli::try_parse_from(&args).unwrap_err();
+        redacted_usage_error(&args, &error)
+    }
+
+    /// An unquoted key can split into words that clap reads as flags: none is repeated.
+    #[test]
+    fn replay_start_usage_errors_repeat_no_value() {
+        let base = ["replay", "start", "--pipeline", "p", "--since", "t"];
+        for more in [
+            &["--key", "{id:", "--s3cret}"][..],
+            &["--key", "{id:", "-s3cret}"],
+            &["--dry-run=s3cret}"],
+            &["--rate", "s3cret}"],
+        ] {
+            let args: Vec<&str> = base.iter().chain(more).copied().collect();
+            let text = refused_text(&args).unwrap_or_else(|| panic!("clap's text: {more:?}"));
+            assert!(!text.contains("s3cret"), "{text}");
+            assert!(!text.contains("-s"), "{text}");
+            assert!(text.starts_with("error: "), "{text}");
+        }
+        let rate = refused_text(&[
+            "replay",
+            "start",
+            "--pipeline",
+            "p",
+            "--since",
+            "t",
+            "--rate",
+            "x",
+        ]);
+        assert!(rate.is_some_and(|t| t.contains("--rate")));
+        let range = refused_text(&["replay", "--log", "warn", "start", "--range", "s3cret"]);
+        let range = range.expect("redacted");
+        assert!(
+            range.contains("--range") && range.contains("P:FROM..TO"),
+            "{range}"
+        );
+        assert!(!range.contains("s3cret"), "{range}");
+        // Errors that name only flags are clap's to print, as are other commands'.
+        assert_eq!(refused_text(&["replay", "start", "--since", "t"]), None);
+        assert_eq!(refused_text(&["replay", "list", "--stat"]), None);
+        assert_eq!(refused_text(&["backfill", "start", "--nope"]), None);
+    }
+
+    #[test]
+    fn replay_help_states_the_exit_codes() {
+        let mut command = Cli::command();
+        let replay = command.find_subcommand_mut("replay").expect("replay");
+        let mut helps = vec![replay.render_long_help().to_string()];
+        for name in ["start", "cancel"] {
+            let sub = replay.find_subcommand_mut(name).expect(name);
+            helps.push(sub.render_long_help().to_string());
+        }
+        for help in helps {
+            for code in [
+                "Exit codes:",
+                "  0  ",
+                "  1  ",
+                "  2  ",
+                "  5  ",
+                "  6  ",
+                "  7  ",
+            ] {
+                assert!(help.contains(code), "{code:?}: {help}");
+            }
+        }
     }
 
     #[test]
