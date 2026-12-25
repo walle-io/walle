@@ -57,6 +57,7 @@ impl Eos {
                 sink: TestSink::ok(),
                 stop: ReplayStop::default(),
                 progress: Arc::default(),
+                losses: Arc::default(),
             },
             sink: broker.scope(SCOPE),
             broker,

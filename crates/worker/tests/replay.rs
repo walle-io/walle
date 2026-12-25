@@ -20,8 +20,9 @@ use walle_core::log::{
 };
 use walle_core::parking::{ParkedFilter, ParkingStore as _};
 use walle_core::replay::{
-    HOLD_MEMBER, NO_LIMIT, Replay, ReplayCounters, ReplayFailure, ReplayId, ReplayRange,
-    ReplaySpec, ReplayState, ReplayStore as _, Selection, UndecodableKeys,
+    HOLD_MEMBER, LossReport, NO_LIMIT, Replay, ReplayCounters, ReplayFailure, ReplayId,
+    ReplayRange, ReplaySpec, ReplayState, ReplayStore as _, Selection, UndecodableKeys,
+    Undelivered,
 };
 use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
 use walle_core::sink::{BatchOutcome, Delivery, DeliveryGuarantee, Sink, SinkError};
@@ -135,6 +136,7 @@ async fn hold(log: &dyn LogStore, ranges: &[ReplayRange]) -> Replay {
         state: ReplayState::Running,
         epoch: 0,
         counters: ReplayCounters::default(),
+        undelivered: vec![],
         failure: None,
         created_by: None,
         created_at: 0,
@@ -162,6 +164,8 @@ enum Answer {
     Hang,
     /// Taken, once the call may return ([`TestSink::gate`]).
     Wait,
+    /// As [`Self::Retryable`], once the call may return.
+    WaitAndFail,
 }
 
 /// `(partition, offset, output index)` of a sent output.
@@ -180,6 +184,8 @@ struct TestSink {
     whole_batch: bool,
     /// Breaks the contract: takes a key's later outputs after a failed one.
     lax: bool,
+    /// Breaks it too: answers for one change too few.
+    short: bool,
     gate: Gate,
 }
 
@@ -210,6 +216,7 @@ impl TestSink {
             called: Notify::new(),
             whole_batch: false,
             lax: false,
+            short: false,
             gate: Gate::new(false),
         })
     }
@@ -295,7 +302,7 @@ impl Sink for TestSink {
         if answers.contains(&Answer::Hang) {
             std::future::pending::<()>().await;
         }
-        if answers.contains(&Answer::Wait) {
+        if answers.contains(&Answer::Wait) || answers.contains(&Answer::WaitAndFail) {
             self.gate.pass().await;
         }
         let mut failed: HashSet<Bytes> = HashSet::new();
@@ -305,7 +312,7 @@ impl Sink for TestSink {
             let result = match answer {
                 _ if failed.contains(&key) && !self.lax => Err(SinkError::retryable("held back")),
                 Answer::Take | Answer::Wait => Ok(()),
-                Answer::Retryable => Err(SinkError::retryable("SECRET down")),
+                Answer::Retryable | Answer::WaitAndFail => Err(SinkError::retryable("SECRET down")),
                 Answer::Fatal => Err(SinkError::fatal("SECRET too large").with_status(413)),
                 Answer::Hang => unreachable!(),
             };
@@ -313,6 +320,10 @@ impl Sink for TestSink {
                 failed.insert(key);
             }
             outcome.push(result);
+        }
+        if self.short {
+            outcome.pop();
+            return outcome;
         }
         if self.whole_batch
             && let Some(error) = outcome.iter().find_map(|r| r.clone().err())
@@ -549,6 +560,7 @@ struct Fixture {
     sink: Arc<TestSink>,
     stop: ReplayStop,
     progress: Arc<Mutex<Vec<ReplayCounters>>>,
+    losses: Arc<Mutex<Vec<LossReport>>>,
 }
 
 impl Fixture {
@@ -561,6 +573,7 @@ impl Fixture {
             sink,
             stop: ReplayStop::default(),
             progress: Arc::default(),
+            losses: Arc::default(),
         }
     }
 
@@ -575,6 +588,7 @@ impl Fixture {
 
     fn context(&self, config: WorkerConfig) -> ReplayContext {
         let progress = Arc::clone(&self.progress);
+        let losses = Arc::clone(&self.losses);
         ReplayContext::new(
             self.probe.clone(),
             self.registry.clone(),
@@ -584,6 +598,16 @@ impl Fixture {
         )
         .with_jitter_seed(1)
         .with_progress(Arc::new(move |delta| progress.lock().unwrap().push(delta)))
+        .with_on_loss(Arc::new(move |loss| losses.lock().unwrap().push(loss)))
+    }
+
+    /// What a record that had `before` holds once it has every report of the runs since.
+    fn recorded(&self, before: &[Undelivered]) -> Vec<Undelivered> {
+        let mut recorded = before.to_vec();
+        for report in self.losses.lock().unwrap().iter() {
+            report.apply(&mut recorded);
+        }
+        recorded
     }
 
     async fn run(&self, replay: &Replay, config: WorkerConfig) -> ReplayResult {
@@ -2128,6 +2152,8 @@ async fn a_hard_stop_drops_an_at_most_once_batch_and_says_so() {
                 assert_eq!(result.cursors[&0], Offset(at));
                 assert_eq!(result.counters, counters(0, filtered, 0));
                 gave_up(&logs, Some((0, 4, 3)));
+                assert_eq!(result.undelivered, [lost(0, 0, 4, 3)]);
+                assert_eq!(f.recorded(&[]), result.undelivered);
             }
         }
     }
@@ -2137,11 +2163,12 @@ async fn a_hard_stop_drops_an_at_most_once_batch_and_says_so() {
 #[tokio::test(start_paused = true)]
 async fn a_dropped_run_says_what_it_gave_up() {
     let logs = Capture::start();
-    let (_f, _replay, _control, running) = in_a_batch(false).await;
+    let (f, _replay, _control, running) = in_a_batch(false).await;
     running.abort();
     assert!(running.await.unwrap_err().is_cancelled());
     tokio::task::yield_now().await;
     gave_up(&logs, Some((0, 4, 3)));
+    assert_eq!(f.recorded(&[]), [lost(0, 0, 4, 3)]);
 }
 
 /// A commit that fails is tried again until it is known to have landed, except once the process
@@ -2199,6 +2226,7 @@ async fn a_refused_at_most_once_commit_gives_up_nothing() {
     let result = running.await.unwrap();
     f.ended(&replay, &result, &ReplayEnd::LeaseLost).await;
     gave_up(&logs, None);
+    assert_eq!(f.recorded(&[]), []);
 }
 
 /// A batch finished during a stop can still fail the replay, which the stop must not hide: a
@@ -2308,5 +2336,149 @@ async fn a_partly_failed_fan_out_ends_the_replay() {
         let (delivered, cursor) = if at_least_once { (1, 1) } else { (2, 3) };
         assert_eq!(result.counters, counters(delivered, 0, 0));
         assert_eq!(result.cursors[&0], Offset(cursor));
+    }
+}
+
+fn lost(partition: u32, from: u64, to: u64, changes: u64) -> Undelivered {
+    Undelivered {
+        partition,
+        from: Offset(from),
+        to: Offset(to),
+        changes,
+    }
+}
+
+/// With the target away, every partition loses the batch it has committed: also the ones whose
+/// sink call ends after the first failure, which the replay's error does not name.
+#[tokio::test(start_paused = true)]
+async fn every_partition_reports_what_it_lost() {
+    let logs = Capture::start();
+    let sink = TestSink::new(|c, _| match c.key.0[0] {
+        Value::Int(10..) => Answer::WaitAndFail,
+        _ => Answer::Retryable,
+    });
+    let f = Fixture::new(3, sink).await;
+    fill(&*f.log, 0, &[1, 2, 3, 4, 5]).await;
+    fill(&*f.log, 1, &[11, 12]).await;
+    fill(&*f.log, 2, &[21, 8, 22]).await;
+    let ranges = [range(0, 0, 5), range(1, 0, 2), range(2, 0, 3)];
+    let replay = hold(&*f.log, &ranges).await;
+    let config = WorkerConfig {
+        transform: failing_on_nine(OnTransformError::Dead),
+        ..at_most_once()
+    };
+    let running = f.spawn(&replay, f.context(config));
+    f.sink.until_calls(3).await;
+    tokio::time::sleep(BACKOFF).await;
+    assert_eq!(f.recorded(&[]), [lost(0, 0, 4, 4)], "told at once");
+    f.sink.gate.set(true);
+    let result = running.await.unwrap();
+    rejected_at(&result, 0, 0);
+    assert_eq!(result.counters, counters(0, 1, 0));
+    let all = [lost(0, 0, 4, 4), lost(1, 0, 2, 2), lost(2, 0, 3, 2)];
+    assert_eq!(f.recorded(&[]), all);
+    assert_eq!(result.undelivered, all);
+    // The log has each range too.
+    let text = logs.text();
+    for u in all {
+        let (partition, to) = (u.partition, u.to.0);
+        let fields = format!("partition={partition} from=0 to={to} changes={}", u.changes);
+        let lines = text.lines().filter(|l| l.contains(&fields));
+        assert_eq!(lines.count(), 1, "{fields} in {text}");
+    }
+}
+
+/// Only what the sink did not take is lost, and a fanned-out change is one change.
+#[tokio::test(start_paused = true)]
+async fn a_partly_taken_batch_reports_the_rest() {
+    // Keys 2 and 2: the second fails with the first.
+    let f = Fixture::with_keys(&[1, 2, 2, 3], TestSink::failing(&[1], Answer::Fatal, 1)).await;
+    let replay = hold(&*f.log, &[range(0, 0, 4)]).await;
+    let result = f.run(&replay, at_most_once()).await;
+    rejected_at(&result, 0, 1);
+    assert_eq!(result.counters, counters(2, 0, 0));
+    assert_eq!(f.recorded(&[]), [lost(0, 1, 3, 2)]);
+
+    let sink = TestSink::new(|c, _| match (lsn_of(c), c.output_index) {
+        (1, 1) => Answer::Fatal,
+        _ => Answer::Take,
+    });
+    let f = Fixture::with_keys(&[1, 2, 3], sink).await;
+    let replay = hold(&*f.log, &[range(0, 0, 3)]).await;
+    let config = WorkerConfig {
+        transform: fanning(),
+        ..at_most_once()
+    };
+    let result = f.run(&replay, config).await;
+    assert_eq!(result.counters, counters(2, 0, 0));
+    assert_eq!(f.recorded(&[]), [lost(0, 1, 2, 1)]);
+}
+
+/// A sink that breaks its contract says nothing of any change: all of the batch may be lost.
+#[tokio::test(start_paused = true)]
+async fn an_answer_of_the_wrong_length_loses_the_batch() {
+    let mut sink = TestSink::ok();
+    Arc::get_mut(&mut sink).unwrap().short = true;
+    let f = Fixture::with_keys(&[1, 2, 3], sink).await;
+    let replay = hold(&*f.log, &[range(0, 0, 3)]).await;
+    let result = f.run(&replay, at_most_once()).await;
+    fatal(&result);
+    assert_eq!(f.recorded(&[]), [lost(0, 0, 3, 3)]);
+}
+
+/// Nothing is committed before it is delivered, so nothing is ever lost.
+#[tokio::test(start_paused = true)]
+async fn at_least_once_loses_nothing() {
+    let (f, replay) = {
+        let f = Fixture::with_keys(&[1, 2, 3], TestSink::failing(&[1], Answer::Fatal, 1)).await;
+        let replay = hold(&*f.log, &[range(0, 0, 3)]).await;
+        (f, replay)
+    };
+    let result = f.run(&replay, config()).await;
+    rejected_at(&result, 0, 1);
+    assert_eq!((result.undelivered, f.recorded(&[])), (vec![], vec![]));
+}
+
+/// A commit whose outcome is not known counts as lost. The next run finds out: what it reads again
+/// is taken back, what it does not stays, and in neither case does a change count twice.
+#[tokio::test(start_paused = true)]
+async fn a_takeover_settles_a_commit_of_unknown_outcome() {
+    for landed in [false, true] {
+        let f = Fixture::with_keys(&[1, 2, 3, 4, 5], TestSink::ok()).await;
+        let mut replay = hold(&*f.log, &[range(0, 0, 5)]).await;
+        f.probe.fail_commits.store(u32::MAX, Ordering::SeqCst);
+        let running = f.spawn(&replay, f.context(at_most_once()));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        f.stop.shutdown.cancel();
+        assert_eq!(running.await.unwrap().end, ReplayEnd::Shutdown);
+        // An older loss, which stands.
+        let older = lost(1, 0, 2, 2);
+        replay.undelivered = f.recorded(&[older]);
+        assert_eq!(replay.undelivered, [lost(0, 0, 4, 4), older]);
+        f.probe.fail_commits.store(0, Ordering::SeqCst);
+        if landed {
+            let (group, lease) = (replay.group(), consumer("m", EPOCH));
+            let commit = f.log.commit_existing(&group, &lease, 0, Offset(4));
+            commit.await.unwrap();
+        }
+        let f = Fixture {
+            stop: ReplayStop::default(),
+            losses: Arc::default(),
+            ..f
+        };
+        let result = f.run(&replay, at_most_once()).await;
+        assert_eq!(result.end, ReplayEnd::Completed);
+        let stands = [lost(0, 0, 4, 4), older];
+        let (taken, recorded) = match landed {
+            true => (vec![4], &stands[..]),
+            false => (vec![0, 1, 2, 3, 4], &stands[1..]),
+        };
+        assert_eq!(f.sink.taken(0), taken);
+        assert_eq!(
+            f.recorded(&replay.undelivered),
+            recorded,
+            "landed: {landed}"
+        );
+        assert_eq!(result.undelivered, []);
     }
 }

@@ -23,8 +23,8 @@ use sqlx::{Connection, PgConnection, Postgres, Row, Transaction};
 use walle_core::SourceId;
 use walle_core::log::{LogError, Offset, SHARED_NAMESPACE};
 use walle_core::replay::{
-    HOLD_MEMBER, NO_LIMIT, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId,
-    ReplaySpec, ReplayState, ReplayStore, UndecodableKeys, replay_group,
+    HOLD_MEMBER, LossReport, NO_LIMIT, Replay, ReplayCounters, ReplayError, ReplayFailure,
+    ReplayId, ReplaySpec, ReplayState, ReplayStore, UndecodableKeys, replay_group,
 };
 
 use crate::namespace::stream_start;
@@ -37,7 +37,7 @@ use crate::postgres::{
 macro_rules! columns {
     () => {
         "id, pipeline, target, namespace, selection, ranges, tables, keys::text AS keys, rate, \
-         state, epoch, delivered, filtered, skipped, error, error_partition, error_offset, created_by, \
+         state, epoch, delivered, filtered, skipped, undelivered, error, error_partition, error_offset, created_by, \
          created_at, updated_at, finished_at"
     };
 }
@@ -345,6 +345,7 @@ fn replay_row(row: &PgRow) -> Result<Replay, ReplayError> {
             filtered: count("filtered")?,
             skipped: count("skipped")?,
         },
+        undelivered: row.try_get::<Json<_>, _>("undelivered").map_err(backend)?.0,
         failure: error.map(|error| {
             ReplayFailure::from_columns(
                 error,
@@ -540,6 +541,20 @@ impl ReplayStore for PgReplays {
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
+        tx.commit().await.map_err(backend)
+    }
+
+    async fn record_losses(&self, id: &ReplayId, report: &LossReport) -> Result<(), ReplayError> {
+        let mut tx = self.begin().await?;
+        let mut undelivered = locked(&mut tx, id).await?.undelivered;
+        report.apply(&mut undelivered);
+        sqlx::query("UPDATE walle.replays SET undelivered = $2, updated_at = $3 WHERE id = $1")
+            .bind(&id.0)
+            .bind(Json(&undelivered))
+            .bind(now())
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
         tx.commit().await.map_err(backend)
     }
 

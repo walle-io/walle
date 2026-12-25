@@ -169,6 +169,42 @@ function Ranges({ replay: r }: { replay: ReplayView }) {
   );
 }
 
+/** Where the changes are that may not have reached the target, for a new replay of them. */
+function Undelivered({ replay: r }: { replay: ReplayView }) {
+  return (
+    <Card bodyClassName="p-0 md:p-0" title="Undelivered">
+      <Table aria-label="Undelivered">
+        <THead>
+          <Tr>
+            <Th>Partition</Th>
+            <Th>From</Th>
+            <Th>To (not included)</Th>
+            <Th>Changes</Th>
+          </Tr>
+        </THead>
+        <TBody>
+          {r.undelivered_ranges.map((x) => (
+            <Tr key={`${x.partition}:${x.from}`}>
+              <Td label="Partition" numeric>
+                {x.partition}
+              </Td>
+              <Td label="From" numeric>
+                {formatNumber(x.from)}
+              </Td>
+              <Td label="To (not included)" numeric>
+                {formatNumber(x.to)}
+              </Td>
+              <Td label="Changes" numeric>
+                {formatNumber(x.changes)}
+              </Td>
+            </Tr>
+          ))}
+        </TBody>
+      </Table>
+    </Card>
+  );
+}
+
 /** What the replay alone keeps from being trimmed. */
 function held(r: ReplayView): string {
   if (r.held_entries === null || r.held_bytes === null) {
@@ -263,6 +299,7 @@ export function ReplayPage({ id }: { id: string }) {
         </p>
       ) : null}
       {r.error ? <Failure error={r.error} /> : null}
+      {r.undelivered > 0 ? <Undelivered replay={r} /> : null}
       <Status replay={r} />
       <Selection replay={r} />
       <Ranges replay={r} />

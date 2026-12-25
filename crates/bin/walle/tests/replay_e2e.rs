@@ -190,6 +190,7 @@ pipelines:
     replay:
       targets:
         side: {{ kind: webhook, config: {{ url: "{side}/side" }} }}
+        away: {{ kind: webhook, delivery: at_most_once, config: {{ url: "http://127.0.0.1:9/" }} }}
 "#,
             live = live_server.uri(),
             side = side_server.uri(),
@@ -289,6 +290,12 @@ pipelines:
     }
 
     async fn completed(&self, id: &ReplayId, walle: &mut Proc) -> Replay {
+        let replay = self.ended(id, walle).await;
+        assert_eq!(replay.state, ReplayState::Completed, "{replay:?}");
+        replay
+    }
+
+    async fn ended(&self, id: &ReplayId, walle: &mut Proc) -> Replay {
         let mut replay = self.get(id).await;
         let deadline = Instant::now() + END;
         while !replay.state.is_terminal() {
@@ -300,7 +307,6 @@ pipelines:
             tokio::time::sleep(Duration::from_millis(100)).await;
             replay = self.get(id).await;
         }
-        assert_eq!(replay.state, ReplayState::Completed, "{replay:?}");
         replay
     }
 
@@ -602,4 +608,66 @@ async fn e2e_replay_survives_a_stop_and_a_kill() {
 #[ignore = "needs Docker"]
 async fn e2e_replay_survives_a_stop_and_a_kill_sqlite() {
     replay_across_restarts(Mode::Sqlite).await;
+}
+
+/// Nobody listens at an `at_most_once` target. The replay fails, and says of every partition what
+/// it had committed by then, all of it lost; a new replay of just that delivers it.
+async fn at_most_once_to_a_target_that_is_away(mode: Mode) {
+    const ROWS: i64 = 40;
+    let h = Harness::new(mode).await;
+    let mut walle = h.start().await;
+    h.insert(1..=ROWS).await;
+    until("live delivers", || h.live.got().len() == ROWS as usize).await;
+    let id = h.replay(Some("away"), h.everything().await, 1000).await;
+    let replay = h.ended(&id, &mut walle).await;
+    assert_eq!(replay.state, ReplayState::Failed, "{replay:?}");
+    assert_eq!(replay.counters, ReplayCounters::default());
+    // A partition that had not committed anything when another failed lost nothing.
+    let committed: Vec<_> = (replay.ranges.iter())
+        .filter(|r| r.cursor > Some(r.from))
+        .map(|r| (r.partition, r.from, r.cursor.expect("a cursor")))
+        .collect();
+    assert!(!committed.is_empty());
+    // One that was still sending is counted once its call has ended, after the failure.
+    let expected: u64 = committed.iter().map(|(_, from, to)| to.0 - from.0).sum();
+    let deadline = Instant::now() + WAIT;
+    let replay = loop {
+        let replay = h.get(&id).await;
+        if replay.undelivered_changes() == expected {
+            break replay;
+        }
+        assert!(Instant::now() < deadline, "{replay:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let undelivered = replay.undelivered.iter();
+    let lost: Vec<_> = undelivered.map(|u| (u.partition, u.from, u.to)).collect();
+    assert_eq!(lost, committed);
+    let warning = replay.warning().expect("a warning");
+    assert!(
+        warning.starts_with(&format!("{expected} change")),
+        "{warning}"
+    );
+
+    let ranges = lost.iter().map(|&(partition, from, to)| ReplayRange {
+        partition,
+        from,
+        to,
+        cursor: None,
+    });
+    let again = h.replay(Some("side"), ranges.collect(), 1000).await;
+    h.completed(&again, &mut walle).await;
+    assert_eq!(h.side.got().len() as u64, expected);
+    walle.terminate().await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_replay_counts_what_an_absent_target_lost() {
+    at_most_once_to_a_target_that_is_away(Mode::Single).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_replay_counts_what_an_absent_target_lost_sqlite() {
+    at_most_once_to_a_target_that_is_away(Mode::Sqlite).await;
 }

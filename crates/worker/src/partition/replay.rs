@@ -47,7 +47,7 @@
 //! ([`Handover`]): no later run would deliver that batch, so its commit and its one sink call are
 //! finished first, as live delivery does, and the loop stops before it reads or commits anything
 //! else. As in live delivery, a shutdown gives up a commit that fails, whose outcome is then
-//! unknown. A batch that is dropped although it was, or may have been, committed is logged.
+//! unknown. What an `at_most_once` batch lost, dropped or not taken, is logged and reported.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,13 +57,15 @@ use tokio_util::sync::CancellationToken;
 use walle_core::Change;
 use walle_core::cluster::LeaseGuard;
 use walle_core::log::{LogError, Offset};
-use walle_core::replay::{KeyMatcher, ReplayCounters, ReplayMark, ReplayRange};
+use walle_core::replay::{
+    KeyMatcher, LossReport, ReplayCounters, ReplayMark, ReplayRange, Undelivered,
+};
 use walle_core::sink::{DeliveryGuarantee, ErrorClass, SinkError};
 use walle_transform::{OnTransformError, TransformError, Verdict};
 
 use super::exactly_once::Sent;
 use super::{Arc, Attempt, Bytes, Interrupt, PartitionWorker, Wanted, backoff};
-use crate::replay::Rate;
+use crate::replay::{OnLoss, Rate};
 use crate::{SinkHandle, WorkerError};
 
 /// The remedy for a sink position that is not the replay's own.
@@ -98,9 +100,13 @@ pub(crate) struct ReplayJob {
     pub(crate) handing_over: Arc<AtomicBool>,
 }
 
-/// What a replay's partitions have committed, shared with whoever reports it.
-#[derive(Default)]
-pub(crate) struct Tally(Mutex<Committed>);
+/// What a replay's partitions have committed, and what they lost, shared with whoever reports it.
+pub(crate) struct Tally {
+    committed: Mutex<Committed>,
+    /// What earlier runs lost, as stored.
+    lost_before: Vec<Undelivered>,
+    on_loss: OnLoss,
+}
 
 #[derive(Default)]
 struct Committed {
@@ -108,11 +114,40 @@ struct Committed {
     cursors: BTreeMap<u32, Offset>,
     /// Where the run found the cursors, for the partitions that have not started yet.
     found: BTreeMap<u32, Offset>,
+    undelivered: Vec<Undelivered>,
 }
 
 impl Tally {
+    pub(crate) fn new(lost_before: Vec<Undelivered>, on_loss: OnLoss) -> Self {
+        Self {
+            committed: Mutex::default(),
+            lost_before,
+            on_loss,
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Committed> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.committed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `partition` is claimed at `cursor`. A batch an earlier run gave up may turn out not to be
+    /// committed: it is read again, so it is not lost.
+    fn claimed(&self, partition: u32, cursor: Offset) {
+        self.lock().cursors.insert(partition, cursor);
+        let again = |u: &Undelivered| u.partition == partition && u.from >= cursor;
+        if self.lost_before.iter().any(again) {
+            (self.on_loss)(LossReport {
+                resent: vec![(partition, cursor)],
+                lost: Vec::new(),
+            });
+        }
+    }
+
+    /// Everything this run lost.
+    pub(crate) fn undelivered(&self) -> Vec<Undelivered> {
+        self.lock().undelivered.clone()
     }
 
     pub(crate) fn counters(&self) -> ReplayCounters {
@@ -352,7 +387,7 @@ impl PartitionWorker {
             )));
         }
         self.no_floor().await?;
-        job.tally.lock().cursors.insert(partition, cursor);
+        job.tally.claimed(partition, cursor);
         if !matches!(self.sink, SinkHandle::Transactional(_)) {
             return Ok(Some(Work::new(cursor)));
         }
@@ -910,10 +945,9 @@ impl PartitionWorker {
             let error = self.wrong_length(first, outcome.len(), batch.changes.len());
             return Err(Interrupt::Stop(error));
         }
-        if let Some(handover) = handover {
-            handover.done();
-        }
-        let (mut delivered, mut lost) = (0, 0_u64);
+        let mut delivered = 0;
+        // The changes that were not: how many, the first and the last.
+        let mut lost: Option<(u64, Offset, Offset)> = None;
         let mut rejected = None;
         // After a key's first failure its later changes count as not delivered (`BatchOutcome`),
         // whatever is reported for them.
@@ -929,24 +963,27 @@ impl PartitionWorker {
                 rejected.get_or_insert((offsets[0], error));
             }
             if failed.contains(key) {
-                lost += 1;
+                let (changes, from, _) = lost.unwrap_or((0, offsets[0], offsets[0]));
+                lost = Some((changes + 1, from, offsets[0]));
             } else {
                 delivered += 1;
             }
         }
         // Committed before it was sent: counted now, not at the next commit.
         job.tally.lock().counters.delivered += delivered;
+        if let Some(handover) = handover {
+            match lost {
+                None => handover.done(),
+                Some((changes, from, last)) => {
+                    handover.not_taken(changes, from, Offset(last.0 + 1));
+                }
+            }
+        }
         let Some((offset, error)) = rejected else {
             return Ok(());
         };
         self.not_taken(offset, error);
         let reason = self.sink_reason(error.status);
-        tracing::warn!(
-            partition = self.partition,
-            offset = offset.0,
-            lost,
-            "at_most_once replay: the sink did not take changes that were committed already"
-        );
         Err(Interrupt::Stop(WorkerError::ReplayRejected {
             partition: self.partition,
             offset: offset.0,
@@ -959,12 +996,14 @@ impl PartitionWorker {
         Handover {
             open: Arc::clone(&job.handing_over),
             mark: Arc::clone(&job.mark),
+            tally: Arc::clone(&job.tally),
             pipeline: self.config.pipeline.clone(),
-            partition: self.partition,
-            from: work.cursor,
-            to: work.settled_to(),
-            changes: batch.offsets.chunk_by(|a, b| a == b).count(),
-            settled: false,
+            batch: Some(Undelivered {
+                partition: self.partition,
+                from: work.cursor,
+                to: work.settled_to(),
+                changes: batch.offsets.chunk_by(|a, b| a == b).count() as u64,
+            }),
         }
     }
 
@@ -988,39 +1027,69 @@ impl PartitionWorker {
 }
 
 /// An `at_most_once` batch from the start of its commit until its sink call has answered. While it
-/// is open, a shutdown or a revoke waits for it. Dropped before it is [`done`](Self::done), by
-/// whatever ended the loop there (a cancel, a lost lease, the run's own future dropped), it says
-/// which changes may be lost: no later run delivers them.
+/// is open, a shutdown or a revoke waits for it. It ends in one of three ways: everything was
+/// taken, or nothing was committed ([`done`](Self::done)); the sink did not take some of it
+/// ([`not_taken`](Self::not_taken)); or it is dropped before that, by whatever ended the loop there
+/// (a cancel, a lost lease, the run's own future dropped). The last two lose changes, since no
+/// later run delivers them, and [`lose`](Self::lose) is the one place that says so: in the log, and
+/// to whoever counts.
 struct Handover {
     open: Arc<AtomicBool>,
     mark: Arc<ReplayMark>,
+    tally: Arc<Tally>,
     pipeline: String,
-    partition: u32,
-    from: Offset,
-    to: Offset,
-    changes: usize,
-    settled: bool,
+    /// The whole batch, until it is known what became of it.
+    batch: Option<Undelivered>,
 }
 
 impl Handover {
     fn done(mut self) {
-        self.settled = true;
+        self.batch = None;
+    }
+
+    /// The sink answered, and did not take `changes` of the batch, all in `[from, to)`.
+    fn not_taken(mut self, changes: u64, from: Offset, to: Offset) {
+        if let Some(batch) = self.batch.take() {
+            let lost = Undelivered {
+                from,
+                to,
+                changes,
+                ..batch
+            };
+            self.lose(
+                lost,
+                "at_most_once replay: the sink did not take changes in [from, to) that were \
+                 committed already",
+            );
+        }
+    }
+
+    fn lose(&self, lost: Undelivered, why: &'static str) {
+        tracing::warn!(
+            replay = %self.mark.id,
+            pipeline = self.pipeline,
+            partition = lost.partition,
+            from = lost.from.0,
+            to = lost.to.0,
+            changes = lost.changes,
+            "{why}"
+        );
+        self.tally.lock().undelivered.push(lost);
+        (self.tally.on_loss)(LossReport {
+            resent: Vec::new(),
+            lost: vec![lost],
+        });
     }
 }
 
 impl Drop for Handover {
     fn drop(&mut self) {
         self.open.store(false, Ordering::Relaxed);
-        if !self.settled {
-            tracing::warn!(
-                replay = %self.mark.id,
-                pipeline = self.pipeline,
-                partition = self.partition,
-                from = self.from.0,
-                to = self.to.0,
-                changes = self.changes,
+        if let Some(batch) = self.batch.take() {
+            self.lose(
+                batch,
                 "at_most_once replay stopped with a batch that was, or may have been, committed: \
-                 its changes in [from, to) may not have been delivered"
+                 its changes in [from, to) may not have been delivered",
             );
         }
     }

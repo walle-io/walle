@@ -499,6 +499,7 @@ fn replay(pipeline: &str) -> Replay {
         state: ReplayState::Running,
         epoch: 0,
         counters: ReplayCounters::default(),
+        undelivered: vec![],
         failure: None,
         created_by: None,
         created_at: 0,

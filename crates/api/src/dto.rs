@@ -768,6 +768,17 @@ pub struct ReplayRangeView {
     pub cursor: Option<u64>,
 }
 
+/// Changes of one partition, all in `[from, to)`, that a replay may not have delivered although it
+/// is past them.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplayUndeliveredView {
+    pub partition: u32,
+    pub from: u64,
+    pub to: u64,
+    /// How many of the changes in the range.
+    pub changes: u64,
+}
+
 /// Why a replay failed.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ReplayErrorView {
@@ -818,6 +829,12 @@ pub struct ReplayView {
     pub filtered: u64,
     /// Changes dropped by a transform failure under `on_transform_error: skip`.
     pub skipped: u64,
+    /// Changes an `at_most_once` replay is past and that may not have reached the target, because
+    /// it commits a change before it sends it. Always 0 under the other guarantees.
+    pub undelivered: u64,
+    /// Where they are. A new replay of these offsets, with the same target, tables and keys,
+    /// sends them.
+    pub undelivered_ranges: Vec<ReplayUndeliveredView>,
     /// Log entries from the cursors to the ends of the ranges: an upper bound of what is left.
     /// `null` when a cursor is not known.
     #[schema(required = true)]
@@ -830,8 +847,9 @@ pub struct ReplayView {
     pub held_bytes: Option<u64>,
     #[schema(required = true)]
     pub error: Option<ReplayErrorView>,
-    /// Something to tell the operator: a replay that ended without an error but may not have
-    /// done what was asked, or why its progress is not shown.
+    /// Something to tell the operator: a replay that may not have done what was asked (changes
+    /// that may not have reached the target, keys that matched nothing), or why its progress is
+    /// not shown.
     #[schema(required = true)]
     pub warning: Option<String>,
     /// The epoch of the latest runner; 0 before the first.

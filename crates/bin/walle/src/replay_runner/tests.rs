@@ -9,7 +9,7 @@ use uuid::Uuid;
 use walle_core::SourceId;
 use walle_core::cluster::{ClusterSettings, Coordinator, LeaseStore as _, ScopeKind, ScopeSpec};
 use walle_core::log::{LogStore as _, Offset, WriterLease};
-use walle_core::replay::{ReplayRange, ReplaySpec, Selection};
+use walle_core::replay::{ReplayRange, ReplaySpec, Selection, Undelivered};
 use walle_core::retention::LogRetention as _;
 use walle_telemetry::testing::MetricsCapture;
 use walle_testkit::logs::Capture;
@@ -33,6 +33,10 @@ enum Act {
     Stuck,
     /// Says that it fails, then ends only when it is cancelled.
     FailsAndHangs(ReplayFailure),
+    /// Says that it fails, if it does, and after a while that it lost [`batch`]; then ends so.
+    Loses(Option<ReplayFailure>, Duration, ReplayEnd),
+    /// Runs until it is stopped, and loses [`batch`] by that.
+    LosesWhenStopped,
     Panic,
     PanicPreparing,
     Refuse(&'static str),
@@ -110,6 +114,23 @@ fn delivered(delivered: u64) -> ReplayCounters {
     }
 }
 
+/// Three changes of a batch that was committed and not delivered.
+fn batch() -> Undelivered {
+    Undelivered {
+        partition: 0,
+        from: Offset(1),
+        to: Offset(5),
+        changes: 3,
+    }
+}
+
+fn lost_batch() -> LossReport {
+    LossReport {
+        resent: vec![],
+        lost: vec![batch()],
+    }
+}
+
 #[async_trait]
 impl Deliver for Scripted {
     fn has_target(&self, replay: &Replay) -> bool {
@@ -143,6 +164,7 @@ impl Deliver for Scripted {
                 guard,
                 on_progress,
                 on_failure,
+                on_loss,
                 ..
             } = request;
             let counting = async {
@@ -169,6 +191,19 @@ impl Deliver for Scripted {
                         stop.cancel.cancelled().await;
                         ReplayEnd::Failed(failure)
                     }
+                    Act::Loses(failure, after, end) => {
+                        if let Some(failure) = failure {
+                            on_failure(&failure);
+                        }
+                        tokio::time::sleep(after).await;
+                        on_loss(lost_batch());
+                        end
+                    }
+                    Act::LosesWhenStopped => {
+                        let end = stopped(&stop, guard, Duration::MAX).await.unwrap();
+                        on_loss(lost_batch());
+                        end
+                    }
                     Act::Panic => panic!("running"),
                     _ => unreachable!(),
                 }
@@ -180,6 +215,7 @@ impl Deliver for Scripted {
             ReplayResult {
                 end,
                 counters: ReplayCounters::default(),
+                undelivered: vec![],
                 cursors: BTreeMap::new(),
             }
         }))
@@ -190,9 +226,10 @@ impl Deliver for Scripted {
 struct Store {
     inner: MemoryReplays,
     calls: Mutex<Vec<&'static str>>,
-    /// How many of the next `finish` and `progress` calls fail.
+    /// How many of the next `finish`, `progress` and `record_losses` calls fail.
     fail_finish: AtomicUsize,
     fail_progress: AtomicUsize,
+    fail_losses: AtomicUsize,
     /// Another member claims this one just before the next claim gets through.
     claimed_first: Mutex<Option<ReplayId>>,
     /// Cancels the replay before a `finish` gets through.
@@ -272,6 +309,12 @@ impl ReplayStore for Store {
         self.inner.progress(id, epoch, delta).await
     }
 
+    async fn record_losses(&self, id: &ReplayId, report: &LossReport) -> Result<(), ReplayError> {
+        self.called("record_losses");
+        self.fails(&self.fail_losses)?;
+        self.inner.record_losses(id, report).await
+    }
+
     async fn finish(
         &self,
         id: &ReplayId,
@@ -328,6 +371,7 @@ impl Fixture {
             calls: Mutex::default(),
             fail_finish: AtomicUsize::new(0),
             fail_progress: AtomicUsize::new(0),
+            fail_losses: AtomicUsize::new(0),
             claimed_first: Mutex::default(),
             cancel_first: AtomicBool::new(false),
         };
@@ -671,6 +715,107 @@ async fn failed_progress_is_added_later() {
     f.until_state(&id, ReplayState::Completed).await;
     assert_eq!(f.replay(&id).await.counters, delivered(10));
     assert_eq!(deliver.runs().len(), 1);
+}
+
+/// A replay is cancelled in the store first, so what its run gives up by that is known only after
+/// its end. It is stored all the same, also when the store is away for a while, and counted.
+#[tokio::test(start_paused = true)]
+async fn what_a_cancel_loses_is_stored_after_the_end() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    f.store.fail_losses.store(3, Ordering::SeqCst);
+    let deliver = Arc::new(Scripted::new(|_, _| Act::LosesWhenStopped));
+    let _process = f.single(&deliver);
+    f.until_state(&id, ReplayState::Running).await;
+    let cancelled = f.store.cancel(&id).await.unwrap();
+    until(async || f.replay(&id).await.undelivered == [batch()]).await;
+    let after = f.replay(&id).await;
+    assert_eq!(after.state, ReplayState::Cancelled);
+    assert_eq!(after.finished_at, cancelled.finished_at);
+    seconds(5).await;
+    assert_eq!(f.store.calls("record_losses"), 4);
+    let snapshot = f.capture.collect().await;
+    let lost = [
+        ("pipeline", PIPELINE),
+        ("target", ""),
+        ("outcome", "undelivered"),
+    ];
+    assert_eq!(snapshot.counter("walle.replay.changes", &lost), Some(3.0));
+}
+
+/// What is lost when a replay fails is in its record when it says so, however often the store fails
+/// before; what another partition loses after that is added.
+#[tokio::test(start_paused = true)]
+async fn a_failure_shows_what_was_lost_before_and_after_it() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    f.store.fail_losses.store(4, Ordering::SeqCst);
+    let failure = rejected("away");
+    let deliver = Arc::new(Scripted::new(move |_, _| {
+        let failure = failure.clone();
+        Act::Loses(None, Duration::ZERO, ReplayEnd::Failed(failure))
+    }));
+    let process = f.single(&deliver);
+    f.until_state(&id, ReplayState::Failed).await;
+    assert_eq!(f.replay(&id).await.undelivered, [batch()]);
+    process.stop().await;
+
+    let id = f.create().await;
+    let failure = rejected("away");
+    let deliver = Arc::new(Scripted::new(move |_, _| {
+        let end = ReplayEnd::Failed(failure.clone());
+        Act::Loses(Some(failure.clone()), Duration::from_secs(20), end)
+    }));
+    let _process = f.single(&deliver);
+    f.until_state(&id, ReplayState::Failed).await;
+    assert_eq!(f.replay(&id).await.undelivered, []);
+    seconds(25).await;
+    let after = f.replay(&id).await;
+    assert_eq!(after.undelivered, [batch()]);
+    assert_eq!(after.failure, Some(rejected("away")));
+}
+
+/// Another runner has the replay: the run's counts are refused, but what it lost is lost.
+#[tokio::test(start_paused = true)]
+async fn what_a_fenced_run_lost_is_stored() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let deliver = Arc::new(Scripted {
+        delivers: 1,
+        ..Scripted::new(|_, earlier| match earlier {
+            0 => Act::Loses(None, Duration::from_millis(2500), ReplayEnd::LeaseLost),
+            _ => Act::UntilStopped,
+        })
+    });
+    let _process = f.single(&deliver);
+    f.until_state(&id, ReplayState::Running).await;
+    let newer = EPOCH + 1;
+    f.store.inner.claim_running(&id, newer, 1).await.unwrap();
+    seconds(5).await;
+    let replay = f.replay(&id).await;
+    assert_eq!((replay.epoch, replay.counters), (newer, delivered(0)));
+    assert_eq!(replay.undelivered, [batch()]);
+}
+
+/// A stop stores what was lost, but does not wait for ever for a store that stays away.
+#[tokio::test(start_paused = true)]
+async fn a_stop_stores_what_was_lost_or_gives_up() {
+    for away in [false, true] {
+        let logs = Capture::start();
+        let f = Fixture::new().await;
+        let id = f.create().await;
+        let deliver = Arc::new(Scripted::new(|_, _| Act::LosesWhenStopped));
+        let process = f.single(&deliver);
+        f.until_state(&id, ReplayState::Running).await;
+        if away {
+            f.store.fail_losses.store(usize::MAX, Ordering::SeqCst);
+        }
+        let took = process.stop().await;
+        assert!(took <= DRAIN + ABORT_WAIT, "{took:?}");
+        let undelivered = f.replay(&id).await.undelivered;
+        assert_eq!(undelivered.is_empty(), away);
+        assert_eq!(logs.text().contains("counts too few"), away);
+    }
 }
 
 /// A panic fails its replay, wherever it is, and nothing else: the next replay runs.
@@ -1258,6 +1403,7 @@ fn request(replay: Replay) -> RunRequest {
         stop: ReplayStop::default(),
         on_progress: Arc::new(|_| {}),
         on_failure: Arc::new(|_| {}),
+        on_loss: Arc::new(|_| {}),
         remaining: Arc::default(),
     }
 }

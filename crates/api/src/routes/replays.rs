@@ -22,7 +22,9 @@ use walle_core::replay::{Replay, ReplayFailure, ReplayState, RequestedRange, Sel
 
 use crate::authz::{Action, Resource};
 use crate::context::ApiContext;
-use crate::dto::{ReplayErrorView, ReplayRangeView, ReplaySelectionView, ReplayView};
+use crate::dto::{
+    ReplayErrorView, ReplayRangeView, ReplaySelectionView, ReplayUndeliveredView, ReplayView,
+};
 use crate::error::{ApiError, JsonBody, ProblemResponses};
 use crate::ops::replay::{self as ops, Cancelled, Deps, OpError, Preview, Progress, StartRequest};
 use crate::routes::audit::rfc3339;
@@ -144,7 +146,8 @@ impl From<Preview> for ReplayPreview {
 /// The view of `replay`; its keys and the message of a failure at one change only when `data`.
 /// `walle replay --json` prints it too.
 pub fn view(replay: Replay, progress: Progress, data: bool) -> ReplayView {
-    let warning = replay.warning().map(str::to_owned);
+    let warning = ops::warning(&replay, &progress);
+    let undelivered = replay.undelivered_changes();
     let (keys, key_count) = match replay.keys {
         Ok(keys) => {
             let count = keys.len() as u64;
@@ -194,11 +197,22 @@ pub fn view(replay: Replay, progress: Progress, data: bool) -> ReplayView {
         delivered: replay.counters.delivered,
         filtered: replay.counters.filtered,
         skipped: replay.counters.skipped,
+        undelivered,
+        undelivered_ranges: replay
+            .undelivered
+            .into_iter()
+            .map(|u| ReplayUndeliveredView {
+                partition: u.partition,
+                from: u.from.0,
+                to: u.to.0,
+                changes: u.changes,
+            })
+            .collect(),
         entries_left: progress.entries_left,
         held_entries: progress.held.map(|h| h.entries),
         held_bytes: progress.held.map(|h| h.bytes),
         error,
-        warning: warning.or(progress.note),
+        warning,
         epoch: replay.epoch,
         created_by: replay.created_by,
         created_at: rfc3339(replay.created_at),

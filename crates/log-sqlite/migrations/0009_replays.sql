@@ -23,7 +23,9 @@ DROP TABLE replays_guard;
 -- `ReplayId::generate`); AUTOINCREMENT, so a number is not handed out twice, except after a restore,
 -- where the random part keeps the ids apart. `namespace` is the pipeline's source id; `selection` a JSON document,
 -- `ranges` a JSON array of {"partition", "from", "to", "cursor"} (the cursor is set when it ends),
--- `tables` a JSON array of strings, `keys` a JSON array of key objects (row data).
+-- `tables` a JSON array of strings, `keys` a JSON array of key objects (row data). `undelivered` is
+-- what an at_most_once replay committed and may not have delivered: a JSON array of
+-- {"partition", "from", "to", "changes"}.
 CREATE TABLE replays (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
@@ -41,6 +43,7 @@ CREATE TABLE replays (
     delivered INTEGER NOT NULL DEFAULT 0,
     filtered INTEGER NOT NULL DEFAULT 0,
     skipped INTEGER NOT NULL DEFAULT 0,
+    undelivered TEXT NOT NULL DEFAULT '[]',
     error TEXT,
     error_partition INTEGER,
     error_offset INTEGER,

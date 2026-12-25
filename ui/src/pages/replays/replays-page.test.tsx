@@ -415,6 +415,32 @@ describe("replay detail", () => {
     expect(await main().findByText(warning)).toBeInTheDocument();
   });
 
+  it("shows what an at_most_once replay lost, and where", async () => {
+    const lost: Parameters<typeof replay>[1] = {
+      state: "cancelled",
+      undelivered: 1023,
+      undelivered_ranges: [
+        { partition: 0, from: 0, to: 1000, changes: 1000 },
+        { partition: 2, from: 40, to: 63, changes: 23 },
+      ],
+    };
+    await detail(operator, lost);
+    const table = await main().findByRole("table", { name: "Undelivered" });
+    const rows = within(table).getAllByRole("row");
+    expect(rows).toHaveLength(3);
+    expect(rows[2]).toHaveTextContent("40");
+    expect(rows[2]).toHaveTextContent("63");
+    expect(rows[2]).toHaveTextContent("23");
+    expect(screen.getByRole("main")).toHaveTextContent("1,023 undelivered");
+  });
+
+  it("says nothing of undelivered changes when there are none", async () => {
+    await detail(operator, {});
+    await main().findByRole("table", { name: "Ranges" });
+    expect(main().queryByRole("table", { name: "Undelivered" })).toBeNull();
+    expect(screen.getByRole("main")).not.toHaveTextContent("undelivered");
+  });
+
   it("shows unknown progress of a source the config no longer has", async () => {
     await detail(operator, {
       delivery: null,

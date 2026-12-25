@@ -8,8 +8,8 @@
 //! [`canonical_keys`] puts the keys an operator gave into the form the matcher compares.
 //!
 //! **State machine.** `Pending → Running → Completed | Failed`; `Pending | Running → Cancelled |
-//! Failed`. Completed, Cancelled and Failed are terminal: no call changes a replay that reached
-//! one, and it holds nothing.
+//! Failed`. Completed, Cancelled and Failed are terminal: a replay that reached one holds nothing,
+//! and no call changes it, except to add what a run of it turned out to have lost.
 //!
 //! **Hold.** While a replay is not terminal, its [`replay_group`] has a consumer row in every
 //! partition of its ranges, so retention keeps what it still needs. The rows are written in the
@@ -33,9 +33,11 @@ use crate::{Change, SourceId, Value};
 
 mod keys;
 mod resolve;
+mod undelivered;
 
 pub use keys::canonical_keys;
 pub use resolve::{ReplayRequest, RequestedRange, check_retained, resolve};
+pub use undelivered::{LossReport, Undelivered};
 
 /// Identifier of one replay: `rp-<seq>-<random>`, for example `rp-7-4f2a9c1e`.
 ///
@@ -362,6 +364,9 @@ pub struct Replay {
     /// The highest runner epoch recorded; 0 until one claims the replay.
     pub epoch: u64,
     pub counters: ReplayCounters,
+    /// What it committed under `at_most_once` and may not have delivered, by partition and offset;
+    /// always empty under the other guarantees.
+    pub undelivered: Vec<Undelivered>,
     /// Why it failed.
     pub failure: Option<ReplayFailure>,
     pub created_by: Option<String>,
@@ -390,6 +395,7 @@ impl fmt::Debug for Replay {
             .field("state", &self.state)
             .field("epoch", &self.epoch)
             .field("counters", &self.counters)
+            .field("undelivered", &self.undelivered)
             .field("failure", &self.failure)
             .field("created_by", &self.created_by)
             .field("created_at", &self.created_at)
@@ -496,13 +502,29 @@ impl Replay {
         }
     }
 
-    /// What an operator should be told about a replay that looks finished but may not have done
-    /// what was asked: the API, the CLI and the UI all show this text. A replay with `keys` that
-    /// completed with nothing delivered and nothing skipped may have keys that match no change.
-    pub fn warning(&self) -> Option<&'static str> {
+    /// How many changes were committed under `at_most_once` and may not have reached the target.
+    pub fn undelivered_changes(&self) -> u64 {
+        self.undelivered.iter().map(|u| u.changes).sum()
+    }
+
+    /// What an operator should be told about a replay that may not have done what was asked: the
+    /// API, the CLI and the UI all show this text. Changes that may not have reached the target,
+    /// in whatever state the replay is; or, for one with `keys` that completed with nothing
+    /// delivered and nothing skipped, that its keys may match no change.
+    pub fn warning(&self) -> Option<String> {
+        let undelivered = self.undelivered_changes();
+        if undelivered > 0 {
+            let changes = if undelivered == 1 {
+                "change"
+            } else {
+                "changes"
+            };
+            return Some(format!("{undelivered} {changes} {MAY_BE_LOST}"));
+        }
         let keyed = self.keys.as_ref().is_ok_and(|keys| !keys.is_empty());
         let nothing = self.counters.delivered == 0 && self.counters.skipped == 0;
-        (self.state == ReplayState::Completed && keyed && nothing).then_some(NOTHING_MATCHED)
+        (self.state == ReplayState::Completed && keyed && nothing)
+            .then(|| NOTHING_MATCHED.to_owned())
     }
 
     /// Record the group's committed offsets as the cursors of its ranges. A range with no
@@ -519,6 +541,11 @@ impl Replay {
 /// What the text of [`ReplayError::RangeTrimmed`] and [`ReplayError::TimeTrimmed`] ends with: a
 /// caller whose users have no `--from-log-start` flag replaces it.
 pub const FROM_LOG_START_HINT: &str = "pass --from-log-start to replay what is left";
+
+/// [`Replay::warning`] of a replay that lost changes, after how many.
+const MAY_BE_LOST: &str = "may not have reached the target: under at_most_once a change is \
+     committed before it is sent. A new replay of the undelivered offsets, with the same target, \
+     tables and keys, sends them, while the log still has them";
 
 /// [`Replay::warning`] of a replay whose keys selected nothing.
 const NOTHING_MATCHED: &str = "no change was delivered: the keys may not match how the table's \
@@ -657,7 +684,8 @@ pub const NO_LIMIT: u32 = u32::MAX;
 /// one is [`ReplayError::Fenced`], and `claim_running` and `progress` record any other. Every call
 /// on an unknown id is
 /// [`ReplayError::NotFound`], every change to a replay in a terminal state
-/// [`ReplayError::Finished`]; a refused call changes nothing.
+/// [`ReplayError::Finished`] ([`record_losses`](Self::record_losses) is the exception); a refused
+/// call changes nothing.
 #[async_trait]
 pub trait ReplayStore: Send + Sync {
     /// Create a Pending replay with the next number ([`ReplayId::generate`]) that reads `namespace`
@@ -711,6 +739,12 @@ pub trait ReplayStore: Send + Sync {
         epoch: u64,
         delta: ReplayCounters,
     ) -> Result<(), ReplayError>;
+
+    /// Store what a run lost ([`LossReport::apply`]). Unfenced, and the one change a replay in a
+    /// terminal state still takes: a run learns of a loss when it is cancelled, when its lease is
+    /// gone or after another of its partitions has failed the replay, and what it lost stays lost
+    /// whoever has the replay by then. It changes nothing else but `updated_at`.
+    async fn record_losses(&self, id: &ReplayId, report: &LossReport) -> Result<(), ReplayError>;
 
     /// Running → `state`: Completed without a `failure` or Failed with one, which is recorded
     /// (any other pair is [`ReplayError::BadFinish`]). Ends the hold: in the same
@@ -1176,6 +1210,7 @@ mod tests {
             state: ReplayState::Running,
             epoch: 5,
             counters: ReplayCounters::default(),
+            undelivered: vec![],
             failure: None,
             created_by: None,
             created_at: 0,

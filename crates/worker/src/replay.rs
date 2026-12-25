@@ -29,7 +29,8 @@ use walle_core::control::PauseGate;
 use walle_core::health::ReadyFlag;
 use walle_core::log::{ConsumerLease, LogError, LogStore, Offset};
 use walle_core::replay::{
-    KeyMatcher, Replay, ReplayCounters, ReplayFailure, ReplayMark, ReplayRange, replay_scope,
+    KeyMatcher, LossReport, Replay, ReplayCounters, ReplayFailure, ReplayMark, ReplayRange,
+    Undelivered, replay_scope,
 };
 use walle_core::schema::SchemaRegistry;
 use walle_core::sink::{DeliveryGuarantee, Sink, SinkError, TransactionalSink};
@@ -49,6 +50,10 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 /// something, and always once before [`run_replay`] returns; the calls add up to
 /// [`ReplayResult::counters`]. Must not block.
 pub type OnProgress = Arc<dyn Fn(ReplayCounters) + Send + Sync>;
+
+/// Receives what an `at_most_once` replay lost ([`LossReport`]), as soon as it is known and also
+/// when [`run_replay`]'s future is dropped; see [`ReplayContext::with_on_loss`]. Must not block.
+pub type OnLoss = Arc<dyn Fn(LossReport) + Send + Sync>;
 
 /// Receives why the replay fails, as soon as that is certain; see
 /// [`ReplayContext::with_on_failure`]. Must not block.
@@ -83,6 +88,7 @@ pub struct ReplayContext {
     parallelism: usize,
     on_progress: OnProgress,
     on_failure: OnFailure,
+    on_loss: OnLoss,
     remaining: Option<Arc<AtomicU64>>,
     jitter_seed: u64,
 }
@@ -144,6 +150,7 @@ impl ReplayContext {
             parallelism: Self::DEFAULT_PARALLELISM,
             on_progress: Arc::new(|_| {}),
             on_failure: Arc::new(|_| {}),
+            on_loss: Arc::new(|_| {}),
             remaining: None,
             jitter_seed,
         }
@@ -200,6 +207,14 @@ impl ReplayContext {
         self
     }
 
+    /// Tell `on_loss` of the changes no run will deliver although their offsets are committed, each
+    /// once: the changes of the WARN lines about them. In the order it is told, the reports belong
+    /// into the replay's record ([`walle_core::replay::ReplayStore::record_losses`]).
+    pub fn with_on_loss(mut self, on_loss: OnLoss) -> Self {
+        self.on_loss = on_loss;
+        self
+    }
+
     /// Keep `remaining` at the number of log entries between the committed cursors and the ends
     /// of the ranges, selected or not: from the start of the run, about once a second, and at its
     /// end.
@@ -220,7 +235,7 @@ impl ReplayContext {
 #[derive(Debug, Clone, Default)]
 pub struct ReplayStop {
     /// An operator cancelled the replay: end at once, wherever the run is. Under `at_most_once`
-    /// a batch that is committed and not delivered yet is given up, and logged.
+    /// a batch that is committed and not delivered yet is given up: logged, and reported as lost.
     pub cancel: CancellationToken,
     /// This process stops, and the replay is resumed later or elsewhere. `at_least_once` ends at
     /// once, and so does `exactly_once`, whose next run finds out whether an interrupted
@@ -259,6 +274,9 @@ pub struct ReplayResult {
     /// `exactly_once` the changes an earlier run stored but died before committing (at most one
     /// transaction) are in no run's count: what became of each is not known any more.
     pub counters: ReplayCounters,
+    /// What this run committed and may not have delivered, as [`ReplayContext::with_on_loss`] was
+    /// told; always empty except under `at_most_once`.
+    pub undelivered: Vec<Undelivered>,
     /// The last offset this run saw committed, for each partition it took over.
     pub cursors: BTreeMap<u32, Offset>,
 }
@@ -277,7 +295,10 @@ pub struct ReplayResult {
 /// Nothing is delivered when the replay cannot run as it is: its keys do not decode, `ctx` is of
 /// another pipeline, or its sink cannot be built or does not fit the delivery mode.
 pub async fn run_replay(replay: &Replay, ctx: ReplayContext, stop: ReplayStop) -> ReplayResult {
-    let tally = Arc::new(Tally::default());
+    let tally = Arc::new(Tally::new(
+        replay.undelivered.clone(),
+        Arc::clone(&ctx.on_loss),
+    ));
     let on_progress = Arc::clone(&ctx.on_progress);
     let remaining = ctx.remaining.clone();
     let left = |tally: &Tally| {
@@ -339,6 +360,7 @@ pub async fn run_replay(replay: &Replay, ctx: ReplayContext, stop: ReplayStop) -
     ReplayResult {
         end,
         counters: tally.counters(),
+        undelivered: tally.undelivered(),
         cursors: tally.cursors(),
     }
 }

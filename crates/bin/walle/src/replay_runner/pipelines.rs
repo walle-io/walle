@@ -163,6 +163,7 @@ impl Deliver for PipelineReplays {
             stop,
             on_progress,
             on_failure,
+            on_loss,
             remaining,
         } = request;
         let pipeline = self.targeted(&replay).map_err(SetupError::Refused)?;
@@ -192,6 +193,7 @@ impl Deliver for PipelineReplays {
             .with_parallelism(self.config.log.replay.parallelism as usize)
             .with_progress(on_progress)
             .with_on_failure(on_failure)
+            .with_on_loss(on_loss)
             .with_remaining(remaining);
         if let Some(guard) = guard {
             ctx = ctx.with_guard(guard);

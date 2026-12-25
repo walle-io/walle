@@ -42,6 +42,9 @@ CREATE TABLE walle.replays (
     delivered bigint NOT NULL DEFAULT 0,
     filtered bigint NOT NULL DEFAULT 0,
     skipped bigint NOT NULL DEFAULT 0,
+    -- What an at_most_once replay committed and may not have delivered: jsonb array of
+    -- {"partition", "from", "to", "changes"}.
+    undelivered jsonb NOT NULL DEFAULT '[]',
     error text,
     error_partition int,
     error_offset bigint,

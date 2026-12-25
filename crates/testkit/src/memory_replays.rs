@@ -7,7 +7,7 @@ use tokio::sync::Mutex;
 use walle_core::SourceId;
 use walle_core::log::ConsumerGroup;
 use walle_core::replay::{
-    NO_LIMIT, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplaySpec,
+    LossReport, NO_LIMIT, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplaySpec,
     ReplayState, ReplayStore, UndecodableKeys, replay_group,
 };
 
@@ -158,6 +158,7 @@ impl ReplayStore for MemoryReplays {
             state: ReplayState::Pending,
             epoch: 0,
             counters: ReplayCounters::default(),
+            undelivered: Vec::new(),
             failure: None,
             created_by: created_by.map(str::to_owned),
             created_at: at,
@@ -235,6 +236,14 @@ impl ReplayStore for MemoryReplays {
         replay.counters.delivered += delta.delivered;
         replay.counters.filtered += delta.filtered;
         replay.counters.skipped += delta.skipped;
+        replay.updated_at = now();
+        Ok(())
+    }
+
+    async fn record_losses(&self, id: &ReplayId, report: &LossReport) -> Result<(), ReplayError> {
+        let mut replays = self.replays.lock().await;
+        let replay = find(&mut replays, id)?;
+        report.apply(&mut replay.undelivered);
         replay.updated_at = now();
         Ok(())
     }

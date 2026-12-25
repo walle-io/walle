@@ -38,6 +38,8 @@ async fn replay_metrics_count_and_observe() {
     };
     metrics.changes("orders", Some("side"), delta);
     metrics.changes("orders", None, delta);
+    metrics.undelivered("orders", Some("side"), 4);
+    metrics.undelivered("orders", None, 0);
     metrics.finished("orders", ReplayState::Cancelled, Duration::from_secs(90));
     let snapshot = capture.collect().await;
     let changes = |target: &str, outcome: &str| {
@@ -52,6 +54,8 @@ async fn replay_metrics_count_and_observe() {
     assert_eq!(changes("side", "filtered"), Some(2.0));
     assert_eq!(changes("side", "skipped"), None);
     assert_eq!(changes("", "delivered"), Some(3.0));
+    assert_eq!(changes("side", "undelivered"), Some(4.0));
+    assert_eq!(changes("", "undelivered"), None);
     let ended = [("pipeline", "orders"), ("state", "cancelled")];
     assert_eq!(snapshot.counter("walle.replay.finished", &ended), Some(1.0));
     assert_eq!(

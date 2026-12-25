@@ -23,8 +23,8 @@ use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
 use walle_core::SourceId;
 use walle_core::log::{LogError, Offset, SHARED_NAMESPACE};
 use walle_core::replay::{
-    HOLD_MEMBER, NO_LIMIT, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId,
-    ReplaySpec, ReplayState, ReplayStore, UndecodableKeys,
+    HOLD_MEMBER, LossReport, NO_LIMIT, Replay, ReplayCounters, ReplayError, ReplayFailure,
+    ReplayId, ReplaySpec, ReplayState, ReplayStore, UndecodableKeys,
 };
 
 use crate::db::SqliteDb;
@@ -35,7 +35,7 @@ use crate::namespace::{head_in, stream_start};
 macro_rules! columns {
     () => {
         "id, pipeline, target, namespace, selection, ranges, tables, keys, rate, state, epoch, \
-         delivered, filtered, skipped, error, error_partition, error_offset, created_by, \
+         delivered, filtered, skipped, undelivered, error, error_partition, error_offset, created_by, \
          created_at, updated_at, finished_at"
     };
 }
@@ -270,6 +270,7 @@ fn replay_row(row: &SqliteRow) -> Result<Replay, ReplayError> {
             filtered: count("filtered")?,
             skipped: count("skipped")?,
         },
+        undelivered: from_json!(row, "undelivered")?,
         failure: error.map(|error| {
             ReplayFailure::from_columns(
                 error,
@@ -453,6 +454,20 @@ impl ReplayStore for SqliteReplays {
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
+        tx.commit().await.map_err(backend)
+    }
+
+    async fn record_losses(&self, id: &ReplayId, report: &LossReport) -> Result<(), ReplayError> {
+        let mut tx = self.write().await?;
+        let mut undelivered = existing(&mut tx, id).await?.undelivered;
+        report.apply(&mut undelivered);
+        sqlx::query("UPDATE replays SET undelivered = ?2, updated_at = ?3 WHERE id = ?1")
+            .bind(&id.0)
+            .bind(json!(&undelivered)?)
+            .bind(now_micros())
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
         tx.commit().await.map_err(backend)
     }
 

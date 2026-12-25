@@ -27,6 +27,13 @@
 //! partition still waits for its sink. After a shutdown, a revoke or a lost lease nothing is
 //! recorded: the replay stays Running and is resumed at its committed cursors.
 //!
+//! **Losses.** What an `at_most_once` run committed and did not deliver is stored whatever ended the
+//! run and whoever has the replay by then ([`ReplayStore::record_losses`]): with the progress, before
+//! a failure is recorded, and, for what is only known after the end, afterwards. It is stored
+//! before the lease goes back, so that the next run starts from a record that has it, and tried again
+//! after that until this process stops. A process that dies takes with it what it has not stored,
+//! and nobody can count the batches it was sending.
+//!
 //! **Isolation.** A run has its own sink, Python step, enrichment connections and metrics, and
 //! shares the pipeline's pause. Each run is a task of its own: one that panics fails its replay.
 //! Nothing here ends the process or touches its readiness.
@@ -45,10 +52,11 @@ use tokio_util::task::AbortOnDropHandle;
 use walle_core::cluster::{ClusterView, CoordinatorHandle, LeaseGuard, LeaseName, MemberId};
 use walle_core::log::ConsumerLease;
 use walle_core::replay::{
-    Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplayState, ReplayStore,
+    LossReport, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplayState,
+    ReplayStore,
 };
 use walle_telemetry::ReplayMetrics;
-use walle_worker::{OnFailure, OnProgress, ReplayEnd, ReplayResult, ReplayStop};
+use walle_worker::{OnFailure, OnLoss, OnProgress, ReplayEnd, ReplayResult, ReplayStop};
 
 use crate::config::{Config, Interpolated};
 
@@ -129,6 +137,7 @@ pub(crate) struct RunRequest {
     pub stop: ReplayStop,
     pub on_progress: OnProgress,
     pub on_failure: OnFailure,
+    pub on_loss: OnLoss,
     pub remaining: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -412,6 +421,7 @@ impl ReplayRunner {
             give_up: give_up.clone(),
             recorded: Arc::clone(&recorded),
             uncounted: Arc::default(),
+            losses: Arc::default(),
         };
         let replay = replay.clone();
         let task = state.tasks.spawn(async move {
@@ -541,6 +551,9 @@ impl Drop for Hold {
 /// Counts that are not in the store yet.
 type Uncounted = Arc<Mutex<ReplayCounters>>;
 
+/// Losses that are not in the store yet.
+type Losses = Arc<Mutex<LossReport>>;
+
 fn add(to: &mut ReplayCounters, delta: ReplayCounters) {
     to.delivered += delta.delivered;
     to.filtered += delta.filtered;
@@ -559,6 +572,7 @@ struct Attempt {
     give_up: CancellationToken,
     recorded: Arc<AtomicBool>,
     uncounted: Uncounted,
+    losses: Losses,
 }
 
 impl Attempt {
@@ -601,7 +615,10 @@ impl Attempt {
             if first_run { "replay started" } else { "replay resumed" }
         );
         let end = self.run_claimed(&replay, &hold, first_run).await;
-        match end {
+        // Whatever ended it, and before the lease goes back: the next run must find it.
+        self.store_losses(id).await;
+        let lost = end == ReplayEnd::LeaseLost;
+        let outcome = match end {
             ReplayEnd::Completed | ReplayEnd::Failed(_) => {
                 if self.record(&replay, &hold, end).await {
                     Outcome::Ended
@@ -622,11 +639,30 @@ impl Attempt {
                 self.store_progress(&replay, epoch).await;
                 Outcome::Later
             }
-            ReplayEnd::LeaseLost => {
-                hold.relinquish("the replay's lease was lost or taken over");
-                Outcome::Later
-            }
+            ReplayEnd::LeaseLost => Outcome::Later,
+        };
+        if lost {
+            hold.relinquish("the replay's lease was lost or taken over");
+        } else {
+            drop(hold);
         }
+        // The store was away. Until it has them, this process does not take the replay again.
+        let mut wait = RETRY_MIN;
+        while !self.store_losses(id).await {
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = self.give_up.cancelled() => {
+                    tracing::error!(
+                        replay = %id,
+                        "stopping without having stored what the replay lost: its record counts \
+                         too few undelivered changes, and only the warnings above have them all"
+                    );
+                    break;
+                }
+            }
+            wait = (wait * 2).min(RETRY_MAX);
+        }
+        outcome
     }
 
     /// Runs `replay`, claimed under `hold`, until it ends or this process must stop. Its progress
@@ -646,6 +682,15 @@ impl Attempt {
                 );
             })
         };
+        let on_loss: OnLoss = {
+            let (metrics, losses) = (metrics.clone(), Arc::clone(&self.losses));
+            let (pipeline, target) = (replay.pipeline.clone(), replay.target.clone());
+            Arc::new(move |report: LossReport| {
+                let changes = report.lost.iter().map(|u| u.changes).sum();
+                metrics.undelivered(&pipeline, target.as_deref(), changes);
+                (losses.lock().unwrap_or_else(PoisonError::into_inner)).extend(report);
+            })
+        };
         let on_failure: OnFailure = Arc::new(move |why| {
             failed.send_replace(Some(why.clone()));
         });
@@ -659,6 +704,7 @@ impl Attempt {
                 stop: self.stop.clone(),
                 on_progress: Arc::clone(&on_progress),
                 on_failure: Arc::clone(&on_failure),
+                on_loss: Arc::clone(&on_loss),
                 remaining: running.remaining(),
             };
             let deliver = Arc::clone(&self.runner.deliver);
@@ -701,15 +747,40 @@ impl Attempt {
         }
     }
 
-    /// Adds what was counted since the last time to the replay's record. What cannot be stored now
-    /// is added the next time.
+    /// Adds what was counted and lost since the last time to the replay's record. What cannot be
+    /// stored now is added the next time.
     async fn store_progress(&self, replay: &Replay, epoch: u64) {
+        self.store_losses(&replay.id).await;
         if let Err(error) = self.count(replay, epoch).await {
             tracing::warn!(replay = %replay.id, %error, "cannot store a replay's progress; retrying");
         }
     }
 
-    /// [`store_progress`](Self::store_progress), or why it could not be done. A refusal is final,
+    /// Adds what was lost since the last time to the replay's record, also when that has ended or is
+    /// another runner's. `false` when it could not be stored: it is kept.
+    async fn store_losses(&self, id: &ReplayId) -> bool {
+        let losses = || self.losses.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut report = std::mem::take(&mut *losses());
+        if report.is_empty() {
+            return true;
+        }
+        match self.runner.store.record_losses(id, &report).await {
+            Ok(()) => true,
+            Err(error) if refused(&error) => {
+                tracing::error!(replay = %id, %error, "the store refused what a replay lost");
+                true
+            }
+            Err(error) => {
+                tracing::warn!(replay = %id, %error, "cannot store what a replay lost; retrying");
+                let mut losses = losses();
+                report.extend(std::mem::take(&mut *losses));
+                *losses = report;
+                false
+            }
+        }
+    }
+
+    /// The counts of [`store_progress`](Self::store_progress), or why it could not be done. A refusal is final,
     /// so not an error: the record is not this run's any more.
     async fn count(&self, replay: &Replay, epoch: u64) -> Result<(), ReplayError> {
         let uncounted = || {
@@ -744,7 +815,10 @@ impl Attempt {
         let mut wait = RETRY_MIN;
         while hold.is_valid() {
             let store = &self.runner.store;
+            // The losses first: whoever sees the end sees them too.
+            let stored = self.store_losses(&replay.id).await;
             let recorded = match self.count(replay, epoch).await {
+                Ok(()) if !stored => Err(ReplayError::Backend("its losses are not stored".into())),
                 Ok(()) => {
                     store
                         .finish(&replay.id, epoch, state, failure.clone())

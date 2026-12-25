@@ -829,7 +829,7 @@ async fn list(
             replay.counters.delivered,
             number(progress.entries_left),
         )?;
-        if let Some(warning) = replay.warning().map(str::to_owned).or(progress.note) {
+        if let Some(warning) = ops::warning(&replay, &progress) {
             write!(out, "\twarning: {warning}")?;
         }
         writeln!(out)?;
@@ -913,6 +913,19 @@ fn describe(r: &Replay, p: &ops::Progress) -> String {
     line("delivered", r.counters.delivered.to_string());
     line("filtered", r.counters.filtered.to_string());
     line("skipped", r.counters.skipped.to_string());
+    line("undelivered", r.undelivered_changes().to_string());
+    for u in &r.undelivered {
+        line(
+            &format!("undelivered in partition {}", u.partition),
+            format!(
+                "offsets {}..{}, {} {}",
+                u.from.0,
+                u.to.0,
+                u.changes,
+                if u.changes == 1 { "change" } else { "changes" }
+            ),
+        );
+    }
     line("entries left", number(p.entries_left));
     line("held entries", number(p.held.map(|h| h.entries)));
     line("held bytes", number(p.held.map(|h| h.bytes)));
@@ -937,7 +950,7 @@ fn describe(r: &Replay, p: &ops::Progress) -> String {
         };
         line("error", format!("{message}{at}"));
     }
-    if let Some(warning) = r.warning().map(str::to_owned).or_else(|| p.note.clone()) {
+    if let Some(warning) = ops::warning(r, p) {
         line("warning", warning);
     }
     line("epoch", r.epoch.to_string());

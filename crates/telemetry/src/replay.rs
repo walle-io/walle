@@ -25,7 +25,7 @@ pub const OWN_SINK: &str = "";
 type Running = Arc<Mutex<BTreeMap<String, Vec<Arc<AtomicU64>>>>>;
 
 /// Attributes: `pipeline` on all; `target` (empty for the pipeline's own sink) and `outcome`
-/// (`delivered`, `filtered`, `skipped`) on `walle.replay.changes`; `state` (`completed`,
+/// (`delivered`, `filtered`, `skipped`, `undelivered`) on `walle.replay.changes`; `state` (`completed`,
 /// `cancelled`, `failed`) on `walle.replay.finished`.
 #[derive(Clone, Debug)]
 pub struct ReplayMetrics {
@@ -84,7 +84,7 @@ impl ReplayMetrics {
             changes: meter
                 .u64_counter("walle.replay.changes")
                 .with_unit("{change}")
-                .with_description("Changes replays have delivered, filtered or skipped")
+                .with_description("Changes replays have delivered, filtered, skipped or lost")
                 .build(),
             finished: meter
                 .u64_counter("walle.replay.finished")
@@ -122,14 +122,23 @@ impl ReplayMetrics {
             ("filtered", delta.filtered),
             ("skipped", delta.skipped),
         ] {
-            if count > 0 {
-                let attributes = [
-                    KeyValue::new("pipeline", pipeline.to_owned()),
-                    KeyValue::new("target", target.unwrap_or(OWN_SINK).to_owned()),
-                    KeyValue::new("outcome", outcome),
-                ];
-                self.changes.add(count, &attributes);
-            }
+            self.count(pipeline, target, outcome, count);
+        }
+    }
+
+    /// Changes an `at_most_once` run committed and may not have delivered.
+    pub fn undelivered(&self, pipeline: &str, target: Option<&str>, count: u64) {
+        self.count(pipeline, target, "undelivered", count);
+    }
+
+    fn count(&self, pipeline: &str, target: Option<&str>, outcome: &'static str, count: u64) {
+        if count > 0 {
+            let attributes = [
+                KeyValue::new("pipeline", pipeline.to_owned()),
+                KeyValue::new("target", target.unwrap_or(OWN_SINK).to_owned()),
+                KeyValue::new("outcome", outcome),
+            ];
+            self.changes.add(count, &attributes);
         }
     }
 

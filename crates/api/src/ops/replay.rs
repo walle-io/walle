@@ -580,8 +580,15 @@ pub struct Progress {
     pub entries_left: Option<u64>,
     /// What it alone keeps from being trimmed; `None` when not read.
     pub held: Option<Held>,
-    /// Why numbers are missing, to show where [`Replay::warning`] is shown.
+    /// Why numbers are missing; part of the [`warning`].
     pub note: Option<String>,
+}
+
+/// What the operator is told of `replay`: [`Replay::warning`] and why numbers are missing.
+pub fn warning(replay: &Replay, progress: &Progress) -> Option<String> {
+    let told = [replay.warning(), progress.note.clone()];
+    let told: Vec<String> = told.into_iter().flatten().collect();
+    (!told.is_empty()).then(|| told.join("; "))
 }
 
 /// [`Progress`] from the record alone: what a caller shows when [`progress`] cannot be read.

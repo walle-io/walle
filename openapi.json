@@ -6013,6 +6013,39 @@
           }
         }
       },
+      "ReplayUndeliveredView": {
+        "type": "object",
+        "description": "Changes of one partition, all in `[from, to)`, that a replay may not have delivered although it\nis past them.",
+        "required": [
+          "partition",
+          "from",
+          "to",
+          "changes"
+        ],
+        "properties": {
+          "partition": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "from": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "to": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "changes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many of the changes in the range.",
+            "minimum": 0
+          }
+        }
+      },
       "ReplayView": {
         "type": "object",
         "description": "One replay of the log.",
@@ -6031,6 +6064,8 @@
           "delivered",
           "filtered",
           "skipped",
+          "undelivered",
+          "undelivered_ranges",
           "entries_left",
           "held_entries",
           "held_bytes",
@@ -6125,6 +6160,19 @@
             "description": "Changes dropped by a transform failure under `on_transform_error: skip`.",
             "minimum": 0
           },
+          "undelivered": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Changes an `at_most_once` replay is past and that may not have reached the target, because\nit commits a change before it sends it. Always 0 under the other guarantees.",
+            "minimum": 0
+          },
+          "undelivered_ranges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReplayUndeliveredView"
+            },
+            "description": "Where they are. A new replay of these offsets, with the same target, tables and keys,\nsends them."
+          },
           "entries_left": {
             "type": [
               "integer",
@@ -6167,7 +6215,7 @@
               "string",
               "null"
             ],
-            "description": "Something to tell the operator: a replay that ended without an error but may not have\ndone what was asked, or why its progress is not shown."
+            "description": "Something to tell the operator: a replay that may not have done what was asked (changes\nthat may not have reached the target, keys that matched nothing), or why its progress is\nnot shown."
           },
           "epoch": {
             "type": "integer",

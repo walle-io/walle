@@ -3,7 +3,9 @@ use walle_api::catalog::Catalog;
 use walle_core::Position;
 use walle_core::audit::{AuditFilter, AuditResult};
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogNamespaces as _, WriterLease};
-use walle_core::replay::{ReplayCounters, ReplayFailure, ReplayId, ReplayStore as _};
+use walle_core::replay::{
+    LossReport, ReplayCounters, ReplayFailure, ReplayId, ReplayStore as _, Undelivered,
+};
 use walle_core::retention::LogRetention as _;
 use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
 use walle_testkit::{MemoryAudit, MemoryInstances, MemoryLog, MemoryReplays, MemorySchemaRegistry};
@@ -431,6 +433,8 @@ async fn a_start_as_json_is_the_apis_replay_alone_on_stdout() {
             "state",
             "tables",
             "target",
+            "undelivered",
+            "undelivered_ranges",
             "updated_at",
             "warning",
         ]
@@ -765,6 +769,7 @@ async fn status_shows_what_the_apis_detail_shows() {
         "delivered: 0\n".into(),
         "filtered: 0\n".into(),
         "skipped: 0\n".into(),
+        "undelivered: 0\n".into(),
         "held entries: 0\n".into(),
         "partition 0: offsets 0..4, cursor 0\n".into(),
         format!("warning: {warning}\n"),
@@ -798,6 +803,46 @@ async fn status_shows_why_a_replay_failed() {
     );
     let (out, _) = fixture.run(status(&id.0, true)).await.ok();
     assert_eq!(json(&out)["error"]["message"], "message too large");
+}
+
+#[tokio::test]
+async fn status_shows_what_an_at_most_once_replay_lost() {
+    let mut fixture = Fixture::new().await;
+    let id = ReplayId(fixture.started().await);
+    let lost = |partition, from, to, changes| Undelivered {
+        partition,
+        from: Offset(from),
+        to: Offset(to),
+        changes,
+    };
+    let report = LossReport {
+        resent: vec![],
+        lost: vec![lost(0, 0, 4, 3), lost(1, 1, 2, 1)],
+    };
+    fixture.replays.claim_running(&id, 1, 1).await.unwrap();
+    fixture.replays.cancel(&id).await.unwrap();
+    fixture.replays.record_losses(&id, &report).await.unwrap();
+    let (out, _) = fixture.run(status(&id.0, false)).await.ok();
+    for expected in [
+        "undelivered: 4\n",
+        "undelivered in partition 0: offsets 0..4, 3 changes\n",
+        "undelivered in partition 1: offsets 1..2, 1 change\n",
+        "warning: 4 changes may not have reached the target",
+    ] {
+        assert!(out.contains(expected), "missing {expected:?} in\n{out}");
+    }
+    let (out, _) = fixture.run(list(Vec::new(), false)).await.ok();
+    assert!(out.contains("\twarning: 4 changes may not"), "{out}");
+    let (out, _) = fixture.run(status(&id.0, true)).await.ok();
+    assert_eq!(json(&out)["undelivered"], 4);
+
+    // It does not hide why the progress of another one is not known, nor the other way round.
+    let open = ReplayId(fixture.started().await);
+    fixture.replays.record_losses(&open, &report).await.unwrap();
+    fixture.logs.clear();
+    let (out, _) = fixture.run(status(&open.0, false)).await.ok();
+    assert!(out.contains("warning: 4 changes may not"), "{out}");
+    assert!(out.contains("no longer in the config"), "{out}");
 }
 
 #[tokio::test]

@@ -1657,6 +1657,23 @@ export interface components {
             /** @description `at_most_once`, `at_least_once` or `exactly_once`. */
             delivery: string;
         };
+        /**
+         * @description Changes of one partition, all in `[from, to)`, that a replay may not have delivered although it
+         *     is past them.
+         */
+        ReplayUndeliveredView: {
+            /** Format: int32 */
+            partition: number;
+            /** Format: int64 */
+            from: number;
+            /** Format: int64 */
+            to: number;
+            /**
+             * Format: int64
+             * @description How many of the changes in the range.
+             */
+            changes: number;
+        };
         /** @description One replay of the log. */
         ReplayView: {
             /** @description `rp-<n>-<random>`. */
@@ -1705,6 +1722,17 @@ export interface components {
             skipped: number;
             /**
              * Format: int64
+             * @description Changes an `at_most_once` replay is past and that may not have reached the target, because
+             *     it commits a change before it sends it. Always 0 under the other guarantees.
+             */
+            undelivered: number;
+            /**
+             * @description Where they are. A new replay of these offsets, with the same target, tables and keys,
+             *     sends them.
+             */
+            undelivered_ranges: components["schemas"]["ReplayUndeliveredView"][];
+            /**
+             * Format: int64
              * @description Log entries from the cursors to the ends of the ranges: an upper bound of what is left.
              *     `null` when a cursor is not known.
              */
@@ -1721,8 +1749,9 @@ export interface components {
             held_bytes: number | null;
             error: components["schemas"]["ReplayErrorView"] | null;
             /**
-             * @description Something to tell the operator: a replay that ended without an error but may not have
-             *     done what was asked, or why its progress is not shown.
+             * @description Something to tell the operator: a replay that may not have done what was asked (changes
+             *     that may not have reached the target, keys that matched nothing), or why its progress is
+             *     not shown.
              */
             warning: string | null;
             /**

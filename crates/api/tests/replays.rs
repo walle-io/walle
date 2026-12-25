@@ -11,7 +11,9 @@ use common::{App, DATA_VIEWER, OPERATOR, Reply, VIEWER, replay_app};
 use serde_json::{Value as Json, json};
 use walle_core::audit::AuditResult;
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogNamespaces as _, Offset, WriterLease};
-use walle_core::replay::{ReplayCounters, ReplayFailure, ReplayId, ReplayState, ReplayStore as _};
+use walle_core::replay::{
+    LossReport, ReplayCounters, ReplayFailure, ReplayId, ReplayState, ReplayStore as _, Undelivered,
+};
 use walle_core::retention::LogRetention as _;
 use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
 use walle_core::{Position, SourceId};
@@ -666,6 +668,87 @@ async fn a_failed_replay_shows_where_and_why() {
         reply.body["error"],
         json!({ "message": "the pipeline is gone" })
     );
+}
+
+fn lost(partition: u32, from: u64, to: u64, changes: u64) -> Undelivered {
+    Undelivered {
+        partition,
+        from: Offset(from),
+        to: Offset(to),
+        changes,
+    }
+}
+
+/// What an `at_most_once` replay lost is shown with where it is, and warned of, in every state,
+/// also when it was found out after the end.
+#[tokio::test]
+async fn undelivered_changes_are_shown_and_warned_of() {
+    let app = seeded().await;
+    let fresh = start(&app, json!({ "since": LONG_AGO })).await.body;
+    assert_eq!(fresh["undelivered"], 0);
+    assert_eq!(fresh["undelivered_ranges"], json!([]));
+    let report = LossReport {
+        resent: vec![],
+        lost: vec![lost(1, 0, 2, 2), lost(0, 1, 3, 1)],
+    };
+    for end in [
+        ReplayState::Running,
+        ReplayState::Completed,
+        ReplayState::Cancelled,
+        ReplayState::Failed,
+    ] {
+        let replay = ReplayId(started(&app).await);
+        app.replays.claim_running(&replay, 1, 9).await.unwrap();
+        match end {
+            ReplayState::Cancelled => drop(app.replays.cancel(&replay).await.unwrap()),
+            ReplayState::Running => {}
+            _ => {
+                let failure = ReplayFailure::Fatal("x".into());
+                let failure = (end == ReplayState::Failed).then_some(failure);
+                let done = app.replays.finish(&replay, 1, end, failure).await;
+                done.unwrap();
+            }
+        }
+        app.replays.record_losses(&replay, &report).await.unwrap();
+        let body = app.get(VIEWER, &one(&replay.0)).await.body;
+        assert_eq!(body["state"], end.as_str());
+        assert_eq!(body["undelivered"], 3);
+        assert_eq!(
+            body["undelivered_ranges"],
+            json!([
+                { "partition": 0, "from": 1, "to": 3, "changes": 1 },
+                { "partition": 1, "from": 0, "to": 2, "changes": 2 },
+            ])
+        );
+        let warning = body["warning"].as_str().unwrap();
+        assert!(
+            warning.starts_with("3 changes may not have reached the target"),
+            "{warning}"
+        );
+        assert!(warning.contains("A new replay"), "{warning}");
+    }
+}
+
+/// Keys that matched, and whose change was lost, did not match nothing.
+#[tokio::test]
+async fn a_lost_keyed_change_is_not_blamed_on_the_keys() {
+    let app = seeded().await;
+    let keyed = json!({
+        "since": LONG_AGO, "tables": ["public.orders"], "keys": [{ "id": 1 }],
+    });
+    let replay = ReplayId(id(&start(&app, keyed).await));
+    app.replays.claim_running(&replay, 1, 9).await.unwrap();
+    let report = LossReport {
+        resent: vec![],
+        lost: vec![lost(0, 1, 2, 1)],
+    };
+    app.replays.record_losses(&replay, &report).await.unwrap();
+    let done = app.replays.finish(&replay, 1, ReplayState::Completed, None);
+    done.await.unwrap();
+    let body = app.get(VIEWER, &one(&replay.0)).await.body;
+    let warning = body["warning"].as_str().unwrap();
+    assert!(warning.starts_with("1 change may not"), "{warning}");
+    assert!(!warning.contains("keys may not match"), "{warning}");
 }
 
 #[tokio::test]

@@ -299,11 +299,13 @@ retrying them`.
 - **Counts.** `delivered`, `filtered` and `skipped` count changes read from the log, not the
   messages a [fan-out](/walle/concepts/transforms/#fan-out) makes of them. `filtered` includes what
   the selection left out; `skipped` are changes whose transform failed under
-  `on_transform_error: skip`. After a crash the counts can lack the last second, or under
+  `on_transform_error: skip`. `undelivered` is above 0 only under `at_most_once`: changes that were
+  recorded as done and may not have reached the target, with their offsets per partition. After a crash the counts can lack the last second, or under
   `exactly_once` the last transaction, and after a system DB outage they can be slightly high. The
   cursors are exact.
 - **Cancelling** stops the replay within about a second. What was delivered stays delivered. Under
-  `at_most_once` the batch being sent at that moment can be lost to this replay, and under `exactly_once` a
+  `at_most_once` the batch being sent at that moment can be lost to this replay, which then counts it
+  as `undelivered`, and under `exactly_once` a
   transaction whose commit was already on its way can still be stored.
 
 ## When a replay fails
@@ -360,10 +362,24 @@ walle replay start --pipeline orders --range 0:412..900
 If the change at that offset can never be delivered, start one after it: `--range 0:413..900`.
 
 **Under `at_most_once` the cursor is not enough.** The batch that was lost is behind the cursor, and
-several partitions can have lost one in the same outage, while `error` names one of them. walle's log
-has a line for each, `at_most_once replay: the sink did not take changes that were committed
-already`, with its `partition`, its first `offset` and how many were `lost`. Start again from those
-offsets, or replay the whole selection.
+several partitions can have lost one in the same outage, while `error` names one of them. The status
+counts them all as `undelivered`, warns, and shows where they are:
+
+```text
+undelivered: 23
+undelivered in partition 0: offsets 0..12, 12 changes
+undelivered in partition 1: offsets 0..11, 11 changes
+```
+
+Replay those offsets too, with the same tables, keys and target: `--range 0:0..12 --range 1:0..11`.
+A range can hold a few changes that did arrive, which are then sent twice. A `cancelled` replay, and
+one that `completed` after another instance took it over, can have undelivered changes as well. A
+partition that a failure of another one interrupted while it was sending is counted when its call
+has ended, some seconds after the replay `failed`.
+
+One case nobody can count: when the process is killed, the batches it was sending (at most one per
+partition), and what it had lost in its last second, are missing from `undelivered`. walle's log has
+a line with `from`, `to` and `changes` for each loss it knew of.
 
 ## Recipes
 

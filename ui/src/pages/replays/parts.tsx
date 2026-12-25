@@ -51,6 +51,11 @@ export function ReplayCounters({ replay: r }: { replay: ReplayView }) {
     <span className="num">
       {formatNumber(r.delivered)} delivered, {formatNumber(r.filtered)}{" "}
       filtered, {formatNumber(r.skipped)} skipped
+      {r.undelivered > 0 ? (
+        <strong className="text-failing">
+          , {formatNumber(r.undelivered)} undelivered
+        </strong>
+      ) : null}
     </span>
   );
 }

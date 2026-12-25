@@ -174,7 +174,8 @@ See [Replay](/walle/operations/replay/).
 - **Changes logged before a key column changed its type or scale** do not match a key.
 - **A failed replay can have delivered up to one batch per partition past its cursor.**
 - **An `at_most_once` replay ends at the first failed delivery**, even in a short outage. Its status
-  names one partition; changes other partitions lost at that moment are only in walle's log.
+  counts the changes it lost on every partition as `undelivered`, except those of a process that was
+  killed.
 - **A Python call that never returns** makes a replay wait instead of failing it.
 - **The sink position of an ended `exactly_once` replay stays at the broker** until the broker's own
   retention removes it.

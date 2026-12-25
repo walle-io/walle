@@ -68,6 +68,11 @@ async fn store_writes_are_epoch_fenced() {
 }
 
 #[tokio::test]
+async fn losses_are_kept_through_takeovers_and_ends() {
+    c::losses_are_kept_through_takeovers_and_ends(make).await;
+}
+
+#[tokio::test]
 async fn claims_respect_the_limit() {
     c::claims_respect_the_limit(make).await;
 }

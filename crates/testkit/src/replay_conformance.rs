@@ -10,9 +10,9 @@ use walle_core::log::{
     ConsumerGroup, ConsumerLease, LogError, LogStore, Offset, SHARED_NAMESPACE, WriterLease,
 };
 use walle_core::replay::{
-    Forgotten, NO_LIMIT, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplayRange,
-    ReplaySpec, ReplayState, ReplayStore, Selection, UndecodableKeys, forget_pipeline,
-    replay_group,
+    Forgotten, LossReport, NO_LIMIT, Replay, ReplayCounters, ReplayError, ReplayFailure, ReplayId,
+    ReplayRange, ReplaySpec, ReplayState, ReplayStore, Selection, UndecodableKeys, Undelivered,
+    forget_pipeline, replay_group,
 };
 use walle_core::retention::{ForgetBy, GroupUsage, LimitKind, LogRetention};
 use walle_core::{Change, SourceId};
@@ -688,6 +688,80 @@ pub async fn store_writes_are_epoch_fenced(make: impl AsyncFn(u32) -> ReplayFixt
     );
 }
 
+fn lost(partition: u32, from: u64, to: u64, changes: u64) -> Undelivered {
+    Undelivered {
+        partition,
+        from: Offset(from),
+        to: Offset(to),
+        changes,
+    }
+}
+
+/// What a run lost is stored whoever has the replay by then and whatever became of it, once
+/// however often it is told; a takeover, progress and an end leave it, and it leaves them.
+pub async fn losses_are_kept_through_takeovers_and_ends(make: impl AsyncFn(u32) -> ReplayFixture) {
+    let f = make(2).await;
+    let id = f.two_partitions().await.id;
+    let get = async || f.store.get(&id).await.unwrap().unwrap();
+    assert_eq!(get().await.undelivered, []);
+    f.store.claim_running(&id, 3, NO_LIMIT).await.unwrap();
+    let delta = ReplayCounters {
+        delivered: 5,
+        filtered: 2,
+        skipped: 1,
+    };
+    f.store.progress(&id, 3, delta).await.unwrap();
+    let first = LossReport {
+        resent: vec![],
+        lost: vec![lost(1, 0, 2, 2), lost(0, 0, 1, 1)],
+    };
+    f.store.record_losses(&id, &first).await.unwrap();
+    let both = [lost(0, 0, 1, 1), lost(1, 0, 2, 2)];
+    let taken = f.store.claim_running(&id, 5, NO_LIMIT).await.unwrap();
+    assert_eq!(taken.undelivered, both);
+    assert_eq!((taken.counters, taken.epoch), (delta, 5));
+    // The answer was lost, so the run that was replaced tells it again.
+    f.store.record_losses(&id, &first).await.unwrap();
+    f.store.progress(&id, 5, delta).await.unwrap();
+    let running = get().await;
+    assert_eq!((&running.undelivered[..], running.epoch), (&both[..], 5));
+    assert_eq!(running.counters.delivered, 10);
+    // The new run reads partition 1 again from its start: that commit had not landed.
+    let resent = LossReport {
+        resent: vec![(1, Offset(0))],
+        lost: vec![lost(0, 1, 3, 2)],
+    };
+    f.store.record_losses(&id, &resent).await.unwrap();
+    let now = [lost(0, 0, 1, 1), lost(0, 1, 3, 2)];
+    let failure = ReplayFailure::Fatal("x".into());
+    let failed = f
+        .store
+        .finish(&id, 5, ReplayState::Failed, Some(failure))
+        .await
+        .unwrap();
+    assert_eq!(failed.undelivered, now);
+    assert_eq!(failed.undelivered_changes(), 3);
+    // A sibling's batch is given up after the end, and that is all that changes.
+    let late = LossReport {
+        resent: vec![],
+        lost: vec![lost(1, 0, 3, 3)],
+    };
+    f.store.record_losses(&id, &late).await.unwrap();
+    let after = get().await;
+    assert_eq!(after.undelivered_changes(), 6);
+    let as_failed = Replay {
+        undelivered: failed.undelivered.clone(),
+        updated_at: failed.updated_at,
+        ..after
+    };
+    assert_eq!(as_failed, failed);
+    assert!(f.replay_rows().await.is_empty());
+
+    let gone = ReplayId("rp-9".into());
+    let missing = f.store.record_losses(&gone, &late).await;
+    assert!(matches!(missing, Err(ReplayError::NotFound(id)) if id == gone));
+}
+
 /// Only so many replays of a pipeline start while others run; a Running one is taken over whatever
 /// runs, a refused one is left as it was, and other pipelines do not count.
 pub async fn claims_respect_the_limit(make: impl AsyncFn(u32) -> ReplayFixture) {
@@ -1136,6 +1210,7 @@ pub async fn run_all(make: impl AsyncFn(u32) -> ReplayFixture) {
     cancel_finished_replay_is_an_error(&make).await;
     of_two_cancels_one_gets_the_ended_replay(&make).await;
     store_writes_are_epoch_fenced(&make).await;
+    losses_are_kept_through_takeovers_and_ends(&make).await;
     claims_respect_the_limit(&make).await;
     racing_claims_respect_the_limit(&make).await;
     finish_needs_a_failure_exactly_when_failed(&make).await;
