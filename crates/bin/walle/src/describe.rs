@@ -13,7 +13,7 @@ use std::io::Write;
 
 use serde::Serialize;
 use sqlx::Connection as _;
-use walle_api::catalog::{Catalog, PipelineEntry, SourceEntry};
+use walle_api::catalog::{Catalog, PipelineEntry, ReplayTarget, SourceEntry};
 pub use walle_api::catalog::{
     EnrichDescription, FunctionDescription, NamespaceDescription, PipelineDescription,
     SourceDescription,
@@ -255,7 +255,13 @@ pub fn catalog(config: &Config) -> Result<Catalog, String> {
                 transform: std::sync::Arc::new(transform),
                 replay_targets: pipeline
                     .replay_targets()
-                    .map(|(name, to)| (name.to_owned(), to.sink.delivery.as_str().to_owned()))
+                    .map(|(name, to)| {
+                        let target = ReplayTarget {
+                            kind: to.sink.kind.clone(),
+                            delivery: to.sink.delivery.as_str().to_owned(),
+                        };
+                        (name.to_owned(), target)
+                    })
                     .collect(),
             })
         })

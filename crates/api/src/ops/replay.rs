@@ -506,7 +506,7 @@ pub fn recorded_progress(catalog: &Catalog, replay: &Replay) -> Progress {
         .find(|p| p.description.id == replay.pipeline)
         .and_then(|p| match &replay.target {
             None => Some(p.description.delivery.clone()),
-            Some(target) => p.replay_targets.get(target).cloned(),
+            Some(target) => p.replay_targets.get(target).map(|t| t.delivery.clone()),
         });
     Progress {
         entries_left: Some(entries_left(&replay.ranges)),

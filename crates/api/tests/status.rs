@@ -10,7 +10,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use tower::ServiceExt as _;
 use walle_api::catalog::{
-    Catalog, PipelineDescription, PipelineEntry, SourceDescription, SourceEntry,
+    Catalog, PipelineDescription, PipelineEntry, ReplayTarget, SourceDescription, SourceEntry,
 };
 use walle_api::state::{ApiState, Stores};
 use walle_core::health::ComponentStatus;
@@ -60,11 +60,18 @@ fn catalog() -> Catalog {
             namespace: None,
         },
     };
-    Catalog::new(
-        vec![source],
-        vec![pipeline("orders"), pipeline("audit-log")],
-        b"{}",
-    )
+    let mut orders = pipeline("orders");
+    orders.replay_targets = [("warehouse", "kafka"), ("archive", "stdout")]
+        .into_iter()
+        .map(|(name, kind)| {
+            let target = ReplayTarget {
+                kind: kind.into(),
+                delivery: "exactly_once".into(),
+            };
+            (name.into(), target)
+        })
+        .collect();
+    Catalog::new(vec![source], vec![orders, pipeline("audit-log")], b"{}")
 }
 
 /// The router over memory stores: 2 log partitions, 5 changes in partition 1, one dead entry
@@ -173,6 +180,15 @@ async fn pipelines_list_and_get() {
         .collect();
     assert_eq!(ids, ["orders", "audit-log"]);
     assert_eq!(listed[1]["state"], "degraded");
+    // By name, with no config values; a pipeline without targets has an empty list.
+    assert_eq!(
+        listed[0]["replay_targets"],
+        serde_json::json!([
+            { "name": "archive", "kind": "stdout", "delivery": "exactly_once" },
+            { "name": "warehouse", "kind": "kafka", "delivery": "exactly_once" },
+        ])
+    );
+    assert_eq!(listed[1]["replay_targets"], serde_json::json!([]));
 
     let (status, _, orders) = get(&app, "/api/v1/pipelines/orders").await;
     assert_eq!(status, 200, "{orders}");

@@ -31,8 +31,9 @@ use crate::cluster::{self, ClusterSource};
 use crate::dto::{
     BackfillThrottleState, BackfillThrottleView, Backlog, BacklogState, BacklogView,
     ClusterViewBody, ComponentState, DiscardView, LogLag, LogStatus, ManagedBy, ObservedPause,
-    ParkedSummary, PartitionLag, PauseView, PipelineRates, PipelineState, PipelineStatus, SinkView,
-    SlotStats, SourceRates, SourceStatus, TablesView, Usage, pause_growth_warning,
+    ParkedSummary, PartitionLag, PauseView, PipelineRates, PipelineState, PipelineStatus,
+    ReplayTargetView, SinkView, SlotStats, SourceRates, SourceStatus, TablesView, Usage,
+    pause_growth_warning,
 };
 use crate::error::ApiError;
 use crate::ops::log::{limits_view, live, live_block_map, source_blocked};
@@ -644,6 +645,15 @@ impl StatusService {
                 kind: d.sink_kind.clone(),
                 delivery: d.delivery.clone(),
             },
+            replay_targets: entry
+                .replay_targets
+                .iter()
+                .map(|(name, to)| ReplayTargetView {
+                    name: name.clone(),
+                    kind: to.kind.clone(),
+                    delivery: to.delivery.clone(),
+                })
+                .collect(),
             tables: TablesView {
                 include: d.tables_include.clone(),
                 exclude: d.tables_exclude.clone(),

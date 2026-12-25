@@ -1420,6 +1420,11 @@ export interface components {
             /** @description The source id. */
             source: string;
             sink: components["schemas"]["SinkView"];
+            /**
+             * @description The sinks a replay can deliver to besides the pipeline's own (`replay.targets`), by
+             *     name.
+             */
+            replay_targets: components["schemas"]["ReplayTargetView"][];
             tables: components["schemas"]["TablesView"];
             /** @description The ops that pass. */
             ops: string[];
@@ -1645,6 +1650,13 @@ export interface components {
          * @enum {string}
          */
         ReplayState: "pending" | "running" | "completed" | "cancelled" | "failed";
+        /** @description A replay target of a pipeline: its name, kind and delivery, never its config. */
+        ReplayTargetView: {
+            name: string;
+            kind: string;
+            /** @description `at_most_once`, `at_least_once` or `exactly_once`. */
+            delivery: string;
+        };
         /** @description One replay of the log. */
         ReplayView: {
             /** @description `rp-<n>-<random>`. */

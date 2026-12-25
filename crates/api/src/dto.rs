@@ -131,6 +131,9 @@ pub struct PipelineStatus {
     /// The source id.
     pub source: String,
     pub sink: SinkView,
+    /// The sinks a replay can deliver to besides the pipeline's own (`replay.targets`), by
+    /// name.
+    pub replay_targets: Vec<ReplayTargetView>,
     pub tables: TablesView,
     /// The ops that pass.
     pub ops: Vec<String>,
@@ -265,6 +268,15 @@ pub struct ClusterLease {
 /// A pipeline's sink (D16): its kind and delivery, never its config.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SinkView {
+    pub kind: String,
+    /// `at_most_once`, `at_least_once` or `exactly_once`.
+    pub delivery: String,
+}
+
+/// A replay target of a pipeline: its name, kind and delivery, never its config.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplayTargetView {
+    pub name: String,
     pub kind: String,
     /// `at_most_once`, `at_least_once` or `exactly_once`.
     pub delivery: String,

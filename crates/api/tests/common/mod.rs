@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use opentelemetry::metrics::MeterProvider as _;
 use tower::ServiceExt as _;
 use walle_api::catalog::{
-    Catalog, PipelineDescription, PipelineEntry, SourceDescription, SourceEntry,
+    Catalog, PipelineDescription, PipelineEntry, ReplayTarget, SourceDescription, SourceEntry,
 };
 use walle_api::config::ApiConfig;
 use walle_api::state::{ApiState, InstanceInfo, Stores};
@@ -151,7 +151,11 @@ pub async fn replay_app(keep: std::time::Duration) -> App {
 fn replay_catalog(keep: std::time::Duration) -> Catalog {
     let mut catalog = catalog();
     let orders = &mut catalog.pipelines[0];
-    orders.replay_targets = BTreeMap::from([("warehouse".into(), "exactly_once".into())]);
+    let warehouse = ReplayTarget {
+        kind: "kafka".into(),
+        delivery: "exactly_once".into(),
+    };
+    orders.replay_targets = BTreeMap::from([("warehouse".into(), warehouse)]);
     let mut config = TransformConfig::default();
     config.tables.exclude = vec!["public.secret".into()];
     orders.transform = Arc::new(Transform::compile(&config, &[]).unwrap());

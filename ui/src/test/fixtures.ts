@@ -55,6 +55,7 @@ export function pipeline(
     managed_by: "yaml",
     source: "main",
     sink: { kind: "stdout", delivery: "at_least_once" },
+    replay_targets: [],
     tables: { include: null, exclude: [] },
     ops: ["insert", "update", "delete"],
     filter: null,
