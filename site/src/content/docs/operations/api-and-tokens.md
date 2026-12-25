@@ -6,9 +6,9 @@ sidebar:
 ---
 
 The management API is an HTTP API under `/api/v1` for the status and operations of a deployment: instances, sources,
-pipelines, the dead-letter queue, backfills, schemas, pause and resume, a live tail of a
-pipeline's changes, and an audit log of every change made through it. It does what `walle dlq` and
-`walle backfill` do, from anywhere that reaches the listener, with authentication, roles and an
+pipelines, the dead-letter queue, backfills, replays, schemas, pause and resume, a live tail of a
+pipeline's changes, and an audit log of every change made through it. It does what `walle dlq`,
+`walle backfill` and `walle replay` do, from anywhere that reaches the listener, with authentication, roles and an
 audit trail. Configuration stays in the YAML: sources and pipelines are read-only resources
 (`"managed_by": "yaml"`), named by their YAML ids. Every process serving the API reads the
 system DB only; it never connects to a source, and it never returns a secret (sink config,
@@ -218,13 +218,14 @@ not.
 ## Roles and `data:read`
 
 Three roles, each including the ones below it: `viewer` reads status, `operator` also changes
-things (DLQ actions, backfills, pause and resume), `admin` also reads the audit log. Row data is
+things (DLQ actions, backfills, replays, pause and resume), `admin` also reads the audit log. Row data is
 behind a separate permission, `data:read`, that no role implies, admin included: it is granted per
 token (`permissions: ["data:read"]`, or `walle token create --data-read`) or per group
 (`group_permissions`). Row data means DLQ `change` payloads, group keys (they come from primary
 keys, which can be emails), the full `last_error` text (sink errors can quote row values),
 backfill `filter`s (SQL that can quote row values), the keys a backfill gave up on and the bounds of
-its key ranges (key values), and the live tail.
+its key ranges (key values), a replay's `keys` and the message of its failure at one change, and the
+live tail.
 
 Without `data:read`, DLQ reads leave out `last_error`, `key` and `change` and name the fields left
 out in the `x-walle-redacted` response header (`last_error,key,change`; `key` for tombstones).
@@ -233,7 +234,10 @@ predate this release) and `error_status` (the sink's status, such as the webhook
 are always shown, so a viewer can still triage. Backfill responses leave out `filter`, the given-up keys
 (`gave_up.recent_keys`) and the bounds of each key range (`ranges[].lo`, `ranges[].hi`), which are
 row data (the counts stay), the same way
-(`x-walle-redacted: filter,gave_up.recent_keys,ranges.lo,ranges.hi`); the audit log, which only admins read, keeps it. `GET /api/v1/me` shows the caller's role and
+(`x-walle-redacted: filter,gave_up.recent_keys,ranges.lo,ranges.hi`); the audit log, which only admins read, keeps it.
+Replay responses leave out `keys` and `error.message` (`x-walle-redacted: keys,error.message`) and
+keep `key_count` and the partition and offset of the error; the audit log keeps only how many keys
+were given and their table. `GET /api/v1/me` shows the caller's role and
 permissions.
 
 ## Endpoints
@@ -241,30 +245,33 @@ permissions.
 All under `/api/v1`; V = viewer, O = operator, A = admin, D = `data:read` also needed.
 Each operation's parameters and responses are in the [API reference](/walle/reference/api/).
 
-| Route                                          | Needs              | What                                                                                                                                                            |
-| ---------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /me`                                      | V                  | the caller: subject, kind, role, permissions, groups                                                                                                            |
-| `GET /openapi.json`                            | V                  | the OpenAPI document                                                                                                                                            |
-| `GET /instances`                               | V                  | every process with a heartbeat: version, roles, readiness, staleness, config digest and whether it matches this instance's                                      |
-| `GET /sources`, `GET /sources/{source}`        | V                  | sources with readiness, slot statistics and change rates                                                                                                        |
-| `GET /sources/{source}/schemas?table=`         | V                  | the registered schema versions of the source's tables                                                                                                           |
-| `GET /pipelines`, `GET /pipelines/{pipeline}`  | V                  | pipelines with their sink (kind and delivery only), transform, state (`running`, `paused`, `degraded`, `stopped`), log lag, parked usage, rates and pause state |
-| `GET /log`                                     | V                  | the internal log: partitions, size, who blocks appends, orphaned groups, see [Retention](/walle/concepts/retention/)                                            |
-| `GET /pipelines/{pipeline}/discards`           | V                  | ranges the pipeline gave up under `discard: old`: `after` (the last `seq`), `limit` (default 100, at most 500)                                                  |
-| `GET /pipelines/{pipeline}/dlq`                | V (D for row data) | parked changes: `status`, `partition`, `limit` (default 50, at most 1,000), `after` (the last id of the previous page)                                          |
-| `GET /pipelines/{pipeline}/dlq/{id}`           | V (D for row data) | one parked change                                                                                                                                               |
-| `GET /pipelines/{pipeline}/dlq/tombstones`     | V (D for keys)     | what left the pipeline undelivered                                                                                                                              |
-| `POST /pipelines/{pipeline}/dlq/retry`         | O                  | `{"ids": [12, 15]}` or `{"all_dead": true}`; with `exhausted: skip` the response carries the out-of-order warning                                               |
-| `POST /pipelines/{pipeline}/dlq/skip`          | O                  | `{"ids": [12]}`                                                                                                                                                 |
-| `POST /pipelines/{pipeline}/dlq/discard`       | O                  | `{"ids": [...]}`, `{"all_dead": true}` or `{"all": true, "confirm": true}`                                                                                      |
-| `POST /pipelines/{pipeline}/pause`, `…/resume` | O                  | `{"reason": "..."}` (optional), see below                                                                                                                       |
-| `GET /backfills`, `GET /backfills/{id}`        | V (D for row data) | backfills, filtered by `source` and `state`                                                                                                                     |
-| `POST /backfills`                              | O                  | `{"source": "main", "tables": ["public.orders"], "filter": "...", "pipelines": [...], "parallelism": 4}`; `201` with one backfill per table                     |
-| `POST /backfills/{id}/cancel`                  | O                  | cancel a pending or running backfill                                                                                                                            |
-| `GET /pipelines/{pipeline}/tail`               | V + D              | the live tail (Server-Sent Events), see below                                                                                                                   |
-| `GET /audit`                                   | A                  | the audit log, see below                                                                                                                                        |
+| Route                                          | Needs              | What                                                                                                                                                                                                                                             |
+| ---------------------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /me`                                      | V                  | the caller: subject, kind, role, permissions, groups                                                                                                                                                                                             |
+| `GET /openapi.json`                            | V                  | the OpenAPI document                                                                                                                                                                                                                             |
+| `GET /instances`                               | V                  | every process with a heartbeat: version, roles, readiness, staleness, config digest and whether it matches this instance's                                                                                                                       |
+| `GET /sources`, `GET /sources/{source}`        | V                  | sources with readiness, slot statistics and change rates                                                                                                                                                                                         |
+| `GET /sources/{source}/schemas?table=`         | V                  | the registered schema versions of the source's tables                                                                                                                                                                                            |
+| `GET /pipelines`, `GET /pipelines/{pipeline}`  | V                  | pipelines with their sink (kind and delivery only), transform, state (`running`, `paused`, `degraded`, `stopped`), log lag, parked usage, rates and pause state                                                                                  |
+| `GET /log`                                     | V                  | the internal log: partitions, size, who blocks appends, orphaned groups, see [Retention](/walle/concepts/retention/)                                                                                                                             |
+| `GET /pipelines/{pipeline}/discards`           | V                  | ranges the pipeline gave up under `discard: old`: `after` (the last `seq`), `limit` (default 100, at most 500)                                                                                                                                   |
+| `GET /pipelines/{pipeline}/dlq`                | V (D for row data) | parked changes: `status`, `partition`, `limit` (default 50, at most 1,000), `after` (the last id of the previous page)                                                                                                                           |
+| `GET /pipelines/{pipeline}/dlq/{id}`           | V (D for row data) | one parked change                                                                                                                                                                                                                                |
+| `GET /pipelines/{pipeline}/dlq/tombstones`     | V (D for keys)     | what left the pipeline undelivered                                                                                                                                                                                                               |
+| `POST /pipelines/{pipeline}/dlq/retry`         | O                  | `{"ids": [12, 15]}` or `{"all_dead": true}`; with `exhausted: skip` the response carries the out-of-order warning                                                                                                                                |
+| `POST /pipelines/{pipeline}/dlq/skip`          | O                  | `{"ids": [12]}`                                                                                                                                                                                                                                  |
+| `POST /pipelines/{pipeline}/dlq/discard`       | O                  | `{"ids": [...]}`, `{"all_dead": true}` or `{"all": true, "confirm": true}`                                                                                                                                                                       |
+| `POST /pipelines/{pipeline}/pause`, `…/resume` | O                  | `{"reason": "..."}` (optional), see below                                                                                                                                                                                                        |
+| `GET /backfills`, `GET /backfills/{id}`        | V (D for row data) | backfills, filtered by `source` and `state`                                                                                                                                                                                                      |
+| `POST /backfills`                              | O                  | `{"source": "main", "tables": ["public.orders"], "filter": "...", "pipelines": [...], "parallelism": 4}`; `201` with one backfill per table                                                                                                      |
+| `POST /backfills/{id}/cancel`                  | O                  | cancel a pending or running backfill                                                                                                                                                                                                             |
+| `POST /pipelines/{pipeline}/replays`           | O                  | start a [replay](/walle/operations/replay/): `{"since": "...", "until": "...", "tables": [...], "keys": [...], "target": "...", "rate": 100}`, or `ranges` in place of the times; `201`. With `"dry_run": true` only what it would replay; `200` |
+| `GET /replays`, `GET /replays/{id}`            | V (D for row data) | replays, newest first, filtered by `pipeline` and `state`                                                                                                                                                                                        |
+| `POST /replays/{id}/cancel`                    | O                  | cancel a pending or running replay; `200` also when it was cancelled already                                                                                                                                                                     |
+| `GET /pipelines/{pipeline}/tail`               | V + D              | the live tail (Server-Sent Events), see below                                                                                                                                                                                                    |
+| `GET /audit`                                   | A                  | the audit log, see below                                                                                                                                                                                                                         |
 
-The operations share their code with `walle dlq` and `walle backfill` and behave the same: a
+The operations share their code with `walle dlq`, `walle backfill` and `walle replay` and behave the same: a
 backfill request only records intent, which the source's reader picks up within its poll interval.
 A `POST` must send `Content-Type: application/json` (`415` otherwise), even with an empty body
 (`{}`). Request bodies are capped at 64 KiB (`413`) and requests other than the tail time out
@@ -306,7 +313,8 @@ system DB, until it reaches the pipeline's `backlog` limits (`max_bytes` 10 GiB 
 [Retention and backlog limits](/walle/concepts/retention/)). Under `discard: block`
 its source then stops reading and its WAL is retained on the source (other sources keep reading);
 under `discard: old` the
-oldest changes are dropped and recorded. `on_failure.limits` apply to parked changes only. The
+oldest changes are dropped and recorded. The pipeline's
+[replays](/walle/operations/replay/) are paused with it: they stay `running` and go on at the resume. `on_failure.limits` apply to parked changes only. The
 whole backlog that is left is delivered on resume. The pause response and the pipeline status show
 the `backlog` (`changes`, the log lag, and `ingest_per_sec`, the source's change rate), and carry a
 warning built from the pipeline's limits, for example "while paused the backlog grows by the
@@ -342,8 +350,7 @@ curl -N -H "authorization: Bearer $TOKEN" \
 - A comment line goes out every 15 s while nothing else does.
 
 A stream starts at the log's end when it opens: no history and no resume (`Last-Event-ID` is
-ignored), and changes the filter dropped are not shown. At most `api.tail.max_streams` (default
-8) streams are open per process (`429` beyond), and each closes after `api.tail.max_duration`
+ignored), and changes the filter dropped are not shown. At most `api.tail.max_streams` (default 8) streams are open per process (`429` beyond), and each closes after `api.tail.max_duration`
 (default 1 h). One set of log readers per process serves every stream, so another stream adds no
 reads of the system DB; they start with the first stream and stop 30 s after the last. Streams are not
 audited, but each open and close is logged with the caller and the pipeline.
@@ -366,7 +373,8 @@ budget like an allowed one, so beyond it the caller gets `429` and no row is wri
 row stores the `count` of an id list, not the ids. Each audit event is also a `tracing` event on
 target `walle::audit` and a count in `walle.api.audit{action,result}`. `GET /api/v1/audit` (admin)
 pages newest first: `limit` (default 100, at most 1,000), `after` (the previous page's `next`),
-`actor` and `action` (for example `pause_pipeline`). Every API process deletes rows older than
+`actor` and `action` (for example `pause_pipeline`, `replay.start` or `replay.cancel`). A dry run of a replay is
+recorded and rate-limited like a start, with `dry_run` in its parameters. Every API process deletes rows older than
 `api.audit.retention` (default 90 days) every hour.
 
 ## Rate limits
@@ -410,7 +418,7 @@ requests in flight, with TLS or without, and live tail streams end with `reason:
 
 ## Where the state lives
 
-All in the system DB, created by the forward-only migrations `0010` to `0014` (retention's tables are in `0015`, see [Retention](/walle/concepts/retention/)):
+All in the system DB, created by the forward-only migrations `0010` to `0014` and `0021` (retention's tables are in `0015`, see [Retention](/walle/concepts/retention/)):
 
 | Table                                         | Migration                | What                                                                                                                                                                                                        |
 | --------------------------------------------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -418,6 +426,7 @@ All in the system DB, created by the forward-only migrations `0010` to `0014` (r
 | `walle.instances`                             | `0011_instances`         | one heartbeat row per process (every 5 s; stale after 30 s, deleted on a clean stop and by any instance after 1 h stale): roles, readiness, config digest, slot statistics, counter totals, observed pauses |
 | `walle.parked` (`error_kind`, `error_status`) | `0012_parked_error_kind` | the structured part of a parked change's last error                                                                                                                                                         |
 | `walle.pipeline_controls`                     | `0013_pipeline_controls` | requested pauses, with reason and who changed them                                                                                                                                                          |
+| `walle.replays`                               | `0021_replays`           | replays with their selection, keys, ranges, state and counts; ended ones are kept                                                                                                                           |
 | `walle.sessions`                              | `0014_sessions`          | browser sessions of the web UI (id, payload, expiry); used only with `api.session`                                                                                                                          |
 
 Each API process answers from the system DB, so every instance serves the same status and

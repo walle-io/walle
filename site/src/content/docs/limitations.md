@@ -158,6 +158,28 @@ See [Retention and backlog limits](/walle/concepts/retention/).
 - **The 2 % telemetry gate and the retention benchmark are inconclusive** on a loaded host; a
   quiet machine or CI runner is needed to settle them.
 
+## Replays
+
+See [Replay](/walle/operations/replay/).
+
+- **Only what is still in the log can be replayed**, and with the default `log.retention.keep: 0s` that
+  is almost nothing.
+- **There is no order between a replay and live delivery.** A consumer can get an old change of a key
+  after a newer one. Pausing the pipeline does not help, because it pauses its replays too.
+- **A replay uses the current config**, and enrichment reads the database as it is now. The original
+  output of a change is not stored.
+- **Not every key type can be selected**: floats, JSON, arrays, `numeric` without a scale, `char` without
+  a length and others are refused. Keys of enums, domains and extension types must be spelled as
+  Postgres prints them, and another spelling matches nothing.
+- **Changes logged before a key column changed its type or scale** do not match a key.
+- **A failed replay can have delivered up to one batch per partition past its cursor.**
+- **An `at_most_once` replay ends at the first failed delivery**, even in a short outage. Its status
+  names one partition; changes other partitions lost at that moment are only in walle's log.
+- **A Python call that never returns** makes a replay wait instead of failing it.
+- **The sink position of an ended `exactly_once` replay stays at the broker** until the broker's own
+  retention removes it.
+- **Ended replays are never deleted** from `walle.replays`, and the lists are not paged.
+
 ## Postgres sources
 
 See [Postgres](/walle/sources/postgres/).
@@ -254,7 +276,7 @@ own, so DDL run while walle is stopped always leaves something pending.
   backfill's key. Add the columns to the column list or change `REPLICA IDENTITY`; walle never
   alters the source.
 - _`read` is a state, not an event._ A backfilled row has `op: read` and `origin.kind:
-  backfill`: the row as the chunk's snapshot saw it, with no `before` and no `txn`. It may
+backfill`: the row as the chunk's snapshot saw it, with no `before` and no `txn`. It may
   repeat a state the stream already delivered, so a sink should upsert it rather than treat
   it as an insert.
 - _Duplicates after a redo._ Delivery is at-least-once: when a chunk is redone (the reader
@@ -445,7 +467,8 @@ See [Redis Streams](/walle/sinks/redis/).
   bound, not an exact count.
 - _Pause needs every worker upgraded._ Workers older than the API ignore pauses and keep
   delivering; upgrade all of them before relying on pause.
-- _A long pause grows the system DB without a bound_; nothing limits the log.
+- _A long pause grows the system DB_ up to the pipeline's `backlog` limits; with every limit `null`
+  nothing bounds it.
 
 ## Web UI and OIDC sign-in
 

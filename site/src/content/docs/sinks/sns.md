@@ -64,6 +64,14 @@ delivery and `traceparent` inside a sampled trace. The cap is 10 attributes, so 
 may add at least two. Subscribers can use the attributes in filter policies (`walle-op`,
 `walle-source`) and, with payload-based filtering, the body.
 
+**Replays.** A [replayed](/walle/operations/replay/) message has the attribute `walle-replay-id` in
+place of `walle-epoch`, so the count stays the same, and its `walle-idempotency-key` is the replay's
+own. The replay's epoch and the live idempotency key are only in the body, as `replay.epoch` and
+`replay.of`. A consumer that rejects by epoch must accept a message without `walle-epoch` and leave its highest
+epoch as it is. A FIFO topic
+does not drop a replayed message as a duplicate of the live one, because the deduplication id is that
+new key. See [Recognise replayed messages](/walle/operations/replay/#recognise-replayed-messages).
+
 **What subscribers see.** With raw message delivery enabled on an SQS subscription, the queue
 gets the body and the attributes exactly as published. Without it, SNS wraps the message in its
 JSON envelope and the attributes move into it. For an SNS-to-SQS fan-out, enable raw delivery. Only SQS

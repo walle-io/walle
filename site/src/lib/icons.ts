@@ -75,6 +75,7 @@ const pages: Record<string, string> = {
   "operations/oidc": ShieldCheck,
   "operations/dlq": Inbox,
   "operations/backfills": RefreshCw,
+  "operations/replay": History,
   "operations/tuning": SlidersHorizontal,
   "operations/upgrades": CircleArrowUp,
   "operations/migrations": DatabaseZap,

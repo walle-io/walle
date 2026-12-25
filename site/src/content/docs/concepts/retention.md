@@ -33,16 +33,31 @@ the unit of storage, trimming and byte counts. Each source appends to its own
 - A group whose rows were written before `0017` and whose pipeline has not run since has no
   namespace yet: it holds back its partitions in every namespace until its pipeline's first
   start records its source, or until it is [forgotten](#orphaned-groups).
-- Nothing else reads a committed entry: replay dedupe lives in `writer_positions`, parked changes
-  are copies in `walle.parked`, `exactly_once` never reads below its sink's offset, and the live
+- A [replay](#replays-hold-the-log) holds the entries it still has to deliver.
+- Nothing else reads a committed entry: the dedupe of re-read batches lives in `writer_positions`,
+  parked changes are copies in `walle.parked`, `exactly_once` never reads below its sink's offset, and the live
   tail reads from the end. Parked changes are not part of the log and keep their own limits
   (`on_failure.limits`, see [Delivery](/walle/concepts/delivery/#limits-on-parked-changes)).
 - A pipeline added later starts at the log start, the oldest retained entry. Earlier history
   comes from `initial_snapshot` or a backfill.
 
 With the defaults (`keep: 0s`) a delivered entry is deleted on the next tick, so a log whose
-pipelines keep up stays a few MiB. Set `keep` for a debugging window; it is a minimum, and it
-counts from when the batch was appended.
+pipelines keep up stays a few MiB, and there is nothing to [replay](/walle/operations/replay/). Set
+`keep` to the period you may want to replay, before you need it. It is a minimum, and it counts from
+when the batch was appended.
+
+## Replays hold the log
+
+A replay reads the log as a consumer group of its own, `<pipeline>~<replay id>`. From its creation
+until it ends, retention keeps every entry it has not passed yet, whatever `keep` says. When it
+completes, is cancelled or fails, it holds nothing any more.
+
+A replay never blocks a source, whatever `discard` says; it is never skipped forward, and it is not
+an orphan. `log.backlog` does not apply to it. Its bound is `log.replay.max_backlog` (`max_bytes`
+10 GiB by default), measured on what the replay **alone** holds: entries that every pipeline of the
+source is past and that are older than `keep`. Above the limit the replay fails with
+`replay_hold_exceeded` and lets go of them. See
+[Limits of a replay](/walle/operations/replay/#limits).
 
 ## Backlog limits
 
@@ -154,7 +169,7 @@ and the log grows until it is forgotten.
 walle reports it: a WARN at start and every 10 minutes, `walle.log.orphans`, `GET /api/v1/log`,
 the web UI overview, `walle log status` and `walle check --connect`. It then **forgets it
 automatically** after `log.orphan_grace` (default `24h`; `null` never forgets, and `walle check`
-warns): the group's offsets and floors are deleted, with an audit record (actor `walle`, kind
+warns): the group's offsets and floors are deleted, its open replays fail, with an audit record (actor `walle`, kind
 `system`, action `log.forget_group`) and `walle.log.orphans.forgotten`.
 
 The grace timer is stored in the system DB, so it survives restarts. A pipeline configured again
@@ -181,8 +196,9 @@ walle log forget-group old-pipeline --config walle.yaml   # now, instead of wait
 backlog (entries, bytes, oldest age) and flags the ones in no running instance's config nor the
 YAML given, whether or not they were judged orphans yet (`groups` in the JSON).
 [`forget-group`](/walle/reference/cli/#walle-log-forget-group) refuses a pipeline that is
-configured in the YAML given or on any running instance (it names them), and writes an audit
-record with actor kind `cli`. `walle log status --json` prints `{"started":false}` when the log has
+configured in the YAML given or on any running instance (it names them), fails the open replays of
+the pipeline it forgets, and writes an audit record with actor kind `cli`. It refuses the group of a
+replay: cancel the replay instead. `status` lists each open replay with what it alone holds. `walle log status --json` prints `{"started":false}` when the log has
 not started yet (a migrated system DB no walle process has run against); `status` and
 `forget-group` never create the log. `walle describe` prints each pipeline's effective limits, and
 `walle check --connect` lists every group's backlog, warns at 80 % of a limit, fails while a
@@ -237,7 +253,7 @@ stops taking locks.
 ## Observing it
 
 Every janitor reports the same gauges (`walle.log.size`, `walle.log.entries`, `walle.log.age`,
-each by `namespace`, `walle.log.blocked` by `source`, `walle.backlog.*`, `walle.log.orphans`),
+each by `namespace`, `walle.log.blocked` by `source`, `walle.log.replay.held.*`, `walle.backlog.*`, `walle.log.orphans`),
 read from the system DB: **aggregate them across instances with `max`**, never `sum`. The API's
 [`GET /api/v1/log`](/walle/reference/api/#tag/status/GET/api/v1/log) shows each namespace with its
 partitions, size on disk and block, who blocks and orphans, and the web UI has a log card on the

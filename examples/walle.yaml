@@ -8,7 +8,8 @@ log: { partitions: 16 }
 #   partitions: 16
 #   orphan_grace: 24h     # forget a group whose pipeline no running instance has, after this; null = never
 #   retention:
-#     keep: 0s            # delivered entries are kept at least this long, up to 365d
+#     keep: 0s            # delivered entries are kept at least this long, up to 365d; `walle replay`
+#                         # can only send what is still here, so set it beforehand, e.g. 24h
 #     interval: 1s        # janitor tick, 100ms to 60s
 #     batch: 5000         # batches deleted per partition per tick, at least 100
 #     vacuum_every: 5s    # janitor VACUUM of log_batches after trims, 1s to 10min
@@ -109,7 +110,7 @@ pipelines:
     # backlog: { max_bytes: 1GiB, discard: old }
     # Optional: sinks a replay of this pipeline can deliver to in place of `sink`, by name. `kind`
     # and `config` as in `sink`; `delivery` defaults to the sink's. The kind must take the fields
-    # `route` sets.
+    # `route` sets. Needs `log.retention.keep` above 0 to have anything to replay.
     # replay:
     #   targets:
     #     side: { kind: webhook, config: { url: http://localhost:9000/replayed } }

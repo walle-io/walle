@@ -128,7 +128,7 @@ committed reader still sees each change once, enriched as of the attempt that co
 
 ## Replays
 
-A replay of a pipeline that delivers `exactly_once` stores each selected change once per replay,
+A [replay](/walle/operations/replay/) of a pipeline that delivers `exactly_once` stores each selected change once per replay,
 across crashes and moves between instances. It runs the protocol above at a position of its own:
 where the pipeline's names hold `{pipeline}`, the replay's hold `{pipeline}~{replay id}`, such as
 `orders~rp-7-4f2a9c1e` (`~` cannot be part of a pipeline id). The pipeline's position, its Kafka producers

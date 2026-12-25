@@ -100,6 +100,12 @@ compared lexicographically, an absent `output_index` being 0. See
 [Per-key order and stale deliveries](/walle/concepts/delivery/#per-key-order-and-stale-deliveries).
 `exactly_once` is not affected: the marker fences the old session.
 
+**Replays.** A [replayed](/walle/operations/replay/) message has no `walle-epoch`. In its place it has
+`walle-replay-id`, `walle-replay-epoch` and `walle-replay-of` (the idempotency key the change has in
+live delivery), and its `walle-idempotency-key` is the replay's own. The payload has a `replay` field.
+A consumer that rejects by epoch must accept a message without `walle-epoch` and leave its highest
+epoch as it is. See [Recognise replayed messages](/walle/operations/replay/#recognise-replayed-messages).
+
 `route.headers` names must be visible ASCII without `:`, and must not start with `walle-` or
 `nats-` (any case) nor be `traceparent`: `Nats-*` headers change JetStream semantics. A value must
 not contain CR or LF. A violation is fatal for that change.

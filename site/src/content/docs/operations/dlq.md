@@ -49,6 +49,8 @@ A dead change under `exhausted: block` keeps collecting its key's later changes 
 key can so fill the limits by itself and, under `discard: block`, hold back the whole pipeline:
 watch `walle dlq list --status dead`.
 
+To send again changes that were delivered, use a [replay](/walle/operations/replay/).
+
 ## Through the API and the web UI
 
 The same operations are in the [management API](/walle/operations/api-and-tokens/#endpoints), with

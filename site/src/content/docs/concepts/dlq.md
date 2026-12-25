@@ -25,6 +25,9 @@ per key holds.
 - With `exhausted: skip`, later changes of the key flow past a dead change, and retrying it
   delivers it after them; `walle dlq retry` prints a warning saying so.
 
+A [replay](/walle/operations/replay/) parks nothing and leaves parked changes alone. A change it cannot
+deliver ends the replay instead.
+
 ## What an operator can do
 
 The [`walle dlq`](/walle/reference/cli/#walle-dlq) commands act straight on the system DB. Every
