@@ -20,6 +20,7 @@ Commands:
   schemas      Act on a source's registered table schema history
   types        Generate the Python types module of a pipeline's tables, for its functions
   backfill     Copy tables of a source to its pipelines, and watch or cancel those copies
+  replay       Re-deliver a stored range of the log to a pipeline's sink, or to one of its replay targets, and watch or cancel those replays
   dev          Try this config's transforms on the newest changes the log retains for a pipeline, or export those changes as JSON Lines for the Python SDK's tests; delivers nothing
   cluster      Show the cluster of walle processes on this system DB: modes, members, leases
   health       Probe the admin listener's `/readyz` (or `/livez`) and exit 0 or 1; for images without curl
@@ -27,7 +28,7 @@ Commands:
   session-key  Print a new `api.session.key` (64 random bytes, base64) alone on stdout, so `WALLE_API_SESSION_KEY=$(walle session-key)` works; needs no config
   migrate      Apply pending system DB migrations (walle's and etl's) and exit 0 when both are current
   check        Validate the config, every pipeline's transform and sink; exit 1 on any failure
-  describe     Show what the config would run: sources (each with its log namespace), pipelines and, with `--connect`, the published tables each pipeline selects. Passwords and sink configs are never printed
+  describe     Show what the config would run: sources (each with its log namespace), pipelines and, with `--connect`, the published tables each pipeline selects and its replays that have not ended. Passwords and sink configs are never printed
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -876,6 +877,261 @@ Options:
           Print help (see a summary with '-h')
 ```
 
+## `walle replay`
+
+Re-deliver a stored range of the log to a pipeline's sink, or to one of its replay targets, and watch or cancel those replays
+
+```text
+Re-deliver a stored range of the log to a pipeline's sink, or to one of its replay targets, and watch or cancel those replays
+
+Usage: walle replay [OPTIONS] <COMMAND>
+
+Commands:
+  start   Re-deliver a time range or offset ranges of a pipeline's log. Shows what it would replay, then asks
+  list    Show replays, newest first
+  status  Show one replay with its progress
+  cancel  Stop a pending or running replay. Changes already delivered stay delivered
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --config <CONFIG>
+          Path to the YAML config file
+          
+          [env: WALLE_CONFIG]
+          [default: walle.yaml]
+
+      --log <LOG>
+          Log filter (tracing EnvFilter syntax)
+          
+          [env: WALLE_LOG]
+          [default: info]
+
+      --log-format <LOG_FORMAT>
+          Log line format on stdout (stderr for operator commands)
+
+          Possible values:
+          - text: Human-readable lines
+          - json: One JSON object per line
+          
+          [env: WALLE_LOG_FORMAT]
+          [default: text]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `walle replay start`
+
+Re-deliver a time range or offset ranges of a pipeline's log. Shows what it would replay, then asks.
+
+Command-line arguments are visible in the process list and in shell history. Keys are row data: give them with `--keys-file` (`-` reads standard input) to keep them out of both.
+
+```text
+Re-deliver a time range or offset ranges of a pipeline's log. Shows what it would replay, then asks.
+
+Command-line arguments are visible in the process list and in shell history. Keys are row data: give them with `--keys-file` (`-` reads standard input) to keep them out of both.
+
+Usage: walle replay start [OPTIONS] --pipeline <PIPELINE> <--since <TIME>|--range <P:FROM..TO>>
+
+Options:
+      --pipeline <PIPELINE>
+          Id of the pipeline (as in the config)
+
+      --config <CONFIG>
+          Path to the YAML config file
+          
+          [env: WALLE_CONFIG]
+          [default: walle.yaml]
+
+      --since <TIME>
+          Replay what was appended to the log from this time on: RFC 3339 with an offset, such as 2026-01-02T03:04:05Z
+
+      --log <LOG>
+          Log filter (tracing EnvFilter syntax)
+          
+          [env: WALLE_LOG]
+          [default: info]
+
+      --until <TIME>
+          Up to this time, exclusive: RFC 3339 with an offset. Default: now
+
+      --log-format <LOG_FORMAT>
+          Log line format on stdout (stderr for operator commands)
+
+          Possible values:
+          - text: Human-readable lines
+          - json: One JSON object per line
+          
+          [env: WALLE_LOG_FORMAT]
+          [default: text]
+
+      --range <P:FROM..TO>
+          Offsets `[FROM, TO)` of partition P, repeatable, one per partition. Without TO: the partition's end now
+
+      --table <SCHEMA.TABLE>
+          Only this table, as `schema.table`; repeatable. Default: every table the pipeline selects
+
+      --key <JSON>
+          Only changes with this key, of the one `--table`: a JSON object of every key column, such as '{"id": 42}'; repeatable. Visible in the process list and shell history: see `--keys-file`
+
+      --keys-file <PATH>
+          Read keys from this file, or from standard input with `-`: a JSON array of key objects, or one object per line. Adds to `--key`
+
+      --target <NAME>
+          Deliver to this replay target of the pipeline (`replay.targets`). Default: the pipeline's own sink
+
+      --rate <N>
+          Most changes per second. Default: no limit
+
+      --from-log-start
+          Where part of the selection was trimmed, replay what is left instead of refusing
+
+      --dry-run
+          Only show what would be replayed, or why not; creates and holds nothing
+
+      --json
+          Print JSON on standard output, in the shape of the API; messages go to standard error
+
+      --yes
+          Start without asking
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `walle replay list`
+
+Show replays, newest first
+
+```text
+Show replays, newest first
+
+Usage: walle replay list [OPTIONS]
+
+Options:
+      --pipeline <PIPELINE>
+          Only this pipeline's
+
+      --config <CONFIG>
+          Path to the YAML config file
+          
+          [env: WALLE_CONFIG]
+          [default: walle.yaml]
+
+      --state <STATE>...
+          Only replays in this state; repeatable
+          
+          [possible values: pending, running, completed, cancelled, failed]
+
+      --json
+          Print one JSON array, in the shape of `GET /api/v1/replays`
+
+      --log <LOG>
+          Log filter (tracing EnvFilter syntax)
+          
+          [env: WALLE_LOG]
+          [default: info]
+
+      --log-format <LOG_FORMAT>
+          Log line format on stdout (stderr for operator commands)
+
+          Possible values:
+          - text: Human-readable lines
+          - json: One JSON object per line
+          
+          [env: WALLE_LOG_FORMAT]
+          [default: text]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `walle replay status`
+
+Show one replay with its progress
+
+```text
+Show one replay with its progress
+
+Usage: walle replay status [OPTIONS] <ID>
+
+Arguments:
+  <ID>
+          The replay's id, `rp-<n>-<random>`
+
+Options:
+      --json
+          Print one JSON object, in the shape of `GET /api/v1/replays/{id}`
+
+      --config <CONFIG>
+          Path to the YAML config file
+          
+          [env: WALLE_CONFIG]
+          [default: walle.yaml]
+
+      --log <LOG>
+          Log filter (tracing EnvFilter syntax)
+          
+          [env: WALLE_LOG]
+          [default: info]
+
+      --log-format <LOG_FORMAT>
+          Log line format on stdout (stderr for operator commands)
+
+          Possible values:
+          - text: Human-readable lines
+          - json: One JSON object per line
+          
+          [env: WALLE_LOG_FORMAT]
+          [default: text]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `walle replay cancel`
+
+Stop a pending or running replay. Changes already delivered stay delivered
+
+```text
+Stop a pending or running replay. Changes already delivered stay delivered
+
+Usage: walle replay cancel [OPTIONS] <ID>
+
+Arguments:
+  <ID>
+          The replay's id, `rp-<n>-<random>`
+
+Options:
+      --yes
+          Do not ask for confirmation
+
+      --config <CONFIG>
+          Path to the YAML config file
+          
+          [env: WALLE_CONFIG]
+          [default: walle.yaml]
+
+      --log <LOG>
+          Log filter (tracing EnvFilter syntax)
+          
+          [env: WALLE_LOG]
+          [default: info]
+
+      --log-format <LOG_FORMAT>
+          Log line format on stdout (stderr for operator commands)
+
+          Possible values:
+          - text: Human-readable lines
+          - json: One JSON object per line
+          
+          [env: WALLE_LOG_FORMAT]
+          [default: text]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
 ## `walle dev`
 
 Try this config's transforms on the newest changes the log retains for a pipeline, or export those changes as JSON Lines for the Python SDK's tests; delivers nothing
@@ -1377,16 +1633,16 @@ Options:
 
 ## `walle describe`
 
-Show what the config would run: sources (each with its log namespace), pipelines and, with `--connect`, the published tables each pipeline selects. Passwords and sink configs are never printed
+Show what the config would run: sources (each with its log namespace), pipelines and, with `--connect`, the published tables each pipeline selects and its replays that have not ended. Passwords and sink configs are never printed
 
 ```text
-Show what the config would run: sources (each with its log namespace), pipelines and, with `--connect`, the published tables each pipeline selects. Passwords and sink configs are never printed
+Show what the config would run: sources (each with its log namespace), pipelines and, with `--connect`, the published tables each pipeline selects and its replays that have not ended. Passwords and sink configs are never printed
 
 Usage: walle describe [OPTIONS]
 
 Options:
       --connect
-          Also read each source's published tables and, from the system DB, its log namespace's physical partitions (read-only)
+          Also read each source's published tables and, from the system DB, its log namespace's physical partitions and the replays that have not ended (read-only)
 
       --config <CONFIG>
           Path to the YAML config file

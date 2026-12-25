@@ -142,7 +142,8 @@ impl From<Preview> for ReplayPreview {
 }
 
 /// The view of `replay`; its keys and the message of a failure at one change only when `data`.
-fn view(replay: Replay, progress: Progress, data: bool) -> ReplayView {
+/// `walle replay --json` prints it too.
+pub fn view(replay: Replay, progress: Progress, data: bool) -> ReplayView {
     let warning = replay.warning().map(str::to_owned);
     let (keys, key_count) = match replay.keys {
         Ok(keys) => {

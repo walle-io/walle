@@ -1,0 +1,849 @@
+use super::*;
+use walle_api::catalog::Catalog;
+use walle_core::Position;
+use walle_core::audit::{AuditFilter, AuditResult};
+use walle_core::log::{ConsumerGroup, ConsumerLease, LogNamespaces as _, WriterLease};
+use walle_core::replay::{ReplayCounters, ReplayFailure, ReplayId, ReplayStore as _};
+use walle_core::retention::LogRetention as _;
+use walle_core::schema::{Column, NewSchema, SchemaRegistry as _};
+use walle_testkit::{MemoryAudit, MemoryInstances, MemoryLog, MemoryReplays, MemorySchemaRegistry};
+
+const LONG_AGO: &str = "2000-01-01T00:00:00Z";
+/// Key values no output may hold.
+const SECRET: &str = "s3cretkey";
+
+fn yaml(keep: &str) -> String {
+    format!(
+        "
+system_db: postgres://u@h/db
+log: {{ partitions: 2, retention: {{ keep: {keep} }} }}
+sources:
+  - {{ id: main, kind: postgres, connection: 'postgres://u@h/app', publication: pub }}
+pipelines:
+  - id: orders
+    source: main
+    sink: {{ kind: webhook, config: {{ url: 'http://x' }} }}
+    replay: {{ targets: {{ side: {{ kind: stdout }} }} }}
+"
+    )
+}
+
+fn column(name: &str, type_name: &str, key_ordinal: Option<u16>, typmod: Option<i64>) -> Column {
+    Column {
+        name: name.into(),
+        type_name: type_name.into(),
+        nullable: false,
+        key_ordinal,
+        source: typmod.map_or_else(
+            || serde_json::json!({}),
+            |t| serde_json::json!({ "typmod": t }),
+        ),
+    }
+}
+
+/// `main` with `public.orders` (keyed by `id int8`) and `public.wide` (keyed by
+/// `id numeric(38,0)`); partition 0 holds offsets 0..4 in two batches, partition 1 0..2.
+struct Fixture {
+    catalog: Catalog,
+    log: Arc<MemoryLog>,
+    logs: BTreeMap<SourceId, Arc<dyn LogStore>>,
+    replays: MemoryReplays,
+    schemas: MemorySchemaRegistry,
+    instances: MemoryInstances,
+    audit: MemoryAudit,
+    resolves: Semaphore,
+}
+
+/// What a command wrote, and how it ended.
+struct Ran {
+    out: String,
+    err: String,
+    result: Result<(), ReplayCliError>,
+}
+
+impl Ran {
+    fn ok(self) -> (String, String) {
+        self.result.expect("the command succeeds");
+        (self.out, self.err)
+    }
+
+    fn error(&self) -> String {
+        self.result
+            .as_ref()
+            .expect_err("the command fails")
+            .to_string()
+    }
+
+    /// Everything the process would have shown of this command.
+    fn everything(&self) -> String {
+        let failed = self
+            .result
+            .as_ref()
+            .err()
+            .map(|e| format!("{e} {e:?}"))
+            .unwrap_or_default();
+        format!("{}{}{failed}", self.out, self.err)
+    }
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        Self::keeping("1h").await
+    }
+
+    async fn keeping(keep: &str) -> Self {
+        let config = Config::parse_with_env(&yaml(keep), |_| None).unwrap();
+        let log = Arc::new(MemoryLog::new(2));
+        let view = log.open(&"main".into()).await.unwrap();
+        let schemas = MemorySchemaRegistry::new();
+        for (table, key) in [
+            ("orders", column("id", "int8", Some(1), None)),
+            // numeric(38,0): `((38 << 16) | 0) + 4`.
+            (
+                "wide",
+                column("id", "numeric", Some(1), Some((38 << 16) + 4)),
+            ),
+        ] {
+            schemas
+                .register(NewSchema {
+                    source_id: SourceId::from("main"),
+                    namespace: "public".into(),
+                    table: table.into(),
+                    columns: vec![key, column("note", "text", None, None)],
+                    first_position: Position::postgres(1, 0),
+                })
+                .await
+                .unwrap();
+        }
+        let fixture = Self {
+            catalog: crate::describe::catalog(&config).unwrap(),
+            logs: BTreeMap::from([("main".into(), view)]),
+            replays: MemoryReplays::new(log.clone()),
+            schemas,
+            instances: MemoryInstances::new(),
+            audit: MemoryAudit::new(),
+            resolves: Semaphore::new(ops::MAX_CONCURRENT_RESOLVES),
+            log,
+        };
+        fixture.append(0, 1..3).await;
+        fixture.append(0, 3..5).await;
+        fixture.append(1, 5..7).await;
+        fixture
+    }
+
+    async fn append(&self, partition: u32, lsns: std::ops::Range<u64>) {
+        let lease = WriterLease {
+            writer: "reader:main".into(),
+            epoch: 1,
+        };
+        let batch = lsns.map(|n| walle_testkit::change("main", n, 1)).collect();
+        self.logs[&"main".into()]
+            .append(&lease, partition, batch)
+            .await
+            .unwrap();
+    }
+
+    /// Partition 0 loses its first batch.
+    async fn trim(&self) {
+        let group = ConsumerGroup("orders".into());
+        let lease = ConsumerLease {
+            member: "m".into(),
+            epoch: 1,
+        };
+        let view = &self.logs[&"main".into()];
+        view.join(&group, &lease, 0).await.unwrap();
+        view.commit(&group, &lease, 0, Offset(2)).await.unwrap();
+        let namespaces = self.log.namespaces().await.unwrap();
+        let main = namespaces.iter().find(|n| n.id == "main").unwrap();
+        self.log
+            .trim(main.base, Duration::ZERO, 10, None)
+            .await
+            .unwrap();
+    }
+
+    fn env(&self) -> Env<'_> {
+        Env {
+            deps: Deps {
+                catalog: &self.catalog,
+                logs: &self.logs,
+                replays: &self.replays,
+                schemas: &self.schemas,
+                instances: &self.instances,
+                retention: self.log.as_ref(),
+                resolves: &self.resolves,
+            },
+            audit: &self.audit,
+            actor: "alice",
+            config: Path::new("walle.yaml"),
+        }
+    }
+
+    /// Run with `answer` on standard input, which is a terminal when `interactive`.
+    async fn run_with(&self, action: ReplayAction, answer: &str, interactive: bool) -> Ran {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut input = answer.as_bytes();
+        let io = Io {
+            input: &mut input,
+            interactive,
+            out: &mut out,
+            err: &mut err,
+        };
+        let result = run_replay(self.env(), action, io).await;
+        Ran {
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+            result,
+        }
+    }
+
+    async fn run(&self, action: ReplayAction) -> Ran {
+        self.run_with(action, "", false).await
+    }
+
+    async fn stored(&self) -> Vec<Replay> {
+        self.replays.list(None, &[]).await.unwrap()
+    }
+
+    /// Starts a replay of everything and gives its id.
+    async fn started(&self) -> String {
+        self.run(start(yes())).await.ok();
+        self.stored().await.last().unwrap().id.0.clone()
+    }
+
+    async fn audited(&self) -> Vec<(String, AuditResult)> {
+        let filter = AuditFilter {
+            after: None,
+            limit: 100,
+            actor: None,
+            action: None,
+        };
+        let mut rows = self.audit.list(filter).await.unwrap();
+        rows.reverse();
+        rows.into_iter().map(|r| (r.action, r.result)).collect()
+    }
+}
+
+fn args() -> StartArgs {
+    StartArgs {
+        pipeline: "orders".into(),
+        since: Some(LONG_AGO.into()),
+        ..StartArgs::default()
+    }
+}
+
+fn yes() -> StartArgs {
+    StartArgs {
+        yes: true,
+        ..args()
+    }
+}
+
+fn start(args: StartArgs) -> ReplayAction {
+    ReplayAction::Start(args)
+}
+
+fn dry(args: StartArgs) -> ReplayAction {
+    start(StartArgs {
+        dry_run: true,
+        ..args
+    })
+}
+
+fn status(id: &str, json: bool) -> ReplayAction {
+    ReplayAction::Status {
+        id: id.into(),
+        json,
+    }
+}
+
+fn list(state: Vec<StateArg>, json: bool) -> ReplayAction {
+    ReplayAction::List {
+        pipeline: None,
+        state,
+        json,
+    }
+}
+
+fn cancel(id: &str, yes: bool) -> ReplayAction {
+    ReplayAction::Cancel { id: id.into(), yes }
+}
+
+fn json(text: &str) -> Json {
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"))
+}
+
+fn fields(value: &Json) -> Vec<&str> {
+    let mut fields: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    fields
+}
+
+#[tokio::test]
+async fn a_dry_run_prints_ranges_bound_and_destination_and_stores_nothing() {
+    let fixture = Fixture::new().await;
+    let (out, err) = fixture.run(dry(args())).await.ok();
+    assert_eq!(
+        out,
+        "pipeline: orders\n\
+         destination: the pipeline's own sink (webhook, at_least_once)\n\
+         selection: appended since 2000-01-01T00:00:00Z until now\n\
+         tables: every table\n\
+         keys: every key\n\
+         partition 0: offsets 0..4 (4 entries)\n\
+         partition 1: offsets 0..2 (2 entries)\n\
+         up to 6 entries, before the table, key and pipeline filters\n\
+         An open end is taken again when the replay starts.\n\
+         Replayed changes go out beside live ones: walle does not pause live delivery or order \
+         the two.\n"
+    );
+    assert_eq!(err, "");
+    assert!(fixture.stored().await.is_empty());
+    assert_eq!(
+        fixture.audited().await,
+        [("replay.start".to_owned(), AuditResult::Ok)]
+    );
+}
+
+#[tokio::test]
+async fn a_dry_run_names_the_target_and_ranges() {
+    let fixture = Fixture::new().await;
+    let request = StartArgs {
+        since: None,
+        range: vec![parse_range("0:1..3").unwrap()],
+        target: Some("side".into()),
+        rate: Some(5),
+        ..args()
+    };
+    let (out, _) = fixture.run(dry(request)).await.ok();
+    assert!(
+        out.contains("destination: replay target side (stdout, "),
+        "{out}"
+    );
+    assert!(out.contains("selection: offset ranges\n"), "{out}");
+    assert!(out.contains("rate: 5 changes per second\n"), "{out}");
+    assert!(
+        out.contains("partition 0: offsets 1..3 (2 entries)\n"),
+        "{out}"
+    );
+    assert!(!out.contains("An open end"), "{out}");
+}
+
+#[tokio::test]
+async fn a_dry_run_as_json_is_the_apis_preview_alone_on_stdout() {
+    let fixture = Fixture::new().await;
+    let request = StartArgs {
+        json: true,
+        ..args()
+    };
+    let (out, err) = fixture.run(dry(request)).await.ok();
+    assert_eq!(
+        json(&out),
+        serde_json::json!({
+            "ranges": [
+                { "partition": 0, "from": 0, "to": 4 },
+                { "partition": 1, "from": 0, "to": 2 },
+            ],
+            "max_entries": 6,
+        })
+    );
+    assert!(err.contains("go out beside live ones"), "{err}");
+}
+
+#[tokio::test]
+async fn start_asks_on_a_terminal() {
+    let fixture = Fixture::new().await;
+    for answer in ["", "n\n", "nope\n"] {
+        let ran = fixture.run_with(start(args()), answer, true).await;
+        assert!(ran.out.contains("Start this replay? [y/N] "), "{}", ran.out);
+        assert!(
+            matches!(ran.result, Err(ReplayCliError::Aborted)),
+            "{answer:?}"
+        );
+        assert!(fixture.stored().await.is_empty());
+    }
+    let (out, _) = fixture.run_with(start(args()), "y\n", true).await.ok();
+    let stored = fixture.stored().await;
+    assert_eq!(stored.len(), 1);
+    assert!(out.contains("up to 6 entries"), "{out}");
+    assert!(
+        out.ends_with(&format!("{}\torders\tpending\n", stored[0].id)),
+        "{out}"
+    );
+    assert_eq!(stored[0].created_by.as_deref(), Some("alice"));
+}
+
+#[tokio::test]
+async fn start_without_a_terminal_needs_yes() {
+    let fixture = Fixture::new().await;
+    // What stands on a standard input that is no terminal is not an answer.
+    let ran = fixture.run_with(start(args()), "y\n", false).await;
+    assert_eq!(
+        ran.error(),
+        "not confirmed: pass --yes to start a replay without a terminal"
+    );
+    assert!(ran.out.contains("up to 6 entries"), "{}", ran.out);
+    assert!(!ran.out.contains("[y/N]"), "{}", ran.out);
+    assert!(fixture.stored().await.is_empty());
+
+    fixture.run(start(yes())).await.ok();
+    assert_eq!(fixture.stored().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_start_as_json_is_the_apis_replay_alone_on_stdout() {
+    let fixture = Fixture::new().await;
+    let request = StartArgs {
+        json: true,
+        ..args()
+    };
+    let (out, err) = fixture.run_with(start(request), "y\n", true).await.ok();
+    assert!(err.contains("Start this replay? [y/N] "), "{err}");
+    assert!(err.contains("up to 6 entries"), "{err}");
+    let view = json(&out);
+    assert_eq!(
+        fields(&view),
+        [
+            "created_at",
+            "created_by",
+            "delivered",
+            "delivery",
+            "entries_left",
+            "epoch",
+            "error",
+            "filtered",
+            "finished_at",
+            "held_bytes",
+            "held_entries",
+            "id",
+            "key_count",
+            "pipeline",
+            "ranges",
+            "rate",
+            "selection",
+            "skipped",
+            "source",
+            "state",
+            "tables",
+            "target",
+            "updated_at",
+            "warning",
+        ]
+    );
+    assert_eq!(view["state"], "pending");
+    assert_eq!(view["entries_left"], 6);
+
+    let id = view["id"].as_str().unwrap();
+    let (out, _) = fixture.run(status(id, true)).await.ok();
+    assert_eq!(fields(&json(&out)), fields(&view));
+    let (out, _) = fixture.run(list(Vec::new(), true)).await.ok();
+    assert_eq!(fields(&json(&out)[0]), fields(&view));
+}
+
+#[tokio::test]
+async fn trimmed_offsets_name_each_partition_and_the_hint() {
+    let fixture = Fixture::new().await;
+    fixture.trim().await;
+    let request = StartArgs {
+        since: None,
+        range: vec![parse_range("0:1..").unwrap()],
+        ..yes()
+    };
+    let ran = fixture.run(start(request.clone())).await;
+    assert_eq!(
+        ran.error(),
+        "replay_range_trimmed: entries of the selection were trimmed\n  \
+         partition 0: asked for offset 1; the log starts at 2\n\
+         pass --from-log-start to replay what is left"
+    );
+    assert!(fixture.stored().await.is_empty());
+
+    let from_log_start = StartArgs {
+        from_log_start: true,
+        ..request
+    };
+    let (out, _) = fixture.run(start(from_log_start)).await.ok();
+    assert!(out.contains("partition 0: offsets 2..4"), "{out}");
+}
+
+#[tokio::test]
+async fn a_trimmed_time_range_says_what_keep_zero_means() {
+    let fixture = Fixture::keeping("0s").await;
+    fixture.trim().await;
+    let error = fixture.run(dry(args())).await.error();
+    assert!(
+        error.contains("partition 0: asked for what was appended since 2000-01-01T00:00:00Z; the log starts at 2 (oldest retained entry appended at "),
+        "{error}"
+    );
+    assert!(
+        error.contains("pass --from-log-start to replay what is left\n"),
+        "{error}"
+    );
+    assert!(error.ends_with(ops::KEEP_IS_ZERO), "{error}");
+}
+
+#[tokio::test]
+async fn keys_are_kept_exactly_as_typed() {
+    let fixture = Fixture::new().await;
+    for (table, typed, kept) in [
+        (
+            "public.orders",
+            r#"{"id": 9223372036854775807}"#,
+            "9223372036854775807",
+        ),
+        (
+            "public.orders",
+            r#"{"id": "9007199254740993"}"#,
+            "9007199254740993",
+        ),
+        (
+            "public.wide",
+            r#"{"id": 123456789012345678901234567890}"#,
+            "123456789012345678901234567890",
+        ),
+    ] {
+        let request = StartArgs {
+            table: vec![table.into()],
+            key: vec![typed.into()],
+            ..yes()
+        };
+        let ran = fixture.run(start(request)).await;
+        ran.result.unwrap();
+        let stored = fixture.stored().await;
+        let keys = stored.last().unwrap().keys.as_ref().unwrap();
+        let value = &keys[0]["id"];
+        assert_eq!(value.to_string().trim_matches('"'), kept, "{table}");
+    }
+}
+
+#[tokio::test]
+async fn no_output_holds_a_key() {
+    let fixture = Fixture::new().await;
+    let keyed = |key: &str| StartArgs {
+        table: vec!["public.orders".into()],
+        key: vec![key.into()],
+        ..yes()
+    };
+    let secret_number = "424242424242";
+    let ran = fixture
+        .run(start(keyed(&format!(r#"{{"id": {secret_number}}}"#))))
+        .await;
+    assert!(ran.result.is_ok());
+    assert!(ran.out.contains("keys: 1 (not shown)"), "{}", ran.out);
+    assert!(
+        !ran.everything().contains(secret_number),
+        "{}",
+        ran.everything()
+    );
+    let id = fixture.stored().await[0].id.0.clone();
+    for action in [
+        status(&id, false),
+        status(&id, true),
+        list(Vec::new(), false),
+        list(Vec::new(), true),
+        cancel(&id, true),
+    ] {
+        let ran = fixture.run(action).await;
+        assert!(ran.result.is_ok());
+        assert!(
+            !ran.everything().contains(secret_number),
+            "{}",
+            ran.everything()
+        );
+    }
+
+    // Keys that are refused, at each place that reads or checks them.
+    for bad in [
+        SECRET.to_owned(),
+        format!("\"{SECRET}\""),
+        format!("{{\"id\": {SECRET}}}"),
+        format!("{{\"id\": \"{SECRET}\"}}"),
+        format!("{{\"{SECRET}\": 1}}"),
+        format!("[\"{SECRET}\"]"),
+    ] {
+        let ran = fixture.run(start(keyed(&bad))).await;
+        let error = ran.error();
+        assert!(error.starts_with("--key: "), "{bad}: {error}");
+        assert!(!ran.everything().contains(SECRET), "{}", ran.everything());
+    }
+    let stray = StartArgs {
+        extra: vec![format!("{SECRET}}}")],
+        ..keyed("{\"id\":")
+    };
+    let ran = fixture.run(start(stray.clone())).await;
+    assert!(ran.error().contains("--key"), "{}", ran.error());
+    assert!(!ran.everything().contains(SECRET), "{}", ran.everything());
+    assert!(!format!("{stray:?}").contains(SECRET));
+    assert!(!format!("{:?}", keyed(SECRET)).contains(SECRET));
+    assert_eq!(fixture.stored().await.len(), 1);
+}
+
+#[tokio::test]
+async fn keys_come_from_a_file_or_standard_input() {
+    let fixture = Fixture::new().await;
+    let file = std::env::temp_dir().join(format!("walle-replay-keys-{}", uuid::Uuid::now_v7()));
+    let from = |path: &Path| StartArgs {
+        table: vec!["public.orders".into()],
+        keys_file: Some(path.to_owned()),
+        ..yes()
+    };
+    for (text, count) in [
+        ("[{\"id\": 1}, {\"id\": 2}]\n", 2),
+        ("{\"id\": 1}\n{\"id\": 2}\n{\"id\": 3}\n", 3),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        fixture.run(start(from(&file))).await.ok();
+        let stored = fixture.stored().await;
+        assert_eq!(stored.last().unwrap().keys.as_ref().unwrap().len(), count);
+        fixture
+            .run_with(start(from(Path::new("-"))), text, false)
+            .await
+            .ok();
+        let stored = fixture.stored().await;
+        assert_eq!(stored.last().unwrap().keys.as_ref().unwrap().len(), count);
+    }
+    let before = fixture.stored().await.len();
+    // Nothing in the file must not select every key.
+    for (text, expected) in [
+        ("", "--keys-file: there is no key in it"),
+        ("[]\n", "--keys-file: there is no key in it"),
+        (
+            "{\"id\": 1}\n{\"id\": s3cretkey}\n",
+            "--keys-file: not JSON at line 2",
+        ),
+        (
+            "[{\"id\": 1}, \"s3cretkey\"]",
+            "--keys-file: key 2 is not a JSON object",
+        ),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let ran = fixture.run(start(from(&file))).await;
+        assert_eq!(ran.error(), expected);
+        assert!(!ran.everything().contains(SECRET), "{}", ran.everything());
+    }
+    std::fs::remove_file(&file).unwrap();
+    let error = fixture.run(start(from(&file))).await.error();
+    assert!(error.starts_with("--keys-file: cannot read "), "{error}");
+    assert_eq!(fixture.stored().await.len(), before);
+}
+
+#[tokio::test]
+async fn refusals_name_their_flag() {
+    let fixture = Fixture::new().await;
+    let with = |change: &dyn Fn(&mut StartArgs)| {
+        let mut args = yes();
+        change(&mut args);
+        args
+    };
+    let cases = [
+        (with(&|a| a.since = Some("yesterday".into())), "--since: "),
+        (
+            with(&|a| a.until = Some("2000-01-01T00:00:00".into())),
+            "--until: ",
+        ),
+        (
+            with(&|a| a.until = Some("1999-01-01T00:00:00Z".into())),
+            "--until: ",
+        ),
+        (with(&|a| a.rate = Some(0)), "--rate "),
+        (
+            with(&|a| a.table = vec!["public.ghost".into()]),
+            "--table: ",
+        ),
+        (with(&|a| a.table = vec!["orders".into()]), "--table: "),
+        (with(&|a| a.key = vec!["{\"id\": 1}".into()]), "--key: "),
+        (
+            with(&|a| {
+                a.since = None;
+                a.range = vec![parse_range("0:3..1").unwrap()];
+            }),
+            "--range: ",
+        ),
+        (
+            with(&|a| a.target = Some("ghost".into())),
+            "--target: pipeline orders has no replay target \"ghost\"",
+        ),
+        (
+            with(&|a| a.pipeline = "ghost".into()),
+            "--pipeline: pipeline \"ghost\" is not in the config walle.yaml",
+        ),
+    ];
+    for (args, start_of) in cases {
+        let error = fixture.run(start(args)).await.error();
+        assert!(error.starts_with(start_of), "{start_of}: {error}");
+    }
+    assert!(fixture.stored().await.is_empty());
+    let ran = fixture
+        .run(ReplayAction::List {
+            pipeline: Some("ghost".into()),
+            state: Vec::new(),
+            json: false,
+        })
+        .await;
+    assert!(ran.error().contains("not in the config"), "{}", ran.error());
+    assert_eq!(
+        fixture.run(status("rp-9-0", false)).await.error(),
+        "replay \"rp-9-0\" not found"
+    );
+    assert_eq!(
+        fixture.run(cancel("rp-9-0", true)).await.error(),
+        "replay \"rp-9-0\" not found"
+    );
+}
+
+#[tokio::test]
+async fn a_start_whose_outcome_is_unknown_says_to_check_the_list() {
+    let fixture = Fixture::new().await;
+    fixture.replays.test_lose_create_answers();
+    let error = fixture.run(start(yes())).await.error();
+    assert!(
+        error.contains("check `walle replay list` before trying again"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn list_is_newest_first_and_filters_after_reading_again() {
+    let fixture = Fixture::new().await;
+    let first = fixture.started().await;
+    let second = fixture.started().await;
+    let (out, _) = fixture.run(list(Vec::new(), false)).await.ok();
+    assert_eq!(
+        out,
+        format!("{second}\torders\tpending\t-\t0\t6\n{first}\torders\tpending\t-\t0\t6\n")
+    );
+    fixture.run(cancel(&first, true)).await.ok();
+    let (out, _) = fixture
+        .run(list(vec![StateArg::Cancelled], false))
+        .await
+        .ok();
+    assert!(out.starts_with(&first) && out.lines().count() == 1, "{out}");
+    // One that ends between the list and its progress is not shown as open.
+    fixture.replays.test_cancel_after_next_read();
+    let (out, _) = fixture.run(list(vec![StateArg::Pending], false)).await.ok();
+    assert_eq!(out, "");
+}
+
+#[tokio::test]
+async fn status_shows_what_the_apis_detail_shows() {
+    let fixture = Fixture::new().await;
+    let request = StartArgs {
+        table: vec!["public.orders".into()],
+        key: vec!["{\"id\": 1}".into()],
+        ..yes()
+    };
+    fixture.run(start(request)).await.ok();
+    let id = fixture.stored().await[0].id.clone();
+    fixture.replays.claim_running(&id, 1, 1).await.unwrap();
+    fixture
+        .replays
+        .progress(&id, 1, ReplayCounters::default())
+        .await
+        .unwrap();
+    fixture
+        .replays
+        .finish(&id, 1, ReplayState::Completed, None)
+        .await
+        .unwrap();
+    let warning = fixture.stored().await[0].warning().unwrap();
+    let (out, _) = fixture.run(status(&id.0, false)).await.ok();
+    for expected in [
+        format!("id: {id}\n"),
+        "pipeline: orders\n".into(),
+        "source: main\n".into(),
+        "target: the pipeline's own sink\n".into(),
+        "delivery: at_least_once\n".into(),
+        "state: completed\n".into(),
+        "tables: public.orders\n".into(),
+        "keys: 1 (not shown)\n".into(),
+        "rate: no limit\n".into(),
+        "delivered: 0\n".into(),
+        "filtered: 0\n".into(),
+        "skipped: 0\n".into(),
+        "held entries: 0\n".into(),
+        "partition 0: offsets 0..4, cursor 0\n".into(),
+        format!("warning: {warning}\n"),
+        "epoch: 1\n".into(),
+        "created by: alice\n".into(),
+        "finished: ".into(),
+    ] {
+        assert!(out.contains(&expected), "missing {expected:?} in\n{out}");
+    }
+    let (out, _) = fixture.run(status(&id.0, true)).await.ok();
+    assert_eq!(json(&out)["warning"], warning);
+    assert_eq!(json(&out)["key_count"], 1);
+    let (out, _) = fixture.run(list(Vec::new(), false)).await.ok();
+    assert!(out.contains(&format!("\twarning: {warning}\n")), "{out}");
+}
+
+#[tokio::test]
+async fn status_shows_why_a_replay_failed() {
+    let fixture = Fixture::new().await;
+    let id = ReplayId(fixture.started().await);
+    let failure = ReplayFailure::Rejected {
+        partition: 1,
+        offset: Offset(1),
+        reason: "message too large".into(),
+    };
+    fixture.replays.fail(&id, failure).await.unwrap();
+    let (out, _) = fixture.run(status(&id.0, false)).await.ok();
+    assert!(
+        out.contains("error: message too large (partition 1, offset 1)\n"),
+        "{out}"
+    );
+    let (out, _) = fixture.run(status(&id.0, true)).await.ok();
+    assert_eq!(json(&out)["error"]["message"], "message too large");
+}
+
+#[tokio::test]
+async fn cancel_asks_first_and_tells_the_outcomes_apart() {
+    let fixture = Fixture::new().await;
+    let id = fixture.started().await;
+    let ran = fixture.run_with(cancel(&id, false), "n\n", true).await;
+    assert!(
+        ran.out.contains("Cancel this replay? [y/N] "),
+        "{}",
+        ran.out
+    );
+    assert!(matches!(ran.result, Err(ReplayCliError::Aborted)));
+    assert_eq!(
+        fixture.run(cancel(&id, false)).await.error(),
+        "not confirmed: pass --yes to cancel a replay without a terminal"
+    );
+    assert_eq!(fixture.stored().await[0].state, ReplayState::Pending);
+
+    let (out, _) = fixture.run_with(cancel(&id, false), "y\n", true).await.ok();
+    assert!(
+        out.ends_with(&format!("{id}\tcancelled now, 0 delivered\n")),
+        "{out}"
+    );
+    assert_eq!(fixture.stored().await[0].state, ReplayState::Cancelled);
+
+    // Cancelled already: nothing to ask, nothing to record, and no error.
+    let before = fixture.audited().await.len();
+    let (out, _) = fixture.run(cancel(&id, false)).await.ok();
+    assert_eq!(out, format!("{id}\talready cancelled\n"));
+    assert_eq!(fixture.audited().await.len(), before);
+
+    let ended = fixture.started().await;
+    fixture
+        .replays
+        .fail(
+            &ReplayId(ended.clone()),
+            ReplayFailure::Fatal("boom".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.run(cancel(&ended, false)).await.error(),
+        "replay already failed: nothing to cancel"
+    );
+    assert_eq!(
+        fixture.audited().await.last().unwrap(),
+        &("replay.cancel".to_owned(), AuditResult::Error)
+    );
+}

@@ -12,7 +12,7 @@ use walle::{
     config::{Config, LogMasker},
     describe, dev_cmd, dlq, health, log_cmd,
     masking::MaskingMakeWriter,
-    migrate, run, schemas, shutdown as stop, token, types_cmd,
+    migrate, replay_cmd, run, schemas, shutdown as stop, token, types_cmd,
 };
 use walle_core::health::Readiness;
 use walle_telemetry::Telemetry;
@@ -93,6 +93,7 @@ async fn try_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             Command::Dlq(_)
                 | Command::Log(_)
                 | Command::Backfill(_)
+                | Command::Replay(_)
                 | Command::Dev(_)
                 | Command::Schemas(_)
                 | Command::Types(_)
@@ -182,6 +183,23 @@ async fn try_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         if let Err(e) = backfill::connect_and_run_backfill(&config, args.action, &mut out).await {
             let e = config.interpolated.mask(e.to_string());
             tracing::error!(error = %e, "backfill command failed");
+            return Err(e.into());
+        }
+        return Ok(());
+    }
+    if let Some(Command::Replay(args)) = cli.command {
+        // Unlocked, both: logs reach stderr from other threads too.
+        let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+        let run = replay_cmd::connect_and_run_replay(
+            &config,
+            &cli.config,
+            args.action,
+            &mut out,
+            &mut err,
+        );
+        if let Err(e) = run.await {
+            let e = config.interpolated.mask(e.to_string());
+            tracing::error!(error = %e, "replay command failed");
             return Err(e.into());
         }
         return Ok(());

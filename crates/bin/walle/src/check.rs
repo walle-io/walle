@@ -118,6 +118,7 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
              until `walle log forget-group <id>` is run",
         ));
     }
+    findings.extend(replay_config_findings(config));
     // Decision N8: a source no pipeline reads has a namespace nothing consumes.
     for source in &config.sources {
         if config.pipelines.iter().any(|p| p.source == source.id) {
@@ -183,6 +184,56 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
                 scrub_leaves(e.to_string(), &leaves),
             ),
         });
+    }
+    findings
+}
+
+/// What the config alone says of replays: a `log.replay.max_backlog` limit above its
+/// `log.backlog` one, and replay targets while nothing is retained.
+fn replay_config_findings(config: &Config) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let backlog = &config.log.backlog;
+    let replay = &config.log.replay.max_backlog;
+    // An unset `max_bytes` is no limit, above any set one. `max_messages` is unset by default,
+    // with `max_bytes` bounding a replay all the same, so only a set one is compared.
+    let above = [
+        (
+            "max_bytes",
+            backlog
+                .max_bytes
+                .is_some_and(|b| replay.max_bytes.is_none_or(|r| r > b)),
+        ),
+        (
+            "max_messages",
+            backlog
+                .max_messages
+                .is_some_and(|b| replay.max_messages.is_some_and(|r| r > b)),
+        ),
+    ];
+    for (field, _) in above.iter().filter(|(_, above)| *above) {
+        findings.push(Finding::new(
+            "log",
+            "replay_max_backlog",
+            Severity::Warn,
+            format!(
+                "log.replay.max_backlog.{field} is above log.backlog.{field}: a replay may hold \
+                 more of the log than a pipeline may fall behind"
+            ),
+        ));
+    }
+    if config.log.retention.keep.is_zero() {
+        for pipeline in &config.pipelines {
+            if pipeline.replay_targets().next().is_none() {
+                continue;
+            }
+            findings.push(Finding::new(
+                &format!("pipeline {}", pipeline.id),
+                "replay",
+                Severity::Warn,
+                "it has replay targets, but log.retention.keep is 0: delivered entries are \
+                 deleted at once, so there would be nothing to replay",
+            ));
+        }
     }
     findings
 }
@@ -1090,6 +1141,68 @@ pipelines:
         assert!(out.contains("fail  pipeline p1: sink:"), "{out}");
         assert!(!out.contains("s3cr3tTok"), "{out}");
         assert!(!out.contains("abcd1234"), "{out}");
+    }
+
+    /// A replay may hold more than `log.backlog` lets a pipeline fall behind: a warning, per
+    /// limit.
+    #[tokio::test]
+    async fn check_warns_on_a_replay_limit_above_the_backlog() {
+        for (backlog, replay, warned) in [
+            (
+                "{ max_bytes: 1GiB }",
+                "{ max_bytes: 2GiB }",
+                Some("max_bytes"),
+            ),
+            (
+                "{ max_bytes: 1GiB }",
+                "{ max_bytes: null }",
+                Some("max_bytes"),
+            ),
+            (
+                "{ max_messages: 10 }",
+                "{ max_messages: 11 }",
+                Some("max_messages"),
+            ),
+            ("{ max_bytes: 1GiB }", "{ max_bytes: 1GiB }", None),
+            ("{ max_bytes: null }", "{ max_bytes: 2GiB }", None),
+            ("{ max_messages: 10 }", "{ max_messages: null }", None),
+        ] {
+            let yaml = MINIMAL.replace(
+                "sources:",
+                &format!(
+                    "log: {{ backlog: {backlog}, replay: {{ max_backlog: {replay} }} }}\nsources:"
+                ),
+            );
+            let (ok, out) = check_yaml(&yaml, false, false).await;
+            assert!(ok, "{out}");
+            let found = out
+                .lines()
+                .find(|l| l.starts_with("warn  log: replay_max_backlog: "));
+            match warned {
+                None => assert_eq!(found, None, "{backlog} {replay}: {out}"),
+                Some(field) => assert!(
+                    found.is_some_and(|l| l.contains(field) && l.contains("log.backlog")),
+                    "{backlog} {replay}: {out}"
+                ),
+            }
+        }
+    }
+
+    /// With `log.retention.keep: 0` a replay target has nothing to replay: a hint, not a
+    /// failure.
+    #[tokio::test]
+    async fn check_hints_at_replay_targets_with_nothing_kept() {
+        let targets = "sink: { kind: stdout }, replay: { targets: { side: { kind: stdout } } }";
+        let with_targets = MINIMAL.replace("sink: { kind: stdout }", targets);
+        let hint = "warn  pipeline p1: replay: it has replay targets, but log.retention.keep is 0";
+        let (ok, out) = check_yaml(&with_targets, false, false).await;
+        assert!(ok, "{out}");
+        assert!(out.contains(hint), "{out}");
+        let kept = with_targets.replace("sources:", "log: { retention: { keep: 1h } }\nsources:");
+        let (_, out) = check_yaml(&kept, false, false).await;
+        assert!(!out.contains(hint), "{out}");
+        let (_, out) = check_yaml(MINIMAL, false, false).await;
+        assert!(!out.contains(hint), "{out}");
     }
 
     /// A replay target is checked like a pipeline's sink, under its own name.

@@ -90,7 +90,7 @@ pub fn log_settings(config: &Config) -> LogSettings {
 }
 
 /// The OS user running the command, as the audit record's actor.
-fn actor() -> String {
+pub(crate) fn actor() -> String {
     ["USER", "LOGNAME", "USERNAME"]
         .iter()
         .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))

@@ -131,18 +131,19 @@ pub enum OpError {
     Unavailable(&'static str),
 }
 
+/// What a trimmed selection means under `log.retention.keep: 0`, as [`OpError::Trimmed`] ends.
+pub const KEEP_IS_ZERO: &str = "log.retention.keep is 0, so delivered entries are deleted at once: it \
+     must be set before the changes to replay are delivered";
+
 /// `error` with `hint` in place of the core's, and what `keep: 0` means for the operator.
 fn trimmed_text(error: &ReplayError, keep_is_zero: bool, hint: &str) -> String {
     let text = error.to_string();
     let text = text.strip_suffix(FROM_LOG_START_HINT).unwrap_or(&text);
-    let keep = match keep_is_zero {
-        true => {
-            "; log.retention.keep is 0, so delivered entries are deleted at once: it must be set \
-             before the changes to replay are delivered"
-        }
-        false => "",
-    };
-    format!("{text}{hint}{keep}")
+    let mut text = format!("{text}{hint}");
+    if keep_is_zero {
+        text = format!("{text}; {KEEP_IS_ZERO}");
+    }
+    text
 }
 
 impl OpError {
@@ -205,8 +206,9 @@ fn unavailable(what: &'static str, error: &dyn fmt::Display) -> OpError {
 
 const STORE: &str = "replay store unavailable";
 const LOG: &str = "log unavailable";
-/// A failed create: the store may have committed it and lost the answer.
-const START_UNKNOWN: &str = "replay store unavailable: the replay may have been created, so \
+/// A failed create: the store may have committed it and lost the answer, so the outcome of the
+/// start is unknown.
+pub const START_UNKNOWN: &str = "replay store unavailable: the replay may have been created, so \
      check the list of replays before trying again";
 
 fn refused(deps: Deps<'_>, error: ReplayError) -> OpError {

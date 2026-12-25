@@ -9,6 +9,7 @@ use crate::dev_cmd::DevArgs;
 use crate::dlq::DlqArgs;
 use crate::health::HealthArgs;
 use crate::log_cmd::LogArgs;
+use crate::replay_cmd::ReplayArgs;
 use crate::schemas::SchemasArgs;
 use crate::token::TokenArgs;
 use crate::types_cmd::TypesArgs;
@@ -108,6 +109,9 @@ pub enum Command {
     Types(TypesArgs),
     /// Copy tables of a source to its pipelines, and watch or cancel those copies.
     Backfill(BackfillArgs),
+    /// Re-deliver a stored range of the log to a pipeline's sink, or to one of its replay
+    /// targets, and watch or cancel those replays.
+    Replay(ReplayArgs),
     /// Try this config's transforms on the newest changes the log retains for a pipeline, or
     /// export those changes as JSON Lines for the Python SDK's tests; delivers nothing.
     Dev(DevArgs),
@@ -144,11 +148,11 @@ pub enum Command {
         json: bool,
     },
     /// Show what the config would run: sources (each with its log namespace), pipelines and, with
-    /// `--connect`, the published tables each pipeline selects. Passwords and sink configs are
-    /// never printed.
+    /// `--connect`, the published tables each pipeline selects and its replays that have not
+    /// ended. Passwords and sink configs are never printed.
     Describe {
         /// Also read each source's published tables and, from the system DB, its log namespace's
-        /// physical partitions (read-only).
+        /// physical partitions and the replays that have not ended (read-only).
         #[arg(long)]
         connect: bool,
         /// Print the description as JSON.
@@ -412,6 +416,218 @@ mod tests {
             BackfillAction::Cancel { id: "bf-1".into() }
         );
         assert!(backfill(&["cancel"]).is_err());
+    }
+
+    fn replay(args: &[&str]) -> Result<crate::replay_cmd::ReplayAction, clap::Error> {
+        let cli = Cli::try_parse_from(["walle", "replay"].iter().chain(args))?;
+        let Some(Command::Replay(args)) = cli.command else {
+            panic!("not a replay command");
+        };
+        Ok(args.action)
+    }
+
+    #[test]
+    fn replay_start_parses() {
+        use crate::replay_cmd::{ReplayAction, StartArgs};
+        use walle_core::log::Offset;
+        use walle_core::replay::RequestedRange;
+        let action = replay(&[
+            "start",
+            "--pipeline",
+            "p",
+            "--since",
+            "2026-01-02T00:00:00Z",
+            "--until",
+            "2026-01-03T00:00:00+02:00",
+            "--table",
+            "public.a",
+            "--key",
+            "{\"id\": 1}",
+            "--key",
+            "{\"id\": 2}",
+            "--target",
+            "w",
+            "--rate",
+            "10",
+            "--from-log-start",
+            "--dry-run",
+            "--json",
+            "--yes",
+            "--keys-file",
+            "-",
+        ])
+        .unwrap();
+        assert_eq!(
+            action,
+            ReplayAction::Start(StartArgs {
+                pipeline: "p".into(),
+                since: Some("2026-01-02T00:00:00Z".into()),
+                until: Some("2026-01-03T00:00:00+02:00".into()),
+                range: Vec::new(),
+                table: vec!["public.a".into()],
+                key: vec!["{\"id\": 1}".into(), "{\"id\": 2}".into()],
+                keys_file: Some("-".into()),
+                target: Some("w".into()),
+                rate: Some(10),
+                from_log_start: true,
+                dry_run: true,
+                json: true,
+                yes: true,
+                extra: Vec::new(),
+            })
+        );
+        let ReplayAction::Start(args) = replay(&[
+            "start",
+            "--pipeline",
+            "p",
+            "--range",
+            "0:1..5",
+            "--range",
+            "3:7..",
+        ])
+        .unwrap() else {
+            panic!("not start");
+        };
+        let range = |partition, from, to: Option<u64>| RequestedRange {
+            partition,
+            from: Offset(from),
+            to: to.map(Offset),
+        };
+        assert_eq!(args.range, [range(0, 1, Some(5)), range(3, 7, None)]);
+    }
+
+    #[test]
+    fn replay_start_refuses_bad_arguments_naming_the_flag() {
+        let since = "2026-01-02T00:00:00Z";
+        for (args, flag) in [
+            (vec!["start", "--since", since], "--pipeline"),
+            (vec!["start", "--pipeline", "p"], "--since"),
+            (
+                vec![
+                    "start",
+                    "--pipeline",
+                    "p",
+                    "--since",
+                    since,
+                    "--range",
+                    "0:1..",
+                ],
+                "--range",
+            ),
+            (
+                vec!["start", "--pipeline", "p", "--until", since],
+                "--since",
+            ),
+            (
+                vec![
+                    "start",
+                    "--pipeline",
+                    "p",
+                    "--range",
+                    "0:1..2",
+                    "--until",
+                    since,
+                ],
+                "--",
+            ),
+            (
+                vec!["start", "--pipeline", "p", "--range", "0-1"],
+                "--range",
+            ),
+            (
+                vec!["start", "--pipeline", "p", "--range", "0:..5"],
+                "--range",
+            ),
+            (
+                vec!["start", "--pipeline", "p", "--range", "x:1..5"],
+                "--range",
+            ),
+            (
+                vec!["start", "--pipeline", "p", "--range", "0:1..y"],
+                "--range",
+            ),
+            (
+                vec!["start", "--pipeline", "p", "--since", since, "--rate", "x"],
+                "--rate",
+            ),
+        ] {
+            let error = replay(&args).unwrap_err().to_string();
+            assert!(error.contains(flag), "{args:?}: {error}");
+        }
+    }
+
+    /// A stray argument, such as part of an unquoted key, is taken rather than quoted by clap.
+    #[test]
+    fn replay_start_takes_stray_arguments_without_quoting_them() {
+        use crate::replay_cmd::ReplayAction;
+        let ReplayAction::Start(args) = replay(&[
+            "start",
+            "--pipeline",
+            "p",
+            "--since",
+            "t",
+            "--key",
+            "{id:",
+            "s3cret}",
+        ])
+        .unwrap() else {
+            panic!("not start");
+        };
+        assert_eq!(args.extra, ["s3cret}"]);
+        assert!(!format!("{args:?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn replay_other_actions_parse() {
+        use crate::replay_cmd::{ReplayAction, StateArg};
+        assert_eq!(
+            replay(&[
+                "list",
+                "--pipeline",
+                "p",
+                "--state",
+                "running",
+                "--state",
+                "failed",
+                "--json"
+            ])
+            .unwrap(),
+            ReplayAction::List {
+                pipeline: Some("p".into()),
+                state: vec![StateArg::Running, StateArg::Failed],
+                json: true,
+            }
+        );
+        assert_eq!(
+            replay(&["status", "rp-1-0a", "--json"]).unwrap(),
+            ReplayAction::Status {
+                id: "rp-1-0a".into(),
+                json: true
+            }
+        );
+        assert_eq!(
+            replay(&["cancel", "rp-1-0a", "--yes"]).unwrap(),
+            ReplayAction::Cancel {
+                id: "rp-1-0a".into(),
+                yes: true
+            }
+        );
+        assert!(replay(&["cancel"]).is_err());
+        assert!(replay(&["list", "--state", "done"]).is_err());
+    }
+
+    #[test]
+    fn replay_help_warns_about_arguments() {
+        let mut command = Cli::command();
+        let help = command
+            .find_subcommand_mut("replay")
+            .and_then(|c| c.find_subcommand_mut("start"))
+            .expect("replay start")
+            .render_long_help()
+            .to_string();
+        for expected in ["process list", "shell history", "--keys-file"] {
+            assert!(help.contains(expected), "{expected}: {help}");
+        }
     }
 
     fn dlq(args: &[&str]) -> Result<(Cli, DlqCommand), clap::Error> {
