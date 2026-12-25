@@ -82,7 +82,8 @@ export function CancelDialog({
   onClose,
 }: {
   id: string;
-  onClose: () => void;
+  /** Closes the question about `id`, if that is still the one open. */
+  onClose: (id: string) => void;
 }) {
   const queryClient = useQueryClient();
   const toast = useToast();
@@ -101,7 +102,7 @@ export function CancelDialog({
         })
       ),
     onSuccess: () => {
-      onClose();
+      onClose(id);
       // The same whether this call ended it or someone else's did.
       toast({ title: `${id} is cancelled`, tone: "success" });
       refresh();
@@ -113,10 +114,10 @@ export function CancelDialog({
   const close = useCallback(
     (open: boolean) => {
       if (!open) {
-        onClose();
+        onClose(id);
       }
     },
-    [onClose]
+    [onClose, id]
   );
   const confirm = useCallback(() => mutate(), [mutate]);
   return (

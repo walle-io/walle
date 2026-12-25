@@ -39,8 +39,8 @@ export interface Form {
   /** A table typed but not added to the list yet. */
   tableDraft: string;
   tables: string[];
-  target: "own" | "named";
-  targetName: string;
+  /** A replay target of the pipeline; `""` is its own sink. */
+  target: string;
   until: string;
   untilOffset: string;
 }
@@ -61,8 +61,7 @@ export function emptyForm(pipeline: string): Form {
     sinceOffset: "",
     tableDraft: "",
     tables: [],
-    target: "own",
-    targetName: "",
+    target: "",
     until: "",
     untilOffset: "",
   };
@@ -168,6 +167,8 @@ export const hasKeys = (form: Form) =>
 export interface CurrentColumns {
   /** `null` when keys can only be typed as JSON. */
   columns: Column[] | null;
+  /** The schema history could not be read, so the columns are not known. */
+  failed: boolean;
   loading: boolean;
 }
 
@@ -213,7 +214,8 @@ function keysOf(form: Form, now: CurrentColumns): Keys | null {
       "Keys were typed both in the fields and as JSON, and only one is sent: clear the keys and type them once."
     );
   }
-  if (form.asJson) {
+  // Without key columns the JSON field is the only one shown, so what is in it is meant.
+  if (form.asJson || (json && now.columns === null)) {
     return typedKeys(form);
   }
   if (json) {
@@ -259,6 +261,11 @@ function fieldKeys(form: Form, now: CurrentColumns): Keys {
       `Still reading the key columns of ${form.keyTable}: try again in a moment.`
     );
   }
+  if (now.failed) {
+    throw new Invalid(
+      `The key columns of ${form.keyTable} could not be loaded, so the typed keys cannot be checked: try again later, or clear the keys and type them as JSON.`
+    );
+  }
   if (!sameColumns(typed, now.columns)) {
     throw new Invalid(
       `The key columns of ${form.keyTable} changed since the keys were typed: clear the keys and type them again.`
@@ -284,12 +291,8 @@ function fieldKeys(form: Form, now: CurrentColumns): Keys {
 /** The named target and the rate, when given. */
 function targetAndRate(form: Form): StartReplayRequest {
   const out: StartReplayRequest = {};
-  if (form.target === "named") {
-    const name = form.targetName.trim();
-    if (name === "") {
-      throw new Invalid("Enter the name of the replay target.");
-    }
-    out.target = name;
+  if (form.target !== "") {
+    out.target = form.target;
   }
   if (form.rate.trim() !== "") {
     const rate = whole(form.rate.trim());

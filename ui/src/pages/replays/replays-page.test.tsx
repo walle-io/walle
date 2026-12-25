@@ -237,6 +237,26 @@ describe("a cancel's question", () => {
     expect(screen.getByRole("dialog")).toHaveTextContent("Cancel rp-1?");
   });
 
+  it("is not closed by another replay's cancel that answers late", async () => {
+    let answer: (r: Response) => void = () => undefined;
+    const { user } = await list(operator, {
+      "GET /api/v1/replays": () => json([replay("rp-2"), replay("rp-1")]),
+      "POST /api/v1/replays/rp-1/cancel": () =>
+        new Promise<Response>((resolve) => {
+          answer = resolve;
+        }),
+    });
+    await user.click(await main().findByRole("button", { name: CANCEL_1 }));
+    const first = within(await screen.findByRole("dialog"));
+    await user.click(first.getByRole("button", { name: CONFIRM }));
+    await user.click(first.getByRole("button", { name: "Cancel" }));
+    await user.click(main().getByRole("button", { name: "Cancel rp-2" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent("Cancel rp-2?");
+    answer(json(replay("rp-1", { state: "cancelled" })));
+    expect(await screen.findByText("rp-1 is cancelled")).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toHaveTextContent("Cancel rp-2?");
+  });
+
   it("fails at once when offline", async () => {
     const { user } = await list(operator, {
       "POST /api/v1/replays/rp-1/cancel": () => {

@@ -77,6 +77,7 @@ export function useKeyColumns(source: string, form: Form): KeyColumns {
     found.length > 0 && !found.some((c) => c.type_name === "timetz");
   return {
     columns: usable ? found : null,
+    failed: schemas.isError && !schemas.data,
     loading: schemas.isLoading,
     known,
   };
@@ -212,8 +213,7 @@ export function KeyFields({
   if (keys.loading && !typed) {
     return <p className={HINT}>Reading the key columns of {table}…</p>;
   }
-  const changed =
-    filled && !keys.loading && !sameColumns(columns, keys.columns);
+  const changed = filled && !sameColumns(columns, keys.columns);
   return (
     <fieldset className="flex flex-col gap-2">
       <legend className={`${LABEL} mb-1`}>Keys of {table} (optional)</legend>
@@ -223,11 +223,12 @@ export function KeyFields({
           Enter keys as JSON
         </label>
       ) : null}
-      {changed && !form.asJson ? (
-        <p className="text-failing text-sm">
-          The key columns of {table} changed since these were typed.
-        </p>
-      ) : null}
+      <ColumnsNote
+        asJson={form.asJson}
+        changed={changed}
+        keys={keys}
+        table={table}
+      />
       {json ? (
         <div className="flex flex-col gap-1">
           <label className={LABEL} htmlFor={`${idBase}-keys`}>
@@ -272,6 +273,32 @@ export function KeyFields({
       </div>
     </fieldset>
   );
+}
+
+/** Why the key fields do not match the table now, when they do not. */
+function ColumnsNote({
+  asJson,
+  changed,
+  keys,
+  table,
+}: {
+  asJson: boolean;
+  changed: boolean;
+  keys: KeyColumns;
+  table: string;
+}) {
+  if (keys.failed) {
+    return (
+      <p className="text-failing text-sm">
+        The key columns of {table} could not be loaded.
+      </p>
+    );
+  }
+  return changed && !asJson && !keys.loading ? (
+    <p className="text-failing text-sm">
+      The key columns of {table} changed since these were typed.
+    </p>
+  ) : null;
 }
 
 function KeyInputs({

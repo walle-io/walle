@@ -1,93 +1,68 @@
-import { useQuery } from "@tanstack/react-query";
 import type { ChangeEvent } from "react";
 import { useCallback } from "react";
 import type { components } from "../../api/schema.gen";
-import { FIELD, HINT, LABEL } from "./fields";
-import { replaysQuery } from "./queries";
+import { FIELD, LABEL } from "./fields";
 import type { Form } from "./request";
 
 type PipelineStatus = components["schemas"]["PipelineStatus"];
+
+function ownSink(pipeline: PipelineStatus | undefined) {
+  const sink = pipeline?.sink;
+  return `The pipeline's own sink${sink ? ` (${sink.kind}, ${sink.delivery})` : ""}`;
+}
 
 /** Where the replay goes: the pipeline's sink, or a target its config names. */
 export function TargetFields({
   form,
   idBase,
+  pipeline,
   update,
 }: {
   form: Form;
   idBase: string;
+  pipeline: PipelineStatus | undefined;
   update: (patch: Partial<Form>) => void;
 }) {
-  // No route lists a pipeline's `replay.targets`: suggest the ones replays have gone to.
-  const past = useQuery({
-    ...replaysQuery(form.pipeline),
-    enabled: form.pipeline !== "" && form.target === "named",
-  }).data;
-  const names = [...new Set((past ?? []).flatMap((r) => r.target ?? []))];
+  const targets = pipeline?.replay_targets ?? [];
+  // Chosen for another pipeline: shown, so that what is sent is what is seen.
+  const foreign =
+    form.target !== "" && !targets.some((t) => t.name === form.target);
   const pick = useCallback(
     (event: ChangeEvent<HTMLSelectElement>) =>
-      update({ target: event.target.value as Form["target"] }),
-    [update]
-  );
-  const name = useCallback(
-    (event: ChangeEvent<HTMLInputElement>) =>
-      update({ targetName: event.target.value }),
+      update({ target: event.target.value }),
     [update]
   );
   return (
-    <div className="flex flex-col gap-2">
-      <div className="flex flex-col gap-1">
-        <label className={LABEL} htmlFor={`${idBase}-target`}>
-          Target
-        </label>
-        <select
-          className={FIELD}
-          id={`${idBase}-target`}
-          onChange={pick}
-          value={form.target}
-        >
-          <option value="own">The pipeline's own sink</option>
-          <option value="named">A named replay target</option>
-        </select>
-      </div>
-      {form.target === "named" ? (
-        <div className="flex flex-col gap-1">
-          <label className={LABEL} htmlFor={`${idBase}-target-name`}>
-            Target name
-          </label>
-          <input
-            aria-describedby={`${idBase}-target-hint`}
-            autoCapitalize="off"
-            autoComplete="off"
-            className={`${FIELD} font-mono`}
-            id={`${idBase}-target-name`}
-            list={`${idBase}-targets`}
-            onChange={name}
-            spellCheck={false}
-            value={form.targetName}
-          />
-          <datalist id={`${idBase}-targets`}>
-            {names.map((n) => (
-              <option key={n} value={n} />
-            ))}
-          </datalist>
-          <p className={HINT} id={`${idBase}-target-hint`}>
-            A name under the pipeline's <code>replay.targets</code> in the
-            config.
-          </p>
-        </div>
-      ) : null}
+    <div className="flex flex-col gap-1">
+      <label className={LABEL} htmlFor={`${idBase}-target`}>
+        Target
+      </label>
+      <select
+        className={FIELD}
+        id={`${idBase}-target`}
+        onChange={pick}
+        value={form.target}
+      >
+        <option value="">{ownSink(pipeline)}</option>
+        {targets.map((t) => (
+          <option key={t.name} value={t.name}>
+            {`${t.name} (${t.kind}, ${t.delivery})`}
+          </option>
+        ))}
+        {foreign ? (
+          <option value={form.target}>
+            {`${form.target} (not a target of this pipeline)`}
+          </option>
+        ) : null}
+      </select>
     </div>
   );
 }
 
 /** The sink by name, for the warning before a start. */
 function destination(form: Form, pipeline: PipelineStatus | undefined) {
-  if (form.target === "named") {
-    const name = form.targetName.trim();
-    return name === ""
-      ? "a named replay target (not named yet)"
-      : `the replay target "${name}"`;
+  if (form.target !== "") {
+    return `the replay target "${form.target}"`;
   }
   const kind = pipeline ? `${pipeline.sink.kind} ` : "";
   return `the pipeline's own ${kind}sink`;

@@ -108,7 +108,11 @@ export function ReplaysPage({
   const navigate = useNavigate();
   const [starting, setStarting] = useState(false);
   const [cancelling, setCancelling] = useState<string | null>(null);
-  const closeCancel = useCallback(() => setCancelling(null), []);
+  const closeCancel = useCallback(
+    (closed: string) =>
+      setCancelling((asked) => (asked === closed ? null : asked)),
+    []
+  );
   const pipelines = useQuery(pipelinesQuery).data;
   const q = useQuery(replaysQuery(pipeline, state));
 
@@ -252,7 +256,7 @@ export function ReplaysPage({
         {body}
       </Card>
       {cancelling ? (
-        <CancelDialog id={cancelling} onClose={closeCancel} />
+        <CancelDialog id={cancelling} key={cancelling} onClose={closeCancel} />
       ) : null}
       {starting ? (
         <StartReplayDialog initialPipeline={pipeline} onClose={closeStart} />

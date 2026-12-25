@@ -23,7 +23,11 @@ export function ReplaysPanel({ pipeline }: { pipeline: string }) {
   const q = useQuery(replaysQuery(pipeline));
   const [starting, setStarting] = useState(false);
   const [cancelling, setCancelling] = useState<string | null>(null);
-  const closeCancel = useCallback(() => setCancelling(null), []);
+  const closeCancel = useCallback(
+    (closed: string) =>
+      setCancelling((asked) => (asked === closed ? null : asked)),
+    []
+  );
   const openStart = useCallback(() => setStarting(true), []);
   const closeStart = useCallback(() => setStarting(false), []);
   const all = q.data ?? [];
@@ -87,7 +91,7 @@ export function ReplaysPanel({ pipeline }: { pipeline: string }) {
         </Link>
       </div>
       {cancelling ? (
-        <CancelDialog id={cancelling} onClose={closeCancel} />
+        <CancelDialog id={cancelling} key={cancelling} onClose={closeCancel} />
       ) : null}
       {starting ? (
         <StartReplayDialog initialPipeline={pipeline} onClose={closeStart} />

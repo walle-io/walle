@@ -215,7 +215,11 @@ export function ReplayPage({ id }: { id: string }) {
   const q = useQuery(replayQuery(id));
   const retry = useCallback(() => q.refetch(), [q]);
   const [cancelling, setCancelling] = useState<string | null>(null);
-  const closeCancel = useCallback(() => setCancelling(null), []);
+  const closeCancel = useCallback(
+    (closed: string) =>
+      setCancelling((asked) => (asked === closed ? null : asked)),
+    []
+  );
   if (q.error instanceof ApiProblem && q.error.status === 404) {
     return <NotFoundBody className="flex flex-col gap-2 py-2" />;
   }
@@ -263,7 +267,7 @@ export function ReplayPage({ id }: { id: string }) {
       <Selection replay={r} />
       <Ranges replay={r} />
       {cancelling ? (
-        <CancelDialog id={cancelling} onClose={closeCancel} />
+        <CancelDialog id={cancelling} key={cancelling} onClose={closeCancel} />
       ) : null}
     </div>
   );

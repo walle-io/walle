@@ -31,10 +31,12 @@ const TABLE = /^table$/iu;
 const ADD = /^add table$/iu;
 const RATE = /^rate/iu;
 const TARGET = /^target$/iu;
-const TARGET_NAME = /^target name$/iu;
 const ORDERING = /old value after a newer one/iu;
 const BEFORE_FILTERS = /before the table, key and pipeline filters/iu;
 const CHECK_LIST = /check the list of replays before trying again/iu;
+const NOT_LOADED = /could not be loaded/iu;
+const CHANGED = /changed since/iu;
+const TICK = /tick/iu;
 const NEEDS_ONE_TABLE = /exactly one table/iu;
 const NEEDS_SINCE = /enter a start time/iu;
 const NEEDS_RANGE = /partition and a first offset/iu;
@@ -67,6 +69,18 @@ function schema(over: { name: string; type_name: string; key: boolean }[]) {
     },
   ];
 }
+
+/** Pipeline `orders` with two replay targets. */
+const withTargets = {
+  ...pipeline("orders"),
+  replay_targets: [
+    { name: "archive", kind: "kafka", delivery: "exactly_once" },
+    { name: "warehouse", kind: "webhook", delivery: "at_least_once" },
+  ],
+};
+const TARGETS: Record<string, Handler> = {
+  "GET /api/v1/pipelines": () => json([withTargets]),
+};
 
 interface Sent {
   body: Record<string, unknown>;
@@ -127,13 +141,12 @@ async function addTable({ user, dialog }: Opened, name: string) {
 
 describe("start replay dialog", () => {
   it("says before anything that replayed changes go out beside live ones, and where", async () => {
-    const { dialog, user } = await open();
+    const { dialog, user } = await open(undefined, TARGETS);
     expect(dialog.getByText(ORDERING)).toBeInTheDocument();
     expect(dialog.getByTestId("replay-destination")).toHaveTextContent(
       "the pipeline's own stdout sink"
     );
-    await user.selectOptions(dialog.getByLabelText(TARGET), "named");
-    type(dialog, TARGET_NAME, "warehouse");
+    await user.selectOptions(dialog.getByLabelText(TARGET), "warehouse");
     expect(dialog.getByTestId("replay-destination")).toHaveTextContent(
       'the replay target "warehouse"'
     );
@@ -184,7 +197,7 @@ describe("start replay dialog", () => {
   });
 
   it("sends offset ranges and never a time with them", async () => {
-    const view = await open();
+    const view = await open(undefined, TARGETS);
     const { dialog, sent, user } = view;
     type(dialog, SINCE, "2026-01-02T00:00");
     await user.click(dialog.getByRole("radio", { name: OFFSETS }));
@@ -194,8 +207,7 @@ describe("start replay dialog", () => {
     await user.click(dialog.getByRole("button", { name: "Add range" }));
     type(dialog, "Range 2 partition", "1");
     type(dialog, "Range 2 first offset", "0");
-    type(dialog, TARGET, "named");
-    type(dialog, TARGET_NAME, "warehouse");
+    type(dialog, TARGET, "warehouse");
     type(dialog, RATE, "100");
     await preview(view);
     await dialog.findByText(BEFORE_FILTERS);
@@ -1044,5 +1056,132 @@ describe("what the preview says", () => {
     expect(dialog.getByLabelText(TABLE)).toHaveAccessibleDescription(
       NEEDS_SCHEMA
     );
+  });
+});
+
+const options = (select: HTMLElement) =>
+  within(select)
+    .getAllByRole("option")
+    .map((o) => o.textContent);
+
+describe("the target select", () => {
+  it("offers the pipeline's own sink first, then its named targets", async () => {
+    const view = await open(undefined, TARGETS);
+    const { dialog, sent } = view;
+    const select = dialog.getByLabelText(TARGET);
+    expect(options(select)).toEqual([
+      "The pipeline's own sink (stdout, at_least_once)",
+      "archive (kafka, exactly_once)",
+      "warehouse (webhook, at_least_once)",
+    ]);
+    type(dialog, SINCE, "2026-01-02T00:00");
+    await preview(view);
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]?.body.target).toBeUndefined();
+    type(dialog, TARGET, "archive");
+    await preview(view);
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]?.body.target).toBe("archive");
+  });
+
+  it("shows only the own sink of a pipeline without targets", async () => {
+    const { dialog } = await open();
+    expect(options(dialog.getByLabelText(TARGET))).toEqual([
+      "The pipeline's own sink (stdout, at_least_once)",
+    ]);
+  });
+
+  it("keeps showing a chosen target that another pipeline does not have", async () => {
+    const view = await open(undefined, {
+      "GET /api/v1/pipelines": () => json([withTargets, pipeline("audit")]),
+    });
+    const { dialog, user } = view;
+    type(dialog, TARGET, "archive");
+    await user.selectOptions(dialog.getByLabelText("Pipeline"), "audit");
+    const select = dialog.getByLabelText(TARGET);
+    expect(select).toHaveValue("archive");
+    expect(options(select)).toEqual([
+      "The pipeline's own sink (stdout, at_least_once)",
+      "archive (not a target of this pipeline)",
+    ]);
+  });
+});
+
+describe("key columns that could not be read", () => {
+  const FAILING: Record<string, Handler> = {
+    "GET /api/v1/sources/main/schemas": () =>
+      json({ title: "Unavailable", status: 503 }, 503),
+  };
+  it("says so, and not that they changed", async () => {
+    const view = await open(undefined, FAILING);
+    const { dialog, sent } = view;
+    type(dialog, SINCE, "2026-01-02T00:00");
+    await addTable(view, "public.orders");
+    expect(await dialog.findByText(NOT_LOADED)).toBeInTheDocument();
+    expect(dialog.queryByText(CHANGED)).toBeNull();
+    type(dialog, "Keys (JSON)", '[{"id": 7}]');
+    await preview(view);
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]?.raw).toContain('"keys":[{"id": 7}]');
+  });
+
+  it("refuses filled fields, saying that the columns could not be loaded", async () => {
+    const view = await open(undefined, {
+      "GET /api/v1/pipelines": () =>
+        json([pipeline("orders"), { ...pipeline("audit"), source: "other" }]),
+      "GET /api/v1/sources/other/schemas": () =>
+        json({ title: "Unavailable", status: 503 }, 503),
+    });
+    const { dialog, sent, user } = view;
+    await withKey(view);
+    await user.selectOptions(dialog.getByLabelText("Pipeline"), "audit");
+    expect(await dialog.findByText(NOT_LOADED)).toBeInTheDocument();
+    await preview(view);
+    expect(alertText(dialog)).toHaveTextContent("could not be loaded");
+    expect(dialog.queryByText(CHANGED)).toBeNull();
+    expect(sent).toHaveLength(0);
+  });
+});
+
+describe("the message about JSON keys", () => {
+  it("does not ask to tick a box that is not shown: the JSON shown is sent", async () => {
+    const view = await open(undefined, {
+      "GET /api/v1/pipelines": () =>
+        json([pipeline("orders"), { ...pipeline("audit"), source: "other" }]),
+      "GET /api/v1/sources/other/schemas": () => json([]),
+      "POST /api/v1/pipelines/audit/replays": () => json(PREVIEWED),
+    });
+    const { dialog, user } = view;
+    type(dialog, SINCE, "2026-01-02T00:00");
+    await addTable(view, "public.orders");
+    await dialog.findByLabelText("Key 1 id");
+    const box = () =>
+      dialog.queryByRole("checkbox", { name: "Enter keys as JSON" });
+    await user.click(box() as HTMLElement);
+    type(dialog, "Keys (JSON)", '[{"id": 7}]');
+    await user.click(box() as HTMLElement);
+    await user.selectOptions(dialog.getByLabelText("Pipeline"), "audit");
+    await dialog.findByLabelText("Keys (JSON)");
+    await waitFor(() => expect(box()).toBeNull());
+    await preview(view);
+    expect(await dialog.findByText(BEFORE_FILTERS)).toBeInTheDocument();
+    expect(dialog.queryByText(TICK)).toBeNull();
+  });
+});
+
+describe("a partly filled time refused at start", () => {
+  it.each([
+    ["start", SINCE],
+    ["end", UNTIL],
+  ])("puts the focus on the %s input", async (_which, label) => {
+    const view = await open();
+    const { dialog, user } = view;
+    type(dialog, SINCE, "2026-01-02T00:00");
+    await preview(view);
+    await dialog.findByText(BEFORE_FILTERS);
+    const input = dialog.getByLabelText(label);
+    partly(input);
+    await user.click(dialog.getByRole("button", { name: START }));
+    expect(input).toHaveFocus();
   });
 });

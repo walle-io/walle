@@ -58,7 +58,10 @@ async function post({ pipeline, body }: Request) {
   );
 }
 
-/** A date field with a missing part has an empty value, which would read as "not given". */
+/**
+ * A date field with a missing part has an empty value, which would read as "not given". Such a
+ * field gets the focus, and the message about it is returned.
+ */
 function partlyFilled(form: HTMLFormElement | null): string | null {
   for (const [name, what] of [
     ["since", "start"],
@@ -68,6 +71,7 @@ function partlyFilled(form: HTMLFormElement | null): string | null {
       `input[name="${name}"]`
     );
     if (input?.validity.badInput) {
+      input.focus();
       return `Complete the ${what} time, or clear it.`;
     }
   }
@@ -308,8 +312,9 @@ export function StartReplayDialog({
         />
         <KeyFields form={state} idBase={formId} keys={keys} update={update} />
         <TargetFields
-          form={{ ...state, pipeline: pipelineId }}
+          form={state}
           idBase={formId}
+          pipeline={pipeline}
           update={update}
         />
         <div className="flex flex-col gap-1">
