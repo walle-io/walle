@@ -157,8 +157,11 @@ since. Three notes:
   migration `0021` (SQLite: `0009`) kept no record of what it deleted, so after the upgrade a partition
   it had trimmed is judged by its oldest retained entry, as if everything up to that entry were gone.
   A partition with few changes can then be refused although nothing of the range was deleted. If you
-  know that it was quiet, `--from-log-start` is right. This ends by itself: a time after the first trim
-  by the new version is known for certain.
+  know that it was quiet, `--from-log-start` is right. This concerns only times before the upgrade:
+  what was deleted since is recorded. If a process of the older version still trims after the
+  migration, the partitions it trims are judged that way for every time, until the new version's own
+  retention next trims there, at the latest after the next delivered entries of that partition are due
+  for deletion. Then it concerns only times before that.
 
 ## Order against live delivery
 

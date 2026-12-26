@@ -197,8 +197,9 @@
 //!   the run of them from `s` appended at least `keep` ago) and moves the start to the end of
 //!   the last. That one update of the `log_starts` row also records what was deleted (its newest
 //!   append time and the start it left, migration 0021), which `LogStore::oldest` reads for
-//!   replays of a time range; it takes no lock the trim did not hold, and reads `log_legacy`,
-//!   which nothing writes. When the caller's bound set `F` and entries were deleted, it inserts the
+//!   replays of a time range; it takes no lock the trim did not hold. A trim that deletes nothing
+//!   makes it too, once, when it finds a start that an older version left without a record: the
+//!   shared range, once empty, is never deleted from again. When the caller's bound set `F` and entries were deleted, it inserts the
 //!   `log_discards` row recording them in the same transaction.
 //! - *Joins* register a fresh consumer group at its stream's start in one statement,
 //!   `INSERT INTO consumer_offsets ... SELECT ... FROM log_starts ... FOR SHARE ON CONFLICT ...`

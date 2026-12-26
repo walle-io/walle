@@ -10,6 +10,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use sqlx::Transaction;
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::Postgres;
 use sqlx::types::Json;
@@ -288,6 +289,40 @@ impl Drop for VacuumConnection {
     }
 }
 
+/// Move physical partition `p`'s log start to `start` and record what the trim deleted
+/// (`walle_core::log::Deleted`), for replays of a time range: `newest` is its newest append time.
+///
+/// If the start before was not a `recorded` one, an older version had moved it, and what that
+/// deleted was appended by now, by a clock read under this trim's locks. That time never moves
+/// back, and is not below `newest`: where the clock was set back, those are what is known of the
+/// times it had before.
+async fn record_trim(
+    tx: &mut Transaction<'_, Postgres>,
+    p: i32,
+    start: i64,
+    newest: Option<i64>,
+    recorded: bool,
+) -> Result<(), LogError> {
+    sqlx::query(concat!(
+        "UPDATE walle.log_starts \
+         SET start_offset = $2, trimmed_to = $2, \
+             trimmed_newest_us = GREATEST(trimmed_newest_us, $3), \
+             trimmed_unrecorded_us = CASE WHEN $4 THEN trimmed_unrecorded_us \
+                 ELSE GREATEST(trimmed_unrecorded_us, $3, ",
+        micros!("clock_timestamp()"),
+        ") END \
+         WHERE partition = $1"
+    ))
+    .bind(p)
+    .bind(start)
+    .bind(newest)
+    .bind(recorded)
+    .execute(&mut **tx)
+    .await
+    .map_err(backend)?;
+    Ok(())
+}
+
 impl PgLog {
     /// [`trim`](LogRetention::trim) (with no `unconsumed_to`) holding its transaction open: once
     /// it has deleted and moved the log start, it sends on `held` and waits for `release` before
@@ -345,17 +380,24 @@ impl PgLog {
                 .await
                 .map_err(backend)?;
         }
-        let row: Option<(i64, String)> = sqlx::query_as(
-            "SELECT s.start_offset, n.namespace FROM walle.log_starts s \
+        // Whether the start is the recorded one, or without a record the one the partition was
+        // created at (0, or `E_i` for a namespace's). Another was left by an older version, which
+        // records nothing.
+        let row: Option<(i64, String, bool)> = sqlx::query_as(
+            "SELECT s.start_offset, n.namespace, \
+                    COALESCE(s.start_offset = COALESCE(s.trimmed_to, CASE WHEN $3 THEN 0 ELSE \
+                        (SELECT end_offset FROM walle.log_legacy WHERE partition = $2) END), false) \
+             FROM walle.log_starts s \
              JOIN walle.log_namespaces n ON n.base = $1 - $2 \
              WHERE s.partition = $1 FOR UPDATE OF s",
         )
         .bind(p)
         .bind(logical)
+        .bind(shared)
         .fetch_optional(&mut *tx)
         .await
         .map_err(backend)?;
-        let Some((start, namespace)) = row else {
+        let Some((start, namespace, recorded)) = row else {
             return Err(LogError::Backend(
                 format!("partition {partition} has no log start").into(),
             ));
@@ -418,6 +460,11 @@ impl PgLog {
             discard: None,
         };
         let Some(hi) = hi else {
+            // Nothing may ever be deleted here again (the shared range, once it is empty), so an
+            // unrecorded start is recorded now. Once: then it is the recorded one.
+            if !recorded {
+                record_trim(&mut tx, p, start, None, recorded).await?;
+            }
             tx.commit().await.map_err(backend)?;
             return Ok(Some(trimmed));
         };
@@ -440,31 +487,7 @@ impl PgLog {
             .fetch_one(&mut *tx)
             .await
             .map_err(backend)?;
-        // What was deleted is recorded with it (`Deleted`), for replays of a time range. A start
-        // other than the recorded one, or without a record other than the partition's first (0,
-        // or `E_i` for a namespace's), was moved by an older version, which records nothing: what
-        // it deleted had been appended by now, by a clock read under this trim's locks.
-        sqlx::query(concat!(
-            "UPDATE walle.log_starts \
-             SET start_offset = $2, trimmed_to = $2, \
-                 trimmed_newest_us = GREATEST(trimmed_newest_us, $3), \
-                 trimmed_unrecorded_us = CASE \
-                     WHEN start_offset = COALESCE(trimmed_to, CASE WHEN $4 THEN 0 ELSE \
-                         (SELECT end_offset FROM walle.log_legacy WHERE partition = $5) END) \
-                     THEN trimmed_unrecorded_us \
-                     ELSE ",
-            micros!("clock_timestamp()"),
-            " END \
-             WHERE partition = $1"
-        ))
-        .bind(p)
-        .bind(hi)
-        .bind(newest)
-        .bind(shared)
-        .bind(logical)
-        .execute(&mut *tx)
-        .await
-        .map_err(backend)?;
+        record_trim(&mut tx, p, hi, newest, recorded).await?;
         // 7. A trim the caller's bound made records what it gave up in this transaction, so no
         // crash can delete the entries without the record (decision N8).
         if let Some(bound) = unconsumed

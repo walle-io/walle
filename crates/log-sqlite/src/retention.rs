@@ -302,6 +302,39 @@ struct NewDiscard<'a> {
     namespace: Option<&'a str>,
 }
 
+/// Move physical partition `p`'s log start to `start` and record what the trim deleted
+/// (`walle_core::log::Deleted`), for replays of a time range: `newest` is its newest append time.
+///
+/// If the start before was not a `recorded` one, an older version had moved it, and what that
+/// deleted was appended by now, read while this holds the writer. That time never moves back, and
+/// is not below `newest`: where the clock was set back, those are what is known of the times it
+/// had before.
+async fn record_trim(
+    conn: &mut SqliteConnection,
+    p: i64,
+    start: i64,
+    newest: Option<i64>,
+    recorded: bool,
+) -> Result<(), LogError> {
+    sqlx::query(
+        "UPDATE log_starts \
+         SET start_offset = ?2, trimmed_to = ?2, \
+             trimmed_newest_us = coalesce(max(trimmed_newest_us, ?3), ?3, trimmed_newest_us), \
+             trimmed_unrecorded_us = CASE WHEN ?4 THEN trimmed_unrecorded_us \
+                 ELSE max(coalesce(trimmed_unrecorded_us, ?5), coalesce(?3, ?5), ?5) END \
+         WHERE partition = ?1",
+    )
+    .bind(p)
+    .bind(start)
+    .bind(newest)
+    .bind(recorded)
+    .bind(now_micros())
+    .execute(conn)
+    .await
+    .map_err(backend)?;
+    Ok(())
+}
+
 async fn insert_discard(
     conn: &mut SqliteConnection,
     d: NewDiscard<'_>,
@@ -586,17 +619,24 @@ impl SqliteLog {
         let logical = i64::from(physical % per_namespace);
         let shared = physical < per_namespace;
         let mut tx = self.write().await?;
-        let row: Option<(i64, String)> = sqlx::query_as(
-            "SELECT s.start_offset, n.namespace FROM log_starts s \
+        // Whether the start is the recorded one, or without a record the one the partition was
+        // created at (0, or `E_i` for a namespace's). Another was left by an older version, which
+        // records nothing.
+        let row: Option<(i64, String, bool)> = sqlx::query_as(
+            "SELECT s.start_offset, n.namespace, \
+                    coalesce(s.start_offset = coalesce(s.trimmed_to, CASE WHEN ?3 THEN 0 ELSE \
+                        (SELECT end_offset FROM log_legacy WHERE partition = ?2) END), 0) \
+             FROM log_starts s \
              JOIN log_namespaces n ON n.base = ?1 - ?2 \
              WHERE s.partition = ?1",
         )
         .bind(p)
         .bind(logical)
+        .bind(shared)
         .fetch_optional(&mut *tx)
         .await
         .map_err(backend)?;
-        let Some((start, namespace)) = row else {
+        let Some((start, namespace, recorded)) = row else {
             return Err(LogError::Backend(
                 format!("partition {physical} has no log start").into(),
             ));
@@ -651,6 +691,11 @@ impl SqliteLog {
         .await
         .map_err(backend)?;
         let Some(hi) = hi else {
+            // Nothing may be deleted here for long, so an unrecorded start is recorded now. Once:
+            // then it is the recorded one.
+            if !recorded {
+                record_trim(&mut tx, p, start, None, recorded).await?;
+            }
             tx.commit().await.map_err(backend)?;
             return Ok(Trimmed1 {
                 namespace,
@@ -686,29 +731,7 @@ impl SqliteLog {
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
-        // What was deleted is recorded with it (`Deleted`), for replays of a time range. A start
-        // other than the recorded one, or without a record other than the partition's first (0,
-        // or `E_i` for a namespace's), was moved by an older version, which records nothing: what
-        // it deleted had been appended by now, read while this holds the writer.
-        sqlx::query(
-            "UPDATE log_starts \
-             SET start_offset = ?2, trimmed_to = ?2, \
-                 trimmed_newest_us = coalesce(max(trimmed_newest_us, ?3), ?3, trimmed_newest_us), \
-                 trimmed_unrecorded_us = CASE \
-                     WHEN start_offset = coalesce(trimmed_to, CASE WHEN ?4 THEN 0 ELSE \
-                         (SELECT end_offset FROM log_legacy WHERE partition = ?5) END) \
-                     THEN trimmed_unrecorded_us ELSE ?6 END \
-             WHERE partition = ?1",
-        )
-        .bind(p)
-        .bind(hi)
-        .bind(newest)
-        .bind(shared)
-        .bind(logical)
-        .bind(now_micros())
-        .execute(&mut *tx)
-        .await
-        .map_err(backend)?;
+        record_trim(&mut tx, p, hi, newest, recorded).await?;
         // A trim the caller's bound made records what it gave up in this transaction, so no
         // crash can delete the entries without the record (decision N8).
         let mut discard = None;

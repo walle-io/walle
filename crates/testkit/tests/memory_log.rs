@@ -289,6 +289,16 @@ async fn resolve_time_falls_back_without_a_record() {
     .await;
 }
 
+#[tokio::test]
+async fn the_unrecorded_time_never_moves_back() {
+    resolve_conformance::the_unrecorded_time_never_moves_back(
+        rooted,
+        set_time,
+        async |log: &MemoryLog, physical, to| log.test_trim_unrecorded(physical, to).await,
+    )
+    .await;
+}
+
 #[test]
 #[should_panic(expected = "at least one partition")]
 fn memory_log_rejects_zero_partitions() {

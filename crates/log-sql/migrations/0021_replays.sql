@@ -21,13 +21,28 @@ $$;
 -- the trim's transaction, so that a replay of a time range knows whether any of it is gone.
 -- Unix microseconds. trimmed_newest_us: the newest append time ever deleted (the maximum: append
 -- times can be slightly out of offset order). trimmed_to: the log start that trim left; another
--- start was left by a trim that records nothing (an older walle). trimmed_unrecorded_us: when a trim
--- last found that such a one had run, so batches appended before it may be gone unrecorded.
--- NULL until a trim records: with the start the partition was created at, nothing was deleted.
+-- start was left by a trim that records nothing (an older walle). trimmed_unrecorded_us: when such a
+-- one was last found to have run, so batches appended before it may be gone unrecorded.
+-- NULL until something is recorded: with the start the partition was created at, nothing was
+-- deleted.
 ALTER TABLE walle.log_starts
     ADD COLUMN trimmed_newest_us bigint,
     ADD COLUMN trimmed_to bigint,
     ADD COLUMN trimmed_unrecorded_us bigint;
+
+-- The partitions an older version has trimmed: those whose start is not the one they were created
+-- at, 0 in the shared range and its end (E_i) in a namespace. What is gone was appended before now:
+-- the ALTER waited for every trim in flight and keeps others out until this commits, and a trim
+-- deletes only batches that were committed, whose created_at is the start of their transaction. One
+-- that an older process trims after this moves the start away from trimmed_to again. Without this a
+-- partition that is never trimmed again, as the shared range once it is empty, would stay unknown
+-- for ever.
+UPDATE walle.log_starts s
+SET trimmed_to = s.start_offset,
+    trimmed_unrecorded_us = (extract(epoch FROM clock_timestamp()) * 1000000)::bigint
+FROM walle.log_legacy l, walle.log_meta m
+WHERE l.partition = s.partition % m.partitions
+  AND s.start_offset > CASE WHEN s.partition < m.partitions THEN 0 ELSE l.end_offset END;
 
 CREATE SEQUENCE walle.replay_ids;
 

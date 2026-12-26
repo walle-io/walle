@@ -173,15 +173,21 @@ pub struct OldestRetained {
 ///
 /// A trim records, in the transaction that deletes, the newest append time it ever deleted from
 /// the partition and the log start it left. A start that is not the recorded one was moved by a
-/// trim that records nothing (an older walle version), and so was a moved one with no record.
+/// trim that records nothing (an older walle version), and so was a moved one with no record. The
+/// next trim that finds one records when it did, also if it deletes nothing, and so did the
+/// migration that added the record: what is gone was appended before that.
+///
+/// What this can miss: unrecorded deletions of batches appended while the log's clock was ahead,
+/// the clock then set back before their absence is recorded, and a `since` between that record's
+/// time and theirs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Deleted {
     /// The newest append time, in unix microseconds, among the batches known to be deleted: the
     /// maximum, as append times can be slightly out of offset order.
     pub newest_us: Option<i64>,
     /// Batches appended up to this time may have been deleted without being counted in
-    /// `newest_us`: `i64::MAX` when the last trim left no record, else the time of the last trim
-    /// that found one without. `None` when every deletion was recorded.
+    /// `newest_us`: `i64::MAX` when the last trim left no record, else when such a one was last
+    /// found. It never moves back. `None` when every deletion was recorded.
     pub unrecorded_us: Option<i64>,
 }
 

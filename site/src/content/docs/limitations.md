@@ -164,8 +164,8 @@ See [Replay](/walle/operations/replay/).
 
 - **Only what is still in the log can be replayed**, and with the default `log.retention.keep: 0s` that
   is almost nothing. A partition that a version without migration `0021` (SQLite: `0009`) had trimmed can
-  refuse a time range of which nothing was deleted, because that version kept no record
-  ([details](/walle/operations/replay/#when-part-of-it-is-already-deleted)).
+  refuse a time range from before the upgrade of which nothing was deleted, because that version kept no
+  record ([details](/walle/operations/replay/#when-part-of-it-is-already-deleted)).
 - **There is no order between a replay and live delivery.** A consumer can get an old change of a key
   after a newer one. Pausing the pipeline does not help, because it pauses its replays too.
 - **The pipeline's `route` wins over a replay target's address.** A route that sets the topic, subject,

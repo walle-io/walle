@@ -156,10 +156,15 @@ impl Partition {
         self.end += len;
     }
 
+    /// Whether the start is the one the last recorded trim left, or the partition's first.
+    fn recorded(&self) -> bool {
+        self.start == self.trimmed_to.unwrap_or(self.origin)
+    }
+
     /// Record a trim that moved the start to `to` and deleted batches up to `newest`.
     fn record_trim(&mut self, to: u64, newest: Option<i64>) {
-        if self.start != self.trimmed_to.unwrap_or(self.origin) {
-            self.trimmed_unrecorded = Some(now());
+        if !self.recorded() {
+            self.trimmed_unrecorded = self.trimmed_unrecorded.max(newest).max(Some(now()));
         }
         self.trimmed_newest = self.trimmed_newest.max(newest);
         self.trimmed_to = Some(to);
@@ -1428,7 +1433,8 @@ impl LogRetention for MemoryLog {
             trimmed.bytes += batch.bytes;
             trimmed.start = Offset(batch.end());
         }
-        if trimmed.batches > 0 {
+        // Also a trim that deletes nothing records a start that an unrecorded one left.
+        if trimmed.batches > 0 || !log.recorded() {
             log.record_trim(trimmed.start.0, newest);
         }
         // Recorded under the same lock as the deletion, as the Postgres store does in its

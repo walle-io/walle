@@ -11,6 +11,7 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use walle_core::log::LogNamespaces;
 use walle_core::migrations::MigrationError;
 use walle_log_sql::migrations::{apply, status};
+use walle_log_sql::testing::trim_shared_unchecked;
 use walle_log_sql::{PgLog, PgLogPools};
 use walle_testkit::pg::PgContainer;
 
@@ -449,31 +450,155 @@ async fn migration_0017_freezes_an_existing_log() {
     .await;
 }
 
-/// 0021 vouches for nothing that was trimmed before it: an existing partition has no record, and
-/// only one still at its first offset is known to be complete.
+/// 0021 cannot know what was trimmed before it, only that it was appended before it: a partition
+/// an older version had trimmed is certain for later times, also one that will never be trimmed
+/// again (the shared range, empty), and one still at its first offset is known to be complete.
 #[tokio::test]
 #[ignore = "needs Docker"]
-async fn migration_0021_knows_nothing_of_earlier_trims() {
-    use walle_core::log::{Deleted, LogNamespaces as _};
+async fn migration_0021_vouches_for_later_times_only() {
+    use walle_core::log::{Deleted, Offset};
+    use walle_core::retention::{LimitKind, LogRetention as _, UnconsumedBound};
     let pg = PgContainer::start().await;
     let url = fresh_db(&pg).await;
     migrate_to(&url, 16).await;
+    // Partition 0 was trimmed whole, 1 never, 2 in part, 3 never had an entry.
     exec(
         &url,
-        "INSERT INTO walle.log_meta (partitions) VALUES (2); \
-         INSERT INTO walle.log_heads (partition, next_offset, next_byte) VALUES (0, 5, 50), (1, 4, 40); \
-         INSERT INTO walle.log_starts (partition, start_offset) VALUES (0, 5), (1, 0)",
+        "INSERT INTO walle.log_meta (partitions) VALUES (4); \
+         INSERT INTO walle.log_heads (partition, next_offset, next_byte) \
+         VALUES (0, 5, 50), (1, 4, 40), (2, 4, 40), (3, 0, 0); \
+         INSERT INTO walle.log_starts (partition, start_offset) \
+         VALUES (0, 5), (1, 0), (2, 2), (3, 0); \
+         INSERT INTO walle.log_batches \
+             (partition, start_offset, end_offset, start_byte, payload, created_at) \
+         VALUES (1, 0, 4, 0, '\\x00', '2024-01-01Z'), (2, 2, 4, 20, '\\x00', '2024-01-01Z')",
     )
     .await;
-    let log = walle_log_sql::PgLog::connect(&url, 2).await.unwrap();
-    let view = log.open(&"src".into()).await.unwrap();
-    let deleted = async |p| view.oldest(p).await.unwrap().deleted;
-    let unknown = Deleted {
-        newest_us: None,
-        unrecorded_us: Some(i64::MAX),
+    // A namespace of version 0020 that trimmed its partition 0, not 1, 2 and 3.
+    migrate_to(&url, 20).await;
+    exec(
+        &url,
+        "INSERT INTO walle.log_namespaces (namespace, slot, base, partitions) \
+         VALUES ('used', 1, 4, 4); \
+         INSERT INTO walle.log_heads (partition, next_offset, next_byte) \
+         VALUES (4, 7, 70), (5, 4, 40), (6, 4, 40), (7, 0, 0); \
+         INSERT INTO walle.log_starts (partition, start_offset) \
+         VALUES (4, 7), (5, 4), (6, 4), (7, 0)",
+    )
+    .await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let mut clock = async || -> i64 {
+        sqlx::query_scalar("SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::int8")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap()
     };
-    assert_eq!(deleted(0).await, unknown);
-    assert_eq!(deleted(1).await, Deleted::default());
+    let before = clock().await;
+    let log = PgLog::connect(&url, 4).await.unwrap();
+    let after = clock().await;
+
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let stamped: Vec<(i32, i64)> = sqlx::query_as(
+        "SELECT partition, trimmed_to FROM walle.log_starts \
+         WHERE trimmed_unrecorded_us IS NOT NULL ORDER BY 1",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(stamped, [(0, 5), (2, 2), (4, 7)]);
+
+    // One that existed, and one made after the upgrade.
+    for source in ["used", "new"] {
+        let view = log.open(&source.into()).await.unwrap();
+        for partition in [0, 2] {
+            let oldest = view.oldest(partition).await.unwrap();
+            let stamp = oldest.deleted.unrecorded_us.unwrap();
+            assert!((before..=after).contains(&stamp), "{source}: {oldest:?}");
+            assert_eq!(oldest.deleted.newest_us, None);
+            // From before all that is retained up to the upgrade: something may be missing.
+            assert!(oldest.may_miss_since(1_600_000_000_000_000), "{oldest:?}");
+            assert_eq!(oldest.may_miss_since(before - 1), partition == 0);
+            assert!(!oldest.may_miss_since(after + 1), "{oldest:?}");
+        }
+        for partition in [1, 3] {
+            let oldest = view.oldest(partition).await.unwrap();
+            assert_eq!(oldest.deleted, Deleted::default(), "{source}/{partition}");
+        }
+    }
+
+    // A process of the older version that still runs trims the shared range whole. Until a trim
+    // finds that, nothing is certain; then later times are, although it deletes nothing.
+    let view = log.open(&"new".into()).await.unwrap();
+    trim_shared_unchecked(&log, 1, Offset(4)).await.unwrap();
+    let unknown = view.oldest(1).await.unwrap();
+    assert_eq!(unknown.deleted.unrecorded_us, Some(i64::MAX));
+    assert!(unknown.may_miss_since(after + 3_600_000_000));
+    let bound = UnconsumedBound {
+        to: Offset(4),
+        reason: LimitKind::Messages,
+    };
+    let trimmed = log.trim(1, Duration::ZERO, 10, Some(bound)).await.unwrap();
+    assert_eq!(trimmed.unwrap().batches, 0);
+    let known = view.oldest(1).await.unwrap();
+    let stamp = known.deleted.unrecorded_us.unwrap();
+    assert!((after..after + 600_000_000).contains(&stamp), "{known:?}");
+    assert!(known.may_miss_since(stamp) && !known.may_miss_since(stamp + 1));
+}
+
+/// 0021 waits for a trim of an older version in flight, and its stamp is after that trim's end.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn migration_0021_waits_for_a_trim_in_flight() {
+    let pg = PgContainer::start().await;
+    let url = fresh_db(&pg).await;
+    migrate_to(&url, 20).await;
+    exec(
+        &url,
+        "INSERT INTO walle.log_meta (partitions) VALUES (1); \
+         INSERT INTO walle.log_starts (partition, start_offset) VALUES (0, 0); \
+         INSERT INTO walle.log_legacy (partition, end_offset, end_byte) VALUES (0, 5, 50)",
+    )
+    .await;
+    let mut trimmer = PgConnection::connect(&url).await.unwrap();
+    let mut trim = trimmer.begin().await.unwrap();
+    sqlx::query("UPDATE walle.log_starts SET start_offset = 5 WHERE partition = 0")
+        .execute(&mut *trim)
+        .await
+        .unwrap();
+    let migrating = tokio::spawn({
+        let url = url.clone();
+        async move { apply(&url, WAIT).await }
+    });
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted \
+             AND relation = 'walle.log_starts'::regclass AND mode = 'AccessExclusiveLock')",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        if waits {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the migration never waited");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ends: i64 =
+        sqlx::query_scalar("SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::int8")
+            .fetch_one(&mut *trim)
+            .await
+            .unwrap();
+    trim.commit().await.unwrap();
+    assert!(migrating.await.unwrap().unwrap().is_current());
+    let (to, stamp): (Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT trimmed_to, trimmed_unrecorded_us FROM walle.log_starts")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(to, Some(5));
+    assert!(stamp.is_some_and(|at| at >= ends), "{stamp:?} < {ends}");
 }
 
 /// 0017 on a database without a log records nothing and installs no trigger; the first

@@ -23,12 +23,20 @@ DROP TABLE replays_guard;
 -- the trim's transaction, so that a replay of a time range knows whether any of it is gone.
 -- `trimmed_newest_us`: the newest append time ever deleted (the maximum: append times can be
 -- slightly out of offset order). `trimmed_to`: the log start that trim left; another start was left
--- by a trim that records nothing (an older walle). `trimmed_unrecorded_us`: when a trim last found
--- that such a one had run, so batches appended before it may be gone unrecorded. NULL until a trim
--- records: with the start the partition was created at, nothing was deleted.
+-- by a trim that records nothing (an older walle). `trimmed_unrecorded_us`: when such a one was last
+-- found to have run, so batches appended before it may be gone unrecorded. NULL until something is
+-- recorded: with the start the partition was created at, nothing was deleted.
 ALTER TABLE log_starts ADD COLUMN trimmed_newest_us INTEGER;
 ALTER TABLE log_starts ADD COLUMN trimmed_to INTEGER;
 ALTER TABLE log_starts ADD COLUMN trimmed_unrecorded_us INTEGER;
+
+-- The partitions an older version has trimmed: every partition was created at 0 (the ends in
+-- `log_legacy` are 0). What is gone was appended before now, as this migration holds the writer.
+-- SQLite's clock has milliseconds, so the time is rounded up.
+UPDATE log_starts
+SET trimmed_to = start_offset,
+    trimmed_unrecorded_us = CAST(round(unixepoch('subsec') * 1000) AS INTEGER) * 1000 + 1000
+WHERE start_offset > 0;
 
 -- One row per replay. `seq` is the number in `id` ('rp-<seq>-<random>', made by
 -- `ReplayId::generate`); AUTOINCREMENT, so a number is not handed out twice, except after a

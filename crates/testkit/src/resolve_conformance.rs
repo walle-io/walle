@@ -407,6 +407,34 @@ pub async fn resolve_time_falls_back_without_a_record<R: LogRetention>(
     assert_eq!(known(&*log, now + 2 * hour).await, [(0, true)]);
 }
 
+/// The time up to which deletions may have gone unrecorded never moves back: not when a later trim
+/// finds the start moved again, and not below what that trim itself deletes, whose append time can
+/// be ahead of the clock.
+pub async fn the_unrecorded_time_never_moves_back<R: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<R>, Arc<dyn LogStore>),
+    set_time: impl AsyncFn(&R, u32, Offset, i64),
+    old_trim: impl AsyncFn(&R, u32, Offset),
+) {
+    let (root, log) = make(1).await;
+    fill(&*root, &*log, &set_time, 0, 5).await;
+    let physical = physical(&*root, 0).await;
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let ahead = since_epoch.as_micros() as i64 + 3_600_000_000;
+    let unrecorded = async || log.oldest(0).await.unwrap().deleted.unrecorded_us;
+    set_time(&root, physical, Offset(2), ahead).await;
+    old_trim(&root, physical, Offset(2)).await;
+    trim(&*root, 0, 4).await;
+    assert_eq!(unrecorded().await, Some(ahead));
+    // Found while deleting, and found with nothing to delete.
+    old_trim(&root, physical, Offset(6)).await;
+    trim(&*root, 0, 8).await;
+    assert_eq!(unrecorded().await, Some(ahead));
+    old_trim(&root, physical, Offset(10)).await;
+    assert_eq!(unrecorded().await, Some(i64::MAX));
+    trim(&*root, 0, 10).await;
+    assert_eq!(unrecorded().await, Some(ahead));
+}
+
 /// A trim between the reads that deletes nothing of the range changes nothing.
 pub async fn resolve_time_allows_a_trim_before_the_range<R: LogRetention + 'static>(
     make: impl AsyncFn(u32) -> (Arc<R>, Arc<dyn LogStore>),

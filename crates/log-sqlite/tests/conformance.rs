@@ -243,6 +243,17 @@ async fn resolve_time_falls_back_without_a_record() {
 }
 
 #[tokio::test]
+async fn the_unrecorded_time_never_moves_back() {
+    let dirs = Dirs::default();
+    resolve_conformance::the_unrecorded_time_never_moves_back(
+        async |n| dirs.rooted(n).await,
+        set_append_time,
+        old_trim,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn run_trimmed() {
     let dirs = Dirs::default();
     c::run_trimmed(async |n| dirs.rooted(n).await).await;

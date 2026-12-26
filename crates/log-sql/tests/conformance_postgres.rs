@@ -207,6 +207,18 @@ async fn resolve_time_falls_back_without_a_record() {
 
 #[tokio::test]
 #[ignore = "needs Docker"]
+async fn the_unrecorded_time_never_moves_back() {
+    let pg = PgContainer::start().await;
+    resolve_conformance::the_unrecorded_time_never_moves_back(
+        async |n| rooted(&pg, n).await,
+        set_append_time,
+        old_trim,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
 async fn run_trimmed() {
     let pg = PgContainer::start().await;
     c::run_trimmed(async |n| rooted(&pg, n).await).await;

@@ -690,6 +690,22 @@ pub async fn deleted_spans_the_shared_end<L: LogNamespaces + LogRetention>(
     assert_eq!(a.oldest(0).await.unwrap().deleted, unknown(None));
     trim(&log, base, 3).await;
     assert_eq!(a.oldest(0).await.unwrap().deleted, unknown(Some(t + 20)));
+    // Nothing is left there to delete, so no later deletion could record it. A trim that finds
+    // the start moved records when it did, once: what is gone was appended before that.
+    trim(&log, 0, 2).await;
+    let found = a.oldest(0).await.unwrap();
+    assert_eq!(found.deleted.newest_us, Some(t + 20));
+    let stamp = found.deleted.unrecorded_us.unwrap();
+    assert!(t + 100 < stamp && stamp < i64::MAX, "{stamp}");
+    // The oldest retained batch is of t + 30.
+    assert!(found.may_miss_since(t + 29));
+    assert!(!found.may_miss_since(stamp + 1));
+    trim(&log, 0, 2).await;
+    assert_eq!(a.oldest(0).await.unwrap(), found);
+    // A namespace made later, with nothing of its own.
+    let c = log.open(&src("c")).await.unwrap().oldest(0).await.unwrap();
+    assert_eq!(c.append_us, None);
+    assert!(c.may_miss_since(stamp) && !c.may_miss_since(stamp + 1));
 
     // The shared range is all there, and the stream starts past it.
     let (log, a, base) = make().await;

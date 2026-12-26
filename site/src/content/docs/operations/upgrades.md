@@ -284,7 +284,8 @@ it, and forget the old group with
   `partitions`. The groups in `GET /log` now include those of replays (`<pipeline>~<replay id>`), and
   leases have a new kind, `replay`: a client that takes each group for a pipeline, or knows only the
   older kinds, must expect them.
-- **Time ranges right after the upgrade.** The older version kept no record of what it trimmed, so a
-  replay by time can be refused for a quiet partition of which nothing was deleted (see
+- **Time ranges from before the upgrade.** The older version kept no record of what it trimmed, so a
+  replay with a `--since` before the upgrade can be refused for a quiet partition of which nothing was
+  deleted. A later one is affected only where a process of the older version trimmed after the migration (see
   [When part of it is already deleted](/walle/operations/replay/#when-part-of-it-is-already-deleted)).
 - **Tokens.** Every `operator` token and group can start and cancel replays.
