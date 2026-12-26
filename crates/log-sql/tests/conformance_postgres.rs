@@ -174,8 +174,36 @@ resolve!(
     resolve_empty_selection_names_oldest_entry,
     resolve_time_refuses_trimmed_partitions,
     resolve_time_sees_a_trim_between_its_reads,
+    resolve_time_accepts_a_quiet_partition,
+    resolve_time_keeps_the_newest_trimmed_time,
+    resolve_time_allows_a_trim_before_the_range,
     from_log_start_clamps,
 );
+
+/// A trim as walle ran it before it recorded what it trims: the delete and the start.
+async fn old_trim(log: &PgLog, physical: u32, to: Offset) {
+    let mut tx = log.read_pool().begin().await.unwrap();
+    for sql in [
+        "DELETE FROM walle.log_batches WHERE partition = $1 AND end_offset <= $2",
+        "UPDATE walle.log_starts SET start_offset = $2 WHERE partition = $1",
+    ] {
+        let bound = sqlx::query(sql).bind(physical as i32).bind(to.0 as i64);
+        bound.execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn resolve_time_falls_back_without_a_record() {
+    let pg = PgContainer::start().await;
+    resolve_conformance::resolve_time_falls_back_without_a_record(
+        async |n| rooted(&pg, n).await,
+        set_append_time,
+        old_trim,
+    )
+    .await;
+}
 
 #[tokio::test]
 #[ignore = "needs Docker"]

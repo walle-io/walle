@@ -8,9 +8,9 @@ use async_trait::async_trait;
 use tokio::sync::{Mutex, MutexGuard, Notify};
 use walle_core::audit::{AuditEvent, AuditResult};
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogId, LogIdentity, LogNamespaces,
-    LogStore, Namespace, Offset, OffsetRange, OldestRetained, ReplayWarnings, SHARED_NAMESPACE,
-    WriterLease,
+    ConsumerGroup, ConsumerLease, Deleted, Floor, LogEntry, LogError, LogId, LogIdentity,
+    LogNamespaces, LogStore, Namespace, Offset, OffsetRange, OldestRetained, ReplayWarnings,
+    SHARED_NAMESPACE, WriterLease,
 };
 use walle_core::parking::OwnerFence;
 use walle_core::replay::{ReplayError, ReplayRange, ReplaySpec};
@@ -94,6 +94,12 @@ struct Partition {
     /// The head: the next offset to write.
     end: u64,
     batches: VecDeque<Batch>,
+    /// The log start the partition was created with.
+    origin: u64,
+    /// What its trims recorded ([`Deleted::of_partition`]).
+    trimmed_to: Option<u64>,
+    trimmed_newest: Option<i64>,
+    trimmed_unrecorded: Option<i64>,
     /// Woken by every append.
     wakeup: Arc<Notify>,
 }
@@ -126,6 +132,7 @@ impl Partition {
     fn starting_at(at: u64) -> Self {
         Self {
             start: at,
+            origin: at,
             end: at,
             ..Self::default()
         }
@@ -149,7 +156,28 @@ impl Partition {
         self.end += len;
     }
 
-    /// Delete the whole batches that end at or before `to`, moving the start past them.
+    /// Record a trim that moved the start to `to` and deleted batches up to `newest`.
+    fn record_trim(&mut self, to: u64, newest: Option<i64>) {
+        if self.start != self.trimmed_to.unwrap_or(self.origin) {
+            self.trimmed_unrecorded = Some(now());
+        }
+        self.trimmed_newest = self.trimmed_newest.max(newest);
+        self.trimmed_to = Some(to);
+        self.start = to;
+    }
+
+    fn deleted(&self) -> Deleted {
+        Deleted::of_partition(
+            Offset(self.origin),
+            Offset(self.start),
+            self.trimmed_to.map(Offset),
+            self.trimmed_newest,
+            self.trimmed_unrecorded,
+        )
+    }
+
+    /// Delete the whole batches that end at or before `to`, moving the start past them and
+    /// recording nothing, as an older walle version does.
     fn trim_unchecked(&mut self, to: u64) {
         while let Some(first) = self.batches.front()
             && first.end() <= to
@@ -180,6 +208,21 @@ impl Stream<'_> {
 
     fn end(&self) -> u64 {
         self.own.end
+    }
+
+    /// What is known of the batches the stream no longer has: a shared partition out of its reach
+    /// is as good as deleted.
+    fn deleted(&self) -> Deleted {
+        let start = self.start();
+        let unreachable = self.shared.batches.iter().filter(|b| b.start < start);
+        let unreachable = Deleted {
+            newest_us: unreachable.map(|b| b.created_at).max(),
+            unrecorded_us: None,
+        };
+        self.shared
+            .deleted()
+            .and(unreachable)
+            .and(self.own.deleted())
     }
 
     /// The batches from the one containing `from` (or the first retained one after it).
@@ -371,6 +414,14 @@ impl MemoryLog {
     pub async fn test_trim_shared_unchecked(&self, partition: u32, to: Offset) {
         let mut state = self.inner.state.lock().await;
         state.partition_mut(partition).trim_unchecked(to.0);
+    }
+
+    /// Delete the whole batches of physical partition `physical` that end at or before `to` as a
+    /// walle version does that records nothing about what it trims.
+    #[doc(hidden)]
+    pub async fn test_trim_unrecorded(&self, physical: u32, to: Offset) {
+        let mut state = self.inner.state.lock().await;
+        state.partition_mut(physical).trim_unchecked(to.0);
     }
 
     /// Set the append time of physical partition `physical`'s batch starting at `start` to `at`
@@ -1057,6 +1108,7 @@ impl LogStore for MemoryView {
         Ok(OldestRetained {
             start: Offset(start),
             append_us: stream.batches_from(start).next().map(|b| b.created_at),
+            deleted: stream.deleted(),
         })
     }
 
@@ -1363,18 +1415,22 @@ impl LogRetention for MemoryLog {
             start: Offset(start),
             discard: None,
         };
+        let mut newest = None;
         while trimmed.batches < u64::from(max_batches)
             && let Some(first) = log.batches.front()
             && first.end() <= needed
             && (keep.is_zero() || first.created_at <= cutoff)
         {
             let batch = log.batches.pop_front().expect("front exists");
+            newest = newest.max(Some(batch.created_at));
             trimmed.batches += 1;
             trimmed.entries += batch.changes.len() as u64;
             trimmed.bytes += batch.bytes;
             trimmed.start = Offset(batch.end());
         }
-        log.start = trimmed.start.0;
+        if trimmed.batches > 0 {
+            log.record_trim(trimmed.start.0, newest);
+        }
         // Recorded under the same lock as the deletion, as the Postgres store does in its
         // transaction.
         if let Some(bound) = unconsumed

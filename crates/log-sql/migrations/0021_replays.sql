@@ -17,6 +17,18 @@ BEGIN
 END
 $$;
 
+-- What the trims of a partition recorded of the batches they deleted, written with the log start in
+-- the trim's transaction, so that a replay of a time range knows whether any of it is gone.
+-- Unix microseconds. trimmed_newest_us: the newest append time ever deleted (the maximum: append
+-- times can be slightly out of offset order). trimmed_to: the log start that trim left; another
+-- start was left by a trim that records nothing (an older walle). trimmed_unrecorded_us: when a trim
+-- last found that such a one had run, so batches appended before it may be gone unrecorded.
+-- NULL until a trim records: with the start the partition was created at, nothing was deleted.
+ALTER TABLE walle.log_starts
+    ADD COLUMN trimmed_newest_us bigint,
+    ADD COLUMN trimmed_to bigint,
+    ADD COLUMN trimmed_unrecorded_us bigint;
+
 CREATE SEQUENCE walle.replay_ids;
 
 -- seq is the number in id ('rp-<seq>-<random>', made by `ReplayId::generate`), kept so listings

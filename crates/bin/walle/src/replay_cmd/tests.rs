@@ -570,6 +570,22 @@ async fn a_trimmed_time_range_says_what_keep_zero_means() {
 }
 
 #[tokio::test]
+async fn an_unrecorded_trim_is_told_as_a_possibility() {
+    let fixture = Fixture::new().await;
+    let namespaces = fixture.log.namespaces().await.unwrap();
+    let main = namespaces.iter().find(|n| n.id == "main").unwrap();
+    fixture.log.test_trim_unrecorded(main.base, Offset(2)).await;
+    let error = fixture.run(dry(args())).await.error();
+    assert!(
+        error.starts_with(
+            "replay_range_trimmed: entries of the selection may have been deleted\n  \
+             partition 0: asked for what was appended since"
+        ),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn keys_are_kept_exactly_as_typed() {
     let fixture = Fixture::new().await;
     for (table, typed, kept) in [

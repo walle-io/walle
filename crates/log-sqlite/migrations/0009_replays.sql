@@ -19,6 +19,17 @@ SELECT group_concat('"' || grp || '"', ', ' ORDER BY grp)
 FROM (SELECT DISTINCT grp FROM consumer_offsets WHERE grp LIKE '%~%');
 DROP TABLE replays_guard;
 
+-- What the trims of a partition recorded of the batches they deleted, written with the log start in
+-- the trim's transaction, so that a replay of a time range knows whether any of it is gone.
+-- `trimmed_newest_us`: the newest append time ever deleted (the maximum: append times can be
+-- slightly out of offset order). `trimmed_to`: the log start that trim left; another start was left
+-- by a trim that records nothing (an older walle). `trimmed_unrecorded_us`: when a trim last found
+-- that such a one had run, so batches appended before it may be gone unrecorded. NULL until a trim
+-- records: with the start the partition was created at, nothing was deleted.
+ALTER TABLE log_starts ADD COLUMN trimmed_newest_us INTEGER;
+ALTER TABLE log_starts ADD COLUMN trimmed_to INTEGER;
+ALTER TABLE log_starts ADD COLUMN trimmed_unrecorded_us INTEGER;
+
 -- One row per replay. `seq` is the number in `id` ('rp-<seq>-<random>', made by
 -- `ReplayId::generate`); AUTOINCREMENT, so a number is not handed out twice, except after a restore,
 -- where the random part keeps the ids apart. `namespace` is the pipeline's source id; `selection` a JSON document,

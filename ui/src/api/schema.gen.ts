@@ -2023,6 +2023,11 @@ export interface components {
             /** Format: int32 */
             partition: number;
             /**
+             * @description Whether entries of the selection are known to be deleted. False for a time range when they
+             *     only may be: an older walle version trimmed this partition and kept no record of what.
+             */
+            deleted: boolean;
+            /**
              * Format: int64
              * @description The first offset asked for; absent for a time range.
              */
@@ -3781,7 +3786,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `replay_range_trimmed`: entries of the selection were trimmed; `partitions` lists them */
+            /** @description `replay_range_trimmed`: entries of the selection were deleted, or may have been; `partitions` lists where */
             409: {
                 headers: {
                     [name: string]: unknown;

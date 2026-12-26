@@ -449,6 +449,33 @@ async fn migration_0017_freezes_an_existing_log() {
     .await;
 }
 
+/// 0021 vouches for nothing that was trimmed before it: an existing partition has no record, and
+/// only one still at its first offset is known to be complete.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn migration_0021_knows_nothing_of_earlier_trims() {
+    use walle_core::log::{Deleted, LogNamespaces as _};
+    let pg = PgContainer::start().await;
+    let url = fresh_db(&pg).await;
+    migrate_to(&url, 16).await;
+    exec(
+        &url,
+        "INSERT INTO walle.log_meta (partitions) VALUES (2); \
+         INSERT INTO walle.log_heads (partition, next_offset, next_byte) VALUES (0, 5, 50), (1, 4, 40); \
+         INSERT INTO walle.log_starts (partition, start_offset) VALUES (0, 5), (1, 0)",
+    )
+    .await;
+    let log = walle_log_sql::PgLog::connect(&url, 2).await.unwrap();
+    let view = log.open(&"src".into()).await.unwrap();
+    let deleted = async |p| view.oldest(p).await.unwrap().deleted;
+    let unknown = Deleted {
+        newest_us: None,
+        unrecorded_us: Some(i64::MAX),
+    };
+    assert_eq!(deleted(0).await, unknown);
+    assert_eq!(deleted(1).await, Deleted::default());
+}
+
 /// 0017 on a database without a log records nothing and installs no trigger; the first
 /// `PgLog::connect` writes the empty shared range and the trigger.
 #[tokio::test]

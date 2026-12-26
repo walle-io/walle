@@ -2368,7 +2368,7 @@
             }
           },
           "409": {
-            "description": "`replay_range_trimmed`: entries of the selection were trimmed; `partitions` lists them",
+            "description": "`replay_range_trimmed`: entries of the selection were deleted, or may have been; `partitions` lists where",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6878,6 +6878,7 @@
         "description": "One partition of a `replay_range_trimmed` refusal.",
         "required": [
           "partition",
+          "deleted",
           "start"
         ],
         "properties": {
@@ -6885,6 +6886,10 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          },
+          "deleted": {
+            "type": "boolean",
+            "description": "Whether entries of the selection are known to be deleted. False for a time range when they\nonly may be: an older walle version trimmed this partition and kept no record of what."
           },
           "from": {
             "type": [

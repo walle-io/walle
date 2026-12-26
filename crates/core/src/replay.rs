@@ -616,14 +616,24 @@ fn trimmed_ranges(partitions: &[(u32, Offset, Offset)]) -> String {
     each.collect::<Vec<_>>().join("; ")
 }
 
-fn trimmed_partitions(partitions: &[(u32, OldestRetained)]) -> String {
+/// Whether entries appended at or after `since` are known to be deleted in any of `partitions`.
+fn any_deleted(since: i64, partitions: &[(u32, OldestRetained)]) -> bool {
+    partitions.iter().any(|(_, o)| o.deleted_since(since))
+}
+
+fn trimmed_partitions(since: i64, partitions: &[(u32, OldestRetained)]) -> String {
+    let certain = any_deleted(since, partitions);
     let each = partitions.iter().map(|(partition, oldest)| {
         let retained = match oldest.append_us {
             Some(at) => format!("the oldest retained entry was appended at {}", At(at)),
             None => "nothing is retained".to_owned(),
         };
+        let possibly = match certain && !oldest.deleted_since(since) {
+            true => " (possibly)",
+            false => "",
+        };
         format!(
-            "partition {partition}: the log starts at {} and {retained}",
+            "partition {partition}{possibly}: the log starts at {} and {retained}",
             oldest.start.0
         )
     });
@@ -643,11 +653,13 @@ pub enum ReplayError {
     RangeTrimmed {
         partitions: Vec<(u32, Offset, Offset)>,
     },
-    /// Entries of a selected time range may already be deleted, in each partition named (with
-    /// where what it retains begins).
+    /// Entries of a selected time range were deleted or may be, in each partition named (with
+    /// where what it retains begins): [`OldestRetained::deleted_since`] tells which.
     #[error(
-        "entries appended since {} may already be deleted; {}; {FROM_LOG_START_HINT}",
-        At(*since), trimmed_partitions(partitions)
+        "entries appended since {} {}; {}; {FROM_LOG_START_HINT}",
+        At(*since),
+        if any_deleted(*since, partitions) { "were deleted" } else { "may already be deleted" },
+        trimmed_partitions(*since, partitions)
     )]
     TimeTrimmed {
         since: i64,
@@ -1025,6 +1037,7 @@ fn json_eq(a: &Json, b: &Json) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::log::Deleted;
     use std::sync::Arc;
 
     use bytes::Bytes;
@@ -1438,16 +1451,32 @@ mod tests {
         let oldest = |start, append_us| OldestRetained {
             start: Offset(start),
             append_us,
+            deleted: Deleted::default(),
         };
+        let mut partitions = vec![(0, oldest(4, Some(T))), (3, oldest(9, None))];
         let trimmed = ReplayError::TimeTrimmed {
             since: 0,
-            partitions: vec![(0, oldest(4, Some(T))), (3, oldest(9, None))],
+            partitions: partitions.clone(),
         };
         assert_eq!(
             trimmed.to_string(),
             "entries appended since 1970-01-01T00:00:00.000000Z may already be deleted; \
              partition 0: the log starts at 4 and the oldest retained entry was appended at \
              2026-01-02T03:04:05.000006Z; \
+             partition 3: the log starts at 9 and nothing is retained; \
+             pass --from-log-start to replay what is left"
+        );
+        // Known in one partition is known.
+        partitions[1].1.deleted.newest_us = Some(0);
+        let trimmed = ReplayError::TimeTrimmed {
+            since: 0,
+            partitions,
+        };
+        assert_eq!(
+            trimmed.to_string(),
+            "entries appended since 1970-01-01T00:00:00.000000Z were deleted; \
+             partition 0 (possibly): the log starts at 4 and the oldest retained entry was \
+             appended at 2026-01-02T03:04:05.000006Z; \
              partition 3: the log starts at 9 and nothing is retained; \
              pass --from-log-start to replay what is left"
         );

@@ -315,6 +315,66 @@ async fn release_ended_waits_for_nobody() {
     assert_eq!(groups[0].group, "p~rp-50");
 }
 
+/// A time range resolved while a trim of its entries is in flight: before the trim commits nothing
+/// of it shows, and the replay's creation refuses it; after it, start and record show together, so
+/// resolving refuses it with certainty.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_time_range_never_misses_a_trim_in_flight() {
+    use walle_core::replay::{ReplayRequest, resolve};
+    let pg = PgContainer::start().await;
+    let (f, log) = fixture(&fresh_url(&pg).await, 1).await;
+    fill(&*f.log, 0, 3).await;
+    let consumer = walle_core::log::ConsumerLease {
+        member: "m".into(),
+        epoch: 1,
+    };
+    let group = walle_core::log::ConsumerGroup("p".into());
+    f.log.join(&group, &consumer, 0).await.unwrap();
+    f.log.commit(&group, &consumer, 0, Offset(2)).await.unwrap();
+    let (held, holding) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let root = Arc::clone(&log);
+    let trim = tokio::spawn(async move {
+        let released = async { released.await.unwrap() };
+        root.trim_holding(1, Duration::ZERO, 10, held, released)
+            .await
+    });
+    holding.await.unwrap();
+    let since = 1;
+    let request = ReplayRequest {
+        since: Some(since),
+        ..ReplayRequest::default()
+    };
+    let ranges = resolve(&*f.log, &request, i64::MAX).await.unwrap();
+    assert_eq!((ranges[0].from, ranges[0].to), (Offset(0), Offset(3)));
+    assert!(!f.log.oldest(0).await.unwrap().may_miss_since(since));
+    let store = Arc::clone(&f.store);
+    let create = tokio::spawn(async move {
+        let spec = ReplaySpec {
+            ranges,
+            ..spec(1, 0, 3)
+        };
+        store.create(&SourceId::from(SOURCE), spec, None).await
+    });
+    until_blocked(&log, "%FOR SHARE%", || create.is_finished()).await;
+    release.send(()).unwrap();
+    assert_eq!(
+        trim.await.unwrap().unwrap().expect("the only trim").start,
+        Offset(2)
+    );
+    assert!(matches!(
+        create.await.unwrap(),
+        Err(ReplayError::RangeTrimmed { .. })
+    ));
+    match resolve(&*f.log, &request, i64::MAX).await {
+        Err(ReplayError::TimeTrimmed { partitions, .. }) => {
+            assert!(partitions[0].1.deleted_since(since));
+        }
+        other => panic!("expected TimeTrimmed, got {other:?}"),
+    }
+}
+
 /// A `create` that meets a trim in flight (its `log_starts` row moved, not committed) waits for
 /// it, and then sees its start: the replay is refused. The same for `join_at`.
 #[tokio::test]

@@ -510,8 +510,8 @@ describe("start replay dialog", () => {
               detail:
                 "partition 0: offset 1 was trimmed; log.retention.keep is 0, so delivered entries are deleted at once: it must be set before the changes to replay are delivered",
               partitions: [
-                { partition: 0, from: 1, start: 2 },
-                { partition: 3, from: 4, start: 9 },
+                { partition: 0, deleted: true, from: 1, start: 2 },
+                { partition: 3, deleted: true, from: 4, start: 9 },
               ],
             },
             409
@@ -556,6 +556,7 @@ describe("start replay dialog", () => {
               partitions: [
                 {
                   partition: 0,
+                  deleted: false,
                   start: 2,
                   oldest_append_at: "2026-01-05T00:00:00.000000Z",
                 },
@@ -571,6 +572,10 @@ describe("start replay dialog", () => {
       name: "Trimmed partitions",
     });
     expect(table).toHaveTextContent("since 2026-01-01T23:00:00Z");
+    expect(table).toHaveTextContent("possibly");
+    expect(dialog.getByRole("alert")).toHaveTextContent(
+      "Part of this selection may have been deleted from the log. Nothing was started."
+    );
     expect(table).toHaveTextContent("2026-01-05T00:00:00.000000Z");
     await user.click(dialog.getByRole("button", { name: LEFT }));
     await dialog.findByText(BEFORE_FILTERS);
@@ -955,7 +960,7 @@ describe("after a start", () => {
               status: 409,
               code: "replay_range_trimmed",
               detail: "trimmed, as the API words it",
-              partitions: [{ partition: 0, start: 2 }],
+              partitions: [{ partition: 0, deleted: true, start: 2 }],
             },
             409
           )
@@ -1031,7 +1036,7 @@ describe("what the preview says", () => {
               status: 409,
               code: "replay_range_trimmed",
               detail: "trimmed",
-              partitions: [{ partition: 0, start: 2 }],
+              partitions: [{ partition: 0, deleted: true, start: 2 }],
             },
             409
           )

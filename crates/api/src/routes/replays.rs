@@ -298,7 +298,7 @@ async fn changed(state: &ApiState, replay: Replay, data: bool) -> ReplayView {
          headers(("x-walle-redacted" = String, description = "Without data:read: `keys,error.message`, the fields left out"))),
         (status = 400, description = "`invalid_replay`: not exactly one of a time range and offset ranges, a time that is not RFC 3339 with an offset, a bad range, table, key or rate, or too many of them", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 404, description = "No pipeline has this id, or it has no such replay target", body = crate::error::Problem, content_type = "application/problem+json"),
-        (status = 409, description = "`replay_range_trimmed`: entries of the selection were trimmed; `partitions` lists them", body = crate::error::Problem, content_type = "application/problem+json"),
+        (status = 409, description = "`replay_range_trimmed`: entries of the selection were deleted, or may have been; `partitions` lists where", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 422, description = "`replay_empty`: nothing in the log matches", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 429, description = "Over the caller's mutation rate limit", body = crate::error::Problem, content_type = "application/problem+json"),
         ProblemResponses,

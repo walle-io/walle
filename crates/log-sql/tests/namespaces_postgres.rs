@@ -158,6 +158,18 @@ async fn oldest_spans_the_shared_end() {
 
 #[tokio::test]
 #[ignore = "needs Docker"]
+async fn deleted_spans_the_shared_end() {
+    let pg = PgContainer::start().await;
+    namespace_conformance::deleted_spans_the_shared_end(
+        async |n, entries| seeded(&pg, n, entries).await,
+        async |log: &PgLog, partition, to| trim_shared_unchecked(log, partition, to).await.unwrap(),
+        set_append_time,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
 async fn join_skips_a_trimmed_gap_above_the_shared_end() {
     let pg = PgContainer::start().await;
     namespace_conformance::join_skips_a_trimmed_gap_above_the_shared_end(async |n, entries| {

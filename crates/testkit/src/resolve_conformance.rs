@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use walle_core::Change;
@@ -294,6 +294,135 @@ pub async fn resolve_time_sees_a_trim_between_its_reads<R: LogRetention + 'stati
         }
         assert!(racing.done.load(Ordering::SeqCst));
     }
+}
+
+/// Append a batch of two changes to `partition` at time `at`, after `before` of [`fill`].
+async fn append_at<R: LogRetention>(
+    root: &R,
+    log: &dyn LogStore,
+    set_time: impl AsyncFn(&R, u32, Offset, i64),
+    partition: u32,
+    before: u64,
+    at: i64,
+) {
+    let writer = WriterLease {
+        writer: "reader:src".into(),
+        epoch: 1,
+    };
+    let changes = (1..=2).map(|k| change("src", 2 * before + k, k as i64));
+    let appended = log.append(&writer, partition, changes.collect()).await;
+    let start = appended.unwrap().start;
+    assert_eq!(start, Offset(2 * before));
+    set_time(root, physical(root, partition).await, start, at).await;
+}
+
+/// The partitions a refused time range names, each with whether its entries are known to be
+/// deleted.
+async fn known(log: &dyn LogStore, since: i64) -> Vec<(u32, bool)> {
+    match resolve(log, &time(since, Some(i64::MAX)), NOW).await {
+        Err(ReplayError::TimeTrimmed { partitions, .. }) => partitions
+            .into_iter()
+            .map(|(p, oldest)| (p, oldest.deleted_since(since)))
+            .collect(),
+        other => panic!("since {since}: expected TimeTrimmed, got {other:?}"),
+    }
+}
+
+/// What was trimmed before `since` refuses nothing, however long the partition was quiet before
+/// its next entry; what was trimmed at or after it does.
+pub async fn resolve_time_accepts_a_quiet_partition<R: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<R>, Arc<dyn LogStore>),
+    set_time: impl AsyncFn(&R, u32, Offset, i64),
+) {
+    let (root, log) = make(3).await;
+    for partition in [0, 1] {
+        fill(&*root, &*log, &set_time, partition, 3).await;
+        trim(&*root, partition, 6).await;
+    }
+    append_at(&*root, &*log, &set_time, 0, 3, T + 500).await;
+    let log = &*log;
+    // The newest trimmed entry of both is of T + 20. Partition 1 retains nothing.
+    assert_eq!(ranges(log, time(T + 21, None)).await, [(0, 6, 8)]);
+    assert_eq!(known(log, T + 20).await, [(0, true), (1, true)]);
+    assert!(matches!(
+        resolve(log, &time(T + 21, Some(T + 500)), NOW).await,
+        Err(ReplayError::Empty { oldest_append_us: Some(at) }) if at == T + 500
+    ));
+}
+
+/// The newest time trimmed is kept when a later trim deletes older ones, and it alone decides,
+/// not the time of the oldest retained batch.
+pub async fn resolve_time_keeps_the_newest_trimmed_time<R: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<R>, Arc<dyn LogStore>),
+    set_time: impl AsyncFn(&R, u32, Offset, i64),
+) {
+    let (root, log) = make(1).await;
+    fill(&*root, &*log, &set_time, 0, 5).await;
+    // T, T + 35, T + 10, T + 30, T + 40.
+    let physical = physical(&*root, 0).await;
+    set_time(&root, physical, Offset(2), T + 35).await;
+    set_time(&root, physical, Offset(4), T + 10).await;
+    trim(&*root, 0, 4).await;
+    // The batch left first is older than both times asked for, the trimmed one is not.
+    assert_eq!(known(&*log, T + 11).await, [(0, true)]);
+    trim(&*root, 0, 6).await;
+    assert_eq!(known(&*log, T + 35).await, [(0, true)]);
+    assert_eq!(ranges(&*log, time(T + 36, None)).await, [(0, 8, 10)]);
+}
+
+/// Where a trim left no record (`old_trim(root, physical, to)`, as an older walle version trims),
+/// the oldest retained batch decides, until the time asked for is after the next trim that
+/// records.
+pub async fn resolve_time_falls_back_without_a_record<R: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<R>, Arc<dyn LogStore>),
+    set_time: impl AsyncFn(&R, u32, Offset, i64),
+    old_trim: impl AsyncFn(&R, u32, Offset),
+) {
+    let (root, log) = make(1).await;
+    fill(&*root, &*log, &set_time, 0, 5).await;
+    let physical = physical(&*root, 0).await;
+    // T, T + 10, T + 20, T + 30, T + 40: never recorded.
+    old_trim(&root, physical, Offset(2)).await;
+    assert_eq!(known(&*log, T + 5).await, [(0, false)]);
+    assert_eq!(ranges(&*log, time(T + 10, None)).await, [(0, 2, 10)]);
+    // A trim that records does not vouch for what went before it.
+    trim(&*root, 0, 4).await;
+    assert_eq!(known(&*log, T + 10).await, [(0, true)]);
+    assert_eq!(known(&*log, T + 15).await, [(0, false)]);
+    assert_eq!(ranges(&*log, time(T + 20, None)).await, [(0, 4, 10)]);
+    // Recorded, then moved on without a record.
+    old_trim(&root, physical, Offset(6)).await;
+    assert_eq!(known(&*log, T + 10).await, [(0, true)]);
+    assert_eq!(known(&*log, T + 25).await, [(0, false)]);
+    trim(&*root, 0, 8).await;
+    assert_eq!(known(&*log, T + 35).await, [(0, false)]);
+    // Everything unrecorded was appended before that trim ran, so later times are certain.
+    let hour = 3_600_000_000;
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let now = since_epoch.as_micros() as i64;
+    set_time(&root, physical, Offset(8), now + 2 * hour).await;
+    let request = time(now + hour, Some(now + 3 * hour));
+    assert_eq!(ranges(&*log, request).await, [(0, 8, 10)]);
+    trim(&*root, 0, 10).await;
+    assert_eq!(known(&*log, now + 2 * hour).await, [(0, true)]);
+}
+
+/// A trim between the reads that deletes nothing of the range changes nothing.
+pub async fn resolve_time_allows_a_trim_before_the_range<R: LogRetention + 'static>(
+    make: impl AsyncFn(u32) -> (Arc<R>, Arc<dyn LogStore>),
+    set_time: impl AsyncFn(&R, u32, Offset, i64),
+) {
+    let (root, log) = make(1).await;
+    fill(&*root, &*log, &set_time, 0, 5).await;
+    let racing = TrimBeforeOldest {
+        root,
+        log,
+        to: 6,
+        done: AtomicBool::new(false),
+    };
+    assert_eq!(ranges(&racing, time(T + 25, None)).await, [(0, 6, 10)]);
+    assert!(racing.done.load(Ordering::SeqCst));
+    assert_eq!(known(&racing, T + 20).await, [(0, true)]);
 }
 
 /// With `from_log_start` a `from` below the log start is raised to it, and a range trimmed whole

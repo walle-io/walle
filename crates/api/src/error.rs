@@ -166,6 +166,9 @@ pub struct Problem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct TrimmedPartition {
     pub partition: u32,
+    /// Whether entries of the selection are known to be deleted. False for a time range when they
+    /// only may be: an older walle version trimmed this partition and kept no record of what.
+    pub deleted: bool,
     /// The first offset asked for; absent for a time range.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<u64>,

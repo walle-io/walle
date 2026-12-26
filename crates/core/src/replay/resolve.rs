@@ -10,9 +10,13 @@
 //! - at `until`, a batch appended just before it is left out if a batch at a lower offset has a
 //!   time at or after `until`. To be sure of everything up to a moment, ask for a slightly later
 //!   `until`;
-//! - whether entries of the range were trimmed is judged by the time of the first retained batch
-//!   ([`LogStore::oldest`]), so a trimmed batch that overlapped it can go unnoticed when `since`
-//!   falls between their two times. An earlier `since` is refused.
+//! - a range is refused when the newest append time ever trimmed from the partition
+//!   ([`Deleted::newest_us`](crate::log::Deleted::newest_us)) is at or after `since`. As it is the
+//!   maximum, a trimmed batch with a time later than its neighbours' refuses a `since` up to its
+//!   own time, and none goes unnoticed;
+//! - for a time at which trims left no record, the first retained batch decides
+//!   ([`LogStore::oldest`]). There, an unrecorded batch that overlapped it can go unnoticed when
+//!   `since` falls between their two times. An earlier `since` is refused.
 
 use std::collections::BTreeSet;
 
@@ -75,9 +79,9 @@ impl ReplayRequest {
 /// partition's end as read here, even with an `until` in the future, so a replay never chases live
 /// data.
 ///
-/// A time range whose entries may already be deleted is [`ReplayError::TimeTrimmed`], naming every
-/// such partition: its log start is above 0 and the oldest retained batch was appended after
-/// `since`, or nothing is retained. The module docs tell what the edges of a time range include.
+/// A time range whose entries were or may be deleted is [`ReplayError::TimeTrimmed`], naming every
+/// such partition ([`OldestRetained::may_miss_since`](crate::log::OldestRetained::may_miss_since)).
+/// The module docs tell what the edges of a time range include.
 ///
 /// A given `from` below the log start is returned as it is:
 /// [`ReplayStore::create`](super::ReplayStore::create) refuses it under its locks. A caller that
@@ -113,8 +117,7 @@ async fn resolve_time(
         let oldest = log.oldest(partition).await?;
         let to = log.first_offset_at(partition, until).await?;
         oldest_append_us = earlier(oldest_append_us, oldest.append_us);
-        let missing = oldest.start > Offset(0)
-            && (from < oldest.start || oldest.append_us.is_none_or(|at| at > since));
+        let missing = from < oldest.start || oldest.may_miss_since(since);
         // Before an empty range is dropped: all of it may be what was deleted.
         if missing && !from_log_start {
             trimmed.push((partition, oldest));

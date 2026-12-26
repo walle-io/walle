@@ -1102,12 +1102,10 @@ pub async fn oldest_is_the_log_start_and_its_append_time<R: LogRetention>(
     make: impl AsyncFn(u32) -> (Arc<R>, Arc<dyn LogStore>),
     set_time: impl AsyncFn(&R, u32, Offset, i64),
 ) {
-    let oldest = |start, append_us| OldestRetained {
-        start: Offset(start),
-        append_us,
-    };
+    let oldest = |start, append_us| (Offset(start), append_us);
+    let read = |oldest: OldestRetained| (oldest.start, oldest.append_us);
     let (root, log) = make(2).await;
-    assert_eq!(log.oldest(1).await.unwrap(), oldest(0, None));
+    assert_eq!(read(log.oldest(1).await.unwrap()), oldest(0, None));
     log.append(&lease(1), 1, batch(3, 1)).await.unwrap();
     log.append(&lease(1), 1, batch(2, 10)).await.unwrap();
     log.append(&lease(1), 1, batch(1, 20)).await.unwrap();
@@ -1117,13 +1115,13 @@ pub async fn oldest_is_the_log_start_and_its_append_time<R: LogRetention>(
     for (start, at) in [(0, t + 1), (3, t + 30), (5, t + 20)] {
         set_time(&root, physical, Offset(start), at).await;
     }
-    assert_eq!(log.oldest(1).await.unwrap(), oldest(0, Some(t + 1)));
-    assert_eq!(log.oldest(0).await.unwrap(), oldest(0, None));
+    assert_eq!(read(log.oldest(1).await.unwrap()), oldest(0, Some(t + 1)));
+    assert_eq!(read(log.oldest(0).await.unwrap()), oldest(0, None));
     trim_to(&*root, &*log, 1, Offset(3)).await;
-    assert_eq!(log.oldest(1).await.unwrap(), oldest(3, Some(t + 30)));
+    assert_eq!(read(log.oldest(1).await.unwrap()), oldest(3, Some(t + 30)));
     trim_to(&*root, &*log, 1, Offset(6)).await;
-    assert_eq!(log.oldest(1).await.unwrap(), oldest(6, None));
-    assert_eq!(log.oldest(0).await.unwrap(), oldest(0, None));
+    assert_eq!(read(log.oldest(1).await.unwrap()), oldest(6, None));
+    assert_eq!(read(log.oldest(0).await.unwrap()), oldest(0, None));
     assert!(matches!(
         log.oldest(2).await,
         Err(LogError::NoSuchPartition(2))

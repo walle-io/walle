@@ -273,8 +273,21 @@ resolve!(
     resolve_empty_selection_names_oldest_entry,
     resolve_time_refuses_trimmed_partitions,
     resolve_time_sees_a_trim_between_its_reads,
+    resolve_time_accepts_a_quiet_partition,
+    resolve_time_keeps_the_newest_trimmed_time,
+    resolve_time_allows_a_trim_before_the_range,
     from_log_start_clamps,
 );
+
+#[tokio::test]
+async fn resolve_time_falls_back_without_a_record() {
+    resolve_conformance::resolve_time_falls_back_without_a_record(
+        rooted,
+        set_time,
+        async |log: &MemoryLog, physical, to| log.test_trim_unrecorded(physical, to).await,
+    )
+    .await;
+}
 
 #[test]
 #[should_panic(expected = "at least one partition")]

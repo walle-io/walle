@@ -487,16 +487,28 @@ fn trimmed(error: &OpError, since: Option<&str>) -> Option<String> {
     let OpError::Trimmed { keep_is_zero, .. } = error else {
         return None;
     };
-    let mut text = "replay_range_trimmed: entries of the selection were trimmed".to_owned();
-    for p in error.partitions() {
+    let partitions = error.partitions();
+    let certain = partitions.iter().any(|p| p.deleted);
+    let mut text = match certain {
+        true => "replay_range_trimmed: entries of the selection were trimmed",
+        false => "replay_range_trimmed: entries of the selection may have been deleted",
+    }
+    .to_owned();
+    for p in partitions {
         let asked = match p.from {
             Some(from) => format!("offset {from}"),
             None => format!("what was appended since {}", since.unwrap_or("then")),
         };
         let _ = write!(
             text,
-            "\n  partition {}: asked for {asked}; the log starts at {}",
-            p.partition, p.start
+            "\n  partition {}{}: asked for {asked}; the log starts at {}",
+            p.partition,
+            if certain && !p.deleted {
+                " (possibly)"
+            } else {
+                ""
+            },
+            p.start
         );
         if let Some(at) = p.oldest_append_at {
             let _ = write!(text, " (oldest retained entry appended at {at})");

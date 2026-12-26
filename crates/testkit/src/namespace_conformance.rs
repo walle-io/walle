@@ -12,8 +12,8 @@
 use std::time::Duration;
 
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, LogError, LogNamespaces, Offset, OffsetRange, OldestRetained,
-    SHARED_NAMESPACE, WriterLease,
+    ConsumerGroup, ConsumerLease, Deleted, LogError, LogNamespaces, Offset, OffsetRange,
+    OldestRetained, SHARED_NAMESPACE, WriterLease,
 };
 use walle_core::retention::{LimitKind, LogRetention, UnconsumedBound};
 use walle_core::{Change, SourceId};
@@ -599,34 +599,105 @@ pub async fn oldest_spans_the_shared_end<L: LogNamespaces + LogRetention>(
     trim_shared: impl AsyncFn(&L, u32, Offset),
     set_time: impl AsyncFn(&L, u32, Offset, i64),
 ) {
-    let oldest = |start, append_us| OldestRetained {
-        start: Offset(start),
-        append_us,
-    };
+    let oldest = |start, append_us| (Offset(start), append_us);
+    let read = |oldest: OldestRetained| (oldest.start, oldest.append_us);
     let t = 1_700_000_000_000_000;
     let log = seed(1, two_sources()).await;
     let a = log.open(&src("a")).await.unwrap();
     set_time(&log, 0, Offset(0), t).await;
     set_time(&log, 0, Offset(1), t + 10).await;
-    assert_eq!(a.oldest(0).await.unwrap(), oldest(0, Some(t)));
+    assert_eq!(read(a.oldest(0).await.unwrap()), oldest(0, Some(t)));
     a.append(&writer("a"), 0, vec![change_of("a", 10)])
         .await
         .unwrap();
     let base = base_of(&log, "a").await;
     set_time(&log, base, Offset(2), t + 20).await;
     trim_shared(&log, 0, Offset(1)).await;
-    assert_eq!(a.oldest(0).await.unwrap(), oldest(1, Some(t + 10)));
+    assert_eq!(read(a.oldest(0).await.unwrap()), oldest(1, Some(t + 10)));
     trim_shared(&log, 0, Offset(2)).await;
-    assert_eq!(a.oldest(0).await.unwrap(), oldest(2, Some(t + 20)));
+    assert_eq!(read(a.oldest(0).await.unwrap()), oldest(2, Some(t + 20)));
     // A stream with nothing of its own ends where the shared range did.
     let c = log.open(&src("c")).await.unwrap();
-    assert_eq!(c.oldest(0).await.unwrap(), oldest(2, None));
+    assert_eq!(read(c.oldest(0).await.unwrap()), oldest(2, None));
 
     let log = seed(1, two_sources()).await;
     let b = gapped(&log).await;
     let base = base_of(&log, "b").await;
     set_time(&log, base, Offset(4), t + 30).await;
-    assert_eq!(b.oldest(0).await.unwrap(), oldest(4, Some(t + 30)));
+    assert_eq!(read(b.oldest(0).await.unwrap()), oldest(4, Some(t + 30)));
+}
+
+/// What `oldest` says was deleted covers both segments of the stream: trims of the shared range,
+/// recorded or not (`trim_shared`, which records nothing), trims of the namespace's partition,
+/// and a shared range that is still there but out of the stream's reach.
+pub async fn deleted_spans_the_shared_end<L: LogNamespaces + LogRetention>(
+    seed: impl AsyncFn(u32, Vec<(u32, Change)>) -> L,
+    trim_shared: impl AsyncFn(&L, u32, Offset),
+    set_time: impl AsyncFn(&L, u32, Offset, i64),
+) {
+    let t = 1_700_000_000_000_000;
+    let trim = async |log: &L, physical, to| {
+        let bound = UnconsumedBound {
+            to: Offset(to),
+            reason: LimitKind::Messages,
+        };
+        let done = log
+            .trim(physical, Duration::ZERO, u32::MAX, Some(bound))
+            .await;
+        assert_eq!(done.unwrap().expect("lock free").start, Offset(to));
+    };
+    let recorded = |newest_us| Deleted {
+        newest_us,
+        unrecorded_us: None,
+    };
+    let make = async || {
+        let log = seed(1, two_sources()).await;
+        let a = log.open(&src("a")).await.unwrap();
+        for lsn in [10, 11] {
+            a.append(&writer("a"), 0, vec![change_of("a", lsn)])
+                .await
+                .unwrap();
+        }
+        let base = base_of(&log, "a").await;
+        let times = [(0, 0), (0, 1), (base, 2), (base, 3)];
+        for ((physical, start), i) in times.into_iter().zip(0..) {
+            set_time(&log, physical, Offset(start), t + 10 * i).await;
+        }
+        (log, a, base)
+    };
+
+    let (log, a, base) = make().await;
+    let deleted = async || a.oldest(0).await.unwrap().deleted;
+    assert_eq!(deleted().await, recorded(None));
+    trim(&log, 0, 1).await;
+    assert_eq!(deleted().await, recorded(Some(t)));
+    trim(&log, 0, 2).await;
+    assert_eq!(deleted().await, recorded(Some(t + 10)));
+    // A namespace made later has the shared range's past and none of its own.
+    let c = log.open(&src("c")).await.unwrap();
+    assert_eq!(c.oldest(0).await.unwrap().deleted, recorded(Some(t + 10)));
+    trim(&log, base, 3).await;
+    assert_eq!(deleted().await, recorded(Some(t + 20)));
+    assert_eq!(c.oldest(0).await.unwrap().deleted, recorded(Some(t + 10)));
+
+    // Unrecorded in the shared range, recorded in the namespace's.
+    let (log, a, base) = make().await;
+    let unknown = |newest_us| Deleted {
+        newest_us,
+        unrecorded_us: Some(i64::MAX),
+    };
+    trim_shared(&log, 0, Offset(2)).await;
+    assert_eq!(a.oldest(0).await.unwrap().deleted, unknown(None));
+    trim(&log, base, 3).await;
+    assert_eq!(a.oldest(0).await.unwrap().deleted, unknown(Some(t + 20)));
+
+    // The shared range is all there, and the stream starts past it.
+    let (log, a, base) = make().await;
+    set_time(&log, 0, Offset(0), t + 25).await;
+    trim(&log, base, 3).await;
+    let oldest = a.oldest(0).await.unwrap();
+    assert_eq!(oldest.start, Offset(3));
+    assert_eq!(oldest.deleted, recorded(Some(t + 25)));
 }
 
 /// Replay dedupe of writer `reader:a` continues from what it appended to the shared range.

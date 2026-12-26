@@ -662,9 +662,9 @@ impl SqliteLog {
             });
         };
         // Delete them and move the log start past them.
-        let (batches, entries, bytes): (i64, i64, i64) = sqlx::query_as(
+        let (batches, entries, bytes, newest): (i64, i64, i64, Option<i64>) = sqlx::query_as(
             "SELECT count(*), coalesce(sum(end_offset - start_offset), 0), \
-                    coalesce(sum(length(payload)), 0) \
+                    coalesce(sum(length(payload)), 0), max(created_at) \
              FROM log_batches \
              WHERE partition = ?1 AND start_offset >= ?2 AND start_offset < ?3 \
                AND end_offset <= ?3",
@@ -686,12 +686,29 @@ impl SqliteLog {
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
-        sqlx::query("UPDATE log_starts SET start_offset = ?2 WHERE partition = ?1")
-            .bind(p)
-            .bind(hi)
-            .execute(&mut *tx)
-            .await
-            .map_err(backend)?;
+        // What was deleted is recorded with it (`Deleted`), for replays of a time range. A start
+        // other than the recorded one, or without a record other than the partition's first (0,
+        // or `E_i` for a namespace's), was moved by an older version, which records nothing: what
+        // it deleted had been appended by now, read while this holds the writer.
+        sqlx::query(
+            "UPDATE log_starts \
+             SET start_offset = ?2, trimmed_to = ?2, \
+                 trimmed_newest_us = coalesce(max(trimmed_newest_us, ?3), ?3, trimmed_newest_us), \
+                 trimmed_unrecorded_us = CASE \
+                     WHEN start_offset = coalesce(trimmed_to, CASE WHEN ?4 THEN 0 ELSE \
+                         (SELECT end_offset FROM log_legacy WHERE partition = ?5) END) \
+                     THEN trimmed_unrecorded_us ELSE ?6 END \
+             WHERE partition = ?1",
+        )
+        .bind(p)
+        .bind(hi)
+        .bind(newest)
+        .bind(shared)
+        .bind(logical)
+        .bind(now_micros())
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
         // A trim the caller's bound made records what it gave up in this transaction, so no
         // crash can delete the entries without the record (decision N8).
         let mut discard = None;

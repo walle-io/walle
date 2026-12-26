@@ -110,6 +110,7 @@ export function Trimmed({
   onReplayLeft: () => void;
 }) {
   const times = partitions.some((p) => p.oldest_append_at);
+  const unsure = partitions.some((p) => !p.deleted);
   const left = useCallback(() => onReplayLeft(), [onReplayLeft]);
   return (
     <section
@@ -119,12 +120,16 @@ export function Trimmed({
       tabIndex={-1}
     >
       <p className="text-failing text-sm" role="alert">
-        Part of this selection is no longer in the log. Nothing was started.
+        {partitions.some((p) => p.deleted)
+          ? "Part of this selection is no longer in the log."
+          : "Part of this selection may have been deleted from the log."}{" "}
+        Nothing was started.
       </p>
       <Table aria-label="Trimmed partitions">
         <THead>
           <Tr>
             <Th>Partition</Th>
+            {unsure ? <Th>Deleted</Th> : null}
             <Th>Asked for</Th>
             <Th>Log starts at offset</Th>
             {times ? <Th>Oldest retained entry</Th> : null}
@@ -136,6 +141,9 @@ export function Trimmed({
               <Td label="Partition" numeric>
                 {p.partition}
               </Td>
+              {unsure ? (
+                <Td label="Deleted">{p.deleted ? "yes" : "possibly"}</Td>
+              ) : null}
               <Td label="Asked for">
                 {p.from === null || p.from === undefined
                   ? `since ${since ?? "the start time"}`

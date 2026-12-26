@@ -422,27 +422,49 @@ impl PgLog {
             return Ok(Some(trimmed));
         };
         // 6. Delete them and move the log start past them.
-        let (batches, entries, bytes): (i64, i64, i64) = sqlx::query_as(
-            "WITH deleted AS ( \
+        let (batches, entries, bytes, newest): (i64, i64, i64, Option<i64>) =
+            sqlx::query_as(concat!(
+                "WITH deleted AS ( \
                  DELETE FROM walle.log_batches \
                  WHERE partition = $1 AND start_offset >= $2 AND start_offset < $3 \
                    AND end_offset <= $3 \
-                 RETURNING end_offset - start_offset AS entries, octet_length(payload) AS bytes) \
-             SELECT count(*), COALESCE(sum(entries), 0)::int8, COALESCE(sum(bytes), 0)::int8 \
-             FROM deleted",
-        )
-        .bind(p)
-        .bind(start)
-        .bind(hi)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(backend)?;
-        sqlx::query("UPDATE walle.log_starts SET start_offset = $2 WHERE partition = $1")
+                 RETURNING end_offset - start_offset AS entries, octet_length(payload) AS bytes, \
+                           created_at) \
+             SELECT count(*), COALESCE(sum(entries), 0)::int8, COALESCE(sum(bytes), 0)::int8, ",
+                micros!("max(created_at)"),
+                " FROM deleted"
+            ))
             .bind(p)
+            .bind(start)
             .bind(hi)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await
             .map_err(backend)?;
+        // What was deleted is recorded with it (`Deleted`), for replays of a time range. A start
+        // other than the recorded one, or without a record other than the partition's first (0,
+        // or `E_i` for a namespace's), was moved by an older version, which records nothing: what
+        // it deleted had been appended by now, by a clock read under this trim's locks.
+        sqlx::query(concat!(
+            "UPDATE walle.log_starts \
+             SET start_offset = $2, trimmed_to = $2, \
+                 trimmed_newest_us = GREATEST(trimmed_newest_us, $3), \
+                 trimmed_unrecorded_us = CASE \
+                     WHEN start_offset = COALESCE(trimmed_to, CASE WHEN $4 THEN 0 ELSE \
+                         (SELECT end_offset FROM walle.log_legacy WHERE partition = $5) END) \
+                     THEN trimmed_unrecorded_us \
+                     ELSE ",
+            micros!("clock_timestamp()"),
+            " END \
+             WHERE partition = $1"
+        ))
+        .bind(p)
+        .bind(hi)
+        .bind(newest)
+        .bind(shared)
+        .bind(logical)
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
         // 7. A trim the caller's bound made records what it gave up in this transaction, so no
         // crash can delete the entries without the record (decision N8).
         if let Some(bound) = unconsumed

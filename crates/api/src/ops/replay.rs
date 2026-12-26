@@ -242,15 +242,17 @@ impl OpError {
                 .iter()
                 .map(|&(partition, from, start)| TrimmedPartition {
                     partition,
+                    deleted: true,
                     from: Some(from.0),
                     start: start.0,
                     oldest_append_at: None,
                 })
                 .collect(),
-            ReplayError::TimeTrimmed { partitions, .. } => partitions
+            ReplayError::TimeTrimmed { since, partitions } => partitions
                 .iter()
                 .map(|&(partition, oldest)| TrimmedPartition {
                     partition,
+                    deleted: oldest.deleted_since(*since),
                     from: None,
                     start: oldest.start.0,
                     oldest_append_at: oldest.append_us.map(rfc3339),

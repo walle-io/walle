@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use sqlx::{Sqlite, SqliteConnection, Transaction};
 use tokio::time::Instant;
 use walle_core::log::{
-    AppendObserver, AppendPhase, ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError,
+    AppendObserver, AppendPhase, ConsumerGroup, ConsumerLease, Deleted, Floor, LogEntry, LogError,
     LogIdentity, LogNamespaces, LogStore, Namespace, Offset, OffsetRange, OldestRetained,
     SHARED_NAMESPACE, WriterLease,
 };
@@ -19,6 +19,24 @@ use crate::log::{
     BEGIN, Dedupe, FALLBACK_POLL, Inner, SqliteLog, backend, epoch_param, no_head, now_micros,
     offset, offset_param, position_text, skip_replayed,
 };
+
+/// The row of [`LogStore::oldest`]: the stream's start and the append time there, what the trims of
+/// its two partitions recorded, and the newest append time left in a shared partition that the
+/// stream does not reach.
+#[derive(sqlx::FromRow)]
+struct OldestRow {
+    start: i64,
+    append_us: Option<i64>,
+    shared_start: i64,
+    shared_trimmed_to: Option<i64>,
+    shared_newest: Option<i64>,
+    shared_unrecorded: Option<i64>,
+    own_start: i64,
+    own_trimmed_to: Option<i64>,
+    own_newest: Option<i64>,
+    own_unrecorded: Option<i64>,
+    unreachable: Option<i64>,
+}
 
 /// The view of one namespace of a [`SqliteLog`]: its logical partitions, each the (empty) shared
 /// partition up to its end, then the namespace's own physical partition. Created by
@@ -977,17 +995,26 @@ impl LogStore for SqliteNamespace {
         let (logical, physical) = self.partitions_of(partition)?;
         // One statement, so one snapshot. A stream that starts in the shared partition has its
         // first batch there; one that does not starts past every batch of it.
-        let oldest: Option<(i64, Option<i64>)> = sqlx::query_as(concat!(
-            "SELECT stream.start, coalesce( \
+        let row: Option<OldestRow> = sqlx::query_as(concat!(
+            "SELECT stream.*, coalesce( \
                  (SELECT b.created_at FROM log_batches b \
                   WHERE b.partition = ?1 AND b.start_offset >= stream.start \
                   ORDER BY b.start_offset LIMIT 1), \
                  (SELECT b.created_at FROM log_batches b \
                   WHERE b.partition = ?2 AND b.start_offset >= stream.start \
-                  ORDER BY b.start_offset LIMIT 1)) \
+                  ORDER BY b.start_offset LIMIT 1)) AS append_us, \
+                 (SELECT max(b.created_at) FROM log_batches b \
+                  WHERE b.partition = ?1 AND b.start_offset >= stream.shared_start \
+                    AND b.start_offset < stream.start) AS unreachable \
              FROM (SELECT ",
             stream_start!("?3"),
-            " AS start FROM log_starts s, log_starts n \
+            " AS start, s.start_offset AS shared_start, s.trimmed_to AS shared_trimmed_to, \
+                    s.trimmed_newest_us AS shared_newest, \
+                    s.trimmed_unrecorded_us AS shared_unrecorded, \
+                    n.start_offset AS own_start, n.trimmed_to AS own_trimmed_to, \
+                    n.trimmed_newest_us AS own_newest, \
+                    n.trimmed_unrecorded_us AS own_unrecorded \
+              FROM log_starts s, log_starts n \
               WHERE s.partition = ?1 AND n.partition = ?2) AS stream"
         ))
         .bind(logical)
@@ -996,12 +1023,29 @@ impl LogStore for SqliteNamespace {
         .fetch_optional(self.inner.db.reader())
         .await
         .map_err(backend)?;
-        let (start, append_us) = oldest.ok_or_else(|| {
+        let row = row.ok_or_else(|| {
             LogError::Backend(format!("partition {partition} has no log start").into())
         })?;
+        // The shared partition while the stream cannot reach it: what it retains is as good as
+        // deleted, by its newest append time.
+        let shared = Deleted::of_partition(
+            Offset(0),
+            offset(row.shared_start),
+            row.shared_trimmed_to.map(offset),
+            row.shared_newest.max(row.unreachable),
+            row.shared_unrecorded,
+        );
+        let own = Deleted::of_partition(
+            offset(self.shared_end_of(partition)),
+            offset(row.own_start),
+            row.own_trimmed_to.map(offset),
+            row.own_newest,
+            row.own_unrecorded,
+        );
         Ok(OldestRetained {
-            start: offset(start),
-            append_us,
+            start: offset(row.start),
+            append_us: row.append_us,
+            deleted: shared.and(own),
         })
     }
 

@@ -91,6 +91,13 @@ async fn trim_first_batch(app: &App) {
     assert_eq!(view.oldest(0).await.unwrap().start, Offset(2));
 }
 
+/// Partition 0 loses its first batch as an older walle version trims it, recording nothing.
+async fn trim_first_batch_unrecorded(app: &App) {
+    let namespaces = app.log.namespaces().await.unwrap();
+    let main = namespaces.iter().find(|n| n.id == "main").unwrap();
+    app.log.test_trim_unrecorded(main.base, Offset(2)).await;
+}
+
 fn id(reply: &Reply) -> String {
     reply.body["id"].as_str().unwrap().to_owned()
 }
@@ -472,7 +479,7 @@ async fn a_trimmed_offset_range_is_409_naming_each_partition() {
             assert_eq!(reply.body["code"], "replay_range_trimmed");
             assert_eq!(
                 reply.body["partitions"],
-                json!([{ "partition": 0, "from": 1, "start": 2 }])
+                json!([{ "partition": 0, "deleted": true, "from": 1, "start": 2 }])
             );
             let detail = reply.body["detail"].as_str().unwrap();
             assert!(detail.contains("offset 1 was trimmed"), "{detail}");
@@ -513,7 +520,9 @@ async fn a_trimmed_time_range_is_409_with_log_starts() {
                     .ends_with('Z')
             );
             let detail = reply.body["detail"].as_str().unwrap();
-            assert!(detail.contains("may already be deleted"), "{detail}");
+            // The trim recorded what it deleted, so this is certain.
+            assert!(detail.contains("were deleted"), "{detail}");
+            assert_eq!(partitions[0]["deleted"], true);
             assert!(detail.contains("from_log_start"), "{detail}");
             assert_eq!(
                 detail.contains("log.retention.keep is 0"),
@@ -523,6 +532,18 @@ async fn a_trimmed_time_range_is_409_with_log_starts() {
         }
         assert!(holds_nothing(&app).await);
     }
+}
+
+/// A trim of an older version left no record of what it deleted.
+#[tokio::test]
+async fn an_unrecorded_trim_may_have_deleted_entries() {
+    let app = seeded_with(HOUR).await;
+    trim_first_batch_unrecorded(&app).await;
+    let reply = start(&app, json!({ "since": LONG_AGO })).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+    assert_eq!(reply.body["partitions"][0]["deleted"], false);
+    let detail = reply.body["detail"].as_str().unwrap();
+    assert!(detail.contains("may already be deleted"), "{detail}");
 }
 
 #[tokio::test]

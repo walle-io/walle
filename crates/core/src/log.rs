@@ -165,6 +165,71 @@ pub struct OldestRetained {
     /// When the first retained batch (in offset order) was appended, in unix microseconds by the
     /// log's clock. `None` when nothing is retained.
     pub append_us: Option<i64>,
+    /// What is known of the batches before `start`.
+    pub deleted: Deleted,
+}
+
+/// What a stream's trims recorded of the batches they deleted. The default: nothing was deleted.
+///
+/// A trim records, in the transaction that deletes, the newest append time it ever deleted from
+/// the partition and the log start it left. A start that is not the recorded one was moved by a
+/// trim that records nothing (an older walle version), and so was a moved one with no record.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Deleted {
+    /// The newest append time, in unix microseconds, among the batches known to be deleted: the
+    /// maximum, as append times can be slightly out of offset order.
+    pub newest_us: Option<i64>,
+    /// Batches appended up to this time may have been deleted without being counted in
+    /// `newest_us`: `i64::MAX` when the last trim left no record, else the time of the last trim
+    /// that found one without. `None` when every deletion was recorded.
+    pub unrecorded_us: Option<i64>,
+}
+
+impl Deleted {
+    /// Of one physical partition, for a store. `origin` is the log start the partition was created
+    /// with and `start` its log start now; the rest is what its trims recorded.
+    pub fn of_partition(
+        origin: Offset,
+        start: Offset,
+        trimmed_to: Option<Offset>,
+        newest_us: Option<i64>,
+        unrecorded_us: Option<i64>,
+    ) -> Self {
+        let recorded = trimmed_to.unwrap_or(origin) == start;
+        Self {
+            newest_us,
+            unrecorded_us: if recorded {
+                unrecorded_us
+            } else {
+                Some(i64::MAX)
+            },
+        }
+    }
+
+    /// Of two segments of one stream.
+    #[must_use]
+    pub fn and(self, other: Self) -> Self {
+        Self {
+            newest_us: self.newest_us.max(other.newest_us),
+            unrecorded_us: self.unrecorded_us.max(other.unrecorded_us),
+        }
+    }
+}
+
+impl OldestRetained {
+    /// Whether a batch appended at or after `since_us` is known to be deleted.
+    pub fn deleted_since(&self, since_us: i64) -> bool {
+        self.deleted.newest_us.is_some_and(|at| at >= since_us)
+    }
+
+    /// Whether a batch appended at or after `since_us` may be deleted. Where deletions went
+    /// unrecorded at or after that time, the oldest retained batch decides: they came before it,
+    /// so it must not be newer than `since_us`.
+    pub fn may_miss_since(&self, since_us: i64) -> bool {
+        self.deleted_since(since_us)
+            || (self.deleted.unrecorded_us.is_some_and(|at| at >= since_us)
+                && self.append_us.is_none_or(|at| at > since_us))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -458,10 +523,12 @@ pub trait LogStore: Send + Sync {
     /// stream can reach from its start counts. Scans the partition's batches.
     async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError>;
 
-    /// The log start of `partition` and the append time of the batch there, read together: no
-    /// trim or append falls between the two. A stream that still reaches the shared range starts
-    /// in it; one that does not leaves that range's batches out. No default: a wrapper must
-    /// delegate it, or a replay could not tell a trimmed range from a complete one.
+    /// The log start of `partition`, the append time of the batch there and what is known of the
+    /// batches deleted before it, read together: no trim or append falls between them. A stream
+    /// that still reaches the shared range starts in it; one that does not leaves that range's
+    /// batches out, and those still there count as deleted. What was deleted covers both
+    /// segments. No default: a wrapper must delegate it, or a replay could not tell a trimmed
+    /// range from a complete one.
     async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError>;
 
     /// The identity of this log, and whether `group`'s unidentified sink positions are its own.
