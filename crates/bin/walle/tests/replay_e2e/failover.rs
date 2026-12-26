@@ -104,12 +104,19 @@ async fn fails_over(fault: Fault) {
         }
         Fault::Freeze => {
             runner.signal("STOP");
-            // Of the next run too: it stops in the middle.
+            // Of the next run too: it stops in the middle. One call may have the whole second's
+            // allowance, so a partition that had one from each run could reach its end, and then
+            // no call of it would wait: only the others get one now.
             let first_run = before.epoch;
+            let had_one: BTreeSet<u64> = (cursors.iter())
+                .filter(|(_, cursor)| **cursor > 0)
+                .map(|(partition, _)| u64::from(*partition))
+                .collect();
             let mut accepted = 0;
             gate.rule(move |call| {
                 assert!(call.run() != Some(first_run), "it is frozen: {call:?}");
-                if accepted >= RATE {
+                let partition = call.number("walle-partition").expect("a partition");
+                if accepted >= RATE || had_one.contains(&partition) {
                     return gate::Answer::Hold;
                 }
                 accepted += call.changes.len();
