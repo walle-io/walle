@@ -45,6 +45,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use walle_core::SourceId;
+use walle_core::cluster::ClusterMode;
 use walle_core::emit::{BlockMap, Blocked};
 use walle_core::instances::{InstanceRegistry, LogSummary, is_stale};
 use walle_core::log::{LogError, Offset, SHARED_NAMESPACE};
@@ -61,6 +62,9 @@ use crate::config::Config;
 
 /// Minimum time between two warnings about a failing store.
 const ERROR_WARN_EVERY: Duration = Duration::from_secs(60);
+/// Minimum time between two deletions of the leases of ended replays. A leftover row costs a little
+/// at every renewal and nothing else.
+const CLEAR_LEASES_EVERY: Duration = Duration::from_secs(60);
 /// How often a block is logged again while it lasts.
 const BLOCK_WARN_EVERY: Duration = Duration::from_secs(60);
 /// How often each orphaned group is logged again (D4).
@@ -98,6 +102,9 @@ pub struct JanitorSettings {
     pub replays: Arc<dyn ReplayStore>,
     /// What one replay alone may hold (`log.replay.max_backlog`).
     pub replay_limits: ReplayLimits,
+    /// `cluster.mode: distributed`: replays run under leases, and one whose runner died leaves its
+    /// lease's row behind.
+    pub replay_leases: bool,
 }
 
 impl JanitorSettings {
@@ -121,6 +128,7 @@ impl JanitorSettings {
             registry,
             replays,
             replay_limits: config.log.replay.limits(),
+            replay_leases: config.cluster_mode() == ClusterMode::Distributed,
         }
     }
 }
@@ -206,6 +214,7 @@ pub fn spawn(
             vacuuming: None,
             error_warned: None,
             replays_warned: None,
+            leases_cleared: None,
             forget_warned: HashMap::new(),
         };
         let mut ticker = tokio::time::interval(janitor.settings.interval);
@@ -266,6 +275,8 @@ struct Janitor {
     error_warned: Option<Instant>,
     /// When a failure to read or release what replays hold was last logged.
     replays_warned: Option<Instant>,
+    /// When the leases of ended replays were last cleared.
+    leases_cleared: Option<Instant>,
     /// When each orphan that could not be forgotten was last logged.
     forget_warned: HashMap<String, Instant>,
 }
@@ -382,11 +393,16 @@ impl Janitor {
     /// created or ended since, so nothing is deleted on its account). The next tick trims. A
     /// failing store is logged and does not hold up the rest of the tick.
     ///
-    /// The lease of a replay that ended after its runner died is deleted in every tick: such a
-    /// replay has no group in the log any more.
+    /// The lease of a replay that ended after its runner died is deleted here too, at most every
+    /// [`CLEAR_LEASES_EVERY`], and whether or not the log has a replay's group: such a replay has
+    /// none any more.
     async fn end_replays(&mut self, usage: &LogUsage, holds: &[ReplayHold]) {
-        if let Err(error) = self.settings.replays.clear_ended_leases().await {
-            self.warn_replays(&error);
+        let due = |at: Instant| at.elapsed() >= CLEAR_LEASES_EVERY;
+        if self.settings.replay_leases && self.leases_cleared.is_none_or(due) {
+            self.leases_cleared = Some(Instant::now());
+            if let Err(error) = self.settings.replays.clear_ended_leases().await {
+                self.warn_replays(&error);
+            }
         }
         if !usage.has_replay_groups() {
             return;
@@ -1451,6 +1467,7 @@ mod tests {
             registry,
             replays: Arc::new(MemoryReplays::new(Arc::new(MemoryLog::new(1)))),
             replay_limits: ReplayLimits::default(),
+            replay_leases: false,
         }
     }
 
@@ -2996,9 +3013,17 @@ mod tests {
     }
 
     /// The lease of a replay whose runner died is cleared after the replay has ended, when none of
-    /// its rows are in the log any more.
+    /// its rows are in the log any more: once a minute, and only where there are leases.
     #[tokio::test]
     async fn leases_of_ended_replays_are_cleared_without_a_group_in_the_log() {
+        for replay_leases in [true, false] {
+            let cleared = leases_cleared(replay_leases).await;
+            assert_eq!(cleared, usize::from(replay_leases));
+        }
+    }
+
+    /// How often the leases of ended replays were cleared within a few ticks.
+    async fn leases_cleared(replay_leases: bool) -> usize {
         let log = Arc::new(MemoryLog::new(1));
         fill(&log, 0, 2, 10).await;
         commit(&log, "live", 0, 10).await;
@@ -3009,13 +3034,14 @@ mod tests {
         });
         let settings = JanitorSettings {
             replays: store.clone(),
+            replay_leases,
             ..settings(&["live"], Fixed::with(&["live"]))
         };
         let limits: Limits = Arc::new(|_| BacklogLimits::default());
         let mut running = start(log, settings, limits);
-        running.ticks(2).await;
-        assert!(store.cleared.load(Ordering::SeqCst) > 0);
+        running.ticks(4).await;
         running.stop().await;
+        store.cleared.load(Ordering::SeqCst)
     }
 
     /// An orphan that cannot be forgotten stays one, and the tick goes on: the block state is

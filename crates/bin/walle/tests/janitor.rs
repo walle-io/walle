@@ -192,6 +192,7 @@ fn settings(configured: &[&str], registry: Arc<dyn InstanceRegistry>) -> Janitor
         // No replays: these logs have none.
         replays: Arc::new(MemoryReplays::new(Arc::new(MemoryLog::new(1)))),
         replay_limits: ReplayLimits::default(),
+        replay_leases: false,
     }
 }
 

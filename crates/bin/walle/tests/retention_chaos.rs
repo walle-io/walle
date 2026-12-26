@@ -290,6 +290,7 @@ fn spawn_janitor(log: ProcLog, registry: Arc<dyn InstanceRegistry>) -> JoinHandl
         // No replays: these logs have none.
         replays: Arc::new(MemoryReplays::new(Arc::new(MemoryLog::new(1)))),
         replay_limits: ReplayLimits::default(),
+        replay_leases: false,
     };
     // The paused pipeline blocks at `BLOCK_AT` entries, which its pause exceeds; nothing else
     // has a limit.
