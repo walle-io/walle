@@ -1,8 +1,30 @@
 //! Replays end to end through the `walle` binary: a Postgres source, a pipeline with a webhook sink
 //! and a named replay target with a receiver of its own. Replays are created through the store,
 //! as whoever starts one does.
+//!
+//! The other modules, in `replay_e2e/`: two members of which one dies or freezes (`failover`),
+//! Kafka transactions (`kafka`), a normal stop, a fenced receiver and retention (`delivery`), how a
+//! replay is started (`start`), an SQS FIFO queue (`sqs`), and Python functions (`python`, with the
+//! feature of that name; the only one that needs no Docker).
 
 mod common;
+#[path = "replay_e2e/delivery.rs"]
+mod delivery;
+#[path = "replay_e2e/failover.rs"]
+mod failover;
+#[path = "replay_e2e/gate.rs"]
+mod gate;
+#[cfg(feature = "kafka")]
+#[path = "replay_e2e/kafka.rs"]
+mod kafka;
+#[cfg(feature = "python")]
+#[path = "replay_e2e/python.rs"]
+mod python;
+#[cfg(feature = "sqs")]
+#[path = "replay_e2e/sqs.rs"]
+mod sqs;
+#[path = "replay_e2e/start.rs"]
+mod start;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -137,12 +159,50 @@ enum Mode {
     Sqlite,
 }
 
+/// What a test sets up besides the usual.
+struct Setup {
+    mode: Mode,
+    /// The pipeline's sink (a YAML flow mapping); `None`: the webhook `live`.
+    sink: Option<String>,
+    /// More replay targets, each `name: { .. }`.
+    targets: Vec<String>,
+    /// `log.retention`, a YAML flow mapping.
+    retention: &'static str,
+    /// More top-level sections.
+    more: &'static str,
+    /// `cluster.lease_ttl` ([`Mode::Distributed`]).
+    lease_ttl: &'static str,
+    /// walle's environment besides this process's.
+    env: &'static [(&'static str, &'static str)],
+    /// The arguments of the walle that [`Harness::start`] starts.
+    args: &'static [&'static str],
+}
+
+impl Setup {
+    fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            sink: None,
+            targets: vec![],
+            retention: "{ keep: 1h }",
+            more: "",
+            lease_ttl: "6s",
+            env: &[],
+            args: &[],
+        }
+    }
+}
+
 struct Harness {
     _pg: PgContainer,
     _dir: tempfile::TempDir,
     _servers: [MockServer; 2],
     src: String,
+    /// The system DB's URL.
+    sys: String,
     yaml: String,
+    env: &'static [(&'static str, &'static str)],
+    args: &'static [&'static str],
     live: Hook,
     side: Hook,
     log: Arc<dyn walle_core::log::LogStore>,
@@ -151,6 +211,11 @@ struct Harness {
 
 impl Harness {
     async fn new(mode: Mode) -> Self {
+        Self::with(Setup::new(mode)).await
+    }
+
+    async fn with(setup: Setup) -> Self {
+        let mode = setup.mode;
         init_tracing();
         let pg = PgContainer::start().await;
         pg.create_db("src").await;
@@ -171,30 +236,42 @@ impl Harness {
         let (live_server, live) = Hook::start().await;
         let (side_server, side) = Hook::start().await;
         let cluster = match mode {
-            Mode::Distributed => {
-                "cluster: { mode: distributed, lease_ttl: 6s, renew_interval: 1s }"
-            }
-            _ => "",
+            Mode::Distributed => format!(
+                "cluster: {{ mode: distributed, lease_ttl: {}, renew_interval: 1s }}",
+                setup.lease_ttl
+            ),
+            _ => String::new(),
         };
+        let sink = setup.sink.unwrap_or_else(|| {
+            format!(
+                r#"{{ kind: webhook, config: {{ url: "{}/hook" }} }}"#,
+                live_server.uri()
+            )
+        });
+        let targets: String = (setup.targets.iter())
+            .map(|target| format!("        {target}\n"))
+            .collect();
         let yaml = format!(
             r#"
 system_db: "{sys}"
-log: {{ partitions: {PARTITIONS}, retention: {{ keep: 1h }} }}
+log: {{ partitions: {PARTITIONS}, retention: {retention} }}
 {cluster}
+{more}
 sources:
   - {{ id: e2e, kind: postgres, connection: "{src}", publication: e2e_pub }}
 pipelines:
   - id: {PIPELINE}
     source: e2e
-    sink: {{ kind: webhook, config: {{ url: "{live}/hook" }} }}
+    sink: {sink}
     on_failure: {{ retry: {{ initial: 50ms, max: 500ms }} }}
     replay:
       targets:
-        side: {{ kind: webhook, config: {{ url: "{side}/side" }} }}
+        side: {{ kind: webhook, delivery: at_least_once, config: {{ url: "{side}/side" }} }}
         away: {{ kind: webhook, delivery: at_most_once, config: {{ url: "http://127.0.0.1:9/" }} }}
-"#,
-            live = live_server.uri(),
+{targets}"#,
             side = side_server.uri(),
+            retention = setup.retention,
+            more = setup.more,
         );
         let config = Config::parse_with_env(&yaml, |_| None).expect("a valid config");
         let mut out = Vec::new();
@@ -215,7 +292,10 @@ pipelines:
             _dir: dir,
             _servers: [live_server, side_server],
             src,
+            sys,
             yaml,
+            env: setup.env,
+            args: setup.args,
             live,
             side,
         }
@@ -224,7 +304,8 @@ pipelines:
     /// Starts walle and waits until it streams: a change made before the slot exists is not
     /// captured.
     async fn start(&self) -> Proc {
-        let mut walle = Proc::spawn(&self.yaml, "10s");
+        let walle = env!("CARGO_BIN_EXE_walle").as_ref();
+        let mut walle = Proc::spawn_bin(walle, &self.yaml, "10s", self.args, self.env);
         walle.wait_ready("e2e").await;
         let mut conn = PgConnection::connect(&self.src).await.expect("connect");
         let deadline = Instant::now() + WAIT;
@@ -240,6 +321,45 @@ pipelines:
             }
             assert!(Instant::now() < deadline, "no active replication slot");
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Another member beside `first`, once both are known to the cluster as able to run replays.
+    async fn join(&self, first: &mut Proc) -> Proc {
+        let mut second = Proc::spawn(&self.yaml, "10s");
+        let mut sys = PgConnection::connect(&self.sys).await.expect("connect");
+        let deadline = Instant::now() + WAIT;
+        loop {
+            assert!(first.running() && second.running(), "walle exited");
+            let members = "select count(*) from walle.members \
+                           where scope = $1 and expires_at > now()";
+            let members: i64 = sqlx::query_scalar(members)
+                .bind(walle_core::replay::REPLAYS_SCOPE)
+                .fetch_one(&mut sys)
+                .await
+                .expect("the members");
+            if members == 2 {
+                return second;
+            }
+            assert!(Instant::now() < deadline, "{members} members, not 2");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Returns once the pipeline has delivered and committed everything in the log.
+    async fn live_settled(&self) {
+        let group = walle_core::log::ConsumerGroup(PIPELINE.into());
+        let deadline = Instant::now() + WAIT;
+        for partition in 0..PARTITIONS {
+            loop {
+                let end = self.log.end(partition).await.expect("the end");
+                let committed = self.log.committed(&group, partition).await;
+                if committed.expect("the log").unwrap_or(Offset(0)) >= end {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "live does not settle");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
 
@@ -348,8 +468,26 @@ pipelines:
     }
 }
 
-async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + WAIT;
+/// The epochs of the runs of replay `id` that `walle` has started, by its log.
+fn runs_of(walle: &Proc, id: &ReplayId) -> Vec<u64> {
+    let entry = |line: &str| serde_json::from_str::<Json>(line).ok();
+    let started = |entry: &Json| {
+        let message = &entry["fields"]["message"];
+        entry["fields"]["replay"] == id.0.as_str()
+            && (message == "replay started" || message == "replay resumed")
+    };
+    (walle.output().lines().filter_map(entry))
+        .filter(started)
+        .map(|entry| entry["fields"]["epoch"].as_u64().expect("an epoch"))
+        .collect()
+}
+
+async fn until(what: &str, done: impl FnMut() -> bool) {
+    until_within(WAIT, what, done).await;
+}
+
+async fn until_within(limit: Duration, what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
     while !done() {
         assert!(Instant::now() < deadline, "{what}");
         tokio::time::sleep(Duration::from_millis(20)).await;

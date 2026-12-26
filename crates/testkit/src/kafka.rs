@@ -321,6 +321,25 @@ impl KafkaContainer {
             .await;
     }
 
+    /// Limits what the clients with `client_id` produce to `bytes_per_second`, or (`None`) lifts the
+    /// limit. The broker takes a batch and then lets the client wait up to 11 s for the next, so
+    /// a transaction of several batches stays open for seconds with records in it.
+    ///
+    /// # Panics
+    /// If the broker does not take the setting.
+    pub async fn limit_producer(&self, client_id: &str, bytes_per_second: Option<u32>) {
+        let change = match bytes_per_second {
+            Some(rate) => format!("--add-config producer_byte_rate={rate}"),
+            None => "--delete-config producer_byte_rate".to_owned(),
+        };
+        // On the broker's own listener: the client one is advertised at the host's port.
+        let script = format!(
+            "/opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9094 --alter \
+             --entity-type clients --entity-name '{client_id}' {change}"
+        );
+        self.supervised().sh(&script).await;
+    }
+
     /// The container's IP on the Docker bridge network.
     ///
     /// # Panics
