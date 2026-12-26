@@ -1,0 +1,40 @@
+# The stack of replays.spec.ts (ui/e2e/stack.ts fills the WALLE_E2E_* variables of the `tokens` mode,
+# the spec WALLE_E2E_RECEIVER): the log keeps what was delivered, so that it can be replayed.
+system_db: ${WALLE_E2E_SYSTEM_DB}
+system_db_migrations: auto
+log: { partitions: 4, retention: { keep: 1h, interval: 100ms } }
+admin: { listen: "127.0.0.1:${WALLE_E2E_ADMIN_PORT}" }
+sources:
+  - id: main
+    kind: postgres
+    connection: ${WALLE_E2E_SOURCE_DB}
+    publication: walle_pub
+pipelines:
+  - id: orders
+    source: main
+    sink: { kind: stdout }
+    # The spec's own receiver, in the test process.
+    replay:
+      targets:
+        receiver:
+          {
+            kind: webhook,
+            delivery: at_least_once,
+            config: { url: "${WALLE_E2E_RECEIVER}", timeout_ms: 600000 },
+          }
+api:
+  listen: "127.0.0.1:${WALLE_E2E_API_PORT}"
+  auth:
+    methods: [ tokens ]
+    tokens:
+      # viewer: no data:read, so no tail and no row data.
+      - { id: viewer, hash: "${WALLE_E2E_TOKEN_VIEWER_HASH}", role: viewer }
+      # operator: changes things, and may read row data.
+      - {
+          id: operator,
+          hash: "${WALLE_E2E_TOKEN_OPERATOR_HASH}",
+          role: operator,
+          permissions: [ "data:read" ],
+        }
+  session:
+    key: "${WALLE_E2E_SESSION_KEY}"

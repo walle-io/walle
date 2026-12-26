@@ -1,3 +1,4 @@
+import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
 import { test as base } from "@playwright/test";
 import type { Mode, Stack } from "./stack";
@@ -117,6 +118,19 @@ export async function forBothThemes(
     await page.emulateMedia({ colorScheme: scheme });
     await fn(scheme);
   }
+}
+
+/** What axe finds on the page as it is, of the impacts `serious` and `critical`. */
+export async function seriousViolations(page: Page): Promise<string[]> {
+  const { violations } = await new AxeBuilder({ page }).analyze();
+  return violations
+    .filter((v) => v.impact === "serious" || v.impact === "critical")
+    .map(
+      (v) =>
+        `${v.impact} ${v.id}: ${v.help}\n${v.nodes
+          .map((n) => `  ${n.target.join(" ")}  ${n.failureSummary ?? ""}`)
+          .join("\n")}`
+    );
 }
 
 /** Inserts `count` orders, one statement each, so they arrive as separate changes. */

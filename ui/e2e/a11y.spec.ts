@@ -1,9 +1,9 @@
-import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
 import {
   expect,
   forBothThemes,
   insertOrders,
+  seriousViolations,
   signedIn,
   test,
 } from "./fixtures";
@@ -153,18 +153,6 @@ test.beforeAll(async ({ stacks }) => {
   const stack = await stacks.get("oidc");
   await insertOrders(stack, "a11y", 3);
 });
-
-async function seriousViolations(page: Page): Promise<string[]> {
-  const { violations } = await new AxeBuilder({ page }).analyze();
-  return violations
-    .filter((v) => v.impact === "serious" || v.impact === "critical")
-    .map(
-      (v) =>
-        `${v.impact} ${v.id}: ${v.help}\n${v.nodes
-          .map((n) => `  ${n.target.join(" ")}  ${n.failureSummary ?? ""}`)
-          .join("\n")}`
-    );
-}
 
 for (const { width, height } of WIDTHS) {
   for (const screen of SCREENS) {

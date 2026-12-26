@@ -32,6 +32,8 @@ export interface Stack {
   /** Dex's issuer, `oidc` only. */
   dex?: { alice: DexUserLogin; bob: DexUserLogin; issuer: string };
   mode: Mode;
+  /** Runs a query in walle's system database; its rows, a line each, the columns separated by `|`. */
+  querySystem: (q: string) => Promise<string[]>;
   /** Runs SQL in the source database (`app`) as the superuser. */
   sql: (q: string) => Promise<void>;
   stop: () => Promise<void>;
@@ -153,7 +155,7 @@ function runLabel(): string {
 
 async function startPostgres(): Promise<{
   id: string;
-  sql: (database: string, q: string) => Promise<void>;
+  sql: (database: string, q: string) => Promise<string>;
 }> {
   const id = (
     await run("docker", [
@@ -177,8 +179,8 @@ async function startPostgres(): Promise<{
       "fsync=off",
     ])
   ).trim();
-  const sql = async (database: string, q: string) => {
-    await run(
+  const sql = (database: string, q: string) =>
+    run(
       "docker",
       [
         "exec",
@@ -193,15 +195,16 @@ async function startPostgres(): Promise<{
         database,
         "-v",
         "ON_ERROR_STOP=1",
-        "-q",
+        "-qAt",
         "-f",
         "-",
       ],
       { input: q }
     );
-  };
   // The image's init server listens on the socket only, so a TCP answer is the final server.
-  await until("postgres", 60_000, () => sql("postgres", "select 1;"));
+  await until("postgres", 60_000, async () => {
+    await sql("postgres", "select 1;");
+  });
   return { id, sql };
 }
 
@@ -464,7 +467,11 @@ export async function startStack(
       baseURL,
       dex,
       mode,
-      sql: (q) => pg.sql("app", q),
+      querySystem: async (q) =>
+        (await pg.sql("walle", q)).split("\n").filter(Boolean),
+      sql: async (q) => {
+        await pg.sql("app", q);
+      },
       stop,
       tokens,
     };
