@@ -282,7 +282,7 @@ after 30 s (`503`).
 TOKEN=walle.ci-bot.…
 curl -s -H "authorization: Bearer $TOKEN" http://walle:8464/api/v1/pipelines/users-to-hook
 curl -s -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
-  -d '{"all_dead": true}' http://walle:8464/api/v1/pipelines/users-to-hook/dlq/retry
+  -d '{"ids": [12, 15]}' http://walle:8464/api/v1/pipelines/users-to-hook/dlq/retry
 ```
 
 ## Pausing a pipeline

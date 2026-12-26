@@ -9,6 +9,10 @@ A replay reads changes that are still in walle's log and delivers them once more
 sink or to another sink you configured for it. Live delivery goes on beside it: a replay has its
 own place in the log, and never moves the pipeline's.
 
+Before you send anything to a consumer that is live, read
+[Order against live delivery](#order-against-live-delivery). One that keeps the latest value per key
+needs its stored offsets reset first, and a replay **without the `--until`** that this example has.
+
 ```sh
 # See what would be sent. Creates and holds nothing.
 walle replay start --pipeline orders \
@@ -20,10 +24,6 @@ walle replay start --pipeline orders \
 walle replay status rp-7-4f2a9c1e
 walle replay cancel rp-7-4f2a9c1e
 ```
-
-Before you send anything to a consumer that is live, read
-[Order against live delivery](#order-against-live-delivery). One that keeps the latest value per key
-needs its stored offsets reset first, and a replay **without `--until`**.
 
 ## Set `keep` before you need it
 
@@ -430,9 +430,12 @@ partition 1: offsets 0..870, cursor 870
 error: the kafka sink did not take the change; walle's log has its error (partition 0, offset 412)
 ```
 
-Start a new replay from each cursor to the end of its range, **with the same target, tables and
-keys**: without them it sends everything, to the pipeline's own sink. Leave out partitions that are
-done:
+**If `delivery` is `at_most_once`, go to [Send the undelivered changes](#send-the-undelivered-changes)
+instead**: starting at the cursor leaves out the ones that were lost.
+
+Otherwise start a new replay from each cursor to the end of its range, **with the same target, tables
+and keys** (and `--rate`, if the status shows one): without them it sends everything, to the
+pipeline's own sink. Leave out partitions that are done:
 
 ```sh
 walle replay start --pipeline orders --range 0:412..900 --target side --table public.orders
@@ -471,7 +474,8 @@ and loses another batch. But do not wait long, because the log may delete the en
 
 The undelivered offsets are only what was lost. A failed replay also has the rest of its ranges to
 send, so start a new one from the **first undelivered offset** of each partition to the end of its range,
-again with the same target, tables and keys. A partition that lost nothing starts at its cursor:
+again with the same target, tables and keys (and `--rate`, if the status shows one). A partition that
+lost nothing starts at its cursor:
 
 ```sh
 walle replay start --pipeline orders --range 0:400..900 --range 1:859..870 --target side
@@ -506,32 +510,49 @@ In all of them, `--dry-run` first: read `destination`, any `warning`, and the nu
 
 It was down, or stored the wrong thing, from 09:00 to 10:00 UTC, and is healthy again.
 
-**First, does walle still have the changes to deliver?** If the consumer answered with errors, they are
-not lost under `at_least_once` and `exactly_once`:
+**First: does the consumer apply state** (a table, a cache, an index)? Then make sure that it skips a
+change with an older offset, as [Order against live delivery](#if-the-consumer-applies-state) says. A
+replay can bring it an old value after a newer one, and so can a dead-letter retry with
+`on_failure.exhausted: skip`. If it cannot skip them, send neither: use a
+[backfill](/walle/operations/backfills/).
+
+**Second: does walle still have the changes to deliver?** If the consumer answered with errors, look at
+the [dead-letter queue](/walle/operations/dlq/). Each list shows only the oldest 50 unless you raise
+`--limit` (if you get as many as the limit, raise it further), and `CREATED` is when a change was
+parked:
 
 ```sh
-walle dlq list --pipeline orders
+walle dlq list --pipeline orders --status retrying --limit 1000
+walle dlq list --pipeline orders --status dead --limit 1000
 ```
 
-- `retrying`: walle sends them again by itself. Do nothing.
-- `dead`: they wait for you. `walle dlq retry --pipeline orders --all-dead` sends them.
-  With `exhausted: skip` they arrive after later changes of their keys.
-- Under `exactly_once` an outage holds the pipeline, which goes on by itself.
-- Under `at_most_once` they were dropped. Replay them.
+- **`retrying`**: walle sends them again by itself, except those that wait behind a `dead` change of the
+  same key. Those follow once it is retried or removed.
+- **`dead`**: they wait for you. Send the ones from that hour by their `ID`:
 
-Replay what the consumer accepted and then lost or stored wrongly, or what `at_most_once` dropped.
+  ```sh
+  walle dlq retry --pipeline orders --id 12 --id 15
+  ```
 
-**If it applies state** (a table, a cache, an index), do what
-[Order against live delivery](#if-the-consumer-applies-state) says: check that it applies only newer
-offsets, reset the stored offsets of the affected keys, then replay from a little before the hour **up
-to now**:
+  `--all-dead` in place of the ids sends **every** dead change of the pipeline to the live sink, however
+  old, and does not ask. With `on_failure.exhausted: skip` retried changes arrive after later changes of
+  their keys.
+
+- **Nothing there?** Under `exactly_once` an outage holds the pipeline, which goes on by itself. Under
+  `at_most_once` the changes were dropped: replay them.
+
+**Third: replay** what the consumer accepted and then lost or stored wrongly, or what `at_most_once`
+dropped.
+
+If it applies state, reset the stored offsets of the affected keys, then replay from a little before
+the hour **up to now**:
 
 ```sh
 walle replay start --pipeline orders --since 2026-01-02T08:55:00Z --dry-run
 walle replay start --pipeline orders --since 2026-01-02T08:55:00Z
 ```
 
-**If it only appends**, the hour is enough, with a few minutes on either side:
+If it only appends, the hour is enough, with a few minutes on either side:
 
 ```sh
 walle replay start --pipeline orders \
@@ -544,6 +565,10 @@ Add `--rate 500`, or what the consumer can take, if it must keep up with live ch
 with `walle replay status <id>` until it is `completed`, and check that `undelivered` is 0.
 
 ### Send one customer's changes again
+
+These commands replay **up to now**, to the live sink. A consumer that applies state must skip older
+offsets and needs its stored offsets for these keys reset first, as
+[above](#if-the-consumer-applies-state).
 
 By the key of the table:
 
@@ -566,8 +591,6 @@ walle replay start --pipeline orders --since 2026-01-02T00:00:00Z \
   add their keys from another record, or replay the table without keys.
 - **A replay takes at most 1,000 keys**, and more are refused. Split the file
   (`split -l 1000 keys.jsonl keys-`) and start one replay per part. They run one after the other.
-- Both commands replay up to now. A consumer that applies state needs its offsets for these keys reset
-  first, as [above](#if-the-consumer-applies-state).
 - The file holds row data: delete it afterwards.
 
 With `--keys-file -` the keys come from standard input. walle then cannot ask, so `--yes` is needed: do
