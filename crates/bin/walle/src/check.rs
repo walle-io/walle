@@ -18,7 +18,7 @@ use walle_core::sink::{DeliveryGuarantee, SinkCheck, SinkRegistry};
 use walle_source_postgres::preflight::{SourceTarget, check_source};
 use walle_source_postgres::{EnrichStartError, PgEnricher};
 
-use crate::config::{Config, PipelineConfig, SystemBackend, SystemDbMigrations};
+use crate::config::{Config, PipelineConfig, ReplayConfig, SystemBackend, SystemDbMigrations};
 use crate::migrate::{pending_list, status_all};
 use crate::redact::passwords;
 use crate::registry::default_sink_registry;
@@ -189,12 +189,15 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
 }
 
 /// What the config alone says of replays: a `log.replay.max_backlog` limit above its
-/// `log.backlog` one, replay targets while nothing is retained, and targets whose address the
+/// `log.backlog` one, if it has replay targets or a `log.replay` other than the default, replay targets while nothing is retained, and targets whose address the
 /// pipeline's `route` replaces.
 fn replay_config_findings(config: &Config, registry: &SinkRegistry) -> Vec<Finding> {
     let mut findings = Vec::new();
     let backlog = &config.log.backlog;
     let replay = &config.log.replay.max_backlog;
+    // Nobody who has not set up replays has to think about their limits.
+    let set_up = config.log.replay != ReplayConfig::default()
+        || (config.pipelines.iter()).any(|p| p.replay_targets().next().is_some());
     // An unset `max_bytes` is no limit, above any set one. `max_messages` is unset by default,
     // with `max_bytes` bounding a replay all the same, so only a set one is compared.
     let above = [
@@ -211,7 +214,7 @@ fn replay_config_findings(config: &Config, registry: &SinkRegistry) -> Vec<Findi
                 .is_some_and(|b| replay.max_messages.is_some_and(|r| r > b)),
         ),
     ];
-    for (field, _) in above.iter().filter(|(_, above)| *above) {
+    for (field, _) in above.iter().filter(|(_, above)| set_up && *above) {
         findings.push(Finding::new(
             "log",
             "replay_max_backlog",
@@ -1209,6 +1212,24 @@ pipelines:
                 ),
             }
         }
+    }
+
+    /// Without replays in the config its default limit is no news, whatever `log.backlog` is; with
+    /// a replay target it is.
+    #[tokio::test]
+    async fn check_says_nothing_of_replay_limits_without_replays() {
+        let yaml = MINIMAL.replace(
+            "sources:",
+            "log: { backlog: { max_bytes: 1GiB } }\nsources:",
+        );
+        let (ok, out) = check_yaml(&yaml, false, false).await;
+        assert!(ok && !out.contains("replay_max_backlog"), "{out}");
+        let yaml = yaml.replace(
+            "sink: { kind: stdout }",
+            "sink: { kind: stdout }, replay: { targets: { side: { kind: stdout } } }",
+        );
+        let (ok, out) = check_yaml(&yaml, false, false).await;
+        assert!(ok && out.contains("replay_max_backlog"), "{out}");
     }
 
     /// With `log.retention.keep: 0` a replay target has nothing to replay: a hint, not a
