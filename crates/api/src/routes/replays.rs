@@ -287,8 +287,8 @@ async fn changed(state: &ApiState, replay: Replay, data: bool) -> ReplayView {
 
 /// Start a replay of a pipeline (operator), or with `dry_run` answer what it would replay.
 ///
-/// A `503`, or a request that timed out, does not say whether the replay was created: check the
-/// list of replays before trying again.
+/// A request that ends before the ranges are resolved creates nothing. A `503`, or a request that
+/// timed out, does not say whether it got further: check the list of replays before trying again.
 #[utoipa::path(
     post,
     path = "/api/v1/pipelines/{pipeline}/replays",
@@ -341,8 +341,12 @@ pub async fn start(
         return Ok((StatusCode::OK, Json(preview)).into_response());
     }
     let by = context.principal.subject.clone();
+    // Whoever sent a request that has ended (it timed out, or the client went away) may have been
+    // told so and sent another: this one creates nothing any more.
+    let ended = CancellationToken::new();
+    let _request = ended.clone().drop_guard();
     let op = async move {
-        let replay = ops::start(deps(&state), &pipeline, &request, Some(&by))
+        let replay = ops::start(deps(&state), &pipeline, &request, Some(&by), &ended)
             .await
             .map_err(op_error)?;
         (state.wake_replays)();

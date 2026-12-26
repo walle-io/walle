@@ -1224,6 +1224,52 @@ async fn resolves_take_turns_and_a_dry_run_ends_with_its_request() {
     assert_eq!(start(&app, body).await.status, StatusCode::OK);
 }
 
+/// A start whose request is gone before anything was created creates nothing later: whoever sent it
+/// may have sent another by then.
+#[tokio::test]
+async fn a_start_whose_request_ended_creates_nothing() {
+    let app = seeded().await;
+    let permits = app.resolves.available_permits() as u32;
+    let taken = app.resolves.clone().acquire_many_owned(permits).await;
+    let body = json!({ "since": LONG_AGO });
+    let waiting = tokio::time::timeout(Duration::from_millis(200), start(&app, body.clone()));
+    assert!(waiting.await.is_err(), "it waits for its turn");
+    drop(taken);
+    let mut row = app.audit_rows().await.remove(0);
+    for _ in 0..100 {
+        if row.result != AuditResult::Started {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        row = app.audit_rows().await.remove(0);
+    }
+    assert_eq!((row.result, row.status), (AuditResult::Error, Some(503)));
+    let detail = row.detail.unwrap();
+    assert!(detail.contains("nothing was started"), "{detail}");
+    assert!(stored(&app).await.is_empty());
+    assert!(holds_nothing(&app).await);
+    assert_eq!(app.wakes.load(Ordering::SeqCst), 0);
+    assert_eq!(start(&app, body).await.status, StatusCode::CREATED);
+}
+
+/// Where the route decides where a target's replay goes, its views say so, as the preview does.
+#[tokio::test]
+async fn a_replay_says_when_the_route_decides_where_changes_go() {
+    let app = seeded().await;
+    for (target, routed_by) in [
+        (Some("routed"), json!(["topic"])),
+        (Some("warehouse"), json!([])),
+        (None, json!([])),
+    ] {
+        let reply = start(&app, json!({ "since": LONG_AGO, "target": target })).await;
+        assert_eq!(reply.body["routed_by"], routed_by, "{}", reply.body);
+        let shown = app.get(VIEWER, &one(&id(&reply))).await.body;
+        assert_eq!(shown["routed_by"], routed_by);
+        let list = app.get(VIEWER, LIST).await.body;
+        assert_eq!(list[0]["routed_by"], routed_by);
+    }
+}
+
 /// The web UI's types come from this: a key is an object of any values.
 #[test]
 fn a_keys_items_are_free_objects() {

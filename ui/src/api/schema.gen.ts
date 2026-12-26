@@ -376,8 +376,8 @@ export interface paths {
         put?: never;
         /**
          * Start a replay of a pipeline (operator), or with `dry_run` answer what it would replay.
-         * @description A `503`, or a request that timed out, does not say whether the replay was created: check the
-         *     list of replays before trying again.
+         * @description A request that ends before the ranges are resolved creates nothing. A `503`, or a request that
+         *     timed out, does not say whether it got further: check the list of replays before trying again.
          */
         post: operations["start_replay"];
         delete?: never;

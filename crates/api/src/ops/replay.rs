@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value as Json, json};
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use walle_core::SourceId;
 use walle_core::audit::{AuditResult, AuditStore, NewAuditEvent};
 use walle_core::control::ControlStore;
@@ -523,14 +524,28 @@ fn recordable(table: &str) -> bool {
     parse_table(table).is_ok() && !table.contains(['{', '}'])
 }
 
-/// Create a replay of `pipeline` as `created_by`, holding its ranges.
+/// A start whose caller went away before anything was created.
+const START_ENDED: &str = "the request ended before the replay was created: nothing was started";
+
+/// Create a replay of `pipeline` as `created_by`, holding its ranges. Nothing is created once
+/// `ended` is cancelled, which its caller does when nobody waits for the answer any more: looking
+/// up the ranges can take long, and by then the caller may have asked again. A create that has
+/// begun runs to its end.
 pub async fn start(
     deps: Deps<'_>,
     pipeline: &str,
     request: &StartRequest,
     created_by: Option<&str>,
+    ended: &CancellationToken,
 ) -> Result<Replay, OpError> {
-    let plan = plan(deps, pipeline, request).await?;
+    let plan = tokio::select! {
+        biased;
+        () = ended.cancelled() => return Err(OpError::Unavailable(START_ENDED)),
+        plan = plan(deps, pipeline, request) => plan?,
+    };
+    if ended.is_cancelled() {
+        return Err(OpError::Unavailable(START_ENDED));
+    }
     deps.replays
         .create(&plan.source, plan.spec, created_by)
         .await
@@ -857,7 +872,14 @@ pub async fn start_audited(
         audit,
         event,
         201,
-        start(deps, pipeline, request, Some(actor)),
+        // The process that would go away runs the start itself.
+        start(
+            deps,
+            pipeline,
+            request,
+            Some(actor),
+            &CancellationToken::new(),
+        ),
     )
     .await
 }
@@ -1168,7 +1190,15 @@ mod tests {
     async fn a_command_line_that_loses_a_cancel_is_not_recorded_as_having_done_it() {
         let fixture = Fixture::new().await;
         let deps = fixture.deps();
-        let replay = start(deps, "orders", &everything(), None).await.unwrap();
+        let replay = start(
+            deps,
+            "orders",
+            &everything(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         let audit = Yielding(MemoryAudit::new());
         let (a, b) = tokio::join!(
             cancel_audited(deps, &audit, "alice", &replay.id.0),
@@ -1196,9 +1226,15 @@ mod tests {
     #[tokio::test]
     async fn progress_takes_the_committed_offsets_from_the_usage() {
         let mut fixture = Fixture::new().await;
-        let replay = start(fixture.deps(), "orders", &everything(), None)
-            .await
-            .unwrap();
+        let replay = start(
+            fixture.deps(),
+            "orders",
+            &everything(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         // Views that know nothing of the group.
         let empty = Arc::new(MemoryLog::new(1));
         let view = empty.open(&"main".into()).await.unwrap();
@@ -1211,9 +1247,15 @@ mod tests {
     #[tokio::test]
     async fn a_replay_of_a_source_the_config_lost_says_so() {
         let mut fixture = Fixture::new().await;
-        let replay = start(fixture.deps(), "orders", &everything(), None)
-            .await
-            .unwrap();
+        let replay = start(
+            fixture.deps(),
+            "orders",
+            &everything(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         fixture.logs.clear();
         let read = progress(fixture.deps(), vec![replay]).await.unwrap();
         let progress = &read[0].1;
@@ -1257,7 +1299,14 @@ mod tests {
 
     impl Fixture {
         async fn started(&self) -> Replay {
-            let started = start(self.deps(), "orders", &everything(), None).await;
+            let started = start(
+                self.deps(),
+                "orders",
+                &everything(),
+                None,
+                &CancellationToken::new(),
+            )
+            .await;
             started.unwrap()
         }
 
