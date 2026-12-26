@@ -262,7 +262,10 @@ replays hold in the log is in `walle.log.replay.held.*` above.
 
 Alert on `walle.replay.finished` with `state="failed"`, and look at `walle replay list --state failed`:
 a replay that failed before it ever ran is only there. Alert on `walle.replay.changes` with
-`outcome="undelivered"` too: an `at_most_once` replay may have lost changes, whatever its state. A replay whose sink is away does not fail
+`outcome="undelivered"` too: an `at_most_once` replay may have lost changes, whatever its state. This
+counter does not go down when a later run finds that a batch was not lost after all, so it can be above
+what the statuses show; around a takeover a change can be counted as both `delivered` and
+`undelivered`. A replay whose sink is away does not fail
 (except under `at_most_once`): `walle.replay.running` is above 0 while `walle.replay.remaining.changes`
 stands still, and its status says what it waits for. See [Replay](/walle/operations/replay/#states).
 
