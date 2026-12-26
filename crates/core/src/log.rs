@@ -463,6 +463,11 @@ pub trait LogStore: Send + Sync {
     /// start: `at` is committed for it (with `lease`) atomically with checking it against the
     /// start, so retention cannot delete what the group holds from then on.
     ///
+    /// walle itself does not call it. A replay takes the same hold for all its partitions at once
+    /// ([`ReplayStore::create`](crate::replay::ReplayStore::create)), and its runner takes over
+    /// only rows that exist ([`claim_existing`](Self::claim_existing)). It is how a test puts a
+    /// group at an offset, held as in production: committing there without a hold would race trims.
+    ///
     /// Checked like `join`: unknown partition → `NoSuchPartition`, then on an existing row
     /// `ConsumerFenced` and `NamespaceMismatch`; otherwise a group that has a row keeps it and
     /// its offset is returned, whatever `at` is. Without a row, `at` below the log start →

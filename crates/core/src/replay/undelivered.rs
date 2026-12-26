@@ -11,8 +11,8 @@
 //! ([`LossReport::resent`]), which takes back what was counted from there on, and a range reported
 //! again, or late, is joined with what it overlaps ([`LossReport::apply`]). Storing a report twice
 //! is storing it once, and no offset is forgotten. The count is never below what was lost, with one
-//! exception, beyond [`MAX_PER_PARTITION`]: joined ranges hold what lay between them, and a loss told
-//! late from there cannot be told from one that is known. It is in the range, and not counted.
+//! exception, beyond [`MAX_PER_PARTITION`]: joined ranges hold what lay between them, and a loss
+//! told late from there cannot be told from one that is known. It is in the range, and not counted.
 
 use serde::{Deserialize, Serialize};
 
@@ -273,7 +273,8 @@ mod tests {
                     lost(&[report]).apply(&mut all);
                     assert!(checked(&all) >= count, "{report:?}");
                     gap[partition as usize] |= (0..OFFSETS).any(|o| {
-                        let known = covered(&before, partition, o) || covered(&[report], partition, o);
+                        let known = covered(&before, partition, o)
+                            || covered(&[report], partition, o);
                         covered(&all, partition, o) && !known
                     });
                     told.extend(offsets.into_iter().map(|o| (partition, o)));

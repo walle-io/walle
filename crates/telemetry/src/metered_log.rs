@@ -253,15 +253,11 @@ impl LogStore for MeteredLog {
         partition: u32,
         next: Offset,
     ) -> Result<(), LogError> {
-        let started = Instant::now();
-        let result = self
-            .inner
+        // Not recorded: only replays call it, and they read an unmetered view, because the log's
+        // metrics are of live delivery.
+        self.inner
             .commit_existing(group, lease, partition, next)
-            .await;
-        self.metrics
-            .commit_duration
-            .record(started.elapsed().as_secs_f64(), self.attributes(&result));
-        result
+            .await
     }
 
     async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {

@@ -70,6 +70,7 @@ use walle_telemetry::ReplayMetrics;
 use walle_worker::{OnFailure, OnLoss, OnProgress, OnWaiting, ReplayEnd, ReplayResult, ReplayStop};
 
 use crate::config::{Config, Interpolated};
+use crate::heartbeat::unix_micros;
 
 mod pipelines;
 
@@ -573,11 +574,6 @@ struct Wait {
     now: Option<Waiting>,
     /// What the store has: nothing, once the replay is claimed.
     stored: Option<Waiting>,
-}
-
-fn unix_micros() -> i64 {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    now.map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
 }
 
 /// Whether the store refused a runner's call, as opposed to not having done it.

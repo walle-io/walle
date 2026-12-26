@@ -953,6 +953,33 @@ async fn a_failing_transactional_sink_is_why_a_replay_waits() {
     assert_eq!(detail, format!("{}, retryable", e.sink.kind()));
 }
 
+/// A claim that failed and then succeeded is not what a sink that does not open is waited for.
+#[tokio::test(start_paused = true)]
+async fn a_sink_that_hangs_after_a_failed_claim_is_told_as_the_sink() {
+    struct Hangs;
+    #[async_trait]
+    impl TransactionalSink for Hangs {
+        fn kind(&self) -> &'static str {
+            "hangs"
+        }
+        async fn open(
+            &self,
+            _: u32,
+        ) -> Result<(Box<dyn SinkSession>, Option<SinkCommit>), SinkError> {
+            std::future::pending().await
+        }
+    }
+    let e = Eos::new(&[1, 2]).await;
+    e.f.probe.fail_claims.store(3, Ordering::SeqCst);
+    let replay = hold(&*e.f.log, &[range(0, 0, 2)]).await;
+    let build: BuildTransactional = Arc::new(|_| Ok(Arc::new(Hangs)));
+    let _running = (e.f).spawn(&replay, e.context_with(build, config(), EPOCH));
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    let (reason, _, attempts, detail) = told(e.f.waits_now());
+    assert_eq!((reason, attempts), (WaitReason::Sink, None));
+    assert_eq!(detail, "hangs");
+}
+
 /// The sink is open, and the system DB fails: that is the log's fault, not the sink's.
 #[tokio::test(start_paused = true)]
 async fn a_log_that_fails_while_the_sink_is_opened_is_told_as_the_log() {

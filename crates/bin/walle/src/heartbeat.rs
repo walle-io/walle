@@ -136,7 +136,8 @@ fn hostname_from(
         .unwrap_or_else(|| "unknown".into())
 }
 
-fn unix_micros() -> i64 {
+/// Now, by this process's clock.
+pub(crate) fn unix_micros() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))

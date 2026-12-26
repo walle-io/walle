@@ -358,6 +358,8 @@ struct ProbeLog {
     fail_commits: AtomicU32,
     /// How many of the next reads of the log's identity fail.
     fail_identity: AtomicU32,
+    /// How many of the next claims fail.
+    fail_claims: AtomicU32,
     hang_reads: AtomicBool,
     /// Commits wait here, before they land.
     commit_gate: Gate,
@@ -374,6 +376,7 @@ impl ProbeLog {
             commits: Mutex::default(),
             fail_commits: AtomicU32::new(0),
             fail_identity: AtomicU32::new(0),
+            fail_claims: AtomicU32::new(0),
             hang_reads: AtomicBool::new(false),
             commit_gate: Gate::new(true),
             committing: Notify::new(),
@@ -476,6 +479,13 @@ impl LogStore for ProbeLog {
         lease: &ConsumerLease,
         partition: u32,
     ) -> Result<Option<Offset>, LogError> {
+        let left = &self.fail_claims;
+        if left
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(LogError::Backend("connection reset".into()));
+        }
         self.inner.claim_existing(group, lease, partition).await
     }
     async fn commit_existing(

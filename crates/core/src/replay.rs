@@ -9,8 +9,8 @@
 //!
 //! **State machine.** `Pending → Running → Completed | Failed`; `Pending | Running → Cancelled |
 //! Failed`. Completed, Cancelled and Failed are terminal: a replay that reached one holds nothing,
-//! and no call changes it, except to add what its last run counted, and what a run of it turned out to
-//! have lost.
+//! and no call changes it, except to add what its last run counted, and what a run of it turned out
+//! to have lost.
 //!
 //! **Hold.** While a replay is not terminal, its [`replay_group`] has a consumer row in every
 //! partition of its ranges, so retention keeps what it still needs. The rows are written in the
@@ -1033,8 +1033,8 @@ impl KeyMatcher {
     /// Whether `change` is selected: its `namespace.table` is in `tables` (empty: any) and, with
     /// keys, its key columns (named by its schema, positionally without one) are exactly one key
     /// object's columns with equal values. Values compare as payload v1 renders them: a tagged
-    /// `{"t","v"}` value as its `v`, a null as `null`, numbers by their JSON text. A change with another number of
-    /// key values than key columns (a truncate has none) matches no key.
+    /// `{"t","v"}` value as its `v`, a null as `null`, numbers by their JSON text. A change with
+    /// another number of key values than key columns (a truncate has none) matches no key.
     pub fn matches(&self, change: &Change) -> bool {
         if !self.tables.is_empty() {
             let name = format!("{}.{}", change.namespace, change.table);
@@ -1084,10 +1084,7 @@ fn key_columns(schema: &TableSchema) -> Vec<&Column> {
 
 /// Key column names in key order: from the schema, positional (`"1"`, `"2"`, ...) without one.
 fn key_column_names(schema: Option<&TableSchema>, len: usize) -> Vec<String> {
-    let Some(schema) = schema else {
-        return (0..len).map(crate::payload::positional_name).collect();
-    };
-    let mut names: Vec<String> = key_columns(schema).iter().map(|c| c.name.clone()).collect();
+    let mut names = crate::payload::key_names(schema);
     // A schema that names fewer key columns than the change has: fall back to positions for the
     // rest, as payload v1 does.
     for i in names.len()..len {

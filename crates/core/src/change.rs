@@ -360,6 +360,24 @@ mod tests {
         assert_ne!(fanned.live_idempotency_key(), a.live_idempotency_key());
     }
 
+    /// The id is one more length-prefixed field, after the output index of a fanned output. Computed
+    /// independently, as [`idempotency_key_golden`]'s is. A consumer may keep these keys, so they
+    /// must not change between versions.
+    #[test]
+    fn replay_key_golden() {
+        let mut c = change("src1", Position::postgres(1, 0));
+        c.replay = mark("rp-7-4f2a9c1e");
+        assert_eq!(
+            hex16(c.idempotency_key()),
+            "b4e6fcff7d0c16f4885a6392fc754a0f"
+        );
+        c.output_index = 1;
+        assert_eq!(
+            hex16(c.idempotency_key()),
+            "2d0eac3200a500edf7576056e899da4c"
+        );
+    }
+
     #[test]
     fn live_key_unchanged_by_replay_field() {
         let mut c = change("src1", Position::postgres(1, 0));

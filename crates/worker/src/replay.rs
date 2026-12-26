@@ -293,7 +293,8 @@ pub struct ReplayResult {
     /// What this run committed and may not have delivered, as [`ReplayContext::with_on_loss`] was
     /// told; always empty except under `at_most_once`.
     pub undelivered: Vec<Undelivered>,
-    /// The last offset this run saw committed, for each partition it took over.
+    /// The last offset this run saw committed, for each partition it took over. For tests of where
+    /// a run stops: the record's cursors are the group's committed offsets, read by the store.
     pub cursors: BTreeMap<u32, Offset>,
 }
 

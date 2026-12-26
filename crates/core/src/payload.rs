@@ -127,7 +127,7 @@ fn column_names(schema: Option<&TableSchema>) -> Vec<String> {
 }
 
 /// Names of the key columns in key order.
-fn key_names(schema: Option<&TableSchema>) -> Vec<String> {
+pub(crate) fn key_names(schema: Option<&TableSchema>) -> Vec<String> {
     let Some(schema) = schema else {
         return Vec::new();
     };

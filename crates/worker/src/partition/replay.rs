@@ -56,7 +56,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -72,6 +72,7 @@ use walle_transform::{OnTransformError, TransformError, Verdict};
 
 use super::exactly_once::Sent;
 use super::{Arc, Attempt, Bytes, Interrupt, PartitionWorker, Wanted, backoff};
+use crate::recorder::unix_micros;
 use crate::replay::{OnLoss, Rate};
 use crate::{SinkHandle, WorkerError};
 
@@ -136,11 +137,6 @@ struct Waits {
     failing: Option<Waiting>,
     /// The call it is in, and when that began.
     call: Option<(Instant, Waiting)>,
-}
-
-fn unix_micros() -> i64 {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    now.map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
 }
 
 impl Tally {
@@ -514,6 +510,8 @@ impl PartitionWorker {
         }
         self.no_floor().await?;
         job.tally.claimed(partition, cursor);
+        // From here on it waits for the sink, not for the log.
+        job.tally.goes_on(partition);
         if !matches!(self.sink, SinkHandle::Transactional(_)) {
             return Ok(Some(Work::new(cursor)));
         }

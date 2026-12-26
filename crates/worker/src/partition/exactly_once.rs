@@ -16,9 +16,10 @@
 //!   commit, before walle's) starts at *K*, and no *K* starts at *W* with `S = 0` (and a
 //!   warning unless the group just joined). Each refusal comes before anything is delivered and
 //!   before walle's committed offset moves (the join above, at the log start, skips nothing);
-//!   unless it refuses, the start always commits `W :=` the start offset (equal is allowed): that records this worker's lease epoch in the log, so the lease check of a
-//!   worker this open fenced at the sink fails from then on. The identity is checked only
-//!   here: a reopen during the run compares positions only.
+//!   unless it refuses, the start always commits `W :=` the start offset (equal is allowed): that
+//!   records this worker's lease epoch in the log, so the lease check of a worker this open fenced
+//!   at the sink fails from then on. The identity is checked only here: a reopen during the run
+//!   compares positions only.
 //! - **Each tick:** catch *W* up if a commit of it failed, expire, the retry path, then the log
 //!   path. Every advance of *K* is a sink transaction carrying the batch and
 //!   `SinkCommit { next: end, seq: S + 1, epoch, log }` (`epoch` is this worker's lease epoch,
@@ -215,7 +216,8 @@ impl PartitionWorker {
 
     /// Open the session of a replay whose partition is claimed at *W* = `w`, and decide where it
     /// goes on ([`Self::start_position`]). Returns *K*, with *W* not moved yet, or `None` if
-    /// shutdown or a revoke came first. A replay parks nothing, so there is no redelivery to settle.
+    /// shutdown or a revoke came first. A replay parks nothing, so there is no redelivery to
+    /// settle.
     ///
     /// Without a *K* it goes on at *W*. Unless this is the `first` run of the replay, that is
     /// logged: *W* at the start of the range does not mean that nothing was stored, since a run can
@@ -398,9 +400,9 @@ impl PartitionWorker {
     /// `identity`. Without a *K* that is *W*, which is logged unless `joined`: the group had no
     /// offset and just joined at the log start, so the sink cannot have a position yet. A replay
     /// always passes `true`, because it says itself what a missing *K* means for it
-    /// ([`Self::eos_open_replay`]). It moves nothing. The checks run in this order (decision L6), each before anything is delivered and before walle's
-    /// committed offset moves (a joined *W*, the log start, was committed by the join, which skips
-    /// nothing):
+    /// ([`Self::eos_open_replay`]). It moves nothing. The checks run in this order (decision L6),
+    /// each before anything is delivered and before walle's committed offset moves (a joined *W*,
+    /// the log start, was committed by the join, which skips nothing):
     /// 1. *K* carries another log's identity: [`WorkerError::SinkLogMismatch`];
     /// 2. `K < W`: [`WorkerError::SinkDiverged`];
     /// 3. `K > W` past the log's end: [`WorkerError::SinkAheadOfLog`];
@@ -757,8 +759,8 @@ impl PartitionWorker {
     /// The retry path under exactly_once: redeliver the due runs below *K* in one transaction
     /// that moves *S* only, after the transform has settled the entries it keeps from the sink
     /// ([`Self::eos_transform_retry`]). Returns whether anything was redelivered or settled (or
-    /// is to be retried at the next tick). A retryable sink error is `Transient`: the partition backs off as a whole and
-    /// no attempt is charged.
+    /// is to be retried at the next tick). A retryable sink error is `Transient`: the partition
+    /// backs off as a whole and no attempt is charged.
     async fn eos_retry_path(&mut self) -> Result<bool, Interrupt> {
         let now = (self.clock)();
         if self.next_due.is_some_and(|t| t <= now) {

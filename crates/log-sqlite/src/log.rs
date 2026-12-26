@@ -1,6 +1,7 @@
 //! The log on SQLite: [`SqliteLog`] (`LogNamespaces`) and its views,
-//! [`SqliteNamespace`](crate::namespace::SqliteNamespace) (`LogStore`). Ported from `walle-log-sql`'s
-//! `PgLog` (see its module docs for the design); this module says only what differs.
+//! [`SqliteNamespace`](crate::namespace::SqliteNamespace) (`LogStore`). Ported from
+//! `walle-log-sql`'s `PgLog` (see its module docs for the design); this module says only what
+//! differs.
 //!
 //! # Concurrency design
 //!
@@ -23,9 +24,9 @@
 //!   append commits.
 //! - *Replay dedupe.* The `writer_positions` row is read, the batch filtered against it, and the
 //!   row upserted in the append's transaction, so the dedupe state and the log always agree.
-//! - *Commits, joins (at the log start or a given offset) and claims* read the consumer row and the head (or log starts) and decide in
-//!   Rust, in the order the trait documents, then write, in one transaction: nothing can change
-//!   in between, so there is no retry loop.
+//! - *Commits, joins (at the log start or a given offset) and claims* read the consumer row and the
+//!   head (or log starts) and decide in Rust, in the order the trait documents, then write, in one
+//!   transaction: nothing can change in between, so there is no retry loop.
 //!
 //! Reads (`read`, `end`, `committed`, `floor`, `namespaces`) use the reader pool; WAL readers
 //! never block the writer and are never blocked by it.
@@ -219,8 +220,9 @@ fn check_count(existing: i64, partitions: i64) -> Result<(), LogError> {
     }
 }
 
-/// The highest epoch recorded in `writer_epochs`, `consumer_offsets` and `replays`, `0` when all are
-/// empty: the floor a `single` process's epoch must exceed (as `walle_log_sql::max_recorded_epoch`).
+/// The highest epoch recorded in `writer_epochs`, `consumer_offsets` and `replays`, `0` when all
+/// are empty: the floor a `single` process's epoch must exceed (as
+/// `walle_log_sql::max_recorded_epoch`).
 pub async fn max_recorded_epoch(db: &SqliteDb) -> Result<u64, LogError> {
     let max: i64 = sqlx::query_scalar(
         "SELECT max( \
