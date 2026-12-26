@@ -36,8 +36,11 @@ export function WaitingLabel({ replay: r }: { replay: ReplayView }) {
   ) : null;
 }
 
-/** The sink a replay goes to. */
-export const targetText = (target: string | null) => target ?? "own sink";
+/** The sink a replay goes to, and what decides the address there if not that sink. */
+export const targetText = (r: Pick<ReplayView, "target" | "routed_by">) =>
+  `${r.target ?? "own sink"}${
+    r.routed_by.length > 0 ? ` (routed by ${r.routed_by.join(", ")})` : ""
+  }`;
 
 /** How far a replay is: log entries left of those in its ranges, when that is known. */
 export function ReplayProgress({ replay: r }: { replay: ReplayView }) {

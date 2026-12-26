@@ -8,6 +8,7 @@ export function replay(id: string, over: Partial<ReplayView> = {}): ReplayView {
     pipeline: "orders",
     source: "main",
     target: null,
+    routed_by: [],
     delivery: "at_least_once",
     state: "running",
     selection: {
@@ -32,6 +33,7 @@ export function replay(id: string, over: Partial<ReplayView> = {}): ReplayView {
     waiting: null,
     error: null,
     warning: null,
+    next_step: null,
     epoch: 1,
     created_by: "token:operator",
     created_at: "2026-12-01T10:00:00Z",

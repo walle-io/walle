@@ -1555,10 +1555,10 @@ export interface components {
         /** @description Why a replay failed. */
         ReplayErrorView: {
             /**
-             * @description What went wrong. When the change at `offset` was refused it can quote row values, and is
-             *     shown only with `data:read`.
+             * @description What went wrong, in walle's own words. It never quotes what a sink, a transform or a
+             *     function said, which can hold row values and is in walle's log.
              */
-            message?: string | null;
+            message: string;
             /**
              * Format: int32
              * @description Where the refused change is; absent when the failure was not one change's.
@@ -1662,6 +1662,11 @@ export interface components {
             kind: string;
             /** @description `at_most_once`, `at_least_once` or `exactly_once`. */
             delivery: string;
+            /**
+             * @description The fields of the pipeline's `route` that decide where its changes go, instead of the
+             *     target's own address. Empty when they go where the target's config says.
+             */
+            routed_by: string[];
         };
         /**
          * @description Changes of one partition, all in `[from, to)`, that a replay may not have delivered although it
@@ -1694,6 +1699,12 @@ export interface components {
              *     config no longer has the pipeline or the target.
              */
             delivery: string | null;
+            /**
+             * @description The fields of the pipeline's `route` that decide where the changes go, instead of the named
+             *     target's own address: they may go to the same place as live ones. Empty when they go where
+             *     the target's config says, and without a target.
+             */
+            routed_by: string[];
             state: components["schemas"]["ReplayState"];
             selection: components["schemas"]["ReplaySelectionView"];
             ranges: components["schemas"]["ReplayRangeView"][];
@@ -1742,13 +1753,7 @@ export interface components {
              *     it commits a change before it sends it. Always 0 under the other guarantees.
              */
             undelivered: number;
-            /**
-             * @description Where they are. A new replay of these offsets, with the same target, tables and keys, sends
-             *     them. If the target refused a change for good, fix the cause first, or the new replay fails
-             *     at it again. The ranges can hold changes that did arrive, and those are sent twice. This
-             *     replay no longer keeps the entries, so start soon: once the log has deleted them they cannot
-             *     be replayed.
-             */
+            /** @description Where they are. The ranges can hold changes that did arrive. */
             undelivered_ranges: components["schemas"]["ReplayUndeliveredView"][];
             /**
              * Format: int64
@@ -1774,6 +1779,12 @@ export interface components {
              *     not shown.
              */
             warning: string | null;
+            /**
+             * @description How to have the rest sent, for a replay that ended before it had delivered everything: which
+             *     offsets a new replay takes, and what to know before. `null` when nothing is left, and
+             *     until it has ended.
+             */
+            next_step: string | null;
             /**
              * Format: int64
              * @description The epoch of the latest runner; 0 before the first.
@@ -3750,7 +3761,7 @@ export interface operations {
             /** @description The replay created, `pending` */
             201: {
                 headers: {
-                    /** @description Without data:read: `keys,error.message`, the fields left out */
+                    /** @description Without data:read: `keys`, the field left out */
                     "x-walle-redacted"?: string;
                     [name: string]: unknown;
                 };
@@ -4174,7 +4185,7 @@ export interface operations {
             /** @description The replays, newest first */
             200: {
                 headers: {
-                    /** @description Without data:read: `keys,error.message`, the fields left out */
+                    /** @description Without data:read: `keys`, the field left out */
                     "x-walle-redacted"?: string;
                     [name: string]: unknown;
                 };
@@ -4255,7 +4266,7 @@ export interface operations {
             /** @description The replay */
             200: {
                 headers: {
-                    /** @description Without data:read: `keys,error.message`, the fields left out */
+                    /** @description Without data:read: `keys`, the field left out */
                     "x-walle-redacted"?: string;
                     [name: string]: unknown;
                 };
@@ -4327,7 +4338,7 @@ export interface operations {
             /** @description The cancelled replay */
             200: {
                 headers: {
-                    /** @description Without data:read: `keys,error.message`, the fields left out */
+                    /** @description Without data:read: `keys`, the field left out */
                     "x-walle-redacted"?: string;
                     [name: string]: unknown;
                 };

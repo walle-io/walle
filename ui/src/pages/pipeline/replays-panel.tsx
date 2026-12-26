@@ -72,11 +72,16 @@ export function ReplaysPanel({ pipeline }: { pipeline: string }) {
                 </Link>
                 <JobStateBadge state={r.state} />
                 <WaitingLabel replay={r} />
-                <span className="text-muted">to {targetText(r.target)}</span>
+                <span className="text-muted">to {targetText(r)}</span>
                 <span className="text-faint">
                   <Stamp iso={r.created_at} />
                 </span>
                 {isOpen(r) ? <ReplayProgress replay={r} /> : null}
+                {r.warning ? (
+                  <span className="text-lagging order-last w-full text-xs break-words">
+                    {r.warning}
+                  </span>
+                ) : null}
                 <span className="ml-auto">
                   <CancelButton onAsk={setCancelling} replay={r} />
                 </span>

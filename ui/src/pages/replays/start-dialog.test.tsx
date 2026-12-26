@@ -75,8 +75,13 @@ function schema(over: { name: string; type_name: string; key: boolean }[]) {
 const withTargets = {
   ...pipeline("orders"),
   replay_targets: [
-    { name: "archive", kind: "kafka", delivery: "exactly_once" },
-    { name: "warehouse", kind: "webhook", delivery: "at_least_once" },
+    { name: "archive", kind: "kafka", delivery: "exactly_once", routed_by: [] },
+    {
+      name: "warehouse",
+      kind: "webhook",
+      delivery: "at_least_once",
+      routed_by: [],
+    },
   ],
 };
 const TARGETS: Record<string, Handler> = {
@@ -151,6 +156,30 @@ describe("start replay dialog", () => {
     expect(dialog.getByTestId("replay-destination")).toHaveTextContent(
       'the replay target "warehouse"'
     );
+  });
+
+  it("does not name a target whose address the route replaces as the destination", async () => {
+    const { dialog, user } = await open(undefined, {
+      "GET /api/v1/pipelines": () =>
+        json([
+          {
+            ...pipeline("orders"),
+            replay_targets: [
+              {
+                name: "archive",
+                kind: "kafka",
+                delivery: "at_least_once",
+                routed_by: ["topic"],
+              },
+            ],
+          },
+        ]),
+    });
+    await user.selectOptions(await dialog.findByLabelText(TARGET), "archive");
+    const told = dialog.getByTestId("replay-destination");
+    expect(told).toHaveTextContent("where the pipeline's route says");
+    expect(told).toHaveTextContent("topic");
+    expect(told).not.toHaveTextContent("archive");
   });
 
   it("advises to order by offset, never by position", async () => {

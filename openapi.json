@@ -2308,7 +2308,7 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "Without data:read: `keys,error.message`, the fields left out"
+                "description": "Without data:read: `keys`, the field left out"
               }
             },
             "content": {
@@ -2913,7 +2913,7 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "Without data:read: `keys,error.message`, the fields left out"
+                "description": "Without data:read: `keys`, the field left out"
               }
             },
             "content": {
@@ -3026,7 +3026,7 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "Without data:read: `keys,error.message`, the fields left out"
+                "description": "Without data:read: `keys`, the field left out"
               }
             },
             "content": {
@@ -3126,7 +3126,7 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "Without data:read: `keys,error.message`, the fields left out"
+                "description": "Without data:read: `keys`, the field left out"
               }
             },
             "content": {
@@ -5765,13 +5765,13 @@
       "ReplayErrorView": {
         "type": "object",
         "description": "Why a replay failed.",
+        "required": [
+          "message"
+        ],
         "properties": {
           "message": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "What went wrong. When the change at `offset` was refused it can quote row values, and is\nshown only with `data:read`."
+            "type": "string",
+            "description": "What went wrong, in walle's own words. It never quotes what a sink, a transform or a\nfunction said, which can hold row values and is in walle's log."
           },
           "partition": {
             "type": [
@@ -6006,7 +6006,8 @@
         "required": [
           "name",
           "kind",
-          "delivery"
+          "delivery",
+          "routed_by"
         ],
         "properties": {
           "name": {
@@ -6018,6 +6019,13 @@
           "delivery": {
             "type": "string",
             "description": "`at_most_once`, `at_least_once` or `exactly_once`."
+          },
+          "routed_by": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The fields of the pipeline's `route` that decide where its changes go, instead of the\ntarget's own address. Empty when they go where the target's config says."
           }
         }
       },
@@ -6063,6 +6071,7 @@
           "source",
           "target",
           "delivery",
+          "routed_by",
           "state",
           "selection",
           "ranges",
@@ -6081,6 +6090,7 @@
           "waiting",
           "error",
           "warning",
+          "next_step",
           "epoch",
           "created_by",
           "created_at",
@@ -6112,6 +6122,13 @@
               "null"
             ],
             "description": "The delivery guarantee of that sink as this instance is configured; `null` when its\nconfig no longer has the pipeline or the target."
+          },
+          "routed_by": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The fields of the pipeline's `route` that decide where the changes go, instead of the named\ntarget's own address: they may go to the same place as live ones. Empty when they go where\nthe target's config says, and without a target."
           },
           "state": {
             "$ref": "#/components/schemas/ReplayState"
@@ -6186,7 +6203,7 @@
             "items": {
               "$ref": "#/components/schemas/ReplayUndeliveredView"
             },
-            "description": "Where they are. A new replay of these offsets, with the same target, tables and keys, sends\nthem. If the target refused a change for good, fix the cause first, or the new replay fails\nat it again. The ranges can hold changes that did arrive, and those are sent twice. This\nreplay no longer keeps the entries, so start soon: once the log has deleted them they cannot\nbe replayed."
+            "description": "Where they are. The ranges can hold changes that did arrive."
           },
           "entries_left": {
             "type": [
@@ -6242,6 +6259,13 @@
               "null"
             ],
             "description": "Something to tell the operator: a replay that may not have done what was asked (changes\nthat may not have reached the target, keys that matched nothing), or why its progress is\nnot shown."
+          },
+          "next_step": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How to have the rest sent, for a replay that ended before it had delivered everything: which\noffsets a new replay takes, and what to know before. `null` when nothing is left, and\nuntil it has ended."
           },
           "epoch": {
             "type": "integer",

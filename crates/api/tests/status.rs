@@ -185,8 +185,8 @@ async fn pipelines_list_and_get() {
     assert_eq!(
         listed[0]["replay_targets"],
         serde_json::json!([
-            { "name": "archive", "kind": "stdout", "delivery": "exactly_once" },
-            { "name": "warehouse", "kind": "kafka", "delivery": "exactly_once" },
+            { "name": "archive", "kind": "stdout", "delivery": "exactly_once", "routed_by": [] },
+            { "name": "warehouse", "kind": "kafka", "delivery": "exactly_once", "routed_by": [] },
         ])
     );
     assert_eq!(listed[1]["replay_targets"], serde_json::json!([]));

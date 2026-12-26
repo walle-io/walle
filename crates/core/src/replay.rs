@@ -584,12 +584,67 @@ impl Replay {
             } else {
                 "changes"
             };
-            return Some(format!("{undelivered} {changes} {MAY_BE_LOST}"));
+            let then = match self.state.is_terminal() {
+                true => "its next step sends them",
+                false => "once the replay has ended, its next step sends them",
+            };
+            return Some(format!("{undelivered} {changes} {MAY_BE_LOST}: {then}"));
         }
         let keyed = self.keys.as_ref().is_ok_and(|keys| !keys.is_empty());
         let nothing = self.counters.delivered == 0 && self.counters.skipped == 0;
         (self.state == ReplayState::Completed && keyed && nothing)
             .then(|| NOTHING_MATCHED.to_owned())
+    }
+
+    /// What is left of an ended replay for a new one to send: of a cancelled or failed one, each
+    /// range from the first change that may not have been delivered (without one, from its cursor)
+    /// to its end; of a completed one, the ranges of [`undelivered`](Self::undelivered).
+    fn rest(&self) -> Vec<(u32, Offset, Offset)> {
+        match self.state {
+            ReplayState::Pending | ReplayState::Running => Vec::new(),
+            ReplayState::Completed => (self.undelivered.iter())
+                .map(|u| (u.partition, u.from, u.to))
+                .collect(),
+            ReplayState::Cancelled | ReplayState::Failed => (self.ranges.iter())
+                .filter_map(|range| {
+                    let lost = (self.undelivered.iter())
+                        .filter(|u| u.partition == range.partition)
+                        .map(|u| u.from);
+                    let cursor = range.cursor.unwrap_or(range.from);
+                    let from = lost.min().map_or(cursor, |lost| lost.min(cursor));
+                    (from < range.to).then_some((range.partition, from, range.to))
+                })
+                .collect(),
+        }
+    }
+
+    /// What an operator does to have the rest of an ended replay sent, which a new replay does:
+    /// the API, the CLI and the UI all show this text. `None` when nothing is left, and until it
+    /// has ended.
+    pub fn next_step(&self) -> Option<String> {
+        let rest = self.rest();
+        if rest.is_empty() {
+            return None;
+        }
+        let ranges: Vec<String> = (rest.iter())
+            .map(|(partition, from, to)| {
+                format!("partition {partition} offsets {}..{}", from.0, to.0)
+            })
+            .collect();
+        let cause = match self.failure.is_some() || !self.undelivered.is_empty() {
+            true => {
+                " Fix the cause first: a change that the target refused for good fails the new \
+                 replay too."
+            }
+            false => "",
+        };
+        Some(format!(
+            "to send the rest, start a new replay with the same target, tables, keys and rate of: \
+             {}.{cause} Changes in these ranges that did arrive are sent twice. Start soon: this \
+             replay no longer keeps the entries, and once the log has deleted them they cannot be \
+             replayed",
+            ranges.join(", ")
+        ))
     }
 
     /// Record the group's committed offsets as the cursors of its ranges. A range with no
@@ -608,16 +663,8 @@ impl Replay {
 pub const FROM_LOG_START_HINT: &str = "pass --from-log-start to replay what is left";
 
 /// [`Replay::warning`] of a replay that lost changes, after how many.
-const MAY_BE_LOST: &str = "may not have reached the target (at_most_once commits a change before \
-     it sends it). A new replay of the undelivered offsets sends them: fix the cause first if the \
-     target refused them, and start it soon, as this one no longer keeps them in the log";
-
-/// What to know before the undelivered offsets of a replay are replayed, beyond its
-/// [`warning`](Replay::warning): for where it is shown in detail.
-pub const UNDELIVERED_ADVICE: &str = "replay these offsets with the same target, tables and keys. \
-     If the target refused a change for good, the new replay fails at it again until the cause is \
-     fixed. The ranges can hold changes that did arrive: those are sent twice. This replay no \
-     longer keeps the entries, and once the log has deleted them they cannot be replayed";
+const MAY_BE_LOST: &str =
+    "may not have reached the target (at_most_once commits a change before it sends it)";
 
 /// [`Replay::warning`] of a replay whose keys selected nothing.
 const NOTHING_MATCHED: &str = "no change was delivered: the keys may not match how the table's \
@@ -1486,6 +1533,78 @@ mod tests {
              partition 2: offset 3 was trimmed; the log starts at 9; \
              pass --from-log-start to replay what is left"
         );
+    }
+
+    /// What the rest is, whatever ended the replay: everything it was not seen to deliver, up to the
+    /// ends of its ranges, not only what is known to be lost.
+    #[test]
+    fn the_next_step_covers_all_that_was_not_delivered() {
+        let range = |partition, from, to, cursor: Option<u64>| ReplayRange {
+            partition,
+            from: Offset(from),
+            to: Offset(to),
+            cursor: cursor.map(Offset),
+        };
+        let lost = |partition, from, to| Undelivered {
+            partition,
+            from: Offset(from),
+            to: Offset(to),
+            changes: 1,
+        };
+        let mut r = replay();
+        r.failure = None;
+        r.ranges = vec![
+            // Lost before the cursor, and the rest was never read.
+            range(0, 0, 100, Some(40)),
+            range(1, 0, 50, Some(20)),
+            // At its end, with one change lost, and at its end with none.
+            range(2, 5, 9, Some(9)),
+            range(3, 0, 7, Some(7)),
+            // Never begun.
+            range(4, 3, 8, None),
+        ];
+        r.undelivered = vec![lost(0, 30, 35), lost(0, 38, 40), lost(2, 6, 7)];
+        let ranges = "partition 0 offsets 30..100, partition 1 offsets 20..50, partition 2 offsets \
+                      6..9, partition 4 offsets 3..8.";
+        for state in [ReplayState::Cancelled, ReplayState::Failed] {
+            r.state = state;
+            let told = r.next_step().unwrap();
+            assert_eq!(
+                told,
+                format!(
+                    "to send the rest, start a new replay with the same target, tables, keys and \
+                     rate of: {ranges} Fix the cause first: a change that the target refused for \
+                     good fails the new replay too. Changes in these ranges that did arrive are \
+                     sent twice. Start soon: this replay no longer keeps the entries, and once the \
+                     log has deleted them they cannot be replayed"
+                )
+            );
+        }
+        // Only what was lost: it got to the end of every range.
+        r.state = ReplayState::Completed;
+        let told = r.next_step().unwrap();
+        assert!(
+            told.contains(
+                "of: partition 0 offsets 30..35, partition 0 offsets 38..40, partition 2 offsets 6..7."
+            ),
+            "{told}"
+        );
+        for state in [ReplayState::Pending, ReplayState::Running] {
+            r.state = state;
+            assert_eq!(r.next_step(), None);
+        }
+        // Under the other guarantees, from the cursors.
+        r.undelivered = Vec::new();
+        r.state = ReplayState::Cancelled;
+        let told = r.next_step().unwrap();
+        let ranges =
+            "partition 0 offsets 40..100, partition 1 offsets 20..50, partition 4 offsets 3..8.";
+        assert!(told.contains(ranges), "{told}");
+        assert!(!told.contains("cause"), "{told}");
+        r.failure = Some(ReplayFailure::Fatal("x".into()));
+        assert!(r.next_step().unwrap().contains("Fix the cause first"));
+        r.state = ReplayState::Completed;
+        assert_eq!(r.next_step(), None);
     }
 
     #[test]

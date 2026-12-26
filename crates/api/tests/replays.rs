@@ -218,7 +218,7 @@ async fn keys_are_stored_canonical_and_never_audited() {
     // The operator has no data:read.
     assert!(reply.body.get("keys").is_none(), "{}", reply.body);
     assert_eq!(reply.body["key_count"], 2);
-    assert_eq!(reply.headers["x-walle-redacted"], "keys,error.message");
+    assert_eq!(reply.headers["x-walle-redacted"], "keys");
     for path in [one(&id(&reply)), LIST.to_owned()] {
         let hidden = app.get(VIEWER, &path).await;
         assert!(
@@ -226,7 +226,7 @@ async fn keys_are_stored_canonical_and_never_audited() {
             "{}",
             hidden.body
         );
-        assert_eq!(hidden.headers["x-walle-redacted"], "keys,error.message");
+        assert_eq!(hidden.headers["x-walle-redacted"], "keys");
         let shown = app.get(DATA_VIEWER, &path).await;
         assert!(shown.body.to_string().contains("424242"), "{}", shown.body);
         assert!(!shown.headers.contains_key("x-walle-redacted"));
@@ -680,21 +680,26 @@ async fn a_failed_replay_shows_where_and_why() {
             ReplayFailure::Rejected {
                 partition: 1,
                 offset: Offset(1),
-                reason: "value 'secret-row-value' is too large".into(),
+                reason: "the kafka sink did not take the change; walle's log has its error".into(),
             },
         )
         .await
         .unwrap();
-    let hidden = app.get(VIEWER, &one(&replay.0)).await;
-    assert_eq!(hidden.body["state"], "failed");
-    assert_eq!(hidden.body["error"], json!({ "partition": 1, "offset": 1 }));
-    assert!(hidden.body["finished_at"].is_string());
-    let shown = app.get(DATA_VIEWER, &one(&replay.0)).await;
-    assert_eq!(
-        shown.body["error"]["message"],
-        "value 'secret-row-value' is too large"
-    );
-    // A failure of the replay as a whole quotes no row, and everyone sees it.
+    // Every reason is walle's own text (`crates/worker/src/partition/replay.rs`): it quotes no row,
+    // and everyone sees it.
+    for who in [VIEWER, DATA_VIEWER] {
+        let shown = app.get(who, &one(&replay.0)).await;
+        assert_eq!(shown.body["state"], "failed");
+        assert_eq!(
+            shown.body["error"],
+            json!({
+                "message": "the kafka sink did not take the change; walle's log has its error",
+                "partition": 1,
+                "offset": 1,
+            })
+        );
+        assert!(shown.body["finished_at"].is_string());
+    }
     let other = ReplayId(started(&app).await);
     app.replays
         .fail(&other, ReplayFailure::Fatal("the pipeline is gone".into()))
@@ -765,10 +770,25 @@ async fn undelivered_changes_are_shown_and_warned_of() {
             warning.starts_with("3 changes may not have reached the target"),
             "{warning}"
         );
-        assert!(warning.contains("A new replay"), "{warning}");
+        assert!(warning.contains("next step"), "{warning}");
+        if end == ReplayState::Running {
+            assert_eq!(body["next_step"], Json::Null);
+            continue;
+        }
+        let next = body["next_step"].as_str().unwrap();
+        // Once it was cut short, all that was not seen to arrive, not only what is lost.
+        let ranges = match end {
+            ReplayState::Completed => "partition 0 offsets 1..3, partition 1 offsets 0..2.",
+            _ => "partition 0 offsets 0..4, partition 1 offsets 0..2.",
+        };
         // The new replay would fail again, or find the entries gone.
-        for told in ["fix the cause first", "soon", "no longer keeps them"] {
-            assert!(warning.contains(told), "{told}: {warning}");
+        for told in [
+            ranges,
+            "Fix the cause first",
+            "Start soon",
+            "no longer keeps the entries",
+        ] {
+            assert!(next.contains(told), "{told}: {next}");
         }
     }
 }
@@ -891,7 +911,7 @@ async fn cancel_is_audited_once_and_idempotent() {
         let reply = app.post(OPERATOR, &cancel_path(&replay), "{}").await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         assert_eq!(reply.body["state"], "cancelled");
-        assert_eq!(reply.headers["x-walle-redacted"], "keys,error.message");
+        assert_eq!(reply.headers["x-walle-redacted"], "keys");
     }
     assert_eq!(app.wakes.load(Ordering::SeqCst), woken + 1);
     assert!(holds_nothing(&app).await);

@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 use utoipa::{IntoParams, ToSchema};
 use walle_core::log::Offset;
-use walle_core::replay::{Replay, ReplayFailure, ReplayState, RequestedRange, Selection};
+use walle_core::replay::{Replay, ReplayState, RequestedRange, Selection};
 
 use crate::authz::{Action, Resource};
 use crate::context::ApiContext;
@@ -32,8 +32,8 @@ use crate::routes::audit::rfc3339;
 use crate::routes::{data_access, respond};
 use crate::state::ApiState;
 
-/// The fields a replay loses without `data:read`, as the `x-walle-redacted` header names them.
-const REDACTED: &str = "keys,error.message";
+/// The field a replay loses without `data:read`, as the `x-walle-redacted` header names it.
+const REDACTED: &str = "keys";
 
 /// What stands for the keys of a replay whose stored keys do not decode.
 const UNDECODABLE_KEYS: &str = "the stored keys do not decode";
@@ -149,10 +149,11 @@ impl From<Preview> for ReplayPreview {
     }
 }
 
-/// The view of `replay`; its keys and the message of a failure at one change only when `data`.
+/// The view of `replay`; its keys only when `data`.
 /// `walle replay --json` prints it too.
 pub fn view(replay: Replay, progress: Progress, data: bool) -> ReplayView {
     let warning = ops::warning(&replay, &progress);
+    let next_step = replay.next_step();
     let undelivered = replay.undelivered_changes();
     let counts_final = replay.counts_final();
     let (keys, key_count) = match replay.keys {
@@ -165,10 +166,9 @@ pub fn view(replay: Replay, progress: Progress, data: bool) -> ReplayView {
         Err(_) => (Some(Value::from(UNDECODABLE_KEYS)), None),
     };
     let error = replay.failure.map(|failure| {
-        let row_data = matches!(failure, ReplayFailure::Rejected { .. });
         let (message, partition, offset) = failure.to_columns();
         ReplayErrorView {
-            message: (data || !row_data).then_some(message),
+            message,
             partition,
             offset: offset.map(|o| o.0),
         }
@@ -179,6 +179,7 @@ pub fn view(replay: Replay, progress: Progress, data: bool) -> ReplayView {
         source: replay.namespace.0,
         target: replay.target,
         delivery: progress.delivery,
+        routed_by: progress.routed_by,
         state: replay.state.into(),
         selection: match replay.selection {
             Selection::Time { since, until } => ReplaySelectionView::Time {
@@ -227,6 +228,7 @@ pub fn view(replay: Replay, progress: Progress, data: bool) -> ReplayView {
         }),
         error,
         warning,
+        next_step,
         epoch: replay.epoch,
         created_by: replay.created_by,
         created_at: rfc3339(replay.created_at),
@@ -297,7 +299,7 @@ async fn changed(state: &ApiState, replay: Replay, data: bool) -> ReplayView {
     responses(
         (status = 200, description = "With `dry_run`: what a start would replay now; nothing is created or held", body = ReplayPreview),
         (status = 201, description = "The replay created, `pending`", body = ReplayView,
-         headers(("x-walle-redacted" = String, description = "Without data:read: `keys,error.message`, the fields left out"))),
+         headers(("x-walle-redacted" = String, description = "Without data:read: `keys`, the field left out"))),
         (status = 400, description = "`invalid_replay`: not exactly one of a time range and offset ranges, a time that is not RFC 3339 with an offset, a bad range, table, key or rate, or too many of them", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 404, description = "No pipeline has this id, or it has no such replay target", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 409, description = "`replay_range_trimmed`: entries of the selection were deleted, or may have been; `partitions` lists where", body = crate::error::Problem, content_type = "application/problem+json"),
@@ -380,7 +382,7 @@ pub struct ReplayQuery {
     params(ReplayQuery),
     responses(
         (status = 200, description = "The replays, newest first", body = [ReplayView],
-         headers(("x-walle-redacted" = String, description = "Without data:read: `keys,error.message`, the fields left out"))),
+         headers(("x-walle-redacted" = String, description = "Without data:read: `keys`, the field left out"))),
         (status = 400, description = "A query parameter is not valid", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 404, description = "No pipeline has the id in `pipeline`", body = crate::error::Problem, content_type = "application/problem+json"),
         ProblemResponses,
@@ -440,7 +442,7 @@ pub async fn list(context: ApiContext, RawQuery(query): RawQuery) -> Result<Resp
     params(("id" = String, Path, description = "The replay id, `rp-<n>-<random>`")),
     responses(
         (status = 200, description = "The replay", body = ReplayView,
-         headers(("x-walle-redacted" = String, description = "Without data:read: `keys,error.message`, the fields left out"))),
+         headers(("x-walle-redacted" = String, description = "Without data:read: `keys`, the field left out"))),
         (status = 404, description = "No replay has this id", body = crate::error::Problem, content_type = "application/problem+json"),
         ProblemResponses,
     ),
@@ -477,7 +479,7 @@ pub async fn get(context: ApiContext, Path(id): Path<String>) -> Result<Response
     params(("id" = String, Path, description = "The replay id, `rp-<n>-<random>`")),
     responses(
         (status = 200, description = "The cancelled replay", body = ReplayView,
-         headers(("x-walle-redacted" = String, description = "Without data:read: `keys,error.message`, the fields left out"))),
+         headers(("x-walle-redacted" = String, description = "Without data:read: `keys`, the field left out"))),
         (status = 404, description = "No replay has this id", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 409, description = "The replay already completed or failed", body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 429, description = "Over the caller's mutation rate limit", body = crate::error::Problem, content_type = "application/problem+json"),

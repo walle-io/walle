@@ -652,6 +652,7 @@ impl StatusService {
                     name: name.clone(),
                     kind: to.kind.clone(),
                     delivery: to.delivery.clone(),
+                    routed_by: to.routed_by.clone(),
                 })
                 .collect(),
             tables: TablesView {

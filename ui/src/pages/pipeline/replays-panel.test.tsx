@@ -57,6 +57,12 @@ describe("pipeline replays panel", () => {
     expect(await screen.findByText("no instance can run it")).toBeVisible();
   });
 
+  it("shows that an ended replay lost changes", async () => {
+    const warning = "3 changes may not have reached the target";
+    await open(operator, [replay("rp-1", { state: "failed", warning })]);
+    expect(await (await panel()).findByText(warning)).toBeVisible();
+  });
+
   it("starts a replay of this pipeline", async () => {
     const { user } = await open(operator, []);
     const p = await panel();

@@ -59,13 +59,17 @@ export function TargetFields({
   );
 }
 
-/** The sink by name, for the warning before a start. */
+/** Where the changes go, for the warning before a start. */
 function destination(form: Form, pipeline: PipelineStatus | undefined) {
   if (form.target !== "") {
-    return `the replay target "${form.target}"`;
+    const target = pipeline?.replay_targets.find((t) => t.name === form.target);
+    // The target's own address does not count then, so its name would say the wrong place.
+    return target && target.routed_by.length > 0
+      ? `where the pipeline's route says (it sets ${target.routed_by.join(", ")}), as live ones do`
+      : `to the replay target "${form.target}"`;
   }
   const kind = pipeline ? `${pipeline.sink.kind} ` : "";
-  return `the pipeline's own ${kind}sink`;
+  return `to the pipeline's own ${kind}sink`;
 }
 
 /** What an operator has to know before starting: order, destination, and a paused pipeline. */
@@ -85,7 +89,7 @@ export function ReplayWarning({
         that the transform turned into several.
       </p>
       <p data-testid="replay-destination">
-        They go to <strong>{destination(form, pipeline)}</strong>.
+        They go <strong>{destination(form, pipeline)}</strong>.
       </p>
       {pipeline?.paused.requested ? (
         <p>This pipeline is paused: the replay waits until it is resumed.</p>

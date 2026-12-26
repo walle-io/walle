@@ -116,16 +116,22 @@ pub struct Preview {
 }
 
 impl Preview {
-    /// What an operator should know about where the replay goes, when the target does not say.
+    /// [`routed`].
     pub fn routed(&self) -> Option<String> {
-        let fields = self.routed_by.join(", ");
-        (!fields.is_empty()).then(|| {
-            format!(
-                "the pipeline's route sets {fields}, which takes the place of the target's own: \
-                 replayed changes may go to the same place as live ones"
-            )
-        })
+        routed(&self.routed_by)
     }
+}
+
+/// What an operator should know about where a replay goes, when `routed_by`, fields of the
+/// pipeline's `route`, say it and not the target.
+pub fn routed(routed_by: &[String]) -> Option<String> {
+    (!routed_by.is_empty()).then(|| {
+        format!(
+            "the pipeline's route sets {}, which takes the place of the target's own: replayed \
+             changes may go to the same place as live ones",
+            routed_by.join(", ")
+        )
+    })
 }
 
 /// The field of a [`StartRequest`] that an [`OpError::Invalid`] is about.
@@ -612,6 +618,9 @@ pub struct Progress {
     pub ranges: Vec<ReplayRange>,
     /// The delivery guarantee of its sink by this config; `None` when the config lost it.
     pub delivery: Option<String>,
+    /// The fields of the pipeline's `route` that decide where its changes go instead of its
+    /// target's own address, by this config; empty without a target.
+    pub routed_by: Vec<String>,
     /// Entries from the cursors to the ends of the ranges; `None` when a cursor is not known.
     pub entries_left: Option<u64>,
     /// What it alone keeps from being trimmed; `None` when not read.
@@ -631,18 +640,18 @@ pub fn warning(replay: &Replay, progress: &Progress) -> Option<String> {
 
 /// [`Progress`] from the record alone: what a caller shows when [`progress`] cannot be read.
 pub fn recorded_progress(catalog: &Catalog, replay: &Replay) -> Progress {
-    let delivery = catalog
-        .pipelines
-        .iter()
-        .find(|p| p.description.id == replay.pipeline)
-        .and_then(|p| match &replay.target {
-            None => Some(p.description.delivery.clone()),
-            Some(target) => p.replay_targets.get(target).map(|t| t.delivery.clone()),
-        });
+    let entry = pipeline(catalog, &replay.pipeline).ok();
+    let target = |name| entry.and_then(|p| p.replay_targets.get(name));
+    let delivery = match &replay.target {
+        None => entry.map(|p| p.description.delivery.clone()),
+        Some(name) => target(name).map(|t| t.delivery.clone()),
+    };
+    let routed_by = replay.target.as_ref().and_then(target);
     Progress {
         entries_left: Some(entries_left(&replay.ranges)),
         ranges: replay.ranges.clone(),
         delivery,
+        routed_by: routed_by.map_or_else(Vec::new, |t| t.routed_by.clone()),
         held: replay.state.is_terminal().then(Held::default),
         // Not what the record says: whether its runner lives is not read here.
         waiting: None,

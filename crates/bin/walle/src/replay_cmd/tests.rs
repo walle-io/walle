@@ -429,6 +429,17 @@ async fn a_route_that_replaces_the_targets_address_is_told() {
     assert!(err.contains(TOLD), "{err}");
     let (out, _) = fixture.run(dry(args())).await.ok();
     assert!(!out.contains("warning"), "{out}");
+    // It is told of the replay too, as long as it is there.
+    let to_side_now = StartArgs {
+        yes: true,
+        ..to_side()
+    };
+    fixture.run(start(to_side_now)).await.ok();
+    let id = fixture.stored().await[0].id.0.clone();
+    let (out, _) = fixture.run(status(&id, false)).await.ok();
+    assert!(out.contains(&TOLD.replace("warning", "routed")), "{out}");
+    let (out, _) = fixture.run(list(Vec::new(), false)).await.ok();
+    assert!(out.contains("\trouted by: topic"), "{out}");
     fixture.catalog = catalog("headers: \"{'a': 'b'}\"");
     let (out, _) = fixture.run(dry(to_side())).await.ok();
     assert!(!out.contains("warning"), "{out}");
@@ -502,9 +513,11 @@ async fn a_start_as_json_is_the_apis_replay_alone_on_stdout() {
             "held_entries",
             "id",
             "key_count",
+            "next_step",
             "pipeline",
             "ranges",
             "rate",
+            "routed_by",
             "selection",
             "skipped",
             "source",
@@ -900,6 +913,24 @@ async fn status_shows_why_a_replay_failed() {
     assert_eq!(json(&out)["error"]["message"], "message too large");
 }
 
+/// A replay that was cut short says how to go on, also when nothing is known to be lost.
+#[tokio::test]
+async fn status_says_what_is_left_of_a_cancelled_replay() {
+    let fixture = Fixture::new().await;
+    let id = fixture.started().await;
+    let (out, _) = fixture.run(status(&id, false)).await.ok();
+    assert!(!out.contains("next step"), "{out}");
+    fixture.run(cancel(&id, true)).await.ok();
+    let (out, _) = fixture.run(status(&id, false)).await.ok();
+    assert!(
+        out.contains(
+            "\nnext step: to send the rest, start a new replay with the same target, tables, keys \
+             and rate of: partition 0 offsets 0..4, partition 1 offsets 0..2. Changes"
+        ),
+        "{out}"
+    );
+}
+
 #[tokio::test]
 async fn list_and_status_show_why_a_replay_waits() {
     let fixture = Fixture::new().await;
@@ -967,7 +998,8 @@ async fn status_shows_what_an_at_most_once_replay_lost() {
         "undelivered in partition 0: offsets 0..4, 3 changes\n",
         "undelivered in partition 1: offsets 1..2, 1 change\n",
         "warning: 4 changes may not have reached the target",
-        "undelivered note: ",
+        "\nnext step: to send the rest, start a new replay with the same target, tables, keys and \
+         rate of: partition 0 offsets 0..4, partition 1 offsets 0..2. Fix the cause first",
         "sent twice",
         "once the log has deleted them they cannot be replayed",
     ] {

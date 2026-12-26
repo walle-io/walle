@@ -280,6 +280,9 @@ pub struct ReplayTargetView {
     pub kind: String,
     /// `at_most_once`, `at_least_once` or `exactly_once`.
     pub delivery: String,
+    /// The fields of the pipeline's `route` that decide where its changes go, instead of the
+    /// target's own address. Empty when they go where the target's config says.
+    pub routed_by: Vec<String>,
 }
 
 /// The tables a pipeline selects.
@@ -834,10 +837,9 @@ pub struct ReplayWaitingView {
 /// Why a replay failed.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ReplayErrorView {
-    /// What went wrong. When the change at `offset` was refused it can quote row values, and is
-    /// shown only with `data:read`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
+    /// What went wrong, in walle's own words. It never quotes what a sink, a transform or a
+    /// function said, which can hold row values and is in walle's log.
+    pub message: String,
     /// Where the refused change is; absent when the failure was not one change's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partition: Option<u32>,
@@ -860,6 +862,10 @@ pub struct ReplayView {
     /// config no longer has the pipeline or the target.
     #[schema(required = true)]
     pub delivery: Option<String>,
+    /// The fields of the pipeline's `route` that decide where the changes go, instead of the named
+    /// target's own address: they may go to the same place as live ones. Empty when they go where
+    /// the target's config says, and without a target.
+    pub routed_by: Vec<String>,
     pub state: ReplayStateDto,
     pub selection: ReplaySelectionView,
     pub ranges: Vec<ReplayRangeView>,
@@ -890,11 +896,7 @@ pub struct ReplayView {
     /// Changes an `at_most_once` replay is past and that may not have reached the target, because
     /// it commits a change before it sends it. Always 0 under the other guarantees.
     pub undelivered: u64,
-    /// Where they are. A new replay of these offsets, with the same target, tables and keys, sends
-    /// them. If the target refused a change for good, fix the cause first, or the new replay fails
-    /// at it again. The ranges can hold changes that did arrive, and those are sent twice. This
-    /// replay no longer keeps the entries, so start soon: once the log has deleted them they cannot
-    /// be replayed.
+    /// Where they are. The ranges can hold changes that did arrive.
     pub undelivered_ranges: Vec<ReplayUndeliveredView>,
     /// Log entries from the cursors to the ends of the ranges: an upper bound of what is left.
     /// `null` when a cursor is not known.
@@ -916,6 +918,11 @@ pub struct ReplayView {
     /// not shown.
     #[schema(required = true)]
     pub warning: Option<String>,
+    /// How to have the rest sent, for a replay that ended before it had delivered everything: which
+    /// offsets a new replay takes, and what to know before. `null` when nothing is left, and
+    /// until it has ended.
+    #[schema(required = true)]
+    pub next_step: Option<String>,
     /// The epoch of the latest runner; 0 before the first.
     pub epoch: u64,
     /// Who started it.

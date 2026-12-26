@@ -45,7 +45,7 @@ function Row({
             {r.id}
           </Link>
           <span className="text-muted text-xs">
-            {r.pipeline} to {targetText(r.target)}
+            {r.pipeline} to {targetText(r)}
           </span>
         </div>
       </Td>

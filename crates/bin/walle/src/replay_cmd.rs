@@ -25,9 +25,7 @@ use walle_core::SourceId;
 use walle_core::audit::{AuditError, AuditStore};
 use walle_core::cluster::ClusterMode;
 use walle_core::log::{LogError, LogStore, Offset};
-use walle_core::replay::{
-    Replay, ReplayError, ReplayState, RequestedRange, Selection, UNDELIVERED_ADVICE,
-};
+use walle_core::replay::{Replay, ReplayError, ReplayState, RequestedRange, Selection};
 use walle_core::schema::SchemaError;
 
 use crate::config::Config;
@@ -863,6 +861,9 @@ async fn list(
             count(&replay, replay.counters.delivered),
             number(progress.entries_left),
         )?;
+        if !progress.routed_by.is_empty() {
+            write!(out, "\trouted by: {}", progress.routed_by.join(", "))?;
+        }
         if let Some(waiting) = &progress.waiting {
             write!(out, "\twaiting: {}", waiting.reason)?;
         }
@@ -931,6 +932,9 @@ fn describe(r: &Replay, p: &ops::Progress) -> String {
         "delivery",
         p.delivery.clone().unwrap_or_else(|| "unknown".to_owned()),
     );
+    if let Some(routed) = ops::routed(&p.routed_by) {
+        line("routed", routed);
+    }
     line("state", r.state.to_string());
     if let Some(waiting) = &p.waiting {
         let attempts = match waiting.attempts {
@@ -983,9 +987,6 @@ fn describe(r: &Replay, p: &ops::Progress) -> String {
             ),
         );
     }
-    if !r.undelivered.is_empty() {
-        line("undelivered note", UNDELIVERED_ADVICE.to_owned());
-    }
     line("entries left", number(p.entries_left));
     line("held entries", number(p.held.map(|h| h.entries)));
     line("held bytes", number(p.held.map(|h| h.bytes)));
@@ -1012,6 +1013,9 @@ fn describe(r: &Replay, p: &ops::Progress) -> String {
     }
     if let Some(warning) = ops::warning(r, p) {
         line("warning", warning);
+    }
+    if let Some(next) = r.next_step() {
+        line("next step", next);
     }
     line("epoch", r.epoch.to_string());
     if let Some(by) = &r.created_by {

@@ -106,11 +106,7 @@ function Failure({ error }: { error: NonNullable<ReplayView["error"]> }) {
   return (
     <Card title="Error">
       <div className="flex flex-col items-start gap-2 text-sm">
-        {error.message ? (
-          <p className="text-failing break-all">{error.message}</p>
-        ) : (
-          <NeedsDataRead />
-        )}
+        <p className="text-failing break-all">{error.message}</p>
         {at ? (
           <p>
             Partition {error.partition}, offset {error.offset}
@@ -190,20 +186,10 @@ function Ranges({ replay: r }: { replay: ReplayView }) {
   );
 }
 
-/** Where the changes are that may not have reached the target, for a new replay of them. */
+/** Where the changes are that may not have reached the target. */
 function Undelivered({ replay: r }: { replay: ReplayView }) {
   return (
     <Card bodyClassName="p-0 md:p-0" title="Undelivered">
-      <p
-        className="text-muted max-w-prose px-4 py-3 text-sm"
-        data-testid="undelivered-advice"
-      >
-        Replay these offsets with the same target, tables and keys. If the
-        target refused a change for good, fix the cause first, or the new replay
-        fails at it again. The ranges can hold changes that did arrive: those
-        are sent twice. This replay no longer keeps the entries, so start soon:
-        once the log has deleted them they cannot be replayed.
-      </p>
       <Table aria-label="Undelivered">
         <THead>
           <Tr>
@@ -255,10 +241,16 @@ function Status({ replay: r }: { replay: ReplayView }) {
           <ReplayCounters replay={r} />
         </Fact>
         <Fact label="Target">
-          {targetText(r.target)}
+          {targetText(r)}
           <span className="text-muted block text-sm">
             {r.delivery ?? "no longer in the config"}
           </span>
+          {r.routed_by.length > 0 ? (
+            <span className="text-lagging block text-sm">
+              The pipeline's route takes the place of the target's own address:
+              changes may go to the same place as live ones.
+            </span>
+          ) : null}
         </Fact>
         <Fact label="Rate">
           {r.rate === null ? "no limit" : `${formatNumber(r.rate)} per second`}
@@ -331,6 +323,14 @@ export function ReplayPage({ id }: { id: string }) {
         </p>
       ) : null}
       {r.error ? <Failure error={r.error} /> : null}
+      {r.next_step ? (
+        <p
+          className="border-line max-w-prose rounded-md border px-3 py-2 text-sm break-words"
+          data-testid="next-step"
+        >
+          <strong>Next step:</strong> {r.next_step}.
+        </p>
+      ) : null}
       {r.undelivered > 0 ? <Undelivered replay={r} /> : null}
       <Status replay={r} />
       <Selection replay={r} />

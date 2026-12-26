@@ -414,18 +414,29 @@ describe("replay detail", () => {
     expect(await main().findByText("id=9007199254740993")).toBeInTheDocument();
   });
 
-  it("shows redacted keys and messages as redacted", async () => {
+  it("says when the route decides where its changes go", async () => {
+    await detail(operator, { target: "archive", routed_by: ["topic"] });
+    expect(
+      await main().findByText("archive (routed by topic)")
+    ).toBeInTheDocument();
+    expect(screen.getByRole("main")).toHaveTextContent(
+      "same place as live ones"
+    );
+  });
+
+  it("shows redacted keys as redacted, and the error to everyone", async () => {
     const body = replay("rp-1", {
       state: "failed",
       key_count: 2,
-      error: { partition: 0, offset: 5 },
+      error: { message: "the sink refused it", partition: 0, offset: 5 },
     });
     Reflect.deleteProperty(body, "keys");
     await detail(viewer, {}, { "GET /api/v1/replays/rp-1": () => json(body) });
     expect(
       await main().findByText("Partition 0, offset 5")
     ).toBeInTheDocument();
-    expect(main().getAllByText(NEEDS_DATA)).toHaveLength(2);
+    expect(main().getAllByText(NEEDS_DATA)).toHaveLength(1);
+    expect(main().getByText("the sink refused it")).toBeInTheDocument();
     expect(screen.getByRole("main")).toHaveTextContent("2 keys");
     expect(main().queryByRole("button", { name: CANCEL_1 })).toBeNull();
   });
@@ -480,6 +491,7 @@ describe("replay detail", () => {
         { partition: 0, from: 0, to: 1000, changes: 1000 },
         { partition: 2, from: 40, to: 63, changes: 23 },
       ],
+      next_step: "to send the rest, start a new replay",
     };
     await detail(operator, lost);
     const table = await main().findByRole("table", { name: "Undelivered" });
@@ -489,10 +501,10 @@ describe("replay detail", () => {
     expect(rows[2]).toHaveTextContent("63");
     expect(rows[2]).toHaveTextContent("23");
     expect(screen.getByRole("main")).toHaveTextContent("1,023 undelivered");
-    const advice = screen.getByTestId("undelivered-advice");
-    expect(advice).toHaveTextContent("fix the cause first");
-    expect(advice).toHaveTextContent("sent twice");
-    expect(advice).toHaveTextContent("cannot be replayed");
+    // The API's text, which covers what was never sent too.
+    expect(screen.getByTestId("next-step")).toHaveTextContent(
+      "Next step: to send the rest, start a new replay."
+    );
   });
 
   it("says that a replay just cancelled delivered at least what it shows", async () => {
@@ -508,6 +520,7 @@ describe("replay detail", () => {
     await main().findByRole("table", { name: "Ranges" });
     expect(main().queryByRole("table", { name: "Undelivered" })).toBeNull();
     expect(screen.getByRole("main")).not.toHaveTextContent("undelivered");
+    expect(screen.queryByTestId("next-step")).toBeNull();
   });
 
   it("shows unknown progress of a source the config no longer has", async () => {
