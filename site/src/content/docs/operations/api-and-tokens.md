@@ -235,7 +235,9 @@ are always shown, so a viewer can still triage. Backfill responses leave out `fi
 row data (the counts stay), the same way
 (`x-walle-redacted: filter,gave_up.recent_keys,ranges.lo,ranges.hi`); the audit log, which only admins read, keeps it.
 Replay responses leave out `keys` (`x-walle-redacted: keys`) and keep `key_count`. A replay's error is
-walle's own text, which quotes no sink and no row, so it is always shown. The audit log keeps only how
+always shown: why a change failed is walle's own text, which quotes no sink, no function and no row. Only
+an error at the start of a run can quote the message of a function's import or of the sink's setup, and
+that run has read no change yet. The audit log keeps only how
 many keys were given and their table. What is typed as a pipeline or replay that does not exist stays in the
 audit record's `resource`, cut to 32 characters, so do not put a key there. `GET /api/v1/me` shows the caller's role and
 permissions.

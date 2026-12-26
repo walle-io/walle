@@ -123,7 +123,7 @@ Rulings made while building, by the implementing session. The owner has not expl
 - **After a cancel the last counts come from the run that was cut short.** The store takes them once, from the run it had at that moment and no older one. Until then the count is shown as "at least". If that run's process died, it stays so.
 - **The Kafka abort on drop is for replays only.** A replay that ends with a transaction open aborts it, so that `read_committed` consumers go on. Live delivery keeps its behaviour.
 - **Mixed versions can end a replay.** An older process does not know what a replay holds. Such a replay fails and skips nothing.
-- **Operators without `data:read` can start replays by key.** They see how many keys a replay has, not which. A failure's message is walle's own text and shown to everybody.
+- **Operators without `data:read` can start replays by key.** They see how many keys a replay has, not which. A failure's message is shown to everybody. Why a change failed is walle's own text. A run that cannot start can quote what a Python function's import or the sink's setup said; it has read no change by then, also when it takes over a replay that an earlier run had begun.
 - **Dry runs are audited and count towards the mutation rate limit (R16),** because finding a time in the log scans it. A start whose request has ended by the time its ranges are found creates nothing.
 - **32 characters of an unknown pipeline or replay id stay in the audit log.** The record has to say what a refused call went at. Nothing else that was typed into the wrong field is kept.
 - **Ended replays are kept for ever,** and the lists are not paged.

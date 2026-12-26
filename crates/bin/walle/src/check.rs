@@ -189,8 +189,8 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
 }
 
 /// What the config alone says of replays: a `log.replay.max_backlog` limit above its
-/// `log.backlog` one, if it has replay targets or a `log.replay` other than the default, replay targets while nothing is retained, and targets whose address the
-/// pipeline's `route` replaces.
+/// `log.backlog` one, if it has replay targets or a `log.replay` other than the default, replay
+/// targets while nothing is retained, and targets whose address the pipeline's `route` replaces.
 fn replay_config_findings(config: &Config, registry: &SinkRegistry) -> Vec<Finding> {
     let mut findings = Vec::new();
     let backlog = &config.log.backlog;

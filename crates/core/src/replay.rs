@@ -631,6 +631,14 @@ impl Replay {
                 format!("partition {partition} offsets {}..{}", from.0, to.0)
             })
             .collect();
+        let partitions: BTreeSet<u32> = rest.iter().map(|(partition, ..)| *partition).collect();
+        let one_each = match partitions.len() < rest.len() {
+            true => {
+                " A replay takes one range per partition: start one for each range of the same \
+                 partition."
+            }
+            false => "",
+        };
         let cause = match self.failure.is_some() || !self.undelivered.is_empty() {
             true => {
                 " Fix the cause first: a change that the target refused for good fails the new \
@@ -640,7 +648,7 @@ impl Replay {
         };
         Some(format!(
             "to send the rest, start a new replay with the same target, tables, keys and rate of: \
-             {}.{cause} Changes in these ranges that did arrive are sent twice. Start soon: this \
+             {}.{one_each}{cause} Changes in these ranges that did arrive are sent twice. Start soon: this \
              replay no longer keeps the entries, and once the log has deleted them they cannot be \
              replayed",
             ranges.join(", ")
@@ -1586,6 +1594,12 @@ mod tests {
             ),
             "{told}"
         );
+        let one_each = "A replay takes one range per partition: start one for each range of the \
+                        same partition.";
+        assert!(told.contains(one_each), "{told}");
+        r.undelivered.remove(0);
+        let told = r.next_step().unwrap();
+        assert!(!told.contains("one range per partition"), "{told}");
         for state in [ReplayState::Pending, ReplayState::Running] {
             r.state = state;
             assert_eq!(r.next_step(), None);

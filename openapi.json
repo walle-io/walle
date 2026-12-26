@@ -5771,7 +5771,7 @@
         "properties": {
           "message": {
             "type": "string",
-            "description": "What went wrong, in walle's own words. It never quotes what a sink, a transform or a\nfunction said, which can hold row values and is in walle's log."
+            "description": "What went wrong. Why a change failed is said in walle's own words: what a sink, a transform\nor a function said of it can hold row values, and is only in walle's log. A run that cannot\nstart can quote the error of a function's import or of the sink's setup; that run has read\nno change."
           },
           "partition": {
             "type": [

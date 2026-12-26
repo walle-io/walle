@@ -274,6 +274,8 @@ struct Store {
     fail_waiting: AtomicUsize,
     /// Another member claims this one just before the next claim gets through.
     claimed_first: Mutex<Option<ReplayId>>,
+    /// How many of the next `finish` calls are done and answered with an error.
+    lose_finish: AtomicUsize,
     /// Cancels the replay before a `finish` gets through.
     cancel_first: AtomicBool,
 }
@@ -387,7 +389,9 @@ impl ReplayStore for Store {
         if self.cancel_first.swap(false, Ordering::SeqCst) {
             self.inner.cancel(id).await?;
         }
-        self.inner.finish(id, epoch, state, failure).await
+        let ended = self.inner.finish(id, epoch, state, failure).await?;
+        self.fails(&self.lose_finish)?;
+        Ok(ended)
     }
 
     async fn fail(&self, id: &ReplayId, failure: ReplayFailure) -> Result<Replay, ReplayError> {
@@ -429,6 +433,7 @@ impl Fixture {
         let store = Store {
             inner: MemoryReplays::new(Arc::clone(&log)),
             calls: Mutex::default(),
+            lose_finish: AtomicUsize::new(0),
             fail_finish: AtomicUsize::new(0),
             fail_progress: AtomicUsize::new(0),
             lose_progress: AtomicUsize::new(0),
@@ -864,6 +869,50 @@ async fn a_cancel_is_not_logged_as_a_failure() {
     assert!(!text.contains("ERROR"), "{text}");
     assert!(!text.contains("replay failed"), "{text}");
     assert_eq!(f.finished("cancelled").await, Some(1.0));
+}
+
+/// The answer to the `finish` that stored the failure is lost: it is said all the same, once.
+#[tokio::test(start_paused = true)]
+async fn a_failure_whose_answer_was_lost_is_logged() {
+    let logs = Capture::start();
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    f.store.lose_finish.store(1, Ordering::SeqCst);
+    let deliver = Arc::new(Scripted::new(|_, _| {
+        Act::End(ReplayEnd::Failed(rejected("refused")), Duration::ZERO)
+    }));
+    let _process = f.single(&deliver);
+    f.until_state(&id, ReplayState::Failed).await;
+    seconds(5).await;
+    assert_eq!(f.store.calls("finish"), 2);
+    let text = logs.text();
+    let failed = text.lines().filter(|l| l.contains("replay failed"));
+    let failed: Vec<_> = failed.collect();
+    assert_eq!(failed.len(), 1, "{text}");
+    for part in ["ERROR", "offset=3", "refused"] {
+        assert!(failed[0].contains(part), "{part}: {text}");
+    }
+    assert_eq!(f.finished("failed").await, Some(1.0));
+}
+
+/// Somebody else's failure, which came first, is not said to be this run's.
+#[tokio::test(start_paused = true)]
+async fn a_failure_after_another_one_is_not_logged() {
+    let logs = Capture::start();
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    f.store.fail_finish.store(1, Ordering::SeqCst);
+    let deliver = Arc::new(Scripted::new(|_, _| {
+        Act::End(ReplayEnd::Failed(rejected("refused")), Duration::ZERO)
+    }));
+    let _process = f.single(&deliver);
+    until(async || f.store.calls("finish") == 1).await;
+    let gone = ReplayFailure::Fatal("its pipeline was forgotten".into());
+    f.store.inner.fail(&id, gone.clone()).await.unwrap();
+    seconds(5).await;
+    assert_eq!(f.replay(&id).await.failure, Some(gone));
+    let text = logs.text();
+    assert!(!text.contains("replay failed"), "{text}");
 }
 
 /// A replay is cancelled in the store first, so what its run gives up by that is known only after

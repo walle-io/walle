@@ -1555,8 +1555,10 @@ export interface components {
         /** @description Why a replay failed. */
         ReplayErrorView: {
             /**
-             * @description What went wrong, in walle's own words. It never quotes what a sink, a transform or a
-             *     function said, which can hold row values and is in walle's log.
+             * @description What went wrong. Why a change failed is said in walle's own words: what a sink, a transform
+             *     or a function said of it can hold row values, and is only in walle's log. A run that cannot
+             *     start can quote the error of a function's import or of the sink's setup; that run has read
+             *     no change.
              */
             message: string;
             /**

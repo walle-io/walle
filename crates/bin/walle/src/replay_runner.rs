@@ -926,11 +926,7 @@ impl Attempt {
                 Ok(ended) => {
                     // Only now: an operator may have cancelled the replay meanwhile, and then what
                     // the run ran into is no failure.
-                    if let Some(failure) = &ended.failure {
-                        let (error, partition, offset) = failure.to_columns();
-                        let offset = offset.map(|offset| offset.0);
-                        tracing::error!(replay = %ended.id, partition, offset, error, "replay failed");
-                    }
+                    log_failure(&ended);
                     self.ended(&ended);
                     return true;
                 }
@@ -938,6 +934,10 @@ impl Attempt {
                     tracing::info!(replay = %replay.id, %state, "the replay had been ended meanwhile");
                     self.recorded.store(true, Ordering::Relaxed);
                     if let Ok(Some(ended)) = store.get(&replay.id).await {
+                        // By this run, in a call before this one whose answer was lost.
+                        if ended.epoch == epoch && ended.failure == failure {
+                            log_failure(&ended);
+                        }
                         self.ended(&ended);
                     }
                     return true;
@@ -1011,6 +1011,15 @@ impl Attempt {
                 Outcome::Later
             }
         }
+    }
+}
+
+/// Says why a replay failed, if it did, as its record does.
+fn log_failure(ended: &Replay) {
+    if let Some(failure) = &ended.failure {
+        let (error, partition, offset) = failure.to_columns();
+        let offset = offset.map(|offset| offset.0);
+        tracing::error!(replay = %ended.id, partition, offset, error, "replay failed");
     }
 }
 
