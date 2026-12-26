@@ -141,7 +141,14 @@ A webhook batch whose changes route differently is split into consecutive runs o
 posted in order. A failed run fails the whole batch (the sink takes a batch all or nothing), so
 earlier runs of that batch may be delivered again on retry.
 
-### Ordering
+### Replays
+
+A [replay](/walle/operations/replay/#where-it-goes) uses the pipeline's current `route`, also when it
+goes to a replay target. A `topic`, `subject`, `stream`, `queue_url` or `topic_arn` it sets takes the
+place of the target's own, so replayed changes can go to the live destination. `walle check` and the
+preview of a replay warn about it.
+
+## Ordering
 
 walle hands one key's changes to the sink in log order. If a route depends on row values, one
 key's changes can go to different topics, subjects or paths (an update that moves a row from

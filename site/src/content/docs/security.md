@@ -39,7 +39,9 @@ in [`SECURITY.md`](https://github.com/walle-io/walle/blob/main/SECURITY.md).
   `data:read`, that no role implies (see [Roles](/walle/operations/api-and-tokens/#roles-and-dataread)).
 - **Audit**: every mutation through the API, and every sign-in and sign-out, is recorded in the
   system DB before it runs; if that record cannot be written, the change is refused (see
-  [Audit](/walle/operations/api-and-tokens/#audit)).
+  [Audit](/walle/operations/api-and-tokens/#audit)). A replay's keys are not recorded, only their number,
+  but a value typed in the place of a pipeline's name is kept, cut to 32 characters (see
+  [Replay](/walle/operations/replay/#by-command-line-api-or-web-ui)).
 - **Rate limits** cap mutations per principal and authentication failures per peer IP (see
   [Rate limits](/walle/operations/api-and-tokens/#rate-limits)).
 

@@ -37,7 +37,8 @@ progress and, for one that does not move, what it waits for; a replay's own page
 cursors, what it holds in the log, any undelivered changes, and why it waits or failed.
 A pipeline's page shows its open replays and the last three that ended. **Start replay** opens a
 dialog that previews first: nothing is created until you press **Start replay** there, and any change
-to the form takes the preview away. Viewers do not see the start and cancel buttons.
+to the form takes the preview away. The preview also says when the pipeline's `route` decides where the
+changes go instead of the target. Viewers do not see the start and cancel buttons.
 
 A pipeline over a `discard: block` backlog limit shows it in its backlog panel (see
 [Retention and backlog limits](/walle/concepts/retention/#what-block-stops)):

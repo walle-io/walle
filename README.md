@@ -8,7 +8,8 @@ over and workers scale out (see [Scaling out](https://walle-io.github.io/walle/c
 
 walle streams every change of a Postgres publication into a durable log in its system DB, then
 delivers it to stdout, a webhook, Kafka or NATS JetStream, with per-key order,
-retries, a dead-letter queue, backfills, a management API and a web UI. Built-in transforms
+retries, a dead-letter queue, backfills, change replay (send a stored range again, to the same sink or
+another), a management API and a web UI. Built-in transforms
 (computed columns, cast, mask, hash, drop and fan out) reshape changes on the way, and SQL
 enrichment attaches rows of other tables to them, read-only, with one query per batch. Typed
 Python functions, per change or per batch with Polars, run in the `walle:<version>-python` image
@@ -60,7 +61,7 @@ To keep the system DB in a SQLite file instead (single-container mode,
 - [Deployment](https://walle-io.github.io/walle/deployment/docker/) (Docker, Compose, Kubernetes, Helm,
   [single-container mode](https://walle-io.github.io/walle/deployment/single-container/))
   and [operations](https://walle-io.github.io/walle/operations/monitoring/) (monitoring, API, web
-  UI, OIDC, backfills, upgrades)
+  UI, OIDC, backfills, replay, upgrades)
 - Reference: [configuration](https://walle-io.github.io/walle/reference/configuration/),
   [CLI](https://walle-io.github.io/walle/reference/cli/),
   [API](https://walle-io.github.io/walle/reference/api/)

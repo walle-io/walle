@@ -166,6 +166,11 @@ See [Replay](/walle/operations/replay/).
   is almost nothing.
 - **There is no order between a replay and live delivery.** A consumer can get an old change of a key
   after a newer one. Pausing the pipeline does not help, because it pauses its replays too.
+- **The pipeline's `route` wins over a replay target's address.** A route that sets the topic, subject,
+  stream, queue or topic ARN sends replayed changes there, not to the target's own. walle warns, but
+  cannot see a route that a Python function sets.
+- **A consumer that applies state must be prepared**: it has to skip older offsets, have the offsets of
+  the affected keys reset, and get a replay up to now.
 - **A replay uses the current config**, and enrichment reads the database as it is now. The original
   output of a change is not stored.
 - **Not every key type can be selected**: floats, JSON, arrays, `numeric` without a scale, `char` without

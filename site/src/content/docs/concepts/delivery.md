@@ -115,14 +115,16 @@ the sink it goes to:
 - **`at_least_once`**: a sink outage is retried for as long as it lasts. A crash repeats at most one
   batch per partition.
 - **`at_most_once`**: the first change that does not arrive ends the replay as `failed`, also in an
-  outage. A crash can lose one batch per partition.
+  outage. A crash can lose one batch per partition. What was lost is counted as `undelivered`.
 - **`exactly_once`**: each selected change is stored once per replay, at a position of the replay's
   own (see [Exactly once](/walle/concepts/exactly-once/#replays)).
 
 A replay parks nothing: a change that cannot be delivered ends it. Within a replay each key is in
 order. **Between a replay and live delivery there is no order**, so a receiver can get an old change
 of a key after a newer one. "Apply by offset and output index" below protects it; the epoch does not,
-because a replay sends no `walle-epoch`.
+because a replay sends no `walle-epoch`. To repair a receiver that lost or spoiled changes, reset its
+stored offsets for those keys first, and replay up to now: see
+[If the consumer applies state](/walle/operations/replay/#if-the-consumer-applies-state).
 
 ## Per-key order and stale deliveries
 

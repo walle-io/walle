@@ -110,7 +110,8 @@ pipelines:
     # backlog: { max_bytes: 1GiB, discard: old }
     # Optional: sinks a replay of this pipeline can deliver to in place of `sink`, by name. `kind`
     # and `config` as in `sink`; `delivery` defaults to the sink's. The kind must take the fields
-    # `route` sets. Needs `log.retention.keep` above 0 to have anything to replay.
+    # `route` sets. Needs `log.retention.keep` above 0 to have anything to replay. A topic,
+    # subject, stream or queue that `route` sets wins over the target's own.
     # replay:
     #   targets:
     #     side: { kind: webhook, config: { url: http://localhost:9000/replayed } }

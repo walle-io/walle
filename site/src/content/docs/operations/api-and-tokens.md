@@ -237,7 +237,8 @@ row data (the counts stay), the same way
 (`x-walle-redacted: filter,gave_up.recent_keys,ranges.lo,ranges.hi`); the audit log, which only admins read, keeps it.
 Replay responses leave out `keys` and `error.message` (`x-walle-redacted: keys,error.message`) and
 keep `key_count` and the partition and offset of the error; the audit log keeps only how many keys
-were given and their table. `GET /api/v1/me` shows the caller's role and
+were given and their table. What is typed as a pipeline or replay that does not exist stays in the
+audit record's `resource`, cut to 32 characters, so do not put a key there. `GET /api/v1/me` shows the caller's role and
 permissions.
 
 ## Endpoints

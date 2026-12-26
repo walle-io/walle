@@ -21,6 +21,10 @@ walle replay status rp-7-4f2a9c1e
 walle replay cancel rp-7-4f2a9c1e
 ```
 
+Before you send anything to a consumer that is live, read
+[Order against live delivery](#order-against-live-delivery). One that keeps the latest value per key
+needs its stored offsets reset first, and a replay **without `--until`**.
+
 ## Set `keep` before you need it
 
 :::caution[With the default there is nothing to replay]
@@ -113,8 +117,9 @@ type to that form, and refuses a value the column cannot hold.
 | any other built-in type (`inet`, `interval`, `money`, ...) | refused                                                                               |
 | a column whose type changed and is logged as text          | refused                                                                               |
 
-Where a key is refused, the message ends in `select its table instead`: replay the whole table and
-let the consumer pick. `null` is a value only for a column that can be null.
+Where the column's type is refused, the message ends in `select its table instead`: replay the whole
+table and let the consumer pick. A value that does not fit the column is refused with what the column
+expects. `null` is a value only for a column that can be null.
 
 :::caution[Enums, domains and extension types]
 walle knows these columns only as text, so it cannot check or convert their keys. Spell the value
@@ -139,7 +144,9 @@ pass --from-log-start to replay what is left
 
 `--from-log-start` accepts the gap and replays what is left. Two notes:
 
-- With `keep: 0s` this is what almost every time range gets, and the message says why.
+- With `keep: 0s` this is what almost every time range gets. The partitions then say
+  `(nothing is retained)`, and the message ends with one more line: `log.retention.keep is 0, so
+  delivered entries are deleted at once: it must be set before the changes to replay are delivered`.
 - A source added to an older log starts above offset 0, so a `--since` before its first entry is
   refused although nothing of it was deleted. `--from-log-start` is right there.
 
@@ -150,14 +157,27 @@ pass --from-log-start to replay what is left
   key after a newer one it already has. A consumer that writes each change over the last one then
   holds the old value until that key changes again.
 
-Protect a consumer that applies state in one of these ways:
+### If the consumer applies state
 
-1. **Apply only what is newer.** Keep the `(offset, output_index)` of the last change applied for
-   each key and skip a change that is not greater, as described in
-   [Make order exact at the receiver](/walle/concepts/delivery/#make-order-exact-at-the-receiver). A
-   replayed change keeps the `offset` it had live. If the consumer lost its data, reset these
-   stored offsets with it, or it will skip the replay.
-2. **Replay to a separate target** (a side topic or another endpoint) and merge from there.
+This is any consumer that keeps the latest value per key: a table, a cache, a search index. To repair
+it with a replay, do all three:
+
+1. **Make it apply only what is newer.** It keeps the `(offset, output_index)` of the last change
+   applied for each key and skips a change that is not greater (see
+   [Make order exact at the receiver](/walle/concepts/delivery/#make-order-exact-at-the-receiver)). A
+   replayed change keeps the `offset` it had live. Keep the offset of a deleted key too, or an older
+   insert brings the row back.
+2. **Before the replay, reset the stored offsets of the affected keys**: every key the consumer lost
+   or stored wrongly. Otherwise it takes the replayed changes for old ones and skips them.
+3. **Replay up to now: leave out `--until`.** With the offsets reset, a replay that ends at 10:00 puts
+   the value of 10:00 over a newer one, and nothing sends the newer one again.
+
+If the consumer cannot compare offsets, do not replay to it. If the current rows are enough, use a
+[backfill](/walle/operations/backfills/): it is in order with live changes per key. It sends no
+deletes, so remove rows that are gone from the source yourself.
+
+A [separate target](#where-it-goes) keeps the live consumer out of it, but whoever merges the two
+needs the same rules.
 
 Two things that look like a protection and are not:
 
@@ -165,8 +185,11 @@ Two things that look like a protection and are not:
 - **`position` is not a sort key.** It is base64 text, and the positions of backfilled rows do not
   compare with those of streamed changes. Use `offset`.
 
-A consumer that only appends, such as an event store or an audit trail, needs no protection, but it
-gets each change a second time.
+### If the consumer only appends
+
+An event store or an audit trail needs no order protection, and a replay with `--until` is fine. It gets
+each change it already has a second time: to drop those, look up `replay.of` among the
+idempotency keys it has stored.
 
 ## Where it goes
 
@@ -177,21 +200,40 @@ destinations beforehand:
 pipelines:
   - id: orders
     source: main
-    sink: { kind: kafka, config: { brokers: "broker:9092", topic: "orders" } }
+    sink:
+      kind: kafka
+      config: { brokers: "broker:9092", topic: "orders" }
     replay:
       targets:
         side:
-          {
-            kind: kafka,
-            config: { brokers: "broker:9092", topic: "orders-replayed" },
-          }
+          kind: kafka
+          config: { brokers: "broker:9092", topic: "orders-replayed" }
 ```
 
 A target takes `kind`, `config` and `delivery` like the pipeline's `sink`; without `delivery` it has
-the pipeline's. It must accept the fields the pipeline's `route` sets, and a `route` that sets the
-topic, subject, stream, queue or path sets it for the target too. Targets are checked at start and by
-`walle check`, which also warns when a pipeline has targets while `keep` is 0. See
+the pipeline's. It must accept the fields the pipeline's `route` sets. Targets are checked at start
+and by `walle check`, which also warns when a pipeline has targets while `keep` is 0. See
 [`pipelines[].replay`](/walle/reference/configuration/#pipelinesreplay).
+
+:::caution[A route can send a replay to the live destination]
+The pipeline's [`route`](/walle/concepts/routing/) applies to replays, and it wins over the target's
+address. If it sets `topic` (Kafka), `subject` (NATS), `stream` (Redis), `queue_url` (SQS) or
+`topic_arn` (SNS), the target's own topic, subject, stream or queue is not used, and **replayed
+changes can go to the live consumers**. `walle check`, the preview and the web UI say so:
+
+```text
+destination: replay target side (kafka, at_least_once), as configured in walle.yaml
+warning: the pipeline's route sets topic, which takes the place of the target's own: replayed changes may go to the same place as live ones
+```
+
+Do not start such a replay unless that is what you want. For Kafka, NATS and Redis, give the target
+other servers: the route then names a topic, subject or stream there. For SQS and SNS a target cannot
+help, because the route names the whole address.
+
+A [Python function](/walle/concepts/python/) can set a route too, and no check can see that: read the
+function. A webhook's `path` is appended to the target's own `url`, so it does not lead back to the
+live endpoint.
+:::
 
 **A replay uses today's config.** Table and operation selection, filters, columns, enrichments,
 Python functions and `route` are those the pipeline has now, not those it had when the change was
@@ -210,7 +252,8 @@ The replay delivers with the `delivery` of the sink it goes to.
 
 - **`at_most_once`.** walle records a batch as done before it sends it, so it cannot try again without
   risking a duplicate. The first change that does not arrive ends the replay, even in a short
-  outage. A failed enrichment lookup does the same.
+  outage. A failed enrichment lookup does the same. What it lost is counted as
+  [`undelivered`](#send-the-undelivered-changes).
 - **`exactly_once`.** The replay writes under its own name, `<pipeline>~<replay id>`: permissions on
   the broker must cover it ([Kafka](/walle/sinks/kafka/#exactly-once),
   [NATS](/walle/sinks/nats/#exactly-once-on-nats)). When it has ended, that position stays at the
@@ -247,8 +290,8 @@ Every replayed change has a `replay` field in its payload, after `origin`. Live 
 are there as in live delivery.
 
 - **A consumer that drops keys it has seen** lets a replay through, because the replay's keys are
-  new. So do NATS and FIFO queues and topics within their deduplication windows. To take only the changes you
-  missed, look up `replay.of` among the keys you have processed.
+  new. So do NATS and FIFO queues and topics within their deduplication windows. To take only the
+  changes you missed, look up `replay.of` among the keys you have processed.
 - **A receiver that rejects by `walle-epoch`** must accept a delivery without it. Do not read a
   missing `walle-epoch` as 0, and never compare `walle-replay-epoch` with it or store it as the
   highest epoch: live deliveries would then be rejected. To reject a stale delivery of a replay,
@@ -293,36 +336,45 @@ The last three are final. A replay cannot be resumed after one of them, but you 
 - **Restarts and crashes** do not end a replay. The process goes on at the last recorded position
   when it is back; in distributed mode another instance with the `worker` role takes over once the
   lease has expired.
-- **A replay that does not move says why**, since when, and how many times in a row it tried:
-  `waiting: the sink does not take its changes: they are sent again until it does (partition 0, kafka,
-  retryable) (since 2026-01-02T10:12:07.120934Z, 14 attempts)`. The list shows the reason alone:
-
-  | Reason        | It waits for                                                                      |
-  | ------------- | --------------------------------------------------------------------------------- |
-  | `paused`      | its pipeline to be resumed                                                        |
-  | `sink`        | the sink, which refuses its changes for now or has not answered for 10 s          |
-  | `lookup`      | an enrichment lookup that fails or does not answer                                |
-  | `python`      | a Python call that does not finish                                                |
-  | `log`         | the system DB, which fails                                                        |
-  | `setup`       | something its run needs at the start, such as the table schemas for its functions |
-  | `max_running` | its turn: `log.replay.max_running` replays of the pipeline run (`pending`)        |
-  | `no_instance` | an instance with the `worker` role and with its pipeline and target in the config |
-
-  It never shows the error's own message, which can quote row data: walle's log has that. When
-  several partitions wait, it names the one that has waited longest. A replay held back by its
-  `--rate` is not waiting. `max_running` and `no_instance` count from when the replay was created, or,
-  if it ran before, from the last change of its status.
 - **Counts.** `delivered`, `filtered` and `skipped` count changes read from the log, not the
   messages a [fan-out](/walle/concepts/transforms/#fan-out) makes of them. `filtered` includes what
   the selection left out; `skipped` are changes whose transform failed under
-  `on_transform_error: skip`. `undelivered` is above 0 only under `at_most_once`: changes that were
-  recorded as done and may not have reached the target, with their offsets per partition. After a crash the counts can lack the last second, or under
-  `exactly_once` the last transaction, and after a system DB outage they can be slightly high. The
-  cursors are exact.
+  `on_transform_error: skip`. After a crash these can lack the last second, or under `exactly_once` the
+  last transaction, and after a system DB outage they can be slightly high. The cursors are exact.
+- **`undelivered`** is above 0 only under `at_most_once`: changes that were recorded as done and may not
+  have reached the target. See [Send the undelivered changes](#send-the-undelivered-changes).
 - **Cancelling** stops the replay within about a second. What was delivered stays delivered. Under
-  `at_most_once` the batch being sent at that moment can be lost to this replay, which then counts it
-  as `undelivered`, and under `exactly_once` a
-  transaction whose commit was already on its way can still be stored.
+  `at_most_once` the batch being sent at that moment can be lost, and is then counted as
+  `undelivered`. Under `exactly_once` a transaction whose commit was already on its way can still be
+  stored.
+
+### Why a replay does not move
+
+A `pending` or `running` replay that waits says for what, since when, and how many times in a row it
+has tried. `walle replay status` and the replay's page in the web UI show it in full:
+
+```text
+waiting: the sink does not take its changes: they are sent again until it does (partition 0, kafka, retryable) (since 2026-01-02T10:12:07.120934Z, 14 attempts)
+```
+
+`walle replay list` shows the reason alone, such as `waiting: sink`:
+
+| Reason        | It waits for                                                                      | What to do                                          |
+| ------------- | --------------------------------------------------------------------------------- | --------------------------------------------------- |
+| `paused`      | its pipeline to be resumed                                                        | resume the pipeline                                 |
+| `sink`        | the sink, which refuses its changes for now or has not answered for 10 s          | repair the sink; the replay goes on by itself       |
+| `lookup`      | an enrichment lookup that fails or does not answer                                | check the database the enrichment reads             |
+| `python`      | a Python call that does not finish                                                | see [below](#when-a-replay-fails)                   |
+| `log`         | walle's log, which cannot be read or written                                      | check the system DB                                 |
+| `setup`       | something its run needs at the start, such as the table schemas for its functions | read walle's log                                    |
+| `max_running` | its turn: `log.replay.max_running` replays of the pipeline run                    | wait, or cancel one of them                         |
+| `no_instance` | an instance with the `worker` role and with its pipeline and target in the config | start one, or give the running ones the same config |
+
+The sink's own message is not shown, because it can quote row data: it is in walle's log. When several
+partitions wait, the one that has waited longest is named. A replay held back by its `--rate` is not
+waiting. For `max_running` and `no_instance` the time is that of the replay's creation, or of its last
+change if it ran before. After the process that ran it has died, an old reason can still show for up
+to about 30 seconds.
 
 ## When a replay fails
 
@@ -335,6 +387,10 @@ message.
 - **`its transform failed (stage ..., on_transform_error: dead)`**: a filter, column rule, function or
   route cannot be applied to an old change. Fix the config, or set `on_transform_error: skip`, which
   also applies to live delivery.
+- **`opening the <kind> sink failed`**: only under `exactly_once`. Often the replay's name,
+  `<pipeline>~<replay id>`, is not covered by the permissions on the broker, or on NATS by the stream's
+  subjects: see [Kafka](/walle/sinks/kafka/#exactly-once) and
+  [NATS](/walle/sinks/nats/#exactly-once-on-nats). Grant them by prefix, then start again.
 - **`an enrichment lookup failed`**: only under `at_most_once`; the other modes retry lookups.
 - **`its python call did not finish in N attempt(s)`**: the call ran into its time limit
   `on_failure.retry.max_attempts` times (unset: it is retried without limit), or once under
@@ -354,93 +410,163 @@ refuses one, changes of other keys in the same batch may have arrived already, s
 can have delivered up to one batch per partition past its cursor. A new replay from the cursor
 sends them again.
 
-**A Python call that never returns** does not fail the replay: it waits, as live delivery does, and
-the status says so.
-Cancel it, or restart the process.
+**A Python call that never returns** does not fail the replay: it waits, as live delivery does, with
+the reason `python`. Cancel it, or restart the process.
 
 ### Go on after a failure
 
 Start soon: a failed replay no longer keeps its entries, and those older than `keep` are deleted
-within moments. The status shows how far each partition got:
+within moments. The status shows what it was asked for and how far each partition got:
 
 ```text
+target: side
+delivery: at_least_once
+tables: public.orders
 partition 0: offsets 0..900, cursor 412
 partition 1: offsets 0..870, cursor 870
 error: the kafka sink did not take the change; walle's log has its error (partition 0, offset 412)
 ```
 
-Start a new replay from each cursor to the end of its range, with the same tables, keys and target.
-Leave out partitions that are done:
+Start a new replay from each cursor to the end of its range, **with the same target, tables and
+keys**: without them it sends everything, to the pipeline's own sink. Leave out partitions that are
+done:
 
 ```sh
-walle replay start --pipeline orders --range 0:412..900
+walle replay start --pipeline orders --range 0:412..900 --target side --table public.orders
 ```
 
 If the change at that offset can never be delivered, start one after it: `--range 0:413..900`.
 
-**Under `at_most_once` the cursor is not enough.** The batch that was lost is behind the cursor, and
-several partitions can have lost one in the same outage, while `error` names one of them. The status
-counts them all as `undelivered`, warns, and shows where they are:
+### Send the undelivered changes
+
+Under `at_most_once` the cursor is not enough: the batch that was lost is behind it, and several
+partitions can have lost one in the same outage, while `error` names only one of them. The status
+counts them all, says where they are, and warns. So do the list, the API and the web UI:
 
 ```text
+target: side
+delivery: at_most_once
 undelivered: 23
-undelivered in partition 0: offsets 0..12, 12 changes
-undelivered in partition 1: offsets 0..11, 11 changes
+undelivered in partition 0: offsets 400..412, 12 changes
+undelivered in partition 1: offsets 859..870, 11 changes
+partition 0: offsets 0..900, cursor 412
+partition 1: offsets 0..870, cursor 870
 ```
 
-Replay those offsets too, with the same tables, keys and target: `--range 0:0..12 --range 1:0..11`.
-A range can hold a few changes that did arrive, which are then sent twice. A `cancelled` replay, and
-one that `completed` after another instance took it over, can have undelivered changes as well. A
-partition that a failure of another one interrupted while it was sending is counted when its call
-has ended, some seconds after the replay `failed`.
+Start a new replay from the **first undelivered offset** of each partition to the end of its range,
+again with the same target, tables and keys. A partition that lost nothing starts at its cursor:
 
-One case nobody can count: when the process is killed, the batches it was sending (at most one per
-partition), and what it had lost in its last second, are missing from `undelivered`. walle's log has
-a line with `from`, `to` and `changes` for each loss it knew of.
+```sh
+walle replay start --pipeline orders --range 0:400..900 --range 1:859..870 --target side
+```
+
+- An undelivered range can hold changes that did arrive. They are sent twice.
+- A `cancelled` replay can have undelivered changes too, and so can one that `completed` after another
+  instance took it over. Look at the count, not only at the state. For a completed one, replay only the
+  undelivered ranges.
+- After a failure, look again some seconds later: a partition that was still sending is counted when
+  its sink has answered.
+- **If the log no longer has them**, the new replay is refused with `replay_range_trimmed`. Those
+  changes are gone. A [backfill](/walle/operations/backfills/) can give the pipeline's own sink the
+  current rows, but it cannot go to a replay target.
+- **After a process was killed**, some losses are not counted: the batches it was sending, at most one
+  per partition, and what it had lost in its last second. If that matters, replay the whole selection
+  again. walle's log has a line with `from`, `to` and `changes` for each loss it knew of.
 
 ## Recipes
+
+In all of them, `--dry-run` first: read `destination`, any `warning`, and the number of entries.
 
 ### A consumer lost an hour
 
 It was down, or stored the wrong thing, from 09:00 to 10:00 UTC, and is healthy again.
 
-1. If it applies state, read [Order against live delivery](#order-against-live-delivery) first.
-2. Look at what is there, with a few minutes on either side, as in the first command on this page:
-   `--since 2026-01-02T08:55:00Z --until 2026-01-02T10:05:00Z --dry-run`.
-3. Run it without `--dry-run`, with `--rate` if the consumer must keep up with live changes too.
-4. Follow it with `walle replay status <id>` until it is `completed`.
+**First, does walle still have the changes to deliver?** If the consumer answered with errors, they are
+not lost under `at_least_once` and `exactly_once`:
 
-If the consumer was down and answered with errors all the time, check the
-[dead-letter queue](/walle/operations/dlq/) first: walle still has those changes and delivers them by
-itself.
+```sh
+walle dlq list --pipeline orders
+```
+
+- `retrying`: walle sends them again by itself. Do nothing.
+- `dead`: they wait for you. `walle dlq retry --pipeline orders --all-dead` sends them.
+  With `exhausted: skip` they arrive after later changes of their keys.
+- Under `exactly_once` an outage holds the pipeline, which goes on by itself.
+- Under `at_most_once` they were dropped. Replay them.
+
+Replay what the consumer accepted and then lost or stored wrongly, or what `at_most_once` dropped.
+
+**If it applies state** (a table, a cache, an index), do what
+[Order against live delivery](#if-the-consumer-applies-state) says: check that it applies only newer
+offsets, reset the stored offsets of the affected keys, then replay from a little before the hour **up
+to now**:
+
+```sh
+walle replay start --pipeline orders --since 2026-01-02T08:55:00Z --dry-run
+walle replay start --pipeline orders --since 2026-01-02T08:55:00Z
+```
+
+**If it only appends**, the hour is enough, with a few minutes on either side:
+
+```sh
+walle replay start --pipeline orders \
+  --since 2026-01-02T08:55:00Z --until 2026-01-02T10:05:00Z --dry-run
+walle replay start --pipeline orders \
+  --since 2026-01-02T08:55:00Z --until 2026-01-02T10:05:00Z
+```
+
+Add `--rate 500`, or what the consumer can take, if it must keep up with live changes too. Follow it
+with `walle replay status <id>` until it is `completed`, and check that `undelivered` is 0.
 
 ### Send one customer's changes again
+
+By the key of the table:
 
 ```sh
 walle replay start --pipeline orders --since 2026-01-02T00:00:00Z \
   --table public.customers --key '{"id": 42}'
 ```
 
-This selects by the key of the table. For the rows of another table that belong to the customer,
-give the keys of those rows, for example from a query:
+For the customer's rows in another table, give the keys of those rows. Write them to a file, look at
+it, then replay:
 
 ```sh
-psql "$APP_DB" -Atc "select json_build_object('id', id) from orders where customer_id = 42" |
-  walle replay start --pipeline orders --since 2026-01-02T00:00:00Z \
-    --table public.orders --keys-file - --yes
+psql "$APP_DB" -Atc "select json_build_object('id', id) from orders where customer_id = 42" > keys.jsonl
+wc -l keys.jsonl
+walle replay start --pipeline orders --since 2026-01-02T00:00:00Z \
+  --table public.orders --keys-file keys.jsonl
 ```
 
-With `--keys-file -` standard input is taken, so walle cannot ask: `--yes` is needed.
+- **Rows that no longer exist are missing** from such a query, and so are their deletes. If they matter,
+  add their keys from another record, or replay the table without keys.
+- **A replay takes at most 1,000 keys**, and more are refused. Split the file
+  (`split -l 1000 keys.jsonl keys-`) and start one replay per part. They run one after the other.
+- Both commands replay up to now. A consumer that applies state needs its offsets for these keys reset
+  first, as [above](#if-the-consumer-applies-state).
+- The file holds row data: delete it afterwards.
+
+With `--keys-file -` the keys come from standard input. walle then cannot ask, so `--yes` is needed: do
+a `--dry-run` first.
 
 ### Replay to a side topic
 
-Add a target such as `side` [above](#where-it-goes), restart walle, then:
+Add a target such as `side` [above](#where-it-goes) and restart walle. Then check that the pipeline's
+`route` does not send the replay to the live topic after all:
+
+```sh
+walle check
+walle replay start --pipeline orders --since 2026-01-02T09:00:00Z --target side --dry-run
+```
+
+If either warns that the route sets `topic`, **stop**: the changes would go to the topic the route
+names, not to the side topic (see [Where it goes](#where-it-goes)). The same is true, without a
+warning, if a Python function sets the topic. Otherwise start it:
 
 ```sh
 walle replay start --pipeline orders --since 2026-01-02T09:00:00Z --target side
 ```
 
-The live topic gets nothing. Compare or merge from the side topic at your own pace.
+The live topic gets nothing, and you can compare or merge from the side topic at your own pace.
 
 ### See what would be sent first
 
@@ -473,11 +599,14 @@ needs the config file and no running API. A replay is delivered by a running wal
 
 - The destination it shows comes from the config file you give it. The running instance delivers with
   its own, so use the same file.
+- With a SQLite system DB, run it where that file is. In a container:
+  `docker compose exec walle walle replay list`.
 - `start` and `cancel` ask first. Without a terminal, pass `--yes`.
 - Keys are never printed, only counted. `status` does print the `error` of a failed replay, which the
   API hides from callers without `data:read`: whoever runs the command has the system DB's
   credentials.
-- `--json` prints the API's shapes on standard output, and messages on standard error.
+- `start`, `list` and `status` take `--json`: the API's shapes on standard output, and messages on
+  standard error.
 
 ```sh
 walle replay list --pipeline orders --state running pending   # newest first
@@ -489,14 +618,14 @@ walle describe --connect                                      # each pipeline's 
 
 Exit codes, for scripts:
 
-| Code | Meaning                                                                                                                                                   |
-| ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `0`  | done; also when the replay to cancel was cancelled already                                                                                                |
-| `1`  | refused or failed, for example a time that cannot be read, an unknown pipeline or entries that are gone. No replay was created; a cancel may be run again |
-| `2`  | the command line is wrong: a missing or unknown option, a `--key` that is not JSON, a keys file that cannot be used, a stray word                         |
-| `5`  | nothing to replay: the selection holds nothing                                                                                                            |
-| `6`  | unknown whether the replay was created. Look at `walle replay list` before you try again                                                                  |
-| `7`  | the replay was created or cancelled, but the output could not be written. Look at `walle replay status`                                                   |
+| Code | Meaning                                                                                                                                                                         |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`  | done; also when the replay to cancel was cancelled already                                                                                                                      |
+| `1`  | refused or failed, for example a time that cannot be read, an unknown pipeline, more than 1,000 keys or entries that are gone. No replay was created; a cancel may be run again |
+| `2`  | the command line is wrong: a missing or unknown option, a `--key` that is not JSON, a keys file that cannot be used, a stray word                                               |
+| `5`  | nothing to replay: the selection holds nothing                                                                                                                                  |
+| `6`  | unknown whether the replay was created. Look at `walle replay list` before you try again                                                                                        |
+| `7`  | the replay was created or cancelled, but the output could not be written. Look at `walle replay status`                                                                         |
 
 **API.** Starting and cancelling need the `operator` role, reading `viewer`. Keys, and the message of
 a failure at one change, are shown only with `data:read`.
@@ -507,11 +636,15 @@ curl -s -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
        "tables": ["public.orders"], "keys": [{"id": 42}], "target": "side", "rate": 100,
        "dry_run": true}' \
   http://walle:8464/api/v1/pipelines/orders/replays
-# {"ranges":[{"partition":0,"from":0,"to":6}],"max_entries":6}
+# {"ranges":[{"partition":0,"from":0,"to":6}],"max_entries":6,"routed_by":[]}
 ```
 
-Leave out `dry_run` to start it: `201` with the replay. For offsets, give
-`"ranges": [{"partition": 0, "from": 10, "to": 20}]` in place of the times.
+If `routed_by` is not empty, the pipeline's `route` decides the destination and not the target:
+see [Where it goes](#where-it-goes). Leave out `dry_run` to start it: `201` with the replay. For
+offsets, give `"ranges": [{"partition": 0, "from": 10, "to": 20}]` in place of the times.
+
+A replay's `waiting` (`null` when it does not wait) has `reason`, `message`, `since` and `attempts`;
+`undelivered` is the count, and `undelivered_ranges` says where.
 
 | Status | `code`                 | When                                                                                        |
 | ------ | ---------------------- | ------------------------------------------------------------------------------------------- |
@@ -533,15 +666,19 @@ preview away. Times are in your browser's zone, with the UTC time shown beneath.
 gone, **Preview what is left** is the counterpart of `--from-log-start`. See
 [Web UI](/walle/operations/web-ui/).
 
-**Audit.** The records name who, what and how many keys, never a key. A start from the command line
-or the web UI leaves two: the preview (`dry_run`) and the start. A time, table, target or pipeline that is not valid is
-stored as `<invalid>`, so that a key typed into the wrong option does not end up in the log. One
-case is not caught: a bare value with exactly one dot in it can pass for a table name.
+**Audit.** The records name who, what and how many keys. A start from the command line or the web UI
+leaves two: the preview (`dry_run`) and the start. What is not valid is stored as `<invalid>` in the
+parameters, so that a key typed into the wrong option does not end up there. Two cases are not caught:
+
+- a value typed as the pipeline, or as the id to cancel: the record's `resource` keeps its first 32
+  characters;
+- a bare value with exactly one dot in it, typed as a table: it can pass for a table name.
 
 ## Watching replays
 
 - [`walle.replay.*`](/walle/operations/monitoring/#replay-metrics) counts changes, running and
-  finished replays. Alert on `walle.replay.finished` with `state="failed"`.
+  finished replays. Alert on `walle.replay.finished` with `state="failed"`, and on
+  `walle.replay.changes` with `outcome="undelivered"`.
 - `walle.log.replay.held.*` is what replays alone keep in the log.
 - The pipeline's own delivery metrics do not include replays.
 - `walle log status` lists each open replay with what it keeps.
