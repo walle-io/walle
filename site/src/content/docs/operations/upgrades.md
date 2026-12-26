@@ -254,8 +254,13 @@ sink position, which redelivers.
 
 ## `~` reserved in pipeline ids (migrations 0021 and 0009)
 
+**Before you stop anything, look for `~`** in the pipeline ids of your configs and in the groups of
+`walle log status`. No check of the old version warns of it, and only the migration itself refuses it,
+when every process is stopped already.
+
 The Postgres migration `0021_replays` and the SQLite migration `0009_replays` add the `replays`
-table for [change replay](/walle/operations/replay/). They are additive. A replay reads the log as the consumer group
+table for [change replay](/walle/operations/replay/), and to `log_starts` what trims record of the
+entries they delete. They are additive. A replay reads the log as the consumer group
 `<pipeline>~<replay id>`, so a pipeline id may no longer contain `~`: the config is refused with
 ``pipeline id "a~b": `~` is reserved for replays``.
 
@@ -276,5 +281,10 @@ it, and forget the old group with
   receivers that reject by epoch or refuse unknown fields before the first replay (see
   [Recognise replayed messages](/walle/operations/replay/#recognise-replayed-messages)).
 - **API clients.** The pipeline status gains `replay_targets`, and error bodies can carry `code` and
-  `partitions`.
+  `partitions`. The groups in `GET /log` now include those of replays (`<pipeline>~<replay id>`), and
+  leases have a new kind, `replay`: a client that takes each group for a pipeline, or knows only the
+  older kinds, must expect them.
+- **Time ranges right after the upgrade.** The older version kept no record of what it trimmed, so a
+  replay by time can be refused for a quiet partition of which nothing was deleted (see
+  [When part of it is already deleted](/walle/operations/replay/#when-part-of-it-is-already-deleted)).
 - **Tokens.** Every `operator` token and group can start and cancel replays.

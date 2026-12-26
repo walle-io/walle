@@ -43,7 +43,7 @@ warning under `auto`, a failure under `verify`.
 
 - Every start and `walle migrate` refuse a system DB holding migrations this walle does not know
   (it was migrated by a newer walle) or whose applied migrations were edited.
-- The operator commands `dlq`, `backfill` and `schemas` never migrate: they refuse a system DB with
+- The operator commands `dlq`, `backfill`, `replay` and `schemas` never migrate: they refuse a system DB with
   pending migrations (run `walle migrate` first).
 - walle processes applying migrations take turns on one advisory lock in the system DB and wait at
   most 120 s for it, so concurrent starts are safe.

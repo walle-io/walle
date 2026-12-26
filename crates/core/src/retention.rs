@@ -161,6 +161,10 @@ impl GroupKind {
 ///   began, and appends wait for each other), a batch may be counted on the wrong side only if its
 ///   age is within `d` of `keep`: the hold is what it would be for a `keep` that differs by at
 ///   most `d`. In order, it is exact.
+/// - *The error is always an over-count.* Every batch before the first young one is old, so the
+///   search never stops before it, only at a later young one. After the system DB's clock was set
+///   back, `d` is the size of that step: batches from before it look young among older ones, and
+///   for that long a replay can be found to hold too much and be ended early.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayHold {
     /// The replay's group.

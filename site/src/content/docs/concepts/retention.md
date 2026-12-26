@@ -59,6 +59,10 @@ source is past and that are older than `keep`. Above the limit the replay fails 
 `replay_hold_exceeded` and lets go of them. See
 [Limits of a replay](/walle/operations/replay/#limits).
 
+A trim records the newest append time it ever deleted from a partition. A replay of a time range is
+refused if that is in the range, so a gap is never silent. See
+[When part of it is already deleted](/walle/operations/replay/#when-part-of-it-is-already-deleted).
+
 ## Backlog limits
 
 A pipeline's **backlog** is every entry from its position to the end of its source's namespace,

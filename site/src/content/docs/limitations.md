@@ -163,7 +163,9 @@ See [Retention and backlog limits](/walle/concepts/retention/).
 See [Replay](/walle/operations/replay/).
 
 - **Only what is still in the log can be replayed**, and with the default `log.retention.keep: 0s` that
-  is almost nothing.
+  is almost nothing. A partition that a version without migration `0021` (SQLite: `0009`) had trimmed can
+  refuse a time range of which nothing was deleted, because that version kept no record
+  ([details](/walle/operations/replay/#when-part-of-it-is-already-deleted)).
 - **There is no order between a replay and live delivery.** A consumer can get an old change of a key
   after a newer one. Pausing the pipeline does not help, because it pauses its replays too.
 - **The pipeline's `route` wins over a replay target's address.** A route that sets the topic, subject,
@@ -177,10 +179,17 @@ See [Replay](/walle/operations/replay/).
   a length and others are refused. Keys of enums, domains and extension types must be spelled as
   Postgres prints them, and another spelling matches nothing.
 - **Changes logged before a key column changed its type or scale** do not match a key.
-- **A failed replay can have delivered up to one batch per partition past its cursor.**
+- **A failed or cancelled replay can have delivered up to one batch per partition past its cursor.** It
+  is not in the count.
 - **An `at_most_once` replay ends at the first failed delivery**, even in a short outage. Its status
   counts the changes it lost on every partition as `undelivered`, except those of a process that was
-  killed.
+  killed: then only counts that add up to less than the entries of the ranges show it.
+- **After cancelling an `exactly_once` replay to Kafka**, `read_committed` consumers of the topic usually
+  go on within seconds. If the broker throttles walle's producer it can take up to
+  `transactions.timeout_ms`.
+- **With a SQLite system DB, a second walle process that is stopped or frozen while it writes**, such as a
+  `walle replay start` suspended with Ctrl-Z, holds the only writer. Live delivery waits until that
+  process goes on or is killed.
 - **A Python call that never returns** makes a replay wait instead of failing it.
 - **The sink position of an ended `exactly_once` replay stays at the broker** until the broker's own
   retention removes it.

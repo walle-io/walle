@@ -224,8 +224,7 @@ token (`permissions: ["data:read"]`, or `walle token create --data-read`) or per
 (`group_permissions`). Row data means DLQ `change` payloads, group keys (they come from primary
 keys, which can be emails), the full `last_error` text (sink errors can quote row values),
 backfill `filter`s (SQL that can quote row values), the keys a backfill gave up on and the bounds of
-its key ranges (key values), a replay's `keys` and the message of its failure at one change, and the
-live tail.
+its key ranges (key values), a replay's `keys`, and the live tail.
 
 Without `data:read`, DLQ reads leave out `last_error`, `key` and `change` and name the fields left
 out in the `x-walle-redacted` response header (`last_error,key,change`; `key` for tombstones).
@@ -235,9 +234,9 @@ are always shown, so a viewer can still triage. Backfill responses leave out `fi
 (`gave_up.recent_keys`) and the bounds of each key range (`ranges[].lo`, `ranges[].hi`), which are
 row data (the counts stay), the same way
 (`x-walle-redacted: filter,gave_up.recent_keys,ranges.lo,ranges.hi`); the audit log, which only admins read, keeps it.
-Replay responses leave out `keys` and `error.message` (`x-walle-redacted: keys,error.message`) and
-keep `key_count` and the partition and offset of the error; the audit log keeps only how many keys
-were given and their table. What is typed as a pipeline or replay that does not exist stays in the
+Replay responses leave out `keys` (`x-walle-redacted: keys`) and keep `key_count`. A replay's error is
+walle's own text, which quotes no sink and no row, so it is always shown. The audit log keeps only how
+many keys were given and their table. What is typed as a pipeline or replay that does not exist stays in the
 audit record's `resource`, cut to 32 characters, so do not put a key there. `GET /api/v1/me` shows the caller's role and
 permissions.
 

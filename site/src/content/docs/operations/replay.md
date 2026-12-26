@@ -133,8 +133,8 @@ have the older form and do not match.
 
 ### When part of it is already deleted
 
-A replay never leaves a gap silently. If entries of the selection may be gone, nothing is created
-and the answer names every partition:
+A replay never leaves a gap silently. If entries of the selection were deleted, or may have been,
+nothing is created and the answer names every partition:
 
 ```text
 error: replay_range_trimmed: entries of the selection were trimmed
@@ -142,13 +142,23 @@ error: replay_range_trimmed: entries of the selection were trimmed
 pass --from-log-start to replay what is left
 ```
 
-`--from-log-start` accepts the gap and replays what is left. Two notes:
+`--from-log-start` accepts the gap and replays what is left.
+
+For a time range, a partition is refused when the newest entry ever deleted from it was written at or
+after `--since`. What was deleted before that does not matter, however long the partition was quiet
+since. Three notes:
 
 - With `keep: 0s` this is what almost every time range gets. The partitions then say
   `(nothing is retained)`, and the message ends with one more line: `log.retention.keep is 0, so
   delivered entries are deleted at once: it must be set before the changes to replay are delivered`.
-- A source added to an older log starts above offset 0, so a `--since` before its first entry is
-  refused although nothing of it was deleted. `--from-log-start` is right there.
+- Batches written at the same moment can be slightly out of time order, and the newest time counts. So
+  a `--since` within moments of a deleted entry can be refused although no entry after it is gone.
+- **`may have been deleted`** in the first line means that walle cannot tell. A version before
+  migration `0021` (SQLite: `0009`) kept no record of what it deleted, so after the upgrade a partition
+  it had trimmed is judged by its oldest retained entry, as if everything up to that entry were gone.
+  A partition with few changes can then be refused although nothing of the range was deleted. If you
+  know that it was quiet, `--from-log-start` is right. This ends by itself: a time after the first trim
+  by the new version is known for certain.
 
 ## Order against live delivery
 
@@ -340,15 +350,23 @@ The last three are final. A replay cannot be resumed after one of them, but you 
   messages a [fan-out](/walle/concepts/transforms/#fan-out) makes of them. `filtered` includes what
   the selection left out; `skipped` are changes whose transform failed under
   `on_transform_error: skip`. After a crash these can lack the last second, or under `exactly_once` the
-  last transaction, and after a system DB outage they can be slightly high. The cursors are exact.
+  last transaction. The cursors are exact.
+- **`at least N delivered`** after a cancel, or after the replay failed on `max_backlog`: the run has
+  not reported its last counts yet. That takes about a second, and `walle replay status` then shows the
+  final number (`counts_final` in the API). If the process that ran it died, it stays at least.
 - **`undelivered`** is above 0 only under `at_most_once`: changes that were recorded as done and may not
   have reached the target. Around a takeover a change can be counted as both `delivered` and
   `undelivered`: too many are reported rather than too few. See
   [Send the undelivered changes](#send-the-undelivered-changes).
-- **Cancelling** stops the replay within about a second. What was delivered stays delivered. Under
+- **Cancelling** stops the replay within about a second. What was delivered stays delivered, and up to
+  one batch per partition past the cursor may have arrived too: it is not in the count. Under
   `at_most_once` the batch being sent at that moment can be lost, and is then counted as
   `undelivered`. Under `exactly_once` a transaction whose commit was already on its way can still be
-  stored.
+  stored. To Kafka, `read_committed` consumers of the topic usually go on within seconds of the cancel;
+  if the broker throttles walle's producer it can take up to `transactions.timeout_ms`.
+- **What to do next.** A replay that was cancelled or failed says in its `next step` which offsets a new
+  one takes to send the rest. `walle replay status`, the API (`next_step`) and the web UI show the same
+  text.
 
 ### Why a replay does not move
 
@@ -417,8 +435,9 @@ the reason `python`. Cancel it, or restart the process.
 
 ### Go on after a failure
 
-Start soon: a failed replay no longer keeps its entries, and those older than `keep` are deleted
-within moments. The status shows what it was asked for and how far each partition got:
+Start soon: a failed or cancelled replay no longer keeps its entries, and those older than `keep` are
+deleted within moments. The status shows what it was asked for, how far each partition got, and the
+offsets of a new replay that sends the rest:
 
 ```text
 target: side
@@ -428,14 +447,13 @@ keys: every key
 partition 0: offsets 0..900, cursor 412
 partition 1: offsets 0..870, cursor 870
 error: the kafka sink did not take the change; walle's log has its error (partition 0, offset 412)
+next step: to send the rest, start a new replay with the same target, tables, keys and rate of: partition 0 offsets 412..900. Fix the cause first: a change that the target refused for good fails the new replay too. Changes in these ranges that did arrive are sent twice. Start soon: this replay no longer keeps the entries, and once the log has deleted them they cannot be replayed
 ```
 
-**If `delivery` is `at_most_once`, go to [Send the undelivered changes](#send-the-undelivered-changes)
-instead**: starting at the cursor leaves out the ones that were lost.
-
-Otherwise start a new replay from each cursor to the end of its range, **with the same target, tables
-and keys** (and `--rate`, if the status shows one): without them it sends everything, to the
-pipeline's own sink. Leave out partitions that are done:
+Start it with those ranges and **the same target, tables and keys** (and `--rate`, if the status shows
+one): without them it sends everything, to the pipeline's own sink. A partition that is done is not
+in the list. Under `at_most_once` read
+[Send the undelivered changes](#send-the-undelivered-changes) too.
 
 ```sh
 walle replay start --pipeline orders --range 0:412..900 --target side --table public.orders
@@ -462,20 +480,20 @@ keys: every key
 undelivered: 23
 undelivered in partition 0: offsets 400..412, 12 changes
 undelivered in partition 1: offsets 859..870, 11 changes
-undelivered note: replay these offsets with the same target, tables and keys. If the target refused a change for good, the new replay fails at it again until the cause is fixed. The ranges can hold changes that did arrive: those are sent twice. This replay no longer keeps the entries, and once the log has deleted them they cannot be replayed
 partition 0: offsets 0..900, cursor 412
 partition 1: offsets 0..870, cursor 870
 error: the kafka sink did not take the change; walle's log has its error (partition 0, offset 400)
-warning: 23 changes may not have reached the target (at_most_once commits a change before it sends it). A new replay of the undelivered offsets sends them: fix the cause first if the target refused them, and start it soon, as this one no longer keeps them in the log
+warning: 23 changes may not have reached the target (at_most_once commits a change before it sends it): its next step sends them
+next step: to send the rest, start a new replay with the same target, tables, keys and rate of: partition 0 offsets 400..900, partition 1 offsets 859..870. Fix the cause first: a change that the target refused for good fails the new replay too. Changes in these ranges that did arrive are sent twice. Start soon: this replay no longer keeps the entries, and once the log has deleted them they cannot be replayed
 ```
 
 **First fix the cause**, which walle's log has: an `at_most_once` replay that meets it again fails again,
 and loses another batch. But do not wait long, because the log may delete the entries.
 
-The undelivered offsets are only what was lost. A failed replay also has the rest of its ranges to
-send, so start a new one from the **first undelivered offset** of each partition to the end of its range,
-again with the same target, tables and keys (and `--rate`, if the status shows one). A partition that
-lost nothing starts at its cursor:
+The undelivered offsets are only what was lost. A failed or cancelled replay also has the rest of its
+ranges to send. So the next step takes each partition from its **first undelivered offset** to the end
+of its range, and one that lost nothing from its cursor. Start it with the same target, tables and keys
+(and `--rate`, if the status shows one):
 
 ```sh
 walle replay start --pipeline orders --range 0:400..900 --range 1:859..870 --target side
@@ -490,17 +508,19 @@ If the change named in `error` can never be delivered, start that partition one 
 - A target that applies state must skip older offsets, as
   [above](#if-the-consumer-applies-state): newer changes may have reached it meanwhile.
 - A `cancelled` replay can have undelivered changes too, and so can one that `completed` after another
-  instance took it over. Look at the count, not only at the state. For a completed one, replay only the
-  undelivered ranges. A replay takes one range per partition, so start another one for a second range
-  of the same partition.
+  instance took it over. Look at the count, not only at the state. For a completed one the next step has
+  only the undelivered ranges. A replay takes one range per partition, so start another one for a second
+  range of the same partition.
 - After a failure, look again some seconds later: a partition that was still sending is counted when
   its sink has answered.
 - **If the log no longer has them**, the new replay is refused with `replay_range_trimmed`. Those
   changes are gone. A [backfill](/walle/operations/backfills/) can give the pipeline's own sink the
   current rows, but it cannot go to a replay target.
 - **After a process was killed**, some losses are not counted: the batches it was sending, at most one
-  per partition, and what it had lost in its last second. If that matters, replay the whole selection
-  again. walle's log has a line with `from`, `to` and `changes` for each loss it knew of.
+  per partition, and what it had lost in its last second. The only sign of them in the status of a
+  `completed` replay is that `delivered`, `filtered` and `skipped` together are fewer than the entries of
+  its ranges. If that matters, replay the whole selection again. walle's log has a line with `from`, `to`
+  and `changes` for each loss it knew of.
 
 ## Recipes
 
@@ -637,6 +657,20 @@ Replayed changes go out beside live ones: walle does not pause live delivery or 
 The number is an upper limit: it counts every entry in the ranges, also those of other tables and
 keys. To see the messages themselves, replay to a side target first.
 
+### Stop it now
+
+To stop everything a pipeline replays, cancel the **pending** replays first, then the running one: when
+a running one ends, the next pending one starts within about a second.
+
+```sh
+walle replay list --pipeline orders --state pending running
+walle replay cancel rp-9-0c31d5ab --yes   # the pending ones
+walle replay cancel rp-7-4f2a9c1e --yes   # then the running one
+```
+
+Pausing the pipeline stops its replays with one action, and they go on at the resume. It stops the
+pipeline's **live** delivery too.
+
 ## By command line, API or web UI
 
 All three do the same and write the same audit records, `replay.start` and `replay.cancel`.
@@ -650,15 +684,14 @@ needs the config file and no running API. A replay is delivered by a running wal
 - With a SQLite system DB, run it where that file is. In a container:
   `docker compose exec walle walle replay list`.
 - `start` and `cancel` ask first. Without a terminal, pass `--yes`.
-- Keys are never printed, only counted. `status` does print the `error` of a failed replay, which the
-  API hides from callers without `data:read`: whoever runs the command has the system DB's
-  credentials.
+- Keys are never printed, only counted.
 - `start`, `list` and `status` take `--json`: the API's shapes on standard output, and messages on
   standard error.
 
 ```sh
 walle replay list --pipeline orders --state running pending   # newest first
-# id, pipeline, state, target or -, delivered, entries left; why it waits and a warning, if any
+# id, pipeline, state, target or -, delivered, entries left; then, if any: what the route sets in
+# place of the target's address, why it waits, and a warning
 walle replay status rp-7-4f2a9c1e --json
 walle replay cancel rp-7-4f2a9c1e --yes
 walle describe --connect                                      # each pipeline's open replays
@@ -675,8 +708,9 @@ Exit codes, for scripts:
 | `6`  | unknown whether the replay was created. Look at `walle replay list` before you try again                                                                                        |
 | `7`  | the replay was created or cancelled, but the output could not be written. Look at `walle replay status`                                                                         |
 
-**API.** Starting and cancelling need the `operator` role, reading `viewer`. Keys, and the message of
-a failure at one change, are shown only with `data:read`.
+**API.** Starting and cancelling need the `operator` role, reading `viewer`. Keys are shown only with
+`data:read`. A request, also from the web UI, is at most 64 KiB (`413` above that), which can be fewer
+than 1,000 keys: for more, use the command line, which takes 1 MiB of them.
 
 ```sh
 curl -s -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
@@ -692,16 +726,19 @@ see [Where it goes](#where-it-goes). Leave out `dry_run` to start it: `201` with
 offsets, give `"ranges": [{"partition": 0, "from": 10, "to": 20}]` in place of the times.
 
 A replay's `waiting` (`null` when it does not wait) has `reason`, `message`, `since` and `attempts`;
-`undelivered` is the count, and `undelivered_ranges` says where.
+`undelivered` is the count, and `undelivered_ranges` says where. `routed_by` is there too. `next_step`
+(`null` until there is one) says how to have the rest sent, and `counts_final` whether the counts are
+final.
 
-| Status | `code`                 | When                                                                                        |
-| ------ | ---------------------- | ------------------------------------------------------------------------------------------- |
-| `400`  | `invalid_replay`       | a bad time, range, table, key or rate                                                       |
-| `404`  |                        | no such pipeline, replay target or replay                                                   |
-| `409`  | `replay_range_trimmed` | entries may be gone; `partitions` lists them. `"from_log_start": true` replays what is left |
-| `409`  |                        | cancelling a replay that completed or failed                                                |
-| `422`  | `replay_empty`         | the selection holds nothing                                                                 |
-| `503`  |                        | a start that got this, or no answer, may have created the replay: look at the list first    |
+| Status | `code`                 | When                                                                                                                                                                   |
+| ------ | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `400`  | `invalid_replay`       | a bad time, range, table, key or rate                                                                                                                                  |
+| `404`  |                        | no such pipeline, replay target or replay                                                                                                                              |
+| `409`  | `replay_range_trimmed` | entries are gone (`"deleted": true` in `partitions`) or may be. `"from_log_start": true` replays what is left                                                          |
+| `409`  |                        | cancelling a replay that completed or failed                                                                                                                           |
+| `422`  | `replay_empty`         | the selection holds nothing                                                                                                                                            |
+| `413`  |                        | the request is larger than 64 KiB                                                                                                                                      |
+| `503`  |                        | a start that got this, or no answer, may have created the replay: look at the list first. One whose request ends while walle still looks up the ranges creates nothing |
 
 The routes are [start](/walle/reference/api/#tag/replays/POST/api/v1/pipelines/{pipeline}/replays),
 [list](/walle/reference/api/#tag/replays/GET/api/v1/replays),
@@ -713,6 +750,8 @@ The routes are [start](/walle/reference/api/#tag/replays/POST/api/v1/pipelines/{
 preview away. Times are in your browser's zone, with the UTC time shown beneath. When entries are
 gone, **Preview what is left** is the counterpart of `--from-log-start`. See
 [Web UI](/walle/operations/web-ui/).
+
+![A replay's page: its progress, target, selection and ranges](../../../assets/screenshots/replay-light.png)
 
 **Audit.** The records name who, what and how many keys. A start from the command line or the web UI
 leaves two: the preview (`dry_run`) and the start. What is not valid is stored as `<invalid>` in the
