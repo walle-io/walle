@@ -11,6 +11,11 @@
 //! deletes what was written back after that. Their locks and order are in the module docs of
 //! `postgres.rs` ("Lock order").
 //!
+//! Those locks are held across client round trips, so every such transaction starts with
+//! `BEGIN_BOUNDED` (`postgres.rs`): one whose process freezes, or loses its network, is ended after
+//! 2 s without a statement, and the replay can be taken over, cancelled or trimmed past. The
+//! process sees a failed statement ([`ReplayError::Backend`]) and nothing of the call is stored.
+//!
 //! Timestamps are read from the process clock (unix microseconds), never from the database.
 
 use std::collections::HashMap;
@@ -29,7 +34,8 @@ use walle_core::replay::{
 
 use crate::namespace::stream_start;
 use crate::postgres::{
-    BEGIN, LIMITS_LOCK_CLASS, REPLAY_START_LOCK_CLASS, epoch_param, migrate, offset, offset_param,
+    BEGIN_BOUNDED, LIMITS_LOCK_CLASS, REPLAY_START_LOCK_CLASS, epoch_param, migrate, offset,
+    offset_param,
 };
 
 /// The `replays` columns `replay_row` decodes. `keys` is read and written as text: sqlx's `Json`
@@ -127,7 +133,7 @@ impl PgReplays {
     }
 
     async fn begin(&self) -> Result<Transaction<'static, Postgres>, ReplayError> {
-        self.pool.begin_with(BEGIN).await.map_err(backend)
+        self.pool.begin_with(BEGIN_BOUNDED).await.map_err(backend)
     }
 
     /// End replay `id` in `to`, if `check` allows it from the state its (locked) row is in:

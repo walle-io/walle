@@ -205,3 +205,79 @@ async fn e2e_replay_failover() {
 async fn e2e_replay_failover_of_a_frozen_runner() {
     fails_over(Fault::Freeze).await;
 }
+
+/// The runner freezes inside one of its writes to the replay's record, which it makes every second.
+/// The database ends that write, so the other member takes the replay over all the same. The one
+/// that slept finds its write failed and its lease gone, and ends nothing.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_replay_failover_of_a_runner_frozen_in_a_write() {
+    let _slot = heavy_slot();
+    let h = Harness::with(Setup {
+        lease_ttl: LEASE_TTL,
+        ..Setup::new(Mode::Distributed)
+    })
+    .await;
+    let mut first = h.start().await;
+    let second = h.join(&mut first).await;
+    h.insert(1..=400).await;
+    until("live delivers", || h.live.got().len() >= 400).await;
+    h.live_settled().await;
+    let id = h.replay(Some("side"), h.everything().await, 20).await;
+    until("the replay has begun", || !h.side.got().is_empty()).await;
+    let before = h.get(&id).await;
+    let (mut runner, mut other) = runner([first, second], &id);
+
+    // The runner's next write waits for the row; frozen, it gets the row and keeps it.
+    let mut sys = PgConnection::connect(&h.sys).await.expect("connect");
+    let mut watch = PgConnection::connect(&h.sys).await.expect("connect");
+    let mut tx = sys.begin().await.expect("begin");
+    sqlx::query("select 1 from walle.replays where id = $1 for update")
+        .bind(&id.0)
+        .execute(&mut *tx)
+        .await
+        .expect("the row");
+    let mut count = async |sessions: &'static str| -> i64 {
+        sqlx::query_scalar(sessions)
+            .fetch_one(&mut watch)
+            .await
+            .expect("the sessions")
+    };
+    let deadline = Instant::now() + WAIT;
+    let waiting = "select count(*) from pg_stat_activity \
+                   where wait_event_type = 'Lock' and query like '%walle.replays%'";
+    while count(waiting).await == 0 {
+        assert!(Instant::now() < deadline, "the runner writes nothing");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    runner.signal("STOP");
+    let mine = "select count(*) from pg_stat_activity \
+                where state = 'idle in transaction' and query like '%walle.replays%'";
+    assert_eq!(count(mine).await, 1, "this test's");
+    tx.commit().await.expect("commit");
+    let deadline = Instant::now() + WAIT;
+    while count(mine).await == 0 {
+        assert!(Instant::now() < deadline, "it did not freeze in the write");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let live = h.live.got().len();
+    h.insert(401..=410).await;
+    let resumed = h.taken_over(&id, before.epoch).await;
+    assert_eq!(runs_of(&other, &id), [resumed.epoch]);
+    until_within(TAKEOVER, "live goes on", || h.live.got().len() >= live + 10).await;
+
+    runner.signal("CONT");
+    let replay = h.completed(&id, &mut other).await;
+    assert_eq!(
+        replay.epoch, resumed.epoch,
+        "the one that slept ended nothing"
+    );
+    let expected: BTreeSet<_> = (replay.ranges.iter())
+        .flat_map(|r| (r.from.0..r.to.0).map(|offset| (r.partition, offset)))
+        .collect();
+    let delivered: BTreeSet<_> = h.side.got().iter().map(Got::at).collect();
+    assert_eq!(delivered, expected, "every change, and none besides");
+    runner.terminate().await;
+    other.terminate().await;
+}

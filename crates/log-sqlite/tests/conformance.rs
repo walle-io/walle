@@ -31,7 +31,7 @@ use walle_core::parking::{
     Blocking, NewParked, OwnerFence, ParkError, Parked, ParkedFilter, ParkedStatus, ParkingStore,
     PendingRedelivery,
 };
-use walle_core::replay::ReplayId;
+use walle_core::replay::{ReplayError, ReplayId, ReplayState};
 use walle_core::retention::{
     FORGET_GROUP_ACTION, FloorRaise, ForgetBy, LimitKind, LogRetention, Trimmed,
 };
@@ -1502,6 +1502,39 @@ conformance!(
     release_ended_races_create,
     forgetting_a_pipeline_fails_its_replays,
 );
+
+/// Another process on the file (a `walle replay` command beside `walle run`) froze inside a write
+/// and holds the file's only write lock, which nothing takes from it. The runner's write waits for
+/// the busy timeout, then fails with an error that is retried, and nothing of it is stored. Once
+/// the lock is free it goes through.
+#[tokio::test]
+async fn a_replay_write_beside_a_frozen_process_fails_and_can_be_retried() {
+    let dirs = Dirs::default();
+    let (f, db) = dirs.replays_and_db(2).await;
+    let replay = f.two_partitions().await;
+    let claimed = f.store.claim_running(&replay.id, 1, 1).await.unwrap();
+    let url = SqliteUrl {
+        path: db.path().to_owned(),
+    };
+    let other = open_db(&url, false).await;
+    let frozen = other.writer().begin_with("BEGIN IMMEDIATE").await.unwrap();
+
+    let finish = async || {
+        let completed = ReplayState::Completed;
+        f.store.finish(&replay.id, 1, completed, None).await
+    };
+    let waited = Instant::now();
+    let refused = finish().await;
+    assert!(
+        matches!(refused, Err(ReplayError::Backend(_))),
+        "{refused:?}"
+    );
+    assert!(waited.elapsed() >= Duration::from_secs(4), "it waits first");
+    let stored = f.store.get(&replay.id).await.unwrap();
+    assert_eq!(stored, Some(claimed), "reads go on; it has not ended");
+    frozen.rollback().await.unwrap();
+    assert_eq!(finish().await.unwrap().state, ReplayState::Completed);
+}
 
 async fn corrupt_keys(db: &SqliteDb, id: &ReplayId, json: &str) {
     sqlx::query("UPDATE replays SET keys = ?2 WHERE id = ?1")

@@ -10,7 +10,8 @@ use std::time::Duration;
 use sqlx::Connection;
 use walle_core::log::{LogNamespaces, LogStore, Offset, WriterLease};
 use walle_core::replay::{
-    NO_LIMIT, ReplayError, ReplayId, ReplayRange, ReplaySpec, ReplayState, Selection,
+    LossReport, NO_LIMIT, ReplayCounters, ReplayError, ReplayFailure, ReplayId, ReplayRange,
+    ReplaySpec, ReplayState, ReplayStore, Selection, Undelivered, WaitReason, Waiting,
 };
 use walle_core::retention::{ForgetBy, LogRetention};
 use walle_core::{Change, SourceId};
@@ -448,4 +449,189 @@ async fn two_cancels_on_separate_pools_have_one_winner() {
         );
         c::one_ended_it(&first, &replay.id, a, b).await;
     }
+}
+
+/// The calls that change a replay there is, as its runner, an operator or the janitor makes them.
+const WRITES: [&str; 7] = [
+    "claim_running",
+    "progress",
+    "set_waiting",
+    "record_losses",
+    "finish",
+    "fail",
+    "cancel",
+];
+
+/// Makes the call `write` for replay `id`, at epoch 1 where it takes one.
+async fn write_to(store: &dyn ReplayStore, id: &ReplayId, write: &str) -> Result<(), ReplayError> {
+    let why = || ReplayFailure::Fatal("x".into());
+    match write {
+        "claim_running" => store.claim_running(id, 1, NO_LIMIT).await.map(drop),
+        "progress" => {
+            let delta = ReplayCounters {
+                delivered: 1,
+                ..ReplayCounters::default()
+            };
+            store.progress(id, 1, delta).await
+        }
+        "set_waiting" => {
+            let waiting = Waiting {
+                reason: WaitReason::Setup,
+                since: 1,
+                attempts: None,
+                partition: None,
+                detail: None,
+            };
+            store.set_waiting(id, 1, Some(&waiting)).await
+        }
+        "record_losses" => {
+            let report = LossReport {
+                resent: Vec::new(),
+                lost: vec![Undelivered {
+                    partition: 0,
+                    from: Offset(0),
+                    to: Offset(1),
+                    changes: 1,
+                }],
+            };
+            store.record_losses(id, 1, &report).await
+        }
+        "finish" => {
+            let failed = ReplayState::Failed;
+            store.finish(id, 1, failed, Some(why())).await.map(drop)
+        }
+        "fail" => store.fail(id, why()).await.map(drop),
+        "cancel" => store.cancel(id).await.map(drop),
+        other => panic!("no such write: {other}"),
+    }
+}
+
+/// How long a call may wait for a transaction whose process froze. The database ends it after 2 s;
+/// far more, for a slow host.
+const LETS_GO: Duration = Duration::from_secs(20);
+
+/// A process that freezes inside a write to a replay, with its row locked, keeps the next runner
+/// waiting only until the database ends its session. Nothing of the write stays, so none of them
+/// ends a replay by it. When the process goes on it gets an error that its callers retry, and its
+/// pool still works.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_frozen_write_lets_go_of_its_replay() {
+    let pg = PgContainer::start().await;
+    let (f, log) = fixture(&fresh_url(&pg).await, 2).await;
+    for write in WRITES {
+        let replay = f.two_partitions().await;
+        let id = &replay.id;
+        f.store.claim_running(id, 1, NO_LIMIT).await.unwrap();
+
+        // The write waits for the row. From here on nobody polls it: its process is frozen. Then
+        // the database gives it the row.
+        let mut holder = log.read_pool().begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM walle.replays WHERE id = $1 FOR UPDATE")
+            .bind(&id.0)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let mut frozen = std::pin::pin!(write_to(&*f.store, id, write));
+        tokio::select! {
+            r = &mut frozen => panic!("{write} did not wait for the row: {r:?}"),
+            () = until_blocked(&log, "SELECT id, pipeline%FOR UPDATE", || false) => {}
+        }
+        holder.commit().await.unwrap();
+        until_idle_in_transaction(&log).await;
+
+        let next = f.store.claim_running(id, 2, NO_LIMIT);
+        let taken = tokio::time::timeout(LETS_GO, next).await;
+        let taken = taken
+            .unwrap_or_else(|_| panic!("{write} keeps the replay"))
+            .unwrap();
+        assert_eq!((taken.state, taken.epoch), (ReplayState::Running, 2));
+        assert_eq!(taken.counters, ReplayCounters::default(), "{write}");
+        assert!(taken.undelivered.is_empty() && taken.waiting.is_none());
+
+        let woken = frozen.await;
+        assert!(
+            matches!(woken, Err(ReplayError::Backend(_))),
+            "{write}: {woken:?}"
+        );
+        assert_eq!(f.store.get(id).await.unwrap(), Some(taken), "{write}");
+        // Tried again, it reaches the store: an operator's call is done, and what only the runner
+        // at the newest epoch may do is refused.
+        let again = write_to(&*f.store, id, write).await;
+        match write {
+            "record_losses" | "fail" | "cancel" => again.unwrap(),
+            _ => assert!(
+                matches!(again, Err(ReplayError::Fenced { .. })),
+                "{write}: {again:?}"
+            ),
+        }
+        let _ = f.store.cancel(id).await;
+    }
+}
+
+/// Wait until a session of the log's database is inside a transaction and waits for its client.
+async fn until_idle_in_transaction(log: &PgLog) {
+    let idle = async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+             WHERE datname = current_database() AND state = 'idle in transaction')",
+        )
+        .fetch_one(log.read_pool())
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), idle)
+        .await
+        .expect("the frozen write got its lock");
+}
+
+/// The same for a creation, which holds the log starts of its partitions: the trims of those
+/// partitions go on, and no replay and no hold is left.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_frozen_create_lets_go_of_the_log() {
+    let pg = PgContainer::start().await;
+    let (f, log) = fixture(&fresh_url(&pg).await, 2).await;
+    for p in 0..2 {
+        fill(&*f.log, p, 2).await;
+    }
+    let helper = walle_core::log::ConsumerLease {
+        member: "h".into(),
+        epoch: 1,
+    };
+    let group = walle_core::log::ConsumerGroup("helper".into());
+    f.log.commit(&group, &helper, 1, Offset(1)).await.unwrap();
+
+    let mut holder = log.read_pool().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM walle.log_starts FOR UPDATE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let source = SourceId::from(SOURCE);
+    let mut frozen = std::pin::pin!(f.store.create(&source, spec(2, 0, 2), None));
+    let locking = "SELECT partition FROM walle.log_starts%FOR SHARE";
+    tokio::select! {
+        r = &mut frozen => panic!("it did not wait for the log starts: {r:?}"),
+        () = until_blocked(&log, locking, || false) => {}
+    }
+    holder.commit().await.unwrap();
+    until_idle_in_transaction(&log).await;
+
+    // `src`'s partition 1 is physical 2 + 1.
+    let trim = log.trim(3, Duration::ZERO, 10, None);
+    let trimmed = tokio::time::timeout(LETS_GO, trim).await;
+    let trimmed = trimmed.expect("the trim goes on").unwrap().unwrap();
+    assert_eq!(trimmed.start, Offset(1));
+
+    let woken = frozen.await;
+    assert!(matches!(woken, Err(ReplayError::Backend(_))), "{woken:?}");
+    assert_eq!(f.store.list(None, &[]).await.unwrap(), []);
+    let groups = log.usage().await.unwrap().groups;
+    assert!(groups.iter().all(|g| g.group == "helper"), "{groups:?}");
+    let created = f.store.create(&source, spec(2, 1, 2), None).await.unwrap();
+    let held = f.log.committed(&created.group(), 1).await.unwrap();
+    assert_eq!(held, Some(Offset(1)));
 }

@@ -33,7 +33,7 @@
 //!
 //! Such a transaction holds its row across client round trips, so a process that freezes or loses
 //! its network inside one would keep a new leader waiting. The server ends its session, and with
-//! it the transaction, after 2 s without a statement (`BEGIN_FENCED`). The process sees that as a
+//! it the transaction, after 2 s without a statement (`BEGIN_BOUNDED`). The process sees that as a
 //! failed statement ([`BackfillError::Backend`]), which its manager retries like any other.
 //!
 //! `walle.backfill_ranges.filenode` (migration 0018) is unused: it was for page-range backfills
@@ -56,18 +56,7 @@ use walle_core::backfill::{
 };
 use walle_core::log::WriterLease;
 
-use crate::postgres::migrate;
-
-/// Starts a write that may be fenced (module docs, "Fencing"): READ COMMITTED whatever the
-/// database's default, and ended by the server after 2 s without a statement.
-///
-/// Why 2 s: a member renews its lease at least three times per `lease_ttl`, and `lease_ttl` is 3 s
-/// or more, so a leader that renewed on time and freezes has 2 s of its lease or more left. Its row
-/// is then free before another process can take the source over. If its renewals were late, the new
-/// leader waits for it 2 s at most. A round trip that takes longer costs the write, which is
-/// retried.
-const BEGIN_FENCED: &str = "BEGIN ISOLATION LEVEL READ COMMITTED; \
-     SET LOCAL idle_in_transaction_session_timeout = '2s'";
+use crate::postgres::{BEGIN_BOUNDED, migrate};
 
 /// The `backfills` columns `backfill_row` decodes (`table_name` is aliased to `table`). The
 /// legacy `cursor` column is not read: the cursor comes from the ranges.
@@ -121,7 +110,7 @@ impl PgBackfills {
 
     /// A transaction for a write that may be fenced (module docs, "Fencing").
     async fn begin(&self) -> Result<Transaction<'static, Postgres>, BackfillError> {
-        self.pool.begin_with(BEGIN_FENCED).await.map_err(backend)
+        self.pool.begin_with(BEGIN_BOUNDED).await.map_err(backend)
     }
 
     /// Run a transition of backfill `id` to `to`: `update`, an `UPDATE … RETURNING` of

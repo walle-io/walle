@@ -326,6 +326,21 @@ pub(crate) const REPLAY_START_LOCK_CLASS: i32 = 0x7772_7374; // "wrst"
 pub const VACUUM_LOCK_CLASS: i64 = 0x7761_6c6c_655f_7661; // "walle_va"
 /// Appends and bumps rely on READ COMMITTED (see module docs), whatever the database's default.
 pub(crate) const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+/// [`BEGIN`] for a write of several statements that holds a lock a takeover needs: the server ends
+/// it, with its session, after 2 s without a statement. A process that freezes or loses its network
+/// inside one would otherwise keep the row for as long as it is frozen, and nobody could take over
+/// what it ran.
+///
+/// Why 2 s: a member renews its leases at least three times per `lease_ttl`, and `lease_ttl` is 3 s
+/// or more, so a holder that renewed on time and freezes has 2 s of its lease or more left. Its row
+/// is then free before another member can take the lease. If its renewals were late, the other one
+/// waits 2 s at most for each such transaction before it.
+///
+/// Only the time between two statements counts, not how long one runs or waits for a lock. A gap
+/// longer than that costs the write: its next statement fails like any other on a lost connection,
+/// nothing of it stays, and it can be tried again.
+pub(crate) const BEGIN_BOUNDED: &str = "BEGIN ISOLATION LEVEL READ COMMITTED; \
+     SET LOCAL idle_in_transaction_session_timeout = '2s'";
 
 /// The owner-fence check of a write in `tx` (module docs, "Owner fencing"): read the fence's
 /// `consumer_offsets` row `FOR SHARE`, which holds it until `tx` ends, so no commit, join or
