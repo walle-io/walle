@@ -342,7 +342,8 @@ async fn lands_in_order(
         updates += task.await.unwrap();
     }
     assert!(updates > 0);
-    // A marker after every update: once it is in the log, so is every update.
+    // A marker after every update. Partitions are appended to independently, so when it is in the
+    // log an earlier update of another partition can still be on its way.
     exec(&r.src, "update t set v = v + 1 where id = 1").await;
     let mut conn = PgConnection::connect(&r.src).await.expect("connect");
     let final_v: HashMap<i64, i64> = sqlx::query_as::<_, (i32, i32)>("select id, v from t")
@@ -359,10 +360,18 @@ async fn lands_in_order(
             .iter()
             .flatten()
             .any(|c| c.origin == Origin::Stream && key(c) == 1 && int(c, 1) == final_v[&1]);
-        if marker {
+        let mut last: HashMap<i64, i64> = HashMap::new();
+        for c in partitions.iter().flatten() {
+            last.insert(key(c), int(c, 1));
+        }
+        let behind = final_v.iter().find(|(k, v)| last.get(k) != Some(v));
+        if marker && behind.is_none() {
             break partitions;
         }
-        assert!(Instant::now() < deadline, "marker never streamed");
+        assert!(
+            Instant::now() < deadline,
+            "marker streamed: {marker}; a key that is not current: {behind:?}"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
 
