@@ -47,7 +47,7 @@ pub struct AuditEntry {
     /// `anonymous`, `token`, `proxy` or `oidc`.
     pub actor_kind: String,
     pub action: String,
-    /// `global`, `source:<id>`, `pipeline:<id>` or `backfill:<id>`.
+    /// `global`, `source:<id>`, `pipeline:<id>`, `backfill:<id>` or `replay:<id>`.
     pub resource: String,
     pub request_id: String,
     /// The direct TCP peer.

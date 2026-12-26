@@ -100,6 +100,12 @@ compared lexicographically, an absent `output_index` being 0. See
 [Per-key order and stale deliveries](/walle/concepts/delivery/#per-key-order-and-stale-deliveries).
 `exactly_once` is not affected: the marker fences the old session.
 
+**Replays.** A [replayed](/walle/operations/replay/) message has no `walle-epoch`. In its place it has
+`walle-replay-id`, `walle-replay-epoch` and `walle-replay-of` (the idempotency key the change has in
+live delivery), and its `walle-idempotency-key` is the replay's own. The payload has a `replay` field.
+A consumer that rejects by epoch must accept a message without `walle-epoch` and leave its highest
+epoch as it is. See [Recognise replayed messages](/walle/operations/replay/#recognise-replayed-messages).
+
 `route.headers` names must be visible ASCII without `:`, and must not start with `walle-` or
 `nats-` (any case) nor be `traceparent`: `Nats-*` headers change JetStream semantics. A value must
 not contain CR or LF. A violation is fatal for that change.
@@ -170,6 +176,11 @@ whole batch); `walle-idempotency-key` is still there for consumers.
 A newer session fences an older one: its commit fails with 10071 and nothing of its batch is
 stored. Atomic batches are limited to 1000 messages, one of which is the marker; the worker's
 batch size stays below that.
+
+A replay keeps its markers under `{pipeline}~{replay id}` in place of `{pipeline}`, for example
+`walle.offsets.orders~rp-7-4f2a9c1e.0`. The stream must bind those too, so bind `walle.offsets.>` rather
+than one pipeline's subjects, and let the user publish to them. A replayed change is stored even
+within the stream's duplicate window of its live delivery. The replay's markers stay after it ends.
 
 Residual: if stream limits (`max_age`, `max_msgs`, `max_bytes` with `discard: old`) or a purge
 remove a partition's last marker, the next open reports no commit and the worker starts at its own

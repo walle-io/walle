@@ -311,7 +311,7 @@ impl ApiContext {
                     Err(error) => (
                         AuditResult::Error,
                         error.status().as_u16(),
-                        Some(error.to_string()),
+                        Some(error.audit_detail(action)),
                     ),
                 };
                 let detail = detail.as_deref();
@@ -360,7 +360,11 @@ impl ApiContext {
     }
 
     /// Takes one mutation from the caller's budget; beyond it, `429`, logged and counted.
-    fn check_mutation_rate(&self, action: Action, resource: &Resource) -> Result<(), ApiError> {
+    pub(crate) fn check_mutation_rate(
+        &self,
+        action: Action,
+        resource: &Resource,
+    ) -> Result<(), ApiError> {
         let Err(retry_after) = self.state.limits.check_mutation(&self.principal.subject) else {
             return Ok(());
         };

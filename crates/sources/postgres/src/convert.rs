@@ -293,6 +293,7 @@ fn base_change(
 ) -> Change {
     let name = schema.name();
     Change {
+        replay: None,
         output_index: 0,
         enriched: None,
         source_id: ctx.source_id.clone(),

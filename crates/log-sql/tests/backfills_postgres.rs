@@ -4,12 +4,17 @@
 //! Every store `make` builds gets its own freshly created database, so checks never see each
 //! other's data.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
+use sqlx::PgPool;
 use walle_core::SourceId;
 use walle_core::backfill::{
-    BackfillState, BackfillStore, ChunkDone, KeySource, NewBackfill, RangeSpec, StartPlan,
+    BackfillError, BackfillState, BackfillStore, ChunkDone, KeySource, NewBackfill, RangeSpec,
+    StartPlan, ThrottleMode, ThrottleView,
 };
+use walle_core::log::{LogNamespaces, WriterLease};
 use walle_log_sql::{PgBackfills, PgLog};
 use walle_testkit::backfill_conformance as c;
 use walle_testkit::pg::PgContainer;
@@ -124,6 +129,7 @@ async fn cancel_races_chunk_done_consistently() {
                         hi: None,
                     }],
                 },
+                None,
             )
             .await
             .unwrap();
@@ -142,6 +148,7 @@ async fn cancel_races_chunk_done_consistently() {
                     gave_up: 0,
                     gave_up_keys: Vec::new(),
                 },
+                None,
             )
             .await
             .is_ok()
@@ -187,32 +194,303 @@ async fn shares_migrations_with_pg_log() {
     assert!(!path.contains("walle"), "search_path leaked: {path}");
 }
 
-/// The fenced `fail` against the real `walle.writer_epochs`, where epochs are recorded the way a
-/// reader's fence records them (an empty `PgLog` append).
+/// Record `epoch` for `writer` in the database at `url`, the way a reader's fence does (an empty
+/// `PgLog` append).
+async fn record_epoch(url: &str, writer: &str, epoch: u64) {
+    let log = PgLog::connect(url, 1).await.expect("log");
+    let lease = WriterLease {
+        writer: writer.into(),
+        epoch,
+    };
+    let view = log.open(&SourceId::from("src")).await.expect("open src");
+    view.append(&lease, 0, Vec::new()).await.expect("fence");
+}
+
+/// The fence checks against the real `walle.writer_epochs`.
+macro_rules! fenced {
+    ($($check:ident),+ $(,)?) => {$(
+        #[tokio::test]
+        #[ignore = "needs Docker"]
+        async fn $check() {
+            let pg = PgContainer::start().await;
+            let url = std::sync::Mutex::new(String::new());
+            c::$check(
+                async || {
+                    let fresh = fresh_db(&pg).await;
+                    *url.lock().unwrap() = fresh.clone();
+                    PgBackfills::connect(&fresh)
+                        .await
+                        .expect("connect PgBackfills")
+                },
+                async |_: &PgBackfills, writer: &str, epoch: u64| {
+                    let url = url.lock().unwrap().clone();
+                    record_epoch(&url, writer, epoch).await;
+                },
+            )
+            .await;
+        }
+    )+};
+}
+
+fenced!(
+    fenced_fail_is_refused_once_a_newer_epoch_is_recorded,
+    stale_progress_is_refused_after_a_takeover,
+    stale_writes_are_refused_after_a_takeover,
+);
+
+/// `backfill:s` at `epoch`.
+fn leader(epoch: u64) -> WriterLease {
+    WriterLease {
+        writer: "backfill:s".into(),
+        epoch,
+    }
+}
+
+fn one_range() -> StartPlan {
+    StartPlan {
+        key_source: KeySource::PrimaryKey,
+        key_columns: Vec::new(),
+        ranges: vec![RangeSpec {
+            no: 0,
+            lo: None,
+            hi: None,
+        }],
+    }
+}
+
+fn chunk_to(key: &str) -> ChunkDone {
+    ChunkDone {
+        cursor: Some(vec![Some(key.into())]),
+        rows: 3,
+        evicted: 0,
+        last: false,
+        requeue: Vec::new(),
+        settled: Vec::new(),
+        gave_up: 0,
+        gave_up_keys: Vec::new(),
+    }
+}
+
+/// A throttled source's record, with this limit.
+fn throttled(limit: u32) -> ThrottleView {
+    ThrottleView {
+        state: ThrottleMode::Throttled,
+        reasons: vec!["slot_lag".into()],
+        limit,
+        max: 4,
+        updated_at: 0,
+    }
+}
+
+/// Wait until exactly `n` sessions of the database wait for a lock.
+async fn until_waiting(pool: &PgPool, n: i64) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting == n {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{waiting} sessions wait for a lock, not {n}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A takeover commits while an old leader's write waits for the backfill's row: the write sees the
+/// new epoch once it has the row, and is refused. A check in the waiting statement itself would
+/// still answer from before the wait.
 #[tokio::test]
 #[ignore = "needs Docker"]
-async fn fenced_fail_is_refused_once_a_newer_epoch_is_recorded() {
-    use walle_core::log::{LogNamespaces, WriterLease};
+async fn a_takeover_while_a_write_waits_for_its_row_fences_it() {
     let pg = PgContainer::start().await;
-    let url = std::sync::Mutex::new(String::new());
-    c::fenced_fail_is_refused_once_a_newer_epoch_is_recorded(
-        async || {
-            let fresh = fresh_db(&pg).await;
-            *url.lock().unwrap() = fresh.clone();
-            PgBackfills::connect(&fresh)
+    let url = fresh_db(&pg).await;
+    let store = Arc::new(PgBackfills::connect(&url).await.expect("connect"));
+    let pool = PgPool::connect(&url).await.unwrap();
+    let source = SourceId::from("s");
+    let writes = [
+        "chunk_done",
+        "start",
+        "record_key",
+        "note_error",
+        "fail",
+        "record_throttle",
+    ];
+    for (epoch, write) in (4u64..).zip(writes) {
+        record_epoch(&url, "backfill:s", epoch).await;
+        let b = store.create(spec()).await.unwrap();
+        let before = store
+            .start(&b.id, None, one_range(), Some(&leader(epoch)))
+            .await
+            .unwrap();
+        store
+            .record_throttle(&source, &throttled(4), Some(&leader(epoch)))
+            .await
+            .unwrap();
+        let throttle = store.throttle(&source).await.unwrap();
+
+        // Both rows a write may lock first; each write takes one of them.
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM walle.backfills WHERE id = $1 FOR UPDATE")
+            .bind(&b.id)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        sqlx::query("SELECT 1 FROM walle.backfill_throttle WHERE source_id = $1 FOR UPDATE")
+            .bind(&source.0)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let late = tokio::spawn({
+            let (store, id, old) = (store.clone(), b.id.clone(), leader(epoch));
+            let source = source.clone();
+            async move {
+                let fence = Some(&old);
+                let written = match write {
+                    "chunk_done" => store.chunk_done(&id, 0, chunk_to("5"), fence).await,
+                    "start" => store.start(&id, Some(9), one_range(), fence).await,
+                    "record_key" => {
+                        store
+                            .record_key(&id, KeySource::Declared, vec!["id".into()], fence)
+                            .await
+                    }
+                    "note_error" => store.note_error(&id, "stale", fence).await,
+                    "fail" => store.fail(&id, "stale", fence).await,
+                    _ => {
+                        return store.record_throttle(&source, &throttled(0), fence).await;
+                    }
+                };
+                written.map(drop)
+            }
+        });
+        until_waiting(&pool, 1).await;
+        record_epoch(&url, "backfill:s", epoch + 1).await;
+        assert!(!late.is_finished(), "{write} waits for the row");
+        holder.commit().await.unwrap();
+
+        let r = late.await.unwrap();
+        assert!(
+            matches!(&r, Err(BackfillError::Fenced { epoch: e, .. }) if *e == epoch),
+            "{write}: {r:?}"
+        );
+        assert_eq!(
+            store.get(&b.id).await.unwrap().unwrap(),
+            before,
+            "{write} changed nothing"
+        );
+        assert_eq!(store.throttle(&source).await.unwrap(), throttle, "{write}");
+    }
+}
+
+/// The other order: an old leader's `chunk_done` passed its fence and has not committed when a new
+/// leader records its epoch. The new leader's `start` waits for it and returns what it wrote, so
+/// the new leader never reads ranges that an older write still changes.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_new_leaders_start_waits_for_progress_that_passed_its_fence() {
+    let pg = PgContainer::start().await;
+    let url = fresh_db(&pg).await;
+    let store = Arc::new(PgBackfills::connect(&url).await.expect("connect"));
+    let pool = PgPool::connect(&url).await.unwrap();
+    record_epoch(&url, "backfill:s", 4).await;
+    let b = store.create(spec()).await.unwrap();
+    store
+        .start(&b.id, None, one_range(), Some(&leader(4)))
+        .await
+        .unwrap();
+
+    // Holds the old write after its fence check: it takes the range's row next.
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM walle.backfill_ranges WHERE backfill_id = $1 FOR UPDATE")
+        .bind(&b.id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let progress = tokio::spawn({
+        let (store, id) = (store.clone(), b.id.clone());
+        async move {
+            store
+                .chunk_done(&id, 0, chunk_to("5"), Some(&leader(4)))
                 .await
-                .expect("connect PgBackfills")
-        },
-        async |_: &PgBackfills, writer: &str, epoch: u64| {
-            let url = url.lock().unwrap().clone();
-            let log = PgLog::connect(&url, 1).await.expect("log");
-            let lease = WriterLease {
-                writer: writer.into(),
-                epoch,
-            };
-            let view = log.open(&SourceId::from("src")).await.expect("open src");
-            view.append(&lease, 0, Vec::new()).await.expect("fence");
-        },
+        }
+    });
+    until_waiting(&pool, 1).await;
+    record_epoch(&url, "backfill:s", 5).await;
+    let takeover = tokio::spawn({
+        let (store, id) = (store.clone(), b.id.clone());
+        async move { store.start(&id, None, one_range(), Some(&leader(5))).await }
+    });
+    until_waiting(&pool, 2).await;
+    holder.commit().await.unwrap();
+
+    progress.await.unwrap().expect("the old write came first");
+    let taken = takeover.await.unwrap().expect("the takeover");
+    assert_eq!(taken.ranges[0].cursor, Some(vec![Some("5".to_string())]));
+    assert_eq!((taken.rows, taken.chunks), (3, 1));
+}
+
+/// Every fenced write bounds how long its transaction may sit idle: a trigger notes the setting in
+/// force when the write locks its row.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn every_fenced_write_is_bounded_when_its_process_freezes() {
+    let pg = PgContainer::start().await;
+    let url = fresh_db(&pg).await;
+    let store = PgBackfills::connect(&url).await.expect("connect");
+    let pool = PgPool::connect(&url).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE public.seen (timeout text NOT NULL); \
+         CREATE FUNCTION public.note_timeout() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             INSERT INTO public.seen \
+             VALUES (current_setting('idle_in_transaction_session_timeout')); \
+             RETURN NEW; \
+         END $$; \
+         CREATE TRIGGER note_timeout BEFORE UPDATE ON walle.backfills \
+             FOR EACH ROW EXECUTE FUNCTION public.note_timeout(); \
+         CREATE TRIGGER note_timeout BEFORE INSERT ON walle.backfill_throttle \
+             FOR EACH ROW EXECUTE FUNCTION public.note_timeout();",
     )
-    .await;
+    .execute(&pool)
+    .await
+    .unwrap();
+    let bounded = async |write: &str| {
+        let seen: Vec<String> = sqlx::query_scalar("DELETE FROM public.seen RETURNING timeout")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(
+            !seen.is_empty() && seen.iter().all(|t| t == "2s"),
+            "{write}: {seen:?}"
+        );
+    };
+
+    let b = store.create(spec()).await.unwrap();
+    let (id, old) = (b.id.as_str(), leader(4));
+    let fence = Some(&old);
+    store.start(id, None, one_range(), fence).await.unwrap();
+    bounded("start").await;
+    store.chunk_done(id, 0, chunk_to("5"), fence).await.unwrap();
+    bounded("chunk_done").await;
+    store
+        .record_key(id, KeySource::PrimaryKey, vec!["id".into()], fence)
+        .await
+        .unwrap();
+    bounded("record_key").await;
+    store.note_error(id, "x", fence).await.unwrap();
+    bounded("note_error").await;
+    store
+        .record_throttle(&SourceId::from("s"), &throttled(2), fence)
+        .await
+        .unwrap();
+    bounded("record_throttle").await;
+    store.fail(id, "x", fence).await.unwrap();
+    bounded("fail").await;
 }

@@ -8,10 +8,9 @@
 //! (`gave_up.recent_keys`) and the bounds of each key range (`ranges[].lo`, `ranges[].hi`), which
 //! are row data; their counts stay visible.
 
-use axum::Json;
 use axum::extract::{Path, RawQuery};
-use axum::http::{HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::StatusCode;
+use axum::response::Response;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use walle_core::SourceId;
@@ -22,7 +21,7 @@ use crate::context::ApiContext;
 use crate::error::{ApiError, JsonBody, ProblemResponses};
 use crate::ops::backfill::{self as ops, OpError, SourceInfo, StartError, StartRequest};
 use crate::routes::audit::rfc3339;
-use crate::routes::dlq::X_WALLE_REDACTED;
+use crate::routes::{data_access, respond};
 
 /// The fields a backfill loses without `data:read`, as the `x-walle-redacted` header names them.
 const REDACTED: &str = "filter,gave_up.recent_keys,ranges.lo,ranges.hi";
@@ -247,24 +246,6 @@ impl BackfillView {
     }
 }
 
-/// Whether the caller may see backfill filters for `resource`.
-fn data_access(context: &ApiContext, resource: Resource) -> bool {
-    context
-        .authorize(Action::ReadBackfillData, resource)
-        .is_ok()
-}
-
-/// `body` as JSON with `status`, with the redaction header when `data` is false.
-fn respond(status: StatusCode, body: impl Serialize, data: bool) -> Response {
-    let mut response = (status, Json(body)).into_response();
-    if !data {
-        response
-            .headers_mut()
-            .insert(X_WALLE_REDACTED, HeaderValue::from_static(REDACTED));
-    }
-    response
-}
-
 /// The query of the list; `state` repeats (`?state=pending&state=running`).
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -370,7 +351,7 @@ fn start_error(failed: StartError) -> ApiError {
 )]
 pub async fn list(context: ApiContext, RawQuery(query): RawQuery) -> Result<Response, ApiError> {
     context.authorize(Action::ReadBackfills, Resource::Global)?;
-    let data = data_access(&context, Resource::Global);
+    let data = data_access(&context, Action::ReadBackfillData, Resource::Global);
     let mut source = None;
     let mut states = Vec::new();
     for (key, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
@@ -412,7 +393,7 @@ pub async fn list(context: ApiContext, RawQuery(query): RawQuery) -> Result<Resp
         .into_iter()
         .map(|b| BackfillView::new(b, data))
         .collect();
-    Ok(respond(StatusCode::OK, views, data))
+    Ok(respond(StatusCode::OK, views, data, REDACTED))
 }
 
 /// One backfill with its progress.
@@ -431,7 +412,11 @@ pub async fn list(context: ApiContext, RawQuery(query): RawQuery) -> Result<Resp
 )]
 pub async fn get(context: ApiContext, Path(id): Path<String>) -> Result<Response, ApiError> {
     context.authorize(Action::ReadBackfills, Resource::Backfill(id.clone()))?;
-    let data = data_access(&context, Resource::Backfill(id.clone()));
+    let data = data_access(
+        &context,
+        Action::ReadBackfillData,
+        Resource::Backfill(id.clone()),
+    );
     let backfill = context
         .state
         .backfills
@@ -446,6 +431,7 @@ pub async fn get(context: ApiContext, Path(id): Path<String>) -> Result<Response
         StatusCode::OK,
         BackfillView::new(backfill, data),
         data,
+        REDACTED,
     ))
 }
 
@@ -483,7 +469,7 @@ pub async fn start(
         params["parallelism"] = serde_json::json!(parallelism);
     }
     let resource = Resource::Source(body.source.clone());
-    let data = data_access(&context, resource.clone());
+    let data = data_access(&context, Action::ReadBackfillData, resource.clone());
     let state = context.state.clone();
     let op = async move {
         let sources = SourceInfo::from_catalog(&state.catalog);
@@ -516,7 +502,7 @@ pub async fn start(
             op,
         )
         .await?;
-    Ok(respond(StatusCode::CREATED, created, data))
+    Ok(respond(StatusCode::CREATED, created, data, REDACTED))
 }
 
 /// Stop a pending or running backfill (operator). Rows already copied stay delivered.
@@ -538,7 +524,7 @@ pub async fn start(
 pub async fn cancel(context: ApiContext, Path(id): Path<String>) -> Result<Response, ApiError> {
     let params = serde_json::json!({ "id": id });
     let resource = Resource::Backfill(id.clone());
-    let data = data_access(&context, resource.clone());
+    let data = data_access(&context, Action::ReadBackfillData, resource.clone());
     let store = context.state.backfills.clone();
     let op = async move {
         let cancelled = store.cancel(&id).await.map_err(backfill_error)?;
@@ -547,5 +533,5 @@ pub async fn cancel(context: ApiContext, Path(id): Path<String>) -> Result<Respo
     let view = context
         .mutate(Action::CancelBackfill, resource, params, op)
         .await?;
-    Ok(respond(StatusCode::OK, view, data))
+    Ok(respond(StatusCode::OK, view, data, REDACTED))
 }

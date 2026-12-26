@@ -46,6 +46,13 @@ decide whether walle applies backpressure or drops the oldest changes, and every
 recorded. See [Delivery](/walle/concepts/delivery/) and
 [Retention and backlog limits](/walle/concepts/retention/).
 
+## Can I send changes again?
+
+Yes, if they are still in walle's log. A [replay](/walle/operations/replay/) delivers a time range or
+offset ranges again, optionally only some tables or keys, to the pipeline's sink or to another one.
+Set `log.retention.keep` beforehand: by default delivered changes are deleted at once. For the
+current rows of a table, use a [backfill](/walle/operations/backfills/).
+
 ## Can I run several replicas?
 
 Yes, in distributed mode (`cluster.mode: distributed`): processes share the work through leases.
@@ -59,7 +66,7 @@ replicas in either mode. See [Scaling out](/walle/concepts/scaling/) and
 
 No. Sources and pipelines are defined in the YAML config and are read-only in the API and the web
 UI. The UI shows status and runs operations: pause and resume, the dead-letter queue, backfills,
-schema history and the live tail. See [Web UI](/walle/operations/web-ui/).
+replays, schema history and the live tail. See [Web UI](/walle/operations/web-ui/).
 
 ## How does walle relate to Sequin?
 

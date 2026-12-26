@@ -38,15 +38,16 @@ use walle_core::control::{ControlError, ControlStore, PauseGate};
 use walle_core::instances::{Instance, InstanceError, InstanceListing, InstanceRegistry};
 use walle_core::log::{AppendObserver, LogError, LogNamespaces};
 use walle_core::parking::{ParkError, ParkingStore};
+use walle_core::replay::{ReplayError, ReplayStore};
 use walle_core::retention::LogRetention;
 use walle_core::schema::{SchemaError, SchemaRegistry};
 use walle_log_sql::{
     ControlWatcher, PgAudit, PgBackfills, PgControls, PgInstances, PgLog, PgLogPools, PgParking,
-    PgSchemaRegistry, PgSessions,
+    PgReplays, PgSchemaRegistry, PgSessions,
 };
 use walle_log_sqlite::{
     OpenOptions, SqliteAudit, SqliteBackfills, SqliteControlWatcher, SqliteControls, SqliteDb,
-    SqliteInstances, SqliteLog, SqliteParking, SqliteSchemaRegistry, SqliteSessions,
+    SqliteInstances, SqliteLog, SqliteParking, SqliteReplays, SqliteSchemaRegistry, SqliteSessions,
 };
 use walle_source_postgres::StateStoreConfig;
 
@@ -517,6 +518,17 @@ impl SystemDb {
         })
     }
 
+    /// The replays of the log, on `role`'s pool.
+    pub async fn replays(&self, role: PoolRole) -> Result<Arc<dyn ReplayStore>, ReplayError> {
+        Ok(match self {
+            SystemDb::Sqlite { db, .. } => Arc::new(SqliteReplays::new(db.clone())),
+            SystemDb::Postgres { .. } => {
+                let pool = self.pool_for(role, |e| ReplayError::Backend(Box::new(e)))?;
+                Arc::new(PgReplays::from_pool(pool).await?)
+            }
+        })
+    }
+
     /// The backfills, on `role`'s pool.
     pub async fn backfills(&self, role: PoolRole) -> Result<Arc<dyn BackfillStore>, BackfillError> {
         Ok(match self {
@@ -810,6 +822,7 @@ mod tests {
         assert!(system.parking(PoolRole::Worker).await.is_ok());
         assert!(system.schemas(PoolRole::Reader).await.is_ok());
         assert!(system.backfills(PoolRole::Reader).await.is_ok());
+        assert!(system.replays(PoolRole::Worker).await.is_ok());
         assert!(system.audit(PoolRole::Api).await.is_ok());
         assert!(system.controls_store(PoolRole::Api).await.is_ok());
 

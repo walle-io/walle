@@ -114,6 +114,14 @@ only if its `(offset, output_index)` is greater than the last applied for the ke
 lexicographically, an absent `output_index` being 0. See
 [Per-key order and stale deliveries](/walle/concepts/delivery/#per-key-order-and-stale-deliveries).
 
+**Replays.** A [replayed](/walle/operations/replay/) message has the attribute `walle-replay-id` in
+place of `walle-epoch`, so the count stays the same, and its `walle-idempotency-key` is the replay's
+own. The replay's epoch and the live idempotency key are only in the body, as `replay.epoch` and
+`replay.of`. A consumer that rejects by epoch must accept a message without `walle-epoch` and leave its highest
+epoch as it is. A FIFO queue
+does not drop a replayed message as a duplicate of the live one, because the deduplication id is that
+new key. See [Recognise replayed messages](/walle/operations/replay/#recognise-replayed-messages).
+
 ## FIFO and standard queues
 
 - **FIFO** (`.fifo`). Each message carries `MessageGroupId`, the change's key token (26 lowercase

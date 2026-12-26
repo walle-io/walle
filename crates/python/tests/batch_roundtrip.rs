@@ -199,6 +199,7 @@ fn build(case: &Case) -> (Arc<TableSchema>, Vec<Change>) {
             let before = (matches!(row.op, Op::Update | Op::Delete) && row.with_before)
                 .then(|| Row(row.before.clone()));
             Change {
+                replay: None,
                 source_id: SourceId::from("pg"),
                 namespace: "public".into(),
                 table: "t".into(),

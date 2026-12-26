@@ -107,9 +107,28 @@ Every deleted change leaves a tombstone (no payload) in `walle.discarded`; the
 Parked changes are not part of the internal log and keep these limits of their own. The log
 itself is bounded separately, by [retention and backlog limits](/walle/concepts/retention/).
 
+## Replays
+
+A [replay](/walle/operations/replay/) sends a stored range of the log again, with the `delivery` of
+the sink it goes to:
+
+- **`at_least_once`**: a sink outage is retried for as long as it lasts. A crash repeats at most one
+  batch per partition.
+- **`at_most_once`**: the first change that does not arrive ends the replay as `failed`, also in an
+  outage. A crash can lose one batch per partition. What was lost is counted as `undelivered`.
+- **`exactly_once`**: each selected change is stored once per replay, at a position of the replay's
+  own (see [Exactly once](/walle/concepts/exactly-once/#replays)).
+
+A replay parks nothing: a change that cannot be delivered ends it. Within a replay each key is in
+order. **Between a replay and live delivery there is no order**, so a receiver can get an old change
+of a key after a newer one. "Apply by offset and output index" below protects it; the epoch does not,
+because a replay sends no `walle-epoch`. To repair a receiver that lost or spoiled changes, reset its
+stored offsets for those keys first, and replay up to now: see
+[If the consumer applies state](/walle/operations/replay/#if-the-consumer-applies-state).
+
 ## Per-key order and stale deliveries
 
-Under `at_least_once` a receiver sees every change of a key in order, with replays: after a
+Under `at_least_once` a receiver sees every change of a key in order, with repeats: after a
 failure, a retry or a restart, a change can come again. In distributed mode there is one more
 case. If a worker freezes or is cut off for longer than `lease_ttl - safety_margin` while it is
 writing a delivery, another worker takes over its partitions and redelivers from the last
@@ -152,7 +171,9 @@ epochs of different pipelines (or partitions) are unrelated. Use one of these:
 - **Reject by epoch.** Keep the highest `walle-epoch` seen per (`walle-pipeline`,
   `walle-partition`). Reject a delivery whose epoch is lower, with HTTP 409 for a webhook. This
   drops every stale delivery. Keyed by partition alone, it would reject genuine deliveries of a
-  second pipeline posting to the same receiver.
+  second pipeline posting to the same receiver. Accept a delivery without `walle-epoch`: it is a
+  [replay's](/walle/operations/replay/#recognise-replayed-messages), and says nothing about the
+  highest epoch.
 - **Apply by offset and output index.** Keep, per (`walle-pipeline`, key), the
   `(offset, output_index)` of the last change applied, where the key is the change's `source_id`,
   `namespace`, `table` and primary `key`. Apply a change only if its `(offset, output_index)` is
@@ -164,7 +185,9 @@ epochs of different pipelines (or partitions) are unrelated. Use one of these:
   streams independently, and entries written before migration `0017` share one numbering across
   sources (see [the shared range](/walle/concepts/internal-log/#the-shared-range)), so the offset
   alone is not unique to a key. It never goes down for a key, across that upgrade too. This also
-  makes ordinary `at_least_once` replays harmless.
+  makes ordinary `at_least_once` repeats harmless, and a
+  [replay](/walle/operations/replay/#order-against-live-delivery), whose
+  changes keep the offset they had live.
 
 | sink        | pipeline                        | partition                        | epoch                        | offset                                | output index                                                              |
 | ----------- | ------------------------------- | -------------------------------- | ---------------------------- | ------------------------------------- | ------------------------------------------------------------------------- |

@@ -1,20 +1,22 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use tokio::sync::{Mutex, MutexGuard, Notify};
 use walle_core::audit::{AuditEvent, AuditResult};
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogId, LogIdentity, LogNamespaces,
-    LogStore, Namespace, Offset, OffsetRange, ReplayWarnings, SHARED_NAMESPACE, WriterLease,
+    ConsumerGroup, ConsumerLease, Deleted, Floor, LogEntry, LogError, LogId, LogIdentity,
+    LogNamespaces, LogStore, Namespace, Offset, OffsetRange, OldestRetained, ReplayWarnings,
+    SHARED_NAMESPACE, WriterLease,
 };
 use walle_core::parking::OwnerFence;
+use walle_core::replay::{ReplayError, ReplayRange, ReplaySpec};
 use walle_core::retention::{
     BatchSpan, Discard, DiscardKind, FORGET_GROUP_ACTION, FloorRaise, ForgetBy, GroupUsage,
-    LogRetention, LogUsage, PartitionUsage, Trimmed, UnconsumedBound,
+    LogRetention, LogUsage, PartitionUsage, ReplayHold, Trimmed, UnconsumedBound, is_replay_group,
 };
 use walle_core::{Change, Position, SourceId};
 
@@ -31,6 +33,9 @@ use walle_core::{Change, Position, SourceId};
 /// covers every namespace and the shared range as `PgLog`'s does (decision N6): usage lists
 /// physical partitions, trims take one ([`MemoryLog::default_physical`] maps the default
 /// namespace's logical partitions).
+///
+/// A clone is the same log.
+#[derive(Clone)]
 pub struct MemoryLog {
     inner: Arc<Inner>,
 }
@@ -43,6 +48,8 @@ struct Inner {
     id: LogId,
     /// The groups whose unidentified sink positions the log accepts; `None`: every group.
     legacy_groups: Option<BTreeSet<String>>,
+    /// Test hook: [`LogRetention::usage`] fails.
+    fail_usage: AtomicBool,
 }
 
 /// The view of one namespace of a [`MemoryLog`].
@@ -87,6 +94,12 @@ struct Partition {
     /// The head: the next offset to write.
     end: u64,
     batches: VecDeque<Batch>,
+    /// The log start the partition was created with.
+    origin: u64,
+    /// What its trims recorded ([`Deleted::of_partition`]).
+    trimmed_to: Option<u64>,
+    trimmed_newest: Option<i64>,
+    trimmed_unrecorded: Option<i64>,
     /// Woken by every append.
     wakeup: Arc<Notify>,
 }
@@ -119,6 +132,7 @@ impl Partition {
     fn starting_at(at: u64) -> Self {
         Self {
             start: at,
+            origin: at,
             end: at,
             ..Self::default()
         }
@@ -142,7 +156,33 @@ impl Partition {
         self.end += len;
     }
 
-    /// Delete the whole batches that end at or before `to`, moving the start past them.
+    /// Whether the start is the one the last recorded trim left, or the partition's first.
+    fn recorded(&self) -> bool {
+        self.start == self.trimmed_to.unwrap_or(self.origin)
+    }
+
+    /// Record a trim that moved the start to `to` and deleted batches up to `newest`.
+    fn record_trim(&mut self, to: u64, newest: Option<i64>) {
+        if !self.recorded() {
+            self.trimmed_unrecorded = self.trimmed_unrecorded.max(newest).max(Some(now()));
+        }
+        self.trimmed_newest = self.trimmed_newest.max(newest);
+        self.trimmed_to = Some(to);
+        self.start = to;
+    }
+
+    fn deleted(&self) -> Deleted {
+        Deleted::of_partition(
+            Offset(self.origin),
+            Offset(self.start),
+            self.trimmed_to.map(Offset),
+            self.trimmed_newest,
+            self.trimmed_unrecorded,
+        )
+    }
+
+    /// Delete the whole batches that end at or before `to`, moving the start past them and
+    /// recording nothing, as an older walle version does.
     fn trim_unchecked(&mut self, to: u64) {
         while let Some(first) = self.batches.front()
             && first.end() <= to
@@ -175,6 +215,21 @@ impl Stream<'_> {
         self.own.end
     }
 
+    /// What is known of the batches the stream no longer has: a shared partition out of its reach
+    /// is as good as deleted.
+    fn deleted(&self) -> Deleted {
+        let start = self.start();
+        let unreachable = self.shared.batches.iter().filter(|b| b.start < start);
+        let unreachable = Deleted {
+            newest_us: unreachable.map(|b| b.created_at).max(),
+            unrecorded_us: None,
+        };
+        self.shared
+            .deleted()
+            .and(unreachable)
+            .and(self.own.deleted())
+    }
+
     /// The batches from the one containing `from` (or the first retained one after it).
     fn batches_from(&self, from: u64) -> impl Iterator<Item = &Batch> {
         let shared = self.shared.batches.range(self.shared.batch_at(from)..);
@@ -188,6 +243,14 @@ impl Stream<'_> {
         let bytes = self.batches_from(from).map(|b| b.bytes).sum();
         let oldest = self.batches_from(from).next().map(|b| b.created_at);
         (self.end().saturating_sub(from), bytes, oldest)
+    }
+
+    /// The start of the first batch the stream can reach that was appended at or after `at`, else
+    /// its end.
+    fn first_at(&self, at: i64) -> u64 {
+        self.batches_from(self.start())
+            .find(|b| b.created_at >= at)
+            .map_or(self.end(), |b| b.start)
     }
 
     /// `LogStore::read` of this stream. A read below the shared end stops there.
@@ -302,6 +365,7 @@ impl MemoryLog {
         }
         Self {
             inner: Arc::new(Inner {
+                fail_usage: AtomicBool::new(false),
                 partitions,
                 state: Mutex::new(state),
                 replay_warnings: ReplayWarnings::default(),
@@ -331,6 +395,12 @@ impl MemoryLog {
         }
     }
 
+    /// Test hook: from now on [`LogRetention::usage`] fails.
+    #[doc(hidden)]
+    pub fn test_fail_usage(&self) {
+        self.inner.fail_usage.store(true, Ordering::SeqCst);
+    }
+
     /// Delete the whole batches of the default namespace's `partition` that end at or before `to`
     /// and move its log start past them, ignoring what consumer groups still need. For tests of a
     /// trim retention should never make.
@@ -349,6 +419,30 @@ impl MemoryLog {
     pub async fn test_trim_shared_unchecked(&self, partition: u32, to: Offset) {
         let mut state = self.inner.state.lock().await;
         state.partition_mut(partition).trim_unchecked(to.0);
+    }
+
+    /// Delete the whole batches of physical partition `physical` that end at or before `to` as a
+    /// walle version does that records nothing about what it trims.
+    #[doc(hidden)]
+    pub async fn test_trim_unrecorded(&self, physical: u32, to: Offset) {
+        let mut state = self.inner.state.lock().await;
+        state.partition_mut(physical).trim_unchecked(to.0);
+    }
+
+    /// Set the append time of physical partition `physical`'s batch starting at `start` to `at`
+    /// (unix microseconds), as if it had been appended then. For tests that select by time.
+    ///
+    /// # Panics
+    /// If no retained batch starts there.
+    pub async fn test_set_append_time(&self, physical: u32, start: Offset, at: i64) {
+        let mut state = self.inner.state.lock().await;
+        state
+            .partition_mut(physical)
+            .batches
+            .iter_mut()
+            .find(|b| b.start == start.0)
+            .expect("a retained batch starts there")
+            .created_at = at;
     }
 
     /// The physical partition of the default namespace's logical partition `partition` (creating
@@ -370,6 +464,18 @@ impl MemoryLog {
             .insert((ConsumerGroup(group.to_owned()), partition), None);
     }
 
+    /// Test hook: give `group` a floor whatever kind of group it is, as only another version of
+    /// walle would give a replay's.
+    pub async fn test_set_floor(&self, group: &str, partition: u32, offset: Offset) {
+        self.inner.state.lock().await.floors.insert(
+            (ConsumerGroup(group.to_owned()), partition),
+            Floor {
+                offset,
+                reason: walle_core::retention::LimitKind::Bytes,
+            },
+        );
+    }
+
     /// The audit rows `forget_group` wrote, oldest first.
     pub async fn audit_rows(&self) -> Vec<AuditEvent> {
         self.inner.state.lock().await.audit.clone()
@@ -386,6 +492,66 @@ impl MemoryLog {
             Some(current) => Err(current),
             None => Ok(FenceGuard(state)),
         }
+    }
+
+    /// Hold `spec`'s ranges (as [`ReplaySpec::place`] places them on `namespace`'s streams) for
+    /// new group `group`, all or none, under one lock: what a replay's creation does to the log.
+    pub(crate) async fn hold(
+        &self,
+        namespace: &SourceId,
+        group: &ConsumerGroup,
+        spec: &ReplaySpec,
+    ) -> Result<Vec<ReplayRange>, ReplayError> {
+        let mut state = self.inner.state.lock().await;
+        let ns = match state.namespaces.get(&namespace.0) {
+            Some(ns) if ns.id != SHARED_NAMESPACE => ns.clone(),
+            _ => {
+                let missing = format!("the log has no namespace {:?}", namespace.0);
+                return Err(LogError::Backend(missing.into()).into());
+            }
+        };
+        let ranges = spec.place(|partition| {
+            if partition >= ns.partitions {
+                return Err(ReplayError::NoSuchPartition(partition));
+            }
+            let stream = state.stream(&ns, partition);
+            Ok((Offset(stream.start()), Offset(stream.end())))
+        })?;
+        for range in &ranges {
+            let key = (group.clone(), range.partition);
+            state.adopt(&key, &ns.id);
+            state.consumer_epochs.insert(key.clone(), 0);
+            state.commits.insert(key, range.from);
+        }
+        Ok(ranges)
+    }
+
+    /// The replay groups with a consumer row.
+    pub(crate) async fn replay_groups(&self) -> BTreeSet<String> {
+        let state = self.inner.state.lock().await;
+        let groups = state.commits.keys().map(|(group, _)| &group.0);
+        groups
+            .filter(|group| is_replay_group(group).is_some())
+            .cloned()
+            .collect()
+    }
+
+    /// Delete `group`'s consumer rows, floors and orphan record, returning what the rows had
+    /// committed: what a replay's end does to the log.
+    pub(crate) async fn release(&self, group: &ConsumerGroup) -> Vec<(u32, Offset)> {
+        let mut state = self.inner.state.lock().await;
+        let committed = state
+            .commits
+            .iter()
+            .filter(|((g, _), _)| g == group)
+            .map(|((_, partition), next)| (*partition, *next))
+            .collect();
+        state.commits.retain(|(g, _), _| g != group);
+        state.consumer_namespaces.retain(|(g, _), _| g != group);
+        state.consumer_epochs.retain(|(g, _), _| g != group);
+        state.floors.retain(|(g, _), _| g != group);
+        state.orphans.remove(&group.0);
+        committed
     }
 
     fn check(&self, partition: u32) -> Result<usize, LogError> {
@@ -628,6 +794,53 @@ impl LogNamespaces for MemoryLog {
     }
 }
 
+impl MemoryView {
+    /// `commit`, or with `existing` `commit_existing` (a missing row is refused).
+    async fn commit_row(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+        existing: bool,
+    ) -> Result<(), LogError> {
+        let p = self.inner.check(partition)?;
+        let mut state = self.inner.state.lock().await;
+        let ns = state.ensure(&self.namespace, self.inner.partitions);
+        let key = (group.clone(), partition);
+        state.check_epoch(&key, lease)?;
+        state.check_namespace(&key, &self.namespace)?;
+        if let Some(committed) = state.commits.get(&key)
+            && next < *committed
+        {
+            return Err(LogError::CommitRegression {
+                group: group.0.clone(),
+                partition,
+                committed: committed.0,
+                next: next.0,
+            });
+        }
+        if existing && !state.commits.contains_key(&key) {
+            return Err(LogError::GroupMissing {
+                group: group.0.clone(),
+                partition,
+            });
+        }
+        if next.0 > state.stream(&ns, p).end() {
+            return Err(LogError::OffsetOutOfRange {
+                partition,
+                offset: next.0,
+            });
+        }
+        // A row this commit creates, or one with no namespace yet (written before namespaces),
+        // belongs to the committing view's namespace.
+        state.adopt(&key, &self.namespace);
+        state.consumer_epochs.insert(key.clone(), lease.epoch);
+        state.commits.insert(key, next);
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl LogStore for MemoryView {
     fn partitions(&self) -> u32 {
@@ -756,34 +969,7 @@ impl LogStore for MemoryView {
         partition: u32,
         next: Offset,
     ) -> Result<(), LogError> {
-        let p = self.inner.check(partition)?;
-        let mut state = self.inner.state.lock().await;
-        let ns = state.ensure(&self.namespace, self.inner.partitions);
-        let key = (group.clone(), partition);
-        state.check_epoch(&key, lease)?;
-        state.check_namespace(&key, &self.namespace)?;
-        if let Some(committed) = state.commits.get(&key)
-            && next < *committed
-        {
-            return Err(LogError::CommitRegression {
-                group: group.0.clone(),
-                partition,
-                committed: committed.0,
-                next: next.0,
-            });
-        }
-        if next.0 > state.stream(&ns, p).end() {
-            return Err(LogError::OffsetOutOfRange {
-                partition,
-                offset: next.0,
-            });
-        }
-        // A row this commit creates, or one with no namespace yet (written before namespaces),
-        // belongs to the committing view's namespace.
-        state.adopt(&key, &self.namespace);
-        state.consumer_epochs.insert(key.clone(), lease.epoch);
-        state.commits.insert(key, next);
-        Ok(())
+        self.commit_row(group, lease, partition, next, false).await
     }
 
     async fn committed(
@@ -840,6 +1026,95 @@ impl LogStore for MemoryView {
         state.consumer_epochs.insert(key.clone(), lease.epoch);
         let start = Offset(state.stream(&ns, p).start());
         Ok(*state.commits.entry(key).or_insert(start))
+    }
+
+    async fn join_at(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        at: Offset,
+    ) -> Result<Offset, LogError> {
+        let p = self.inner.check(partition)?;
+        let mut state = self.inner.state.lock().await;
+        let ns = state.ensure(&self.namespace, self.inner.partitions);
+        let key = (group.clone(), partition);
+        state.check_epoch(&key, lease)?;
+        state.check_namespace(&key, &self.namespace)?;
+        if let Some(committed) = state.commits.get(&key).copied() {
+            state.adopt(&key, &self.namespace);
+            return Ok(committed);
+        }
+        let (start, end) = {
+            let stream = state.stream(&ns, p);
+            (stream.start(), stream.end())
+        };
+        if at.0 < start {
+            return Err(LogError::Truncated {
+                partition,
+                offset: at.0,
+                start,
+            });
+        }
+        if at.0 > end {
+            return Err(LogError::OffsetOutOfRange {
+                partition,
+                offset: at.0,
+            });
+        }
+        state.adopt(&key, &self.namespace);
+        state.consumer_epochs.insert(key.clone(), lease.epoch);
+        state.commits.insert(key, at);
+        Ok(at)
+    }
+
+    async fn claim_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Option<Offset>, LogError> {
+        self.inner.check(partition)?;
+        let mut state = self.inner.state.lock().await;
+        let key = (group.clone(), partition);
+        let Some(committed) = state.commits.get(&key).copied() else {
+            return Ok(None);
+        };
+        state.check_epoch(&key, lease)?;
+        state.check_namespace(&key, &self.namespace)?;
+        state.adopt(&key, &self.namespace);
+        state.consumer_epochs.insert(key, lease.epoch);
+        Ok(Some(committed))
+    }
+
+    async fn commit_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+    ) -> Result<(), LogError> {
+        self.commit_row(group, lease, partition, next, true).await
+    }
+
+    async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
+        let p = self.inner.check(partition)?;
+        let mut state = self.inner.state.lock().await;
+        let ns = state.ensure(&self.namespace, self.inner.partitions);
+        Ok(Offset(state.stream(&ns, p).first_at(at_us)))
+    }
+
+    async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError> {
+        let p = self.inner.check(partition)?;
+        let mut state = self.inner.state.lock().await;
+        let ns = state.ensure(&self.namespace, self.inner.partitions);
+        let stream = state.stream(&ns, p);
+        let start = stream.start();
+        Ok(OldestRetained {
+            start: Offset(start),
+            append_us: stream.batches_from(start).next().map(|b| b.created_at),
+            deleted: stream.deleted(),
+        })
     }
 
     async fn floor(
@@ -945,6 +1220,49 @@ impl LogStore for MemoryLog {
         self.default_view().claim(group, lease, partition).await
     }
 
+    async fn join_at(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        at: Offset,
+    ) -> Result<Offset, LogError> {
+        self.default_view()
+            .join_at(group, lease, partition, at)
+            .await
+    }
+
+    async fn claim_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Option<Offset>, LogError> {
+        self.default_view()
+            .claim_existing(group, lease, partition)
+            .await
+    }
+
+    async fn commit_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+    ) -> Result<(), LogError> {
+        self.default_view()
+            .commit_existing(group, lease, partition, next)
+            .await
+    }
+
+    async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
+        self.default_view().first_offset_at(partition, at_us).await
+    }
+
+    async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError> {
+        self.default_view().oldest(partition).await
+    }
+
     async fn floor(
         &self,
         group: &ConsumerGroup,
@@ -957,6 +1275,9 @@ impl LogStore for MemoryLog {
 #[async_trait]
 impl LogRetention for MemoryLog {
     async fn usage(&self) -> Result<LogUsage, LogError> {
+        if self.inner.fail_usage.load(Ordering::SeqCst) {
+            return Err(LogError::Backend("usage fails (test)".into()));
+        }
         let state = self.inner.state.lock().await;
         let mut namespaces: Vec<&Namespace> = state.namespaces.values().collect();
         namespaces.sort_by_key(|ns| ns.base);
@@ -1011,6 +1332,57 @@ impl LogRetention for MemoryLog {
         })
     }
 
+    async fn replay_holds(&self, keep: Duration) -> Result<Vec<ReplayHold>, LogError> {
+        let state = self.inner.state.lock().await;
+        let cutoff = now().saturating_sub(i64::try_from(keep.as_micros()).unwrap_or(i64::MAX));
+        // What the pipelines' groups that read a segment still need, as a trim reads it.
+        let needed = |partition: u32, namespace: Option<&str>| {
+            state
+                .commits
+                .iter()
+                .filter(|(key, _)| {
+                    let reads = state.row_namespace(key);
+                    key.1 == partition
+                        && is_replay_group(&key.0.0).is_none()
+                        && namespace.is_none_or(|ns| reads.is_none_or(|id| id == ns))
+                })
+                .map(|((group, _), committed)| state.needs(group, partition, *committed).0)
+                .min()
+        };
+        let mut holds = Vec::new();
+        for (key, cursor) in &state.commits {
+            let (Some(_), Some(namespace)) = (is_replay_group(&key.0.0), state.row_namespace(key))
+            else {
+                continue;
+            };
+            let stream = state.stream(&state.namespaces[namespace], key.1);
+            // The shared range is frozen: with no pipeline's group a trim keeps it all.
+            let shared = (stream.shared, needed(key.1, None).unwrap_or(0));
+            let own = needed(key.1, Some(namespace)).unwrap_or(stream.own.end);
+            let mut hold = ReplayHold {
+                group: key.0.0.clone(),
+                namespace: namespace.to_owned(),
+                partition: key.1,
+                entries: 0,
+                bytes: 0,
+            };
+            for (segment, needed) in [shared, (stream.own, own)] {
+                let from = segment.batch_at(cursor.0);
+                for batch in segment
+                    .batches
+                    .range(from..)
+                    .take_while(|b| b.end() <= needed && (keep.is_zero() || b.created_at <= cutoff))
+                {
+                    hold.entries += batch.changes.len() as u64;
+                    hold.bytes += batch.bytes;
+                }
+            }
+            holds.push(hold);
+        }
+        holds.sort_by(|a, b| (&a.group, a.partition).cmp(&(&b.group, b.partition)));
+        Ok(holds)
+    }
+
     async fn trim(
         &self,
         physical: u32,
@@ -1048,18 +1420,23 @@ impl LogRetention for MemoryLog {
             start: Offset(start),
             discard: None,
         };
+        let mut newest = None;
         while trimmed.batches < u64::from(max_batches)
             && let Some(first) = log.batches.front()
             && first.end() <= needed
             && (keep.is_zero() || first.created_at <= cutoff)
         {
             let batch = log.batches.pop_front().expect("front exists");
+            newest = newest.max(Some(batch.created_at));
             trimmed.batches += 1;
             trimmed.entries += batch.changes.len() as u64;
             trimmed.bytes += batch.bytes;
             trimmed.start = Offset(batch.end());
         }
-        log.start = trimmed.start.0;
+        // Also a trim that deletes nothing records a start that an unrecorded one left.
+        if trimmed.batches > 0 || !log.recorded() {
+            log.record_trim(trimmed.start.0, newest);
+        }
         // Recorded under the same lock as the deletion, as the Postgres store does in its
         // transaction.
         if let Some(bound) = unconsumed
@@ -1111,6 +1488,10 @@ impl LogRetention for MemoryLog {
     ) -> Result<Option<Vec<Discard>>, LogError> {
         for raise in raises {
             self.check(raise.partition)?;
+        }
+        // A replay never skips.
+        if is_replay_group(group).is_some() {
+            return Ok(Some(Vec::new()));
         }
         let mut state = self.inner.state.lock().await;
         let g = ConsumerGroup(group.to_owned());

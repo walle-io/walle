@@ -2110,7 +2110,8 @@ of the plan, not built.
   for up to 20 s. Stops now take 23 to 156 ms.
 - **Busy-slot and takeover rules (R6)** are state kept across runs, because a `lease_ttl` of 60 s or more otherwise never reaches
   its terminate point; "busy" needs a start that never streamed, with an escalation backstop.
-- **Backfill `fail` is fenced in SQL (R7).** `chunk_done` keeps a guard check whose residual is re-copied rows only.
+- **Backfill `fail` is fenced in SQL (R7).** `chunk_done` kept a guard check only, until plan 17 fenced every write of the
+  backfill manager (its decisions file, "Execution record").
 - **The residual (D4).** Under `at_least_once` a stalled holder's already-sent sink request can reorder one key after a
   takeover; walle cannot bound the sink side. Exactly-once has none. 7 chaos runs did not observe it.
 - **The mutant (R10).** Dropping only the pre-deliver check survives the chaos test (two other defences cover it); dropping all

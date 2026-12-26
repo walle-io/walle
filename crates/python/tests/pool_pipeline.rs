@@ -179,6 +179,7 @@ fn order(id: i64, op: Op, note: Option<&str>) -> Change {
         note.map_or(Value::Null, |n| Value::Text(n.into())),
     ]);
     Change {
+        replay: None,
         source_id: SourceId::from("pg"),
         namespace: "public".into(),
         table: "orders".into(),

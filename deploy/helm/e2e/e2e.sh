@@ -202,6 +202,10 @@ phase_done config-roll
 # replication slots with it (the new system DB knows none of them), then sqlite-values.yaml keeps the
 # system DB in a SQLite file on the chart's ReadWriteOnce PVC, migrated by walle run under its lock.
 helm uninstall walle --wait --timeout 3m
+# The uninstall can return while pods still terminate, and a standby reader that has not stopped yet
+# takes over the lease of the one that has: its slot turns active again after the check below. So
+# wait for every pod of the release to be gone first.
+kubectl wait --for=delete pod -l app.kubernetes.io/instance=walle --timeout=90s
 deadline=$((SECONDS + 60))
 until n=$(timeout 15 kubectl exec deploy/postgres -- psql -U postgres -tA \
     -c "select count(*) from pg_replication_slots where active" 2>/dev/null) && [ "$n" = 0 ]; do

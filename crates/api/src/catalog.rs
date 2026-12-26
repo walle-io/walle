@@ -23,7 +23,7 @@ pub struct Catalog {
     pub log: LogSettings,
 }
 
-/// The `log.*` settings the API reports (D12).
+/// The `log.*` settings the API reports (D12) or goes by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogSettings {
     /// `log.retention.keep`.
@@ -34,6 +34,8 @@ pub struct LogSettings {
     pub orphan_grace: Option<Duration>,
     /// `log.backlog`: the limits a namespace no pipeline reads is held to (decision N8).
     pub backlog: BacklogLimits,
+    /// `log.replay.max_running`: how many replays of one pipeline run at once.
+    pub replay_max_running: u32,
 }
 
 impl Default for LogSettings {
@@ -43,6 +45,7 @@ impl Default for LogSettings {
             interval: Duration::from_secs(60),
             orphan_grace: Some(Duration::from_secs(24 * 3600)),
             backlog: BacklogLimits::default(),
+            replay_max_running: 1,
         }
     }
 }
@@ -90,6 +93,20 @@ pub struct PipelineEntry {
     pub limits: BacklogLimits,
     /// The compiled transform (the table selection decides what a pipeline reads).
     pub transform: Arc<Transform>,
+    /// The sinks a replay can deliver to besides the pipeline's own (`replay.targets`), by name.
+    /// Not part of the description, so not of the config digest.
+    pub replay_targets: BTreeMap<String, ReplayTarget>,
+}
+
+/// A replay target's sink: its kind and delivery guarantee, never its config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayTarget {
+    pub kind: String,
+    /// `at_most_once`, `at_least_once` or `exactly_once`.
+    pub delivery: String,
+    /// The fields the pipeline's `route` sets that take the place of this sink's own address
+    /// (topic, subject, stream, queue): with any, a replay may go where live changes go.
+    pub routed_by: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

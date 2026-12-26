@@ -70,6 +70,49 @@ async fn replay_dedupe_spans_the_shared_end() {
 }
 
 #[tokio::test]
+async fn join_at_spans_the_shared_end() {
+    c::join_at_spans_the_shared_end(seed, trim_shared).await;
+}
+
+#[tokio::test]
+async fn first_offset_at_spans_the_shared_end() {
+    c::first_offset_at_spans_the_shared_end(seed, async |log: &MemoryLog, physical, start, at| {
+        log.test_set_append_time(physical, start, at).await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn oldest_spans_the_shared_end() {
+    c::oldest_spans_the_shared_end(
+        seed,
+        trim_shared,
+        async |log: &MemoryLog, physical, start, at| {
+            log.test_set_append_time(physical, start, at).await
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn deleted_spans_the_shared_end() {
+    c::deleted_spans_the_shared_end(
+        seed,
+        trim_shared,
+        async |log: &MemoryLog, physical, start, at| {
+            log.test_set_append_time(physical, start, at).await
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn join_at_and_claim_existing_adopt_an_unadopted_row() {
+    c::join_at_and_claim_existing_adopt_an_unadopted_row(async |n| MemoryLog::new(n), unadopt)
+        .await;
+}
+
+#[tokio::test]
 async fn run_all() {
     c::run_all(async |n| MemoryLog::new(n)).await;
     c::run_shared(seed, trim_shared).await;

@@ -13,7 +13,8 @@ use walle_core::cluster::{
     ChangeToken, ClusterView, FencingFloor, Grant, LeaseError, LeaseName, LeaseStore, MemberId,
     Membership, Renewal,
 };
-use walle_log_sql::PgLeases;
+use walle_core::replay::ReplayStore as _;
+use walle_log_sql::{PgLeases, PgReplays};
 use walle_testkit::lease_conformance::{self as c, LeaseHarness};
 use walle_testkit::pg::PgContainer;
 
@@ -74,6 +75,25 @@ impl LeaseHarness for Harness {
                 .execute(&self.pool)
                 .await
                 .unwrap();
+            }
+            FencingFloor::Replay { id } => {
+                sqlx::query(
+                    "INSERT INTO walle.replays (seq, id, pipeline, namespace, selection, ranges, \
+                         state, created_at, updated_at) \
+                     VALUES ($1, $2, 'p', 's', '\"offsets\"', '[]', 'running', 0, 0) \
+                     ON CONFLICT (id) DO NOTHING",
+                )
+                .bind(epoch)
+                .bind(&id)
+                .execute(&self.pool)
+                .await
+                .unwrap();
+                sqlx::query("UPDATE walle.replays SET epoch = $2 WHERE id = $1")
+                    .bind(&id)
+                    .bind(epoch)
+                    .execute(&self.pool)
+                    .await
+                    .unwrap();
             }
         }
     }
@@ -198,4 +218,100 @@ async fn cluster_view_reads_what_list_reads() {
     assert_eq!(read.leases[0].holder, Some(member));
     assert_eq!(read.members[0].items, ["0", "1"]);
     assert!(read.now >= listed.now);
+}
+
+/// The lease row of a replay goes once the replay has ended and nobody holds it; one that may still
+/// run keeps its row, and so do the other leases. A replay's floor counts its partitions' epochs.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn ended_replays_leave_no_lease_rows() {
+    let pg = PgContainer::start().await;
+    let h = fresh_store(&pg).await;
+    let member = MemberId(uuid::Uuid::from_u128(1));
+    let ttl = Duration::from_secs(10);
+    let name = |id: &str| LeaseName::Replay { id: id.into() };
+    let mut held = Vec::new();
+    for (id, epoch) in [("rp-1-a", 5), ("rp-2-b", 6)] {
+        h.set_floor(&name(id), epoch).await;
+        held.push(
+            h.try_acquire(&member, &name(id), ttl)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let other = LeaseName::Reader { source: "s".into() };
+    let reader = h.try_acquire(&member, &other, ttl).await.unwrap().unwrap();
+    h.release(&member, &other, reader.epoch).await.unwrap();
+    sqlx::query("UPDATE walle.replays SET state = 'completed' WHERE id = 'rp-1-a'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let names = async || {
+        let leases = h.list().await.unwrap().leases;
+        leases.into_iter().map(|l| l.name).collect::<Vec<_>>()
+    };
+    h.release(&member, &held[1].name, held[1].epoch)
+        .await
+        .unwrap();
+    assert_eq!(
+        names().await,
+        ["reader:s", "replay:rp-1-a", "replay:rp-2-b"]
+    );
+    h.release(&member, &held[0].name, held[0].epoch)
+        .await
+        .unwrap();
+    assert_eq!(names().await, ["reader:s", "replay:rp-2-b"]);
+
+    let floor = 3_000_000_000_000_000_i64;
+    sqlx::query(
+        "INSERT INTO walle.consumer_offsets (grp, partition, next_offset, epoch, member) \
+         VALUES ('p~rp-2-b', 0, 0, 1, 'x'), ('p~rp-2-b', 1, 0, $1, 'x')",
+    )
+    .bind(floor)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let grant = h
+        .try_acquire(&member, &name("rp-2-b"), ttl)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(grant.epoch, floor.unsigned_abs() + 1);
+}
+
+/// The runner of a replay died, and the replay was cancelled: nobody hands its lease back, so the
+/// store clears the row, but not before the lease has expired.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn the_lease_of_a_dead_runner_is_cleared_once_its_replay_ended() {
+    let pg = PgContainer::start().await;
+    let h = fresh_store(&pg).await;
+    let replays = PgReplays::from_pool(h.pool.clone()).await.unwrap();
+    let name = LeaseName::Replay {
+        id: "rp-1-a".into(),
+    };
+    h.set_floor(&name, 5).await;
+    let member = MemberId(uuid::Uuid::from_u128(1));
+    let ttl = Duration::from_secs(1);
+    let left = async || h.list().await.unwrap().leases.len();
+    h.try_acquire(&member, &name, ttl).await.unwrap().unwrap();
+    tokio::time::sleep(2 * ttl).await;
+    replays.clear_ended_leases().await.unwrap();
+    assert_eq!(left().await, 1, "it may be taken over");
+    // A lease that outlasts a slow host: it is ended below, not waited for.
+    let long = 600 * ttl;
+    h.try_acquire(&member, &name, long).await.unwrap().unwrap();
+    sqlx::query("UPDATE walle.replays SET state = 'cancelled'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    replays.clear_ended_leases().await.unwrap();
+    assert_eq!(left().await, 1, "it is still held");
+    sqlx::query("UPDATE walle.leases SET expires_at = clock_timestamp() - interval '1 second'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    replays.clear_ended_leases().await.unwrap();
+    assert_eq!(left().await, 0);
 }

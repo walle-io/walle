@@ -108,6 +108,7 @@ fn pipeline(id: &str, transform: Arc<Transform>) -> PipelineEntry {
             selected_tables: None,
         },
         exhausted_skip: false,
+        replay_targets: Default::default(),
         limits: walle_core::retention::BacklogLimits::default(),
         transform,
     }
@@ -380,6 +381,7 @@ impl App {
         let row = !matches!(op, Op::Truncate | Op::Message);
         self.lsn += 1;
         let change = Change {
+            replay: None,
             output_index: 0,
             enriched: None,
             source_id: SourceId::from("main"),

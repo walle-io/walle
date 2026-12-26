@@ -91,6 +91,12 @@ Each entry is an `XADD stream * payload <json> walle-idempotency-key … …`. T
 - The fields of `route.fields`, after those. A name that is empty, `payload`, starts with
   `walle-` or is `traceparent` (any case) is Fatal for that change.
 
+**Replays.** A [replayed](/walle/operations/replay/) entry has no `walle-epoch`. In its place it has
+`walle-replay-id`, `walle-replay-epoch` and `walle-replay-of` (the idempotency key the change has in
+live delivery), and its `walle-idempotency-key` is the replay's own. The payload has a `replay` field.
+A consumer that rejects by epoch must accept an entry without `walle-epoch` and leave its highest
+epoch as it is. See [Recognise replayed messages](/walle/operations/replay/#recognise-replayed-messages).
+
 The entry id is the server's (`*`). **Consumers dedup on `walle-idempotency-key`**: an `XADD`
 repeated after a lost reply is a second entry (there is no idempotent `XADD`).
 

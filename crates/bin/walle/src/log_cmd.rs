@@ -13,10 +13,11 @@ use crate::system::{PoolRole, Purpose, SystemDb};
 use bytesize::ByteSize;
 use walle_api::catalog::LogSettings;
 use walle_api::dto::{BacklogState, BlockedView, LimitsView, LogStatus};
-use walle_api::ops::log::{live, log_status};
+use walle_api::ops::log::{live, log_status, replay_holds};
 use walle_core::instances::{InstanceError, InstanceRegistry};
 use walle_core::log::{LogError, SHARED_LABEL};
-use walle_core::retention::{ForgetBy, LogRetention};
+use walle_core::replay::{ReplayError, ReplayId, ReplayState, ReplayStore, forget_pipeline};
+use walle_core::retention::{ForgetBy, LogRetention, is_replay_group};
 
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct LogArgs {
@@ -34,7 +35,8 @@ pub enum LogAction {
         json: bool,
     },
     /// Forget a consumer group whose pipeline is no longer configured, so retention stops
-    /// waiting for it. A pipeline that comes back later starts at the log start.
+    /// waiting for it, and fail its open replays. A pipeline that comes back later starts at the
+    /// log start.
     ForgetGroup {
         /// The group's id: the removed pipeline's id.
         id: String,
@@ -53,6 +55,8 @@ pub enum LogCmdError {
          configs (and let them restart) first"
     )]
     ConfiguredElsewhere { id: String, instances: String },
+    #[error("group {group} belongs to replay {id}; cancel the replay")]
+    Replay { group: String, id: String },
     #[error("no consumer group {0:?} in the log")]
     UnknownGroup(String),
     #[error("not confirmed: pass --yes to forget a group without a terminal")]
@@ -61,6 +65,8 @@ pub enum LogCmdError {
     Aborted,
     #[error(transparent)]
     Log(#[from] LogError),
+    #[error(transparent)]
+    Replays(#[from] ReplayError),
     #[error(transparent)]
     Instances(#[from] InstanceError),
     #[error("cannot reach the system DB: {0}")]
@@ -80,11 +86,12 @@ pub fn log_settings(config: &Config) -> LogSettings {
         interval: config.log.retention.interval,
         orphan_grace: config.log.orphan_grace,
         backlog: config.backlog_limits_default(),
+        replay_max_running: config.log.replay.max_running,
     }
 }
 
 /// The OS user running the command, as the audit record's actor.
-fn actor() -> String {
+pub(crate) fn actor() -> String {
     ["USER", "LOGNAME", "USERNAME"]
         .iter()
         .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
@@ -121,12 +128,16 @@ pub async fn connect_and_run_log(
     // The system DB is current (checked by `main`), so neither store applies anything.
     let log = system.retention(PoolRole::Api).await?;
     let instances = system.instances(PoolRole::Api).await?;
+    let replays = system.replays(PoolRole::Api).await?;
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let interactive = stdin.is_terminal();
     run_log(
-        log.as_ref(),
-        instances.as_ref(),
+        LogStores {
+            retention: log.as_ref(),
+            replays: replays.as_ref(),
+            instances: instances.as_ref(),
+        },
         config,
         action,
         &actor(),
@@ -136,17 +147,45 @@ pub async fn connect_and_run_log(
     .await
 }
 
+/// An error when a live instance's config has pipeline `id`.
+async fn refuse_running(instances: &dyn InstanceRegistry, id: &str) -> Result<(), LogCmdError> {
+    let listing = instances.list().await?;
+    let running: Vec<String> = live(&listing)
+        .filter(|i| i.report.pipelines.iter().any(|p| p == id))
+        .map(|i| format!("{} ({})", i.hostname, i.id))
+        .collect();
+    if running.is_empty() {
+        return Ok(());
+    }
+    Err(LogCmdError::ConfiguredElsewhere {
+        id: id.to_owned(),
+        instances: running.join(", "),
+    })
+}
+
+/// The stores the log commands work on.
+#[derive(Clone, Copy)]
+pub struct LogStores<'a> {
+    pub retention: &'a dyn LogRetention,
+    pub replays: &'a dyn ReplayStore,
+    pub instances: &'a dyn InstanceRegistry,
+}
+
 /// Run `action`. `input` is where the confirmation is read from; `None` when there is no
 /// terminal to ask on.
 pub async fn run_log(
-    retention: &dyn LogRetention,
-    instances: &dyn InstanceRegistry,
+    stores: LogStores<'_>,
     config: &Config,
     action: LogAction,
     actor: &str,
     input: Option<&mut dyn BufRead>,
     out: &mut dyn Write,
 ) -> Result<(), LogCmdError> {
+    let LogStores {
+        retention,
+        replays,
+        instances,
+    } = stores;
     match action {
         LogAction::Status { json } => {
             let usage = retention.usage().await?;
@@ -154,8 +193,10 @@ pub async fn run_log(
             let orphans = retention.orphans().await?;
             let listing = instances.list().await?;
             let configured = config.pipelines.iter().map(|p| p.id.clone()).collect();
+            let holds = replay_holds(retention, &usage, config.log.retention.keep).await?;
             let status = log_status(
                 &usage,
+                &holds,
                 physical,
                 orphans,
                 &listing,
@@ -170,24 +211,30 @@ pub async fn run_log(
             }
         }
         LogAction::ForgetGroup { id, yes } => {
+            if let Some((_, replay)) = is_replay_group(&id) {
+                return Err(LogCmdError::Replay {
+                    id: replay.to_owned(),
+                    group: id,
+                });
+            }
             if config.pipelines.iter().any(|p| p.id == id) {
                 return Err(LogCmdError::Configured(id));
             }
             // A group whose pipeline runs elsewhere would lose its range with no discard record.
-            let listing = instances.list().await?;
-            let running: Vec<String> = live(&listing)
-                .filter(|i| i.report.pipelines.contains(&id))
-                .map(|i| format!("{} ({})", i.hostname, i.id))
-                .collect();
-            if !running.is_empty() {
-                return Err(LogCmdError::ConfiguredElsewhere {
-                    id,
-                    instances: running.join(", "),
-                });
-            }
+            refuse_running(instances, &id).await?;
             let usage = retention.usage().await?;
             let held: Vec<_> = usage.groups.iter().filter(|g| g.group == id).collect();
-            if held.is_empty() && !retention.orphans().await?.iter().any(|(g, _)| *g == id) {
+            let open = [ReplayState::Pending, ReplayState::Running];
+            let open: Vec<ReplayId> = replays
+                .list(Some(&id), &open)
+                .await?
+                .into_iter()
+                .map(|replay| replay.id)
+                .collect();
+            if held.is_empty()
+                && open.is_empty()
+                && !retention.orphans().await?.iter().any(|(g, _)| *g == id)
+            {
                 return Err(LogCmdError::UnknownGroup(id));
             }
             let entries: u64 = held.iter().map(|g| g.entries).sum();
@@ -198,6 +245,10 @@ pub async fn run_log(
                 ByteSize(bytes),
                 held.len()
             )?;
+            if !open.is_empty() {
+                let open: Vec<&str> = open.iter().map(|id| id.0.as_str()).collect();
+                writeln!(out, "its open replays fail with it: {}", open.join(", "))?;
+            }
             if !yes {
                 let Some(input) = input else {
                     return Err(LogCmdError::ConfirmationRequired);
@@ -209,16 +260,21 @@ pub async fn run_log(
                 if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes") {
                     return Err(LogCmdError::Aborted);
                 }
+                // An instance may have started it while the question was on screen.
+                refuse_running(instances, &id).await?;
             }
-            let released = retention
-                .forget_group(
-                    &id,
-                    ForgetBy::Cli {
-                        actor: actor.to_owned(),
-                    },
-                )
-                .await?;
-            writeln!(out, "forgot {id} ({released} partitions released)")?;
+            let by = ForgetBy::Cli {
+                actor: actor.to_owned(),
+            };
+            let forgotten = forget_pipeline(retention, replays, &id, by).await?;
+            for replay in &forgotten.replays {
+                writeln!(out, "failed replay {replay}")?;
+            }
+            writeln!(
+                out,
+                "forgot {id} ({} partitions released)",
+                forgotten.partitions
+            )?;
         }
     }
     Ok(())
@@ -346,7 +402,7 @@ fn write_status(out: &mut dyn Write, status: &LogStatus) -> std::io::Result<()> 
         "{:<24} {:>12} {:>12} {:>12} {:>10}",
         "GROUP", "BACKLOG", "BYTES", "OLDEST", "CONFIGURED"
     )?;
-    for g in &status.groups {
+    for g in status.groups.iter().filter(|g| g.replay.is_none()) {
         writeln!(
             out,
             "{:<24} {:>12} {:>12} {:>12} {:>10}",
@@ -358,7 +414,25 @@ fn write_status(out: &mut dyn Write, status: &LogStatus) -> std::io::Result<()> 
             if g.configured { "yes" } else { "no" }
         )?;
     }
-    if status.groups.iter().any(|g| !g.configured) {
+    for g in &status.groups {
+        if let Some(replay) = &g.replay {
+            writeln!(
+                out,
+                "replay {} of pipeline {}: {} entries behind the end of the log, {} of them ({}) \
+                 held by it alone; it holds the log until it ends",
+                replay.id,
+                replay.pipeline,
+                g.entries,
+                replay.held_entries,
+                ByteSize(replay.held_bytes)
+            )?;
+        }
+    }
+    if status
+        .groups
+        .iter()
+        .any(|g| !g.configured && g.replay.is_none())
+    {
         writeln!(
             out,
             "groups not configured on any running instance (nor in this config) hold retention \
@@ -389,9 +463,10 @@ fn write_status(out: &mut dyn Write, status: &LogStatus) -> std::io::Result<()> 
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::sync::Arc;
 
     use walle_core::log::{ConsumerGroup, ConsumerLease, LogStore, Offset, WriterLease};
-    use walle_testkit::{MemoryInstances, MemoryLog};
+    use walle_testkit::{MemoryInstances, MemoryLog, MemoryReplays};
 
     use super::*;
 
@@ -439,8 +514,11 @@ pipelines:
         let mut out = Vec::new();
         let mut cursor = input.map(|text| Cursor::new(text.to_owned()));
         let result = run_log(
-            log,
-            &MemoryInstances::new(),
+            LogStores {
+                retention: log,
+                replays: &MemoryReplays::new(Arc::new(log.clone())),
+                instances: &MemoryInstances::new(),
+            },
             &config(),
             action,
             "alice",
@@ -499,6 +577,7 @@ pipelines:
         let listing = MemoryInstances::new().list().await.unwrap();
         let api = log_status(
             &usage,
+            &[],
             log.physical_bytes().await.unwrap(),
             Vec::new(),
             &listing,
@@ -600,9 +679,11 @@ pipelines:
                 max_age: None,
                 discard: walle_core::retention::BacklogDiscard::Old,
             },
+            replay_max_running: 1,
         };
         log_status(
             &usage,
+            &[],
             65536,
             Vec::new(),
             &listing,
@@ -805,8 +886,11 @@ orphaned groups: none
         let forget_with = async |instances: Listed| {
             let mut out = Vec::new();
             run_log(
-                &log,
-                &instances,
+                LogStores {
+                    retention: &log,
+                    replays: &MemoryReplays::new(Arc::new(log.clone())),
+                    instances: &instances,
+                },
                 &config(),
                 forget("gone", true),
                 "alice",
@@ -842,6 +926,194 @@ orphaned groups: none
             .await
             .unwrap();
         assert_eq!(log.audit_rows().await.len(), 1);
+    }
+
+    /// An open replay of `pipeline`, of the whole of partition 0, in `log`.
+    async fn replay(log: &MemoryLog, pipeline: &str) -> (MemoryReplays, ReplayId) {
+        use walle_core::replay::{ReplayRange, ReplaySpec, Selection};
+        let store = MemoryReplays::new(Arc::new(log.clone()));
+        let spec = ReplaySpec {
+            pipeline: pipeline.into(),
+            target: None,
+            selection: Selection::Offsets,
+            ranges: vec![ReplayRange {
+                partition: 0,
+                from: Offset(0),
+                to: Offset(3),
+                cursor: None,
+            }],
+            tables: Vec::new(),
+            keys: Vec::new(),
+            rate: None,
+            from_log_start: false,
+        };
+        let source = MemoryLog::DEFAULT_NAMESPACE.into();
+        let id = store.create(&source, spec, None).await.unwrap().id;
+        (store, id)
+    }
+
+    async fn run_with(
+        log: &MemoryLog,
+        store: &MemoryReplays,
+        action: LogAction,
+    ) -> (Result<(), LogCmdError>, String) {
+        let mut out = Vec::new();
+        let stores = LogStores {
+            retention: log,
+            replays: store,
+            instances: &MemoryInstances::new(),
+        };
+        let ran = run_log(stores, &config(), action, "alice", None, &mut out).await;
+        (ran, String::from_utf8(out).unwrap())
+    }
+
+    #[tokio::test]
+    async fn forget_group_refuses_replay_group() {
+        let log = log().await;
+        let (store, id) = replay(&log, "p1").await;
+        let group = format!("p1~{id}");
+        let (result, _) = run_with(&log, &store, forget(&group, true)).await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("group {group} belongs to replay {id}; cancel the replay")
+        );
+        let replay = store.get(&id).await.unwrap().unwrap();
+        assert_eq!(replay.state, ReplayState::Pending);
+        let groups = log.usage().await.unwrap().groups;
+        assert!(groups.iter().any(|g| g.group == group));
+        assert!(log.audit_rows().await.is_empty());
+    }
+
+    /// Forgetting a removed pipeline fails its open replays, after naming them; also when they are
+    /// all that is left of it.
+    #[tokio::test]
+    async fn forget_group_fails_the_pipelines_replays() {
+        let log = log().await;
+        for _ in 0..2 {
+            let (store, id) = replay(&log, "gone").await;
+            let (refused, out) = run_with(&log, &store, forget("gone", false)).await;
+            assert!(matches!(refused, Err(LogCmdError::ConfirmationRequired)));
+            let named = format!("its open replays fail with it: {id}");
+            assert!(out.contains(&named), "{out}");
+            assert!(store.get(&id).await.unwrap().unwrap().failure.is_none());
+            let (result, out) = run_with(&log, &store, forget("gone", true)).await;
+            result.unwrap();
+            assert!(out.contains(&format!("failed replay {id}")), "{out}");
+            let failed = store.get(&id).await.unwrap().unwrap();
+            assert_eq!(failed.state, ReplayState::Failed);
+            let groups = log.usage().await.unwrap().groups;
+            let left: Vec<_> = groups.iter().map(|g| g.group.as_str()).collect();
+            assert_eq!(left, ["p1"]);
+        }
+    }
+
+    /// `walle log status` shows a replay's group as a replay: with what it alone holds, not among
+    /// the pipelines, not as an orphan and not as something to forget.
+    #[tokio::test]
+    async fn log_status_shows_a_replay_as_one() {
+        let log = log().await;
+        log.forget_group("gone", ForgetBy::Grace).await.unwrap();
+        let (store, id) = replay(&log, "p1").await;
+        let group = format!("p1~{id}");
+        let orphans = [group.clone()].into();
+        log.mark_orphans(&orphans, &[].into()).await.unwrap();
+        log.commit(
+            &ConsumerGroup("p1".into()),
+            &ConsumerLease {
+                member: "m".into(),
+                epoch: 1,
+            },
+            0,
+            Offset(2),
+        )
+        .await
+        .unwrap();
+        let (result, out) = run_with(&log, &store, LogAction::Status { json: false }).await;
+        result.unwrap();
+        assert!(
+            out.contains(&format!(
+                "replay {id} of pipeline p1: 3 entries behind the end of the log, 2 of them"
+            )),
+            "{out}"
+        );
+        assert!(!out.contains(&group), "{out}");
+        assert!(!out.contains("forget-group"), "{out}");
+        assert!(out.contains("orphaned groups: none"), "{out}");
+        let (result, out) = run_with(&log, &store, LogAction::Status { json: true }).await;
+        result.unwrap();
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(json["orphans"], serde_json::json!([]));
+        assert_eq!(json["groups"][0].get("replay"), None, "a pipeline's group");
+        let shown = &json["groups"][1];
+        assert_eq!(
+            (&shown["group"], &shown["configured"]),
+            (&group.into(), &true.into())
+        );
+        let replay = &shown["replay"];
+        assert_eq!(
+            (&replay["id"], &replay["pipeline"]),
+            (&id.0.into(), &"p1".into())
+        );
+        assert_eq!(replay["held_entries"], 2);
+        assert!(replay["held_bytes"].as_u64() > Some(0));
+    }
+
+    /// A pipeline that an instance starts running while the operator reads the prompt is not
+    /// forgotten.
+    #[tokio::test]
+    async fn forget_group_checks_the_instances_again_after_the_prompt() {
+        /// Lists `after` from the second call on, nothing before.
+        struct Late {
+            calls: std::sync::atomic::AtomicUsize,
+            after: Listed,
+        }
+        #[async_trait::async_trait]
+        impl InstanceRegistry for Late {
+            async fn heartbeat(
+                &self,
+                _: &walle_core::instances::Instance,
+            ) -> Result<(), InstanceError> {
+                Ok(())
+            }
+            async fn remove(&self, _: uuid::Uuid) -> Result<(), InstanceError> {
+                Ok(())
+            }
+            async fn list(&self) -> Result<walle_core::instances::InstanceListing, InstanceError> {
+                let calls = &self.calls;
+                let mut listing = self.after.list().await?;
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    listing.instances.clear();
+                }
+                Ok(listing)
+            }
+            async fn prune(&self, _: std::time::Duration) -> Result<u64, InstanceError> {
+                Ok(0)
+            }
+        }
+        let log = log().await;
+        let (store, id) = replay(&log, "gone").await;
+        let mut instance = walle_testkit::instances_conformance::instance(1);
+        instance.last_seen = 0;
+        instance.report.pipelines = vec!["gone".into()];
+        let instances = Late {
+            calls: 0.into(),
+            after: Listed(vec![instance]),
+        };
+        let stores = LogStores {
+            retention: &log,
+            replays: &store,
+            instances: &instances,
+        };
+        let mut out = Vec::new();
+        let mut yes = Cursor::new("y\n");
+        let action = forget("gone", false);
+        let result = run_log(stores, &config(), action, "alice", Some(&mut yes), &mut out).await;
+        assert!(
+            matches!(&result, Err(LogCmdError::ConfiguredElsewhere { id, .. }) if id == "gone"),
+            "{result:?}"
+        );
+        assert!(log.audit_rows().await.is_empty());
+        assert!(store.get(&id).await.unwrap().unwrap().failure.is_none());
     }
 
     #[tokio::test]

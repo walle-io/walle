@@ -21,6 +21,8 @@ pub mod python;
 pub mod reader_ha;
 pub mod redact;
 pub mod registry;
+pub mod replay_cmd;
+pub mod replay_runner;
 pub mod run;
 pub mod sampler;
 pub mod schemas;

@@ -36,7 +36,7 @@ created (see [Known limitations](/walle/limitations/#the-internal-log)).
 - **Physical partitions.** In the table, a namespace is a block of partition numbers: namespace
   slot `s` holds the physical partitions `s * log.partitions` to `(s + 1) * log.partitions - 1`.
   Slots are given out in order and never reused. Only `GET /api/v1/log`, `walle log status
-  --json`, `walle describe --connect` and the tables themselves show physical numbers.
+--json`, `walle describe --connect` and the tables themselves show physical numbers.
 - **Isolation.** A pipeline never reads another source's entries, so a busy source does not slow
   the pipelines of another, and a backlog counts only the pipeline's own source's entries (plus
   the shared range below).
@@ -76,7 +76,7 @@ A group whose pipeline no running instance has any more is _orphaned_; walle for
 `walle log status` lists every group with its backlog (see the
 [CLI reference](/walle/reference/cli/#walle-log-status)).
 
-## Durability and replays
+## Durability and re-reads
 
 The reader lets its replication slot advance past a batch only once that batch and every earlier
 one are durable in the log. With
@@ -84,8 +84,8 @@ one are durable in the log. With
 each batch is durable before the next is dispatched; above 1, up to that many batches are read but
 not yet acknowledged, and the slot's confirmed position trails further behind the stream.
 
-After a crash or a failed append, batches are re-read from the slot and replayed. The log drops
-replayed changes by source position: per reader and partition it remembers the last position
+After a crash or a failed append, batches are read from the slot again. The log drops
+the changes it already has by source position: per reader and partition it remembers the last position
 appended (in `walle.writer_positions`) and skips any change at or below it. A source whose
 positions go backwards, after a point-in-time restore or a standby promotion, therefore needs
 care; see [Known limitations](/walle/limitations/).
@@ -99,7 +99,9 @@ workers then see it at their next fallback poll, up to 1 s later.
 
 ## What reads the log
 
-Only workers read committed entries for delivery. Replay dedupe lives in `writer_positions`,
+Only workers read committed entries for delivery, for their pipelines and for
+[replays](/walle/operations/replay/). The dedupe of re-read batches lives in `writer_positions`,
 parked changes are copies in `walle.parked`, `exactly_once` never reads below its sink's offset,
-and the live tail reads from the end. So once every group has committed past an entry, nothing
-needs it, and [retention](/walle/concepts/retention/) can delete it.
+and the live tail reads from the end. So once every group, those of open
+replays included, has committed past an entry, nothing needs it, and
+[retention](/walle/concepts/retention/) can delete it after `log.retention.keep`.

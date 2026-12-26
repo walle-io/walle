@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use opentelemetry::metrics::MeterProvider as _;
 use tower::ServiceExt as _;
 use walle_api::catalog::{
-    Catalog, PipelineDescription, PipelineEntry, SourceDescription, SourceEntry,
+    Catalog, PipelineDescription, PipelineEntry, ReplayTarget, SourceDescription, SourceEntry,
 };
 use walle_api::config::ApiConfig;
 use walle_api::state::{ApiState, InstanceInfo, Stores};
@@ -24,9 +24,12 @@ use walle_core::backfill::{
     Backfill, BackfillError, BackfillState, BackfillStore, ChunkDone, KeySource, NewBackfill,
     RangeSpec, StartPlan,
 };
+use walle_core::log::{LogNamespaces as _, LogStore};
 use walle_testkit::{
-    MemoryAudit, MemoryBackfills, MemoryControls, MemoryInstances, MemoryLog, MemorySchemaRegistry,
+    MemoryAudit, MemoryBackfills, MemoryControls, MemoryInstances, MemoryLog, MemoryReplays,
+    MemorySchemaRegistry,
 };
+use walle_transform::{Transform, TransformConfig};
 
 pub const VIEWER: &str = "viewer";
 /// A viewer with `data:read`.
@@ -40,8 +43,15 @@ pub struct App {
     pub audit: Arc<MemoryAudit>,
     pub controls: Arc<MemoryControls>,
     pub instances: Arc<MemoryInstances>,
-    /// One partition.
+    /// One partition, or two in [`replay_app`].
     pub log: Arc<MemoryLog>,
+    pub replays: Arc<MemoryReplays>,
+    /// Each source's view of the log.
+    pub views: BTreeMap<SourceId, Arc<dyn LogStore>>,
+    /// The turns of replay resolves.
+    pub resolves: Arc<tokio::sync::Semaphore>,
+    /// How often the replay runner was woken.
+    pub wakes: Arc<std::sync::atomic::AtomicUsize>,
     tokens: BTreeMap<&'static str, String>,
 }
 
@@ -87,6 +97,7 @@ fn pipeline(id: &str, source: &str) -> PipelineEntry {
             selected_tables: None,
         },
         exhausted_skip: false,
+        replay_targets: Default::default(),
         limits: walle_core::retention::BacklogLimits {
             max_bytes: Some(10 << 30),
             ..Default::default()
@@ -122,15 +133,47 @@ pub fn token(id: &str) -> (String, String) {
 
 /// Sources `main` (pipelines `orders`, `audit`) and `other` (pipeline `elsewhere`).
 pub async fn app() -> App {
-    build(None).await
+    build(None, None).await
 }
 
 /// [`app`], with `fail_on` the call (from 1) of `BackfillStore::create` that fails.
 pub async fn app_failing_create(fail_on: usize) -> App {
-    build(Some(fail_on)).await
+    build(Some(fail_on), None).await
 }
 
-async fn build(fail_on: Option<usize>) -> App {
+/// [`app`] for replays, with `log.retention.keep` of `keep`: each source reads its own namespace
+/// of a two-partition log, pipeline `orders` has the replay target `warehouse` (exactly once) and
+/// does not select `public.secret`.
+pub async fn replay_app(keep: std::time::Duration) -> App {
+    build(None, Some(keep)).await
+}
+
+fn replay_catalog(keep: std::time::Duration) -> Catalog {
+    let mut catalog = catalog();
+    let orders = &mut catalog.pipelines[0];
+    let warehouse = ReplayTarget {
+        kind: "kafka".into(),
+        delivery: "exactly_once".into(),
+        routed_by: Vec::new(),
+    };
+    // The pipeline's route sets its topic.
+    let routed = ReplayTarget {
+        routed_by: vec!["topic".into()],
+        ..warehouse.clone()
+    };
+    orders.replay_targets =
+        BTreeMap::from([("warehouse".into(), warehouse), ("routed".into(), routed)]);
+    let mut config = TransformConfig::default();
+    config.tables.exclude = vec!["public.secret".into()];
+    orders.transform = Arc::new(Transform::compile(&config, &[]).unwrap());
+    let log = walle_api::catalog::LogSettings {
+        keep,
+        ..Default::default()
+    };
+    catalog.with_log_settings(log)
+}
+
+async fn build(fail_on: Option<usize>, replay: Option<std::time::Duration>) -> App {
     let backfills = Arc::new(MemoryBackfills::new());
     let store: Arc<dyn BackfillStore> = match fail_on {
         Some(fail_on) => Arc::new(FailingCreate {
@@ -144,7 +187,17 @@ async fn build(fail_on: Option<usize>) -> App {
     let audit = Arc::new(MemoryAudit::new());
     let controls = Arc::new(MemoryControls::new());
     let instances = Arc::new(MemoryInstances::new());
-    let log = Arc::new(MemoryLog::new(1));
+    let log = Arc::new(MemoryLog::new(if replay.is_some() { 2 } else { 1 }));
+    let mut views: BTreeMap<SourceId, Arc<dyn LogStore>> = BTreeMap::new();
+    for source in ["main", "other"] {
+        let view = match replay {
+            Some(_) => log.open(&source.into()).await.unwrap(),
+            // One view for both sources: these tests do not look at namespaces.
+            None => log.clone() as Arc<dyn LogStore>,
+        };
+        views.insert(source.into(), view);
+    }
+    let replays = Arc::new(MemoryReplays::new(log.clone()));
     let mut tokens = BTreeMap::new();
     let mut entries = Vec::new();
     for (id, role, permissions) in [
@@ -164,9 +217,9 @@ async fn build(fail_on: Option<usize>) -> App {
     );
     let config: ApiConfig = serde_saphyr::from_str(&yaml).unwrap();
     config.validate().unwrap();
-    let state = ApiState::new(
+    let mut state = ApiState::new(
         &config,
-        catalog(),
+        replay.map_or_else(catalog, replay_catalog),
         InstanceInfo::new("test", vec!["api".into()]),
         opentelemetry::metrics::noop::NoopMeterProvider::new().meter("walle"),
         Stores {
@@ -175,22 +228,25 @@ async fn build(fail_on: Option<usize>) -> App {
             schemas: schemas.clone(),
             controls: controls.clone(),
             instances: instances.clone(),
-            // One view for both sources: these tests do not look at namespaces.
-            logs: ["main", "other"]
-                .into_iter()
-                .map(|s| (s.into(), log.clone() as Arc<dyn walle_core::log::LogStore>))
-                .collect(),
+            logs: views.clone(),
             retention: log.clone(),
+            replays: replays.clone(),
             ..Stores::memory()
         },
     )
     .unwrap();
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let woken = wakes.clone();
+    state.wake_replays = Arc::new(move || {
+        woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
     let router = walle_api::trace::layers(
         walle_api::openapi::router(state.clone()),
         &state.meter,
         &state.sensitive_headers,
     );
     App {
+        resolves: state.replay_resolves.clone(),
         router,
         backfills,
         schemas,
@@ -198,6 +254,9 @@ async fn build(fail_on: Option<usize>) -> App {
         controls,
         instances,
         log,
+        replays,
+        views,
+        wakes,
         tokens,
     }
 }
@@ -296,27 +355,37 @@ impl BackfillStore for FailingCreate {
         id: &str,
         e: Option<u64>,
         plan: StartPlan,
+        fence: Option<&walle_core::log::WriterLease>,
     ) -> Result<Backfill, BackfillError> {
-        self.inner.start(id, e, plan).await
+        self.inner.start(id, e, plan, fence).await
     }
     async fn chunk_done(
         &self,
         id: &str,
         range: u32,
         d: ChunkDone,
+        fence: Option<&walle_core::log::WriterLease>,
     ) -> Result<Backfill, BackfillError> {
-        self.inner.chunk_done(id, range, d).await
+        self.inner.chunk_done(id, range, d, fence).await
     }
     async fn record_key(
         &self,
         id: &str,
         key_source: walle_core::backfill::KeySource,
         key_columns: Vec<String>,
+        fence: Option<&walle_core::log::WriterLease>,
     ) -> Result<Backfill, BackfillError> {
-        self.inner.record_key(id, key_source, key_columns).await
+        self.inner
+            .record_key(id, key_source, key_columns, fence)
+            .await
     }
-    async fn note_error(&self, id: &str, e: &str) -> Result<Backfill, BackfillError> {
-        self.inner.note_error(id, e).await
+    async fn note_error(
+        &self,
+        id: &str,
+        e: &str,
+        fence: Option<&walle_core::log::WriterLease>,
+    ) -> Result<Backfill, BackfillError> {
+        self.inner.note_error(id, e, fence).await
     }
     async fn fail(
         &self,
@@ -333,8 +402,9 @@ impl BackfillStore for FailingCreate {
         &self,
         source: &SourceId,
         view: &walle_core::backfill::ThrottleView,
+        fence: Option<&walle_core::log::WriterLease>,
     ) -> Result<(), BackfillError> {
-        self.inner.record_throttle(source, view).await
+        self.inner.record_throttle(source, view, fence).await
     }
     async fn throttle(
         &self,

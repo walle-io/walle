@@ -1014,7 +1014,7 @@ mod postgres {
     }
 
     /// A system DB as walle left it before 0017 (an empty shared log), with walle's status: 0017
-    /// and the later 0018, 0019 and 0020 pending.
+    /// and the later 0018 to 0021 pending.
     async fn before_namespaces(url: &str) -> MigrationStatus {
         walle_log_sql::testing::seed_shared_range(url, 4, &[])
             .await
@@ -1024,8 +1024,8 @@ mod postgres {
             .expect("status");
         assert_eq!(
             status.pending.iter().map(|m| m.version).collect::<Vec<_>>(),
-            vec![17, 18, 19, 20],
-            "0017, 0018, 0019 and 0020 pending"
+            vec![17, 18, 19, 20, 21],
+            "0017 to 0021 pending"
         );
         status
     }
@@ -1073,8 +1073,8 @@ mod postgres {
             .expect("status");
         assert_eq!(
             status.pending.len(),
-            4,
-            "applied despite the refusal (0017, 0018, 0019 and 0020 pending)"
+            5,
+            "applied despite the refusal (0017 to 0021 pending)"
         );
         assert!(
             etl_pending(&url).await > 0,
@@ -1108,8 +1108,8 @@ mod postgres {
             .expect("status");
         assert_eq!(
             status.pending.iter().map(|m| m.version).collect::<Vec<_>>(),
-            vec![20],
-            "only 0020 pending"
+            vec![20, 21],
+            "0020 and the later 0021 pending"
         );
         insert_instance(&url, "old-pod", 0).await;
         let started = std::time::Instant::now();
@@ -1144,7 +1144,7 @@ mod postgres {
             .expect("status");
         assert_eq!(
             status.pending.iter().map(|m| m.version).collect::<Vec<_>>(),
-            vec![20],
+            vec![20, 21],
             "applied despite the refusal"
         );
         assert!(

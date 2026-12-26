@@ -40,7 +40,8 @@ tower-http.workspace = true
 tower-sessions.workspace = true
 cookie.workspace = true
 tracing.workspace = true
-# OIDC sign-in (D12), over `reqwest` through `oidc::http`; `chrono` is its clock type.
+# OIDC sign-in (D12), over `reqwest` through `oidc::http`; `chrono` is its clock type, and reads
+# the RFC 3339 times of a replay.
 openidconnect.workspace = true
 reqwest.workspace = true
 chrono = { workspace = true, features = ["clock"] }

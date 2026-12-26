@@ -13,7 +13,7 @@ use std::io::Write;
 
 use serde::Serialize;
 use sqlx::Connection as _;
-use walle_api::catalog::{Catalog, PipelineEntry, SourceEntry};
+use walle_api::catalog::{Catalog, PipelineEntry, ReplayTarget, SourceEntry};
 pub use walle_api::catalog::{
     EnrichDescription, FunctionDescription, NamespaceDescription, PipelineDescription,
     SourceDescription,
@@ -60,6 +60,20 @@ pub struct Description {
     /// digest does not change on upgrade.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cluster: Option<ClusterDescription>,
+    /// The replays that have not ended, by pipeline, from the system DB (`--connect` only, so
+    /// never part of the config digest).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running_replays: Option<BTreeMap<String, Vec<RunningReplay>>>,
+}
+
+/// A replay that has not ended.
+#[derive(Debug, Serialize)]
+pub struct RunningReplay {
+    pub id: String,
+    /// `pending` or `running`.
+    pub state: String,
+    /// The replay target; `null` for the pipeline's own sink.
+    pub target: Option<String>,
 }
 
 /// `cluster`, with its defaults filled in, and each source's `takeover_terminate`.
@@ -87,6 +101,7 @@ pub async fn run_describe(
     if connect {
         add_tables(config, &mut description).await?;
         add_namespaces(config, &mut description).await;
+        add_replays(config, &mut description).await;
     }
     let printed = if json {
         json_text(&description)
@@ -135,6 +150,7 @@ pub fn describe(config: &Config) -> Description {
             .iter()
             .map(|pipeline| describe_pipeline(config, pipeline))
             .collect(),
+        running_replays: None,
         cluster: config.cluster.map(|cluster| ClusterDescription {
             mode: cluster.mode.to_string(),
             lease_ttl: humantime::format_duration(cluster.lease_ttl).to_string(),
@@ -208,6 +224,24 @@ pub fn readers_digest(config: &Config) -> String {
     walle_api::catalog::digest(&json)
 }
 
+/// The digest a process publishes in its `replays` membership: the blake3 hex hash of what it can
+/// deliver replays to (each pipeline's sink and replay targets by kind and delivery) and of
+/// `log.replay`'s limits.
+pub fn replays_digest(config: &Config) -> String {
+    let mut sinks = Vec::new();
+    for pipeline in &config.pipelines {
+        let own = &pipeline.sink;
+        sinks.push((&pipeline.id, None, own.kind.clone(), own.delivery.as_str()));
+        for (name, targeted) in pipeline.replay_targets() {
+            let sink = targeted.sink;
+            sinks.push((&pipeline.id, Some(name), sink.kind, sink.delivery.as_str()));
+        }
+    }
+    let replay = &config.log.replay;
+    let json = serde_json::to_vec(&(sinks, replay.max_running, replay.parallelism));
+    walle_api::catalog::digest(&json.expect("a description encodes"))
+}
+
 /// The API's view of `config`: the offline description, each pipeline's compiled transform, and
 /// the digest of what offline `walle describe --json` prints.
 pub fn catalog(config: &Config) -> Result<Catalog, String> {
@@ -235,6 +269,17 @@ pub fn catalog(config: &Config) -> Result<Catalog, String> {
                 exhausted_skip: pipeline.on_failure.exhausted == ExhaustedConfig::Skip,
                 limits: config.backlog_limits(&pipeline.id),
                 transform: std::sync::Arc::new(transform),
+                replay_targets: pipeline
+                    .replay_targets()
+                    .map(|(name, to)| {
+                        let target = ReplayTarget {
+                            kind: to.sink.kind.clone(),
+                            delivery: to.sink.delivery.as_str().to_owned(),
+                            routed_by: to.routed_address(&registry),
+                        };
+                        (name.to_owned(), target)
+                    })
+                    .collect(),
             })
         })
         .collect::<Result<_, String>>()?;
@@ -466,6 +511,113 @@ async fn add_tables(config: &Config, description: &mut Description) -> Result<()
     Ok(())
 }
 
+/// A replay that has not ended, as read: pipeline, id, state and target.
+type ReplayRow = (String, String, String, Option<String>);
+
+/// Set the replays that have not ended, from the system DB's `walle.replays` (read only), in the
+/// order they were created. As with [`add_namespaces`], a system DB that cannot be read leaves
+/// them unset, with a warning.
+async fn add_replays(config: &Config, description: &mut Description) {
+    const OPEN: &str = "WHERE state IN ('pending', 'running') ORDER BY seq";
+    let read = async {
+        if let SystemBackend::Sqlite(url) = config.system_backend() {
+            let query = format!("SELECT pipeline, id, state, target FROM replays {OPEN}");
+            return sqlite_rows(config, &url.path, "replays", &query).await;
+        }
+        let mut conn = sqlx::PgConnection::connect(&config.system_db).await?;
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass('walle.replays') IS NOT NULL")
+            .fetch_one(&mut conn)
+            .await?;
+        let rows = match exists {
+            false => None,
+            true => {
+                let query = format!("SELECT pipeline, id, state, target FROM walle.replays {OPEN}");
+                Some(
+                    sqlx::query_as::<_, ReplayRow>(sqlx::AssertSqlSafe(query))
+                        .fetch_all(&mut conn)
+                        .await?,
+                )
+            }
+        };
+        conn.close().await?;
+        Ok::<_, sqlx::Error>(rows)
+    };
+    let Some(Some(rows)) = read_system_db(config, "the replays", read).await else {
+        return;
+    };
+    let mut running: BTreeMap<String, Vec<RunningReplay>> = BTreeMap::new();
+    for (pipeline, id, state, target) in rows {
+        running
+            .entry(pipeline)
+            .or_default()
+            .push(RunningReplay { id, state, target });
+    }
+    description.running_replays = Some(running);
+}
+
+/// `read`'s answer, bounded and with its error's passwords masked; `None` with a warning when
+/// it fails or takes too long.
+async fn read_system_db<T>(
+    config: &Config,
+    what: &str,
+    read: impl Future<Output = Result<T, sqlx::Error>>,
+) -> Option<T> {
+    match tokio::time::timeout(NAMESPACES_TIMEOUT, read).await {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(error)) => {
+            let mut message = error.to_string();
+            for secret in passwords(&config.system_db) {
+                message = message.replace(secret.as_str(), "***");
+            }
+            tracing::warn!(error = %message, "cannot read {what} from the system DB");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("timed out reading {what} from the system DB");
+            None
+        }
+    }
+}
+
+/// The rows of `query` on the SQLite system DB at `path` (read only); `None` while the file or
+/// `table` does not exist.
+async fn sqlite_rows<T>(
+    config: &Config,
+    path: &std::path::Path,
+    table: &str,
+    query: &str,
+) -> Result<Option<Vec<T>>, sqlx::Error>
+where
+    T: for<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> + Send + Unpin,
+{
+    if !path.exists() {
+        return Ok(None);
+    }
+    let SystemDb::Sqlite { db, .. } = SystemDb::connect(config, Purpose::Cli)
+        .await
+        .map_err(|e| sqlx::Error::Configuration(e.to_string().into()))?
+    else {
+        unreachable!("a sqlite: system_db opens a SQLite system DB");
+    };
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+    )
+    .bind(table)
+    .fetch_one(db.reader())
+    .await?;
+    let rows = match exists {
+        false => None,
+        true => Some(
+            sqlx::query_as::<_, T>(sqlx::AssertSqlSafe(query.to_owned()))
+                .fetch_all(db.reader())
+                .await?,
+        ),
+    };
+    db.writer().close().await;
+    db.reader().close().await;
+    Ok(rows)
+}
+
 /// Upper bound for reading the namespaces from the system DB.
 const NAMESPACES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -474,7 +626,9 @@ const NAMESPACES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 async fn add_namespaces(config: &Config, description: &mut Description) {
     let read = async {
         if let SystemBackend::Sqlite(url) = config.system_backend() {
-            return sqlite_namespaces(config, &url.path).await;
+            let query = "SELECT namespace, base, partitions FROM log_namespaces";
+            let rows = sqlite_rows(config, &url.path, "log_namespaces", query).await?;
+            return Ok(rows.unwrap_or_default());
         }
         let mut conn = sqlx::PgConnection::connect(&config.system_db).await?;
         let exists: bool =
@@ -492,20 +646,8 @@ async fn add_namespaces(config: &Config, description: &mut Description) {
         conn.close().await?;
         Ok::<_, sqlx::Error>(rows)
     };
-    let rows = match tokio::time::timeout(NAMESPACES_TIMEOUT, read).await {
-        Ok(Ok(rows)) => rows,
-        Ok(Err(error)) => {
-            let mut message = error.to_string();
-            for secret in passwords(&config.system_db) {
-                message = message.replace(secret.as_str(), "***");
-            }
-            tracing::warn!(error = %message, "cannot read the log namespaces from the system DB");
-            return;
-        }
-        Err(_) => {
-            tracing::warn!("timed out reading the log namespaces from the system DB");
-            return;
-        }
+    let Some(rows) = read_system_db(config, "the log namespaces", read).await else {
+        return;
     };
     for source in &mut description.sources {
         let physical =
@@ -523,40 +665,6 @@ async fn add_namespaces(config: &Config, description: &mut Description) {
     }
 }
 
-/// The namespaces of a SQLite system DB at `path` (read only): none while the file or its log
-/// table does not exist.
-async fn sqlite_namespaces(
-    config: &Config,
-    path: &std::path::Path,
-) -> Result<Vec<(String, i32, i32)>, sqlx::Error> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let SystemDb::Sqlite { db, .. } = SystemDb::connect(config, Purpose::Cli)
-        .await
-        .map_err(|e| sqlx::Error::Configuration(e.to_string().into()))?
-    else {
-        unreachable!("a sqlite: system_db opens a SQLite system DB");
-    };
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = \
-         'log_namespaces')",
-    )
-    .fetch_one(db.reader())
-    .await?;
-    let rows = match exists {
-        false => Vec::new(),
-        true => {
-            sqlx::query_as("SELECT namespace, base, partitions FROM log_namespaces")
-                .fetch_all(db.reader())
-                .await?
-        }
-    };
-    db.writer().close().await;
-    db.reader().close().await;
-    Ok(rows)
-}
-
 /// The part of a compile error that names the field, never more than the first line.
 fn transform_error_field(error: &str) -> &str {
     error.lines().next().unwrap_or(error)
@@ -568,6 +676,18 @@ fn list(items: &[String]) -> String {
     } else {
         items.join(", ")
     }
+}
+
+/// `id (state, sink)` of each of `replays`.
+fn replay_list(replays: &[RunningReplay]) -> String {
+    let one = |r: &RunningReplay| {
+        let to = match &r.target {
+            None => "own sink".to_owned(),
+            Some(name) => format!("to {name}"),
+        };
+        format!("{} ({}, {to})", r.id, r.state)
+    };
+    list(&replays.iter().map(one).collect::<Vec<_>>())
 }
 
 /// The text form: top-level `key: value` lines, then a block per source and per pipeline with
@@ -679,6 +799,15 @@ fn render(d: &Description) -> String {
         if let Some(tables) = &p.selected_tables {
             line("  ", "selected_tables", &list(tables));
         }
+        if let Some(replays) = d.running_replays.as_ref().and_then(|r| r.get(&p.id)) {
+            line("  ", "replays", &replay_list(replays));
+        }
+    }
+    // A replay outlives its pipeline's removal until the janitor ends it.
+    let running = d.running_replays.iter().flatten();
+    for (id, replays) in running.filter(|(id, _)| d.pipelines.iter().all(|p| p.id != **id)) {
+        line("", "pipeline", &format!("{id} (not in the config)"));
+        line("  ", "replays", &replay_list(replays));
     }
     out
 }
@@ -1136,6 +1265,9 @@ pipelines:
                 backfills: std::sync::Arc::new(walle_testkit::MemoryBackfills::new()),
                 schemas: std::sync::Arc::new(walle_testkit::MemorySchemaRegistry::new()),
                 controls: std::sync::Arc::new(walle_testkit::MemoryControls::new()),
+                replays: std::sync::Arc::new(walle_testkit::MemoryReplays::new(
+                    std::sync::Arc::new(walle_testkit::MemoryLog::new(1)),
+                )),
                 cluster: None,
                 sessions: None,
             },
@@ -1258,5 +1390,103 @@ pipelines:
                 .contains("cluster: distributed\n  lease_ttl: 10s")
         );
         assert_ne!(digest(&with).unwrap(), digest(&without).unwrap());
+    }
+
+    /// With `--connect`, each pipeline shows its replays that have not ended, read from the
+    /// system DB; ended ones are not shown, and the digest's input holds none.
+    #[tokio::test]
+    async fn describe_shows_running_replays() {
+        use walle_core::log::WriterLease;
+        use walle_core::replay::{ReplayRange, ReplaySpec, Selection};
+
+        let dir = std::env::temp_dir().join(format!("walle-describe-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let yaml = format!(
+            "
+system_db: \"sqlite://{}\"
+sources:
+  - {{ id: main, kind: postgres, connection: 'postgres://u@h/app', publication: p }}
+pipelines:
+  - {{ id: orders, source: main, sink: {{ kind: stdout }},
+      replay: {{ targets: {{ side: {{ kind: stdout }} }} }} }}
+  - {{ id: quiet, source: main, sink: {{ kind: stdout }} }}
+",
+            dir.join("walle.db").display()
+        );
+        let config = Config::parse_with_env(&yaml, |_| None).unwrap();
+
+        // No system DB yet: nothing to show, and none is created.
+        let mut before = describe(&config);
+        add_replays(&config, &mut before).await;
+        assert!(before.running_replays.is_none());
+        assert!(!dir.join("walle.db").exists());
+
+        crate::migrate::run_migrate(&config, false, false, false, &mut Vec::new())
+            .await
+            .unwrap();
+        let system = SystemDb::connect(&config, Purpose::Cli).await.unwrap();
+        let namespaces = system
+            .log_namespaces(crate::system::PoolRole::Api)
+            .await
+            .unwrap();
+        let source = walle_core::SourceId::from("main");
+        let log = namespaces.open(&source).await.unwrap();
+        let lease = WriterLease {
+            writer: "reader:main".into(),
+            epoch: 1,
+        };
+        log.append(&lease, 0, vec![walle_testkit::change("main", 1, 1)])
+            .await
+            .unwrap();
+        let replays = system.replays(crate::system::PoolRole::Api).await.unwrap();
+        let spec = |target: Option<&str>| ReplaySpec {
+            pipeline: "orders".into(),
+            target: target.map(str::to_owned),
+            selection: Selection::Offsets,
+            ranges: vec![ReplayRange {
+                partition: 0,
+                from: walle_core::log::Offset(0),
+                to: walle_core::log::Offset(1),
+                cursor: None,
+            }],
+            tables: Vec::new(),
+            keys: Vec::new(),
+            rate: None,
+            from_log_start: false,
+        };
+        let first = replays.create(&source, spec(None), None).await.unwrap();
+        let second = replays
+            .create(&source, spec(Some("side")), None)
+            .await
+            .unwrap();
+        let ended = replays.create(&source, spec(None), None).await.unwrap();
+        replays.cancel(&ended.id).await.unwrap();
+        let mut gone = spec(None);
+        gone.pipeline = "removed".into();
+        let gone = replays.create(&source, gone, None).await.unwrap();
+        system.close().await;
+
+        let mut described = describe(&config);
+        add_replays(&config, &mut described).await;
+        let out = render(&described);
+        let expected = format!(
+            "  replays: {} (pending, own sink), {} (pending, to side)\n",
+            first.id, second.id
+        );
+        assert!(out.contains(&expected), "{out}");
+        // An open replay of a pipeline the config lost is shown too.
+        let removed = format!(
+            "pipeline: removed (not in the config)\n  replays: {} (pending, own sink)\n",
+            gone.id
+        );
+        assert!(out.contains(&removed), "{out}");
+        assert_eq!(out.matches("  replays: ").count(), 2, "{out}");
+        assert!(!out.contains(&ended.id.0), "{out}");
+        assert!(
+            !json_text(&describe(&config))
+                .unwrap()
+                .contains("running_replays")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

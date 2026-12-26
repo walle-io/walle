@@ -113,6 +113,36 @@
 //!   `log_starts`; owner-fenced writes (below) hold a `consumer_offsets` row shared and then
 //!   parking rows, never `log_starts`. Nothing holds a `consumer_offsets` row while it waits
 //!   for `log_starts`, so a claim waiting for either lock closes no cycle.
+//! - A *join at an offset* (`join_at`) is two autocommit statements. The first updates an
+//!   existing `consumer_offsets` row only. The second, for a group without one, takes a join's
+//!   locks in a join's order (a refused one writes no row). A *claim of an existing row*
+//!   (`claim_existing`) locks that row only, and so does a *commit to one* (`commit_existing`).
+//! - A replay's *creation* (`replays.rs`) locks the `log_starts` rows of every stream it holds
+//!   (shared) in one statement, in ascending order of physical partition, which puts every
+//!   shared partition before every namespace's. Only then does it write: its `replays` row and
+//!   its group's `consumer_offsets` rows, all new under an id no other transaction has seen, so
+//!   it waits for nothing after its last `log_starts` lock. Why no cycle: joins, claims and
+//!   trims also take `log_starts` rows in ascending order (the shared partition's, then the
+//!   namespace's, at most one of each), so every transaction that waits for one of those rows
+//!   holds only lower ones, whichever queue it waits in. What a holder of one may wait for
+//!   besides (a join's or claim's `consumer_offsets` row, last) is held by nobody who waits for
+//!   a `log_starts` row; a trim's advisory lock is never waited for. Appends and commits take no
+//!   `log_starts` row, and no forget does.
+//! - A replay's *end* (finish, fail, cancel) takes its group's limits lock, then its `replays` row,
+//!   then deletes the group's `consumer_offsets`, `log_floors` and `log_orphans` rows, in a
+//!   forget's order. The limits lock is a forget's first lock too, so the two never delete one
+//!   group's rows at once, in two orders. Whoever holds the `replays` row otherwise (a runner's
+//!   claim or progress) takes nothing after it. A runner's claim takes its pipeline's replay start
+//!   lock (`REPLAY_START_LOCK_CLASS`) before the row, holding nothing while it waits for it, and
+//!   nobody else takes that lock. A commit or claim of the group holds one consumer row
+//!   and waits for nothing. An end waits for `log_starts` never, so it is in no cycle with
+//!   creations or trims.
+//! - *Releasing ended replays* (`release_ended`) is one statement that deletes the rows a late
+//!   commit wrote back for a replay that ended. It locks them with `SKIP LOCKED` before it
+//!   deletes them, so it waits for nobody and is in no cycle; a row it skips is left for the
+//!   next janitor tick. It needs no lock against a creation: one snapshot reads the consumer rows
+//!   and the `replays` rows, a creation commits both together, and neither an end nor an id is
+//!   ever undone, so a row whose replay is not open in the snapshot belongs to none that may run.
 //! - A *trim* of a physical partition takes, in this order, the partition's trim lock
 //!   (`TRIM_LOCK_CLASS`, a transaction try-lock keyed by the physical partition, which never
 //!   waits), for a namespace partition its shared partition's `log_starts` row (shared), its own
@@ -123,7 +153,8 @@
 //!   a trim of the shared partition (which holds only that row).
 //! - A *floor raise* takes the group's limits lock (`LIMITS_LOCK_CLASS`, a try-lock), then its
 //!   `log_floors` rows, and inserts `log_discards` rows. It reads `consumer_offsets` without
-//!   locking. Only floor raises and forgets write `log_floors`, both under the limits lock.
+//!   locking. What else writes `log_floors` only deletes: a forget and a replay's end, both under
+//!   the limits lock too, and the release of ended replays, whose groups no raise touches.
 //! - A *forget* waits for the group's limits lock first, holding nothing, then locks the group's
 //!   `consumer_offsets`, `log_floors` and `log_orphans` rows and inserts its audit row. A commit
 //!   or join that meets one of those rows waits for it, holding nothing it waits for in turn.
@@ -164,8 +195,12 @@
 //!   decision N8). It deletes at most `max_batches`
 //!   batches with `start_offset >= s` and `end_offset <= F` in offset order (with `keep`, only
 //!   the run of them from `s` appended at least `keep` ago) and moves the start to the end of
-//!   the last. When the caller's bound set `F` and entries were deleted, it inserts the
-//!   `log_discards` row recording them in the same transaction.
+//!   the last. That one update of the `log_starts` row also records what was deleted (its newest
+//!   append time and the start it left, migration 0021), which `LogStore::oldest` reads for
+//!   replays of a time range; it takes no lock the trim did not hold. A trim that deletes nothing
+//!   makes it too, once, when it finds a start that an older version left without a record: the
+//!   shared range, once empty, is never deleted from again. When the caller's bound set `F` and
+//!   entries were deleted, it inserts the `log_discards` row recording them in the same transaction.
 //! - *Joins* register a fresh consumer group at its stream's start in one statement,
 //!   `INSERT INTO consumer_offsets ... SELECT ... FROM log_starts ... FOR SHARE ON CONFLICT ...`
 //!   (both `log_starts` rows of the stream, see "Lock order"), then read the stored row (its
@@ -174,7 +209,10 @@
 //!   one that comes later waits for the join's insert to commit and then counts the new group
 //!   when it decides how far it may delete. So a trim racing a join never deletes the offset the
 //!   join chose. A *claim* runs the same insert (its `ON CONFLICT` updates the epoch, member and
-//!   namespace of an existing row, never its offset), so the same holds.
+//!   namespace of an existing row, never its offset), so the same holds. A `join_at` inserts at
+//!   a given offset instead, if it is at or above the start read under the same locks
+//!   (`Truncated` otherwise), and a replay's creation does that for several partitions in one
+//!   transaction, all or none: what they hold cannot be trimmed under them either.
 //! - *Namespaces (decision N6).* Trims take physical partitions; `usage` lists them with their
 //!   namespace and logical index. A trim of a shared partition is bounded by every group of its
 //!   logical partition (each of their streams holds it), a namespace's by its own groups and the
@@ -284,11 +322,29 @@ pub(crate) const TRIM_LOCK_CLASS: i32 = 0x7774_726d; // "wtrm"
 /// First key of a consumer group's limits lock, `(LIMITS_LOCK_CLASS, hashtext(group))`: one floor
 /// raise (or forget) of a group at a time across processes.
 pub(crate) const LIMITS_LOCK_CLASS: i32 = 0x776c_696d; // "wlim"
+/// First key of a pipeline's replay start lock, `(REPLAY_START_LOCK_CLASS, hashtext(pipeline))`:
+/// the claims of its replays take turns, so they cannot start more than may run at once.
+pub(crate) const REPLAY_START_LOCK_CLASS: i32 = 0x7772_7374; // "wrst"
 /// The session-level advisory lock one process holds while it runs `VACUUM` on `log_batches`.
 /// Public (hidden) so tests can hold it.
 pub const VACUUM_LOCK_CLASS: i64 = 0x7761_6c6c_655f_7661; // "walle_va"
 /// Appends and bumps rely on READ COMMITTED (see module docs), whatever the database's default.
 pub(crate) const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+/// [`BEGIN`] for a write of several statements that holds a lock a takeover needs: the server ends
+/// it, with its session, after 2 s without a statement. A process that freezes or loses its network
+/// inside one would otherwise keep the row for as long as it is frozen, and nobody could take over
+/// what it ran.
+///
+/// Why 2 s: a member renews its leases at least three times per `lease_ttl`, and `lease_ttl` is 3 s
+/// or more, so a holder that renewed on time and freezes has 2 s of its lease or more left. Its row
+/// is then free before another member can take the lease. If its renewals were late, the other one
+/// waits 2 s at most for each such transaction before it.
+///
+/// Only the time between two statements counts, not how long one runs or waits for a lock. A gap
+/// longer than that costs the write: its next statement fails like any other on a lost connection,
+/// nothing of it stays, and it can be tried again.
+pub(crate) const BEGIN_BOUNDED: &str = "BEGIN ISOLATION LEVEL READ COMMITTED; \
+     SET LOCAL idle_in_transaction_session_timeout = '2s'";
 
 /// The owner-fence check of a write in `tx` (module docs, "Owner fencing"): read the fence's
 /// `consumer_offsets` row `FOR SHARE`, which holds it until `tx` ends, so no commit, join or
@@ -623,8 +679,8 @@ pub(crate) fn offset(value: i64) -> Offset {
     Offset(value as u64)
 }
 
-/// walle's embedded migrations (the log's, the parking store's, the schema registry's and the
-/// backfill store's).
+/// walle's embedded migrations (the log's, the parking store's, the schema registry's, the
+/// backfill store's and the replay store's, among others).
 pub(crate) fn migrator() -> Migrator {
     sqlx::migrate!("./migrations")
 }

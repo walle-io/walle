@@ -11,11 +11,12 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use walle_core::log::LogNamespaces;
 use walle_core::migrations::MigrationError;
 use walle_log_sql::migrations::{apply, status};
+use walle_log_sql::testing::trim_shared_unchecked;
 use walle_log_sql::{PgLog, PgLogPools};
 use walle_testkit::pg::PgContainer;
 
 const WAIT: Duration = Duration::from_secs(60);
-const KNOWN: usize = 20;
+const KNOWN: usize = 21;
 const FUTURE: i64 = 99_991_231_000_000;
 
 static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
@@ -449,6 +450,157 @@ async fn migration_0017_freezes_an_existing_log() {
     .await;
 }
 
+/// 0021 cannot know what was trimmed before it, only that it was appended before it: a partition
+/// an older version had trimmed is certain for later times, also one that will never be trimmed
+/// again (the shared range, empty), and one still at its first offset is known to be complete.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn migration_0021_vouches_for_later_times_only() {
+    use walle_core::log::{Deleted, Offset};
+    use walle_core::retention::{LimitKind, LogRetention as _, UnconsumedBound};
+    let pg = PgContainer::start().await;
+    let url = fresh_db(&pg).await;
+    migrate_to(&url, 16).await;
+    // Partition 0 was trimmed whole, 1 never, 2 in part, 3 never had an entry.
+    exec(
+        &url,
+        "INSERT INTO walle.log_meta (partitions) VALUES (4); \
+         INSERT INTO walle.log_heads (partition, next_offset, next_byte) \
+         VALUES (0, 5, 50), (1, 4, 40), (2, 4, 40), (3, 0, 0); \
+         INSERT INTO walle.log_starts (partition, start_offset) \
+         VALUES (0, 5), (1, 0), (2, 2), (3, 0); \
+         INSERT INTO walle.log_batches \
+             (partition, start_offset, end_offset, start_byte, payload, created_at) \
+         VALUES (1, 0, 4, 0, '\\x00', '2024-01-01Z'), (2, 2, 4, 20, '\\x00', '2024-01-01Z')",
+    )
+    .await;
+    // A namespace of version 0020 that trimmed its partition 0, not 1, 2 and 3.
+    migrate_to(&url, 20).await;
+    exec(
+        &url,
+        "INSERT INTO walle.log_namespaces (namespace, slot, base, partitions) \
+         VALUES ('used', 1, 4, 4); \
+         INSERT INTO walle.log_heads (partition, next_offset, next_byte) \
+         VALUES (4, 7, 70), (5, 4, 40), (6, 4, 40), (7, 0, 0); \
+         INSERT INTO walle.log_starts (partition, start_offset) \
+         VALUES (4, 7), (5, 4), (6, 4), (7, 0)",
+    )
+    .await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let mut clock = async || -> i64 {
+        sqlx::query_scalar("SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::int8")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap()
+    };
+    let before = clock().await;
+    let log = PgLog::connect(&url, 4).await.unwrap();
+    let after = clock().await;
+
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let stamped: Vec<(i32, i64)> = sqlx::query_as(
+        "SELECT partition, trimmed_to FROM walle.log_starts \
+         WHERE trimmed_unrecorded_us IS NOT NULL ORDER BY 1",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(stamped, [(0, 5), (2, 2), (4, 7)]);
+
+    // One that existed, and one made after the upgrade.
+    for source in ["used", "new"] {
+        let view = log.open(&source.into()).await.unwrap();
+        for partition in [0, 2] {
+            let oldest = view.oldest(partition).await.unwrap();
+            let stamp = oldest.deleted.unrecorded_us.unwrap();
+            assert!((before..=after).contains(&stamp), "{source}: {oldest:?}");
+            assert_eq!(oldest.deleted.newest_us, None);
+            // From before all that is retained up to the upgrade: something may be missing.
+            assert!(oldest.may_miss_since(1_600_000_000_000_000), "{oldest:?}");
+            assert_eq!(oldest.may_miss_since(before - 1), partition == 0);
+            assert!(!oldest.may_miss_since(after + 1), "{oldest:?}");
+        }
+        for partition in [1, 3] {
+            let oldest = view.oldest(partition).await.unwrap();
+            assert_eq!(oldest.deleted, Deleted::default(), "{source}/{partition}");
+        }
+    }
+
+    // A process of the older version that still runs trims the shared range whole. Until a trim
+    // finds that, nothing is certain; then later times are, although it deletes nothing.
+    let view = log.open(&"new".into()).await.unwrap();
+    trim_shared_unchecked(&log, 1, Offset(4)).await.unwrap();
+    let unknown = view.oldest(1).await.unwrap();
+    assert_eq!(unknown.deleted.unrecorded_us, Some(i64::MAX));
+    assert!(unknown.may_miss_since(after + 3_600_000_000));
+    let bound = UnconsumedBound {
+        to: Offset(4),
+        reason: LimitKind::Messages,
+    };
+    let trimmed = log.trim(1, Duration::ZERO, 10, Some(bound)).await.unwrap();
+    assert_eq!(trimmed.unwrap().batches, 0);
+    let known = view.oldest(1).await.unwrap();
+    let stamp = known.deleted.unrecorded_us.unwrap();
+    assert!((after..after + 600_000_000).contains(&stamp), "{known:?}");
+    assert!(known.may_miss_since(stamp) && !known.may_miss_since(stamp + 1));
+}
+
+/// 0021 waits for a trim of an older version in flight, and its stamp is after that trim's end.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn migration_0021_waits_for_a_trim_in_flight() {
+    let pg = PgContainer::start().await;
+    let url = fresh_db(&pg).await;
+    migrate_to(&url, 20).await;
+    exec(
+        &url,
+        "INSERT INTO walle.log_meta (partitions) VALUES (1); \
+         INSERT INTO walle.log_starts (partition, start_offset) VALUES (0, 0); \
+         INSERT INTO walle.log_legacy (partition, end_offset, end_byte) VALUES (0, 5, 50)",
+    )
+    .await;
+    let mut trimmer = PgConnection::connect(&url).await.unwrap();
+    let mut trim = trimmer.begin().await.unwrap();
+    sqlx::query("UPDATE walle.log_starts SET start_offset = 5 WHERE partition = 0")
+        .execute(&mut *trim)
+        .await
+        .unwrap();
+    let migrating = tokio::spawn({
+        let url = url.clone();
+        async move { apply(&url, WAIT).await }
+    });
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted \
+             AND relation = 'walle.log_starts'::regclass AND mode = 'AccessExclusiveLock')",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        if waits {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the migration never waited");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ends: i64 =
+        sqlx::query_scalar("SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::int8")
+            .fetch_one(&mut *trim)
+            .await
+            .unwrap();
+    trim.commit().await.unwrap();
+    assert!(migrating.await.unwrap().unwrap().is_current());
+    let (to, stamp): (Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT trimmed_to, trimmed_unrecorded_us FROM walle.log_starts")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(to, Some(5));
+    assert!(stamp.is_some_and(|at| at >= ends), "{stamp:?} < {ends}");
+}
+
 /// 0017 on a database without a log records nothing and installs no trigger; the first
 /// `PgLog::connect` writes the empty shared range and the trigger.
 #[tokio::test]
@@ -616,4 +768,43 @@ async fn migration_0015_on_empty_log() {
             .unwrap();
     assert_eq!(starts, vec![(0, 0), (1, 0), (2, 0)]);
     drop(log);
+}
+
+/// 0021 reserves `~` for replay groups: a system DB whose consumer groups contain it is refused,
+/// naming them, and nothing of the migration is applied.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn migration_refuses_tilde_groups() {
+    let pg = PgContainer::start().await;
+    let url = fresh_db(&pg).await;
+    migrate_to(&url, 20).await;
+    exec(
+        &url,
+        "INSERT INTO walle.consumer_offsets (grp, partition, next_offset, epoch, member) \
+         VALUES ('a~b', 0, 0, 1, 'm'), ('a~b', 1, 0, 1, 'm'), ('plain', 0, 0, 1, 'm'), \
+                ('~', 0, 0, 1, 'm')",
+    )
+    .await;
+    let error = apply(&url, WAIT).await.unwrap_err().to_string();
+    assert!(
+        error.contains("\"a~b\", \"~\"") && error.contains("reserved for replays"),
+        "{error}"
+    );
+    assert!(!error.contains("plain"), "{error}");
+    let mut conn = PgConnection::connect(&url).await.expect("connect");
+    assert_eq!(applied_versions(&mut conn).await.last(), Some(&20));
+    let created: bool = sqlx::query_scalar(
+        "SELECT to_regclass('walle.replays') IS NOT NULL \
+             OR to_regclass('walle.replay_ids') IS NOT NULL",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .expect("query");
+    assert!(!created);
+    exec(
+        &url,
+        "DELETE FROM walle.consumer_offsets WHERE grp LIKE '%~%'",
+    )
+    .await;
+    assert!(apply(&url, WAIT).await.expect("apply").is_current());
 }

@@ -8,6 +8,24 @@ const CANNOT_UNDO = /cannot be undone/u;
 const TYPE_TO_CONFIRM = /type orders to confirm/iu;
 
 describe("ConfirmDialog", () => {
+  it("can name what its other button does", async () => {
+    const user = userEvent.setup();
+    const onOpenChange = vi.fn();
+    render(
+      <ConfirmDialog
+        confirmLabel="Cancel replay"
+        dismissLabel="Keep running"
+        onConfirm={noop}
+        onOpenChange={onOpenChange}
+        open
+        title="Cancel rp-1?"
+      />
+    );
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Keep running" }));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
   it("typed confirmation enables the confirm button only on exact text", async () => {
     const user = userEvent.setup();
     const onConfirm = vi.fn();

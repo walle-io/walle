@@ -1,26 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { X } from "lucide-react";
-import type { ChangeEvent, FormEvent, KeyboardEvent } from "react";
+import type { ChangeEvent, FormEvent } from "react";
 import { useCallback, useId, useMemo, useState } from "react";
 import { api, unwrap } from "../../api/client";
 import { pipelinesQuery, sourcesQuery } from "../../app/queries";
 import { Button } from "../../components/ui/button";
 import { Dialog } from "../../components/ui/dialog";
+import { problemText } from "../../components/ui/problem-text";
+import { TablePicker, tableProblem } from "../../components/ui/table-picker";
 import { useToast } from "../../components/ui/toast";
-import { problemText } from "./backfill-row";
 
 const FIELD =
   "border-line-strong bg-surface h-8 rounded-md border px-2 text-base";
-const TABLE_NAME = /^[^\s.]+\.[^\s.]+$/u;
-
-/** The reason `text` is not a table the start API takes, or `null` when it is `schema.table`. */
-function tableProblem(text: string, taken: readonly string[]): string | null {
-  if (!TABLE_NAME.test(text)) {
-    return `"${text}" needs a schema: write it as schema.table, e.g. public.${text.replaceAll(".", "") || "orders"}.`;
-  }
-  return taken.includes(text) ? `${text} is already in the list.` : null;
-}
-
 /** The key columns typed as `a, b`: trimmed, empty entries dropped. */
 function keyColumns(text: string): string[] {
   return text
@@ -115,19 +105,10 @@ export function StartBackfillDialog({
   const add = useCallback(() => {
     commitDraft();
   }, [commitDraft]);
-  const typeDraft = useCallback((event: ChangeEvent<HTMLInputElement>) => {
-    setDraft(event.target.value);
+  const typeDraft = useCallback((text: string) => {
+    setDraft(text);
     setTableError(null);
   }, []);
-  const draftKey = useCallback(
-    (event: KeyboardEvent) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        commitDraft();
-      }
-    },
-    [commitDraft]
-  );
   const remove = useCallback(
     (name: string) => setTables((prev) => prev.filter((t) => t !== name)),
     []
@@ -232,51 +213,16 @@ export function StartBackfillDialog({
           </select>
         </div>
 
-        <div className="flex flex-col gap-1">
-          <label className="text-muted text-sm" htmlFor={`${formId}-table`}>
-            Table
-          </label>
-          <div className="flex gap-2">
-            <input
-              aria-describedby={
-                tableError ? `${formId}-table-error` : undefined
-              }
-              aria-invalid={tableError ? true : undefined}
-              autoCapitalize="off"
-              autoComplete="off"
-              className={`${FIELD} min-w-0 flex-1 font-mono`}
-              id={`${formId}-table`}
-              list={`${formId}-tables`}
-              onChange={typeDraft}
-              onKeyDown={draftKey}
-              placeholder="public.orders"
-              spellCheck={false}
-              value={draft}
-            />
-            <Button onClick={add}>Add</Button>
-          </div>
-          <datalist id={`${formId}-tables`}>
-            {suggestions.map((name) => (
-              <option key={name} value={name} />
-            ))}
-          </datalist>
-          {tableError ? (
-            <p
-              className="text-failing text-sm"
-              id={`${formId}-table-error`}
-              role="alert"
-            >
-              {tableError}
-            </p>
-          ) : null}
-          {tables.length > 0 ? (
-            <ul className="flex flex-wrap gap-1.5 pt-1">
-              {tables.map((name) => (
-                <TableChip key={name} name={name} onRemove={remove} />
-              ))}
-            </ul>
-          ) : null}
-        </div>
+        <TablePicker
+          draft={draft}
+          error={tableError}
+          idBase={formId}
+          onAdd={add}
+          onDraft={typeDraft}
+          onRemove={remove}
+          suggestions={suggestions}
+          tables={tables}
+        />
 
         <div className="flex flex-col gap-1">
           <label className="text-muted text-sm" htmlFor={`${formId}-filter`}>
@@ -372,29 +318,6 @@ export function StartBackfillDialog({
         ) : null}
       </form>
     </Dialog>
-  );
-}
-
-function TableChip({
-  name,
-  onRemove,
-}: {
-  name: string;
-  onRemove: (name: string) => void;
-}) {
-  const remove = useCallback(() => onRemove(name), [onRemove, name]);
-  return (
-    <li className="bg-sunken border-line inline-flex items-center gap-1 rounded-sm border py-0.5 pr-0.5 pl-2 font-mono text-sm">
-      {name}
-      <button
-        aria-label={`Remove ${name}`}
-        className="hover:bg-hover inline-flex size-5 items-center justify-center rounded-sm"
-        onClick={remove}
-        type="button"
-      >
-        <X aria-hidden="true" className="size-3" />
-      </button>
-    </li>
   );
 }
 

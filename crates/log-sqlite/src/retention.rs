@@ -60,7 +60,8 @@ use walle_core::log::{LogError, Offset, SHARED_NAMESPACE};
 use walle_core::parking::OwnerFence;
 use walle_core::retention::{
     BatchSpan, Discard, DiscardKind, FORGET_GROUP_ACTION, FloorRaise, ForgetBy, GroupUsage,
-    LimitKind, LogRetention, LogUsage, PartitionUsage, Trimmed, UnconsumedBound,
+    LimitKind, LogRetention, LogUsage, PartitionUsage, ReplayHold, Trimmed, UnconsumedBound,
+    is_replay_group,
 };
 
 use crate::db::BUSY_TIMEOUT;
@@ -165,6 +166,85 @@ const PARTITION_USAGE: &str = "SELECT h.partition, n.namespace, s.start_offset, 
          ORDER BY start_offset LIMIT 1) \
      ORDER BY h.partition";
 
+/// What each replay group alone holds ([`ReplayHold`]), a row per consumer row of one: group,
+/// logical partition, namespace, entries, bytes. `?1` is `keep` and `?2` the time before which a
+/// batch is past it, in microseconds.
+///
+/// `seg` lists the two segments of each row's stream. In each, `first` is the batch the replay
+/// needs first: the one containing `max(cursor, log start)`, NULL when the segment ends before it.
+/// `need` is where the pipelines' groups reading the segment are, by the rule of a trim (none: the
+/// head, or 0 in the shared range, which a trim then keeps), and `past` the batch containing it,
+/// or the head. `runs` are the segments where the replay holds something before `past`. `search`
+/// finds where each ends: at `past`, or with a `keep` at the first batch before it that is
+/// younger, by a binary search over the offsets ([`ReplayHold`] says what it finds when append
+/// times are out of order). Every step probes the batch containing the middle and leaves at most
+/// half the offsets, so the statement reads some tens of batches per consumer row whatever the
+/// replay holds; the `CROSS JOIN` makes SQLite probe instead of scanning. Batches are gap-free, so
+/// offsets and `start_byte`s at the two ends count what is between.
+const REPLAY_HOLDS: &str = "\
+    WITH RECURSIVE seg AS ( \
+        SELECT r.grp, r.partition AS lp, r.namespace, r.next_offset AS cursor, k.shared, \
+               CASE WHEN k.shared THEN r.partition ELSE n.base + r.partition END AS p \
+        FROM consumer_offsets r \
+        JOIN log_namespaces n ON n.namespace = r.namespace \
+        CROSS JOIN (SELECT 1 AS shared UNION ALL SELECT 0) k \
+        WHERE r.grp LIKE '%~%' \
+    ), needs AS ( \
+        SELECT seg.*, max(seg.cursor, s.start_offset) AS at, \
+               h.next_offset AS head, h.next_byte AS head_byte, \
+               coalesce( \
+                   (SELECT min(max(c.next_offset, coalesce(f.floor_offset, 0))) \
+                    FROM consumer_offsets c \
+                    LEFT JOIN log_floors f ON f.grp = c.grp AND f.partition = c.partition \
+                    WHERE c.partition = seg.lp AND c.grp NOT LIKE '%~%' \
+                      AND (seg.shared OR c.namespace IS NULL OR c.namespace = seg.namespace)), \
+                   CASE WHEN seg.shared THEN 0 ELSE h.next_offset END) AS need \
+        FROM seg \
+        JOIN log_heads h ON h.partition = seg.p \
+        JOIN log_starts s ON s.partition = seg.p \
+    ), firsts AS ( \
+        SELECT needs.*, \
+               (SELECT CASE WHEN end_offset > needs.at THEN start_offset END FROM log_batches \
+                WHERE partition = needs.p AND start_offset <= needs.at \
+                ORDER BY start_offset DESC LIMIT 1) AS first \
+        FROM needs \
+    ), runs AS MATERIALIZED ( \
+        SELECT * FROM ( \
+            SELECT firsts.*, \
+                   coalesce((SELECT CASE WHEN end_offset > firsts.need THEN start_offset END \
+                             FROM log_batches \
+                             WHERE partition = firsts.p AND start_offset <= firsts.need \
+                             ORDER BY start_offset DESC LIMIT 1), firsts.head) AS past \
+            FROM firsts) \
+        WHERE need > first \
+    ), search (grp, lp, p, lo, hi) AS ( \
+        SELECT grp, lp, p, CASE WHEN ?1 > 0 THEN first ELSE past END, past FROM runs \
+        UNION ALL \
+        SELECT s.grp, s.lp, s.p, \
+               CASE WHEN mid.created_at > ?2 THEN s.lo ELSE mid.end_offset END, \
+               CASE WHEN mid.created_at > ?2 THEN mid.start_offset ELSE s.hi END \
+        FROM search s \
+        CROSS JOIN log_batches mid \
+        WHERE s.lo < s.hi AND mid.partition = s.p AND mid.start_offset = ( \
+            SELECT start_offset FROM log_batches \
+            WHERE partition = s.p AND start_offset <= (s.lo + s.hi) / 2 \
+            ORDER BY start_offset DESC LIMIT 1) \
+    ), held AS ( \
+        SELECT runs.grp, runs.lp, s.hi - runs.first AS entries, \
+               coalesce(e.start_byte, runs.head_byte) - b.start_byte AS bytes \
+        FROM runs \
+        JOIN search s ON s.grp = runs.grp AND s.lp = runs.lp AND s.p = runs.p AND s.lo = s.hi \
+        JOIN log_batches b ON b.partition = runs.p AND b.start_offset = runs.first \
+        LEFT JOIN log_batches e ON e.partition = runs.p AND e.start_offset = s.hi \
+    ) \
+    SELECT r.grp, r.partition, r.namespace, \
+           coalesce(sum(held.entries), 0), coalesce(sum(held.bytes), 0) \
+    FROM consumer_offsets r \
+    LEFT JOIN held ON held.grp = r.grp AND held.lp = r.partition \
+    WHERE r.grp LIKE '%~%' AND r.namespace IS NOT NULL \
+    GROUP BY r.grp, r.partition, r.namespace \
+    ORDER BY r.grp, r.partition";
+
 /// A `log_discards` row as [`discard_row`] decodes it.
 type DiscardRow = (
     i64,
@@ -220,6 +300,39 @@ struct NewDiscard<'a> {
     kind: DiscardKind,
     reason: LimitKind,
     namespace: Option<&'a str>,
+}
+
+/// Move physical partition `p`'s log start to `start` and record what the trim deleted
+/// (`walle_core::log::Deleted`), for replays of a time range: `newest` is its newest append time.
+///
+/// If the start before was not a `recorded` one, an older version had moved it, and what that
+/// deleted was appended by now, read while this holds the writer. That time never moves back, and
+/// is not below `newest`: where the clock was set back, those are what is known of the times it
+/// had before.
+async fn record_trim(
+    conn: &mut SqliteConnection,
+    p: i64,
+    start: i64,
+    newest: Option<i64>,
+    recorded: bool,
+) -> Result<(), LogError> {
+    sqlx::query(
+        "UPDATE log_starts \
+         SET start_offset = ?2, trimmed_to = ?2, \
+             trimmed_newest_us = coalesce(max(trimmed_newest_us, ?3), ?3, trimmed_newest_us), \
+             trimmed_unrecorded_us = CASE WHEN ?4 THEN trimmed_unrecorded_us \
+                 ELSE max(coalesce(trimmed_unrecorded_us, ?5), coalesce(?3, ?5), ?5) END \
+         WHERE partition = ?1",
+    )
+    .bind(p)
+    .bind(start)
+    .bind(newest)
+    .bind(recorded)
+    .bind(now_micros())
+    .execute(conn)
+    .await
+    .map_err(backend)?;
+    Ok(())
 }
 
 async fn insert_discard(
@@ -506,17 +619,24 @@ impl SqliteLog {
         let logical = i64::from(physical % per_namespace);
         let shared = physical < per_namespace;
         let mut tx = self.write().await?;
-        let row: Option<(i64, String)> = sqlx::query_as(
-            "SELECT s.start_offset, n.namespace FROM log_starts s \
+        // Whether the start is the recorded one, or without a record the one the partition was
+        // created at (0, or `E_i` for a namespace's). Another was left by an older version, which
+        // records nothing.
+        let row: Option<(i64, String, bool)> = sqlx::query_as(
+            "SELECT s.start_offset, n.namespace, \
+                    coalesce(s.start_offset = coalesce(s.trimmed_to, CASE WHEN ?3 THEN 0 ELSE \
+                        (SELECT end_offset FROM log_legacy WHERE partition = ?2) END), 0) \
+             FROM log_starts s \
              JOIN log_namespaces n ON n.base = ?1 - ?2 \
              WHERE s.partition = ?1",
         )
         .bind(p)
         .bind(logical)
+        .bind(shared)
         .fetch_optional(&mut *tx)
         .await
         .map_err(backend)?;
-        let Some((start, namespace)) = row else {
+        let Some((start, namespace, recorded)) = row else {
             return Err(LogError::Backend(
                 format!("partition {physical} has no log start").into(),
             ));
@@ -571,6 +691,11 @@ impl SqliteLog {
         .await
         .map_err(backend)?;
         let Some(hi) = hi else {
+            // Nothing may be deleted here for long, so an unrecorded start is recorded now. Once:
+            // then it is the recorded one.
+            if !recorded {
+                record_trim(&mut tx, p, start, None, recorded).await?;
+            }
             tx.commit().await.map_err(backend)?;
             return Ok(Trimmed1 {
                 namespace,
@@ -582,9 +707,9 @@ impl SqliteLog {
             });
         };
         // Delete them and move the log start past them.
-        let (batches, entries, bytes): (i64, i64, i64) = sqlx::query_as(
+        let (batches, entries, bytes, newest): (i64, i64, i64, Option<i64>) = sqlx::query_as(
             "SELECT count(*), coalesce(sum(end_offset - start_offset), 0), \
-                    coalesce(sum(length(payload)), 0) \
+                    coalesce(sum(length(payload)), 0), max(created_at) \
              FROM log_batches \
              WHERE partition = ?1 AND start_offset >= ?2 AND start_offset < ?3 \
                AND end_offset <= ?3",
@@ -606,12 +731,7 @@ impl SqliteLog {
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
-        sqlx::query("UPDATE log_starts SET start_offset = ?2 WHERE partition = ?1")
-            .bind(p)
-            .bind(hi)
-            .execute(&mut *tx)
-            .await
-            .map_err(backend)?;
+        record_trim(&mut tx, p, hi, newest, recorded).await?;
         // A trim the caller's bound made records what it gave up in this transaction, so no
         // crash can delete the entries without the record (decision N8).
         let mut discard = None;
@@ -681,6 +801,27 @@ impl LogRetention for SqliteLog {
                 .collect(),
             groups: groups.into_iter().map(group_usage).collect(),
         })
+    }
+
+    /// One statement, one snapshot.
+    async fn replay_holds(&self, keep: Duration) -> Result<Vec<ReplayHold>, LogError> {
+        let keep_micros = i64::try_from(keep.as_micros()).unwrap_or(i64::MAX);
+        let rows: Vec<(String, i64, String, i64, i64)> = sqlx::query_as(REPLAY_HOLDS)
+            .bind(keep_micros)
+            .bind(now_micros().saturating_sub(keep_micros))
+            .fetch_all(self.inner.db.reader())
+            .await
+            .map_err(backend)?;
+        Ok(rows
+            .into_iter()
+            .map(|(group, partition, namespace, entries, bytes)| ReplayHold {
+                group,
+                namespace,
+                partition: partition as u32,
+                entries: entries as u64,
+                bytes: bytes as u64,
+            })
+            .collect())
     }
 
     /// Short write transactions of at most [`CHUNK_BATCHES`] batches or [`CHUNK_BYTES`] payload
@@ -771,6 +912,10 @@ impl LogRetention for SqliteLog {
         group: &str,
         raises: &[FloorRaise],
     ) -> Result<Option<Vec<Discard>>, LogError> {
+        // A replay never skips.
+        if is_replay_group(group).is_some() {
+            return Ok(Some(Vec::new()));
+        }
         let partitions = raises
             .iter()
             .map(|r| self.inner.check(r.partition))
@@ -1492,5 +1637,65 @@ mod tests {
         eprintln!(
             "{seams} chunk boundaries, {during} appends during the trim, slowest {slowest:?}"
         );
+    }
+
+    /// The work of measuring what a replay holds grows with the logarithm of the log, not with
+    /// what the replay holds: 32 times the batches cost less than twice the steps.
+    #[tokio::test]
+    async fn replay_holds_read_few_batches() {
+        const HOUR: i64 = 3_600_000_000;
+        let mut steps = Vec::new();
+        for n in [500_i64, 16_000] {
+            let (_dir, log) = fresh(1).await;
+            let view = log.open(&SourceId::from("src")).await.unwrap();
+            let lease = ConsumerLease {
+                member: "m".into(),
+                epoch: 1,
+            };
+            // Physical partition 1, one batch of one byte a minute, the last one now.
+            for statement in [
+                "WITH RECURSIVE i (i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM i WHERE i + 1 < ?1) \
+                 INSERT INTO log_batches \
+                     (partition, start_offset, end_offset, start_byte, payload, created_at) \
+                 SELECT 1, i, i + 1, i, x'00', ?2 - (?1 - 1 - i) * 60000000 FROM i",
+                "UPDATE log_heads SET next_offset = ?1, next_byte = ?1 WHERE partition = 1 AND ?2",
+            ] {
+                sqlx::query(statement)
+                    .bind(n)
+                    .bind(now_micros())
+                    .execute(log.inner.db.writer())
+                    .await
+                    .unwrap();
+            }
+            for (group, at) in [("p", n), ("p~rp-1", 0)] {
+                let group = ConsumerGroup(group.into());
+                let at = Offset(at as u64);
+                view.join_at(&group, &lease, 0, at).await.unwrap();
+            }
+            let held = log.replay_holds(Duration::from_secs(3600)).await.unwrap();
+            let expected = (n - 60) as u64;
+            assert!(held[0].entries.abs_diff(expected) <= 1, "{held:?}");
+            assert_eq!(held[0].bytes, held[0].entries);
+
+            let count = Arc::new(AtomicU64::new(0));
+            let mut conn = log.inner.db.reader().acquire().await.unwrap();
+            let counted = Arc::clone(&count);
+            conn.lock_handle()
+                .await
+                .unwrap()
+                .set_progress_handler(1, move || {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    true
+                });
+            sqlx::query(REPLAY_HOLDS)
+                .bind(HOUR)
+                .bind(now_micros() - HOUR)
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+            conn.lock_handle().await.unwrap().remove_progress_handler();
+            steps.push(count.load(Ordering::Relaxed));
+        }
+        assert!(steps[0] > 0 && steps[1] < 2 * steps[0], "{steps:?}");
     }
 }

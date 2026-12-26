@@ -185,7 +185,7 @@ async fn cancel_running_ok_and_audited() {
     )
     .await;
     app.backfills
-        .start("bf-1", Some(10), one_range())
+        .start("bf-1", Some(10), one_range(), None)
         .await
         .unwrap();
     let reply = app
@@ -253,7 +253,7 @@ async fn list_filters_source_and_state() {
     .await;
     app.backfills.cancel("bf-2").await.unwrap();
     app.backfills
-        .start("bf-3", None, one_range())
+        .start("bf-3", None, one_range(), None)
         .await
         .unwrap();
 
@@ -422,7 +422,7 @@ async fn start_with_key_round_trips() {
     let mut plan = one_range();
     plan.key_source = walle_core::backfill::KeySource::Declared;
     plan.key_columns = vec!["tenant".into(), "seq".into()];
-    app.backfills.start(&id, None, plan).await.unwrap();
+    app.backfills.start(&id, None, plan, None).await.unwrap();
     let reply = app.get(OPERATOR, &format!("{START}/{id}")).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     assert_eq!(reply.body["key_source"], "declared");
@@ -488,7 +488,7 @@ async fn view_shows_gave_up_and_hides_keys_without_data_read() {
     );
 
     app.backfills
-        .start("bf-1", Some(10), one_range())
+        .start("bf-1", Some(10), one_range(), None)
         .await
         .unwrap();
     app.backfills
@@ -505,6 +505,7 @@ async fn view_shows_gave_up_and_hides_keys_without_data_read() {
                 gave_up: 2,
                 gave_up_keys: vec![vec![Some("7".into())], vec![Some("ada".into()), None]],
             },
+            None,
         )
         .await
         .unwrap();
@@ -576,7 +577,10 @@ async fn view_lists_ranges_and_throttle() {
             },
         ],
     };
-    app.backfills.start("bf-1", Some(2000), plan).await.unwrap();
+    app.backfills
+        .start("bf-1", Some(2000), plan, None)
+        .await
+        .unwrap();
     let chunk = |cursor: &str, rows, last, requeue: Vec<FollowUp>| ChunkDone {
         cursor: Some(vec![Some(cursor.into())]),
         rows,
@@ -592,7 +596,7 @@ async fn view_lists_ranges_and_throttle() {
         attempts: 1,
     };
     app.backfills
-        .chunk_done("bf-1", 0, chunk("999", 900, true, vec![follow("17")]))
+        .chunk_done("bf-1", 0, chunk("999", 900, true, vec![follow("17")]), None)
         .await
         .unwrap();
     app.backfills
@@ -600,6 +604,7 @@ async fn view_lists_ranges_and_throttle() {
             "bf-1",
             1,
             chunk("1500", 500, false, vec![follow("1200"), follow("1300")]),
+            None,
         )
         .await
         .unwrap();
@@ -660,6 +665,7 @@ async fn view_lists_ranges_and_throttle() {
                 max: 4,
                 updated_at: 0,
             },
+            None,
         )
         .await
         .unwrap();

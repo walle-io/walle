@@ -210,6 +210,79 @@ mod tests {
         assert!(apply(&db).await.unwrap().is_current());
     }
 
+    /// 0009 reserves `~` for replay groups: a database whose consumer groups contain it is
+    /// refused, naming them, and stays as it was.
+    #[tokio::test]
+    async fn migration_refuses_tilde_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&url_in(dir.path(), "walle.db"), true).await;
+        let older = apply_up_to(&db, 8).await.unwrap();
+        for (group, partition) in [("a~b", 0), ("a~b", 1), ("plain", 0), ("~", 0)] {
+            sqlx::query(
+                "INSERT INTO consumer_offsets (grp, partition, next_offset, epoch, member) \
+                 VALUES (?1, ?2, 0, 1, 'm')",
+            )
+            .bind(group)
+            .bind(partition)
+            .execute(db.writer())
+            .await
+            .unwrap();
+        }
+        let err = apply(&db).await.unwrap_err().to_string();
+        assert!(
+            err.contains("\"a~b\", \"~\"") && err.contains("reserved for replays"),
+            "{err}"
+        );
+        assert!(!err.contains("plain"), "{err}");
+        assert_eq!(status(&db).await.unwrap(), older);
+        assert!(!table_exists(&db, "replays").await);
+        // Renamed away, the same database migrates.
+        sqlx::query("DELETE FROM consumer_offsets WHERE grp LIKE '%~%'")
+            .execute(db.writer())
+            .await
+            .unwrap();
+        assert!(apply(&db).await.unwrap().is_current());
+        assert!(table_exists(&db, "replays").await);
+    }
+
+    /// 0009 cannot know what was trimmed before it, only that it was appended before it.
+    #[tokio::test]
+    async fn migration_0009_vouches_for_later_times_only() {
+        type Row = (i64, Option<i64>, Option<i64>, Option<i64>);
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&url_in(dir.path(), "walle.db"), true).await;
+        apply_up_to(&db, 8).await.unwrap();
+        for sql in [
+            "INSERT INTO log_legacy (partition, end_offset, end_byte) VALUES (0, 0, 0), (1, 0, 0)",
+            "INSERT INTO log_namespaces (namespace, slot, base, partitions, created_at) \
+             VALUES ('', 0, 0, 2, 0), ('src', 1, 2, 2, 0)",
+            "INSERT INTO log_starts (partition, start_offset) VALUES (0, 0), (1, 0), (2, 7), (3, 0)",
+        ] {
+            sqlx::query(sql).execute(db.writer()).await.unwrap();
+        }
+        let before = crate::log::now_micros();
+        assert!(apply(&db).await.unwrap().is_current());
+        let after = crate::log::now_micros();
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT partition, trimmed_to, trimmed_newest_us, trimmed_unrecorded_us \
+             FROM log_starts ORDER BY 1",
+        )
+        .fetch_all(db.reader())
+        .await
+        .unwrap();
+        let stamp = rows[2].3.expect("the trimmed partition is stamped");
+        // SQLite's clock has milliseconds, and the stamp is rounded up.
+        assert!(
+            (before..=after + 1000).contains(&stamp),
+            "{before} {stamp} {after}"
+        );
+        let none = |partition| (partition, None, None, None);
+        assert_eq!(
+            rows,
+            [none(0), none(1), (2, Some(7), None, Some(stamp)), none(3)]
+        );
+    }
+
     #[tokio::test]
     async fn apply_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();

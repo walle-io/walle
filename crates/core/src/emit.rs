@@ -409,6 +409,7 @@ mod tests {
     use super::*;
     use crate::log::{
         ConsumerGroup, ConsumerLease, Floor, LogEntry, LogId, LogIdentity, Offset, OffsetRange,
+        OldestRetained,
     };
     use crate::{Op, Origin, Position, Row, Value};
 
@@ -605,6 +606,43 @@ mod tests {
             unimplemented!()
         }
 
+        async fn join_at(
+            &self,
+            _: &ConsumerGroup,
+            _: &ConsumerLease,
+            _: u32,
+            _: Offset,
+        ) -> Result<Offset, LogError> {
+            unimplemented!()
+        }
+
+        async fn claim_existing(
+            &self,
+            _: &ConsumerGroup,
+            _: &ConsumerLease,
+            _: u32,
+        ) -> Result<Option<Offset>, LogError> {
+            unimplemented!()
+        }
+
+        async fn commit_existing(
+            &self,
+            _: &ConsumerGroup,
+            _: &ConsumerLease,
+            _: u32,
+            _: Offset,
+        ) -> Result<(), LogError> {
+            unimplemented!()
+        }
+
+        async fn first_offset_at(&self, _: u32, _: i64) -> Result<Offset, LogError> {
+            unimplemented!()
+        }
+
+        async fn oldest(&self, _: u32) -> Result<OldestRetained, LogError> {
+            unimplemented!()
+        }
+
         async fn floor(&self, _: &ConsumerGroup, _: u32) -> Result<Option<Floor>, LogError> {
             unimplemented!()
         }
@@ -619,6 +657,7 @@ mod tests {
 
     fn change(lsn: u64, key: i64) -> Change {
         Change {
+            replay: None,
             output_index: 0,
             enriched: None,
             source_id: SourceId::from("src"),

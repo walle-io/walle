@@ -215,7 +215,8 @@ impl Sink for RedisSink {
 
     /// Like `deliver`, but every entry carries `walle-pipeline`, `walle-partition`,
     /// `walle-epoch` and its `offset`, and the fence is checked before each pipeline: once it is
-    /// invalid, nothing more is sent and the rest is `Retryable`.
+    /// invalid, nothing more is sent and the rest is `Retryable`. A replayed change carries the
+    /// replay headers in place of `walle-epoch`.
     async fn deliver_fenced(&self, batch: &[Change], delivery: Delivery<'_>) -> BatchOutcome {
         self.deliver_inner(batch, Some(delivery)).await
     }
@@ -473,6 +474,10 @@ impl SinkFactory for RedisSinkFactory {
 
     fn config_schema(&self, generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         generator.subschema_for::<RedisConfig>()
+    }
+
+    fn address_fields(&self) -> &'static [&'static str] {
+        &["stream"]
     }
 
     fn route_fields(&self) -> &'static [RouteField] {

@@ -132,8 +132,20 @@ below): after 60 s plus twice `lease_ttl`, or 180 s with `takeover_terminate: fa
 
 Backfills run in the process that leads the source, because they compare their snapshots with
 the stream in memory. A new leader resumes them from their stored progress, as after a restart.
-The `backfiller` role is a name only for now: it adds nothing to a process on its own. A stale
-leader's late failure report is rejected in SQL, so it cannot end the new leader's backfill.
+The `backfiller` role is a name only for now: it adds nothing to a process on its own. What a
+stale leader still writes about a backfill after a takeover (progress, a failure, a retry reason) is
+rejected in SQL by its epoch, so it can neither move the new leader's progress back nor end its
+backfill. During a rolling upgrade, a process still on an older version is not fenced for these
+writes. It does check its epoch before it records a failure, but it can miss a takeover that commits
+at that moment.
+
+## Replays run on one member
+
+Each [replay](/walle/operations/replay/) has a lease of its own, and the member with the `worker` role
+that holds it runs the whole replay, up to `log.replay.parallelism` partitions at once. If the member
+dies, another one takes the lease and goes on at the last committed position. How many replays of a
+pipeline run at once (`log.replay.max_running`) counts over all members. A replay goes only to a
+member whose config has its target; if none has it for 5 minutes, the replay fails.
 
 ## Fatal errors halt, they do not cascade
 

@@ -1374,6 +1374,7 @@ mod tests {
     /// public.users(id key, status, email, age, tags) at version 1.
     fn users(op: Op, after: Option<Row>) -> Change {
         Change {
+            replay: None,
             output_index: 0,
             enriched: None,
             source_id: SourceId::from("src"),

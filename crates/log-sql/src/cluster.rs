@@ -28,6 +28,7 @@ use walle_core::cluster::{
 };
 
 use crate::postgres::migrate;
+use crate::replays::CLEAR_ENDED_LEASES;
 
 /// `LISTEN`/`NOTIFY` channel; the payload is the lease name or member scope (informational).
 pub const CLUSTER_CHANNEL: &str = "walle_cluster";
@@ -190,15 +191,18 @@ impl LeaseStore for PgLeases {
         ttl: Duration,
     ) -> Result<Option<Grant>, LeaseError> {
         // The floor is one scalar per fencing domain; the other parameters stay empty.
-        let (writers, group, partition): (Vec<String>, Option<String>, Option<i32>) =
-            match name.fencing_floor() {
-                FencingFloor::Writers(writers) => (writers, None, None),
-                FencingFloor::Consumer { group, partition } => (
-                    Vec::new(),
-                    Some(group),
-                    Some(i32::try_from(partition).map_err(backend)?),
-                ),
-            };
+        let (mut writers, mut group, mut partition, mut replay) = (Vec::new(), None, None, None);
+        match name.fencing_floor() {
+            FencingFloor::Writers(names) => writers = names,
+            FencingFloor::Consumer {
+                group: grp,
+                partition: p,
+            } => {
+                group = Some(grp);
+                partition = Some(i32::try_from(p).map_err(backend)?);
+            }
+            FencingFloor::Replay { id } => replay = Some(id),
+        }
         let epoch: Option<i64> = sqlx::query_scalar(
             "INSERT INTO walle.leases AS l (name, holder, epoch, acquired_at, expires_at) \
              SELECT $1, $2::uuid, \
@@ -207,7 +211,11 @@ impl LeaseStore for PgLeases {
                         coalesce((SELECT max(epoch) FROM walle.writer_epochs \
                                   WHERE writer = ANY($4)), 0) + 1, \
                         coalesce((SELECT epoch FROM walle.consumer_offsets \
-                                  WHERE grp = $5 AND partition = $6), 0) + 1), \
+                                  WHERE grp = $5 AND partition = $6), 0) + 1, \
+                        coalesce((SELECT greatest(r.epoch, \
+                                      (SELECT max(c.epoch) FROM walle.consumer_offsets AS c \
+                                       WHERE c.grp = r.pipeline || '~' || r.id)) \
+                                  FROM walle.replays AS r WHERE r.id = $7), 0) + 1), \
                     clock_timestamp(), \
                     clock_timestamp() + $3 * interval '1 microsecond' \
              ON CONFLICT (name) DO UPDATE SET \
@@ -224,6 +232,7 @@ impl LeaseStore for PgLeases {
         .bind(&writers)
         .bind(group)
         .bind(partition)
+        .bind(replay)
         .fetch_optional(&self.pool)
         .await
         .map_err(backend)?;
@@ -377,6 +386,13 @@ impl LeaseStore for PgLeases {
         .execute(&self.pool)
         .await
         .map_err(backend)?;
+        if matches!(name, LeaseName::Replay { .. }) {
+            // The janitor does the same, for a holder that died.
+            sqlx::query(CLEAR_ENDED_LEASES)
+                .execute(&self.pool)
+                .await
+                .map_err(backend)?;
+        }
         Ok(())
     }
 

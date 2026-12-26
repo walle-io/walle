@@ -980,6 +980,7 @@ mod tests {
 
     fn change(table: &str, key: i64, xid: Option<u64>, op: Op) -> Change {
         Change {
+            replay: None,
             output_index: 0,
             enriched: None,
             source_id: SourceId::from("src"),

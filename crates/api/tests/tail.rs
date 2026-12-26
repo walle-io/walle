@@ -82,6 +82,7 @@ fn pipeline(id: &str, source: &str, transform: Transform) -> PipelineEntry {
             selected_tables: None,
         },
         exhausted_skip: false,
+        replay_targets: Default::default(),
         limits: walle_core::retention::BacklogLimits::default(),
         transform: Arc::new(transform),
     }
@@ -245,6 +246,7 @@ fn change(lsn: u64, table: &str, op: Op, id: i64, status: &str) -> Change {
         row.push(Value::Text(format!("secret-{id}")));
     }
     Change {
+        replay: None,
         output_index: 0,
         enriched: None,
         source_id: SourceId::from("main"),

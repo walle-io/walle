@@ -255,6 +255,7 @@ fn schema() -> ReplicatedTableSchema {
 
 fn stream_change(key: i64, xid: u32) -> Change {
     Change {
+        replay: None,
         output_index: 0,
         enriched: None,
         source_id: SourceId::from(SOURCE),
@@ -690,6 +691,16 @@ impl Emits {
     }
 }
 
+/// A fenced store write other than `fail`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Write {
+    Start,
+    ChunkDone,
+    RecordKey,
+    NoteError,
+    Throttle,
+}
+
 /// `MemoryBackfills` that records every `chunk_done` call.
 #[derive(Default)]
 struct Recording {
@@ -704,13 +715,50 @@ struct Recording {
     /// Record a newer epoch for the fenced writer right before a fenced `fail` runs, and then
     /// mark this lease (the emitter's) lost: the stale reader is stopping.
     newer_leader_before_fail: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    /// The same (a newer epoch, the lease lost) right before the next write of this kind runs.
+    takeover_at: Mutex<Option<(Write, Arc<std::sync::atomic::AtomicBool>)>>,
+    /// The fence of every write other than `fail`, in order.
+    write_fences: Mutex<Vec<(Write, Option<WriterLease>)>>,
     /// Refuse (with a backend error) the next `chunk_done` that gives up a key.
     fail_next_gave_up: std::sync::atomic::AtomicBool,
+    /// `record_throttle` waits for ever (its row is locked).
+    hold_throttle: std::sync::atomic::AtomicBool,
     /// Every `record_throttle`, in order.
     throttles: Mutex<Vec<ThrottleView>>,
 }
 
 impl Recording {
+    /// Records the fence of `write`; at a planned takeover ([`Recording::takeover_at`]) a newer
+    /// leader fences the writer now, after the guard check of the write passed. The lease (the
+    /// emitter's) is marked lost with it, as the stale reader is stopping.
+    async fn before(&self, write: Write, fence: Option<&WriterLease>) {
+        self.write_fences
+            .lock()
+            .unwrap()
+            .push((write, fence.cloned()));
+        let lost = {
+            let mut at = self.takeover_at.lock().unwrap();
+            at.take_if(|(planned, _)| *planned == write)
+                .map(|(_, lost)| lost)
+        };
+        if let (Some(fence), Some(lost)) = (fence, lost) {
+            self.inner
+                .record_epoch(&fence.writer, fence.epoch + 1)
+                .await;
+            lost.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// The fences of every `write`, in order.
+    fn fences_of(&self, write: Write) -> Vec<Option<WriterLease>> {
+        let fences = self.write_fences.lock().unwrap();
+        fences
+            .iter()
+            .filter(|(w, _)| *w == write)
+            .map(|(_, fence)| fence.clone())
+            .collect()
+    }
+
     fn done(&self) -> Vec<ChunkDone> {
         self.done.lock().unwrap().clone()
     }
@@ -762,8 +810,10 @@ impl BackfillStore for Recording {
         id: &str,
         estimated_rows: Option<u64>,
         plan: StartPlan,
+        fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError> {
-        self.inner.start(id, estimated_rows, plan).await
+        self.before(Write::Start, fence).await;
+        self.inner.start(id, estimated_rows, plan, fence).await
     }
 
     async fn chunk_done(
@@ -771,6 +821,7 @@ impl BackfillStore for Recording {
         id: &str,
         range: u32,
         done: ChunkDone,
+        fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError> {
         self.done.lock().unwrap().push(done.clone());
         self.done_ranges.lock().unwrap().push(range);
@@ -781,7 +832,8 @@ impl BackfillStore for Recording {
         {
             return Err(BackfillError::Backend("injected".into()));
         }
-        self.inner.chunk_done(id, range, done).await
+        self.before(Write::ChunkDone, fence).await;
+        self.inner.chunk_done(id, range, done, fence).await
     }
 
     async fn record_key(
@@ -789,12 +841,22 @@ impl BackfillStore for Recording {
         id: &str,
         key_source: walle_core::backfill::KeySource,
         key_columns: Vec<String>,
+        fence: Option<&WriterLease>,
     ) -> Result<Backfill, BackfillError> {
-        self.inner.record_key(id, key_source, key_columns).await
+        self.before(Write::RecordKey, fence).await;
+        self.inner
+            .record_key(id, key_source, key_columns, fence)
+            .await
     }
-    async fn note_error(&self, id: &str, error: &str) -> Result<Backfill, BackfillError> {
+    async fn note_error(
+        &self,
+        id: &str,
+        error: &str,
+        fence: Option<&WriterLease>,
+    ) -> Result<Backfill, BackfillError> {
         self.noted.lock().unwrap().push(error.to_owned());
-        self.inner.note_error(id, error).await
+        self.before(Write::NoteError, fence).await;
+        self.inner.note_error(id, error, fence).await
     }
 
     async fn fail(
@@ -825,9 +887,14 @@ impl BackfillStore for Recording {
         &self,
         source: &SourceId,
         view: &ThrottleView,
+        fence: Option<&WriterLease>,
     ) -> Result<(), BackfillError> {
         self.throttles.lock().unwrap().push(view.clone());
-        self.inner.record_throttle(source, view).await
+        self.before(Write::Throttle, fence).await;
+        if self.hold_throttle.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.inner.record_throttle(source, view, fence).await
     }
 
     async fn throttle(&self, source: &SourceId) -> Result<Option<ThrottleView>, BackfillError> {
@@ -1535,6 +1602,7 @@ async fn migrated_backfill_records_its_key_at_the_next_chunk() {
                     hi: None,
                 }],
             },
+            None,
         )
         .await
         .unwrap();
@@ -1555,6 +1623,43 @@ async fn migrated_backfill_records_its_key_at_the_next_chunk() {
             .iter()
             .all(|k| k.1 == Some(KeySource::PrimaryKey))
     );
+    h.stop().await;
+}
+
+/// A newer leader fenced the writer right before a chunk recorded the key of a migrated backfill:
+/// nothing of the chunk is recorded.
+#[tokio::test(start_paused = true)]
+async fn a_fenced_key_is_not_recorded() {
+    let h = start(config(), 12, |w| w.seeded = false, |_| {}, None).await;
+    h.store
+        .inner
+        .start(
+            &h.id,
+            None,
+            StartPlan {
+                key_source: KeySource::PrimaryKey,
+                key_columns: Vec::new(),
+                ranges: vec![RangeSpec {
+                    no: 0,
+                    lo: None,
+                    hi: None,
+                }],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    *h.store.takeover_at.lock().unwrap() = Some((Write::RecordKey, Arc::clone(&h.emits.lost)));
+    h.seeded.replace(&[]);
+    until("the fenced record_key", || {
+        !h.store.fences_of(Write::RecordKey).is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(h.store.fences_of(Write::RecordKey), [Some(stale_lease())]);
+    let b = h.backfill().await;
+    assert_eq!((b.state, b.key_columns), (BackfillState::Running, None));
+    assert!(h.store.done().is_empty());
     h.stop().await;
 }
 
@@ -1869,6 +1974,171 @@ async fn fenced_fail_after_a_takeover_leaves_the_backfill_unchanged() {
         (b.state, b.error.as_deref()),
         (BackfillState::Running, None),
         "{b:?}"
+    );
+    h.stop().await;
+}
+
+/// A chunk's guard check passed, then a newer leader fenced the writer before `chunk_done`: the
+/// store refuses it, and the range ends with no cursor, failure or retry reason recorded.
+#[tokio::test(start_paused = true)]
+async fn fenced_chunk_done_after_a_takeover_ends_the_range() {
+    let h = start(config(), 10, |_| {}, |_| {}, None).await;
+    *h.store.takeover_at.lock().unwrap() = Some((Write::ChunkDone, Arc::clone(&h.emits.lost)));
+    until("the fenced chunk_done", || !h.store.done().is_empty()).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(h.store.done().len(), 1, "nothing recorded after the fence");
+    assert_eq!(h.store.fences_of(Write::ChunkDone), [Some(stale_lease())]);
+    assert!(h.store.noted.lock().unwrap().is_empty());
+    assert!(h.store.fences.lock().unwrap().is_empty(), "no failure");
+    let b = h.backfill().await;
+    assert_eq!(
+        (b.state, b.error.as_deref(), b.rows, b.chunks),
+        (BackfillState::Running, None, 0, 0),
+        "{b:?}"
+    );
+    assert_eq!(b.ranges[0].cursor, None);
+    h.stop().await;
+}
+
+/// One range's `chunk_done` refused as fenced ends every range of the table.
+#[tokio::test(start_paused = true)]
+async fn a_fenced_chunk_done_ends_every_range() {
+    let mut held = None;
+    let h = start(
+        BackfillConfig {
+            parallelism: 2,
+            ..config()
+        },
+        20,
+        |w| {
+            w.plan = vec![
+                RangeSpec {
+                    no: 0,
+                    lo: None,
+                    hi: Some("11".into()),
+                },
+                RangeSpec {
+                    no: 1,
+                    lo: Some("11".into()),
+                    hi: None,
+                },
+            ];
+        },
+        |e| held = Some(e.hold(1)),
+        None,
+    )
+    .await;
+    *h.store.takeover_at.lock().unwrap() = Some((Write::ChunkDone, Arc::clone(&h.emits.lost)));
+    until("range 1's fenced chunk_done", || !h.store.done().is_empty()).await;
+    held.take().unwrap().send(()).unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(h.store.done_of(1).len(), 1);
+    assert!(h.store.done_of(0).is_empty(), "{:?}", h.store.done());
+    let b = h.backfill().await;
+    assert_eq!(
+        (b.state, b.error.as_deref()),
+        (BackfillState::Running, None)
+    );
+    assert!(b.ranges.iter().all(|r| r.cursor.is_none()), "{b:?}");
+    h.stop().await;
+}
+
+/// A newer leader fenced the writer right before `start`: no plan is recorded.
+#[tokio::test(start_paused = true)]
+async fn a_fenced_start_records_no_plan() {
+    let h = start(config(), 10, |_| {}, |_| {}, None).await;
+    *h.store.takeover_at.lock().unwrap() = Some((Write::Start, Arc::clone(&h.emits.lost)));
+    until("the fenced start", || {
+        !h.store.fences_of(Write::Start).is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(h.store.fences_of(Write::Start)[0], Some(stale_lease()));
+    let b = h.backfill().await;
+    assert_eq!((b.state, b.ranges.len()), (BackfillState::Pending, 0));
+    assert!(h.store.done().is_empty());
+    h.stop().await;
+}
+
+/// A newer leader fenced the writer right before a retry reason was recorded: it is not.
+#[tokio::test(start_paused = true)]
+async fn a_fenced_retry_reason_is_not_recorded() {
+    let h = start(
+        config(),
+        10,
+        |w| w.probe = Err("schema_mismatch"),
+        |_| {},
+        None,
+    )
+    .await;
+    *h.store.takeover_at.lock().unwrap() = Some((Write::NoteError, Arc::clone(&h.emits.lost)));
+    until("the fenced note_error", || {
+        !h.store.fences_of(Write::NoteError).is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        h.store.fences_of(Write::NoteError),
+        [Some(stale_lease())],
+        "the lease is seen to be gone from then on"
+    );
+    let b = h.backfill().await;
+    assert_eq!((b.state, b.error), (BackfillState::Pending, None));
+    h.stop().await;
+}
+
+/// The first throttle record, written before the scheduler's loop, waits for a lock: a stop does
+/// not wait for it.
+#[tokio::test(start_paused = true)]
+async fn a_stop_does_not_wait_for_the_first_throttle_record() {
+    let h = start_with(
+        config(),
+        10,
+        |_| {},
+        |_| {},
+        None,
+        |s| {
+            s.hold_throttle
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        },
+    )
+    .await;
+    until("the first record", || {
+        !h.store.fences_of(Write::Throttle).is_empty()
+    })
+    .await;
+    assert!(h.store.fences_of(Write::Start).is_empty(), "still waiting");
+    tokio::time::timeout(Duration::from_secs(60), h.stop())
+        .await
+        .expect("the manager stops");
+}
+
+/// The fence of the harness's emitter.
+fn stale_lease() -> WriterLease {
+    WriterLease {
+        writer: "backfill:src".into(),
+        epoch: 7,
+    }
+}
+
+/// Single mode (no lease): progress is recorded unfenced.
+#[tokio::test(start_paused = true)]
+async fn single_mode_progress_is_unfenced() {
+    let h = start(
+        config(),
+        10,
+        |_| {},
+        |e| e.single.store(true, std::sync::atomic::Ordering::SeqCst),
+        None,
+    )
+    .await;
+    h.until_state(BackfillState::Completed).await;
+    let fences = h.store.write_fences.lock().unwrap().clone();
+    assert!(fences.iter().any(|(w, _)| *w == Write::Start));
+    assert!(fences.iter().any(|(w, _)| *w == Write::ChunkDone));
+    assert!(
+        fences.iter().all(|(_, fence)| fence.is_none()),
+        "{fences:?}"
     );
     h.stop().await;
 }
@@ -2204,6 +2474,7 @@ mod followups {
                         hi: None,
                     }],
                 },
+                None,
             )
             .await
             .unwrap();
@@ -2221,6 +2492,7 @@ mod followups {
                     gave_up: 0,
                     gave_up_keys: Vec::new(),
                 },
+                None,
             )
             .await
             .unwrap();
@@ -2296,6 +2568,7 @@ async fn ranges_are_planned_with_the_backfill_parallelism_else_the_config() {
                 key_columns: vec!["id".into()],
                 ranges: vec![range(0, None, Some(6)), range(1, Some(6), None)],
             },
+            None,
         )
         .await
         .unwrap();
@@ -2389,6 +2662,7 @@ async fn resume_reads_only_unsettled_ranges_from_their_cursors() {
                     range(2, Some(9), None),
                 ],
             },
+            None,
         )
         .await
         .unwrap();
@@ -2403,11 +2677,11 @@ async fn resume_reads_only_unsettled_ranges_from_their_cursors() {
         gave_up_keys: Vec::new(),
     };
     h.store
-        .chunk_done(&h.id, 0, done(4, 4, true))
+        .chunk_done(&h.id, 0, done(4, 4, true), None)
         .await
         .unwrap();
     h.store
-        .chunk_done(&h.id, 2, done(10, 2, false))
+        .chunk_done(&h.id, 2, done(10, 2, false), None)
         .await
         .unwrap();
     h.seeded.replace(&[]);
@@ -3385,6 +3659,7 @@ mod throttle {
                     reasons: vec!["slot_lag"],
                 }
                 .view(0, 4),
+                None,
             )
             .await
             .unwrap();

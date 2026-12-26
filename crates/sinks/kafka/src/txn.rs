@@ -1,14 +1,16 @@
 //! The exactly_once sink: one transactional producer per walle partition. Every transaction also
 //! commits the partition's next walle offset (*K*) and transaction sequence (*S*) with
 //! `send_offsets_to_transaction`, as consumer group `{group_prefix}{pipeline}-{partition}` on
-//! partition 0 of the (empty) offsets topic, with metadata `walle:3:<S>:<epoch>:<log id>` (the writer's
-//! lease epoch and the walle log's identity, hyphenated lowercase). `walle:2:<S>:<epoch>` (written
-//! before identities were recorded, and by a commit without one) and `walle:1:<S>` (before epochs
-//! were recorded) still read, as a commit with no identity. Kafka records
-//! that offset atomically with the transaction's records, so a `read_committed` consumer sees a
-//! batch exactly when its commit is recorded.
+//! partition 0 of the (empty) offsets topic, with metadata `walle:3:<S>:<epoch>:<log id>` (the
+//! writer's lease epoch and the walle log's identity, hyphenated lowercase). `walle:2:<S>:<epoch>`
+//! (written before identities were recorded, and by a commit without one) and `walle:1:<S>` (before
+//! epochs were recorded) still read, as a commit with no identity. Kafka records that offset
+//! atomically with the transaction's records, so a `read_committed` consumer sees a batch exactly
+//! when its commit is recorded.
 //!
-//! Every blocking librdkafka call runs on a blocking thread.
+//! Every blocking librdkafka call runs on a blocking thread. A live write that is dropped half way
+//! leaves its transaction open, as a crash does: the partition's next session fences it, or the
+//! broker times it out. A replay's is aborted (see `AbortOnDrop`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -545,8 +547,8 @@ pub struct KafkaSession {
     template: Arc<TopicTemplate>,
     queue_full_timeout: Duration,
     timeout: Duration,
-    /// Set after `Fenced` or `Unknown`: the producer's transaction state is not to be trusted, so
-    /// every later write returns `Unknown` without calling Kafka.
+    /// Set after `Fenced`, `Unknown` or a dropped write: the producer's transaction state is not
+    /// to be trusted, so every later write returns `Unknown` without calling Kafka.
     dead: bool,
 }
 
@@ -783,13 +785,14 @@ impl SinkSession for KafkaSession {
         self.write_with(batch, commit, None).await
     }
 
-    /// Like `write`, but the records carry `walle-pipeline`, `walle-partition`, `walle-epoch` and
-    /// their `offset` (the same shape as at_least_once), and the fence is checked before each
-    /// produce. A lost fence leaves the rest of the batch unproduced, so the transaction is
-    /// aborted and `Retry` is returned: nothing becomes visible. `Retry` wins over `Rejected`:
-    /// when the fence is invalid at the end of a failed batch, even a record that failed fatally
-    /// earlier is not reported, since a worker that lost its partition must not drop changes;
-    /// the new owner meets the record again and rejects it itself.
+    /// Like `write`, but the records carry `walle-pipeline`, `walle-partition`, `walle-epoch`
+    /// (a replayed change: the replay headers instead) and their `offset` (the same shape as
+    /// at_least_once), and the fence is checked before each produce. A lost fence leaves the rest
+    /// of the batch unproduced, so the transaction is aborted and `Retry` is returned: nothing
+    /// becomes visible. `Retry` wins over `Rejected`: when the fence is invalid at the end of a
+    /// failed batch, even a record that failed fatally earlier is not reported, since a worker that
+    /// lost its partition must not drop changes; the new owner meets the record again and rejects
+    /// it itself.
     async fn write_fenced(
         &mut self,
         batch: &[Change],
@@ -810,12 +813,108 @@ impl KafkaSession {
         if self.dead {
             return TxnOutcome::Unknown(SinkError::retryable("session closed"));
         }
+        let dropped = AbortOnDrop {
+            producer: is_replayed(batch).then(|| self.producer()),
+            id: &self.id,
+            timeout: self.timeout,
+            delivery,
+        };
+        // Until it has ended: a dropped write leaves the producer in a transaction, or being
+        // aborted, so nothing may be written behind it.
+        self.dead = true;
         let outcome = self.transaction(batch, commit, delivery).await;
-        if matches!(outcome, TxnOutcome::Fenced(_) | TxnOutcome::Unknown(_)) {
-            self.dead = true;
-        }
+        dropped.disarm();
+        self.dead = matches!(outcome, TxnOutcome::Fenced(_) | TxnOutcome::Unknown(_));
         outcome
     }
+}
+
+/// Whether `batch` is a replay's. An empty one has no record that could hold consumers back, so it
+/// does not matter whose it is.
+fn is_replayed(batch: &[Change]) -> bool {
+    batch.iter().any(|change| change.replay.is_some())
+}
+
+/// Aborts the open transaction of a replay's write whose future is dropped before it ended (the
+/// replay was cancelled), on a thread of its own. Nothing resumes a cancelled replay, so no newer
+/// session would fence the transaction: it would stay open until the broker times it out
+/// ([`Transactions::timeout_ms`]), and `read_committed` consumers would wait that long to read
+/// anything written after it, live deliveries included.
+///
+/// Never for a live write: its pipeline goes on, and the next session fences what it left.
+///
+/// It can neither lose nor repeat a change. The transaction holds the records and the partition's
+/// position, so an abort takes back both, and the dropped worker heard of no commit; the next
+/// session reads the position and starts there. A transaction that has committed, or that a newer
+/// session took over, cannot be aborted.
+///
+/// Without a valid delivery fence it does nothing: the partition's new owner aborts the
+/// transaction when it opens. A commit that is under way is not disturbed.
+struct AbortOnDrop<'a> {
+    /// `None` for a live write, and once the write has ended.
+    producer: Option<Arc<Producer>>,
+    /// The producer's `transactional.id`.
+    id: &'a str,
+    timeout: Duration,
+    delivery: Option<Delivery<'a>>,
+}
+
+impl AbortOnDrop<'_> {
+    fn disarm(mut self) {
+        self.producer = None;
+    }
+}
+
+impl Drop for AbortOnDrop<'_> {
+    fn drop(&mut self) {
+        let Some(producer) = self.producer.take() else {
+            return;
+        };
+        if self.delivery.is_some_and(|d| !d.fence.is_valid()) {
+            return;
+        }
+        let deadline = Instant::now() + self.timeout;
+        let id = self.id.to_owned();
+        let spawned = std::thread::Builder::new()
+            .name("walle-kafka-abort".into())
+            .spawn(move || {
+                while let Err(e) = producer.abort_transaction(left(deadline)) {
+                    // The dropped write's own call (a commit, say) may still be running.
+                    let again = matches!(
+                        e.rdkafka_error_code(),
+                        Some(RDKafkaErrorCode::PreviousInProgress | RDKafkaErrorCode::Conflict)
+                    ) || txn_error(&e) == TxnError::Retriable;
+                    if !again || Instant::now() >= deadline {
+                        if abort_unneeded(&e) {
+                            tracing::debug!(error = %e, "kafka: no abort of a dropped write");
+                        } else {
+                            tracing::warn!(
+                                transactional_id = id,
+                                error = %e,
+                                "kafka: the transaction of a dropped replay write could not be \
+                                 aborted; read_committed consumers of its topics wait until the \
+                                 broker times it out (transactions.timeout_ms)"
+                            );
+                        }
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(
+                transactional_id = self.id,
+                %error,
+                "kafka: cannot abort the transaction of a dropped replay write"
+            );
+        }
+    }
+}
+
+/// Whether an abort that failed with `e` leaves no transaction of this producer open: there was
+/// none (the write had not begun it, or its commit has ended), or a newer session fenced it.
+fn abort_unneeded(e: &KafkaError) -> bool {
+    e.rdkafka_error_code() == Some(RDKafkaErrorCode::State) || txn_error(e) == TxnError::Fenced
 }
 
 impl Drop for KafkaSession {

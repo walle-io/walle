@@ -157,6 +157,87 @@ pub struct Floor {
     pub reason: LimitKind,
 }
 
+/// Where the retained part of a stream begins (see [`LogStore::oldest`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OldestRetained {
+    /// The log start: the first retained offset, [`end`](LogStore::end) when nothing is retained.
+    pub start: Offset,
+    /// When the first retained batch (in offset order) was appended, in unix microseconds by the
+    /// log's clock. `None` when nothing is retained.
+    pub append_us: Option<i64>,
+    /// What is known of the batches before `start`.
+    pub deleted: Deleted,
+}
+
+/// What a stream's trims recorded of the batches they deleted. The default: nothing was deleted.
+///
+/// A trim records, in the transaction that deletes, the newest append time it ever deleted from
+/// the partition and the log start it left. A start that is not the recorded one was moved by a
+/// trim that records nothing (an older walle version), and so was a moved one with no record. The
+/// next trim that finds one records when it did, also if it deletes nothing, and so did the
+/// migration that added the record: what is gone was appended before that.
+///
+/// What this can miss: unrecorded deletions of batches appended while the log's clock was ahead,
+/// the clock then set back before their absence is recorded, and a `since` between that record's
+/// time and theirs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Deleted {
+    /// The newest append time, in unix microseconds, among the batches known to be deleted: the
+    /// maximum, as append times can be slightly out of offset order.
+    pub newest_us: Option<i64>,
+    /// Batches appended up to this time may have been deleted without being counted in
+    /// `newest_us`: `i64::MAX` when the last trim left no record, else when such a one was last
+    /// found. It never moves back. `None` when every deletion was recorded.
+    pub unrecorded_us: Option<i64>,
+}
+
+impl Deleted {
+    /// Of one physical partition, for a store. `origin` is the log start the partition was created
+    /// with and `start` its log start now; the rest is what its trims recorded.
+    pub fn of_partition(
+        origin: Offset,
+        start: Offset,
+        trimmed_to: Option<Offset>,
+        newest_us: Option<i64>,
+        unrecorded_us: Option<i64>,
+    ) -> Self {
+        let recorded = trimmed_to.unwrap_or(origin) == start;
+        Self {
+            newest_us,
+            unrecorded_us: if recorded {
+                unrecorded_us
+            } else {
+                Some(i64::MAX)
+            },
+        }
+    }
+
+    /// Of two segments of one stream.
+    #[must_use]
+    pub fn and(self, other: Self) -> Self {
+        Self {
+            newest_us: self.newest_us.max(other.newest_us),
+            unrecorded_us: self.unrecorded_us.max(other.unrecorded_us),
+        }
+    }
+}
+
+impl OldestRetained {
+    /// Whether a batch appended at or after `since_us` is known to be deleted.
+    pub fn deleted_since(&self, since_us: i64) -> bool {
+        self.deleted.newest_us.is_some_and(|at| at >= since_us)
+    }
+
+    /// Whether a batch appended at or after `since_us` may be deleted. Where deletions went
+    /// unrecorded at or after that time, the oldest retained batch decides: they came before it,
+    /// so it must not be newer than `since_us`.
+    pub fn may_miss_since(&self, since_us: i64) -> bool {
+        self.deleted_since(since_us)
+            || (self.deleted.unrecorded_us.is_some_and(|at| at >= since_us)
+                && self.append_us.is_none_or(|at| at > since_us))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogEntry {
     pub offset: Offset,
@@ -220,6 +301,10 @@ pub enum LogError {
         stored: String,
         requested: String,
     },
+    /// A `commit_existing` of a group that has no row in `partition`: it was forgotten, or (a
+    /// replay's group) the replay ended. Nothing was written.
+    #[error("consumer group {group} has no committed offset in partition {partition}")]
+    GroupMissing { group: String, partition: u32 },
     #[error(transparent)]
     Backend(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -380,6 +465,28 @@ pub trait LogStore: Send + Sync {
         partition: u32,
     ) -> Result<Offset, LogError>;
 
+    /// [`join`](Self::join), except that a group with no row starts at `at` instead of the log
+    /// start: `at` is committed for it (with `lease`) atomically with checking it against the
+    /// start, so retention cannot delete what the group holds from then on.
+    ///
+    /// walle itself does not call it. A replay takes the same hold for all its partitions at once
+    /// ([`ReplayStore::create`](crate::replay::ReplayStore::create)), and its runner takes over
+    /// only rows that exist ([`claim_existing`](Self::claim_existing)). It is how a test puts a
+    /// group at an offset, held as in production: committing there without a hold would race trims.
+    ///
+    /// Checked like `join`: unknown partition → `NoSuchPartition`, then on an existing row
+    /// `ConsumerFenced` and `NamespaceMismatch`; otherwise a group that has a row keeps it and
+    /// its offset is returned, whatever `at` is. Without a row, `at` below the log start →
+    /// `Truncated` (`offset: at`, and the start), `at` above `end(partition)` →
+    /// `OffsetOutOfRange`; nothing is written in either case.
+    async fn join_at(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        at: Offset,
+    ) -> Result<Offset, LogError>;
+
     /// [`join`](Self::join), and additionally record `lease.epoch` and `lease.member` for
     /// `(group, partition)` when the epoch is not lower than the stored one, also for a group that
     /// has committed (its committed offset is unchanged). A new owner of a partition claims it
@@ -397,6 +504,43 @@ pub trait LogStore: Send + Sync {
         lease: &ConsumerLease,
         partition: u32,
     ) -> Result<Offset, LogError>;
+
+    /// [`claim`](Self::claim) of a row that exists, with the same checks: records the lease and
+    /// returns the committed offset. `None`, writing nothing, when `group` has no row in
+    /// `partition` (where `claim` would start it at the log start).
+    async fn claim_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Option<Offset>, LogError>;
+
+    /// [`commit`](Self::commit) on a row that exists, with the same checks in the same order,
+    /// except that a `group` with no row in `partition` is `GroupMissing` (checked before the
+    /// end of the log) and stays without one. For a group whose rows another party deletes to end
+    /// it (a replay's): a late commit of its old owner cannot bring the group back.
+    async fn commit_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+    ) -> Result<(), LogError>;
+
+    /// The start of the first retained batch of `partition` (in offset order) appended at or
+    /// after `at_us` (unix microseconds, the log's clock); [`end`](Self::end) when there is none.
+    /// Batches can carry append times slightly out of offset order (concurrent appends), so a
+    /// batch after the returned offset may be older than `at_us`. Only what a reader of the
+    /// stream can reach from its start counts. Scans the partition's batches.
+    async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError>;
+
+    /// The log start of `partition`, the append time of the batch there and what is known of the
+    /// batches deleted before it, read together: no trim or append falls between them. A stream
+    /// that still reaches the shared range starts in it; one that does not leaves that range's
+    /// batches out, and those still there count as deleted. What was deleted covers both
+    /// segments. No default: a wrapper must delegate it, or a replay could not tell a trimmed
+    /// range from a complete one.
+    async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError>;
 
     /// The identity of this log, and whether `group`'s unidentified sink positions are its own.
     ///

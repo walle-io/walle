@@ -21,14 +21,14 @@ use walle_core::log::{
 use walle_core::retention::LimitKind;
 use walle_core::retention::{
     BacklogDiscard, BacklogLimits, BatchSpan, Discard, FloorRaise, ForgetBy, LogRetention,
-    LogUsage, Trimmed, UnconsumedBound,
+    LogUsage, ReplayHold, ReplayLimits, Trimmed, UnconsumedBound,
 };
 use walle_core::{Change, SourceId};
 use walle_log_sql::PgLog;
 use walle_telemetry::LogMetrics;
 use walle_telemetry::testing::MetricsCapture;
-use walle_testkit::MemoryInstances;
 use walle_testkit::pg::PgContainer;
+use walle_testkit::{MemoryInstances, MemoryLog, MemoryReplays};
 
 const PARTITIONS: u32 = 4;
 
@@ -65,6 +65,10 @@ impl Checked {
 
 #[async_trait]
 impl LogRetention for Checked {
+    async fn replay_holds(&self, keep: Duration) -> Result<Vec<ReplayHold>, LogError> {
+        self.count(self.inner.replay_holds(keep).await)
+    }
+
     async fn usage(&self) -> Result<LogUsage, LogError> {
         self.count(self.inner.usage().await)
     }
@@ -185,6 +189,10 @@ fn settings(configured: &[&str], registry: Arc<dyn InstanceRegistry>) -> Janitor
             .collect(),
         sources: vec!["main".into()],
         registry,
+        // No replays: these logs have none.
+        replays: Arc::new(MemoryReplays::new(Arc::new(MemoryLog::new(1)))),
+        replay_limits: ReplayLimits::default(),
+        replay_leases: false,
     }
 }
 

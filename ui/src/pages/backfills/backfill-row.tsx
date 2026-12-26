@@ -1,21 +1,22 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useCallback, useState } from "react";
-import { ApiProblem, api, unwrap } from "../../api/client";
+import { api, unwrap } from "../../api/client";
 import type { components } from "../../api/schema.gen";
 import { hasDataRead } from "../../auth/can";
 import { useMe } from "../../auth/me";
-import type { Status } from "../../components/ui/badge";
-import { Badge, StatusBadge } from "../../components/ui/badge";
+import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
-import { formatAgo, formatNumber } from "../../components/ui/format";
+import { formatNumber } from "../../components/ui/format";
+import { JobStateBadge } from "../../components/ui/job-state";
+import { problemText } from "../../components/ui/problem-text";
 import { RoleGate } from "../../components/ui/role-gate";
+import { Stamp } from "../../components/ui/stamp";
 import { Table, TBody, Td, THead, Th, Tr } from "../../components/ui/table";
 import { useToast } from "../../components/ui/toast";
 
 type BackfillView = components["schemas"]["BackfillView"];
-type BackfillState = components["schemas"]["BackfillState"];
 type KeySource = components["schemas"]["KeySource"];
 type RangeView = components["schemas"]["RangeView"];
 
@@ -34,30 +35,6 @@ function keyText(b: BackfillView): string | null {
     return `${KEY_SOURCE[b.key_source]}${columns}`;
   }
   return b.key?.length ? `declared (${b.key.join(", ")})` : null;
-}
-
-const STATE_STATUS: Record<BackfillState, Status> = {
-  pending: "paused",
-  running: "healthy",
-  completed: "healthy",
-  cancelled: "paused",
-  failed: "failing",
-};
-
-/** The text of a failed request: the problem's detail when it has one. */
-export function problemText(error: unknown): string {
-  if (error instanceof ApiProblem) {
-    return error.detail ?? error.title;
-  }
-  return error instanceof Error ? error.message : "Request failed";
-}
-
-function Stamp({ iso }: { iso: string }) {
-  return (
-    <time dateTime={iso} title={iso}>
-      {formatAgo(iso)}
-    </time>
-  );
 }
 
 function Progress({ b }: { b: BackfillView }) {
@@ -270,6 +247,7 @@ function Cancel({ b }: { b: BackfillView }) {
       <ConfirmDialog
         confirmLabel="Cancel backfill"
         description="Stops the copy. Rows already delivered stay delivered. The source's reader acts on it within its poll interval."
+        dismissLabel="Keep running"
         error={cancel.error ? problemText(cancel.error) : undefined}
         onConfirm={confirm}
         onOpenChange={close}
@@ -338,7 +316,7 @@ export function BackfillRow({ backfill: b }: { backfill: BackfillView }) {
         </Td>
         <Td label="State">
           <div className="flex flex-col gap-1">
-            <StatusBadge label={b.state} status={STATE_STATUS[b.state]} />
+            <JobStateBadge state={b.state} />
             {b.error ? (
               <span className="text-failing max-w-64 text-xs break-words">
                 {b.error}

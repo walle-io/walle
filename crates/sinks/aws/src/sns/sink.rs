@@ -177,6 +177,7 @@ impl Sink for SnsSink {
     /// Like `deliver`, but every message carries `walle-pipeline`, `walle-partition`,
     /// `walle-epoch` and its `offset`, and the fence is checked before each request and each
     /// in-sink retry: once it is invalid, nothing more is sent and the rest is `Retryable`.
+    /// A replayed change has `walle-replay-id` in `walle-epoch`'s place.
     async fn deliver_fenced(&self, batch: &[Change], delivery: Delivery<'_>) -> BatchOutcome {
         self.deliver_inner(batch, Some(delivery)).await
     }
@@ -416,6 +417,10 @@ impl SinkFactory for SnsSinkFactory {
 
     fn config_schema(&self, generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         generator.subschema_for::<SnsConfig>()
+    }
+
+    fn address_fields(&self) -> &'static [&'static str] {
+        &["topic_arn"]
     }
 
     fn route_fields(&self) -> &'static [RouteField] {
@@ -1086,5 +1091,135 @@ mod tests {
         assert_eq!(e.class, ErrorClass::Retryable);
         assert_eq!(e.message, FENCE_LOST_NOT_SENT);
         assert_eq!(requests(&server).await.len(), 1, "the second was not sent");
+    }
+
+    fn replayed(mut c: walle_core::Change) -> walle_core::Change {
+        c.replay = Some(std::sync::Arc::new(walle_core::replay::ReplayMark {
+            id: walle_core::replay::ReplayId("rp-7".into()),
+            epoch: 5,
+        }));
+        c
+    }
+
+    fn hooks_delivery() -> Delivery<'static> {
+        Delivery {
+            pipeline: "hooks",
+            partition: 3,
+            epoch: 9,
+            offsets: &[41, 42],
+            fence: &walle_core::sink::AlwaysValid,
+        }
+    }
+
+    /// The attributes of a message for `c`, by name.
+    fn expected(c: &Change, extra: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+        let mut want = std::collections::BTreeMap::from([
+            (
+                "walle-idempotency-key".to_owned(),
+                hex(&c.idempotency_key()),
+            ),
+            ("walle-op".to_owned(), "insert".to_owned()),
+            ("walle-source".to_owned(), "src".to_owned()),
+            ("walle-payload-version".to_owned(), "1".to_owned()),
+        ]);
+        want.extend(
+            extra
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+        );
+        want
+    }
+
+    const REPLAY_FENCING: [(&str, &str); 3] = [
+        ("walle-pipeline", "hooks"),
+        ("walle-partition", "3"),
+        ("walle-replay-id", "rp-7"),
+    ];
+
+    #[test]
+    fn sns_replay_attributes_stay_at_eight() {
+        const TP: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let c = replayed(change("src", 1, 1));
+        let mark = c.replay.clone();
+        let fencing = Fencing {
+            replay: mark.as_deref(),
+            pipeline: "hooks",
+            partition: 3,
+            epoch: 9,
+            offset: Some(41),
+        };
+        let attrs = crate::attrs::walle_attributes(&c, Some(fencing), Some(TP));
+        let names: Vec<&str> = attrs.iter().map(|a| &*a.name).collect();
+        assert_eq!(
+            names,
+            [
+                "walle-idempotency-key",
+                "walle-op",
+                "walle-source",
+                "walle-payload-version",
+                "walle-pipeline",
+                "walle-partition",
+                "walle-replay-id",
+                "traceparent",
+            ]
+        );
+        // The room left for `route.attributes` is what a live delivery leaves.
+        let route = |n: usize| {
+            (0..n)
+                .map(|i| (format!("a{i}"), "v".to_owned()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let mut two = attrs.clone();
+        add_route_attributes(&mut two, Some(&route(2))).unwrap();
+        let mut three = attrs;
+        assert!(add_route_attributes(&mut three, Some(&route(3))).is_err());
+    }
+
+    /// The only entry published for `c`: its attributes by name and its deduplication id.
+    async fn sent(
+        c: &Change,
+        fenced: bool,
+    ) -> (std::collections::BTreeMap<String, String>, String) {
+        let server = server_answering(vec![]).await;
+        let sink = sink(&server, "t.fifo", json!({}));
+        let batch = std::slice::from_ref(c);
+        let outcome = if fenced {
+            sink.deliver_fenced(batch, hooks_delivery()).await
+        } else {
+            sink.deliver(batch).await
+        };
+        assert!(outcome[0].is_ok(), "{outcome:?}");
+        let e = &entries(&server).await["0"];
+        let attrs = e
+            .attributes
+            .iter()
+            .map(|(k, (_, v))| (k.clone(), v.clone()))
+            .collect();
+        (attrs, e.dedup_id.clone().unwrap())
+    }
+
+    #[tokio::test]
+    async fn replay_headers_never_carry_walle_epoch() {
+        let mut c = replayed(change("src", 1, 1));
+        assert_eq!(sent(&c, true).await.0, expected(&c, &REPLAY_FENCING));
+        assert_eq!(
+            sent(&c, false).await.0,
+            expected(&c, &[("walle-replay-id", "rp-7")])
+        );
+        // A fanned-out output has its own key.
+        let key = hex(&c.idempotency_key());
+        c.output_index = 2;
+        let (attrs, dedup) = sent(&c, true).await;
+        assert_ne!(dedup, key);
+        assert_eq!(attrs, expected(&c, &REPLAY_FENCING));
+    }
+
+    #[tokio::test]
+    async fn replay_dedup_id_differs_from_live_and_repeats_on_redelivery() {
+        let live = change("src", 1, 1);
+        let c = replayed(live.clone());
+        let first = sent(&c, true).await.1;
+        assert_ne!(first, sent(&live, true).await.1);
+        assert_eq!(first, sent(&c, true).await.1);
     }
 }

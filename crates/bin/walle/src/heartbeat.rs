@@ -91,7 +91,8 @@ pub fn cluster_report(
                 .entry(pipeline)
                 .or_default()
                 .push(partition),
-            None => {}
+            // The replays' own records say who runs them.
+            Some(LeaseName::Replay { .. }) | None => {}
         }
     }
     for partitions in report.partitions.values_mut() {
@@ -135,7 +136,8 @@ fn hostname_from(
         .unwrap_or_else(|| "unknown".into())
 }
 
-fn unix_micros() -> i64 {
+/// Now, by this process's clock.
+pub(crate) fn unix_micros() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))

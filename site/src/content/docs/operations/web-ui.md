@@ -8,8 +8,8 @@ sidebar:
 The web UI is a single-page app, embedded in the `walle` binary and served by the same listener as the
 [management API](/walle/operations/api-and-tokens/) (default `127.0.0.1:8464`). It shows what the API shows and does
 what the API does, with the same roles: the overview of pipelines and sources with their rates,
-a pipeline page (status, pause and resume, the dead-letter queue, the live tail), backfills and
-schema history. Sources and pipelines are read-only ("managed by YAML"); there is no config
+a pipeline page (status, pause and resume, the dead-letter queue, the live tail), backfills,
+replays and schema history. Sources and pipelines are read-only ("managed by YAML"); there is no config
 editing and no audit page yet. It adds no state of its own beyond sessions.
 
 ## Screenshots
@@ -20,6 +20,8 @@ editing and no audit page yet. It adds no state of its own beyond sessions.
 | Pipeline          | ![Pipeline, light](../../../assets/screenshots/pipeline-light.png)               | ![Pipeline, dark](../../../assets/screenshots/pipeline-dark.png)               |
 | Dead-letter queue | ![DLQ, light](../../../assets/screenshots/dlq-light.png)                         | ![DLQ, dark](../../../assets/screenshots/dlq-dark.png)                         |
 | Backfills         | ![Backfills, light](../../../assets/screenshots/backfills-light.png)             | ![Backfills, dark](../../../assets/screenshots/backfills-dark.png)             |
+| Replays           | ![Replays, light](../../../assets/screenshots/replays-light.png)                 | ![Replays, dark](../../../assets/screenshots/replays-dark.png)                 |
+| A replay          | ![A replay, light](../../../assets/screenshots/replay-light.png)                 | ![A replay, dark](../../../assets/screenshots/replay-dark.png)                 |
 | Schemas           | ![Schemas, light](../../../assets/screenshots/schemas-light.png)                 | ![Schemas, dark](../../../assets/screenshots/schemas-dark.png)                 |
 | Live tail         | ![Tail, light](../../../assets/screenshots/tail-light.png)                       | ![Tail, dark](../../../assets/screenshots/tail-dark.png)                       |
 | Sign-in           | ![Sign-in, light](../../../assets/screenshots/sign-in-light.png)                 | ![Sign-in, dark](../../../assets/screenshots/sign-in-dark.png)                 |
@@ -31,6 +33,16 @@ The backfills page starts a backfill (with an optional number of parallel key ra
 backfill of several ranges to a table of their progress, and shows each source's backfill throttle
 (Running, Throttled or Paused, with the signals behind it); the source's card on the overview shows
 the same badge. See [Backfills](/walle/operations/backfills/).
+
+The replays page lists every pipeline's [replays](/walle/operations/replay/), newest first, with their
+progress and, for one that does not move, what it waits for; a replay's own page adds its ranges and
+cursors, what it holds in the log, any undelivered changes, why it waits or failed, and what to do to
+have the rest sent. A pipeline's page shows its open replays and the last three that ended, each with
+its warning, such as changes that may not have arrived. **Start replay** opens a dialog that previews
+first: nothing is created until you press **Start replay** there, and any change to the form takes the
+preview away. The dialog, the list and a replay's page say when the pipeline's `route` decides where the
+changes go instead of the target. In the question before a cancel, **Keep running** changes nothing.
+Viewers do not see the start and cancel buttons.
 
 A pipeline over a `discard: block` backlog limit shows it in its backlog panel (see
 [Retention and backlog limits](/walle/concepts/retention/#what-block-stops)):
@@ -138,9 +150,10 @@ api:
   `http://` on a non-loopback host (`allow_http: true`) is refused unless `cookie_secure: false`
   is set. When a token sign-in succeeds but the browser drops the cookie, the sign-in page says
   so.
+
 - **CSRF.** Three layers: `SameSite=Strict`, the [browser checks](/walle/operations/api-and-tokens/#browsers-cors-and-tls) (JSON
   content type and own `Origin` on every unsafe method), and a per-session token. `GET
-  /api/v1/me` returns `session.csrf_token`, which the UI sends as `x-walle-csrf` on every unsafe
+/api/v1/me` returns `session.csrf_token`, which the UI sends as `x-walle-csrf` on every unsafe
   request; a request authenticated by a session cookie without it, or with another value, gets
   `403`. `POST /auth/logout` needs it too. Bearer tokens and proxy headers are unaffected. The
   header's value is never logged.

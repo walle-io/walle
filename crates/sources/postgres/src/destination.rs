@@ -1703,6 +1703,7 @@ mod tests {
     /// A chunk row of `public.t` for `key`.
     fn chunk_row(key: i64) -> ChunkRow {
         let change = Change {
+            replay: None,
             output_index: 0,
             enriched: None,
             source_id: SourceId::from("src"),

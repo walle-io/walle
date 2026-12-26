@@ -20,7 +20,7 @@ use walle_api::server::ApiBound;
 use walle_core::health::Readiness;
 use walle_core::log::{
     ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset, OffsetRange,
-    WriterLease,
+    OldestRetained, WriterLease,
 };
 use walle_core::{Change, Op, Origin, Position, Row, SourceId, Value, partition_for};
 use walle_telemetry::Telemetry;
@@ -378,6 +378,45 @@ impl LogStore for Foreign {
         self.inner.claim(group, lease, partition).await
     }
 
+    async fn join_at(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        at: Offset,
+    ) -> Result<Offset, LogError> {
+        self.inner.join_at(group, lease, partition, at).await
+    }
+
+    async fn claim_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Option<Offset>, LogError> {
+        self.inner.claim_existing(group, lease, partition).await
+    }
+
+    async fn commit_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+    ) -> Result<(), LogError> {
+        self.inner
+            .commit_existing(group, lease, partition, next)
+            .await
+    }
+
+    async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
+        self.inner.first_offset_at(partition, at_us).await
+    }
+
+    async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError> {
+        self.inner.oldest(partition).await
+    }
+
     async fn floor(
         &self,
         group: &ConsumerGroup,
@@ -547,6 +586,7 @@ const SEEDED_VERSIONS: i64 = 10;
 /// workers deliver it with positional column names.
 fn seeded(source: &str, lsn: u64, key: i64, v: i64) -> Change {
     Change {
+        replay: None,
         output_index: 0,
         enriched: None,
         source_id: SourceId::from(source),

@@ -57,7 +57,7 @@ impl MemoryLeases {
     pub fn set_floor(&self, name: &LeaseName, epoch: u64) {
         let key = match name.fencing_floor() {
             FencingFloor::Writers(writers) => writers[0].clone(),
-            FencingFloor::Consumer { .. } => name.as_key(),
+            FencingFloor::Consumer { .. } | FencingFloor::Replay { .. } => name.as_key(),
         };
         self.state().floors.insert(key, epoch);
     }
@@ -111,7 +111,9 @@ impl LeaseStore for MemoryLeases {
                 .filter_map(|w| state.floors.get(w))
                 .copied()
                 .max(),
-            FencingFloor::Consumer { .. } => state.floors.get(&key).copied(),
+            FencingFloor::Consumer { .. } | FencingFloor::Replay { .. } => {
+                state.floors.get(&key).copied()
+            }
         }
         .unwrap_or(0);
         let from_stored = stored.map_or(0, |l| l.epoch + 1);

@@ -251,3 +251,41 @@ sink position, which redelivers.
 - **No downgrade across the migration.** As with any migration, an older walle refuses a system DB
   that this version migrated (see
   [Rollback](/walle/operations/migrations/#rollback)).
+
+## `~` reserved in pipeline ids (migrations 0021 and 0009)
+
+**Before you stop anything, look for `~`** in the pipeline ids of your configs and in the groups of
+`walle log status`. No check of the old version warns of it, and only the migration itself refuses it,
+when every process is stopped already.
+
+The Postgres migration `0021_replays` and the SQLite migration `0009_replays` add the `replays`
+table for [change replay](/walle/operations/replay/), and to `log_starts` what trims record of the
+entries they delete. They are additive. A replay reads the log as the consumer group
+`<pipeline>~<replay id>`, so a pipeline id may no longer contain `~`: the config is refused with
+``pipeline id "a~b": `~` is reserved for replays``.
+
+If the system DB still holds the offsets of a pipeline with `~` in its id, the migration stops,
+names the pipelines and changes nothing. With the previous version, let the pipeline catch up,
+rename it (a renamed pipeline is a new consumer group, which starts at the log start) or remove
+it, and forget the old group with
+[`walle log forget-group`](/walle/reference/cli/#walle-log-forget-group). Then upgrade.
+
+- **Rolling upgrades.** Follow the stop-everything procedure under
+  [System DB migrations](/walle/operations/migrations/#upgrading-to-a-new-version). If an older process
+  still runs beside a new one, live delivery is not affected, but start no replay until every process
+  runs the new version: the older one does not know what a replay holds, and can end it. Such a
+  replay fails and skips nothing; start it again.
+- **Set `log.retention.keep`** if you want to replay. At the default `0s` delivered entries are deleted
+  at once (see [Set `keep` before you need it](/walle/operations/replay/#set-keep-before-you-need-it)).
+- **Receivers.** Replayed messages have no `walle-epoch` and a new `replay` field in the payload. Check
+  receivers that reject by epoch or refuse unknown fields before the first replay (see
+  [Recognise replayed messages](/walle/operations/replay/#recognise-replayed-messages)).
+- **API clients.** The pipeline status gains `replay_targets`, and error bodies can carry `code` and
+  `partitions`. The groups in `GET /log` now include those of replays (`<pipeline>~<replay id>`), and
+  leases have a new kind, `replay`: a client that takes each group for a pipeline, or knows only the
+  older kinds, must expect them.
+- **Time ranges from before the upgrade.** The older version kept no record of what it trimmed, so a
+  replay with a `--since` before the upgrade can be refused for a quiet partition of which nothing was
+  deleted. A later one is affected only where a process of the older version trimmed after the migration (see
+  [When part of it is already deleted](/walle/operations/replay/#when-part-of-it-is-already-deleted)).
+- **Tokens.** Every `operator` token and group can start and cancel replays.

@@ -94,3 +94,25 @@ async fn record_key_fills_only_unset_key_columns() {
 async fn record_throttle_upserts_per_source_only_on_change() {
     c::record_throttle_upserts_per_source_only_on_change(async || MemoryBackfills::new()).await;
 }
+
+#[tokio::test]
+async fn stale_progress_is_refused_after_a_takeover() {
+    c::stale_progress_is_refused_after_a_takeover(
+        async || MemoryBackfills::new(),
+        async |store: &MemoryBackfills, writer: &str, epoch: u64| {
+            store.record_epoch(writer, epoch).await;
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stale_writes_are_refused_after_a_takeover() {
+    c::stale_writes_are_refused_after_a_takeover(
+        async || MemoryBackfills::new(),
+        async |store: &MemoryBackfills, writer: &str, epoch: u64| {
+            store.record_epoch(writer, epoch).await;
+        },
+    )
+    .await;
+}

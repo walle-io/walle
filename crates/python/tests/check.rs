@@ -793,6 +793,7 @@ fn checks_load_without_interpreter() {
         checks.degraded_reasons()
     );
     let change = |table: &str, op: Op| Change {
+        replay: None,
         source_id: SourceId::from("main"),
         namespace: "public".into(),
         table: table.into(),

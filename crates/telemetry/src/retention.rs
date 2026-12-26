@@ -9,7 +9,7 @@ use opentelemetry::KeyValue;
 use opentelemetry::metrics::{AsyncInstrument, Counter, Histogram, Meter};
 use walle_core::emit::BlockMap;
 use walle_core::log::{SHARED_NAMESPACE, namespace_label};
-use walle_core::retention::{BacklogState, LogUsage};
+use walle_core::retention::{BacklogState, GroupKind, Held, LogUsage};
 
 use crate::instruments::LATENCY_BOUNDARIES;
 
@@ -40,12 +40,21 @@ struct SourceSeries {
     blocked: i64,
 }
 
+/// What one pipeline's replays alone hold.
+#[derive(Debug, Clone)]
+struct ReplaySeries {
+    attributes: [KeyValue; 1],
+    changes: i64,
+    bytes: i64,
+}
+
 /// What the gauges report: the last [`RetentionMetrics::publish`]ed report.
 #[derive(Debug, Clone, Default)]
 struct Observed {
     partitions: Vec<PartitionSeries>,
     pipelines: Vec<PipelineSeries>,
     sources: Vec<SourceSeries>,
+    replays: Vec<ReplaySeries>,
     orphans: i64,
 }
 
@@ -55,7 +64,8 @@ type Shared = Arc<Mutex<Option<Observed>>>;
 /// `partition` (its logical index) on `walle.log.size`, `walle.log.entries` and
 /// `walle.log.age`; `source` on `walle.log.blocked`; `pipeline` on the `walle.backlog.*` gauges
 /// and on `walle.log.floor.raised`, which also has `reason` (`max_bytes`, `max_messages`,
-/// `max_age`).
+/// `max_age`), and on `walle.log.replay.held.*`, where it is the pipeline the replays are of. A
+/// replay's group is in no attribute: every replay has a new one.
 #[derive(Clone, Debug)]
 pub struct RetentionMetrics {
     observed: Shared,
@@ -260,6 +270,30 @@ impl RetentionMetrics {
         i64_gauge(
             meter,
             &observed,
+            "walle.log.replay.held.changes",
+            "{change}",
+            "Log entries only a pipeline's replays hold",
+            |o, i| {
+                for r in &o.replays {
+                    i.observe(r.changes, &r.attributes);
+                }
+            },
+        );
+        i64_gauge(
+            meter,
+            &observed,
+            "walle.log.replay.held.bytes",
+            "By",
+            "Payload bytes only a pipeline's replays hold in the log",
+            |o, i| {
+                for r in &o.replays {
+                    i.observe(r.bytes, &r.attributes);
+                }
+            },
+        );
+        i64_gauge(
+            meter,
+            &observed,
             "walle.log.orphans",
             "{group}",
             "Consumer groups no running instance's config has",
@@ -306,8 +340,9 @@ impl RetentionMetrics {
         }
     }
 
-    /// Report `usage`, `backlogs`, the sources `block` holds and the number of `orphans` from now
-    /// on. Every source with a namespace in `usage`, a backlog or an entry in `block` gets a
+    /// Report `usage`, `backlogs`, the sources `block` holds, the number of `orphans` and what each
+    /// pipeline's `replays` alone hold from now on. Replay groups among `backlogs` get no
+    /// `walle.backlog.*` series. Every source with a namespace in `usage`, a backlog or an entry in `block` gets a
     /// `walle.log.blocked` series.
     pub fn publish(
         &self,
@@ -315,6 +350,7 @@ impl RetentionMetrics {
         backlogs: &[BacklogState],
         block: &BlockMap,
         orphans: usize,
+        replays: &BTreeMap<&str, Held>,
     ) {
         let age = |oldest: Option<i64>| {
             oldest.map_or(0.0, |at| {
@@ -354,6 +390,7 @@ impl RetentionMetrics {
                 .collect(),
             pipelines: backlogs
                 .iter()
+                .filter(|b| b.kind == GroupKind::Pipeline)
                 .map(|b| PipelineSeries {
                     attributes: [KeyValue::new("pipeline", b.group.clone())],
                     changes: saturating(b.entries),
@@ -368,6 +405,14 @@ impl RetentionMetrics {
                 .map(|source| SourceSeries {
                     blocked: i64::from(block.keys().any(|s| s.0 == source)),
                     attributes: [KeyValue::new("source", source)],
+                })
+                .collect(),
+            replays: replays
+                .iter()
+                .map(|(pipeline, held)| ReplaySeries {
+                    attributes: [KeyValue::new("pipeline", (*pipeline).to_owned())],
+                    changes: saturating(held.entries),
+                    bytes: saturating(held.bytes),
                 })
                 .collect(),
             orphans: saturating(orphans as u64),
@@ -393,6 +438,7 @@ mod tests {
     fn backlog(group: &str, discard: BacklogDiscard, over: Vec<LimitKind>) -> BacklogState {
         BacklogState {
             group: group.into(),
+            kind: GroupKind::of(group),
             entries: 7,
             bytes: 700,
             age: Some(Duration::from_secs(3)),
@@ -462,7 +508,7 @@ mod tests {
                 reasons: vec![LimitKind::Bytes],
             },
         )]);
-        metrics.publish(&usage, &backlogs, &block, 2);
+        metrics.publish(&usage, &backlogs, &block, 2, &BTreeMap::new());
         let snap = capture.collect().await;
         // Each partition by its namespace (the shared range as `shared`) and logical index.
         let shared0 = [("namespace", "shared"), ("partition", "0")];
@@ -522,7 +568,13 @@ mod tests {
         assert_eq!(snap.gauge("walle.log.orphans", &[]), Some(2.0));
 
         // A pipeline that went away is no longer reported; an unblocked source reads 0.
-        metrics.publish(&usage, &backlogs[1..], &BlockMap::new(), 0);
+        metrics.publish(
+            &usage,
+            &backlogs[1..],
+            &BlockMap::new(),
+            0,
+            &BTreeMap::new(),
+        );
         let snap = capture.collect().await;
         assert_eq!(snap.gauge("walle.backlog.changes", &held), None);
         assert_eq!(snap.gauge("walle.backlog.shared.changes", &held), None);
@@ -531,5 +583,44 @@ mod tests {
             Some(0.0)
         );
         assert_eq!(snap.gauge("walle.log.orphans", &[]), Some(0.0));
+    }
+
+    /// What replays hold is reported by pipeline, and a replay's group, whose name is new for
+    /// every replay, has no series of its own.
+    #[tokio::test]
+    async fn replays_are_reported_by_pipeline_only() {
+        let capture = MetricsCapture::new();
+        let metrics = RetentionMetrics::new(&capture.meter());
+        let usage = LogUsage {
+            now: 0,
+            partitions: Vec::new(),
+            groups: Vec::new(),
+        };
+        let backlogs = ["p", "p~rp-7"].map(|g| backlog(g, BacklogDiscard::Block, Vec::new()));
+        let held = Held {
+            entries: 3,
+            bytes: 300,
+        };
+        let replays = BTreeMap::from([("p", held)]);
+        metrics.publish(&usage, &backlogs, &BlockMap::new(), 0, &replays);
+        let snap = capture.collect().await;
+        let p = [("pipeline", "p")];
+        assert_eq!(snap.gauge("walle.log.replay.held.changes", &p), Some(3.0));
+        assert_eq!(snap.gauge("walle.log.replay.held.bytes", &p), Some(300.0));
+        assert_eq!(snap.gauge("walle.backlog.changes", &p), Some(7.0));
+        let replay = [("pipeline", "p~rp-7")];
+        for name in ["walle.backlog.changes", "walle.log.replay.held.changes"] {
+            assert_eq!(snap.gauge(name, &replay), None, "{name}");
+        }
+        // Without a replay group the series are gone.
+        metrics.publish(
+            &usage,
+            &backlogs[..1],
+            &BlockMap::new(),
+            0,
+            &BTreeMap::new(),
+        );
+        let snap = capture.collect().await;
+        assert_eq!(snap.gauge("walle.log.replay.held.bytes", &p), None);
     }
 }

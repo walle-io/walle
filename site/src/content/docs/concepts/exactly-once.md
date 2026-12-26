@@ -126,6 +126,42 @@ A lookup reads the database as of delivery time (see
 between a failed attempt and its redelivery, while the idempotency keys stay the same. A
 committed reader still sees each change once, enriched as of the attempt that committed.
 
+## Replays
+
+A [replay](/walle/operations/replay/) of a pipeline that delivers `exactly_once` stores each selected change once per replay,
+across crashes and moves between instances. It runs the protocol above at a position of its own:
+where the pipeline's names hold `{pipeline}`, the replay's hold `{pipeline}~{replay id}`, such as
+`orders~rp-7-4f2a9c1e` (`~` cannot be part of a pipeline id). The pipeline's position, its Kafka producers
+and its sessions are never read, moved or fenced, and two replays do not affect each other.
+
+- **What it refuses.** Before it sends anything, the replay checks the sink's position under its
+  name as the pipeline does, and also against its own range. A position of another log, without a
+  log identity, behind the replay's committed cursor or outside its range fails the replay and
+  moves nothing. Create the replay again: a new one has a new id, and so a new position.
+- **After a restore or a new system DB.** The number in a replay id (`7`) starts over with the
+  database, but the random part after it does not repeat, so a new replay never meets the
+  position of an earlier one, nor reuses its idempotency keys. A replay that is in the backup keeps
+  its id and goes on where the sink says it was. This is about replays only: the pipeline itself
+  keeps its id, so after a restore it still needs a new sink position, as
+  [Restoring](/walle/deployment/single-container/#restoring) describes.
+- **A change the sink rejects** ends the replay at that change. The ones before it are stored, the
+  ones after it are not, and nothing is parked.
+- **Cancelling** does not wait for a transaction that is under way. It is aborted, unless its
+  commit had already been sent: then its changes are stored although the replay's last cursor is
+  before them.
+- **Counts.** If an instance dies after the sink committed a transaction and before walle did, the
+  next one finds its changes stored and goes on after them. They are missing from the replay's
+  counts, because it is not known any more which were delivered and which filtered. That is at most
+  one transaction per crash.
+- **What stays.** The replay's position is left at the sink when it ends: a consumer group on
+  Kafka, which expires with `offsets.retention.minutes`, and one marker subject per partition on
+  NATS, which stream limits or a purge remove. If it is lost while the replay is still going on,
+  the replay continues at its committed cursor with a warning, and at most one transaction can be
+  stored twice. A resumed replay logs the same warning for a partition that no earlier run got to.
+
+Permissions and stream subjects must cover these names: see
+[Kafka](/walle/sinks/kafka/#exactly-once) and [NATS](/walle/sinks/nats/#exactly-once-on-nats).
+
 ## Cost
 
 Kafka uses one transactional producer, with its own connections to the brokers, per walle

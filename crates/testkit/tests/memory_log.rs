@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use walle_core::SourceId;
-use walle_core::log::{LogNamespaces, LogStore};
-use walle_testkit::{MemoryLog, log_conformance as c};
+use walle_core::log::{LogNamespaces, LogStore, Offset};
+use walle_testkit::{MemoryLog, log_conformance as c, resolve_conformance};
 
 fn src(id: &str) -> SourceId {
     SourceId::from(id)
@@ -198,6 +198,105 @@ async fn read_of_fully_trimmed_partition_is_truncated() {
 #[tokio::test]
 async fn run_trimmed() {
     c::run_trimmed(rooted).await;
+}
+
+#[tokio::test]
+async fn join_at_holds_from() {
+    c::join_at_holds_from(rooted).await;
+}
+
+#[tokio::test]
+async fn join_at_below_start_is_truncated_and_writes_nothing() {
+    c::join_at_below_start_is_truncated_and_writes_nothing(rooted).await;
+}
+
+#[tokio::test]
+async fn join_at_returns_an_existing_commit() {
+    c::join_at_returns_an_existing_commit(rooted).await;
+}
+
+#[tokio::test]
+async fn join_at_races_trim() {
+    c::join_at_races_trim(rooted).await;
+}
+
+#[tokio::test]
+async fn claim_existing_without_a_row_writes_nothing() {
+    c::claim_existing_without_a_row_writes_nothing(view).await;
+}
+
+#[tokio::test]
+async fn commit_existing_without_a_row_writes_nothing() {
+    c::commit_existing_without_a_row_writes_nothing(rooted).await;
+}
+
+#[tokio::test]
+async fn commit_existing_is_a_commit_on_a_row() {
+    c::commit_existing_is_a_commit_on_a_row(view).await;
+}
+
+#[tokio::test]
+async fn first_offset_at_finds_batch_by_append_time() {
+    c::first_offset_at_finds_batch_by_append_time(
+        rooted,
+        async |log: &MemoryLog, physical, start, at| {
+            log.test_set_append_time(physical, start, at).await
+        },
+    )
+    .await;
+}
+
+async fn set_time(log: &MemoryLog, physical: u32, start: Offset, at: i64) {
+    log.test_set_append_time(physical, start, at).await
+}
+
+#[tokio::test]
+async fn oldest_is_the_log_start_and_its_append_time() {
+    c::oldest_is_the_log_start_and_its_append_time(rooted, set_time).await;
+}
+
+/// `walle_core::replay::resolve` over this log.
+macro_rules! resolve {
+    ($($check:ident),+ $(,)?) => {$(
+        #[tokio::test]
+        async fn $check() {
+            resolve_conformance::$check(rooted, set_time).await;
+        }
+    )+};
+}
+
+resolve!(
+    resolve_time_range_per_partition,
+    resolve_time_range_edges_follow_offset_order,
+    resolve_offsets_defaults_to_end,
+    resolve_rejects_unknown_partition_and_reversed_range,
+    resolve_empty_selection_names_oldest_entry,
+    resolve_time_refuses_trimmed_partitions,
+    resolve_time_sees_a_trim_between_its_reads,
+    resolve_time_accepts_a_quiet_partition,
+    resolve_time_keeps_the_newest_trimmed_time,
+    resolve_time_allows_a_trim_before_the_range,
+    from_log_start_clamps,
+);
+
+#[tokio::test]
+async fn resolve_time_falls_back_without_a_record() {
+    resolve_conformance::resolve_time_falls_back_without_a_record(
+        rooted,
+        set_time,
+        async |log: &MemoryLog, physical, to| log.test_trim_unrecorded(physical, to).await,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_unrecorded_time_never_moves_back() {
+    resolve_conformance::the_unrecorded_time_never_moves_back(
+        rooted,
+        set_time,
+        async |log: &MemoryLog, physical, to| log.test_trim_unrecorded(physical, to).await,
+    )
+    .await;
 }
 
 #[test]

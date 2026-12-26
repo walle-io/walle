@@ -25,6 +25,9 @@ per key holds.
 - With `exhausted: skip`, later changes of the key flow past a dead change, and retrying it
   delivers it after them; `walle dlq retry` prints a warning saying so.
 
+A [replay](/walle/operations/replay/) parks nothing and leaves parked changes alone. A change it cannot
+deliver ends the replay instead.
+
 ## What an operator can do
 
 The [`walle dlq`](/walle/reference/cli/#walle-dlq) commands act straight on the system DB. Every
@@ -39,9 +42,12 @@ command takes the pipeline id and the config file (for `system_db` and the pipel
 | [`walle dlq tombstones`](/walle/reference/cli/#walle-dlq-tombstones) | shows what left the pipeline undelivered, most recent first |
 
 ```sh
-walle dlq list --pipeline users-to-hook --status dead --config walle.yaml
-walle dlq retry --pipeline users-to-hook --all-dead
+walle dlq list --pipeline users-to-hook --status dead --limit 1000
+walle dlq retry --pipeline users-to-hook --id 12 --id 15
 ```
+
+`--all-dead` in place of the ids retries every dead change of the pipeline, however old, without
+asking. Read [Before you retry](/walle/operations/dlq/#before-you-retry) first.
 
 `walle dlq retry` makes changes due at the CLI host's clock; if that host's clock runs ahead of
 the walle host's, the retry starts that much later. Commands exit non-zero on any error (unknown

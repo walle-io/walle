@@ -9,14 +9,16 @@ use std::path::Path;
 
 use walle_core::migrations::MigrationStatus;
 use walle_core::preflight::{Finding, Severity};
+use walle_core::replay::{ReplayId, replay_scope};
 use walle_core::retention::{
-    BacklogDiscard, LimitKind, LogUsage, evaluate_backlogs, evaluate_unconsumed,
+    BacklogDiscard, LimitKind, LogUsage, ReplayHold, evaluate_backlogs, evaluate_unconsumed,
+    is_replay_group,
 };
-use walle_core::sink::SinkCheck;
+use walle_core::sink::{DeliveryGuarantee, SinkCheck, SinkRegistry};
 use walle_source_postgres::preflight::{SourceTarget, check_source};
 use walle_source_postgres::{EnrichStartError, PgEnricher};
 
-use crate::config::{Config, SystemBackend, SystemDbMigrations};
+use crate::config::{Config, PipelineConfig, ReplayConfig, SystemBackend, SystemDbMigrations};
 use crate::migrate::{pending_list, status_all};
 use crate::redact::passwords;
 use crate::registry::default_sink_registry;
@@ -116,6 +118,7 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
              until `walle log forget-group <id>` is run",
         ));
     }
+    findings.extend(replay_config_findings(config, &registry));
     // Decision N8: a source no pipeline reads has a namespace nothing consumes.
     for source in &config.sources {
         if config.pipelines.iter().any(|p| p.source == source.id) {
@@ -135,26 +138,20 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
             ),
         ));
     }
-    for pipeline in &config.pipelines {
-        let subject = format!("pipeline {}", pipeline.id);
+    for (subject, pipeline) in &deliveries(config) {
         // Error texts may echo the sink config (a webhook URL, say): drop its strings.
         let mut leaves = Vec::new();
         string_leaves(&pipeline.sink.config, &mut leaves);
         match build_transform(&registry, pipeline) {
             Ok(transform) if transform.route_may_split_keys() => findings.push(Finding::new(
-                &subject,
+                subject,
                 "transform",
                 Severity::Warn,
                 ROUTE_SPLITS_KEYS,
             )),
-            Ok(_) => findings.push(Finding::new(
-                &subject,
-                "transform",
-                Severity::Ok,
-                "compiles",
-            )),
+            Ok(_) => findings.push(Finding::new(subject, "transform", Severity::Ok, "compiles")),
             Err(e) => findings.push(Finding::new(
-                &subject,
+                subject,
                 "transform",
                 Severity::Fail,
                 scrub_leaves(e.to_string(), &leaves),
@@ -162,7 +159,7 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
         }
         if pipeline.rekeys() {
             findings.push(Finding::new(
-                &subject,
+                subject,
                 "transform",
                 Severity::Warn,
                 ROUTE_REKEYS,
@@ -171,7 +168,7 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
         // Never print the sink's config: only its kind and delivery.
         findings.push(match build_sink(&registry, pipeline) {
             Ok(_) => Finding::new(
-                &subject,
+                subject,
                 "sink",
                 Severity::Ok,
                 format!(
@@ -181,7 +178,7 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
                 ),
             ),
             Err(e) => Finding::new(
-                &subject,
+                subject,
                 "sink",
                 Severity::Fail,
                 scrub_leaves(e.to_string(), &leaves),
@@ -191,8 +188,98 @@ fn offline_findings(config: &Config) -> Vec<Finding> {
     findings
 }
 
+/// What the config alone says of replays: a `log.replay.max_backlog` limit above its
+/// `log.backlog` one, if it has replay targets or a `log.replay` other than the default, replay
+/// targets while nothing is retained, and targets whose address the pipeline's `route` replaces.
+fn replay_config_findings(config: &Config, registry: &SinkRegistry) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let backlog = &config.log.backlog;
+    let replay = &config.log.replay.max_backlog;
+    // Nobody who has not set up replays has to think about their limits.
+    let set_up = config.log.replay != ReplayConfig::default()
+        || (config.pipelines.iter()).any(|p| p.replay_targets().next().is_some());
+    // An unset `max_bytes` is no limit, above any set one. `max_messages` is unset by default,
+    // with `max_bytes` bounding a replay all the same, so only a set one is compared.
+    let above = [
+        (
+            "max_bytes",
+            backlog
+                .max_bytes
+                .is_some_and(|b| replay.max_bytes.is_none_or(|r| r > b)),
+        ),
+        (
+            "max_messages",
+            backlog
+                .max_messages
+                .is_some_and(|b| replay.max_messages.is_some_and(|r| r > b)),
+        ),
+    ];
+    for (field, _) in above.iter().filter(|(_, above)| set_up && *above) {
+        findings.push(Finding::new(
+            "log",
+            "replay_max_backlog",
+            Severity::Warn,
+            format!(
+                "log.replay.max_backlog.{field} is above log.backlog.{field}: a replay may hold \
+                 more of the log than a pipeline may fall behind"
+            ),
+        ));
+    }
+    if config.log.retention.keep.is_zero() {
+        for pipeline in &config.pipelines {
+            if pipeline.replay_targets().next().is_none() {
+                continue;
+            }
+            findings.push(Finding::new(
+                &format!("pipeline {}", pipeline.id),
+                "replay",
+                Severity::Warn,
+                "it has replay targets, but log.retention.keep is 0: delivered entries are \
+                 deleted at once, so there would be nothing to replay",
+            ));
+        }
+    }
+    for pipeline in &config.pipelines {
+        // Between two kinds, one's address is no other's.
+        let same = |(_, to): &(&str, PipelineConfig)| to.sink.kind == pipeline.sink.kind;
+        let targets: Vec<&str> = (pipeline.replay_targets().filter(same))
+            .map(|(name, _)| name)
+            .collect();
+        let routed = pipeline.routed_address(registry);
+        if targets.is_empty() || routed.is_empty() {
+            continue;
+        }
+        findings.push(Finding::new(
+            &format!("pipeline {}", pipeline.id),
+            "replay",
+            Severity::Warn,
+            format!(
+                "its route sets {}, which takes the place of the address of its replay targets \
+                 too ({}): changes replayed to them may go to the same place as live ones",
+                routed.join(", "),
+                targets.join(", ")
+            ),
+        ));
+    }
+    findings
+}
+
+/// What each pipeline delivers to: its own sink, then each of its replay targets (the pipeline with
+/// the target as its sink), with the subject of its findings.
+fn deliveries(config: &Config) -> Vec<(String, PipelineConfig)> {
+    let mut all = Vec::new();
+    for pipeline in &config.pipelines {
+        let subject = format!("pipeline {}", pipeline.id);
+        all.push((subject.clone(), pipeline.clone()));
+        for (name, targeted) in pipeline.replay_targets() {
+            all.push((format!("{subject} replay target {name}"), targeted));
+        }
+    }
+    all
+}
+
 /// Every string of at least 4 characters inside `value`, nested ones included.
-fn string_leaves(value: &serde_json::Value, out: &mut Vec<String>) {
+pub(crate) fn string_leaves(value: &serde_json::Value, out: &mut Vec<String>) {
     match value {
         serde_json::Value::String(s) if s.chars().count() >= 4 => out.push(s.clone()),
         serde_json::Value::Array(items) => items.iter().for_each(|v| string_leaves(v, out)),
@@ -202,7 +289,7 @@ fn string_leaves(value: &serde_json::Value, out: &mut Vec<String>) {
 }
 
 /// `message` with each of `leaves` (longest first) replaced by `<redacted>`.
-fn scrub_leaves(mut message: String, leaves: &[String]) -> String {
+pub(crate) fn scrub_leaves(mut message: String, leaves: &[String]) -> String {
     let mut sorted: Vec<&String> = leaves.iter().collect();
     sorted.sort_by_key(|l| std::cmp::Reverse(l.len()));
     for leaf in sorted {
@@ -364,15 +451,20 @@ fn sqlite_file_finding(path: &Path) -> Finding {
     }
 }
 
-/// Each pipeline's connected sink check, for the kinds that have one (`SinkFactory::check`),
-/// with the values `${NAME}` interpolated into the config masked as in every sink error.
+/// The connected check of each pipeline's sink and replay targets, for the kinds that have one
+/// (`SinkFactory::check`), with the values `${NAME}` interpolated into the config masked as in every sink error.
 async fn sink_findings(config: &Config) -> Vec<Finding> {
     let registry = default_sink_registry();
     let mut findings = Vec::new();
-    for pipeline in &config.pipelines {
+    for (subject, pipeline) in &deliveries(config) {
         let routed: Vec<&str> = pipeline.route.keys().map(String::as_str).collect();
+        let own = format!("pipeline {}", pipeline.id);
+        // An `exactly_once` replay keeps its position under a name of its own, which the sink must
+        // take too: checked with that of an example.
+        let example = replay_scope(&pipeline.id, &ReplayId::of(0, 0));
+        let replayed = *subject != own && pipeline.sink.delivery == DeliveryGuarantee::ExactlyOnce;
         let target = SinkCheck {
-            pipeline: &pipeline.id,
+            pipeline: if replayed { &example } else { &pipeline.id },
             delivery: pipeline.sink.delivery,
             config: pipeline.sink.config.clone(),
             routed_fields: &routed,
@@ -384,7 +476,7 @@ async fn sink_findings(config: &Config) -> Vec<Finding> {
         let mut found = match tokio::time::timeout(SINK_CHECK_TIMEOUT, check).await {
             Ok(found) => found,
             Err(_) => vec![Finding::new(
-                &format!("pipeline {}", pipeline.id),
+                subject,
                 "connect",
                 Severity::Fail,
                 format!(
@@ -394,6 +486,7 @@ async fn sink_findings(config: &Config) -> Vec<Finding> {
             )],
         };
         for finding in &mut found {
+            finding.subject.clone_from(subject);
             finding.message = pipeline
                 .interpolated
                 .mask(std::mem::take(&mut finding.message));
@@ -478,8 +571,12 @@ async fn log_findings(config: &Config) -> Vec<Finding> {
             .await
             .map_err(|e| e.to_string())?;
         let usage = log.usage().await.map_err(|e| e.to_string())?;
+        let holds =
+            walle_api::ops::log::replay_holds(log.as_ref(), &usage, config.log.retention.keep)
+                .await
+                .map_err(|e| e.to_string())?;
         let orphans = log.orphans().await.map_err(|e| e.to_string())?;
-        Ok::<_, String>(Some((usage, orphans, configured)))
+        Ok::<_, String>(Some((usage, holds, orphans, configured)))
     };
     match tokio::time::timeout(LOG_TIMEOUT, read).await {
         Err(_) => vec![finding(
@@ -488,9 +585,9 @@ async fn log_findings(config: &Config) -> Vec<Finding> {
         )],
         Ok(Err(e)) => vec![finding(Severity::Fail, e)],
         Ok(Ok(None)) => Vec::new(),
-        Ok(Ok(Some((usage, orphans, configured)))) => {
+        Ok(Ok(Some((usage, holds, orphans, configured)))) => {
             let mut findings = namespace_findings(config, &usage);
-            findings.extend(backlog_findings(config, &usage, &configured));
+            findings.extend(backlog_findings(config, &usage, &holds, &configured));
             findings.extend(orphan_findings(config, &orphans));
             findings
         }
@@ -608,18 +705,28 @@ fn cluster_finding(
 /// One finding per consumer group in the log, with its backlog: at a `block` limit (Fail), at
 /// a `discard: old` limit or at or above 80 % of a limit (Warn), Ok otherwise. A group in no
 /// running instance's config nor in this one (`configured`) is a Warn whatever its backlog: it
-/// holds retention until forgotten, and never blocks (D4).
+/// holds retention until forgotten, and never blocks (D4). A replay's group is judged on what
+/// it alone holds (`holds`) against `log.replay.max_backlog` instead ([`replay_finding`]).
 fn backlog_findings(
     config: &Config,
     usage: &LogUsage,
+    holds: &[ReplayHold],
     configured: &std::collections::BTreeSet<String>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let groups = walle_api::ops::log::group_backlogs(usage, configured);
+    let groups = walle_api::ops::log::group_backlogs(usage, holds, configured);
     let sources = config.pipeline_sources();
     for state in evaluate_backlogs(usage, &|group| config.backlog_limits(group), &|group| {
         sources.get(group).cloned()
     }) {
+        if let Some(replay) = groups
+            .iter()
+            .find(|g| g.group == state.group)
+            .and_then(|g| g.replay.as_ref())
+        {
+            findings.push(replay_finding(config, replay));
+            continue;
+        }
         let limits = config.backlog_limits(&state.group);
         let configured = configured.contains(&state.group);
         let subject = match configured {
@@ -801,6 +908,42 @@ fn backlog_findings(
     findings
 }
 
+/// The finding of a replay's group: a Warn at or above 80 % of a `log.replay.max_backlog` limit
+/// (above it the replay fails), Ok otherwise. It never blocks a reader and is never an orphan.
+fn replay_finding(config: &Config, replay: &walle_api::dto::ReplayGroupView) -> Finding {
+    let limits = config.log.replay.limits();
+    let near = |value: u64, max: Option<u64>| {
+        max.is_some_and(|max| u128::from(value) * 100 >= u128::from(max) * NEAR_LIMIT_PERCENT)
+    };
+    let severity = match near(replay.held_bytes, limits.max_bytes)
+        || near(replay.held_entries, limits.max_messages)
+    {
+        true => Severity::Warn,
+        false => Severity::Ok,
+    };
+    let limit = match (limits.max_bytes, limits.max_messages) {
+        (None, None) => "with no limit".to_owned(),
+        (bytes, messages) => {
+            let bytes = bytes.map(|max| bytesize::ByteSize(max).to_string());
+            let messages = messages.map(|max| format!("{max} entries"));
+            let limits: Vec<String> = bytes.into_iter().chain(messages).collect();
+            format!("and fails above {}", limits.join(" or "))
+        }
+    };
+    Finding::new(
+        &format!("replay {}", replay.id),
+        "backlog",
+        severity,
+        format!(
+            "of pipeline {}: it alone holds {} entries, {} of the log, {limit} \
+             (log.replay.max_backlog)",
+            replay.pipeline,
+            replay.held_entries,
+            bytesize::ByteSize(replay.held_bytes),
+        ),
+    )
+}
+
 /// The namespaces of the log against this config (decisions N8, N9): a Fail per pipeline whose
 /// consumer group records another source's namespace (its workers refuse it,
 /// `NamespaceMismatch`), and a finding per namespace no group reads, held to `log.backlog`: a
@@ -873,6 +1016,8 @@ fn namespace_findings(config: &Config, usage: &LogUsage) -> Vec<Finding> {
 fn orphan_findings(config: &Config, orphans: &[(String, i64)]) -> Vec<Finding> {
     orphans
         .iter()
+        // A replay's group is never an orphan, whatever an older walle recorded.
+        .filter(|(group, _)| is_replay_group(group).is_none())
         .map(|(group, first_seen)| {
             let at = |micros: i64| {
                 let at = std::time::UNIX_EPOCH
@@ -1022,6 +1167,145 @@ pipelines:
         assert!(out.contains("fail  pipeline p1: sink:"), "{out}");
         assert!(!out.contains("s3cr3tTok"), "{out}");
         assert!(!out.contains("abcd1234"), "{out}");
+    }
+
+    /// A replay may hold more than `log.backlog` lets a pipeline fall behind: a warning, per
+    /// limit.
+    #[tokio::test]
+    async fn check_warns_on_a_replay_limit_above_the_backlog() {
+        for (backlog, replay, warned) in [
+            (
+                "{ max_bytes: 1GiB }",
+                "{ max_bytes: 2GiB }",
+                Some("max_bytes"),
+            ),
+            (
+                "{ max_bytes: 1GiB }",
+                "{ max_bytes: null }",
+                Some("max_bytes"),
+            ),
+            (
+                "{ max_messages: 10 }",
+                "{ max_messages: 11 }",
+                Some("max_messages"),
+            ),
+            ("{ max_bytes: 1GiB }", "{ max_bytes: 1GiB }", None),
+            ("{ max_bytes: null }", "{ max_bytes: 2GiB }", None),
+            ("{ max_messages: 10 }", "{ max_messages: null }", None),
+        ] {
+            let yaml = MINIMAL.replace(
+                "sources:",
+                &format!(
+                    "log: {{ backlog: {backlog}, replay: {{ max_backlog: {replay} }} }}\nsources:"
+                ),
+            );
+            let (ok, out) = check_yaml(&yaml, false, false).await;
+            assert!(ok, "{out}");
+            let found = out
+                .lines()
+                .find(|l| l.starts_with("warn  log: replay_max_backlog: "));
+            match warned {
+                None => assert_eq!(found, None, "{backlog} {replay}: {out}"),
+                Some(field) => assert!(
+                    found.is_some_and(|l| l.contains(field) && l.contains("log.backlog")),
+                    "{backlog} {replay}: {out}"
+                ),
+            }
+        }
+    }
+
+    /// Without replays in the config its default limit is no news, whatever `log.backlog` is; with
+    /// a replay target it is.
+    #[tokio::test]
+    async fn check_says_nothing_of_replay_limits_without_replays() {
+        let yaml = MINIMAL.replace(
+            "sources:",
+            "log: { backlog: { max_bytes: 1GiB } }\nsources:",
+        );
+        let (ok, out) = check_yaml(&yaml, false, false).await;
+        assert!(ok && !out.contains("replay_max_backlog"), "{out}");
+        let yaml = yaml.replace(
+            "sink: { kind: stdout }",
+            "sink: { kind: stdout }, replay: { targets: { side: { kind: stdout } } }",
+        );
+        let (ok, out) = check_yaml(&yaml, false, false).await;
+        assert!(ok && out.contains("replay_max_backlog"), "{out}");
+    }
+
+    /// With `log.retention.keep: 0` a replay target has nothing to replay: a hint, not a
+    /// failure.
+    #[tokio::test]
+    async fn check_hints_at_replay_targets_with_nothing_kept() {
+        let targets = "sink: { kind: stdout }, replay: { targets: { side: { kind: stdout } } }";
+        let with_targets = MINIMAL.replace("sink: { kind: stdout }", targets);
+        let hint = "warn  pipeline p1: replay: it has replay targets, but log.retention.keep is 0";
+        let (ok, out) = check_yaml(&with_targets, false, false).await;
+        assert!(ok, "{out}");
+        assert!(out.contains(hint), "{out}");
+        let kept = with_targets.replace("sources:", "log: { retention: { keep: 1h } }\nsources:");
+        let (_, out) = check_yaml(&kept, false, false).await;
+        assert!(!out.contains(hint), "{out}");
+        let (_, out) = check_yaml(MINIMAL, false, false).await;
+        assert!(!out.contains(hint), "{out}");
+    }
+
+    /// A route that names the topic names it for a replay target of the same kind too: a hint. One
+    /// that sets headers or the key does not, nor is there one without targets or for another kind.
+    #[cfg(feature = "kafka")]
+    #[tokio::test]
+    async fn check_hints_at_a_route_that_replaces_a_targets_address() {
+        let yaml = |route: &str, target: &str| {
+            let sink = "kind: kafka, config: { brokers: 'b:9092', topic: live }";
+            let sink = format!(
+                "sink: {{ {sink} }}, route: {{ {route} }}, \
+                 replay: {{ targets: {{ side: {{ {target} }} }} }}"
+            );
+            let kept = MINIMAL.replace("sources:", "log: { retention: { keep: 1h } }\nsources:");
+            kept.replace("sink: { kind: stdout }", &sink)
+        };
+        let side = "kind: kafka, config: { brokers: 'b:9092', topic: side }";
+        let hint = "warn  pipeline p1: replay: its route sets topic, which takes the place of the \
+                    address of its replay targets too (side)";
+        let (ok, out) = check_yaml(&yaml("topic: \"'live'\"", side), false, false).await;
+        assert!(ok, "{out}");
+        assert!(out.contains(hint), "{out}");
+        let harmless = "key: \"'k'\", headers: \"{'a': 'b'}\"";
+        let (_, out) = check_yaml(&yaml(harmless, side), false, false).await;
+        assert!(out.contains("replay target side: sink"), "{out}");
+        assert!(!out.contains("its route sets"), "{out}");
+    }
+
+    /// A replay target is checked like a pipeline's sink, under its own name.
+    #[tokio::test]
+    async fn replay_targets_are_checked() {
+        let with = |target: &str| {
+            let replay =
+                format!("sink: {{ kind: stdout }}, replay: {{ targets: {{ side: {target} }} }}");
+            MINIMAL.replace("sink: { kind: stdout }", &replay)
+        };
+        let (ok, out) = check_yaml(
+            &with("{ kind: webhook, config: { url: 'http://h/x' } }"),
+            false,
+            false,
+        )
+        .await;
+        assert!(ok, "{out}");
+        assert!(
+            out.contains("ok    pipeline p1 replay target side: sink: webhook, at_least_once"),
+            "{out}"
+        );
+        let (ok, out) = check_yaml(
+            &with("{ kind: webhook, config: { url: 'nope://s3cretpart' } }"),
+            false,
+            false,
+        )
+        .await;
+        assert!(!ok, "{out}");
+        assert!(
+            out.contains("fail  pipeline p1 replay target side: sink: "),
+            "{out}"
+        );
+        assert!(!out.contains("s3cretpart"), "{out}");
     }
 
     #[test]
@@ -1244,6 +1528,22 @@ pipelines:
         );
     }
 
+    /// `--connect` looks at a replay target's server too.
+    #[tokio::test]
+    #[cfg(feature = "nats")]
+    async fn check_connects_to_replay_targets() {
+        let target = "{ kind: nats, delivery: exactly_once, \
+                      config: { servers: 'nats://127.0.0.1:1', subject: 'cdc.{table}' } }";
+        let replay =
+            format!("sink: {{ kind: stdout }}, replay: {{ targets: {{ side: {target} }} }}");
+        let yaml = MINIMAL.replace("sink: { kind: stdout }", &replay);
+        let config = Config::parse_with_env(&yaml, |_| None).unwrap();
+        let findings = sink_findings(&config).await;
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].subject, "pipeline p1 replay target side");
+        assert_eq!(findings[0].severity, Severity::Fail);
+    }
+
     #[tokio::test]
     #[cfg(feature = "redis")]
     async fn check_reports_unreachable_redis_as_fail() {
@@ -1347,6 +1647,49 @@ pipelines:
         let config = Config::load(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         config
+    }
+
+    /// The findings of a log without replays.
+    fn backlog_findings(
+        config: &Config,
+        usage: &LogUsage,
+        configured: &std::collections::BTreeSet<String>,
+    ) -> Vec<Finding> {
+        super::backlog_findings(config, usage, &[], configured)
+    }
+
+    /// A replay's group is judged on what it alone holds against `log.replay.max_backlog`: over
+    /// every `log.backlog` limit and in no config, it is neither a block nor an orphan.
+    #[test]
+    fn check_shows_a_replay_group_as_a_replay() {
+        let config = load(&format!(
+            "{MINIMAL}log: {{ backlog: {{ max_messages: 1 }}, \
+             replay: {{ max_backlog: {{ max_messages: 10 }} }} }}\n"
+        ));
+        let usage = usage(&[("gone~rp-7", 50, 5_000, 0)]);
+        for (entries, severity) in [(7, Severity::Ok), (8, Severity::Warn)] {
+            let hold = ReplayHold {
+                group: "gone~rp-7".into(),
+                namespace: "main".into(),
+                partition: 0,
+                entries,
+                bytes: 700,
+            };
+            let findings = super::backlog_findings(&config, &usage, &[hold], &ids(&config));
+            let [f] = &findings[..] else {
+                panic!("{findings:?}")
+            };
+            assert_eq!((f.subject.as_str(), f.severity), ("replay rp-7", severity));
+            assert!(
+                f.message.contains(&format!(
+                    "of pipeline gone: it alone holds {entries} entries"
+                )) && f.message.contains("fails above 10.0 GiB or 10 entries"),
+                "{}",
+                f.message
+            );
+            assert!(!f.message.contains("forget"), "{}", f.message);
+        }
+        assert!(orphan_findings(&config, &[("gone~rp-7".to_owned(), 0)]).is_empty());
     }
 
     fn usage(groups: &[(&str, u64, u64, i64)]) -> LogUsage {

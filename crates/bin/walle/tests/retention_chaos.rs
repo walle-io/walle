@@ -28,13 +28,15 @@ use walle_core::health::Readiness;
 use walle_core::instances::{Instance, InstanceRegistry, InstanceReport, Totals};
 use walle_core::log::{ConsumerGroup, ConsumerLease, LogNamespaces, LogStore, Offset, WriterLease};
 use walle_core::parking::ParkingStore;
-use walle_core::retention::{BacklogDiscard, BacklogLimits, LogRetention};
+use walle_core::retention::{BacklogDiscard, BacklogLimits, LogRetention, ReplayLimits};
 use walle_core::sink::{BatchOutcome, DeliveryGuarantee, Sink, SinkError};
 use walle_core::{Change, SourceId};
 use walle_log_sql::PgLog;
 use walle_telemetry::LogMetrics;
 use walle_testkit::pg::PgContainer;
-use walle_testkit::{MemoryInstances, MemoryParking, MemorySchemaRegistry, MemoryTxnSink};
+use walle_testkit::{
+    MemoryInstances, MemoryLog, MemoryParking, MemoryReplays, MemorySchemaRegistry, MemoryTxnSink,
+};
 use walle_worker::{FailurePolicy, RetryPolicy, Worker, WorkerConfig, WorkerError};
 
 const PARTITIONS: u32 = 8;
@@ -285,6 +287,10 @@ fn spawn_janitor(log: ProcLog, registry: Arc<dyn InstanceRegistry>) -> JoinHandl
             .collect(),
         sources: vec![A.into(), B.into()],
         registry,
+        // No replays: these logs have none.
+        replays: Arc::new(MemoryReplays::new(Arc::new(MemoryLog::new(1)))),
+        replay_limits: ReplayLimits::default(),
+        replay_leases: false,
     };
     // The paused pipeline blocks at `BLOCK_AT` entries, which its pause exceeds; nothing else
     // has a limit.

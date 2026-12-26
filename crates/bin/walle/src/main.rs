@@ -7,12 +7,12 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{EnvFilter, Layer as _};
 use walle::{
     admin, backfill, check,
-    cli::{Cli, Command, LogFormat, Role},
+    cli::{self, Cli, Command, LogFormat, Role},
     cluster_cmd,
     config::{Config, LogMasker},
     describe, dev_cmd, dlq, health, log_cmd,
     masking::MaskingMakeWriter,
-    migrate, run, schemas, shutdown as stop, token, types_cmd,
+    migrate, replay_cmd, run, schemas, shutdown as stop, token, types_cmd,
 };
 use walle_core::health::Readiness;
 use walle_telemetry::Telemetry;
@@ -22,7 +22,17 @@ const ADMIN_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+            let Some(text) = cli::redacted_usage_error(&args, &e) else {
+                e.exit();
+            };
+            eprintln!("{text}");
+            return std::process::ExitCode::from(2);
+        }
+    };
     // A process pool's child (plan 16e): before any config, logging or telemetry, since it has
     // none; its stdout and stderr are logged by its parent.
     #[cfg(feature = "python")]
@@ -93,6 +103,7 @@ async fn try_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             Command::Dlq(_)
                 | Command::Log(_)
                 | Command::Backfill(_)
+                | Command::Replay(_)
                 | Command::Dev(_)
                 | Command::Schemas(_)
                 | Command::Types(_)
@@ -183,6 +194,27 @@ async fn try_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let e = config.interpolated.mask(e.to_string());
             tracing::error!(error = %e, "backfill command failed");
             return Err(e.into());
+        }
+        return Ok(());
+    }
+    if let Some(Command::Replay(args)) = cli.command {
+        // Unlocked, both: logs reach stderr from other threads too.
+        let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+        let run = replay_cmd::connect_and_run_replay(
+            &config,
+            &cli.config,
+            args.action,
+            &mut out,
+            &mut err,
+        );
+        if let Err(e) = run.await {
+            use std::io::Write as _;
+            let code = e.exit_code();
+            let e = config.interpolated.mask(e.to_string());
+            tracing::error!(error = %e, "replay command failed");
+            // Not `eprintln!`: with standard error closed it would panic, and lose the code.
+            let _ = writeln!(std::io::stderr(), "error: {e}");
+            std::process::exit(code.into());
         }
         return Ok(());
     }

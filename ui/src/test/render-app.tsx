@@ -47,6 +47,7 @@ export async function renderApp({
       "GET /api/v1/cluster": () =>
         json({ mode: "single", members: [], leases: [] }),
       "GET /api/v1/log": () => json(logStatus()),
+      "GET /api/v1/replays": () => json([]),
       ...routes,
     })
   );

@@ -1802,7 +1802,7 @@
   border-style: dashed;
 }
 
-.walle-flow__soon {
+.walle-flow__extra {
   display: flex;
   gap: 0.5rem;
   align-items: center;
@@ -1814,7 +1814,7 @@
   border-top: 1px dashed var(--border);
 }
 
-.walle-flow__soon > span:first-child {
+.walle-flow__extra > span:first-child {
   font-size: inherit;
 }
 

@@ -10,6 +10,11 @@ export interface ConfirmDialogProps {
   /** When set, the operator must type exactly this text before confirming. */
   confirmText?: string;
   description?: ReactNode;
+  /**
+   * The other button's label. "Cancel" unless the action itself cancels something, where that
+   * would say the opposite of what it does.
+   */
+  dismissLabel?: string;
   /** Why the action failed; shown inside the dialog, since a modal hides the toast viewer. */
   error?: ReactNode;
   onConfirm: () => void;
@@ -30,6 +35,7 @@ export function ConfirmDialog({
   error,
   confirmLabel,
   confirmText,
+  dismissLabel = "Cancel",
   tone = "default",
   pending = false,
   onConfirm,
@@ -69,7 +75,7 @@ export function ConfirmDialog({
       description={description}
       footer={
         <>
-          <Button onClick={cancel}>Cancel</Button>
+          <Button onClick={cancel}>{dismissLabel}</Button>
           <Button
             disabled={!ready}
             onClick={confirm}

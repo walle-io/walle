@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
+use walle_core::replay::{ReplayState, WaitReason};
 use walle_core::retention::{BacklogDiscard, BacklogLimits};
 
 /// Who manages a resource. Sources and pipelines come from the YAML config, so the API only
@@ -130,6 +131,9 @@ pub struct PipelineStatus {
     /// The source id.
     pub source: String,
     pub sink: SinkView,
+    /// The sinks a replay can deliver to besides the pipeline's own (`replay.targets`), by
+    /// name.
+    pub replay_targets: Vec<ReplayTargetView>,
     pub tables: TablesView,
     /// The ops that pass.
     pub ops: Vec<String>,
@@ -238,9 +242,9 @@ pub struct ClusterMember {
 /// One lease row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct ClusterLease {
-    /// `reader:<source>` or `partition:<pipeline>:<n>`.
+    /// `reader:<source>`, `partition:<pipeline>:<n>` or `replay:<replay id>`.
     pub name: String,
-    /// `reader` or `partition`.
+    /// `reader`, `partition` or `replay`.
     pub kind: String,
     #[schema(required = true)]
     pub source: Option<String>,
@@ -267,6 +271,18 @@ pub struct SinkView {
     pub kind: String,
     /// `at_most_once`, `at_least_once` or `exactly_once`.
     pub delivery: String,
+}
+
+/// A replay target of a pipeline: its name, kind and delivery, never its config.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplayTargetView {
+    pub name: String,
+    pub kind: String,
+    /// `at_most_once`, `at_least_once` or `exactly_once`.
+    pub delivery: String,
+    /// The fields of the pipeline's `route` that decide where its changes go, instead of the
+    /// target's own address. Empty when they go where the target's config says.
+    pub routed_by: Vec<String>,
 }
 
 /// The tables a pipeline selects.
@@ -391,7 +407,7 @@ pub struct LogStatus {
     /// Consumer groups whose pipeline no running instance has.
     pub orphans: Vec<OrphanView>,
     /// Every consumer group in the log with its backlog, by group id, whether or not its
-    /// pipeline is configured anywhere.
+    /// pipeline is configured anywhere. A replay's group has `replay` set.
     pub groups: Vec<GroupBacklogView>,
     pub retention: RetentionView,
 }
@@ -410,7 +426,29 @@ pub struct GroupBacklogView {
     /// Whether a running instance's config has this pipeline (for `walle log status`, the
     /// local config counts too). An unconfigured group holds retention until it is forgotten
     /// (after `log.orphan_grace`, or by `walle log forget-group`), and never blocks a reader.
+    /// For a replay's group: whether one has the pipeline it replays.
     pub configured: bool,
+    /// Set when this is not a pipeline's group but a replay's: it holds the log until the replay
+    /// ends, has no backlog limits, never blocks a reader and is never orphaned.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay: Option<ReplayGroupView>,
+}
+
+/// The replay a consumer group belongs to, and what it alone holds in the log: changes every
+/// pipeline is past and that are older than `log.retention.keep`. Above
+/// `log.replay.max_backlog` the replay fails.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplayGroupView {
+    /// The replay's id.
+    pub id: String,
+    /// The pipeline it replays to.
+    pub pipeline: String,
+    /// Entries only it holds; those that other replays hold too count. Entries that are just
+    /// turning `log.retention.keep` old may be counted slightly early or late when they were not
+    /// appended in time order.
+    pub held_entries: u64,
+    /// Payload bytes of those entries.
+    pub held_bytes: u64,
 }
 
 /// One namespace of the log: the source's own partitions, or the shared range.
@@ -681,6 +719,224 @@ impl std::fmt::Debug for TokenSignIn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Logout {
     pub redirect: String,
+}
+
+/// Where a replay is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = ReplayState)]
+pub enum ReplayStateDto {
+    /// Waiting for a runner.
+    Pending,
+    /// A runner is delivering it.
+    Running,
+    /// Every selected change was delivered, filtered or skipped.
+    Completed,
+    /// Stopped by an operator; changes already delivered stay delivered.
+    Cancelled,
+    /// Stopped by an error, in `error`.
+    Failed,
+}
+
+impl From<ReplayState> for ReplayStateDto {
+    fn from(state: ReplayState) -> Self {
+        match state {
+            ReplayState::Pending => Self::Pending,
+            ReplayState::Running => Self::Running,
+            ReplayState::Completed => Self::Completed,
+            ReplayState::Cancelled => Self::Cancelled,
+            ReplayState::Failed => Self::Failed,
+        }
+    }
+}
+
+/// How a replay's ranges were chosen.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReplaySelectionView {
+    /// By append time, `since` inclusive and `until` exclusive (RFC 3339, UTC).
+    Time { since: String, until: String },
+    /// By the offset ranges given.
+    Offsets,
+}
+
+/// One partition's range of a replay, `[from, to)`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplayRangeView {
+    pub partition: u32,
+    pub from: u64,
+    pub to: u64,
+    /// The next offset to deliver; `null` when none was recorded.
+    #[schema(required = true)]
+    pub cursor: Option<u64>,
+}
+
+/// Changes of one partition, all in `[from, to)`, that a replay may not have delivered although it
+/// is past them.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplayUndeliveredView {
+    pub partition: u32,
+    pub from: u64,
+    pub to: u64,
+    /// How many of the changes in the range.
+    pub changes: u64,
+}
+
+/// What a replay that does not move waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = ReplayWaitReason)]
+pub enum ReplayWaitReasonDto {
+    /// Its pipeline is paused.
+    Paused,
+    /// The sink fails, or does not answer.
+    Sink,
+    /// An enrichment lookup fails, or does not answer.
+    Lookup,
+    /// A Python call does not finish.
+    Python,
+    /// The log cannot be read or written.
+    Log,
+    /// Something that is needed to prepare its run is away.
+    Setup,
+    /// As many replays of its pipeline run as may at once (`log.replay.max_running`).
+    MaxRunning,
+    /// No live instance can run it.
+    NoInstance,
+}
+
+impl From<WaitReason> for ReplayWaitReasonDto {
+    fn from(reason: WaitReason) -> Self {
+        match reason {
+            WaitReason::Paused => Self::Paused,
+            WaitReason::Sink => Self::Sink,
+            WaitReason::Lookup => Self::Lookup,
+            WaitReason::Python => Self::Python,
+            WaitReason::Log => Self::Log,
+            WaitReason::Setup => Self::Setup,
+            WaitReason::MaxRunning => Self::MaxRunning,
+            WaitReason::NoInstance => Self::NoInstance,
+        }
+    }
+}
+
+/// Why an open replay does not move.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplayWaitingView {
+    pub reason: ReplayWaitReasonDto,
+    /// The reason in full. It never quotes an error's own message, which can hold row data and is
+    /// in walle's log.
+    pub message: String,
+    /// Since when, as far as is known (RFC 3339, UTC).
+    pub since: String,
+    /// How often in a row it was tried in vain; `null` when nothing was tried again.
+    #[schema(required = true)]
+    pub attempts: Option<u32>,
+}
+
+/// Why a replay failed.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplayErrorView {
+    /// What went wrong. Why a change failed is said in walle's own words: what a sink, a transform
+    /// or a function said of it can hold row values, and is only in walle's log. A run that cannot
+    /// start can quote the error of a function's import or of the sink's setup; that run has read
+    /// no change.
+    pub message: String,
+    /// Where the refused change is; absent when the failure was not one change's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partition: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+}
+
+/// One replay of the log.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReplayView {
+    /// `rp-<n>-<random>`.
+    pub id: String,
+    pub pipeline: String,
+    /// The source whose log it reads.
+    pub source: String,
+    /// The replay target; `null` for the pipeline's own sink.
+    #[schema(required = true)]
+    pub target: Option<String>,
+    /// The delivery guarantee of that sink as this instance is configured; `null` when its
+    /// config no longer has the pipeline or the target.
+    #[schema(required = true)]
+    pub delivery: Option<String>,
+    /// The fields of the pipeline's `route` that decide where the changes go, instead of the named
+    /// target's own address: they may go to the same place as live ones. Empty when they go where
+    /// the target's config says, and without a target.
+    pub routed_by: Vec<String>,
+    pub state: ReplayStateDto,
+    pub selection: ReplaySelectionView,
+    pub ranges: Vec<ReplayRangeView>,
+    /// The selected tables, as `schema.table`; empty for every table.
+    pub tables: Vec<String>,
+    /// The selected keys, an array of key objects: row data, so only with `data:read`. A string
+    /// that says so when the stored keys do not decode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = serde_json::Value)]
+    pub keys: Option<serde_json::Value>,
+    /// How many keys are selected (0: every key); `null` when the stored keys do not decode.
+    #[schema(required = true)]
+    pub key_count: Option<u64>,
+    /// Changes per second; `null` for no limit.
+    #[schema(required = true)]
+    pub rate: Option<u32>,
+    /// Changes the target took and walle committed. After a cancel or a failure, up to one batch per
+    /// partition past the cursor may have arrived besides.
+    pub delivered: u64,
+    /// Changes the selection or the pipeline's current config left out.
+    pub filtered: u64,
+    /// Changes dropped by a transform failure under `on_transform_error: skip`.
+    pub skipped: u64,
+    /// Whether the three counts are all there will be. False while it is open; and after a cancel
+    /// or a failure until its last run has told what it counted, usually about a second. If that
+    /// run's process died, it stays false: at least that many.
+    pub counts_final: bool,
+    /// Changes an `at_most_once` replay is past and that may not have reached the target, because
+    /// it commits a change before it sends it. Always 0 under the other guarantees.
+    pub undelivered: u64,
+    /// Where they are. The ranges can hold changes that did arrive.
+    pub undelivered_ranges: Vec<ReplayUndeliveredView>,
+    /// Log entries from the cursors to the ends of the ranges: an upper bound of what is left.
+    /// `null` when a cursor is not known.
+    #[schema(required = true)]
+    pub entries_left: Option<u64>,
+    /// Log entries that only this replay keeps from being trimmed; `null` when not read.
+    #[schema(required = true)]
+    pub held_entries: Option<u64>,
+    /// Their payload bytes.
+    #[schema(required = true)]
+    pub held_bytes: Option<u64>,
+    /// Why it does not move; `null` when it does, when it has ended, or when it is not known.
+    #[schema(required = true)]
+    pub waiting: Option<ReplayWaitingView>,
+    #[schema(required = true)]
+    pub error: Option<ReplayErrorView>,
+    /// Something to tell the operator: a replay that may not have done what was asked (changes
+    /// that may not have reached the target, keys that matched nothing), or why its progress is
+    /// not shown.
+    #[schema(required = true)]
+    pub warning: Option<String>,
+    /// How to have the rest sent, for a replay that ended before it had delivered everything: which
+    /// offsets a new replay takes, and what to know before. `null` when nothing is left, and
+    /// until it has ended.
+    #[schema(required = true)]
+    pub next_step: Option<String>,
+    /// The epoch of the latest runner; 0 before the first.
+    pub epoch: u64,
+    /// Who started it.
+    #[schema(required = true)]
+    pub created_by: Option<String>,
+    /// RFC 3339, UTC.
+    pub created_at: String,
+    /// RFC 3339, UTC.
+    pub updated_at: String,
+    /// When it completed, was cancelled or failed (RFC 3339, UTC); `null` until then.
+    #[schema(required = true)]
+    pub finished_at: Option<String>,
 }
 
 #[cfg(test)]

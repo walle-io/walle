@@ -1,6 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link, Outlet, useLocation } from "@tanstack/react-router";
-import { Archive, Database, LayoutDashboard, Menu } from "lucide-react";
+import {
+  Archive,
+  Database,
+  History,
+  LayoutDashboard,
+  Menu,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useId, useState } from "react";
 import { useCan, useMe } from "../auth/me";
@@ -123,7 +129,7 @@ function SourceLinks({ onNavigate }: { onNavigate?: () => void }) {
   ));
 }
 
-/** The navigation: overview, backfills, every pipeline with its state, every source. */
+/** The navigation: overview, backfills, replays, every pipeline with its state, every source. */
 function Rail({ onNavigate }: { onNavigate?: () => void }) {
   const me = useMe().data;
   return (
@@ -148,6 +154,12 @@ function Rail({ onNavigate }: { onNavigate?: () => void }) {
             <Link className={ITEM} onClick={onNavigate} to="/backfills">
               <Archive aria-hidden="true" className="size-4 shrink-0" />
               Backfills
+            </Link>
+          </li>
+          <li>
+            <Link className={ITEM} onClick={onNavigate} to="/replays">
+              <History aria-hidden="true" className="size-4 shrink-0" />
+              Replays
             </Link>
           </li>
         </ul>

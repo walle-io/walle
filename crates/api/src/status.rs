@@ -31,8 +31,9 @@ use crate::cluster::{self, ClusterSource};
 use crate::dto::{
     BackfillThrottleState, BackfillThrottleView, Backlog, BacklogState, BacklogView,
     ClusterViewBody, ComponentState, DiscardView, LogLag, LogStatus, ManagedBy, ObservedPause,
-    ParkedSummary, PartitionLag, PauseView, PipelineRates, PipelineState, PipelineStatus, SinkView,
-    SlotStats, SourceRates, SourceStatus, TablesView, Usage, pause_growth_warning,
+    ParkedSummary, PartitionLag, PauseView, PipelineRates, PipelineState, PipelineStatus,
+    ReplayTargetView, SinkView, SlotStats, SourceRates, SourceStatus, TablesView, Usage,
+    pause_growth_warning,
 };
 use crate::error::ApiError;
 use crate::ops::log::{limits_view, live, live_block_map, source_blocked};
@@ -454,8 +455,13 @@ impl StatusService {
             .iter()
             .map(|p| p.description.id.clone())
             .collect();
+        let keep = self.catalog.log.keep;
+        let holds = crate::ops::log::replay_holds(self.retention.as_ref(), &usage, keep)
+            .await
+            .map_err(|e| unavailable("log")(&e))?;
         Ok(crate::ops::log::log_status(
             &usage,
+            &holds,
             physical_bytes,
             orphans,
             &listing,
@@ -639,6 +645,16 @@ impl StatusService {
                 kind: d.sink_kind.clone(),
                 delivery: d.delivery.clone(),
             },
+            replay_targets: entry
+                .replay_targets
+                .iter()
+                .map(|(name, to)| ReplayTargetView {
+                    name: name.clone(),
+                    kind: to.kind.clone(),
+                    delivery: to.delivery.clone(),
+                    routed_by: to.routed_by.clone(),
+                })
+                .collect(),
             tables: TablesView {
                 include: d.tables_include.clone(),
                 exclude: d.tables_exclude.clone(),
@@ -854,6 +870,7 @@ mod tests {
                 selected_tables: None,
             },
             exhausted_skip: false,
+            replay_targets: Default::default(),
             limits: walle_core::retention::BacklogLimits::default(),
             transform: Arc::new(walle_transform::Transform::identity()),
         };
@@ -979,6 +996,7 @@ mod tests {
                 ..base.pipelines[0].description.clone()
             },
             exhausted_skip: false,
+            replay_targets: Default::default(),
             limits: BacklogLimits::default(),
             transform: Arc::clone(&base.pipelines[0].transform),
         };
@@ -1451,31 +1469,35 @@ mod tests {
             id: &str,
             estimated_rows: Option<u64>,
             plan: walle_core::backfill::StartPlan,
+            fence: Option<&WriterLease>,
         ) -> Result<walle_core::backfill::Backfill, walle_core::backfill::BackfillError> {
-            self.0.start(id, estimated_rows, plan).await
+            self.0.start(id, estimated_rows, plan, fence).await
         }
         async fn chunk_done(
             &self,
             id: &str,
             range: u32,
             done: walle_core::backfill::ChunkDone,
+            fence: Option<&WriterLease>,
         ) -> Result<walle_core::backfill::Backfill, walle_core::backfill::BackfillError> {
-            self.0.chunk_done(id, range, done).await
+            self.0.chunk_done(id, range, done, fence).await
         }
         async fn record_key(
             &self,
             id: &str,
             key_source: walle_core::backfill::KeySource,
             key_columns: Vec<String>,
+            fence: Option<&WriterLease>,
         ) -> Result<walle_core::backfill::Backfill, walle_core::backfill::BackfillError> {
-            self.0.record_key(id, key_source, key_columns).await
+            self.0.record_key(id, key_source, key_columns, fence).await
         }
         async fn note_error(
             &self,
             id: &str,
             error: &str,
+            fence: Option<&WriterLease>,
         ) -> Result<walle_core::backfill::Backfill, walle_core::backfill::BackfillError> {
-            self.0.note_error(id, error).await
+            self.0.note_error(id, error, fence).await
         }
         async fn fail(
             &self,
@@ -1495,8 +1517,9 @@ mod tests {
             &self,
             source: &SourceId,
             view: &walle_core::backfill::ThrottleView,
+            fence: Option<&WriterLease>,
         ) -> Result<(), walle_core::backfill::BackfillError> {
-            self.0.record_throttle(source, view).await
+            self.0.record_throttle(source, view, fence).await
         }
         async fn throttle(
             &self,

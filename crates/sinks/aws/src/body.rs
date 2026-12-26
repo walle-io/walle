@@ -46,6 +46,7 @@ pub(crate) mod tests {
 
     pub(crate) fn change(text: &str) -> Change {
         Change {
+            replay: None,
             output_index: 0,
             enriched: None,
             source_id: SourceId::from("main"),

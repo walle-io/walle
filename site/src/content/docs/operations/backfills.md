@@ -7,7 +7,8 @@ sidebar:
 
 A backfill copies a table's current rows to the pipelines of its source, through the same log and
 workers as the stream. Use it to seed a new sink, to re-send a table after a sink was wrong, or to
-snapshot everything when a source is first connected.
+snapshot everything when a source is first connected. To send past changes again, in the order they
+happened, use a [replay](/walle/operations/replay/); it needs them to be still in the log.
 
 ## What a sink receives
 

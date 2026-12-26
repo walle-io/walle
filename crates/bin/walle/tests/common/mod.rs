@@ -120,6 +120,7 @@ pub fn decode_element(element: Element) -> Result<Decoded, String> {
         })
         .transpose()?;
     let change = Change {
+        replay: None,
         output_index: 0,
         enriched: None,
         source_id: element.source_id,

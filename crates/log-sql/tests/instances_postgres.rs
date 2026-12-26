@@ -85,4 +85,14 @@ async fn max_recorded_epoch_is_zero_when_empty() {
         .await
         .unwrap();
     assert_eq!(walle_log_sql::max_recorded_epoch(&pool).await.unwrap(), 41);
+    // A runner that died between its claim of the replay and its first partition's.
+    sqlx::query(
+        "INSERT INTO walle.replays \
+             (seq, id, pipeline, namespace, selection, ranges, state, epoch, created_at, updated_at) \
+         VALUES (1, 'rp-1-00000001', 'g', 'src', '\"offsets\"', '[]', 'running', 73, 0, 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(walle_log_sql::max_recorded_epoch(&pool).await.unwrap(), 73);
 }

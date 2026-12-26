@@ -126,6 +126,7 @@ fn loaded(module: &str, pipeline: &str) -> ChildProc {
 fn insert(note: &str) -> Change {
     let schema = orders();
     Change {
+        replay: None,
         source_id: SourceId::from("pg"),
         namespace: "public".into(),
         table: "orders".into(),

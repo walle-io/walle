@@ -20,8 +20,8 @@ use utoipa_axum::routes;
 use crate::authz::{self, Action};
 use crate::error::{ApiError, Problem};
 use crate::routes::{
-    audit, backfills, cluster, controls, devloop, dlq, instances, log, meta, pipelines, schemas,
-    sources, tail,
+    audit, backfills, cluster, controls, devloop, dlq, instances, log, meta, pipelines, replays,
+    schemas, sources, tail,
 };
 use crate::state::ApiState;
 use crate::trace::REQUEST_TIMEOUT;
@@ -40,6 +40,7 @@ use crate::trace::REQUEST_TIMEOUT;
         (name = "dlq", description = "A pipeline's parked changes"),
         (name = "controls", description = "Pausing and resuming pipelines"),
         (name = "backfills", description = "Table backfills"),
+        (name = "replays", description = "Replays of the log"),
         (name = "schemas", description = "Table schema history"),
         (name = "tail", description = "A pipeline's changes, live"),
         (name = "devloop", description = "Dry runs and sample exports of a pipeline"),
@@ -71,6 +72,10 @@ fn api_router() -> OpenApiRouter<ApiState> {
         .routes(routes!(backfills::list, backfills::start))
         .routes(routes!(backfills::get))
         .routes(routes!(backfills::cancel))
+        .routes(routes!(replays::start))
+        .routes(routes!(replays::list))
+        .routes(routes!(replays::get))
+        .routes(routes!(replays::cancel))
         .routes(routes!(schemas::history))
         .routes(routes!(audit::list));
     // Every route above. Streaming routes, and the dev loop's with its own 25 s deadline, are

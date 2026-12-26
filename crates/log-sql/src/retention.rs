@@ -10,6 +10,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use sqlx::Transaction;
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::Postgres;
 use sqlx::types::Json;
@@ -18,7 +19,8 @@ use walle_core::log::{LogError, Offset, SHARED_NAMESPACE};
 use walle_core::parking::OwnerFence;
 use walle_core::retention::{
     BatchSpan, Discard, DiscardKind, FORGET_GROUP_ACTION, FloorRaise, ForgetBy, GroupUsage,
-    LimitKind, LogRetention, LogUsage, PartitionUsage, Trimmed, UnconsumedBound,
+    LimitKind, LogRetention, LogUsage, PartitionUsage, ReplayHold, Trimmed, UnconsumedBound,
+    is_replay_group,
 };
 
 use crate::postgres::{
@@ -111,6 +113,79 @@ macro_rules! group_usage {
         )
     };
 }
+
+/// What each replay group alone holds ([`ReplayHold`]), a row per consumer row of one: group,
+/// logical partition, namespace, entries, bytes. `$1` is `keep` in microseconds.
+///
+/// `seg` is each of the two segments of a row's stream. In it, `first` is the batch the replay
+/// needs first: the one containing `max(cursor, log start)`, none when the segment ends before it.
+/// `needed` is where the pipelines' groups reading the segment are, by the rule of a trim (none:
+/// the head, or 0 in the shared range, which a trim then keeps), and `past` the batch containing
+/// it, or the head. `stop` is where the run from `first` ends: at `past`, or with a `keep` at the
+/// first batch before it that is younger. That one is found by a binary search over the offsets
+/// ([`ReplayHold`] says what it finds when append times are out of order): every step probes the
+/// batch containing the middle and leaves at most half the offsets, so the statement reads some
+/// tens of batches per consumer row whatever the replay holds. Batches are gap-free, so the
+/// offsets and `start_byte`s at the two ends count what is between.
+pub(crate) const REPLAY_HOLDS: &str = "\
+    SELECT r.grp, r.partition, r.namespace, \
+           COALESCE(sum(held.entries), 0)::int8, COALESCE(sum(held.bytes), 0)::int8 \
+    FROM walle.consumer_offsets r \
+    JOIN walle.log_namespaces n ON n.namespace = r.namespace \
+    CROSS JOIN LATERAL ( \
+        VALUES (r.partition, true), (n.base + r.partition, false)) AS seg (p, shared) \
+    LEFT JOIN LATERAL ( \
+        SELECT stop.start_offset - first.start_offset AS entries, \
+               stop.start_byte - first.start_byte AS bytes \
+        FROM walle.log_heads h \
+        JOIN walle.log_starts s ON s.partition = h.partition \
+        CROSS JOIN LATERAL ( \
+            SELECT COALESCE(min(GREATEST(c.next_offset, COALESCE(f.floor_offset, 0))), \
+                            CASE WHEN seg.shared THEN 0 ELSE h.next_offset END) AS pos \
+            FROM walle.consumer_offsets c \
+            LEFT JOIN walle.log_floors f ON f.grp = c.grp AND f.partition = c.partition \
+            WHERE c.partition = r.partition AND c.grp NOT LIKE '%~%' \
+              AND (seg.shared OR c.namespace IS NULL OR c.namespace = r.namespace)) needed \
+        CROSS JOIN LATERAL ( \
+            SELECT start_offset, end_offset, start_byte FROM walle.log_batches \
+            WHERE partition = seg.p AND start_offset >= s.start_offset \
+              AND start_offset <= GREATEST(r.next_offset, s.start_offset) \
+            ORDER BY start_offset DESC LIMIT 1) first \
+        CROSS JOIN LATERAL ( \
+            SELECT start_offset, start_byte FROM ( \
+                (SELECT start_offset, start_byte FROM ( \
+                     SELECT start_offset, end_offset, start_byte FROM walle.log_batches \
+                     WHERE partition = seg.p AND start_offset >= first.start_offset \
+                       AND start_offset <= needed.pos \
+                     ORDER BY start_offset DESC LIMIT 1) containing \
+                 WHERE containing.end_offset > needed.pos) \
+                UNION ALL \
+                SELECT h.next_offset, h.next_byte) ends \
+            ORDER BY start_offset LIMIT 1) past \
+        CROSS JOIN LATERAL ( \
+            WITH RECURSIVE search (lo, hi, hi_byte) AS ( \
+                SELECT first.start_offset, past.start_offset, past.start_byte \
+                UNION ALL \
+                SELECT CASE WHEN mid.young THEN s.lo ELSE mid.end_offset END, \
+                       CASE WHEN mid.young THEN mid.start_offset ELSE s.hi END, \
+                       CASE WHEN mid.young THEN mid.start_byte ELSE s.hi_byte END \
+                FROM search s \
+                CROSS JOIN LATERAL ( \
+                    SELECT start_offset, end_offset, start_byte, \
+                           created_at > now() - $1 * interval '1 microsecond' AS young \
+                    FROM walle.log_batches \
+                    WHERE partition = seg.p AND start_offset >= s.lo \
+                      AND start_offset <= (s.lo + s.hi) / 2 \
+                    ORDER BY start_offset DESC LIMIT 1) mid \
+                WHERE $1 > 0 AND s.lo < s.hi) \
+            SELECT hi AS start_offset, hi_byte AS start_byte FROM search \
+            ORDER BY hi - lo LIMIT 1) stop \
+        WHERE h.partition = seg.p AND first.end_offset > r.next_offset \
+          AND needed.pos > first.start_offset \
+    ) held ON true \
+    WHERE r.grp LIKE '%~%' \
+    GROUP BY r.grp, r.partition, r.namespace \
+    ORDER BY r.grp COLLATE \"C\", r.partition";
 
 /// A row of [`PgLog::usage`]'s statement: kind 0 is a partition (`a` its start, `b` its end),
 /// kind 1 a group (`a` committed, `b` floor).
@@ -214,6 +289,40 @@ impl Drop for VacuumConnection {
     }
 }
 
+/// Move physical partition `p`'s log start to `start` and record what the trim deleted
+/// (`walle_core::log::Deleted`), for replays of a time range: `newest` is its newest append time.
+///
+/// If the start before was not a `recorded` one, an older version had moved it, and what that
+/// deleted was appended by now, by a clock read under this trim's locks. That time never moves
+/// back, and is not below `newest`: where the clock was set back, those are what is known of the
+/// times it had before.
+async fn record_trim(
+    tx: &mut Transaction<'_, Postgres>,
+    p: i32,
+    start: i64,
+    newest: Option<i64>,
+    recorded: bool,
+) -> Result<(), LogError> {
+    sqlx::query(concat!(
+        "UPDATE walle.log_starts \
+         SET start_offset = $2, trimmed_to = $2, \
+             trimmed_newest_us = GREATEST(trimmed_newest_us, $3), \
+             trimmed_unrecorded_us = CASE WHEN $4 THEN trimmed_unrecorded_us \
+                 ELSE GREATEST(trimmed_unrecorded_us, $3, ",
+        micros!("clock_timestamp()"),
+        ") END \
+         WHERE partition = $1"
+    ))
+    .bind(p)
+    .bind(start)
+    .bind(newest)
+    .bind(recorded)
+    .execute(&mut **tx)
+    .await
+    .map_err(backend)?;
+    Ok(())
+}
+
 impl PgLog {
     /// [`trim`](LogRetention::trim) (with no `unconsumed_to`) holding its transaction open: once
     /// it has deleted and moved the log start, it sends on `held` and waits for `release` before
@@ -271,17 +380,24 @@ impl PgLog {
                 .await
                 .map_err(backend)?;
         }
-        let row: Option<(i64, String)> = sqlx::query_as(
-            "SELECT s.start_offset, n.namespace FROM walle.log_starts s \
+        // Whether the start is the recorded one, or without a record the one the partition was
+        // created at (0, or `E_i` for a namespace's). Another was left by an older version, which
+        // records nothing.
+        let row: Option<(i64, String, bool)> = sqlx::query_as(
+            "SELECT s.start_offset, n.namespace, \
+                    COALESCE(s.start_offset = COALESCE(s.trimmed_to, CASE WHEN $3 THEN 0 ELSE \
+                        (SELECT end_offset FROM walle.log_legacy WHERE partition = $2) END), false) \
+             FROM walle.log_starts s \
              JOIN walle.log_namespaces n ON n.base = $1 - $2 \
              WHERE s.partition = $1 FOR UPDATE OF s",
         )
         .bind(p)
         .bind(logical)
+        .bind(shared)
         .fetch_optional(&mut *tx)
         .await
         .map_err(backend)?;
-        let Some((start, namespace)) = row else {
+        let Some((start, namespace, recorded)) = row else {
             return Err(LogError::Backend(
                 format!("partition {partition} has no log start").into(),
             ));
@@ -344,31 +460,34 @@ impl PgLog {
             discard: None,
         };
         let Some(hi) = hi else {
+            // Nothing may ever be deleted here again (the shared range, once it is empty), so an
+            // unrecorded start is recorded now. Once: then it is the recorded one.
+            if !recorded {
+                record_trim(&mut tx, p, start, None, recorded).await?;
+            }
             tx.commit().await.map_err(backend)?;
             return Ok(Some(trimmed));
         };
         // 6. Delete them and move the log start past them.
-        let (batches, entries, bytes): (i64, i64, i64) = sqlx::query_as(
-            "WITH deleted AS ( \
+        let (batches, entries, bytes, newest): (i64, i64, i64, Option<i64>) =
+            sqlx::query_as(concat!(
+                "WITH deleted AS ( \
                  DELETE FROM walle.log_batches \
                  WHERE partition = $1 AND start_offset >= $2 AND start_offset < $3 \
                    AND end_offset <= $3 \
-                 RETURNING end_offset - start_offset AS entries, octet_length(payload) AS bytes) \
-             SELECT count(*), COALESCE(sum(entries), 0)::int8, COALESCE(sum(bytes), 0)::int8 \
-             FROM deleted",
-        )
-        .bind(p)
-        .bind(start)
-        .bind(hi)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(backend)?;
-        sqlx::query("UPDATE walle.log_starts SET start_offset = $2 WHERE partition = $1")
+                 RETURNING end_offset - start_offset AS entries, octet_length(payload) AS bytes, \
+                           created_at) \
+             SELECT count(*), COALESCE(sum(entries), 0)::int8, COALESCE(sum(bytes), 0)::int8, ",
+                micros!("max(created_at)"),
+                " FROM deleted"
+            ))
             .bind(p)
+            .bind(start)
             .bind(hi)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await
             .map_err(backend)?;
+        record_trim(&mut tx, p, hi, newest, recorded).await?;
         // 7. A trim the caller's bound made records what it gave up in this transaction, so no
         // crash can delete the entries without the record (decision N8).
         if let Some(bound) = unconsumed
@@ -476,6 +595,26 @@ impl LogRetention for PgLog {
         Ok(usage)
     }
 
+    /// One statement, one snapshot.
+    async fn replay_holds(&self, keep: Duration) -> Result<Vec<ReplayHold>, LogError> {
+        let keep_micros = i64::try_from(keep.as_micros()).unwrap_or(i64::MAX);
+        let rows: Vec<(String, i32, String, i64, i64)> = sqlx::query_as(REPLAY_HOLDS)
+            .bind(keep_micros)
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(backend)?;
+        Ok(rows
+            .into_iter()
+            .map(|(group, partition, namespace, entries, bytes)| ReplayHold {
+                group,
+                namespace,
+                partition: partition as u32,
+                entries: entries as u64,
+                bytes: bytes as u64,
+            })
+            .collect())
+    }
+
     async fn trim(
         &self,
         physical: u32,
@@ -558,6 +697,10 @@ impl LogRetention for PgLog {
         group: &str,
         raises: &[FloorRaise],
     ) -> Result<Option<Vec<Discard>>, LogError> {
+        // A replay never skips.
+        if is_replay_group(group).is_some() {
+            return Ok(Some(Vec::new()));
+        }
         let partitions = raises
             .iter()
             .map(|r| self.check(r.partition))

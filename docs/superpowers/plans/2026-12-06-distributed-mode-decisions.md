@@ -390,7 +390,8 @@ tagged or released.
   persistent busy escalates to a halt (60 s + 2 `lease_ttl`, 180 s without takeover) as a backstop.
 - **R7 (Task 7): the backfill `fail` fence.** `BackfillStore::fail` takes an optional writer lease and is fenced in SQL
   (D14 precedent), so a stale leader's late `fail` cannot end the new leader's backfill; single mode passes none and is
-  unchanged. `chunk_done` keeps a guard check whose residual is re-copied rows only.
+  unchanged. `chunk_done` keeps a guard check whose residual is re-copied rows only. (Superseded on 2026-12-23: every
+  write of the backfill manager is fenced; see plan 17's decisions, "Execution record".)
 - **R8 (Task 4): the fence on `record_skip`** stays, as the brief and D14 list it. A missing `consumer_offsets` row is an
   accepted, unfenced write (a stale owner always has a row). The fenced statements rely on the system DB's default
   READ COMMITTED isolation; under REPEATABLE READ or SERIALIZABLE a race surfaces as a serialization error (still safe).

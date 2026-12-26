@@ -25,6 +25,8 @@ pipelines:
 - **Failures**: the sink stops at the first failure in a batch (an encoding or write error):
   nothing after it is written, and the rest of the batch is reported retryable, so changes are
   never written past a failed one.
+- **Replays**: a [replayed](/walle/operations/replay/) change has a `replay` field with the replay's
+  `id`, the live idempotency key (`of`) and the replay's `epoch`.
 - **Routing**: the stdout sink declares no `route` fields.
 
 walle's own log lines also go to stdout, so the two are interleaved; change lines are the JSON

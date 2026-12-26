@@ -19,6 +19,7 @@ use walle_core::log::{
 use walle_log_sql::{PgLog, PgLogPools};
 use walle_testkit::log_conformance as c;
 use walle_testkit::pg::PgContainer;
+use walle_testkit::resolve_conformance;
 
 static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
 
@@ -104,6 +105,8 @@ conformance!(
     claim_records_epoch_for_committed_group,
     claim_with_lower_epoch_is_fenced_and_records_nothing,
     floor_is_none_until_raised,
+    claim_existing_without_a_row_writes_nothing,
+    commit_existing_is_a_commit_on_a_row,
 );
 
 conformance!(
@@ -112,7 +115,107 @@ conformance!(
     claim_fresh_group_starts_at_log_start,
     read_below_start_is_truncated,
     read_of_fully_trimmed_partition_is_truncated,
+    join_at_holds_from,
+    join_at_below_start_is_truncated_and_writes_nothing,
+    join_at_returns_an_existing_commit,
+    join_at_races_trim,
+    commit_existing_without_a_row_writes_nothing,
 );
+
+/// Set the append time of the batch of physical partition `physical` starting at `start`.
+async fn set_append_time(log: &PgLog, physical: u32, start: Offset, at: i64) {
+    let set = sqlx::query(
+        "UPDATE walle.log_batches \
+         SET created_at = 'epoch'::timestamptz + $3 * interval '1 microsecond' \
+         WHERE partition = $1 AND start_offset = $2",
+    )
+    .bind(physical as i32)
+    .bind(start.0 as i64)
+    .bind(at)
+    .execute(log.read_pool())
+    .await
+    .unwrap();
+    assert_eq!(set.rows_affected(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn first_offset_at_finds_batch_by_append_time() {
+    let pg = PgContainer::start().await;
+    c::first_offset_at_finds_batch_by_append_time(async |n| rooted(&pg, n).await, set_append_time)
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn oldest_is_the_log_start_and_its_append_time() {
+    let pg = PgContainer::start().await;
+    c::oldest_is_the_log_start_and_its_append_time(async |n| rooted(&pg, n).await, set_append_time)
+        .await;
+}
+
+/// `walle_core::replay::resolve` over this log.
+macro_rules! resolve {
+    ($($check:ident),+ $(,)?) => {$(
+        #[tokio::test]
+        #[ignore = "needs Docker"]
+        async fn $check() {
+            let pg = PgContainer::start().await;
+            resolve_conformance::$check(async |n| rooted(&pg, n).await, set_append_time).await;
+        }
+    )+};
+}
+
+resolve!(
+    resolve_time_range_per_partition,
+    resolve_time_range_edges_follow_offset_order,
+    resolve_offsets_defaults_to_end,
+    resolve_rejects_unknown_partition_and_reversed_range,
+    resolve_empty_selection_names_oldest_entry,
+    resolve_time_refuses_trimmed_partitions,
+    resolve_time_sees_a_trim_between_its_reads,
+    resolve_time_accepts_a_quiet_partition,
+    resolve_time_keeps_the_newest_trimmed_time,
+    resolve_time_allows_a_trim_before_the_range,
+    from_log_start_clamps,
+);
+
+/// A trim as walle ran it before it recorded what it trims: the delete and the start.
+async fn old_trim(log: &PgLog, physical: u32, to: Offset) {
+    let mut tx = log.read_pool().begin().await.unwrap();
+    for sql in [
+        "DELETE FROM walle.log_batches WHERE partition = $1 AND end_offset <= $2",
+        "UPDATE walle.log_starts SET start_offset = $2 WHERE partition = $1",
+    ] {
+        let bound = sqlx::query(sql).bind(physical as i32).bind(to.0 as i64);
+        bound.execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn resolve_time_falls_back_without_a_record() {
+    let pg = PgContainer::start().await;
+    resolve_conformance::resolve_time_falls_back_without_a_record(
+        async |n| rooted(&pg, n).await,
+        set_append_time,
+        old_trim,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn the_unrecorded_time_never_moves_back() {
+    let pg = PgContainer::start().await;
+    resolve_conformance::the_unrecorded_time_never_moves_back(
+        async |n| rooted(&pg, n).await,
+        set_append_time,
+        old_trim,
+    )
+    .await;
+}
 
 #[tokio::test]
 #[ignore = "needs Docker"]
@@ -147,6 +250,16 @@ async fn join_without_a_log_start_fails() {
         }
         other => panic!("expected Backend, got {other:?}"),
     }
+    // `join_at` cannot tell what is retained either: it fails and writes nothing.
+    match log.join_at(&group, &lease, 1, Offset(0)).await {
+        Err(LogError::Backend(e)) => {
+            assert_eq!(e.to_string(), "partition 1 has no log start")
+        }
+        other => panic!("expected Backend, got {other:?}"),
+    }
+    assert!(log.first_offset_at(1, 0).await.is_err());
+    assert!(log.oldest(1).await.is_err());
+    assert_eq!(log.committed(&group, 1).await.unwrap(), None);
     assert_eq!(log.join(&group, &lease, 0).await.unwrap(), Offset(0));
 }
 

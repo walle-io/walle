@@ -20,7 +20,7 @@ use walle_core::log::{
 use walle_core::parking::OwnerFence;
 use walle_core::retention::{
     Discard, DiscardKind, FORGET_GROUP_ACTION, FloorRaise, ForgetBy, LimitKind, LogRetention,
-    PartitionUsage, Trimmed, UnconsumedBound,
+    PartitionUsage, ReplayHold, Trimmed, UnconsumedBound,
 };
 use walle_core::{Change, SourceId};
 
@@ -857,6 +857,220 @@ pub async fn record_skip_is_owner_fenced<L: LogRetention>(
     assert_eq!(root.discards("g", None, 10).await.unwrap().len(), 3);
 }
 
+/// The consumer row of replay `id` of pipeline `p`, at `at`, as a runner takes it.
+async fn replay_at(log: &dyn LogStore, id: &str, partition: u32, at: u64) {
+    let g = group(&format!("p~{id}"));
+    let row = log.join_at(&g, &consumer(), partition, Offset(at)).await;
+    assert_eq!(row.unwrap(), Offset(at));
+}
+
+/// What each replay row alone holds under `keep`, as `(replay id, partition, entries)`; the bytes
+/// are checked against the batches themselves.
+async fn holds<L: LogRetention>(root: &L, keep: Duration) -> Vec<(String, u32, u64)> {
+    let holds = root.replay_holds(keep).await.unwrap();
+    let mut listed = Vec::new();
+    for h in holds {
+        let usage = root.usage().await.unwrap();
+        let row = usage
+            .groups
+            .iter()
+            .find(|g| g.group == h.group && g.partition == h.partition)
+            .expect("a hold is a consumer row's");
+        assert_eq!(row.namespace.as_deref(), Some(h.namespace.as_str()));
+        assert_eq!(h.entries == 0, h.bytes == 0, "{h:?}");
+        let id = h.group.strip_prefix("p~").expect("a replay of p");
+        listed.push((id.to_owned(), h.partition, h.entries));
+    }
+    listed
+}
+
+/// `n` as [`holds`] lists replay `id` in partition 0.
+fn held(id: &str, n: u64) -> (String, u32, u64) {
+    (id.to_owned(), 0, n)
+}
+
+/// A replay's consumer row holds the log like any: a trim stops at its cursor, whatever the
+/// pipelines are past.
+pub async fn replay_group_holds_retention<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
+) {
+    let (root, log) = make(1).await;
+    fill(&*log, 0, 4, 5, &mut 1).await;
+    replay_at(&*log, "rp-1", 0, 5).await;
+    commit(&*log, "p", 0, 20).await;
+    assert_eq!(trim_all(&*root, 0).await.start, Offset(5));
+    assert_eq!(log.read(0, Offset(5), 1).await.unwrap()[0].offset.0, 5);
+}
+
+/// What counts as held by a replay alone ([`ReplayHold`]): whole batches from its cursor that
+/// every pipeline's group is past, each replay of several counting them in full; with no
+/// pipeline's group, everything from the cursor. And it is what a trim deletes once the replay
+/// is gone.
+pub async fn replay_holds_what_it_alone_holds<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
+) {
+    let now = Duration::ZERO;
+    let (root, log) = make(2).await;
+    let mut lsn = 1;
+    fill(&*log, 0, 4, 5, &mut lsn).await;
+    fill(&*log, 1, 1, 5, &mut lsn).await;
+    commit(&*log, "p", 0, 0).await;
+    commit(&*log, "p", 1, 5).await;
+    assert_eq!(root.replay_holds(now).await.unwrap(), []);
+
+    replay_at(&*log, "rp-1", 0, 5).await;
+    replay_at(&*log, "rp-1", 1, 0).await;
+    let rp1 = async |n| assert_eq!(holds(&*root, now).await[0], held("rp-1", n));
+    // The pipeline needs the same entries.
+    rp1(0).await;
+    // In the other partition it is past them.
+    assert_eq!(holds(&*root, now).await[1], ("rp-1".to_owned(), 1, 5));
+    let to = async |name: &str, at| {
+        log.commit(&group(name), &consumer(), 0, Offset(at))
+            .await
+            .unwrap();
+    };
+    // Whole batches: the one the pipeline is inside of is still its own.
+    to("p", 12).await;
+    rp1(5).await;
+    to("p", 20).await;
+    rp1(15).await;
+    // A slow pipeline holds the same entries: the replay alone holds none.
+    commit(&*log, "slow", 0, 5).await;
+    rp1(0).await;
+    // Its floor counts like a commit.
+    let raise = FloorRaise {
+        group: "slow".into(),
+        partition: 0,
+        to: Offset(15),
+        reason: LimitKind::Messages,
+    };
+    root.raise_floors("slow", &[raise]).await.unwrap();
+    rp1(10).await;
+    root.forget_group("slow", ForgetBy::Grace).await.unwrap();
+
+    // A second replay, inside the batch [10, 15), which no trim splits.
+    replay_at(&*log, "rp-2", 0, 12).await;
+    let all = holds(&*root, now).await;
+    assert_eq!(
+        all,
+        [held("rp-1", 15), ("rp-1".into(), 1, 5), held("rp-2", 10)]
+    );
+    // The bytes are the batches'.
+    let namespace = own(&*root, 0).await.namespace;
+    let spans = root.oldest_batches(&namespace, 0, Offset(5), 10).await;
+    let bytes: u64 = spans.unwrap().iter().map(|b| b.bytes).sum();
+    let first = root.replay_holds(now).await.unwrap().remove(0);
+    assert_eq!(
+        first,
+        ReplayHold {
+            group: "p~rp-1".into(),
+            namespace,
+            partition: 0,
+            entries: 15,
+            bytes
+        }
+    );
+    // At the end it holds nothing.
+    log.commit(&group("p~rp-2"), &consumer(), 0, Offset(20))
+        .await
+        .unwrap();
+    assert_eq!(holds(&*root, now).await[2], held("rp-2", 0));
+
+    // What a trim deletes without the replay.
+    assert_eq!(trim_all(&*root, 0).await.start, Offset(5));
+    rp1(15).await;
+    root.forget_group("p~rp-1", ForgetBy::Grace).await.unwrap();
+    let trimmed = trim_all(&*root, 0).await;
+    assert_eq!((trimmed.entries, trimmed.bytes), (15, bytes));
+
+    // No pipeline's group: everything from the cursor counts, the last batch too.
+    let (root, log) = make(1).await;
+    fill(&*log, 0, 3, 5, &mut 1).await;
+    replay_at(&*log, "rp-1", 0, 5).await;
+    assert_eq!(holds(&*root, now).await, [held("rp-1", 10)]);
+}
+
+/// Only batches past `keep` count, up to the first younger one, as a trim stops there.
+/// `set_time(root, physical, start, at)` sets when a batch was appended.
+pub async fn replay_holds_stop_at_keep<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
+    set_time: impl AsyncFn(&L, u32, Offset, i64),
+) {
+    const HOUR: Duration = Duration::from_secs(3600);
+    let (root, log) = make(1).await;
+    fill(&*log, 0, 4, 5, &mut 1).await;
+    commit(&*log, "p", 0, 20).await;
+    replay_at(&*log, "rp-1", 0, 0).await;
+    let at = async |keep| holds(&*root, keep).await[0].2;
+    assert_eq!(at(Duration::ZERO).await, 20);
+    // Everything is kept anyway: the replay holds nothing extra.
+    assert_eq!(at(HOUR).await, 0);
+    let usage = root.usage().await.unwrap();
+    let physical = own(&*root, 0).await.physical;
+    let old = usage.now - 2 * 3_600_000_000;
+    // The third batch is young, the fourth old again.
+    for start in [0, 5, 15] {
+        set_time(&*root, physical, Offset(start), old).await;
+    }
+    assert_eq!(at(HOUR).await, 10);
+    assert_eq!(at(3 * HOUR).await, 0);
+    root.forget_group("p~rp-1", ForgetBy::Grace).await.unwrap();
+    let trimmed = root.trim(physical, HOUR, ALL, None).await.unwrap().unwrap();
+    assert_eq!(trimmed.entries, 10, "what a trim deletes without it");
+}
+
+/// With append times in offset order, the run ends exactly at the first batch younger than `keep`,
+/// wherever that is and wherever the replay is.
+pub async fn replay_holds_find_the_first_young_batch<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
+    set_time: impl AsyncFn(&L, u32, Offset, i64),
+) {
+    const HOUR: Duration = Duration::from_secs(3600);
+    let (root, log) = make(1).await;
+    let mut lsn = 1;
+    let mut starts = vec![0];
+    for size in [1, 7, 2, 3, 1, 1, 9] {
+        fill(&*log, 0, 1, size, &mut lsn).await;
+        starts.push(starts.last().unwrap() + size);
+    }
+    commit(&*log, "p", 0, *starts.last().unwrap()).await;
+    // At the start, inside the second batch and in the last one.
+    let replays = [("rp-1", 0, 0), ("rp-2", 4, 1), ("rp-3", 20, 15)];
+    for (id, at, _) in replays {
+        replay_at(&*log, id, 0, at).await;
+    }
+    let physical = own(&*root, 0).await.physical;
+    let old = root.usage().await.unwrap().now - 2 * 3_600_000_000;
+    for (n, &young) in starts.iter().enumerate() {
+        let expected = replays.map(|(id, _, first)| held(id, young.saturating_sub(first)));
+        assert_eq!(holds(&*root, HOUR).await, expected, "{n} old batches");
+        if n + 1 < starts.len() {
+            set_time(&*root, physical, Offset(young), old).await;
+        }
+    }
+}
+
+/// A floor would make a replay skip silently: a raise of its group does nothing.
+pub async fn replay_group_gets_no_floor<L: LogRetention>(
+    make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>),
+) {
+    let (root, log) = make(1).await;
+    fill(&*log, 0, 4, 5, &mut 1).await;
+    replay_at(&*log, "rp-1", 0, 0).await;
+    let raise = FloorRaise {
+        group: "p~rp-1".into(),
+        partition: 0,
+        to: Offset(10),
+        reason: LimitKind::Bytes,
+    };
+    let raised = root.raise_floors("p~rp-1", &[raise]).await.unwrap();
+    assert_eq!(raised, Some(Vec::new()));
+    assert_eq!(log.floor(&group("p~rp-1"), 0).await.unwrap(), None);
+    assert_eq!(root.discards("p~rp-1", None, 10).await.unwrap(), []);
+    assert_eq!(trim_all(&*root, 0).await.start, Offset(0));
+}
+
 /// Run every check that needs no backend view against fresh stores built by
 /// `make(partitions).await`.
 pub async fn run_all<L: LogRetention>(make: impl AsyncFn(u32) -> (Arc<L>, Arc<dyn LogStore>)) {
@@ -876,6 +1090,9 @@ pub async fn run_all<L: LogRetention>(make: impl AsyncFn(u32) -> (Arc<L>, Arc<dy
     vacuum_succeeds(&make).await;
     read_only_views_report_orphans_skips_and_size(&make).await;
     record_skip_is_owner_fenced(&make).await;
+    replay_group_holds_retention(&make).await;
+    replay_holds_what_it_alone_holds(&make).await;
+    replay_group_gets_no_floor(&make).await;
 }
 
 fn reader(source: &str) -> WriterLease {
@@ -977,6 +1194,63 @@ pub async fn namespace_trim_is_bounded_by_its_own_groups<L: LogRetention + LogNa
     );
     let gb = usage.groups.iter().find(|g| g.group == "gb").unwrap();
     assert_eq!((gb.namespace.as_deref(), gb.entries), (Some("b"), 20));
+}
+
+/// A replay in `a` and a pipeline of `b` that is behind: another namespace's group does not need
+/// `a`'s entries, so the replay alone holds them.
+pub async fn replay_holds_ignore_other_namespaces<L: LogRetention + LogNamespaces>(
+    make: impl AsyncFn(u32, Vec<(u32, Change)>) -> Arc<L>,
+) {
+    let root = make(1, Vec::new()).await;
+    let (a, b) = (open(&*root, "a").await, open(&*root, "b").await);
+    let mut lsn = 1;
+    for (log, source) in [(&a, "a"), (&b, "b")] {
+        let batch = batch_of(source, 5, &mut lsn);
+        log.append(&reader(source), 0, batch).await.unwrap();
+    }
+    commit(&*a, "pa", 0, 5).await;
+    commit(&*b, "pb", 0, 0).await;
+    replay_at(&*a, "rp-1", 0, 0).await;
+    assert_eq!(holds(&*root, Duration::ZERO).await, [held("rp-1", 5)]);
+}
+
+/// A replay that starts in the frozen shared range (`E_0 = 4`) holds both segments of its stream,
+/// each against the groups that read it: the shared one against every group of the partition, its
+/// namespace's against that namespace's. With no pipeline's group, the shared one, which no trim
+/// would touch, counts nothing. `unadopt` clears the namespace of a group's row.
+pub async fn replay_holds_span_the_shared_range<L: LogRetention + LogNamespaces>(
+    make: impl AsyncFn(u32, Vec<(u32, Change)>) -> Arc<L>,
+    unadopt: impl AsyncFn(&L, &str, u32),
+) {
+    let shared = (1..=4).map(|n| (0, change("a", n, n as i64))).collect();
+    let root = make(1, shared).await;
+    let (a, b) = (open(&*root, "a").await, open(&*root, "b").await);
+    assert_eq!(a.shared_end(0).await.unwrap(), Offset(4));
+    let mut lsn = 10;
+    for _ in 0..2 {
+        let batch = batch_of("a", 5, &mut lsn);
+        a.append(&reader("a"), 0, batch).await.unwrap();
+    }
+    replay_at(&*a, "rp-1", 0, 1).await;
+    let alone = async || holds(&*root, Duration::ZERO).await[0].2;
+    assert_eq!(alone().await, 10, "no pipeline: its namespace's part");
+    commit(&*a, "pa", 0, 14).await;
+    assert_eq!(alone().await, 13, "3 shared and 10 of its own");
+    commit(&*b, "pb", 0, 2).await;
+    assert_eq!(alone().await, 11, "b's group still needs the last 2 shared");
+    // A row with no namespace yet may be any source's.
+    unadopt(&*root, "pb", 0).await;
+    assert_eq!(alone().await, 1);
+    root.forget_group("pb", ForgetBy::Grace).await.unwrap();
+    assert_eq!(alone().await, 13);
+    let bytes = root.replay_holds(Duration::ZERO).await.unwrap()[0].bytes;
+    root.forget_group("p~rp-1", ForgetBy::Grace).await.unwrap();
+    let own = physical_of(&*root, "a", 0).await;
+    let first = trim_physical(&*root, 0, None).await;
+    assert_eq!(first.entries, 4, "with the one below its cursor");
+    let second = trim_physical(&*root, own, None).await;
+    assert_eq!(second.entries, 10);
+    assert!(bytes > second.bytes && bytes < first.bytes + second.bytes);
 }
 
 /// Shared partition 0 holds entries of `a` and `b` (`E_0 = 4`); `ga` is past `E_0` and `gb` at
@@ -1265,4 +1539,6 @@ pub async fn run_namespaces<L: LogRetention + LogNamespaces>(
     unadopted_group_below_the_shared_end_holds_it(&make, &unadopt).await;
     unconsumed_namespace_trims_to_the_given_bound(&make).await;
     usage_splits_the_shared_remainder(&make).await;
+    replay_holds_ignore_other_namespaces(&make).await;
+    replay_holds_span_the_shared_range(&make, &unadopt).await;
 }

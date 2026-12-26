@@ -594,6 +594,64 @@ pub(crate) async fn load_one_with(
     Ok(steps.remove(id))
 }
 
+/// Why a replay's step did not load.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReplayLoadError {
+    /// A database that the load reads is away, so nothing is known of the functions.
+    Away(String),
+    /// The functions do not load.
+    Failed(String),
+}
+
+/// The step of pipeline `id` for one replay of it, loaded as [`load_all`] loads the live one, but
+/// apart from it: a `process_pool` pipeline's has children of its own. `None` when it has no
+/// functions.
+///
+/// What a load reads is read once, here, so that an outage is told from functions that do not load.
+/// Without the source's catalog they can still load from the registry's schemas; only when they do
+/// not is the catalog missed.
+pub(crate) async fn load_for_replay(
+    config: &Config,
+    registry: &dyn SchemaRegistry,
+    meter: &Meter,
+    id: &str,
+) -> Result<Option<Arc<dyn PythonStep>>, ReplayLoadError> {
+    load_for_replay_with(config, registry, meter, venv(), id).await
+}
+
+/// [`load_for_replay`] with the interpreter's venv given.
+async fn load_for_replay_with(
+    config: &Config,
+    registry: &dyn SchemaRegistry,
+    meter: &Meter,
+    venv: Result<PathBuf, String>,
+    id: &str,
+) -> Result<Option<Arc<dyn PythonStep>>, ReplayLoadError> {
+    let selected = |p: &PipelineConfig| p.id == id && !p.functions.is_empty();
+    if !config.pipelines.iter().any(selected) {
+        return Ok(None);
+    }
+    let histories = histories(config, registry, &selected)
+        .await
+        .map_err(|e| ReplayLoadError::Away(format!("reading the schemas: {e}")))?;
+    let env = Env {
+        venv: venv.map_err(ReplayLoadError::Failed)?,
+        program: None,
+    };
+    let read = Read {
+        histories,
+        catalogs: catalogs(config, &selected).await,
+    };
+    let catalog_away = read.catalogs.values().any(Result::is_err);
+    let mode = Mode::Start;
+    let loads = load_read(config, read, meter, env, &selected, mode, PoolKind::Live).await;
+    match loads.and_then(|mut loads| loads.remove(id).transpose()) {
+        Ok(step) => Ok(step),
+        Err(e) if catalog_away => Err(ReplayLoadError::Away(e)),
+        Err(e) => Err(ReplayLoadError::Failed(e)),
+    }
+}
+
 /// Each pipeline's step, or why it did not load, by pipeline id.
 pub type Loads = BTreeMap<String, Result<Arc<dyn PythonStep>, String>>;
 
@@ -749,9 +807,36 @@ async fn load_each(
     {
         return Ok(Loads::new());
     }
+    let read = Read {
+        histories: histories(config, registry, selected).await?,
+        catalogs: catalogs(config, selected).await,
+    };
+    load_read(config, read, meter, env, selected, mode, kind).await
+}
+
+/// What a load reads, by source id.
+struct Read {
+    /// From the schema registry.
+    histories: BTreeMap<String, Vec<TableSchema>>,
+    /// From the source, or why it could not be read.
+    catalogs: BTreeMap<String, Result<Vec<PublishedTable>, String>>,
+}
+
+/// [`load_each`] with what it reads.
+async fn load_read(
+    config: &Config,
+    read: Read,
+    meter: &Meter,
+    env: Env,
+    selected: &Selected<'_>,
+    mode: Mode,
+    kind: PoolKind,
+) -> Result<Loads, String> {
     let prefix = mode.prefix();
-    let histories = histories(config, registry, selected).await?;
-    let catalogs = catalogs(config, selected).await;
+    let Read {
+        histories,
+        catalogs,
+    } = read;
     let mut loads = Loads::new();
     let mut inputs = Vec::new();
     for (index, pipeline) in config.pipelines.iter().enumerate() {
@@ -1061,6 +1146,82 @@ mod tests {
             columns,
             full_identity: full,
         }
+    }
+
+    /// Answers `history` as often as it is told to, then fails; nothing else is asked.
+    struct Failing(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl SchemaRegistry for Failing {
+        async fn register(
+            &self,
+            _: walle_core::schema::NewSchema,
+        ) -> Result<walle_core::schema::Registered, walle_core::schema::SchemaError> {
+            unreachable!("a load registers nothing")
+        }
+
+        async fn get(
+            &self,
+            _: &SourceId,
+            _: &str,
+            _: &str,
+            _: u32,
+        ) -> Result<Option<Arc<TableSchema>>, walle_core::schema::SchemaError> {
+            unreachable!("a load reads histories")
+        }
+
+        async fn history(
+            &self,
+            _: &SourceId,
+        ) -> Result<Vec<TableSchema>, walle_core::schema::SchemaError> {
+            use std::sync::atomic::Ordering;
+            if self.0.load(Ordering::SeqCst) == 0 {
+                let away = std::io::Error::other("the system DB is away");
+                return Err(walle_core::schema::SchemaError::Backend(Box::new(away)));
+            }
+            self.0.fetch_sub(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+
+        async fn forget(
+            &self,
+            _: &SourceId,
+            _: &str,
+            _: &str,
+        ) -> Result<u64, walle_core::schema::SchemaError> {
+            unreachable!("a load forgets nothing")
+        }
+    }
+
+    /// A replay's load tells an outage from functions that do not load, so that the replay waits
+    /// for the one and fails for the other. The schemas are read once: nothing can go away between
+    /// a check and the load.
+    #[tokio::test]
+    async fn a_replays_load_tells_an_outage_from_a_failure() {
+        let meter = opentelemetry::global::meter("test");
+        let mut config = example();
+        config.pipelines[0].functions[0].path = "/no/such/file.py".into();
+        config.sources[0].connection = "postgres://u@127.0.0.1:1/none".into();
+        let id = config.pipelines[0].id.clone();
+        let load = async |answers: usize, venv: Result<PathBuf, String>| {
+            let registry = Failing(answers.into());
+            let step = load_for_replay_with(&config, &registry, &meter, venv, &id).await;
+            step.err().expect("nothing to load")
+        };
+        let ReplayLoadError::Away(why) = load(0, Ok(sdk_venv())).await else {
+            panic!("the system DB is away");
+        };
+        assert!(why.contains("the system DB is away"), "{why}");
+        // Read once, it does not matter that a second read would fail.
+        assert_eq!(
+            load(1, Err("no venv".into())).await,
+            ReplayLoadError::Failed("no venv".into())
+        );
+        // Without the source's catalog nobody can tell whether it is the functions' fault.
+        let ReplayLoadError::Away(why) = load(1, Ok(sdk_venv())).await else {
+            panic!("the source is away");
+        };
+        assert!(!why.contains("the system DB is away"), "{why}");
     }
 
     /// A pipeline's tables: the registry's latest version first, else the catalog's columns

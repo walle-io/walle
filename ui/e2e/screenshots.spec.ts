@@ -26,6 +26,7 @@ const OUT = resolve(import.meta.dir, "../../site/src/assets/screenshots");
 const CONFIG = "screenshots";
 const BLOCKED_CONFIG = "screenshots-blocked";
 const TRY_CONFIG = "screenshots-try";
+const REPLAYS_CONFIG = "screenshots-replays";
 const MOBILE = { width: 375, height: 812 };
 /** A rate above zero, as the overview and pipeline pages print it (`14/s`, `0.7/s`). */
 const LIVE_RATE = /(?:[1-9]\d*|0\.\d*[1-9]\d*)\/s$/u;
@@ -191,6 +192,55 @@ test.describe("desktop", () => {
     const confirm = page.getByRole("dialog", { name: /^Cancel .+\?$/u });
     await confirm.getByRole("button", { name: "Cancel backfill" }).click();
     await expect(page.getByText(/^Cancelled /u)).toBeVisible();
+  });
+
+  it("replays", async ({ page, request, stacks }) => {
+    const stack = await stacks.get("tokens", REPLAYS_CONFIG);
+    await signedIn(page, stack);
+    const replays = `${stack.baseURL}/api/v1/pipelines/orders/replays`;
+    const start = async (body: Record<string, unknown>) => {
+      const response = await request.post(replays, {
+        data: { since: "2020-01-01T00:00:00Z", target: "staging", ...body },
+        headers: asOperator(stack),
+      });
+      expect(response.status(), await response.text()).toBe(201);
+      return (await response.json()).id as string;
+    };
+    await stack.sql(
+      `insert into public.orders (customer, total)
+         select 'demo', n from generate_series(1, 600) as n;`
+    );
+    // Until all of them are in the log: a dry run counts them.
+    await expect
+      .poll(
+        async () => {
+          const response = await request.post(replays, {
+            data: { dry_run: true, since: "2020-01-01T00:00:00Z" },
+            headers: asOperator(stack),
+          });
+          return (await response.json()).max_entries;
+        },
+        { timeout: 60_000 }
+      )
+      .toBe(600);
+    const done = await start({});
+    await page.goto(`${stack.baseURL}/replays`);
+    const row = (id: string) => page.getByRole("row").filter({ hasText: id });
+    await expect(row(done)).toContainText("completed", { timeout: 60_000 });
+    // Slow enough to be under way in every shot.
+    const open = await start({ rate: 5, tables: ["public.orders"] });
+    await expect(row(open)).toContainText(/[1-9]\d* delivered/u, {
+      timeout: 60_000,
+    });
+    await forBothThemes(page, async (scheme) => {
+      await shoot(page, `replays-${scheme}`);
+    });
+    await page.goto(`${stack.baseURL}/replays/${open}`);
+    await expect(page.getByRole("table", { name: "Ranges" })).toBeVisible();
+    await expect(page.getByRole("main")).toContainText("running");
+    await forBothThemes(page, async (scheme) => {
+      await shoot(page, `replay-${scheme}`);
+    });
   });
 
   it("live tail", async ({ page, stacks }) => {

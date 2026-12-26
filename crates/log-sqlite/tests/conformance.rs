@@ -18,7 +18,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use walle_core::audit::{AuditEvent, AuditFilter, AuditStore};
 use walle_core::backfill::{
-    BackfillState, BackfillStore, ChunkDone, KeySource, NewBackfill, RangeSpec, StartPlan,
+    BackfillError, BackfillState, BackfillStore, ChunkDone, KeySource, NewBackfill, RangeSpec,
+    StartPlan,
 };
 use walle_core::control::{ControlStore, PauseGate};
 use walle_core::instances::{InstanceListing, InstanceRegistry};
@@ -30,6 +31,7 @@ use walle_core::parking::{
     Blocking, NewParked, OwnerFence, ParkError, Parked, ParkedFilter, ParkedStatus, ParkingStore,
     PendingRedelivery,
 };
+use walle_core::replay::{ReplayError, ReplayId, ReplayState};
 use walle_core::retention::{
     FORGET_GROUP_ACTION, FloorRaise, ForgetBy, LimitKind, LogRetention, Trimmed,
 };
@@ -38,10 +40,12 @@ use walle_core::{Change, Position, Row, SourceId, Value};
 use walle_log_sqlite::log::{FALLBACK_POLL, SqliteLog, max_recorded_epoch};
 use walle_log_sqlite::{
     OpenOptions, SqliteAudit, SqliteBackfills, SqliteControls, SqliteDb, SqliteInstances,
-    SqliteParking, SqliteSchemaRegistry, SqliteUrl, migrations,
+    SqliteParking, SqliteReplays, SqliteSchemaRegistry, SqliteUrl, migrations,
 };
 use walle_testkit::log_conformance as c;
 use walle_testkit::namespace_conformance as ns;
+use walle_testkit::replay_conformance::{self as replay_c, ReplayFixture};
+use walle_testkit::resolve_conformance;
 use walle_testkit::retention_conformance as r;
 use walle_testkit::{audit_conformance as audit_c, controls_conformance as controls_c};
 use walle_testkit::{backfill_conformance as backfill_c, parking_conformance as park_c};
@@ -143,6 +147,8 @@ conformance!(
     claim_records_epoch_for_committed_group,
     claim_with_lower_epoch_is_fenced_and_records_nothing,
     floor_is_none_until_raised,
+    claim_existing_without_a_row_writes_nothing,
+    commit_existing_is_a_commit_on_a_row,
 );
 
 // The checks that trim (`log_conformance::run_trimmed`), on a retention root.
@@ -152,7 +158,100 @@ conformance!(
     claim_fresh_group_starts_at_log_start,
     read_below_start_is_truncated,
     read_of_fully_trimmed_partition_is_truncated,
+    join_at_holds_from,
+    join_at_below_start_is_truncated_and_writes_nothing,
+    join_at_returns_an_existing_commit,
+    join_at_races_trim,
+    commit_existing_without_a_row_writes_nothing,
 );
+
+/// Set the append time of the batch of physical partition `physical` starting at `start`.
+async fn set_append_time(log: &SqliteLog, physical: u32, start: Offset, at: i64) {
+    let set = sqlx::query(
+        "UPDATE log_batches SET created_at = ?3 WHERE partition = ?1 AND start_offset = ?2",
+    )
+    .bind(physical)
+    .bind(start.0 as i64)
+    .bind(at)
+    .execute(log.db().writer())
+    .await
+    .unwrap();
+    assert_eq!(set.rows_affected(), 1);
+}
+
+#[tokio::test]
+async fn first_offset_at_finds_batch_by_append_time() {
+    let dirs = Dirs::default();
+    c::first_offset_at_finds_batch_by_append_time(async |n| dirs.rooted(n).await, set_append_time)
+        .await;
+}
+
+#[tokio::test]
+async fn oldest_is_the_log_start_and_its_append_time() {
+    let dirs = Dirs::default();
+    c::oldest_is_the_log_start_and_its_append_time(async |n| dirs.rooted(n).await, set_append_time)
+        .await;
+}
+
+/// `walle_core::replay::resolve` over this log.
+macro_rules! resolve {
+    ($($check:ident),+ $(,)?) => {$(
+        #[tokio::test]
+        async fn $check() {
+            let dirs = Dirs::default();
+            resolve_conformance::$check(async |n| dirs.rooted(n).await, set_append_time).await;
+        }
+    )+};
+}
+
+resolve!(
+    resolve_time_range_per_partition,
+    resolve_time_range_edges_follow_offset_order,
+    resolve_offsets_defaults_to_end,
+    resolve_rejects_unknown_partition_and_reversed_range,
+    resolve_empty_selection_names_oldest_entry,
+    resolve_time_refuses_trimmed_partitions,
+    resolve_time_sees_a_trim_between_its_reads,
+    resolve_time_accepts_a_quiet_partition,
+    resolve_time_keeps_the_newest_trimmed_time,
+    resolve_time_allows_a_trim_before_the_range,
+    from_log_start_clamps,
+);
+
+/// A trim as walle ran it before it recorded what it trims: the delete and the start.
+async fn old_trim(log: &SqliteLog, physical: u32, to: Offset) {
+    let mut tx = log.db().writer().begin().await.unwrap();
+    for sql in [
+        "DELETE FROM log_batches WHERE partition = ?1 AND end_offset <= ?2",
+        "UPDATE log_starts SET start_offset = ?2 WHERE partition = ?1",
+    ] {
+        let bound = sqlx::query(sql).bind(physical).bind(to.0 as i64);
+        bound.execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn resolve_time_falls_back_without_a_record() {
+    let dirs = Dirs::default();
+    resolve_conformance::resolve_time_falls_back_without_a_record(
+        async |n| dirs.rooted(n).await,
+        set_append_time,
+        old_trim,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_unrecorded_time_never_moves_back() {
+    let dirs = Dirs::default();
+    resolve_conformance::the_unrecorded_time_never_moves_back(
+        async |n| dirs.rooted(n).await,
+        set_append_time,
+        old_trim,
+    )
+    .await;
+}
 
 #[tokio::test]
 async fn run_trimmed() {
@@ -462,6 +561,16 @@ async fn max_recorded_epoch_reads_writers_and_consumers() {
         .await
         .unwrap();
     assert_eq!(max_recorded_epoch(root.db()).await.unwrap(), 57);
+    // A runner that died between its claim of the replay and its first partition's.
+    sqlx::query(
+        "INSERT INTO replays (seq, id, pipeline, namespace, selection, ranges, tables, keys, state, \
+             epoch, created_at, updated_at) \
+         VALUES (1, 'rp-1-00000001', 'g', 'src', '\"offsets\"', '[]', '[]', '[]', 'running', 73, 0, 0)",
+    )
+    .execute(root.db().writer())
+    .await
+    .unwrap();
+    assert_eq!(max_recorded_epoch(root.db()).await.unwrap(), 73);
 }
 
 /// An append is durable in the file: drop every handle, reopen, and `end` and `read` are as they
@@ -1070,6 +1179,9 @@ conformance!(
     vacuum_succeeds,
     read_only_views_report_orphans_skips_and_size,
     record_skip_is_owner_fenced,
+    replay_group_holds_retention,
+    replay_holds_what_it_alone_holds,
+    replay_group_gets_no_floor,
 );
 
 impl Dirs {
@@ -1082,8 +1194,8 @@ impl Dirs {
     }
 }
 
-// `shared_trim_waits_for_every_group`, `usage_splits_the_shared_remainder`, the two
-// `unadopted_group_*` checks and `run_namespaces` seed the frozen shared range or clear a row's
+// `shared_trim_waits_for_every_group`, `usage_splits_the_shared_remainder`,
+// `replay_holds_span_the_shared_range`, the two `unadopted_group_*` checks and `run_namespaces` seed the frozen shared range or clear a row's
 // namespace, as only a log written before namespaces has them: they do not apply (S12).
 macro_rules! namespaces {
     ($($check:ident),+ $(,)?) => {$(
@@ -1098,7 +1210,21 @@ macro_rules! namespaces {
 namespaces!(
     namespace_trim_is_bounded_by_its_own_groups,
     unconsumed_namespace_trims_to_the_given_bound,
+    replay_holds_ignore_other_namespaces,
 );
+
+#[tokio::test]
+async fn replay_holds_stop_at_keep() {
+    let dirs = Dirs::default();
+    r::replay_holds_stop_at_keep(async |n| dirs.rooted(n).await, set_append_time).await;
+}
+
+#[tokio::test]
+async fn replay_holds_find_the_first_young_batch() {
+    let dirs = Dirs::default();
+    r::replay_holds_find_the_first_young_batch(async |n| dirs.rooted(n).await, set_append_time)
+        .await;
+}
 
 #[tokio::test]
 async fn retention_run_all() {
@@ -1369,6 +1495,136 @@ async fn backlog_probes_start_at_the_log_start() {
             .unwrap()
             .is_empty()
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replays.
+// ---------------------------------------------------------------------------------------------
+
+impl Dirs {
+    async fn replays(&self, partitions: u32) -> ReplayFixture {
+        self.replays_and_db(partitions).await.0
+    }
+
+    async fn replays_and_db(&self, partitions: u32) -> (ReplayFixture, SqliteDb) {
+        let log = self.log(partitions).await;
+        let db = log.db().clone();
+        let fixture = ReplayFixture {
+            log: log.open(&SourceId::from(replay_c::SOURCE)).await.unwrap(),
+            store: Arc::new(SqliteReplays::new(db.clone())),
+            root: Arc::new(log),
+        };
+        (fixture, db)
+    }
+}
+
+// `create_spans_the_shared_end` does not apply (S12): a SQLite log's shared range is empty.
+conformance!(
+    replay_c, replays:
+    create_records_the_replay_and_holds_its_ranges,
+    ids_differ_between_databases,
+    create_replay_on_trimmed_range_rolls_back,
+    create_holds_every_range_or_none,
+    create_refuses_bad_ranges,
+    create_races_trim,
+    terminal_transition_stores_cursors_and_releases,
+    pending_replays_can_be_cancelled_or_failed,
+    cancel_finished_replay_is_an_error,
+    of_two_cancels_one_gets_the_ended_replay,
+    store_writes_are_epoch_fenced,
+    the_last_run_counts_after_an_end,
+    losses_are_kept_through_takeovers_and_ends,
+    a_waiting_reason_ends_with_its_run,
+    finish_needs_a_failure_exactly_when_failed,
+    claims_respect_the_limit,
+    racing_claims_respect_the_limit,
+    list_filters_by_pipeline_and_state,
+    release_ended_deletes_late_rows_only,
+    release_ended_races_create,
+    forgetting_a_pipeline_fails_its_replays,
+);
+
+/// Another process on the file (a `walle replay` command beside `walle run`) froze inside a write
+/// and holds the file's only write lock, which nothing takes from it. The runner's write waits for
+/// the busy timeout, then fails with an error that is retried, and nothing of it is stored. Once
+/// the lock is free it goes through.
+#[tokio::test]
+async fn a_replay_write_beside_a_frozen_process_fails_and_can_be_retried() {
+    let dirs = Dirs::default();
+    let (f, db) = dirs.replays_and_db(2).await;
+    let replay = f.two_partitions().await;
+    let claimed = f.store.claim_running(&replay.id, 1, 1).await.unwrap();
+    let url = SqliteUrl {
+        path: db.path().to_owned(),
+    };
+    let other = open_db(&url, false).await;
+    let frozen = other.writer().begin_with("BEGIN IMMEDIATE").await.unwrap();
+
+    let finish = async || {
+        let completed = ReplayState::Completed;
+        f.store.finish(&replay.id, 1, completed, None).await
+    };
+    let waited = Instant::now();
+    let refused = finish().await;
+    assert!(
+        matches!(refused, Err(ReplayError::Backend(_))),
+        "{refused:?}"
+    );
+    assert!(waited.elapsed() >= Duration::from_secs(4), "it waits first");
+    let stored = f.store.get(&replay.id).await.unwrap();
+    assert_eq!(stored, Some(claimed), "reads go on; it has not ended");
+    frozen.rollback().await.unwrap();
+    assert_eq!(finish().await.unwrap().state, ReplayState::Completed);
+}
+
+async fn corrupt_keys(db: &SqliteDb, id: &ReplayId, json: &str) {
+    sqlx::query("UPDATE replays SET keys = ?2 WHERE id = ?1")
+        .bind(&id.0)
+        .bind(json)
+        .execute(db.writer())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn undecodable_keys_are_not_quoted() {
+    let dirs = Dirs::default();
+    let (f, db) = dirs.replays_and_db(2).await;
+    let corrupt = async |id: &ReplayId, json| corrupt_keys(&db, id, json).await;
+    replay_c::undecodable_keys_are_not_quoted(&f, corrupt).await;
+}
+
+#[tokio::test]
+async fn undecodable_keys_do_not_hold_the_log() {
+    let dirs = Dirs::default();
+    let (f, db) = dirs.replays_and_db(2).await;
+    let corrupt = async |id: &ReplayId, json| corrupt_keys(&db, id, json).await;
+    replay_c::undecodable_keys_do_not_hold_the_log(&f, corrupt).await;
+}
+
+#[tokio::test]
+async fn ending_removes_floors_and_orphan_records() {
+    let dirs = Dirs::default();
+    let (f, db) = dirs.replays_and_db(2).await;
+    replay_c::ending_removes_floors_and_orphan_records(&f, async |group, p, at| {
+        sqlx::query(
+            "INSERT INTO log_floors (grp, partition, floor_offset, raised_at, reason) \
+             VALUES (?1, ?2, ?3, 0, 'max_bytes')",
+        )
+        .bind(&group.0)
+        .bind(p)
+        .bind(at.0 as i64)
+        .execute(db.writer())
+        .await
+        .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn replay_run_all() {
+    let dirs = Dirs::default();
+    replay_c::run_all(async |n| dirs.replays(n).await).await;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1779,6 +2035,7 @@ async fn cancel_races_chunk_done_consistently() {
                         hi: None,
                     }],
                 },
+                None,
             )
             .await
             .unwrap();
@@ -1797,6 +2054,7 @@ async fn cancel_races_chunk_done_consistently() {
                     gave_up: 0,
                     gave_up_keys: Vec::new(),
                 },
+                None,
             )
             .await
             .is_ok()
@@ -1815,33 +2073,109 @@ async fn cancel_races_chunk_done_consistently() {
     }
 }
 
-/// The fenced `fail` against the file's `writer_epochs`, where epochs are recorded the way a
+/// The fence checks against the file's `writer_epochs`, where epochs are recorded the way a
 /// reader's fence records them (an empty append to the log).
+macro_rules! fenced_backfills {
+    ($($check:ident),+ $(,)?) => {$(
+        #[tokio::test]
+        async fn $check() {
+            let dirs = Dirs::default();
+            let db = Mutex::new(None::<SqliteDb>);
+            backfill_c::$check(
+                async || {
+                    let fresh = dirs.db().await;
+                    *db.lock().unwrap() = Some(fresh.clone());
+                    SqliteBackfills::new(fresh)
+                },
+                async |_: &SqliteBackfills, writer: &str, epoch: u64| {
+                    let fresh = db.lock().unwrap().clone().expect("a store was made");
+                    let log = SqliteLog::open(fresh, 1).await.expect("log");
+                    let lease = WriterLease {
+                        writer: writer.into(),
+                        epoch,
+                    };
+                    open(&log)
+                        .await
+                        .append(&lease, 0, Vec::new())
+                        .await
+                        .expect("fence");
+                },
+            )
+            .await;
+        }
+    )+};
+}
+
+fenced_backfills!(
+    fenced_fail_is_refused_once_a_newer_epoch_is_recorded,
+    stale_progress_is_refused_after_a_takeover,
+    stale_writes_are_refused_after_a_takeover,
+);
+
+/// A `chunk_done` that waits for a takeover in flight in another handle on the file (an open
+/// `BEGIN IMMEDIATE` transaction that has recorded the new epoch) sees it: `Fenced`, nothing
+/// changed. Had the takeover rolled back, the chunk is recorded.
 #[tokio::test]
-async fn fenced_fail_is_refused_once_a_newer_epoch_is_recorded() {
-    let dirs = Dirs::default();
-    let db = Mutex::new(None::<SqliteDb>);
-    backfill_c::fenced_fail_is_refused_once_a_newer_epoch_is_recorded(
-        async || {
-            let fresh = dirs.db().await;
-            *db.lock().unwrap() = Some(fresh.clone());
-            SqliteBackfills::new(fresh)
-        },
-        async |_: &SqliteBackfills, writer: &str, epoch: u64| {
-            let fresh = db.lock().unwrap().clone().expect("a store was made");
-            let log = SqliteLog::open(fresh, 1).await.expect("log");
-            let lease = WriterLease {
-                writer: writer.into(),
-                epoch,
-            };
-            open(&log)
-                .await
-                .append(&lease, 0, Vec::new())
-                .await
-                .expect("fence");
-        },
-    )
-    .await;
+async fn chunk_done_waits_for_an_in_flight_takeover_and_sees_it() {
+    let (dir, root) = fresh(1).await;
+    let store = Arc::new(SqliteBackfills::new(root.db().clone()));
+    let old = WriterLease {
+        writer: "backfill:s".into(),
+        epoch: 4,
+    };
+    let b = store.create(backfill_spec()).await.unwrap();
+    let plan = StartPlan {
+        key_source: KeySource::PrimaryKey,
+        key_columns: Vec::new(),
+        ranges: vec![RangeSpec {
+            no: 0,
+            lo: None,
+            hi: None,
+        }],
+    };
+    store.start(&b.id, None, plan, Some(&old)).await.unwrap();
+    // A second handle on the file: another process, as far as SQLite is concerned.
+    let other = open_db(&url_in(&dir), false).await;
+
+    for (commit, key) in [(false, "1"), (true, "2")] {
+        let before = store.get(&b.id).await.unwrap().unwrap();
+        let mut takeover = other.writer().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("INSERT INTO writer_epochs (writer, epoch) VALUES ('backfill:s', 5)")
+            .execute(&mut *takeover)
+            .await
+            .unwrap();
+        let late = tokio::spawn({
+            let (store, id, old) = (store.clone(), b.id.clone(), old.clone());
+            async move {
+                let done = ChunkDone {
+                    cursor: Some(vec![Some(key.into())]),
+                    rows: 3,
+                    evicted: 0,
+                    last: false,
+                    requeue: Vec::new(),
+                    settled: Vec::new(),
+                    gave_up: 0,
+                    gave_up_keys: Vec::new(),
+                };
+                store.chunk_done(&id, 0, done, Some(&old)).await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!late.is_finished(), "the chunk waits for the takeover");
+        if commit {
+            takeover.commit().await.unwrap();
+            let r = late.await.unwrap();
+            assert!(
+                matches!(&r, Err(BackfillError::Fenced { epoch: 4, .. })),
+                "{r:?}"
+            );
+            assert_eq!(store.get(&b.id).await.unwrap().unwrap(), before);
+        } else {
+            takeover.rollback().await.unwrap();
+            let recorded = late.await.unwrap().unwrap();
+            assert_eq!(recorded.cursor, Some(vec![Some("1".to_string())]));
+        }
+    }
 }
 
 /// What `due` must return, computed from every entry of `partition` (the trait's definition).

@@ -115,6 +115,9 @@ conformance!(
     vacuum_succeeds,
     read_only_views_report_orphans_skips_and_size,
     record_skip_is_owner_fenced,
+    replay_group_holds_retention,
+    replay_holds_what_it_alone_holds,
+    replay_group_gets_no_floor,
 );
 
 macro_rules! namespaces {
@@ -133,6 +136,7 @@ namespaces!(
     shared_trim_waits_for_every_group,
     unconsumed_namespace_trims_to_the_given_bound,
     usage_splits_the_shared_remainder,
+    replay_holds_ignore_other_namespaces,
 );
 
 #[tokio::test]
@@ -155,6 +159,45 @@ async fn unadopted_group_below_the_shared_end_holds_it() {
         unadopt,
     )
     .await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn replay_holds_span_the_shared_range() {
+    let pg = PgContainer::start().await;
+    c::replay_holds_span_the_shared_range(async |n, shared| seeded(&pg, n, shared).await, unadopt)
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn replay_holds_stop_at_keep() {
+    let pg = PgContainer::start().await;
+    c::replay_holds_stop_at_keep(async |n| rooted(&pg, n).await, set_append_time).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn replay_holds_find_the_first_young_batch() {
+    let pg = PgContainer::start().await;
+    c::replay_holds_find_the_first_young_batch(async |n| rooted(&pg, n).await, set_append_time)
+        .await;
+}
+
+/// Set when the batch of physical partition `physical` starting at `start` was appended.
+async fn set_append_time(log: &PgLog, physical: u32, start: Offset, at: i64) {
+    let set = sqlx::query(
+        "UPDATE walle.log_batches \
+         SET created_at = 'epoch'::timestamptz + $3 * interval '1 microsecond' \
+         WHERE partition = $1 AND start_offset = $2",
+    )
+    .bind(physical as i32)
+    .bind(start.0 as i64)
+    .bind(at)
+    .execute(log.read_pool())
+    .await
+    .unwrap();
+    assert_eq!(set.rows_affected(), 1);
 }
 
 #[tokio::test]
@@ -642,4 +685,46 @@ async fn backlog_probes_start_at_the_log_start() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// Measuring what replays hold reads a number of batches that grows with the logarithm of the
+/// log, not with what the replays hold, before and after the table is analyzed.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn replay_holds_read_few_batches() {
+    use walle_core::log::{ConsumerGroup, ConsumerLease};
+    use walle_log_sql::testing::{replay_holds_rows_read, seed_minutes};
+    const N: i64 = 20_000;
+    let pg = PgContainer::start().await;
+    let (root, log) = rooted(&pg, 1).await;
+    let physical = root.usage().await.unwrap().partitions[1].physical;
+    seed_minutes(&root, physical, N).await.unwrap();
+    let lease = ConsumerLease {
+        member: "m".into(),
+        epoch: 1,
+    };
+    for (group, at) in [("p", N as u64), ("p~rp-1", 0), ("p~rp-2", 10_000)] {
+        let group = ConsumerGroup(group.into());
+        log.join_at(&group, &lease, 0, Offset(at)).await.unwrap();
+    }
+    // 60 batches are at most an hour old, give or take the one on the edge.
+    let hour = Duration::from_secs(3600);
+    let holds = root.replay_holds(hour).await.unwrap();
+    let expected = |h: u64, from: u64| (h + from).abs_diff(N as u64 - 60) <= 1;
+    assert!(expected(holds[0].entries, 0), "{holds:?}");
+    assert!(expected(holds[1].entries, 10_000), "{holds:?}");
+    assert_eq!(holds[0].bytes, holds[0].entries);
+    for analyzed in [false, true] {
+        if analyzed {
+            let analyze = sqlx::query("ANALYZE walle.log_batches");
+            analyze.execute(root.read_pool()).await.unwrap();
+        }
+        for keep in [Duration::ZERO, hour, 1000 * hour] {
+            let read = replay_holds_rows_read(&root, keep).await.unwrap();
+            assert!(
+                read > 0 && read <= 100,
+                "{read} rows, analyzed: {analyzed}, {keep:?}"
+            );
+        }
+    }
 }

@@ -1,7 +1,7 @@
 //! Cluster instruments (distributed mode, D11) and the coordinator observer that feeds them.
 //!
 //! Names, units and attributes are a public contract. `scope` is `readers` or
-//! `workers:<pipeline>`, so its cardinality is the number of pipelines plus one.
+//! `workers:<pipeline>` or `replays`, so its cardinality is the number of pipelines plus two.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;

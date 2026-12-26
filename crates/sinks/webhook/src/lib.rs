@@ -17,7 +17,11 @@
 //! exact `content-length`, checking the fence before every chunk, the last included: once the
 //! fence is invalid (or the delivery is dropped) the request is cut off mid-body, so the receiver
 //! never gets it complete, and the batch fails retryable. A body of at most 64 KiB is one chunk,
-//! checked once, before it is sent. Headers starting with `walle-`, and the others walle sets
+//! checked once, before it is sent.
+//!
+//! A request of replayed changes sends `walle-replay-id` in place of `walle-epoch`, and
+//! `walle-replay-epoch`, fenced or not; `walle-replay-of` is in each change's `replay` field
+//! only. Live and replayed changes never share a request. Headers starting with `walle-`, and the others walle sets
 //! ([`is_denied`]), are walle's own: a configured one stops the sink at startup (except `host`, which
 //! the config may override), a route one fails the batch fatally.
 
@@ -30,9 +34,10 @@ use async_trait::async_trait;
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
-use walle_core::payload::ChangeV1;
+use walle_core::payload::{ChangeV1, HEADER_REPLAY_OF};
 use walle_core::sink::{
     BatchOutcome, Delivery, DeliveryGuarantee, Sink, SinkCapabilities, SinkError, SinkFactory,
+    delivery_headers,
 };
 use walle_core::{Change, RouteField, RouteKind};
 use walle_telemetry::trace::current_traceparent;
@@ -262,6 +267,16 @@ impl WebhookSink {
         if let Some(traceparent) = current_traceparent() {
             request = request.header(TRACEPARENT_HEADER, traceparent);
         }
+        if let Some(first) = batch.first() {
+            let fencing = fenced.map(|(delivery, start)| delivery.fencing(start, first));
+            for (name, value) in delivery_headers(first, fencing) {
+                // `walle-replay-of` is per change and the webhook sends no per-change key as a
+                // header (`idempotency-key` is the batch's digest): the payload has it.
+                if name != HEADER_REPLAY_OF {
+                    request = request.header(name, value);
+                }
+            }
+        }
         let changes = match fenced {
             None => batch.iter().map(ChangeV1::new).collect(),
             // `get`: a short `offsets` (a caller bug) omits the missing ones instead of panicking.
@@ -278,15 +293,12 @@ impl WebhookSink {
         .map_err(|e| SinkError::fatal(format!("serialize batch: {e}")))?;
         let sent = match fenced {
             None => request.body(body).send().await,
-            Some((delivery, start)) => {
+            Some((delivery, _)) => {
                 if !delivery.fence.is_valid() {
                     return Err(fence_lost());
                 }
                 let length = body.len();
                 let (body, approvals) = fenced::body(body.into());
-                for (name, value) in delivery.fencing(start).headers() {
-                    request = request.header(name, value);
-                }
                 // Explicit: hyper frames a body of unknown size as chunked otherwise. With it, a
                 // body cut off by the fence is shorter than announced, never complete.
                 let send = request.header(CONTENT_LENGTH, length).body(body).send();
@@ -386,9 +398,11 @@ impl WebhookSink {
         let mut start = 0;
         while start < batch.len() {
             let key = route_key(&batch[start]);
+            // A request's headers speak for all of its changes, so it never mixes replay marks.
+            let replay = &batch[start].replay;
             let len = batch[start..]
                 .iter()
-                .take_while(|c| route_key(c) == key)
+                .take_while(|c| route_key(c) == key && c.replay == *replay)
                 .count();
             match self.target(key.0, key.1) {
                 Ok(target) => runs.push((start, &batch[start..start + len], target)),

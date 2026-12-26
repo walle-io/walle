@@ -60,6 +60,10 @@
 //! [`WorkerError::LogTruncated`]. Parked changes are untouched: a blocked key stays blocked, and
 //! its changes in the skipped range are skipped like the rest.
 //!
+//! **Replay** ([`replay`]). A replay's partition is a loop of its own over the steps above (the
+//! selection, the resolve, the transform with its lookups and Python functions, the sink call);
+//! it shares no tick, parking or skip with live delivery.
+//!
 //! Under `exactly_once` the tick is [`exactly_once`]'s: same phases, but every advance of the
 //! offset goes through a sink transaction.
 //!
@@ -98,6 +102,7 @@
 //! before leases existed.
 
 mod exactly_once;
+mod replay;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -437,6 +442,20 @@ enum Stages {
     Enriched(std::vec::IntoIter<Staged>),
 }
 
+impl Stages {
+    /// The changes (by index) an enrichment lookup failed: their decision is its error. Any other
+    /// change decided as an error failed retryably in its Python call.
+    fn lookup_failed(&self) -> HashSet<usize> {
+        match self {
+            Self::Plain(_) => HashSet::new(),
+            Self::Enriched(staged) => (staged.as_slice().iter().enumerate())
+                .filter(|(_, stage)| matches!(stage, Staged::Unsent(_)))
+                .map(|(i, _)| i)
+                .collect(),
+        }
+    }
+}
+
 impl Iterator for Stages {
     type Item = Staged;
 
@@ -525,6 +544,8 @@ impl FilteredCount {
     }
 }
 
+pub(crate) use replay::{PartitionEnd, ReplayJob, Tally};
+
 pub(crate) struct PartitionWorker {
     log: Arc<dyn LogStore>,
     parking: Arc<dyn ParkingStore>,
@@ -598,6 +619,11 @@ pub(crate) struct PartitionWorker {
     /// Under `exactly_once`, the retryable Python failure that cut the last Python step's
     /// decisions (or made it a retry), R34: the retry path counts it in `walle.retries`.
     python_cut: Option<SinkError>,
+    /// Whether a retryable Python failure cuts the decisions (R34): live `exactly_once`. A replay
+    /// gets it as its change's decision under every guarantee, to count the attempts.
+    python_cuts: bool,
+    /// A replay's, for why it waits; `None` in live delivery.
+    waits: Option<Arc<Tally>>,
 }
 
 impl Drop for PartitionWorker {
@@ -628,6 +654,7 @@ impl PartitionWorker {
     ) -> Self {
         let blocking = config.failure.exhausted.blocking();
         let config_max_batch = config.max_batch.max(1);
+        let python_cuts = matches!(sink, SinkHandle::Transactional(_));
         let runner = config.transform.runner();
         let python_labels = config.python.as_ref().map_or_else(Vec::new, |step| {
             step.functions()
@@ -670,6 +697,8 @@ impl PartitionWorker {
             python_batch: config_max_batch,
             python_taken: vec![(Duration::ZERO, 0); python_labels.len()],
             python_cut: None,
+            python_cuts,
+            waits: None,
             python_labels,
         }
     }
@@ -1946,6 +1975,16 @@ impl PartitionWorker {
         first: Option<Offset>,
     ) -> Result<Decisions, Interrupt> {
         let stages = self.stage(changes, &blocked).await;
+        self.staged_decisions(stages, blocked, first).await
+    }
+
+    /// [`Self::decisions`] of changes staged already.
+    async fn staged_decisions(
+        &mut self,
+        stages: Stages,
+        blocked: impl Fn(usize) -> bool,
+        first: Option<Offset>,
+    ) -> Result<Decisions, Interrupt> {
         if self.config.python.is_none() {
             return Ok(Decisions::Lazy(stages));
         }
@@ -2120,7 +2159,7 @@ impl PartitionWorker {
                 Some("the python step stopped unexpectedly".to_owned())
             }
         };
-        let exactly_once = matches!(self.sink, SinkHandle::Transactional(_));
+        let exactly_once = self.python_cuts;
         let mut results = ran.results.into_iter();
         let mut stats = ran.stats.into_iter();
         let mut decided: Vec<(Result<Verdict, SinkError>, PythonStats)> =

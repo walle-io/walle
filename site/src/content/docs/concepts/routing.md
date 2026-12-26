@@ -160,6 +160,13 @@ change fails it even if `drop_if` would drop it. A `filter` can guard it, becaus
 first: a change `filter` rejects never reaches the route. A route that reads `out` runs after the
 rule, and the rule's errors come first.
 
+### Replays
+
+A [replay](/walle/operations/replay/#where-it-goes) uses the pipeline's current `route`, also when it
+goes to a replay target. A `topic`, `subject`, `stream`, `queue_url` or `topic_arn` it sets takes the
+place of the target's own, so replayed changes can go to the live destination. `walle check` and the
+preview of a replay warn about it.
+
 ## Cost
 
 Measured with `crates/transform/examples/bench.rs`, release build, Apple M2 Pro, 10-column insert,

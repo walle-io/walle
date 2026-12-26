@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 serde_json.workspace = true
 # The upgrade scenario writes the rows an older walle left behind (Postgres and SQLite).
 sqlx.workspace = true

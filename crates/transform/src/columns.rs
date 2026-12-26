@@ -871,6 +871,7 @@ pub(crate) mod tests {
     /// users(id key, email, pw) at version 1, an update of row (1, 10, 100).
     fn users_change(schema: Option<Arc<TableSchema>>) -> Change {
         Change {
+            replay: None,
             output_index: 0,
             enriched: None,
             source_id: SourceId::from("src"),

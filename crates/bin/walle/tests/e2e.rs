@@ -6376,7 +6376,7 @@ async fn distributed_all_roles_single_process_delivers() {
         .into_iter()
         .map(|(s, _)| s)
         .collect();
-    assert_eq!(scopes, ["readers", "workers:hook"]);
+    assert_eq!(scopes, ["readers", "replays", "workers:hook"]);
     // `/readyz` is 200 for a standby too (D6), and the reader lease is taken before the slot
     // exists: changes made before the leader streams would never reach the slot.
     walle.wait_role("e2e", WAIT, ReaderRole::leads).await;
@@ -6424,7 +6424,7 @@ async fn cluster_status_lists_leases_json() {
         .iter()
         .map(|m| m["scope"].as_str().expect("scope"))
         .collect();
-    assert_eq!(scopes, ["readers", "workers:hook"], "{status}");
+    assert_eq!(scopes, ["readers", "replays", "workers:hook"], "{status}");
 
     let leases = status["leases"].as_array().expect("leases");
     assert_eq!(leases.len(), 5, "{status}");
@@ -6454,7 +6454,8 @@ async fn clean_stop_leaves_no_members() {
     let mut walle = Proc::spawn(&in_mode(&h.yaml, "distributed"), "25s");
     walle.wait_ready("e2e").await;
     wait_held(&h.sys, 5).await;
-    assert_eq!(member_rows(&h.sys).await.len(), 2);
+    // One row per scope: readers, replays and the pipeline's workers.
+    assert_eq!(member_rows(&h.sys).await.len(), 3);
     walle.signal("TERM");
     // Well under the coordinator's drain (4/5 of 25 s): every lease was handed back at once.
     assert_eq!(walle.exit_code(Duration::from_secs(5)).await, Some(0));

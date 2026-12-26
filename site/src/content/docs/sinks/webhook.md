@@ -78,6 +78,10 @@ A pipeline with [enrichments](/walle/concepts/enrichment/) adds `enriched`, righ
 `after`, to each change of a table they match: enrichment name to the matched row as a JSON object,
 or `null`. Another change has no `enriched` field.
 
+A change sent by a [replay](/walle/operations/replay/) has a `replay` field after `origin`: `id` (the
+replay), `of` (the `idempotency_key` the change has in live delivery) and `epoch` (which run of the
+replay sent it). Its own `idempotency_key` differs from the live one, and its `offset` is the same.
+
 The [stdout sink](/walle/sinks/stdout/) prints the same change objects, and the
 [Kafka](/walle/sinks/kafka/) and [NATS](/walle/sinks/nats/) sinks send them as record values.
 
@@ -106,6 +110,13 @@ pipelines post to must include `walle-pipeline` in the key. See
 [Per-key order and stale deliveries](/walle/concepts/delivery/#per-key-order-and-stale-deliveries).
 Single mode sends the same headers, with the process's own epoch; it is not affected by stale
 deliveries.
+
+**Replays.** A request of [replayed](/walle/operations/replay/) changes has `walle-replay-id` and
+`walle-replay-epoch` in place of `walle-epoch`. A receiver that rejects by epoch must accept a request
+without `walle-epoch` and leave its highest epoch as it is. Replayed and live changes never share a
+request. The live idempotency key of each change is in the body, as `replay.of`; there is no
+`walle-replay-of` header, because a request can hold many changes. See
+[Recognise replayed messages](/walle/operations/replay/#recognise-replayed-messages).
 
 `walle-` is a reserved prefix, and walle also sets `idempotency-key`, `traceparent`,
 `content-type`, `content-length`, `transfer-encoding`, `host` and `connection`. A header in

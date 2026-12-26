@@ -10,7 +10,7 @@ use tracing::Instrument as _;
 use walle_core::Change;
 use walle_core::log::{
     ConsumerGroup, ConsumerLease, Floor, LogEntry, LogError, LogStore, Offset, OffsetRange,
-    WriterLease,
+    OldestRetained, WriterLease,
 };
 
 use crate::LogMetrics;
@@ -225,6 +225,47 @@ impl LogStore for MeteredLog {
         partition: u32,
     ) -> Result<Offset, LogError> {
         self.inner.claim(group, lease, partition).await
+    }
+
+    async fn join_at(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        at: Offset,
+    ) -> Result<Offset, LogError> {
+        self.inner.join_at(group, lease, partition, at).await
+    }
+
+    async fn claim_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+    ) -> Result<Option<Offset>, LogError> {
+        self.inner.claim_existing(group, lease, partition).await
+    }
+
+    async fn commit_existing(
+        &self,
+        group: &ConsumerGroup,
+        lease: &ConsumerLease,
+        partition: u32,
+        next: Offset,
+    ) -> Result<(), LogError> {
+        // Not recorded: only replays call it, and they read an unmetered view, because the log's
+        // metrics are of live delivery.
+        self.inner
+            .commit_existing(group, lease, partition, next)
+            .await
+    }
+
+    async fn first_offset_at(&self, partition: u32, at_us: i64) -> Result<Offset, LogError> {
+        self.inner.first_offset_at(partition, at_us).await
+    }
+
+    async fn oldest(&self, partition: u32) -> Result<OldestRetained, LogError> {
+        self.inner.oldest(partition).await
     }
 
     async fn floor(

@@ -1153,6 +1153,10 @@
           "minimum": 0,
           "type": "integer"
         },
+        "replay": {
+          "$ref": "#/$defs/ReplayConfig",
+          "description": "Replays of the log."
+        },
         "retention": {
           "$ref": "#/$defs/RetentionConfig",
           "description": "How the janitor trims the log."
@@ -1585,7 +1589,7 @@
           "type": "array"
         },
         "id": {
-          "description": "Unique; also names the pipeline's consumer group of the log. Sent in the `walle-pipeline`\nheader of every delivery, so it must not be empty or contain control characters (CR, LF,\ntab, NUL, DEL); letters of any script and spaces are fine.",
+          "description": "Unique; also names the pipeline's consumer group of the log. Sent in the `walle-pipeline`\nheader of every delivery, so it must not be empty or contain control characters (CR, LF,\ntab, NUL, DEL); letters of any script and spaces are fine. `~` is reserved for replays.",
           "type": "string"
         },
         "initial_snapshot": {
@@ -1623,6 +1627,10 @@
             }
           ],
           "description": "How this pipeline's Python `functions` run. Omitted: in this process.\nNeeds `functions`."
+        },
+        "replay": {
+          "$ref": "#/$defs/PipelineReplayConfig",
+          "description": "Where replays of this pipeline can go besides its own sink. Omitted: nowhere else."
         },
         "route": {
           "additionalProperties": {
@@ -1670,6 +1678,20 @@
         "runtime": {
           "$ref": "#/$defs/PythonRuntime",
           "description": "Where the functions run. Omitted: `in_process`."
+        }
+      },
+      "type": "object"
+    },
+    "PipelineReplayConfig": {
+      "additionalProperties": false,
+      "description": "`pipelines[].replay`: replays of the pipeline.",
+      "properties": {
+        "targets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ReplayTargetConfig"
+          },
+          "description": "The sinks a replay can deliver to in place of the pipeline's own, by the name it is started\nwith. A replay uses the pipeline's current selection, transform and `route`, so the target's\nkind must take the fields `route` sets. A replay that is resumed after a restart goes on\nwith the target as it is configured then; one whose target is gone from the config fails.",
+          "type": "object"
         }
       },
       "type": "object"
@@ -1929,6 +1951,303 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "ReplayBacklogConfig": {
+      "additionalProperties": false,
+      "description": "`log.replay.max_backlog`. `null` is no limit. Replays read old changes by design, so there is\nno age limit.",
+      "properties": {
+        "max_bytes": {
+          "default": "10GiB",
+          "description": "Most bytes one replay may hold on its own, at least 1MiB. `null`: no limit. A byte size,\ne.g. `512MiB`.",
+          "minimum": 0,
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ]
+        },
+        "max_messages": {
+          "default": null,
+          "description": "Most changes one replay may hold on its own, at least 1. `null`: no limit.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ReplayConfig": {
+      "additionalProperties": false,
+      "description": "`log.replay`: replays of the log.",
+      "properties": {
+        "max_backlog": {
+          "$ref": "#/$defs/ReplayBacklogConfig",
+          "description": "The most of the log one replay may hold on its own: changes that every pipeline is past\nand that are older than `log.retention.keep`, kept only for the replay. A replay above a\nlimit fails and releases them."
+        },
+        "max_running": {
+          "default": 1,
+          "description": "Replays of one pipeline that run at once, at least 1, over all instances. The others wait as\n`pending`, oldest first. Lowering it stops no replay that is running.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "parallelism": {
+          "default": 4,
+          "description": "Partitions one replay reads and delivers at once, at least 1.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ReplayTargetConfig": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "kafka"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/KafkaConfig"
+              },
+              "delivery": {
+                "enum": [
+                  "at_most_once",
+                  "at_least_once",
+                  "exactly_once"
+                ]
+              }
+            },
+            "required": [
+              "config"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "nats"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/NatsConfig"
+              },
+              "delivery": {
+                "enum": [
+                  "at_most_once",
+                  "at_least_once",
+                  "exactly_once"
+                ]
+              }
+            },
+            "required": [
+              "config"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "redis"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/RedisConfig"
+              },
+              "delivery": {
+                "enum": [
+                  "at_most_once",
+                  "at_least_once"
+                ]
+              }
+            },
+            "required": [
+              "config"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "sns"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/SnsConfig"
+              },
+              "delivery": {
+                "enum": [
+                  "at_most_once",
+                  "at_least_once"
+                ]
+              }
+            },
+            "required": [
+              "config"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "sqs"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/SqsConfig"
+              },
+              "delivery": {
+                "enum": [
+                  "at_most_once",
+                  "at_least_once"
+                ]
+              }
+            },
+            "required": [
+              "config"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "stdout"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "additionalProperties": false,
+                "description": "The stdout sink takes no options: omit `config`, or write `{}`.",
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "delivery": {
+                "enum": [
+                  "at_most_once",
+                  "at_least_once"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "webhook"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/WebhookConfig"
+              },
+              "delivery": {
+                "enum": [
+                  "at_most_once",
+                  "at_least_once"
+                ]
+              }
+            },
+            "required": [
+              "config"
+            ]
+          }
+        }
+      ],
+      "description": "One of `pipelines[].replay.targets`: a sink.",
+      "properties": {
+        "config": {
+          "default": null,
+          "description": "The options of the sink kind, as in `sink.config`: see Sinks.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeliveryGuarantee"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Delivery guarantee of replays to this target; the sink kind must support it. Omitted: the\npipeline's `sink.delivery`."
+        },
+        "kind": {
+          "description": "The sink kind.",
+          "enum": [
+            "kafka",
+            "nats",
+            "redis",
+            "sns",
+            "sqs",
+            "stdout",
+            "webhook"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
       "type": "object"
     },
     "RetentionConfig": {

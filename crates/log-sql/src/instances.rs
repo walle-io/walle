@@ -141,13 +141,14 @@ impl PgInstances {
     }
 }
 
-/// The highest epoch recorded in `writer_epochs` and `consumer_offsets`, `0` when both are empty:
-/// the floor a `single` process's epoch must exceed (D2).
+/// The highest epoch recorded in `writer_epochs`, `consumer_offsets` and `replays`, `0` when all are
+/// empty: the floor a `single` process's epoch must exceed (D2).
 pub async fn max_recorded_epoch(pool: &PgPool) -> Result<u64, InstanceError> {
     let max: i64 = sqlx::query_scalar(
         "SELECT greatest( \
              coalesce((SELECT max(epoch) FROM walle.writer_epochs), 0), \
-             coalesce((SELECT max(epoch) FROM walle.consumer_offsets), 0))",
+             coalesce((SELECT max(epoch) FROM walle.consumer_offsets), 0), \
+             coalesce((SELECT max(epoch) FROM walle.replays), 0))",
     )
     .fetch_one(pool)
     .await

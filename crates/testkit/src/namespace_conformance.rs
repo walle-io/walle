@@ -12,8 +12,8 @@
 use std::time::Duration;
 
 use walle_core::log::{
-    ConsumerGroup, ConsumerLease, LogError, LogNamespaces, Offset, OffsetRange, SHARED_NAMESPACE,
-    WriterLease,
+    ConsumerGroup, ConsumerLease, Deleted, LogError, LogNamespaces, Offset, OffsetRange,
+    OldestRetained, SHARED_NAMESPACE, WriterLease,
 };
 use walle_core::retention::{LimitKind, LogRetention, UnconsumedBound};
 use walle_core::{Change, SourceId};
@@ -136,12 +136,24 @@ pub async fn namespace_mismatch_is_refused<L: LogNamespaces>(make: impl AsyncFn(
     assert_eq!(a.claim(&g, &consumer(1), 0).await.unwrap(), Offset(0));
     mismatch_for(b.claim(&g, &consumer(5), 0).await, "g", "a", "b");
     mismatch_for(b.join(&g, &consumer(5), 0).await, "g", "a", "b");
+    mismatch_for(
+        b.join_at(&g, &consumer(5), 0, Offset(0)).await,
+        "g",
+        "a",
+        "b",
+    );
+    mismatch_for(b.claim_existing(&g, &consumer(5), 0).await, "g", "a", "b");
+    let refused = b.commit_existing(&g, &consumer(5), 0, Offset(0)).await;
+    mismatch_for(refused, "g", "a", "b");
     // Epoch 5 was not recorded: `a` still claims with 3.
     assert_eq!(a.claim(&g, &consumer(3), 0).await.unwrap(), Offset(0));
     // A group that never joined adopts the namespace of its first join.
     let h = group("h");
     assert_eq!(b.join(&h, &consumer(1), 0).await.unwrap(), Offset(0));
     mismatch_for(a.claim(&h, &consumer(1), 0).await, "h", "b", "a");
+    let i = group("i");
+    b.join_at(&i, &consumer(1), 0, Offset(0)).await.unwrap();
+    mismatch_for(a.claim(&i, &consumer(1), 0).await, "i", "b", "a");
 }
 
 fn mismatch_for<T: std::fmt::Debug>(result: Result<T, LogError>, g: &str, s: &str, r: &str) {
@@ -219,6 +231,30 @@ pub async fn commit_adopts_an_unadopted_row<L: LogNamespaces>(
         "b",
     );
     assert_eq!(a.committed(&g, 0).await.unwrap(), Some(Offset(start.0 + 1)));
+}
+
+/// A row with no namespace adopts the view's when `join_at` or `claim_existing` finds it, as it
+/// does with `join` and `claim`.
+pub async fn join_at_and_claim_existing_adopt_an_unadopted_row<L: LogNamespaces>(
+    make: impl AsyncFn(u32) -> L,
+    unadopt: impl AsyncFn(&L, &str, u32),
+) {
+    let log = make(1).await;
+    let a = log.open(&src("a")).await.unwrap();
+    let b = log.open(&src("b")).await.unwrap();
+    for name in ["g", "h"] {
+        let start = a.join(&group(name), &consumer(1), 0).await.unwrap();
+        unadopt(&log, name, 0).await;
+        if name == "g" {
+            // Past the end: an existing row is returned whatever `at` is, and still adopted.
+            let at = a.join_at(&group(name), &consumer(1), 0, Offset(99)).await;
+            assert_eq!(at.unwrap(), start);
+        } else {
+            let at = a.claim_existing(&group(name), &consumer(1), 0).await;
+            assert_eq!(at.unwrap(), Some(start));
+        }
+        mismatch_for(b.join(&group(name), &consumer(1), 0).await, name, "a", "b");
+    }
 }
 
 /// Appends to one view do not wake another view's waiter on the same logical partition.
@@ -422,6 +458,264 @@ pub async fn join_skips_a_trimmed_gap_above_the_shared_end<L: LogNamespaces + Lo
     );
 }
 
+/// `join_at` checks the whole stream: it starts in the shared range while that holds entries, at
+/// the shared end or in the namespace's partition, and below what was trimmed of either segment
+/// it is `Truncated` at the stream's start, across a gap included.
+pub async fn join_at_spans_the_shared_end<L: LogNamespaces + LogRetention>(
+    seed: impl AsyncFn(u32, Vec<(u32, Change)>) -> L,
+    trim_shared: impl AsyncFn(&L, u32, Offset),
+) {
+    let log = seed(1, two_sources()).await;
+    let a = log.open(&src("a")).await.unwrap();
+    for lsn in [10, 11] {
+        a.append(&writer("a"), 0, vec![change_of("a", lsn)])
+            .await
+            .unwrap();
+    }
+    for at in 0..=4 {
+        let g = group(&format!("at{at}"));
+        assert_eq!(
+            a.join_at(&g, &consumer(1), 0, Offset(at)).await.unwrap(),
+            Offset(at)
+        );
+        assert_eq!(a.committed(&g, 0).await.unwrap(), Some(Offset(at)));
+    }
+    let past = a.join_at(&group("past"), &consumer(1), 0, Offset(5)).await;
+    assert!(matches!(past, Err(LogError::OffsetOutOfRange { .. })));
+
+    // Shared entry 0 is trimmed: the stream starts at 1, still in the shared range.
+    trim_shared(&log, 0, Offset(1)).await;
+    truncated(
+        a.join_at(&group("t0"), &consumer(1), 0, Offset(0)).await,
+        0,
+        1,
+    );
+    let g = group("t1");
+    a.join_at(&g, &consumer(1), 0, Offset(1)).await.unwrap();
+    // The shared range is empty: the stream starts at its end.
+    trim_shared(&log, 0, Offset(2)).await;
+    truncated(
+        a.join_at(&group("t2"), &consumer(1), 0, Offset(1)).await,
+        1,
+        2,
+    );
+    assert_eq!(a.committed(&group("t2"), 0).await.unwrap(), None);
+    let g = group("t3");
+    a.join_at(&g, &consumer(1), 0, Offset(2)).await.unwrap();
+
+    // `b` was trimmed above the shared end while the shared range is retained: no stream crosses
+    // the gap, so the shared entries are not `b`'s to join at.
+    let log = seed(1, two_sources()).await;
+    let b = gapped(&log).await;
+    for at in [0, 1, 2, 3] {
+        let g = group(&format!("b{at}"));
+        truncated(b.join_at(&g, &consumer(1), 0, Offset(at)).await, at, 4);
+        assert_eq!(b.committed(&g, 0).await.unwrap(), None);
+    }
+    b.join_at(&group("b4"), &consumer(1), 0, Offset(4))
+        .await
+        .unwrap();
+}
+
+/// `b`'s view of a log seeded with [`two_sources`], with entries 2 to 4 appended (in two batches)
+/// and its partition trimmed to 4: a gap above the shared end, at 2, with the shared range kept.
+async fn gapped<L: LogNamespaces + LogRetention>(
+    log: &L,
+) -> std::sync::Arc<dyn walle_core::log::LogStore> {
+    let b = log.open(&src("b")).await.unwrap();
+    for batch in [
+        vec![change_of("b", 10), change_of("b", 11)],
+        vec![change_of("b", 12)],
+    ] {
+        b.append(&writer("b"), 0, batch).await.unwrap();
+    }
+    let base = base_of(log, "b").await;
+    let bound = UnconsumedBound {
+        to: Offset(4),
+        reason: LimitKind::Messages,
+    };
+    let trimmed = log.trim(base, Duration::ZERO, 100, Some(bound)).await;
+    assert_eq!(trimmed.unwrap().expect("lock free").start, Offset(4));
+    b
+}
+
+async fn base_of<L: LogNamespaces>(log: &L, id: &str) -> u32 {
+    let listed = log.namespaces().await.unwrap();
+    listed.iter().find(|ns| ns.id == id).expect("listed").base
+}
+
+fn truncated<T: std::fmt::Debug>(result: Result<T, LogError>, at: u64, from: u64) {
+    match result {
+        Err(LogError::Truncated {
+            partition: 0,
+            offset,
+            start,
+        }) => assert_eq!((offset, start), (at, from)),
+        other => panic!("expected Truncated at {from}, got {other:?}"),
+    }
+}
+
+/// `first_offset_at` searches both segments of the stream, and leaves out a shared range the
+/// stream cannot reach (a gap above the shared end). `set_time(log, physical, start, at)` changes
+/// the append time of the batch starting at `start`.
+pub async fn first_offset_at_spans_the_shared_end<L: LogNamespaces + LogRetention>(
+    seed: impl AsyncFn(u32, Vec<(u32, Change)>) -> L,
+    set_time: impl AsyncFn(&L, u32, Offset, i64),
+) {
+    let t = 1_700_000_000_000_000;
+    let log = seed(1, two_sources()).await;
+    let a = log.open(&src("a")).await.unwrap();
+    for lsn in [10, 11] {
+        a.append(&writer("a"), 0, vec![change_of("a", lsn)])
+            .await
+            .unwrap();
+    }
+    let base = base_of(&log, "a").await;
+    for (physical, start, at) in [
+        (0, 0, t),
+        (0, 1, t + 10),
+        (base, 2, t + 20),
+        (base, 3, t + 30),
+    ] {
+        set_time(&log, physical, Offset(start), at).await;
+    }
+    for (at, want) in [(0, 0), (t + 1, 1), (t + 11, 2), (t + 21, 3), (t + 31, 4)] {
+        let got = a.first_offset_at(0, at).await.unwrap();
+        assert_eq!(got, Offset(want), "at t + {}", at - t);
+    }
+
+    let log = seed(1, two_sources()).await;
+    let b = gapped(&log).await;
+    assert_eq!(b.first_offset_at(0, 0).await.unwrap(), Offset(4));
+    assert_eq!(b.first_offset_at(0, i64::MAX).await.unwrap(), Offset(5));
+}
+
+/// `oldest` is in the shared range while the stream reaches it, then in the namespace's own
+/// partition, and leaves out a shared range beyond a gap. `set_time` as in
+/// [`first_offset_at_spans_the_shared_end`]; `trim_shared(log, partition, to)` trims the shared
+/// range.
+pub async fn oldest_spans_the_shared_end<L: LogNamespaces + LogRetention>(
+    seed: impl AsyncFn(u32, Vec<(u32, Change)>) -> L,
+    trim_shared: impl AsyncFn(&L, u32, Offset),
+    set_time: impl AsyncFn(&L, u32, Offset, i64),
+) {
+    let oldest = |start, append_us| (Offset(start), append_us);
+    let read = |oldest: OldestRetained| (oldest.start, oldest.append_us);
+    let t = 1_700_000_000_000_000;
+    let log = seed(1, two_sources()).await;
+    let a = log.open(&src("a")).await.unwrap();
+    set_time(&log, 0, Offset(0), t).await;
+    set_time(&log, 0, Offset(1), t + 10).await;
+    assert_eq!(read(a.oldest(0).await.unwrap()), oldest(0, Some(t)));
+    a.append(&writer("a"), 0, vec![change_of("a", 10)])
+        .await
+        .unwrap();
+    let base = base_of(&log, "a").await;
+    set_time(&log, base, Offset(2), t + 20).await;
+    trim_shared(&log, 0, Offset(1)).await;
+    assert_eq!(read(a.oldest(0).await.unwrap()), oldest(1, Some(t + 10)));
+    trim_shared(&log, 0, Offset(2)).await;
+    assert_eq!(read(a.oldest(0).await.unwrap()), oldest(2, Some(t + 20)));
+    // A stream with nothing of its own ends where the shared range did.
+    let c = log.open(&src("c")).await.unwrap();
+    assert_eq!(read(c.oldest(0).await.unwrap()), oldest(2, None));
+
+    let log = seed(1, two_sources()).await;
+    let b = gapped(&log).await;
+    let base = base_of(&log, "b").await;
+    set_time(&log, base, Offset(4), t + 30).await;
+    assert_eq!(read(b.oldest(0).await.unwrap()), oldest(4, Some(t + 30)));
+}
+
+/// What `oldest` says was deleted covers both segments of the stream: trims of the shared range,
+/// recorded or not (`trim_shared`, which records nothing), trims of the namespace's partition,
+/// and a shared range that is still there but out of the stream's reach.
+pub async fn deleted_spans_the_shared_end<L: LogNamespaces + LogRetention>(
+    seed: impl AsyncFn(u32, Vec<(u32, Change)>) -> L,
+    trim_shared: impl AsyncFn(&L, u32, Offset),
+    set_time: impl AsyncFn(&L, u32, Offset, i64),
+) {
+    let t = 1_700_000_000_000_000;
+    let trim = async |log: &L, physical, to| {
+        let bound = UnconsumedBound {
+            to: Offset(to),
+            reason: LimitKind::Messages,
+        };
+        let done = log
+            .trim(physical, Duration::ZERO, u32::MAX, Some(bound))
+            .await;
+        assert_eq!(done.unwrap().expect("lock free").start, Offset(to));
+    };
+    let recorded = |newest_us| Deleted {
+        newest_us,
+        unrecorded_us: None,
+    };
+    let make = async || {
+        let log = seed(1, two_sources()).await;
+        let a = log.open(&src("a")).await.unwrap();
+        for lsn in [10, 11] {
+            a.append(&writer("a"), 0, vec![change_of("a", lsn)])
+                .await
+                .unwrap();
+        }
+        let base = base_of(&log, "a").await;
+        let times = [(0, 0), (0, 1), (base, 2), (base, 3)];
+        for ((physical, start), i) in times.into_iter().zip(0..) {
+            set_time(&log, physical, Offset(start), t + 10 * i).await;
+        }
+        (log, a, base)
+    };
+
+    let (log, a, base) = make().await;
+    let deleted = async || a.oldest(0).await.unwrap().deleted;
+    assert_eq!(deleted().await, recorded(None));
+    trim(&log, 0, 1).await;
+    assert_eq!(deleted().await, recorded(Some(t)));
+    trim(&log, 0, 2).await;
+    assert_eq!(deleted().await, recorded(Some(t + 10)));
+    // A namespace made later has the shared range's past and none of its own.
+    let c = log.open(&src("c")).await.unwrap();
+    assert_eq!(c.oldest(0).await.unwrap().deleted, recorded(Some(t + 10)));
+    trim(&log, base, 3).await;
+    assert_eq!(deleted().await, recorded(Some(t + 20)));
+    assert_eq!(c.oldest(0).await.unwrap().deleted, recorded(Some(t + 10)));
+
+    // Unrecorded in the shared range, recorded in the namespace's.
+    let (log, a, base) = make().await;
+    let unknown = |newest_us| Deleted {
+        newest_us,
+        unrecorded_us: Some(i64::MAX),
+    };
+    trim_shared(&log, 0, Offset(2)).await;
+    assert_eq!(a.oldest(0).await.unwrap().deleted, unknown(None));
+    trim(&log, base, 3).await;
+    assert_eq!(a.oldest(0).await.unwrap().deleted, unknown(Some(t + 20)));
+    // Nothing is left there to delete, so no later deletion could record it. A trim that finds
+    // the start moved records when it did, once: what is gone was appended before that.
+    trim(&log, 0, 2).await;
+    let found = a.oldest(0).await.unwrap();
+    assert_eq!(found.deleted.newest_us, Some(t + 20));
+    let stamp = found.deleted.unrecorded_us.unwrap();
+    assert!(t + 100 < stamp && stamp < i64::MAX, "{stamp}");
+    // The oldest retained batch is of t + 30.
+    assert!(found.may_miss_since(t + 29));
+    assert!(!found.may_miss_since(stamp + 1));
+    trim(&log, 0, 2).await;
+    assert_eq!(a.oldest(0).await.unwrap(), found);
+    // A namespace made later, with nothing of its own.
+    let c = log.open(&src("c")).await.unwrap().oldest(0).await.unwrap();
+    assert_eq!(c.append_us, None);
+    assert!(c.may_miss_since(stamp) && !c.may_miss_since(stamp + 1));
+
+    // The shared range is all there, and the stream starts past it.
+    let (log, a, base) = make().await;
+    set_time(&log, 0, Offset(0), t + 25).await;
+    trim(&log, base, 3).await;
+    let oldest = a.oldest(0).await.unwrap();
+    assert_eq!(oldest.start, Offset(3));
+    assert_eq!(oldest.deleted, recorded(Some(t + 25)));
+}
+
 /// Replay dedupe of writer `reader:a` continues from what it appended to the shared range.
 pub async fn replay_dedupe_spans_the_shared_end<L: LogNamespaces>(
     seed: impl AsyncFn(u32, Vec<(u32, Change)>) -> L,
@@ -464,6 +758,7 @@ pub async fn run_shared<L: LogNamespaces + LogRetention>(
     join_starts_at_the_stream_start(&seed, &trim_shared).await;
     join_skips_a_trimmed_gap_above_the_shared_end(&seed).await;
     replay_dedupe_spans_the_shared_end(&seed).await;
+    join_at_spans_the_shared_end(&seed, &trim_shared).await;
 }
 
 /// Run every check on rows written before namespaces (see the module docs for `unadopt`).
@@ -472,4 +767,5 @@ pub async fn run_unadopted<L: LogNamespaces>(
     unadopt: impl AsyncFn(&L, &str, u32),
 ) {
     commit_adopts_an_unadopted_row(&make, &unadopt).await;
+    join_at_and_claim_existing_adopt_an_unadopted_row(&make, &unadopt).await;
 }

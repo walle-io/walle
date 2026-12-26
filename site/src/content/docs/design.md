@@ -26,7 +26,7 @@ key, which keeps order per key, and stores one batch of changes per row. See
 The reader lets the source's replication slot advance only once a batch is durable in the log.
 Sinks then read from the log at their own pace, each pipeline as its own consumer group, and a
 crash replays from the slot while the log drops what it already holds. See
-[Internal log](/walle/concepts/internal-log/#durability-and-replays).
+[Internal log](/walle/concepts/internal-log/#durability-and-re-reads).
 
 ## One binary, several roles
 

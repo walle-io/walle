@@ -43,20 +43,20 @@ batch.
   a zero-length key.
 - **Headers** on every record:
 
-| header                  | value                                                                                                       |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `walle-idempotency-key` | 32 lowercase hex characters, the change's `idempotency_key`; identical on every redelivery                  |
-| `walle-schema-version`  | the change's `schema_version`, in decimal                                                                   |
-| `walle-op`              | the change's `op` (`insert`, `update`, `delete`, `truncate`, `message`, `read`)                             |
-| `walle-origin`          | `stream` or `backfill`                                                                                      |
-| `walle-backfill-id`     | the backfill's id; only on backfill rows                                                                    |
-| `walle-source`          | the source id                                                                                               |
-| `walle-payload-version` | `1`; the version of the value's shape                                                                       |
-| `walle-pipeline`        | the id of the pipeline delivering                                                                           |
-| `walle-partition`       | the log partition the record comes from                                                                     |
-| `walle-output-index`    | the output's index within a fan-out; only when above 0 (see [Fan-out](/walle/concepts/transforms/#fan-out)) |
-| `walle-epoch`           | the delivering owner's lease epoch; it only rises per partition of the pipeline                             |
-| `traceparent`           | W3C trace context; only when the delivery is traced                                                         |
+| header                  | value                                                                                                        |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `walle-idempotency-key` | 32 lowercase hex characters, the change's `idempotency_key`; identical on every redelivery                   |
+| `walle-schema-version`  | the change's `schema_version`, in decimal                                                                    |
+| `walle-op`              | the change's `op` (`insert`, `update`, `delete`, `truncate`, `message`, `read`)                              |
+| `walle-origin`          | `stream` or `backfill`                                                                                       |
+| `walle-backfill-id`     | the backfill's id; only on backfill rows                                                                     |
+| `walle-source`          | the source id                                                                                                |
+| `walle-payload-version` | `1`; the version of the value's shape                                                                        |
+| `walle-pipeline`        | the id of the pipeline delivering                                                                            |
+| `walle-partition`       | the log partition the record comes from                                                                      |
+| `walle-output-index`    | the output's index within a fan-out; only when above 0 (see [Fan-out](/walle/concepts/transforms/#fan-out))  |
+| `walle-epoch`           | the delivering owner's lease epoch; it only rises per partition of the pipeline; absent on a replayed record |
+| `traceparent`           | W3C trace context; only when the delivery is traced                                                          |
 
 The value has an `offset` field: the change's position in the log of its partition (see the
 [webhook payload](/walle/sinks/webhook/#payload)). `exactly_once` records have the same headers
@@ -74,6 +74,12 @@ for its (`walle-pipeline`, source, namespace, table, key), compared lexicographi
 `output_index` being 0. See
 [Per-key order and stale deliveries](/walle/concepts/delivery/#per-key-order-and-stale-deliveries).
 `exactly_once` is not affected.
+
+**Replays.** A [replayed](/walle/operations/replay/) record has no `walle-epoch`. In its place it has
+`walle-replay-id`, `walle-replay-epoch` and `walle-replay-of` (the idempotency key the change has in
+live delivery), and its `walle-idempotency-key` is the replay's own. The payload has a `replay` field.
+A consumer that rejects by epoch must accept a record without `walle-epoch` and leave its highest
+epoch as it is. See [Recognise replayed messages](/walle/operations/replay/#recognise-replayed-messages).
 
 A pipeline's `route` can replace the topic per record and add headers (see
 [Filtering and routing](/walle/concepts/routing/#route)); the `key` route field sets the record
@@ -238,6 +244,11 @@ Rules, all checked at startup: `acks: leader` is rejected (transactions need `ac
 `transactional_id_prefix` and `group_prefix` must be unique per deployment among deployments that
 share a Kafka cluster. Two walle deployments with the same prefixes and a pipeline of the same id
 would fence each other's producers and share offsets.
+
+A replay uses `{pipeline}~{replay id}` in place of `{pipeline}` in both names, for example
+`walle-orders~rp-7-4f2a9c1e-0`. With ACLs, grant the transactional id and the group as prefixes
+(`walle-orders`), not as literal names, or the replay fails when it opens the sink. Its groups stay
+until the broker expires them.
 
 ### Cost and outages
 

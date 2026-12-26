@@ -135,6 +135,7 @@ async fn log_status_json_matches_api_shape() {
         .unwrap();
     let api = walle_api::ops::log::log_status(
         &usage,
+        &[],
         log.physical_bytes().await.unwrap(),
         log.orphans().await.unwrap(),
         &listing,
