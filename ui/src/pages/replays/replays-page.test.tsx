@@ -271,7 +271,7 @@ describe("a cancel's question", () => {
     await user.click(await main().findByRole("button", { name: CANCEL_1 }));
     const first = within(await screen.findByRole("dialog"));
     await user.click(first.getByRole("button", { name: CONFIRM }));
-    await user.click(first.getByRole("button", { name: "Cancel" }));
+    await user.click(first.getByRole("button", { name: "Keep running" }));
     await user.click(main().getByRole("button", { name: "Cancel rp-2" }));
     expect(screen.getByRole("dialog")).toHaveTextContent("Cancel rp-2?");
     answer(json(replay("rp-1", { state: "cancelled" })));

@@ -247,6 +247,7 @@ function Cancel({ b }: { b: BackfillView }) {
       <ConfirmDialog
         confirmLabel="Cancel backfill"
         description="Stops the copy. Rows already delivered stay delivered. The source's reader acts on it within its poll interval."
+        dismissLabel="Keep running"
         error={cancel.error ? problemText(cancel.error) : undefined}
         onConfirm={confirm}
         onOpenChange={close}

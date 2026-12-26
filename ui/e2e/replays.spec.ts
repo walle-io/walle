@@ -437,7 +437,7 @@ test.describe("with a log that keeps its entries", () => {
     await expect(question).toBeVisible();
     await question.getByRole("button", { name: "Cancel replay" }).click();
     await expect(question.getByRole("alert")).toContainText("completed");
-    await question.getByRole("button", { name: "Cancel", exact: true }).click();
+    await question.getByRole("button", { name: "Keep running" }).click();
     await expect(question).toHaveCount(0);
     expect(await replayState(request, stack, id)).toBe("completed");
   });

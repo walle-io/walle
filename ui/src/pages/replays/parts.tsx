@@ -151,6 +151,7 @@ export function CancelDialog({
     <ConfirmDialog
       confirmLabel="Cancel replay"
       description="Stops the replay. Changes already delivered stay delivered, and it cannot be resumed."
+      dismissLabel="Keep running"
       error={cancel.error ? problemText(cancel.error) : undefined}
       onConfirm={confirm}
       onOpenChange={close}
