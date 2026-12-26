@@ -400,7 +400,9 @@ test.describe("with a log that keeps its entries", () => {
     await row.getByRole("button", { name: `Cancel ${id}` }).click();
     const question = page.getByRole("dialog", { name: `Cancel ${id}?` });
     await question.getByRole("button", { name: "Cancel replay" }).click();
-    await expect(page.getByText(`${id} is cancelled`)).toBeVisible();
+    await expect(
+      page.getByText(`${id} is cancelled`, { exact: true })
+    ).toBeVisible();
     await expect(question).toHaveCount(0);
     await expect(row).toHaveCount(0);
     expect(await replayState(request, stack, id)).toBe("cancelled");
