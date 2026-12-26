@@ -242,14 +242,19 @@ async fn e2e_replay_cancelled_in_mid_transaction_lets_consumers_go_on() {
     let live = read_topic(&kafka.bootstrap(), TOPIC, rows, TAKEOVER).await;
     assert_eq!(live.len(), rows);
 
-    // One partition: one transaction at a time, of 8 requests. Each waits some 3 s for its answer,
-    // so a transaction is open for far longer than what follows takes. The limit is there before
-    // the replay is: the command takes seconds.
-    kafka.limit_producer(CLIENT, Some(1000)).await;
+    // One partition: one transaction at a time, of 8 requests, whose answers the broker holds back
+    // for as long as the limit says. At 400 bytes a second a transaction takes most of a minute,
+    // and what follows until the cancel some seconds of it. The limit is there before the replay
+    // is: the command takes seconds.
+    kafka.limit_producer(CLIENT, Some(400)).await;
     let one = h.everything().await.swap_remove(0);
     let selected = one.to.0 - one.from.0;
     let id = h.replay(Some(TARGET), vec![one], 40).await;
     in_mid_transaction(&kafka).await;
+    let found = Instant::now();
+    // Live has written nothing since: these are the replay's.
+    let open = open_transaction_records(&kafka.bootstrap(), TOPIC).await;
+    assert!(open > 0, "there are records in it");
     h.insert(ROWS + 1..=ROWS + 10).await;
     h.live_settled().await;
     let is_new = |g: &Got| g.id() > ROWS;
@@ -258,12 +263,11 @@ async fn e2e_replay_cancelled_in_mid_transaction_lets_consumers_go_on() {
         !blocked.iter().any(is_new),
         "live is behind the transaction"
     );
-    let open = open_transaction_records(&kafka.bootstrap(), TOPIC).await;
-    assert!(open > 10, "and there are records in it: {open}");
     let is_replayed = |g: &&Got| g.header("walle-replay-id").is_some();
     let stored = blocked.iter().filter(is_replayed).count();
 
     let cancelled = Instant::now();
+    eprintln!("cancelled {:?} after it was seen open", found.elapsed());
     h.replays.cancel(&id).await.expect("a cancel");
     let deadline = cancelled + WAIT;
     let read = loop {

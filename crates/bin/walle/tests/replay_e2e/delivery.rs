@@ -212,6 +212,10 @@ async fn e2e_fenced_receiver_accepts_live_during_replay() {
     })
     .await;
 
+    // From before the replay: a live lease that is lost and taken again later gets a higher one.
+    let highest = (live(gate.calls()).iter())
+        .map(|c| c.number("walle-epoch").expect("live has one"))
+        .max();
     let id = h.replay(None, h.everything().await, 20).await;
     let mut next = ROWS + 1;
     let deadline = Instant::now() + END;
@@ -252,9 +256,6 @@ async fn e2e_fenced_receiver_accepts_live_during_replay() {
     assert!(replayed.iter().all(|g| g.header("walle-epoch").is_none()));
     assert_eq!(once_each(&replayed), (1..=ROWS).collect::<Vec<_>>());
     // Else this would say nothing.
-    let highest = (live(calls).iter())
-        .map(|c| c.number("walle-epoch").expect("live has one"))
-        .max();
     assert!(highest < Some(replay.epoch), "{highest:?}, {replay:?}");
     walle.terminate().await;
 }
@@ -352,4 +353,36 @@ async fn e2e_retention_waits_for_a_replay_under_load() {
 #[ignore = "needs Docker"]
 async fn e2e_retention_waits_for_a_replay_under_load_sqlite() {
     retention_waits_for_a_replay(Mode::Sqlite).await;
+}
+
+/// A cancel is no failure, also when a partition commits before the runner has seen it.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_replay_cancel_is_not_logged_as_a_failure() {
+    let _slot = heavy_slot();
+    let gate = Gate::start().await;
+    let h = Harness::with(Setup {
+        targets: vec![format!(
+            "gate: {{ kind: webhook, config: {} }}",
+            gate.config()
+        )],
+        ..Setup::new(Mode::Single)
+    })
+    .await;
+    let mut walle = h.start().await;
+    h.insert(1..=100).await;
+    until("live delivers", || h.live.got().len() == 100).await;
+    gate.hold_after(None, 0);
+    let id = h.replay(Some("gate"), h.everything().await, 1000).await;
+    until("a call of every partition waits", || {
+        gate.held().len() == PARTITIONS as usize
+    })
+    .await;
+    h.replays.cancel(&id).await.expect("a cancel");
+    // Answered within the second before the runner looks at the replay again.
+    gate.open();
+    until("the runner is done", || says(&walle, &id, "replay ended")).await;
+    assert_eq!(h.get(&id).await.state, ReplayState::Cancelled);
+    assert!(!says(&walle, &id, "replay failed"), "it was cancelled");
+    walle.terminate().await;
 }

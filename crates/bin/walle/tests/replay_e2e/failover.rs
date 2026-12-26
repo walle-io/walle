@@ -351,12 +351,15 @@ async fn e2e_replay_cancelled_through_another_member() {
         "{body}"
     );
     until_within(SOON, "the run ends", || {
-        // Its runner is done with it. A partition that commits before the runner has looked finds
-        // the hold gone, and then the run ends in another way than by the cancel.
+        // Its runner is done with it.
         gate.abandoned().len() == 1 && says(&runner, &id, "replay ended")
     })
     .await;
     eprintln!("the run ended {:?} after the cancel", asked.elapsed());
+    // Also when a partition commits before the runner has looked, and so finds the hold gone.
+    for walle in [&runner, &other] {
+        assert!(!says(walle, &id, "replay failed"), "it was cancelled");
+    }
     let sent = gate.calls().len();
     let cancelled = h.get(&id).await;
     assert_eq!(cancelled.state, ReplayState::Cancelled);
