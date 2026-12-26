@@ -146,7 +146,7 @@ pass --from-log-start to replay what is left
 
 For a time range, a partition is refused when the newest entry ever deleted from it was written at or
 after `--since`. What was deleted before that does not matter, however long the partition was quiet
-since. Three notes:
+since. Four notes:
 
 - With `keep: 0s` this is what almost every time range gets. The partitions then say
   `(nothing is retained)`, and the message ends with one more line: `log.retention.keep is 0, so
@@ -160,8 +160,12 @@ since. Three notes:
   know that it was quiet, `--from-log-start` is right. This concerns only times before the upgrade:
   what was deleted since is recorded. If a process of the older version still trims after the
   migration, the partitions it trims are judged that way for every time, until the new version's own
-  retention next trims there, at the latest after the next delivered entries of that partition are due
-  for deletion. Then it concerns only times before that.
+  retention next trims there. That can wait until every pipeline that reads the partition has
+  delivered new entries of it, so a paused or lagging pipeline delays it. Then it concerns only times
+  before that.
+- **Set back clocks.** walle compares times by the system DB's clock. If a process of the older version
+  deleted entries, and that clock was set back before the new version recorded it, a range that starts
+  between the two times can be accepted although entries of it were deleted.
 
 ## Order against live delivery
 

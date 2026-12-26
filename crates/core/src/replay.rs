@@ -648,9 +648,9 @@ impl Replay {
         };
         Some(format!(
             "to send the rest, start a new replay with the same target, tables, keys and rate of: \
-             {}.{one_each}{cause} Changes in these ranges that did arrive are sent twice. Start soon: this \
-             replay no longer keeps the entries, and once the log has deleted them they cannot be \
-             replayed",
+             {}.{one_each}{cause} Changes in these ranges that did arrive are sent twice. Start \
+             soon: this replay no longer keeps the entries, and once the log has deleted them they \
+             cannot be replayed",
             ranges.join(", ")
         ))
     }
