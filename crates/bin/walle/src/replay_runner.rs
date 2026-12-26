@@ -36,8 +36,8 @@
 //! the run and whoever has the replay by then ([`ReplayStore::record_losses`]): with the progress,
 //! before a failure is recorded, and, for what is only known after the end, afterwards. It is
 //! stored before the lease goes back, so that the next run starts from a record that has it, and
-//! tried again after that until this process stops, as the last counts are. A process that dies takes with it what it has
-//! not stored, and nobody can count the batches it was sending.
+//! tried again after that until this process stops, as the last counts are. A process that dies
+//! takes with it what it has not stored, and nobody can count the batches it was sending.
 //!
 //! **Waits.** What a run waits for is stored with its progress, when it changes
 //! ([`ReplayStore::set_waiting`]), and cleared when the run ends while its replay does not. A
