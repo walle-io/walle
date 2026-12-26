@@ -574,9 +574,16 @@ impl Replay {
 pub const FROM_LOG_START_HINT: &str = "pass --from-log-start to replay what is left";
 
 /// [`Replay::warning`] of a replay that lost changes, after how many.
-const MAY_BE_LOST: &str = "may not have reached the target: under at_most_once a change is \
-     committed before it is sent. A new replay of the undelivered offsets, with the same target, \
-     tables and keys, sends them, while the log still has them";
+const MAY_BE_LOST: &str = "may not have reached the target (at_most_once commits a change before \
+     it sends it). A new replay of the undelivered offsets sends them: fix the cause first if the \
+     target refused them, and start it soon, as this one no longer keeps them in the log";
+
+/// What to know before the undelivered offsets of a replay are replayed, beyond its
+/// [`warning`](Replay::warning): for where it is shown in detail.
+pub const UNDELIVERED_ADVICE: &str = "replay these offsets with the same target, tables and keys. \
+     If the target refused a change for good, the new replay fails at it again until the cause is \
+     fixed. The ranges can hold changes that did arrive: those are sent twice. This replay no \
+     longer keeps the entries, and once the log has deleted them they cannot be replayed";
 
 /// [`Replay::warning`] of a replay whose keys selected nothing.
 const NOTHING_MATCHED: &str = "no change was delivered: the keys may not match how the table's \
@@ -711,12 +718,11 @@ pub const NO_LIMIT: u32 = u32::MAX;
 /// hold on the log change together.
 ///
 /// The runner's calls ([`claim_running`](Self::claim_running), [`progress`](Self::progress),
-/// [`set_waiting`](Self::set_waiting), [`finish`](Self::finish)) are fenced like a consumer's commits: an epoch below the recorded
-/// one is [`ReplayError::Fenced`], and all but `finish` record any other. Every call
-/// on an unknown id is
-/// [`ReplayError::NotFound`], every change to a replay in a terminal state
-/// [`ReplayError::Finished`] ([`record_losses`](Self::record_losses) is the exception); a refused
-/// call changes nothing.
+/// [`set_waiting`](Self::set_waiting), [`finish`](Self::finish)) are fenced like a consumer's
+/// commits: an epoch below the recorded one is [`ReplayError::Fenced`], and all but `finish` record
+/// any other. Every call on an unknown id is [`ReplayError::NotFound`], every change to a replay in
+/// a terminal state [`ReplayError::Finished`] ([`record_losses`](Self::record_losses) is the
+/// exception); a refused call changes nothing.
 #[async_trait]
 pub trait ReplayStore: Send + Sync {
     /// Create a Pending replay with the next number ([`ReplayId::generate`]) that reads `namespace`

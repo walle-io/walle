@@ -355,6 +355,8 @@ struct ProbeLog {
     commits: Mutex<Vec<(u32, u64)>>,
     /// Backend errors the next commits return without committing.
     fail_commits: AtomicU32,
+    /// How many of the next reads of the log's identity fail.
+    fail_identity: AtomicU32,
     hang_reads: AtomicBool,
     /// Commits wait here, before they land.
     commit_gate: Gate,
@@ -370,6 +372,7 @@ impl ProbeLog {
             reads: Mutex::default(),
             commits: Mutex::default(),
             fail_commits: AtomicU32::new(0),
+            fail_identity: AtomicU32::new(0),
             hang_reads: AtomicBool::new(false),
             commit_gate: Gate::new(true),
             committing: Notify::new(),
@@ -389,6 +392,11 @@ impl LogStore for ProbeLog {
         self.inner.partitions()
     }
     async fn identity(&self, group: &ConsumerGroup) -> Result<LogIdentity, LogError> {
+        let left = self.fail_identity.load(Ordering::SeqCst);
+        if left > 0 {
+            self.fail_identity.store(left - 1, Ordering::SeqCst);
+            return Err(LogError::Backend("SECRET away".into()));
+        }
         self.inner.identity(group).await
     }
     async fn shared_end(&self, partition: u32) -> Result<Offset, LogError> {
@@ -2598,30 +2606,38 @@ async fn a_sink_that_does_not_answer_is_why_a_replay_waits() {
     }
 }
 
-/// Of the partitions that wait, the one that has the longest is told, and the next once that one
-/// goes on. One that ended is not told.
+/// While two partitions wait, the one that has waited longer is told, here the second; the other
+/// once that one goes on.
 #[tokio::test(start_paused = true)]
 async fn the_longest_wait_is_told() {
     let sink = TestSink::new(|c, sent| match c.key.0[0] {
-        Value::Int(1) if sent < 20 => Answer::Busy,
-        Value::Int(2) if sent < 40 => Answer::Retryable,
+        Value::Int(1) if sent < 60 => Answer::WaitAndFail,
+        Value::Int(2) if sent < 30 => Answer::Busy,
         _ => Answer::Take,
     });
     let f = Fixture::new(2, sink).await;
     fill(&*f.log, 0, &[1]).await;
-    // Real time tells the two apart: `since` is of the wall clock.
     fill(&*f.log, 1, &[2]).await;
     let replay = hold(&*f.log, &[range(0, 0, 1), range(1, 0, 1)]).await;
     let running = f.spawn(&replay, f.context(config()));
-    let result = running.await.unwrap();
-    assert_eq!(result.end, ReplayEnd::Completed);
-    let waits = f.waits.lock().unwrap().clone();
-    let partitions: Vec<_> = waits.iter().flatten().map(|w| w.partition).collect();
-    assert_eq!(partitions.last(), Some(&Some(1)));
-    assert_eq!(waits.last(), Some(&None));
-    // It changes from one to the other at most once.
-    let turns = partitions.windows(2).filter(|two| two[0] != two[1]);
-    assert!(turns.count() <= 1, "{partitions:?}");
+    until(|| f.waits_now().is_some()).await;
+    assert_eq!(told(f.waits_now()).1, 1, "partition 0 is in its first call");
+    // `since` is of the wall clock, which the paused one does not move.
+    std::thread::sleep(Duration::from_millis(5));
+    f.sink.gate.set(true);
+    let failed = |partition| f.sink.offsets(partition).len();
+    until(|| failed(0) > 5).await;
+    assert!(failed(0) < 30 && failed(1) < 30, "both wait");
+    let named = |waits: &[Option<Waiting>]| -> Vec<u32> {
+        waits.iter().flatten().filter_map(|w| w.partition).collect()
+    };
+    let while_both = named(&f.waits.lock().unwrap());
+    assert!(while_both.iter().all(|p| *p == 1), "{while_both:?}");
+    until(|| failed(1) > 30).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(told(f.waits_now()).1, 0);
+    assert_eq!(running.await.unwrap().end, ReplayEnd::Completed);
+    assert_eq!(f.waits_now(), None);
 }
 
 /// A failed lookup and a Python call that does not finish are told apart, and from the sink.

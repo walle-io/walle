@@ -173,7 +173,7 @@ impl Tally {
 
     /// Something keeps `partition` from going on, for the `attempts`th time in a row (`None`: it
     /// was not tried).
-    fn fails(
+    pub(super) fn fails(
         &self,
         partition: u32,
         reason: WaitReason,
@@ -193,14 +193,14 @@ impl Tally {
     }
 
     /// `partition` got further: what failed before does not keep it any more.
-    fn goes_on(&self, partition: u32) {
+    pub(super) fn goes_on(&self, partition: u32) {
         if let Some(waits) = self.lock().waits.get_mut(&partition) {
             waits.failing = None;
         }
     }
 
     /// `call`, which `partition` waits for.
-    async fn calling<T>(
+    pub(super) async fn calling<T>(
         &self,
         partition: u32,
         reason: WaitReason,
@@ -369,6 +369,7 @@ impl PartitionWorker {
     /// [`WorkerError::LeaseLost`] or a `ConsumerFenced`; any other error fails the replay.
     pub(crate) async fn replay(mut self, job: ReplayJob) -> Result<PartitionEnd, WorkerError> {
         self.python_cuts = false;
+        self.waits = Some(Arc::clone(&job.tally));
         let shutdown = self.shutdown.clone();
         let handing_over = Arc::clone(&job.handing_over);
         let guard = self.lease.guard.clone();
@@ -518,11 +519,7 @@ impl PartitionWorker {
         }
         // Only now: opening the sink fences whoever has it open.
         let first = job.first_run && cursor == from;
-        let kind = Some(self.sink.kind().to_owned());
-        let opening = self.eos_open_replay(cursor, first);
-        let opened = (job.tally)
-            .calling(partition, WaitReason::Sink, kind, opening)
-            .await;
+        let opened = self.eos_open_replay(&job.tally, cursor, first).await;
         let Some(stored) = opened.map_err(|e| self.replay_unopened(cursor, e))? else {
             return Ok(None);
         };
@@ -890,15 +887,25 @@ impl PartitionWorker {
 
     /// `error` keeps the chunk from being settled. Only its class and status are told.
     fn replay_waits(&self, job: &ReplayJob, work: &Work, reason: WaitReason, error: &SinkError) {
-        let class = match error.class {
-            ErrorClass::Retryable => "retryable",
-            ErrorClass::Fatal => "fatal",
-        };
-        let kind = (reason == WaitReason::Sink).then(|| self.sink.kind().to_owned());
-        let status = error.status.map(|status| format!("status {status}"));
-        let about = kind.into_iter().chain([class.to_owned()]).chain(status);
-        let detail = about.collect::<Vec<_>>().join(", ");
-        (job.tally).fails(self.partition, reason, Some(work.failures), Some(detail));
+        let kind = (reason == WaitReason::Sink).then(|| self.sink.kind());
+        let detail = Some(error_detail(kind, error));
+        (job.tally).fails(self.partition, reason, Some(work.failures), detail);
+    }
+
+    /// For a step shared with live delivery that repeats by itself what failed: tells whoever says
+    /// why a replay waits. Live has nobody who does.
+    pub(super) fn sink_not_opened(&self, attempt: u32, error: &SinkError) {
+        if let Some(waits) = &self.waits {
+            let detail = Some(error_detail(Some(self.sink.kind()), error));
+            waits.fails(self.partition, WaitReason::Sink, Some(attempt), detail);
+        }
+    }
+
+    /// As [`sink_not_opened`](Self::sink_not_opened), for a read of the log.
+    pub(super) fn log_not_read(&self, attempt: u32) {
+        if let Some(waits) = &self.waits {
+            waits.fails(self.partition, WaitReason::Log, Some(attempt), None);
+        }
     }
 
     /// Transform the chunk's changes that have no outputs yet, and settle those that have none to
@@ -1296,6 +1303,18 @@ impl Batch {
         self.offsets
             .extend(std::iter::repeat_n(item.offset, outputs.len()));
     }
+}
+
+/// What is told of `error`: the sink's `kind`, and its class and status. Its message may quote
+/// values.
+fn error_detail(kind: Option<&str>, error: &SinkError) -> String {
+    let class = match error.class {
+        ErrorClass::Retryable => "retryable",
+        ErrorClass::Fatal => "fatal",
+    };
+    let status = error.status.map(|status| format!("status {status}"));
+    let about = kind.into_iter().chain([class]).chain(status.as_deref());
+    about.collect::<Vec<_>>().join(", ")
 }
 
 /// Names the stage only: the message may quote values.

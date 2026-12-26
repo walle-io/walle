@@ -25,8 +25,8 @@ pub const OWN_SINK: &str = "";
 type Running = Arc<Mutex<BTreeMap<String, Vec<Arc<AtomicU64>>>>>;
 
 /// Attributes: `pipeline` on all; `target` (empty for the pipeline's own sink) and `outcome`
-/// (`delivered`, `filtered`, `skipped`, `undelivered`) on `walle.replay.changes`; `state` (`completed`,
-/// `cancelled`, `failed`) on `walle.replay.finished`.
+/// (`delivered`, `filtered`, `skipped`, `undelivered`) on `walle.replay.changes`; `state`
+/// (`completed`, `cancelled`, `failed`) on `walle.replay.finished`.
 #[derive(Clone, Debug)]
 pub struct ReplayMetrics {
     changes: Counter<u64>,

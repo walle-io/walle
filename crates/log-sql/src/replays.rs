@@ -37,8 +37,8 @@ use crate::postgres::{
 macro_rules! columns {
     () => {
         "id, pipeline, target, namespace, selection, ranges, tables, keys::text AS keys, rate, \
-         state, epoch, delivered, filtered, skipped, undelivered, waiting, error, error_partition, error_offset, created_by, \
-         created_at, updated_at, finished_at"
+         state, epoch, delivered, filtered, skipped, undelivered, waiting, error, \
+         error_partition, error_offset, created_by, created_at, updated_at, finished_at"
     };
 }
 
@@ -507,7 +507,8 @@ impl ReplayStore for PgReplays {
             max_running,
         )?;
         let row = sqlx::query(concat!(
-            "UPDATE walle.replays SET state = 'running', epoch = $2, waiting = NULL, updated_at = $3 \
+            "UPDATE walle.replays SET state = 'running', epoch = $2, waiting = NULL, \
+                 updated_at = $3 \
              WHERE id = $1 RETURNING ",
             columns!()
         ))

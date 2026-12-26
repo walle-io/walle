@@ -1733,8 +1733,11 @@ export interface components {
              */
             undelivered: number;
             /**
-             * @description Where they are. A new replay of these offsets, with the same target, tables and keys,
-             *     sends them.
+             * @description Where they are. A new replay of these offsets, with the same target, tables and keys, sends
+             *     them. If the target refused a change for good, fix the cause first, or the new replay fails
+             *     at it again. The ranges can hold changes that did arrive, and those are sent twice. This
+             *     replay no longer keeps the entries, so start soon: once the log has deleted them they cannot
+             *     be replayed.
              */
             undelivered_ranges: components["schemas"]["ReplayUndeliveredView"][];
             /**

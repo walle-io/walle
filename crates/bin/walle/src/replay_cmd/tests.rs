@@ -950,6 +950,9 @@ async fn status_shows_what_an_at_most_once_replay_lost() {
         "undelivered in partition 0: offsets 0..4, 3 changes\n",
         "undelivered in partition 1: offsets 1..2, 1 change\n",
         "warning: 4 changes may not have reached the target",
+        "undelivered note: ",
+        "sent twice",
+        "once the log has deleted them they cannot be replayed",
     ] {
         assert!(out.contains(expected), "missing {expected:?} in\n{out}");
     }

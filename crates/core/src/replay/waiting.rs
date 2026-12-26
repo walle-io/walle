@@ -1,6 +1,7 @@
 //! Why a replay that has not ended does not move.
 //!
-//! Its runner stores the reasons that only it knows ([`WaitReason::is_stored`]), when they change,
+//! Its runner stores the reasons that only it knows (all but the last two and a pause), when they
+//! change,
 //! and clears them when work goes on and when its run ends; a claim and an end clear them too. One
 //! that outlived its runner, which died, is recognised by whoever shows it: nobody runs the replay
 //! at that epoch any more. The other reasons are not stored but read from what causes them (the
@@ -33,14 +34,6 @@ pub enum WaitReason {
 }
 
 impl WaitReason {
-    /// Whether the runner stores it.
-    pub fn is_stored(self) -> bool {
-        match self {
-            Self::Sink | Self::Lookup | Self::Python | Self::Log | Self::Setup => true,
-            Self::Paused | Self::MaxRunning | Self::NoInstance => false,
-        }
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Paused => "paused",
@@ -98,7 +91,10 @@ impl Waiting {
             (WaitReason::Lookup, false) => "an enrichment lookup has not answered yet",
             (WaitReason::Python, true) => "a Python call does not finish in time: it is repeated",
             (WaitReason::Python, false) => "a Python call has not returned yet",
-            (WaitReason::Log, _) => "walle's log cannot be read or written: it is tried again",
+            (WaitReason::Log, true) => {
+                "walle's log cannot be read or written: it is tried again until it can"
+            }
+            (WaitReason::Log, false) => "walle's log has not answered yet",
             (WaitReason::Setup, _) => {
                 "its run cannot be prepared, because something it needs is away: it is tried again"
             }

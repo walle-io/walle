@@ -194,6 +194,16 @@ function Ranges({ replay: r }: { replay: ReplayView }) {
 function Undelivered({ replay: r }: { replay: ReplayView }) {
   return (
     <Card bodyClassName="p-0 md:p-0" title="Undelivered">
+      <p
+        className="text-muted max-w-prose px-4 py-3 text-sm"
+        data-testid="undelivered-advice"
+      >
+        Replay these offsets with the same target, tables and keys. If the
+        target refused a change for good, fix the cause first, or the new replay
+        fails at it again. The ranges can hold changes that did arrive: those
+        are sent twice. This replay no longer keeps the entries, so start soon:
+        once the log has deleted them they cannot be replayed.
+      </p>
       <Table aria-label="Undelivered">
         <THead>
           <Tr>

@@ -622,6 +622,8 @@ pub(crate) struct PartitionWorker {
     /// Whether a retryable Python failure cuts the decisions (R34): live `exactly_once`. A replay
     /// gets it as its change's decision under every guarantee, to count the attempts.
     python_cuts: bool,
+    /// A replay's, for why it waits; `None` in live delivery.
+    waits: Option<Arc<Tally>>,
 }
 
 impl Drop for PartitionWorker {
@@ -696,6 +698,7 @@ impl PartitionWorker {
             python_taken: vec![(Duration::ZERO, 0); python_labels.len()],
             python_cut: None,
             python_cuts,
+            waits: None,
             python_labels,
         }
     }

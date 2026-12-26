@@ -102,12 +102,14 @@ use walle_core::log::{LogError, LogId, LogIdentity, Offset};
 use walle_core::parking::{
     Blocking, ErrorInfo, NewParked, ParkError, Parked, ParkedId, ParkedStatus,
 };
+use walle_core::replay::WaitReason;
 use walle_core::sink::{
     ErrorClass, SinkCommit, SinkError, SinkSession, TransactionalSink, TxnOutcome,
 };
 
 use walle_transform::OnTransformError;
 
+use super::Tally;
 use super::{
     FilteredCount, Interrupt, PartitionWorker, Plan, REASON_TRANSFORM_SKIPPED, Retried, Step,
     Wanted, fence_of, race_lost, raw_offsets,
@@ -220,13 +222,21 @@ impl PartitionWorker {
     /// die between the sink's commit and *W*.
     pub(super) async fn eos_open_replay(
         &mut self,
+        tally: &Tally,
         w: Offset,
         first: bool,
     ) -> Result<Option<Offset>, WorkerError> {
-        let Some((session, sink)) = self.open_session().await? else {
+        let (partition, kind) = (self.partition, Some(self.sink.kind().to_owned()));
+        let opening = self.open_session();
+        let opened = tally.calling(partition, WaitReason::Sink, kind, opening);
+        let Some((session, sink)) = opened.await? else {
             return Ok(None);
         };
-        let Some(identity) = self.read_identity().await? else {
+        // From here on it waits for the log, not for the sink.
+        tally.goes_on(partition);
+        let reading = self.read_identity();
+        let read = tally.calling(partition, WaitReason::Log, None, reading);
+        let Some(identity) = read.await? else {
             return Ok(None);
         };
         if sink.is_none() && !first {
@@ -240,7 +250,9 @@ impl PartitionWorker {
                  twice"
             );
         }
-        let Some(committed) = self.start_position(sink, w, true, identity).await? else {
+        let deciding = self.start_position(sink, w, true, identity);
+        let decided = tally.calling(partition, WaitReason::Log, None, deciding);
+        let Some(committed) = decided.await? else {
             return Ok(None);
         };
         self.eos = Some(Eos {
@@ -358,6 +370,7 @@ impl PartitionWorker {
             };
             tracing::warn!(partition = self.partition, %error, "opening the sink failed, retrying");
             attempt += 1;
+            self.sink_not_opened(attempt, &error);
             let delay = self.infra_delay(attempt);
             self.sleep_between_ticks(delay).await;
         }
@@ -499,6 +512,7 @@ impl PartitionWorker {
                 Err(LogError::Backend(error)) => {
                     tracing::warn!(partition = self.partition, %error, "reading the log identity failed, retrying");
                     attempt += 1;
+                    self.log_not_read(attempt);
                     let delay = self.infra_delay(attempt);
                     self.sleep_between_ticks(delay).await;
                 }
@@ -521,6 +535,7 @@ impl PartitionWorker {
                 Err(LogError::Backend(error)) => {
                     tracing::warn!(partition = self.partition, %error, "reading the log end failed, retrying");
                     attempt += 1;
+                    self.log_not_read(attempt);
                     let delay = self.infra_delay(attempt);
                     self.sleep_between_ticks(delay).await;
                 }

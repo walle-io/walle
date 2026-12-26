@@ -376,7 +376,8 @@ pub trait SinkFactory: Send + Sync {
 
     /// Those of [`route_fields`](Self::route_fields) that take the place of the address in
     /// `sink.config` (a topic, a queue), so that a routed change does not go where the config says.
-    /// Not one that only adds to that address, nor one that changes the record and not where it goes.
+    /// Not one that only adds to that address, nor one that changes the record and not where it
+    /// goes.
     fn address_fields(&self) -> &'static [&'static str] {
         &[]
     }

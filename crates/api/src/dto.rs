@@ -884,8 +884,11 @@ pub struct ReplayView {
     /// Changes an `at_most_once` replay is past and that may not have reached the target, because
     /// it commits a change before it sends it. Always 0 under the other guarantees.
     pub undelivered: u64,
-    /// Where they are. A new replay of these offsets, with the same target, tables and keys,
-    /// sends them.
+    /// Where they are. A new replay of these offsets, with the same target, tables and keys, sends
+    /// them. If the target refused a change for good, fix the cause first, or the new replay fails
+    /// at it again. The ranges can hold changes that did arrive, and those are sent twice. This
+    /// replay no longer keeps the entries, so start soon: once the log has deleted them they cannot
+    /// be replayed.
     pub undelivered_ranges: Vec<ReplayUndeliveredView>,
     /// Log entries from the cursors to the ends of the ranges: an upper bound of what is left.
     /// `null` when a cursor is not known.

@@ -947,6 +947,25 @@ async fn a_failing_transactional_sink_is_why_a_replay_waits() {
     let replay = hold(&*e.f.log, &[range(0, 0, 2)]).await;
     let _running = e.f.spawn(&replay, e.context(config(), EPOCH));
     tokio::time::sleep(Duration::from_secs(60)).await;
+    let (reason, _, attempts, detail) = told(e.f.waits_now());
+    assert_eq!(reason, WaitReason::Sink);
+    assert!(attempts > Some(1), "{attempts:?}");
+    assert_eq!(detail, format!("{}, retryable", e.sink.kind()));
+}
+
+/// The sink is open, and the system DB fails: that is the log's fault, not the sink's.
+#[tokio::test(start_paused = true)]
+async fn a_log_that_fails_while_the_sink_is_opened_is_told_as_the_log() {
+    let e = Eos::new(&[1, 2]).await;
+    // One failed open first, which must not stay the reason.
+    e.sink.fail_opens(1, SinkError::retryable("SECRET"));
+    e.f.probe.fail_identity.store(20, Ordering::SeqCst);
+    let replay = hold(&*e.f.log, &[range(0, 0, 2)]).await;
+    let running = e.f.spawn(&replay, e.context(config(), EPOCH));
+    tokio::time::sleep(Duration::from_secs(30)).await;
     let (reason, _, attempts, _) = told(e.f.waits_now());
-    assert_eq!((reason, attempts), (WaitReason::Sink, None));
+    assert_eq!(reason, WaitReason::Log);
+    assert!(attempts > Some(1), "{attempts:?}");
+    assert_eq!(running.await.unwrap().end, ReplayEnd::Completed);
+    assert_eq!(e.f.waits_now(), None);
 }

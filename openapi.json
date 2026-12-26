@@ -6180,7 +6180,7 @@
             "items": {
               "$ref": "#/components/schemas/ReplayUndeliveredView"
             },
-            "description": "Where they are. A new replay of these offsets, with the same target, tables and keys,\nsends them."
+            "description": "Where they are. A new replay of these offsets, with the same target, tables and keys, sends\nthem. If the target refused a change for good, fix the cause first, or the new replay fails\nat it again. The ranges can hold changes that did arrive, and those are sent twice. This\nreplay no longer keeps the entries, so start soon: once the log has deleted them they cannot\nbe replayed."
           },
           "entries_left": {
             "type": [

@@ -489,6 +489,10 @@ describe("replay detail", () => {
     expect(rows[2]).toHaveTextContent("63");
     expect(rows[2]).toHaveTextContent("23");
     expect(screen.getByRole("main")).toHaveTextContent("1,023 undelivered");
+    const advice = screen.getByTestId("undelivered-advice");
+    expect(advice).toHaveTextContent("fix the cause first");
+    expect(advice).toHaveTextContent("sent twice");
+    expect(advice).toHaveTextContent("cannot be replayed");
   });
 
   it("says nothing of undelivered changes when there are none", async () => {

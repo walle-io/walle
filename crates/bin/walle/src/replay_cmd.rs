@@ -25,7 +25,9 @@ use walle_core::SourceId;
 use walle_core::audit::{AuditError, AuditStore};
 use walle_core::cluster::ClusterMode;
 use walle_core::log::{LogError, LogStore, Offset};
-use walle_core::replay::{Replay, ReplayError, ReplayState, RequestedRange, Selection};
+use walle_core::replay::{
+    Replay, ReplayError, ReplayState, RequestedRange, Selection, UNDELIVERED_ADVICE,
+};
 use walle_core::schema::SchemaError;
 
 use crate::config::Config;
@@ -960,6 +962,9 @@ fn describe(r: &Replay, p: &ops::Progress) -> String {
                 if u.changes == 1 { "change" } else { "changes" }
             ),
         );
+    }
+    if !r.undelivered.is_empty() {
+        line("undelivered note", UNDELIVERED_ADVICE.to_owned());
     }
     line("entries left", number(p.entries_left));
     line("held entries", number(p.held.map(|h| h.entries)));

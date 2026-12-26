@@ -35,8 +35,8 @@ use crate::namespace::{head_in, stream_start};
 macro_rules! columns {
     () => {
         "id, pipeline, target, namespace, selection, ranges, tables, keys, rate, state, epoch, \
-         delivered, filtered, skipped, undelivered, waiting, error, error_partition, error_offset, created_by, \
-         created_at, updated_at, finished_at"
+         delivered, filtered, skipped, undelivered, waiting, error, \
+         error_partition, error_offset, created_by, created_at, updated_at, finished_at"
     };
 }
 

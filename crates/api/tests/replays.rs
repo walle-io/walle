@@ -745,6 +745,10 @@ async fn undelivered_changes_are_shown_and_warned_of() {
             "{warning}"
         );
         assert!(warning.contains("A new replay"), "{warning}");
+        // The new replay would fail again, or find the entries gone.
+        for told in ["fix the cause first", "soon", "no longer keeps them"] {
+            assert!(warning.contains(told), "{told}: {warning}");
+        }
     }
 }
 

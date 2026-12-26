@@ -3,17 +3,21 @@
 //!
 //! - **Paused**: the pipeline's control row. It holds with no runner at all, it says since when to
 //!   the microsecond, and a pause ends in the same place, so no copy of it can be out of date.
-//! - **At the limit**: as many replays of the pipeline are Running as `log.replay.max_running` of
-//!   this config allows. The store decides by the same count when one is claimed.
-//! - **No instance**: no live member lists what the replay goes to, which is what the runners go by;
-//!   in single mode, no live worker has its pipeline.
+//! - **At the limit**: a Pending replay while as many of its pipeline are Running as
+//!   `log.replay.max_running` of this config allows, by the count the store claims by; or a Running
+//!   one that nobody runs, beyond the oldest that many, which is how the runners resume them after
+//!   the limit was lowered.
+//! - **No instance**: no live member lists what the replay goes to, which is what the runners go
+//!   by; in single mode, no live worker has its pipeline.
 
 use std::collections::HashMap;
 
 use walle_core::cluster::{ClusterView, LeaseName};
 use walle_core::control::PipelineControl;
 use walle_core::instances::{InstanceListing, is_stale};
-use walle_core::replay::{REPLAYS_SCOPE, Replay, ReplayState, WaitReason, Waiting, target_item};
+use walle_core::replay::{
+    REPLAYS_SCOPE, Replay, ReplayId, ReplayState, WaitReason, Waiting, target_item,
+};
 
 use super::{Deps, OpError, STORE, unavailable};
 
@@ -30,8 +34,8 @@ enum Runner {
 /// What decides why replays wait, read once for all of them.
 pub(super) struct Causes {
     controls: HashMap<String, PipelineControl>,
-    /// The Running replays, by pipeline.
-    running: HashMap<String, usize>,
+    /// The Running replays, by pipeline, oldest first.
+    running: HashMap<String, Vec<ReplayId>>,
     max_running: usize,
     /// `Some` in distributed mode.
     cluster: Option<ClusterView>,
@@ -43,9 +47,9 @@ impl Causes {
         let controls = deps.controls.all().await;
         let controls = controls.map_err(|e| unavailable("pipeline controls unavailable", &e))?;
         let running = deps.replays.list(None, &[ReplayState::Running]).await;
-        let mut by_pipeline = HashMap::new();
+        let mut by_pipeline: HashMap<String, Vec<ReplayId>> = HashMap::new();
         for replay in running.map_err(|e| unavailable(STORE, &e))? {
-            *by_pipeline.entry(replay.pipeline).or_default() += 1;
+            (by_pipeline.entry(replay.pipeline).or_default()).push(replay.id);
         }
         let cluster = match deps.cluster {
             None => None,
@@ -85,6 +89,15 @@ impl Causes {
             return Some(waits(WaitReason::Paused, since));
         }
         let pending = replay.state == ReplayState::Pending;
+        // Lowered below what runs, the limit lets only the oldest be resumed.
+        let running = self.running.get(&replay.pipeline);
+        let running = running.map_or(&[][..], Vec::as_slice);
+        let over = || {
+            running
+                .iter()
+                .skip(self.max_running)
+                .any(|id| *id == replay.id)
+        };
         match self.runner(replay) {
             Runner::None => {
                 // The last that is known of a run, if there was one.
@@ -94,14 +107,15 @@ impl Causes {
                 };
                 Some(waits(WaitReason::NoInstance, since))
             }
-            _ if pending => {
-                let running = self.running.get(&replay.pipeline).copied().unwrap_or(0);
-                (running >= self.max_running)
-                    .then(|| waits(WaitReason::MaxRunning, replay.created_at))
+            _ if pending => (running.len() >= self.max_running)
+                .then(|| waits(WaitReason::MaxRunning, replay.created_at)),
+            Runner::Its if replay.waiting.is_some() => replay.waiting.clone(),
+            // Under a lease it runs, whatever this config's limit is.
+            Runner::Its if self.cluster.is_some() => None,
+            // What its last run waited for is not told: the next one will say.
+            Runner::Its | Runner::Nobody => {
+                over().then(|| waits(WaitReason::MaxRunning, replay.updated_at))
             }
-            Runner::Its => replay.waiting.clone(),
-            // Its run ended without clearing it, and the next one will say.
-            Runner::Nobody => None,
         }
     }
 

@@ -55,9 +55,9 @@ pub type OnProgress = Arc<dyn Fn(ReplayCounters) + Send + Sync>;
 /// when [`run_replay`]'s future is dropped; see [`ReplayContext::with_on_loss`]. Must not block.
 pub type OnLoss = Arc<dyn Fn(LossReport) + Send + Sync>;
 
-/// Receives what the replay waits for from now on, or `None` when it goes on: at the first report of
-/// a run, then when it changes, at most once a second; see [`ReplayContext::with_on_waiting`]. Must
-/// not block.
+/// Receives what the replay waits for from now on, or `None` when it goes on: at the first report
+/// of a run, then when it changes, at most once a second; see [`ReplayContext::with_on_waiting`].
+/// Must not block.
 pub type OnWaiting = Arc<dyn Fn(Option<Waiting>) + Send + Sync>;
 
 /// Receives why the replay fails, as soon as that is certain; see

@@ -1327,6 +1327,43 @@ mod tests {
         assert_eq!(waits(&second).await, None, "it is its turn");
     }
 
+    /// The limit was lowered below what runs: the oldest are resumed, and the others wait for it,
+    /// unless a run of theirs, by an instance with the old limit, goes on.
+    #[tokio::test]
+    async fn a_running_replay_over_a_lowered_limit_waits_for_its_turn() {
+        let fixture = Fixture::new().await;
+        fixture.instances.heartbeat(&worker(100)).await.unwrap();
+        let (first, second) = (fixture.started().await, fixture.started().await);
+        let store = &fixture.replays;
+        for replay in [&first, &second] {
+            store.claim_running(&replay.id, 1, 2).await.unwrap();
+        }
+        assert_eq!(fixture.waits(&first.id, None).await, None);
+        let updated = store.get(&second.id).await.unwrap().unwrap().updated_at;
+        let limit = Some((WaitReason::MaxRunning, updated));
+        assert_eq!(fixture.waits(&second.id, None).await, limit);
+
+        let leases = MemoryLeases::new();
+        let member = MemberId(uuid::Uuid::from_u128(1));
+        let ttl = std::time::Duration::from_secs(60);
+        let membership = Membership {
+            scope: REPLAYS_SCOPE.into(),
+            items: vec!["main/orders".into()],
+            digest: String::new(),
+        };
+        let joined = leases.renew(&member, &[], &[membership], ttl).await;
+        joined.unwrap();
+        assert_eq!(fixture.waits(&second.id, Some(&leases)).await, limit);
+        assert_eq!(fixture.waits(&first.id, Some(&leases)).await, None);
+        let name = LeaseName::Replay {
+            id: second.id.0.clone(),
+        };
+        let grant = leases.try_acquire(&member, &name, ttl).await.unwrap();
+        let epoch = grant.unwrap().epoch;
+        store.claim_running(&second.id, epoch, 2).await.unwrap();
+        assert_eq!(fixture.waits(&second.id, Some(&leases)).await, None);
+    }
+
     /// In a cluster the lease says whether the run that gave a reason still lives, and the members
     /// say whether any can take the replay.
     #[tokio::test]

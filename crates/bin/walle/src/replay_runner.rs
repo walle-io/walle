@@ -27,17 +27,17 @@
 //! partition still waits for its sink. After a shutdown, a revoke or a lost lease nothing is
 //! recorded: the replay stays Running and is resumed at its committed cursors.
 //!
-//! **Losses.** What an `at_most_once` run committed and did not deliver is stored whatever ended the
-//! run and whoever has the replay by then ([`ReplayStore::record_losses`]): with the progress, before
-//! a failure is recorded, and, for what is only known after the end, afterwards. It is stored
-//! before the lease goes back, so that the next run starts from a record that has it, and tried again
-//! after that until this process stops. A process that dies takes with it what it has not stored,
-//! and nobody can count the batches it was sending.
+//! **Losses.** What an `at_most_once` run committed and did not deliver is stored whatever ended
+//! the run and whoever has the replay by then ([`ReplayStore::record_losses`]): with the progress,
+//! before a failure is recorded, and, for what is only known after the end, afterwards. It is
+//! stored before the lease goes back, so that the next run starts from a record that has it, and
+//! tried again after that until this process stops. A process that dies takes with it what it has
+//! not stored, and nobody can count the batches it was sending.
 //!
 //! **Waits.** What a run waits for is stored with its progress, when it changes
-//! ([`ReplayStore::set_waiting`]), and cleared when the run ends while its replay does not. A pause,
-//! a full `max_running` and a target nobody has are not stored: whoever shows a replay reads them
-//! where they are decided, so they need no runner that lives and are never out of date.
+//! ([`ReplayStore::set_waiting`]), and cleared when the run ends while its replay does not. A
+//! pause, a full `max_running` and a target nobody has are not stored: whoever shows a replay reads
+//! them where they are decided, so they need no runner that lives and are never out of date.
 //!
 //! **Isolation.** A run has its own sink, Python step, enrichment connections and metrics, and
 //! shares the pipeline's pause. Each run is a task of its own: one that panics fails its replay.
@@ -821,8 +821,8 @@ impl Attempt {
         }
     }
 
-    /// Adds what was lost since the last time to the replay's record, also when that has ended or is
-    /// another runner's. `false` when it could not be stored: it is kept.
+    /// Adds what was lost since the last time to the replay's record, also when that has ended or
+    /// is another runner's. `false` when it could not be stored: it is kept.
     async fn store_losses(&self, id: &ReplayId, epoch: u64) -> bool {
         let losses = || self.losses.lock().unwrap_or_else(PoisonError::into_inner);
         let mut report = std::mem::take(&mut *losses());
