@@ -23,6 +23,7 @@ export function replay(id: string, over: Partial<ReplayView> = {}): ReplayView {
     delivered: 1700,
     filtered: 90,
     skipped: 10,
+    counts_final: true,
     undelivered: 0,
     undelivered_ranges: [],
     entries_left: 1200,

@@ -70,6 +70,7 @@ export function ReplayProgress({ replay: r }: { replay: ReplayView }) {
 export function ReplayCounters({ replay: r }: { replay: ReplayView }) {
   return (
     <span className="num">
+      {isOpen(r) || r.counts_final ? "" : "at least "}
       {formatNumber(r.delivered)} delivered, {formatNumber(r.filtered)}{" "}
       filtered, {formatNumber(r.skipped)} skipped
       {r.undelivered > 0 ? (

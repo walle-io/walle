@@ -9,7 +9,8 @@
 //!
 //! **State machine.** `Pending → Running → Completed | Failed`; `Pending | Running → Cancelled |
 //! Failed`. Completed, Cancelled and Failed are terminal: a replay that reached one holds nothing,
-//! and no call changes it, except to add what a run of it turned out to have lost.
+//! and no call changes it, except to add what its last run counted, and what a run of it turned out to
+//! have lost.
 //!
 //! **Hold.** While a replay is not terminal, its [`replay_group`] has a consumer row in every
 //! partition of its ranges, so retention keeps what it still needs. The rows are written in the
@@ -378,6 +379,8 @@ pub struct Replay {
     /// The highest runner epoch recorded; 0 until one claims the replay.
     pub epoch: u64,
     pub counters: ReplayCounters,
+    /// Whether the run at `epoch` has told all it counted ([`counts_final`](Self::counts_final)).
+    pub counted: bool,
     /// What it committed under `at_most_once` and may not have delivered, by partition and offset;
     /// always empty under the other guarantees.
     pub undelivered: Vec<Undelivered>,
@@ -412,6 +415,7 @@ impl fmt::Debug for Replay {
             .field("state", &self.state)
             .field("epoch", &self.epoch)
             .field("counters", &self.counters)
+            .field("counted", &self.counted)
             .field("undelivered", &self.undelivered)
             .field("waiting", &self.waiting)
             .field("failure", &self.failure)
@@ -485,6 +489,36 @@ impl Replay {
             ReplayState::Running => Ok(()),
             _ => Err(self.invalid(ReplayState::Running)),
         }
+    }
+
+    /// For a store, holding the replay's row: [`check_running`](Self::check_running) for what the
+    /// run at `epoch` counted. A replay that was cancelled or failed takes it too, until the run
+    /// it had then has told all: that run learns of the end later, and counts what it does until
+    /// then. Only that run: an older one's counts are not in the newer one's.
+    pub fn check_progress(&self, epoch: u64) -> Result<(), ReplayError> {
+        let ended = matches!(self.state, ReplayState::Cancelled | ReplayState::Failed);
+        if ended && epoch == self.epoch && !self.counted {
+            return Ok(());
+        }
+        self.check_running(epoch)
+    }
+
+    /// Whether [`counters`](Self::counters) are all that will ever be counted: it ended, and its
+    /// last run has told all, or it never ran. Until then a replay that was cancelled or failed did
+    /// at least what they say; so it stays when that run's process died.
+    pub fn counts_final(&self) -> bool {
+        self.state.is_terminal()
+            && (self.counted || self.epoch == 0 || self.state == ReplayState::Completed)
+    }
+
+    /// For a store, after [`check_progress`](Self::check_progress).
+    pub fn set_progress(&mut self, epoch: u64, counted: ReplayCounters, last: bool) {
+        let now = &mut self.counters;
+        now.delivered = now.delivered.max(counted.delivered);
+        now.filtered = now.filtered.max(counted.filtered);
+        now.skipped = now.skipped.max(counted.skipped);
+        self.epoch = epoch;
+        self.counted = last;
     }
 
     /// [`check_running`](Self::check_running) for a runner ending the replay in `to`, which must
@@ -733,8 +767,8 @@ pub const NO_LIMIT: u32 = u32::MAX;
 /// [`set_waiting`](Self::set_waiting), [`finish`](Self::finish)) are fenced like a consumer's
 /// commits: an epoch below the recorded one is [`ReplayError::Fenced`], and all but `finish` record
 /// any other. Every call on an unknown id is [`ReplayError::NotFound`], every change to a replay in
-/// a terminal state [`ReplayError::Finished`] ([`record_losses`](Self::record_losses) is the
-/// exception); a refused call changes nothing.
+/// a terminal state [`ReplayError::Finished`] ([`record_losses`](Self::record_losses) and a run's
+/// last [`progress`](Self::progress) are the exceptions); a refused call changes nothing.
 #[async_trait]
 pub trait ReplayStore: Send + Sync {
     /// Create a Pending replay with the next number ([`ReplayId::generate`]) that reads `namespace`
@@ -781,12 +815,19 @@ pub trait ReplayStore: Send + Sync {
         max_running: u32,
     ) -> Result<Replay, ReplayError>;
 
-    /// Only while Running: add `delta` to the counters.
+    /// The counters as the run at `epoch` knows them: those
+    /// [`claim_running`](Self::claim_running) returned to it, with all it has counted since. A
+    /// call repeated because its answer was lost changes nothing, and no counter goes back. `last`:
+    /// the run has ended and counts no more.
+    ///
+    /// While Running; and once after a cancel or a failure, by the run it had then, until that one
+    /// has said `last` ([`Replay::check_progress`]).
     async fn progress(
         &self,
         id: &ReplayId,
         epoch: u64,
-        delta: ReplayCounters,
+        counted: ReplayCounters,
+        last: bool,
     ) -> Result<(), ReplayError>;
 
     /// Only while Running: what the replay waits for from now on, `None` when it goes on.
@@ -1277,6 +1318,7 @@ mod tests {
             state: ReplayState::Running,
             epoch: 5,
             counters: ReplayCounters::default(),
+            counted: false,
             undelivered: vec![],
             waiting: None,
             failure: None,

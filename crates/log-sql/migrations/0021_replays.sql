@@ -54,6 +54,8 @@ CREATE TABLE walle.replays (
     delivered bigint NOT NULL DEFAULT 0,
     filtered bigint NOT NULL DEFAULT 0,
     skipped bigint NOT NULL DEFAULT 0,
+    -- Whether the run at `epoch` has told all it counted.
+    counted boolean NOT NULL DEFAULT false,
     -- What an at_most_once replay committed and may not have delivered: jsonb array of
     -- {"partition", "from", "to", "changes"}.
     undelivered jsonb NOT NULL DEFAULT '[]',

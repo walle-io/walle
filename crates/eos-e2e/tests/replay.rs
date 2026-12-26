@@ -500,6 +500,7 @@ fn replay(pipeline: &str) -> Replay {
         epoch: 0,
         counters: ReplayCounters::default(),
         undelivered: vec![],
+        counted: false,
         waiting: None,
         failure: None,
         created_by: None,

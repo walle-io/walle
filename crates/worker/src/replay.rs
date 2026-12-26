@@ -375,11 +375,11 @@ pub async fn run_replay(replay: &Replay, ctx: ReplayContext, stop: ReplayStop) -
     report(&tally, true);
     left(&tally);
     waits(None);
+    // How it ended is the caller's to log: a replay that somebody cancelled can end here as a
+    // failure (its hold is gone), and only the record says which of the two it is.
     match &end {
-        ReplayEnd::Failed(failure) => {
-            let (error, partition, offset) = failure.to_columns();
-            let offset = offset.map(|offset| offset.0);
-            tracing::error!(replay = %replay.id, partition, offset, error, "replay failed");
+        ReplayEnd::Failed(_) => {
+            tracing::info!(replay = %replay.id, end = "Failed", "replay run ended");
         }
         end => tracing::info!(replay = %replay.id, ?end, "replay run ended"),
     }

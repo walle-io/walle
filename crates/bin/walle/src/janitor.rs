@@ -2939,9 +2939,10 @@ mod tests {
             &self,
             id: &ReplayId,
             epoch: u64,
-            delta: walle_core::replay::ReplayCounters,
+            counted: walle_core::replay::ReplayCounters,
+            last: bool,
         ) -> Result<(), ReplayError> {
-            self.inner.progress(id, epoch, delta).await
+            self.inner.progress(id, epoch, counted, last).await
         }
 
         async fn set_waiting(

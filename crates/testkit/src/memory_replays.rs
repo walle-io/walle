@@ -159,6 +159,7 @@ impl ReplayStore for MemoryReplays {
             state: ReplayState::Pending,
             epoch: 0,
             counters: ReplayCounters::default(),
+            counted: false,
             undelivered: Vec::new(),
             waiting: None,
             failure: None,
@@ -221,6 +222,7 @@ impl ReplayStore for MemoryReplays {
         )?;
         replay.state = ReplayState::Running;
         replay.epoch = epoch;
+        replay.counted = false;
         replay.waiting = None;
         replay.updated_at = now();
         Ok(replay.clone())
@@ -230,15 +232,13 @@ impl ReplayStore for MemoryReplays {
         &self,
         id: &ReplayId,
         epoch: u64,
-        delta: ReplayCounters,
+        counted: ReplayCounters,
+        last: bool,
     ) -> Result<(), ReplayError> {
         let mut replays = self.replays.lock().await;
         let replay = find(&mut replays, id)?;
-        replay.check_running(epoch)?;
-        replay.epoch = epoch;
-        replay.counters.delivered += delta.delivered;
-        replay.counters.filtered += delta.filtered;
-        replay.counters.skipped += delta.skipped;
+        replay.check_progress(epoch)?;
+        replay.set_progress(epoch, counted, last);
         replay.updated_at = now();
         Ok(())
     }

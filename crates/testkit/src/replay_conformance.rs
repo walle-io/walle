@@ -588,7 +588,9 @@ pub async fn cancel_finished_replay_is_an_error(make: impl AsyncFn(u32) -> Repla
         f.store.claim_running(id, 2, NO_LIMIT).await.unwrap_err()
     ));
     let delta = ReplayCounters::default();
-    assert!(finished(f.store.progress(id, 2, delta).await.unwrap_err()));
+    assert!(finished(
+        f.store.progress(id, 2, delta, false).await.unwrap_err()
+    ));
     let again = f.store.finish(id, 2, ReplayState::Failed, None).await;
     assert!(finished(again.unwrap_err()));
 
@@ -601,7 +603,7 @@ pub async fn cancel_finished_replay_is_an_error(make: impl AsyncFn(u32) -> Repla
         f.store.claim_running(&gone, 1, NO_LIMIT).await.unwrap_err()
     ));
     assert!(missing(
-        f.store.progress(&gone, 1, delta).await.unwrap_err()
+        f.store.progress(&gone, 1, delta, false).await.unwrap_err()
     ));
     let failure = ReplayFailure::Fatal("x".into());
     assert!(missing(f.store.fail(&gone, failure).await.unwrap_err()));
@@ -622,7 +624,7 @@ pub async fn store_writes_are_epoch_fenced(make: impl AsyncFn(u32) -> ReplayFixt
     };
     // Not claimed yet.
     assert!(matches!(
-        f.store.progress(id, 9, delta).await,
+        f.store.progress(id, 9, delta, false).await,
         Err(ReplayError::InvalidTransition {
             from: ReplayState::Pending,
             ..
@@ -638,7 +640,7 @@ pub async fn store_writes_are_epoch_fenced(make: impl AsyncFn(u32) -> ReplayFixt
     ));
     let claimed = f.store.claim_running(id, 3, NO_LIMIT).await.unwrap();
     assert_eq!((claimed.state, claimed.epoch), (ReplayState::Running, 3));
-    f.store.progress(id, 3, delta).await.unwrap();
+    f.store.progress(id, 3, delta, false).await.unwrap();
     // A newer runner takes over; the older one is fenced from then on.
     let taken = f.store.claim_running(id, 5, NO_LIMIT).await.unwrap();
     assert_eq!((taken.epoch, taken.counters), (5, delta));
@@ -656,7 +658,9 @@ pub async fn store_writes_are_epoch_fenced(make: impl AsyncFn(u32) -> ReplayFixt
     assert!(fenced(
         f.store.claim_running(id, 3, NO_LIMIT).await.unwrap_err()
     ));
-    assert!(fenced(f.store.progress(id, 3, delta).await.unwrap_err()));
+    assert!(fenced(
+        f.store.progress(id, 3, delta, false).await.unwrap_err()
+    ));
     let done = f.store.finish(id, 3, ReplayState::Completed, None).await;
     assert!(fenced(done.unwrap_err()));
     assert_eq!(f.store.get(id).await.unwrap(), before);
@@ -672,7 +676,12 @@ pub async fn store_writes_are_epoch_fenced(make: impl AsyncFn(u32) -> ReplayFixt
             Err(ReplayError::InvalidTransition { to: t, .. }) if t == to
         ));
     }
-    f.store.progress(id, 5, delta).await.unwrap();
+    let both = ReplayCounters {
+        delivered: 10,
+        filtered: 4,
+        skipped: 2,
+    };
+    f.store.progress(id, 5, both, false).await.unwrap();
     let done = f
         .store
         .finish(id, 5, ReplayState::Completed, None)
@@ -686,6 +695,64 @@ pub async fn store_writes_are_epoch_fenced(make: impl AsyncFn(u32) -> ReplayFixt
             skipped: 2
         }
     );
+}
+
+/// A run tells its counters as they are, so a call repeated after a lost answer adds nothing. After
+/// a cancel or a failure the run that was cut short tells its last ones, once; no other run does,
+/// and none after a completion.
+pub async fn the_last_run_counts_after_an_end(make: impl AsyncFn(u32) -> ReplayFixture) {
+    let counted = |delivered| ReplayCounters {
+        delivered,
+        filtered: 1,
+        skipped: 0,
+    };
+    let failure = || ReplayFailure::Fatal("x".into());
+    for janitor in [false, true] {
+        let f = make(2).await;
+        let id = f.two_partitions().await.id;
+        let get = async || f.store.get(&id).await.unwrap().unwrap();
+        let progress = async |epoch, n, last| f.store.progress(&id, epoch, counted(n), last).await;
+        f.store.claim_running(&id, 3, NO_LIMIT).await.unwrap();
+        progress(3, 4, false).await.unwrap();
+        progress(3, 4, false).await.unwrap();
+        assert_eq!(get().await.counters, counted(4));
+        // A run that stops tells its last ones too, and the next one goes on from them.
+        progress(3, 5, true).await.unwrap();
+        assert!(get().await.counted);
+        let taken = f.store.claim_running(&id, 5, NO_LIMIT).await.unwrap();
+        assert_eq!((taken.counters, taken.counted), (counted(5), false));
+        let ended = match janitor {
+            true => f.store.fail(&id, failure()).await.unwrap(),
+            false => f.store.cancel(&id).await.unwrap(),
+        };
+        assert!(!ended.counts_final());
+        let finished = |e: ReplayError| matches!(e, ReplayError::Finished(s) if s == ended.state);
+        assert!(finished(progress(3, 90, true).await.unwrap_err()));
+        assert!(finished(progress(6, 90, true).await.unwrap_err()));
+        assert_eq!(get().await, ended);
+        progress(5, 7, false).await.unwrap();
+        assert!(!get().await.counts_final());
+        progress(5, 8, true).await.unwrap();
+        let after = get().await;
+        assert_eq!(after.counters, counted(8));
+        assert!(after.counts_final());
+        assert_eq!((after.state, after.epoch), (ended.state, 5));
+        assert_eq!(
+            (after.failure, after.finished_at),
+            (ended.failure.clone(), ended.finished_at)
+        );
+        assert!(finished(progress(5, 9, true).await.unwrap_err()));
+        assert_eq!(get().await.counters, counted(8));
+    }
+    let f = make(2).await;
+    let id = f.two_partitions().await.id;
+    f.store.claim_running(&id, 3, NO_LIMIT).await.unwrap();
+    let done = f.store.finish(&id, 3, ReplayState::Completed, None).await;
+    assert!(done.unwrap().counts_final());
+    assert!(f.store.progress(&id, 3, counted(1), true).await.is_err());
+    // One that never ran has nothing to tell.
+    let never = f.two_partitions().await.id;
+    assert!(f.store.cancel(&never).await.unwrap().counts_final());
 }
 
 fn lost(partition: u32, from: u64, to: u64, changes: u64) -> Undelivered {
@@ -710,7 +777,7 @@ pub async fn losses_are_kept_through_takeovers_and_ends(make: impl AsyncFn(u32) 
         filtered: 2,
         skipped: 1,
     };
-    f.store.progress(&id, 3, delta).await.unwrap();
+    f.store.progress(&id, 3, delta, false).await.unwrap();
     let first = LossReport {
         resent: vec![],
         lost: vec![lost(1, 0, 2, 2), lost(0, 0, 1, 1)],
@@ -722,7 +789,11 @@ pub async fn losses_are_kept_through_takeovers_and_ends(make: impl AsyncFn(u32) 
     assert_eq!((taken.counters, taken.epoch), (delta, 5));
     // The answer was lost, so the run that was replaced tells it again.
     f.store.record_losses(&id, 3, &first).await.unwrap();
-    f.store.progress(&id, 5, delta).await.unwrap();
+    let more = ReplayCounters {
+        delivered: 10,
+        ..delta
+    };
+    f.store.progress(&id, 5, more, false).await.unwrap();
     let running = get().await;
     assert_eq!((&running.undelivered[..], running.epoch), (&both[..], 5));
     assert_eq!(running.counters.delivered, 10);

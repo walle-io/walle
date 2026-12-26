@@ -154,6 +154,7 @@ impl From<Preview> for ReplayPreview {
 pub fn view(replay: Replay, progress: Progress, data: bool) -> ReplayView {
     let warning = ops::warning(&replay, &progress);
     let undelivered = replay.undelivered_changes();
+    let counts_final = replay.counts_final();
     let (keys, key_count) = match replay.keys {
         Ok(keys) => {
             let count = keys.len() as u64;
@@ -203,6 +204,7 @@ pub fn view(replay: Replay, progress: Progress, data: bool) -> ReplayView {
         delivered: replay.counters.delivered,
         filtered: replay.counters.filtered,
         skipped: replay.counters.skipped,
+        counts_final,
         undelivered,
         undelivered_ranges: replay
             .undelivered

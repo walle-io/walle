@@ -833,7 +833,7 @@ async fn keys_that_delivered_nothing_get_a_warning() {
         let reply = start(&app, body).await;
         let replay = ReplayId(id(&reply));
         app.replays.claim_running(&replay, 1, 9).await.unwrap();
-        app.replays.progress(&replay, 1, delta).await.unwrap();
+        app.replays.progress(&replay, 1, delta, true).await.unwrap();
         app.replays
             .finish(&replay, 1, ReplayState::Completed, None)
             .await

@@ -6072,6 +6072,7 @@
           "delivered",
           "filtered",
           "skipped",
+          "counts_final",
           "undelivered",
           "undelivered_ranges",
           "entries_left",
@@ -6155,6 +6156,7 @@
           "delivered": {
             "type": "integer",
             "format": "int64",
+            "description": "Changes the target took and walle committed. After a cancel or a failure, up to one batch per\npartition past the cursor may have arrived besides.",
             "minimum": 0
           },
           "filtered": {
@@ -6168,6 +6170,10 @@
             "format": "int64",
             "description": "Changes dropped by a transform failure under `on_transform_error: skip`.",
             "minimum": 0
+          },
+          "counts_final": {
+            "type": "boolean",
+            "description": "Whether the three counts are all there will be. False while it is open; and after a cancel\nor a failure until its last run has told what it counted, usually about a second. If that\nrun's process died, it stays false: at least that many."
           },
           "undelivered": {
             "type": "integer",

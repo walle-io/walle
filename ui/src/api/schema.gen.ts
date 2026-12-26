@@ -1714,7 +1714,11 @@ export interface components {
              * @description Changes per second; `null` for no limit.
              */
             rate: number | null;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Changes the target took and walle committed. After a cancel or a failure, up to one batch per
+             *     partition past the cursor may have arrived besides.
+             */
             delivered: number;
             /**
              * Format: int64
@@ -1726,6 +1730,12 @@ export interface components {
              * @description Changes dropped by a transform failure under `on_transform_error: skip`.
              */
             skipped: number;
+            /**
+             * @description Whether the three counts are all there will be. False while it is open; and after a cancel
+             *     or a failure until its last run has told what it counted, usually about a second. If that
+             *     run's process died, it stays false: at least that many.
+             */
+            counts_final: boolean;
             /**
              * Format: int64
              * @description Changes an `at_most_once` replay is past and that may not have reached the target, because

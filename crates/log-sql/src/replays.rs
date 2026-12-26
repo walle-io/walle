@@ -43,7 +43,7 @@ use crate::postgres::{
 macro_rules! columns {
     () => {
         "id, pipeline, target, namespace, selection, ranges, tables, keys::text AS keys, rate, \
-         state, epoch, delivered, filtered, skipped, undelivered, waiting, error, \
+         state, epoch, delivered, filtered, skipped, counted, undelivered, waiting, error, \
          error_partition, error_offset, created_by, created_at, updated_at, finished_at"
     };
 }
@@ -353,6 +353,7 @@ fn replay_row(row: &PgRow) -> Result<Replay, ReplayError> {
             filtered: count("filtered")?,
             skipped: count("skipped")?,
         },
+        counted: row.try_get("counted").map_err(backend)?,
         undelivered: row.try_get::<Json<_>, _>("undelivered").map_err(backend)?.0,
         // Only for show: one that does not decode (written by a newer walle) is no reason to
         // refuse the row.
@@ -513,7 +514,7 @@ impl ReplayStore for PgReplays {
             max_running,
         )?;
         let row = sqlx::query(concat!(
-            "UPDATE walle.replays SET state = 'running', epoch = $2, waiting = NULL, \
+            "UPDATE walle.replays SET state = 'running', epoch = $2, counted = false, waiting = NULL, \
                  updated_at = $3 \
              WHERE id = $1 RETURNING ",
             columns!()
@@ -533,23 +534,27 @@ impl ReplayStore for PgReplays {
         &self,
         id: &ReplayId,
         epoch: u64,
-        delta: ReplayCounters,
+        counted: ReplayCounters,
+        last: bool,
     ) -> Result<(), ReplayError> {
         let epoch_value = epoch_param(epoch)?;
         let mut tx = self.begin().await?;
-        locked(&mut tx, id).await?.check_running(epoch)?;
+        let mut replay = locked(&mut tx, id).await?;
+        replay.check_progress(epoch)?;
+        replay.set_progress(epoch, counted, last);
         sqlx::query(
             "UPDATE walle.replays \
-             SET delivered = delivered + $3, filtered = filtered + $4, skipped = skipped + $5, \
-                 epoch = $2, updated_at = $6 \
+             SET delivered = $3, filtered = $4, skipped = $5, counted = $7, epoch = $2, \
+                 updated_at = $6 \
              WHERE id = $1",
         )
         .bind(&id.0)
         .bind(epoch_value)
-        .bind(clamp(delta.delivered))
-        .bind(clamp(delta.filtered))
-        .bind(clamp(delta.skipped))
+        .bind(clamp(replay.counters.delivered))
+        .bind(clamp(replay.counters.filtered))
+        .bind(clamp(replay.counters.skipped))
         .bind(now())
+        .bind(last)
         .execute(&mut *tx)
         .await
         .map_err(backend)?;

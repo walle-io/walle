@@ -68,6 +68,7 @@ conformance!(
     cancel_finished_replay_is_an_error,
     of_two_cancels_one_gets_the_ended_replay,
     store_writes_are_epoch_fenced,
+    the_last_run_counts_after_an_end,
     losses_are_kept_through_takeovers_and_ends,
     a_waiting_reason_ends_with_its_run,
     finish_needs_a_failure_exactly_when_failed,
@@ -532,7 +533,7 @@ async fn write_to(store: &dyn ReplayStore, id: &ReplayId, write: &str) -> Result
                 delivered: 1,
                 ..ReplayCounters::default()
             };
-            store.progress(id, 1, delta).await
+            store.progress(id, 1, delta, false).await
         }
         "set_waiting" => {
             let waiting = Waiting {

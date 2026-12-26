@@ -17,6 +17,16 @@ export const REPLAY_STATES: readonly ReplayState[] = [
 export const isOpen = (r: ReplayView) =>
   r.state === "pending" || r.state === "running";
 
+const LAST_COUNTS_MS = 60_000;
+
+/**
+ * Ended a moment ago, and its last run has not told its counts yet. One whose process died never
+ * does, so this holds for a while only.
+ */
+const stillCounts = (r: ReplayView) =>
+  !(isOpen(r) || r.counts_final) &&
+  Date.now() - Date.parse(r.finished_at ?? r.updated_at) < LAST_COUNTS_MS;
+
 const OPEN_POLL_MS = 2000;
 const IDLE_POLL_MS = 10_000;
 
@@ -64,7 +74,7 @@ export const replaysQuery = (pipeline?: string, state?: ReplayState) =>
     retry: retryServerErrors,
   });
 
-/** One replay, polled while it is open. A missing one (404) is asked for once. */
+/** One replay, polled while it is open or still counted. A missing one (404) is asked for once. */
 export const replayQuery = (id: string) =>
   queryOptions({
     queryKey: ["replay", id],
@@ -80,7 +90,8 @@ export const replayQuery = (id: string) =>
     refetchInterval: (query) => {
       const { data, error } = query.state;
       const missing = error instanceof ApiProblem && error.status === 404;
-      return missing || (data && !isOpen(data)) ? false : OPEN_POLL_MS;
+      const done = data && !(isOpen(data) || stillCounts(data));
+      return missing || done ? false : OPEN_POLL_MS;
     },
     retry: retryServerErrors,
   });

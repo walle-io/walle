@@ -495,6 +495,14 @@ describe("replay detail", () => {
     expect(advice).toHaveTextContent("cannot be replayed");
   });
 
+  it("says that a replay just cancelled delivered at least what it shows", async () => {
+    await detail(operator, { state: "cancelled", counts_final: false });
+    await main().findByRole("table", { name: "Ranges" });
+    expect(screen.getByRole("main")).toHaveTextContent(
+      "at least 1,700 delivered"
+    );
+  });
+
   it("says nothing of undelivered changes when there are none", async () => {
     await detail(operator, {});
     await main().findByRole("table", { name: "Ranges" });

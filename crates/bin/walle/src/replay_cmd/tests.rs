@@ -488,6 +488,7 @@ async fn a_start_as_json_is_the_apis_replay_alone_on_stdout() {
     assert_eq!(
         fields(&view),
         [
+            "counts_final",
             "created_at",
             "created_by",
             "delivered",
@@ -840,7 +841,7 @@ async fn status_shows_what_the_apis_detail_shows() {
     fixture.replays.claim_running(&id, 1, 1).await.unwrap();
     fixture
         .replays
-        .progress(&id, 1, ReplayCounters::default())
+        .progress(&id, 1, ReplayCounters::default(), true)
         .await
         .unwrap();
     fixture
@@ -988,6 +989,30 @@ async fn status_shows_what_an_at_most_once_replay_lost() {
     let (out, _) = fixture.run(status(&open.0, false)).await.ok();
     assert!(out.contains("warning: 4 changes may not"), "{out}");
     assert!(out.contains("no longer in the config"), "{out}");
+}
+
+/// The run counts on until it sees the cancel, so what is stored by then is a lower bound.
+#[tokio::test]
+async fn a_cancel_says_at_least_until_the_run_has_told_its_last_counts() {
+    let fixture = Fixture::new().await;
+    let id = fixture.started().await;
+    let counted = |delivered| ReplayCounters {
+        delivered,
+        ..Default::default()
+    };
+    let replay = ReplayId(id.clone());
+    let store = &fixture.replays;
+    store.claim_running(&replay, 1, 1).await.unwrap();
+    store.progress(&replay, 1, counted(3), false).await.unwrap();
+    let (out, _) = fixture.run(status(&id, false)).await.ok();
+    assert!(out.contains("\ndelivered: 3\n"), "{out}");
+    let (out, _) = fixture.run(cancel(&id, true)).await.ok();
+    assert_eq!(out, format!("{id}\tcancelled now, at least 3 delivered\n"));
+    let (out, _) = fixture.run(status(&id, false)).await.ok();
+    assert!(out.contains("\ndelivered: at least 3\n"), "{out}");
+    store.progress(&replay, 1, counted(5), true).await.unwrap();
+    let (out, _) = fixture.run(status(&id, false)).await.ok();
+    assert!(out.contains("\ndelivered: 5\n"), "{out}");
 }
 
 #[tokio::test]

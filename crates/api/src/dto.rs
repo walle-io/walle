@@ -876,11 +876,17 @@ pub struct ReplayView {
     /// Changes per second; `null` for no limit.
     #[schema(required = true)]
     pub rate: Option<u32>,
+    /// Changes the target took and walle committed. After a cancel or a failure, up to one batch per
+    /// partition past the cursor may have arrived besides.
     pub delivered: u64,
     /// Changes the selection or the pipeline's current config left out.
     pub filtered: u64,
     /// Changes dropped by a transform failure under `on_transform_error: skip`.
     pub skipped: u64,
+    /// Whether the three counts are all there will be. False while it is open; and after a cancel
+    /// or a failure until its last run has told what it counted, usually about a second. If that
+    /// run's process died, it stays false: at least that many.
+    pub counts_final: bool,
     /// Changes an `at_most_once` replay is past and that may not have reached the target, because
     /// it commits a change before it sends it. Always 0 under the other guarantees.
     pub undelivered: u64,

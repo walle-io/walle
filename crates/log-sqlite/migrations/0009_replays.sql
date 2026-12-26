@@ -34,7 +34,8 @@ ALTER TABLE log_starts ADD COLUMN trimmed_unrecorded_us INTEGER;
 -- `ReplayId::generate`); AUTOINCREMENT, so a number is not handed out twice, except after a restore,
 -- where the random part keeps the ids apart. `namespace` is the pipeline's source id; `selection` a JSON document,
 -- `ranges` a JSON array of {"partition", "from", "to", "cursor"} (the cursor is set when it ends),
--- `tables` a JSON array of strings, `keys` a JSON array of key objects (row data). `undelivered` is
+-- `tables` a JSON array of strings, `keys` a JSON array of key objects (row data). `counted` is
+-- whether the run at `epoch` has told all it counted. `undelivered` is
 -- what an at_most_once replay committed and may not have delivered: a JSON array of
 -- {"partition", "from", "to", "changes"}. `waiting` is what the run at `epoch` waits for, a JSON
 -- document; NULL while it goes on, and unless running.
@@ -55,6 +56,7 @@ CREATE TABLE replays (
     delivered INTEGER NOT NULL DEFAULT 0,
     filtered INTEGER NOT NULL DEFAULT 0,
     skipped INTEGER NOT NULL DEFAULT 0,
+    counted INTEGER NOT NULL DEFAULT 0,
     undelivered TEXT NOT NULL DEFAULT '[]',
     waiting TEXT,
     error TEXT,

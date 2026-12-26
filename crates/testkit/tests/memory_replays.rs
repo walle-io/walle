@@ -63,6 +63,11 @@ async fn cancel_finished_replay_is_an_error() {
 }
 
 #[tokio::test]
+async fn the_last_run_counts_after_an_end() {
+    c::the_last_run_counts_after_an_end(make).await;
+}
+
+#[tokio::test]
 async fn store_writes_are_epoch_fenced() {
     c::store_writes_are_epoch_fenced(make).await;
 }

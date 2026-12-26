@@ -860,7 +860,7 @@ async fn list(
             replay.pipeline,
             replay.state,
             replay.target.as_deref().unwrap_or("-"),
-            replay.counters.delivered,
+            count(&replay, replay.counters.delivered),
             number(progress.entries_left),
         )?;
         if let Some(waiting) = &progress.waiting {
@@ -872,6 +872,14 @@ async fn list(
         writeln!(out)?;
     }
     Ok(())
+}
+
+/// `n`, one of `replay`'s counts. An ended replay whose last run has not told all did at least that.
+fn count(replay: &Replay, n: u64) -> String {
+    match replay.state.is_terminal() && !replay.counts_final() {
+        true => format!("at least {n}"),
+        false => n.to_string(),
+    }
 }
 
 fn number(n: Option<u64>) -> String {
@@ -959,9 +967,9 @@ fn describe(r: &Replay, p: &ops::Progress) -> String {
         r.rate
             .map_or_else(|| "no limit".to_owned(), |n| format!("{n} per second")),
     );
-    line("delivered", r.counters.delivered.to_string());
-    line("filtered", r.counters.filtered.to_string());
-    line("skipped", r.counters.skipped.to_string());
+    line("delivered", count(r, r.counters.delivered));
+    line("filtered", count(r, r.counters.filtered));
+    line("skipped", count(r, r.counters.skipped));
     line("undelivered", r.undelivered_changes().to_string());
     for u in &r.undelivered {
         line(
@@ -1044,7 +1052,8 @@ async fn cancel(env: Env<'_>, id: &str, yes: bool, io: Io<'_>) -> Result<(), Rep
     let line = match ops::cancel_audited(deps, audit, actor, id).await {
         Ok(Cancelled::Now(replay)) => format!(
             "{}\tcancelled now, {} delivered",
-            replay.id, replay.counters.delivered
+            replay.id,
+            count(&replay, replay.counters.delivered)
         ),
         Ok(Cancelled::Already(replay)) => format!("{}\talready cancelled", replay.id),
         Err(OpError::Finished(state)) => return Err(ReplayCliError::Ended(state)),
