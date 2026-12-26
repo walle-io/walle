@@ -76,14 +76,14 @@ fn on_a_terminal(config: &std::path::Path, args: &[&str], answer: &str) -> (Opti
     (code, text)
 }
 
-async fn api(request: reqwest::RequestBuilder) -> (u16, Json) {
+pub async fn api(request: reqwest::RequestBuilder) -> (u16, Json) {
     let answer = request.timeout(WAIT).send().await.expect("the API");
     let status = answer.status().as_u16();
     (status, answer.json().await.expect("a JSON body"))
 }
 
 /// The address of the API that `walle` serves.
-async fn api_of(walle: &Proc) -> String {
+pub async fn api_of(walle: &Proc) -> String {
     let deadline = Instant::now() + WAIT;
     loop {
         let entry = |line: &str| serde_json::from_str::<Json>(line).ok();

@@ -482,6 +482,19 @@ fn runs_of(walle: &Proc, id: &ReplayId) -> Vec<u64> {
         .collect()
 }
 
+/// Whether the log of `walle` has `message` about replay `id`.
+fn says(walle: &Proc, id: &ReplayId, message: &str) -> bool {
+    let entry = |line: &str| serde_json::from_str::<Json>(line).ok();
+    (walle.output().lines().filter_map(entry)).any(|entry| {
+        entry["fields"]["replay"] == id.0.as_str() && entry["fields"]["message"] == message
+    })
+}
+
+/// Whether a run of replay `id` in `walle` was stopped or done, by its log.
+fn run_ended(walle: &Proc, id: &ReplayId) -> bool {
+    says(walle, id, "replay run ended")
+}
+
 async fn until(what: &str, done: impl FnMut() -> bool) {
     until_within(WAIT, what, done).await;
 }
@@ -555,6 +568,7 @@ async fn replay_beside_live(mode: Mode) {
     const ALL: i64 = 80;
     const RATE: u32 = 10;
     let once = mode != Mode::Distributed;
+    let _slot = heavy_slot();
     let h = Harness::new(mode).await;
     let mut walle = h.start().await;
     h.insert(1..=OLD).await;
@@ -679,6 +693,7 @@ async fn e2e_replay_to_webhook_target_sqlite() {
 /// each time the next one goes on, and every selected change is delivered, in order per key.
 async fn replay_across_restarts(mode: Mode) {
     const ROWS: i64 = 80;
+    let _slot = heavy_slot();
     let h = Harness::new(mode).await;
     let mut walle = h.start().await;
     // Two changes per key, so that there is an order to keep.
@@ -767,6 +782,7 @@ async fn e2e_replay_survives_a_stop_and_a_kill_sqlite() {
 /// it had committed by then, all of it lost; a new replay of just that delivers it.
 async fn at_most_once_to_a_target_that_is_away(mode: Mode) {
     const ROWS: i64 = 40;
+    let _slot = heavy_slot();
     let h = Harness::new(mode).await;
     let mut walle = h.start().await;
     h.insert(1..=ROWS).await;

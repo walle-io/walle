@@ -51,12 +51,10 @@ async fn committed(kafka: &KafkaContainer) -> Vec<Got> {
     records.into_iter().map(got).collect()
 }
 
-/// Lets the replay go on very slowly, and returns once one of its transactions is open and stays
-/// open: with records in it, and first in line for long enough that it is one of those the broker
-/// slows down.
+/// Returns once a transaction is open and stays open: with records in it, and first in line for
+/// long enough that it is one that the broker slows down, not one about to end.
 async fn in_mid_transaction(kafka: &KafkaContainer) {
     const STAYS: Duration = Duration::from_secs(2);
-    kafka.limit_producer(CLIENT, Some(1000)).await;
     let deadline = Instant::now() + TAKEOVER;
     // How much a `read_committed` consumer gets: as long as that is the same, the same
     // transaction is in its way.
@@ -116,6 +114,9 @@ async fn interrupted(mode: Mode, fault: Fault) {
     h.live_settled().await;
     let lived = h.live.got().len();
 
+    // Before the replay is there: the command takes seconds. The broker lets some 25 kB pass, which
+    // is a commit or two, and then makes each request wait for seconds.
+    kafka.limit_producer(CLIENT, Some(2_500)).await;
     let id = h.replay(Some(TARGET), h.everything().await, RATE).await;
     let deadline = Instant::now() + TAKEOVER;
     while h.cursors(&h.get(&id).await).await.values().sum::<u64>() == 0 {
@@ -150,7 +151,7 @@ async fn interrupted(mode: Mode, fault: Fault) {
         None => h.start().await,
     };
     h.insert(ROWS + 1..=ROWS + 40).await;
-    let resumed = h.taken_over(&id, before.epoch).await;
+    let resumed = h.taken_over_by(&other, &id, before.epoch).await;
 
     if fault == Fault::Freeze {
         // In the middle of the next run.
@@ -166,12 +167,12 @@ async fn interrupted(mode: Mode, fault: Fault) {
         }
         dead.signal("CONT");
         assert_eq!(h.get(&id).await.state, ReplayState::Running);
+        until("the run that slept ends", || run_ended(&dead, &id)).await;
     }
     let replay = h.completed(&id, &mut other).await;
     assert_eq!(replay.epoch, resumed.epoch);
     assert!(!h.held(&replay).await);
     if fault == Fault::Freeze {
-        // Whatever it still had to send, it has given up by now.
         dead.wait_ready("e2e").await;
         dead.terminate().await;
     }
@@ -241,11 +242,13 @@ async fn e2e_replay_cancelled_in_mid_transaction_lets_consumers_go_on() {
     let live = read_topic(&kafka.bootstrap(), TOPIC, rows, TAKEOVER).await;
     assert_eq!(live.len(), rows);
 
-    // One partition: one transaction at a time, open for some 15 s, while its producer waits some
-    // 4 s for each answer.
+    // One partition: one transaction at a time, of 8 requests. Each waits some 3 s for its answer,
+    // so a transaction is open for far longer than what follows takes. The limit is there before
+    // the replay is: the command takes seconds.
+    kafka.limit_producer(CLIENT, Some(1000)).await;
     let one = h.everything().await.swap_remove(0);
     let selected = one.to.0 - one.from.0;
-    let id = h.replay(Some(TARGET), vec![one], 20).await;
+    let id = h.replay(Some(TARGET), vec![one], 40).await;
     in_mid_transaction(&kafka).await;
     h.insert(ROWS + 1..=ROWS + 10).await;
     h.live_settled().await;
@@ -256,7 +259,9 @@ async fn e2e_replay_cancelled_in_mid_transaction_lets_consumers_go_on() {
         "live is behind the transaction"
     );
     let open = open_transaction_records(&kafka.bootstrap(), TOPIC).await;
-    assert!(open >= 10, "and still: {open}");
+    assert!(open > 10, "and there are records in it: {open}");
+    let is_replayed = |g: &&Got| g.header("walle-replay-id").is_some();
+    let stored = blocked.iter().filter(is_replayed).count();
 
     let cancelled = Instant::now();
     h.replays.cancel(&id).await.expect("a cancel");
@@ -293,5 +298,10 @@ async fn e2e_replay_cancelled_in_mid_transaction_lets_consumers_go_on() {
     }
     assert!((replayed.len() as u64) < selected, "it was not at its end");
     assert!(!h.held(&replay).await);
+    // The transaction was discarded, not stored: neither by now nor by the time all is over.
+    assert_eq!(replayed.len(), stored, "no more of the replay appears");
+    until("the runner is done", || says(&walle, &id, "replay ended")).await;
     walle.terminate().await;
+    let last = committed(&kafka).await;
+    assert_eq!(last.iter().filter(is_replayed).count(), stored);
 }

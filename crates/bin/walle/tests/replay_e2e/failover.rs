@@ -1,5 +1,6 @@
 //! Two members of a cluster; the one that runs a replay is killed, or frozen past its lease and
-//! woken again. The other one goes on where the replay had committed (plan 17, Review Focus 4).
+//! woken again. The other one goes on where the replay had committed (plan 17, Review Focus 4). And a
+//! cancel through the member that does not run it.
 
 use super::*;
 use gate::Gate;
@@ -41,6 +42,15 @@ impl Harness {
             assert!(Instant::now() < deadline, "nobody takes over: {replay:?}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// [`taken_over`](Self::taken_over), by `other` and as its only run.
+    pub async fn taken_over_by(&self, other: &Proc, id: &ReplayId, epoch: u64) -> Replay {
+        let replay = self.taken_over(id, epoch).await;
+        // It says so in its log after it is in the database.
+        until("the next run is logged", || !runs_of(other, id).is_empty()).await;
+        assert_eq!(runs_of(other, id), [replay.epoch]);
+        replay
     }
 }
 
@@ -125,8 +135,7 @@ async fn fails_over(fault: Fault) {
         }
     }
     h.insert(ROWS + 1..=ROWS + 40).await;
-    let resumed = h.taken_over(&id, before.epoch).await;
-    assert_eq!(runs_of(&other, &id), [resumed.epoch]);
+    let resumed = h.taken_over_by(&other, &id, before.epoch).await;
 
     if fault == Fault::Freeze {
         let of = |epoch| move |call: &gate::Call| call.run() == Some(epoch);
@@ -142,7 +151,7 @@ async fn fails_over(fault: Fault) {
         });
         runner.signal("CONT");
         until("the run that slept ends", || {
-            gate.abandoned().iter().any(of(before.epoch))
+            gate.abandoned().iter().any(of(before.epoch)) && run_ended(&runner, &id)
         })
         .await;
         let replay = h.get(&id).await;
@@ -270,11 +279,11 @@ async fn e2e_replay_failover_of_a_runner_frozen_in_a_write() {
 
     let live = h.live.got().len();
     h.insert(401..=410).await;
-    let resumed = h.taken_over(&id, before.epoch).await;
-    assert_eq!(runs_of(&other, &id), [resumed.epoch]);
+    let resumed = h.taken_over_by(&other, &id, before.epoch).await;
     until_within(TAKEOVER, "live goes on", || h.live.got().len() >= live + 10).await;
 
     runner.signal("CONT");
+    until("the run that slept ends", || run_ended(&runner, &id)).await;
     let replay = h.completed(&id, &mut other).await;
     assert_eq!(
         replay.epoch, resumed.epoch,
@@ -285,6 +294,84 @@ async fn e2e_replay_failover_of_a_runner_frozen_in_a_write() {
         .collect();
     let delivered: BTreeSet<_> = h.side.got().iter().map(Got::at).collect();
     assert_eq!(delivered, expected, "every change, and none besides");
+    runner.terminate().await;
+    other.terminate().await;
+}
+
+/// An operator cancels through one member while the other one runs the replay, with a call under
+/// way in one partition and the others going on. The run ends, its call is given up, the log is
+/// released, and the next replay of the pipeline has its turn.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn e2e_replay_cancelled_through_another_member() {
+    /// The runner looks once a second.
+    const SOON: Duration = Duration::from_secs(10);
+    const ROWS: i64 = 400;
+    let _slot = heavy_slot();
+    let gate = Gate::start().await;
+    let h = Harness::with(Setup {
+        targets: vec![format!(
+            "gate: {{ kind: webhook, config: {} }}",
+            gate.config()
+        )],
+        more: "api: { listen: \"127.0.0.1:0\" }",
+        lease_ttl: LEASE_TTL,
+        ..Setup::new(Mode::Distributed)
+    })
+    .await;
+    let mut first = h.start().await;
+    let second = h.join(&mut first).await;
+    h.insert(1..=ROWS).await;
+    until("live delivers", || h.live.got().len() >= ROWS as usize).await;
+    let held = |call: &gate::Call| call.number("walle-partition") == Some(0);
+    gate.rule(move |call| match held(call) {
+        true => gate::Answer::Hold,
+        false => gate::Answer::Accept,
+    });
+    // At least 15 s of work.
+    let id = h.replay(Some("gate"), h.everything().await, 20).await;
+    until("a call waits, and others go on", || {
+        let going = gate.calls().iter().filter(|call| !held(call)).count();
+        going >= 2 && gate.held().len() == 1
+    })
+    .await;
+    let (mut runner, mut other) = runner([first, second], &id);
+
+    let base = start::api_of(&other).await;
+    let client = reqwest::Client::builder().no_proxy().build();
+    let cancel = (client.expect("a client"))
+        .post(format!("{base}/replays/{id}/cancel"))
+        .header("content-type", "application/json")
+        .body("{}");
+    let asked = Instant::now();
+    let (status, body) = start::api(cancel).await;
+    assert_eq!(
+        (status, &body["state"]),
+        (200, &"cancelled".into()),
+        "{body}"
+    );
+    until_within(SOON, "the run ends", || {
+        // Its runner is done with it. A partition that commits before the runner has looked finds
+        // the hold gone, and then the run ends in another way than by the cancel.
+        gate.abandoned().len() == 1 && says(&runner, &id, "replay ended")
+    })
+    .await;
+    eprintln!("the run ended {:?} after the cancel", asked.elapsed());
+    let sent = gate.calls().len();
+    let cancelled = h.get(&id).await;
+    assert_eq!(cancelled.state, ReplayState::Cancelled);
+    assert!(!h.held(&cancelled).await);
+
+    // Another one runs to its end meanwhile, to the other receiver.
+    let next = h.replay(Some("side"), h.everything().await, 200).await;
+    h.completed(&next, &mut other).await;
+    assert_eq!(once_each(&h.side.got()), (1..=ROWS).collect::<Vec<_>>());
+    assert_eq!(gate.calls().len(), sent, "nothing more is sent");
+    assert_eq!(runs_of(&runner, &id).len() + runs_of(&other, &id).len(), 1);
+    let after = h.get(&id).await;
+    assert_eq!(after.state, ReplayState::Cancelled);
+    assert_eq!(after.ranges, cancelled.ranges, "its cursors stay");
+    assert!(!h.held(&after).await);
     runner.terminate().await;
     other.terminate().await;
 }

@@ -455,6 +455,7 @@ test.describe("with a log that keeps its entries", () => {
       `insert into public.orders (id, customer, total) values (${key}, 'secret', 1);`,
       1
     );
+    await signedIn(page, stack, "operator");
     receiver.hold();
     const id = await startReplay(request, stack, {
       keys: [{ id: key }],
@@ -466,42 +467,37 @@ test.describe("with a log that keeps its entries", () => {
       })
       .toBe(true);
     const main = page.getByRole("main");
-    const see = async (who: "operator" | "viewer") => {
-      await page.context().clearCookies();
-      await signedIn(page, stack, who);
-      await page.goto(`${stack.baseURL}/replays`);
-      const row = page.getByRole("row").filter({ hasText: id });
-      await expect(row).toContainText("running");
-      const inList = {
-        cancel: await main.getByRole("button", { name: /^Cancel/u }).count(),
-        start: await main.getByRole("button", { name: "Start replay" }).count(),
-      };
-      await page.goto(`${stack.baseURL}/replays/${id}`);
-      await expect(main.getByRole("heading", { name: id })).toBeVisible();
-      await expect(main.getByText("running", { exact: true })).toBeVisible();
-      return {
-        ...inList,
-        cancelHere: await main
-          .getByRole("button", { name: /^Cancel/u })
-          .count(),
-        key: (await page.content()).includes(key),
-      };
+    const row = page.getByRole("row").filter({ hasText: id });
+    const start = main.getByRole("button", { name: "Start replay" });
+    const cancel = `Cancel ${id}`;
+    /** Opens `path`; what the page offers is settled once it says who is signed in. */
+    const open = async (path: string, who: "operator" | "viewer") => {
+      await page.goto(`${stack.baseURL}${path}`);
+      await expect(page.getByText(who, { exact: true })).toBeVisible();
     };
-    // The same pages as an operator, so that what the viewer misses is known to be there.
-    expect(await see("operator")).toEqual({
-      cancel: 1,
-      cancelHere: 1,
-      key: true,
-      start: 1,
-    });
-    expect(await see("viewer")).toEqual({
-      cancel: 0,
-      cancelHere: 0,
-      key: false,
-      start: 0,
-    });
+
+    // The same pages as an operator first, so that what the viewer misses is known to be there.
+    await open("/replays", "operator");
+    await expect(row).toContainText("running");
+    await expect(row.getByRole("button", { name: cancel })).toBeVisible();
+    await expect(start).toBeVisible();
+    await open(`/replays/${id}`, "operator");
+    await expect(main.getByRole("button", { name: cancel })).toBeVisible();
+    await expect(main).toContainText(`id=${key}`);
+
+    await page.context().clearCookies();
+    await signedIn(page, stack, "viewer");
+    await open("/replays", "viewer");
+    await expect(row).toContainText("running");
+    await expect(row.getByRole("button")).toHaveCount(0);
+    await expect(start).toHaveCount(0);
+    await open(`/replays/${id}`, "viewer");
+    await expect(main.getByRole("heading", { name: id })).toBeVisible();
+    await expect(main.getByText("running", { exact: true })).toBeVisible();
     await expect(main).toContainText("1 key");
     await expect(main).toContainText("Needs data:read");
+    await expect(main.getByRole("button", { name: cancel })).toHaveCount(0);
+    expect(await page.content()).not.toContain(key);
   });
 
   it("the list, a replay and the dialog have no serious violations", async ({
